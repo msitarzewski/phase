@@ -462,18 +462,40 @@ fn is_loopback_authority(authority: &Authority) -> bool {
     }
 }
 
+/// Docker Desktop / OrbStack local-container-to-host alias. `.internal` is an
+/// ICANN-reserved non-public TLD (cannot be delegated on the public internet),
+/// so allowing it on Ollama `/api/*` endpoints lets containerized local clients
+/// such as Open WebUI reach a loopback-bound `lucidd` without opening public
+/// DNS-rebinding risk. Control routes (`/api/lucid/*`) remain strictly loopback.
+fn is_docker_host_alias_authority(authority: &Authority) -> bool {
+    let host = authority.host();
+    if !host.eq_ignore_ascii_case("host.docker.internal") {
+        return false;
+    }
+    match authority.as_str().strip_prefix(host) {
+        Some("") => true,
+        Some(suffix) => suffix.starts_with(':') && authority.port_u16().is_some(),
+        None => false,
+    }
+}
+
 async fn require_loopback_host(request: Request, next: Next) -> Response {
+    let is_control_route = request.uri().path().starts_with("/api/lucid");
+    let authority_allowed = |authority: &Authority| {
+        is_loopback_authority(authority)
+            || (!is_control_route && is_docker_host_alias_authority(authority))
+    };
     let mut hosts = request.headers().get_all(header::HOST).iter();
     let host_allowed = hosts
         .next()
         .and_then(|host| Authority::try_from(host.as_bytes()).ok())
-        .is_some_and(|host| is_loopback_authority(&host));
+        .is_some_and(|host| authority_allowed(&host));
     if !host_allowed
         || hosts.next().is_some()
         || request
             .uri()
             .authority()
-            .is_some_and(|authority| !is_loopback_authority(authority))
+            .is_some_and(|authority| !authority_allowed(authority))
     {
         return (StatusCode::FORBIDDEN, "A loopback Host header is required").into_response();
     }
@@ -1978,7 +2000,34 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
         .map(|model| model.model_cid)
         .collect::<std::collections::HashSet<_>>();
     known.extend(loaded_only.iter().map(|caps| caps.model_cid));
-    match state.registry.discover_network_models().await {
+    // Serve cached network models immediately so Ollama clients (e.g. Open
+    // WebUI polling `/api/tags`) never stall on a multi-second Kademlia scan.
+    // Refresh the network catalog asynchronously in the background.
+    let cached = state.registry.cached_network_models().await;
+    let remote = if !cached.is_empty() {
+        let registry = state.registry.clone();
+        tokio::spawn(async move {
+            let _ = registry.discover_network_models().await;
+        });
+        Ok(cached)
+    } else {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            state.registry.discover_network_models(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let registry = state.registry.clone();
+                tokio::spawn(async move {
+                    let _ = registry.discover_network_models().await;
+                });
+                Ok(Vec::new())
+            }
+        }
+    };
+    match remote {
         Ok(remote) => {
             let authorized = state
                 .consumer

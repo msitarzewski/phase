@@ -165,6 +165,46 @@ async fn loopback_host_guard_requires_one_host_header() {
 }
 
 #[tokio::test]
+async fn loopback_host_guard_allows_docker_host_alias_only_on_ollama_routes() {
+    use tower::ServiceExt as _;
+
+    let app = Router::new()
+        .route("/api/tags", get(|| async { StatusCode::OK }))
+        .route("/api/lucid/status", get(|| async { StatusCode::OK }))
+        .layer(middleware::from_fn(require_loopback_host));
+
+    // Docker host alias works on Ollama `/api/*` endpoints.
+    let req = Request::builder()
+        .uri("/api/tags")
+        .header(header::HOST, "host.docker.internal:11435")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+    // Control plane (`/api/lucid/*`) remains strictly loopback-only.
+    let req = Request::builder()
+        .uri("/api/lucid/status")
+        .header(header::HOST, "host.docker.internal:11435")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Arbitrary hostnames remain rejected everywhere.
+    let req = Request::builder()
+        .uri("/api/tags")
+        .header(header::HOST, "evil.example:11435")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn ps_does_not_invent_runtime_residency_records() {
     let Json(response) = handle_ps(State(None)).await;
     assert!(response.models.is_empty());
