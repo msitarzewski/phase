@@ -244,6 +244,13 @@ pub struct LlamaCppConfig {
     /// `rpc_servers` is non-empty. `None` fails closed: an RPC-configured
     /// worker without a gate refuses every job.
     pub rpc_cluster_gate: Option<RpcClusterGate>,
+
+    /// Store the KV cache as `q8_0` (`--cache-type-k q8_0 --cache-type-v
+    /// q8_0`): about half the memory per token of context, so roughly twice
+    /// the context fits in the same memory, at a small quality cost. Off by
+    /// default. Flash attention, which a quantized V cache needs, is on
+    /// `auto` in the pinned llama-server.
+    pub kv_cache_q8: bool,
 }
 
 /// Runtime gate for Tier-1 Trusted-Circle `ggml-rpc` layer offload. Layer
@@ -371,6 +378,7 @@ impl Default for LlamaCppConfig {
             rpc_peer_offload: None,
             tensor_split: None,
             rpc_cluster_gate: None,
+            kv_cache_q8: false,
         }
     }
 }
@@ -998,6 +1006,7 @@ impl LlamaCppWorker {
             embeddings,
             &rpc_endpoints,
             self.inner.config.tensor_split.as_deref(),
+            self.inner.config.kv_cache_q8,
         )
         .and_then(spawn_llama_child)
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
@@ -1455,6 +1464,7 @@ fn llama_server_command(
     embeddings: bool,
     rpc_servers: &[String],
     tensor_split: Option<&str>,
+    kv_cache_q8: bool,
 ) -> std::io::Result<Command> {
     // SEC-04 (L8): require an absolute binary path. Resolving `llama-server`
     // via the inherited `$PATH` is a binary-hijack vector (an attacker who
@@ -1532,6 +1542,10 @@ fn llama_server_command(
     cmd.arg("--no-cache-prompt");
     cmd.arg("--cache-ram").arg("0");
     cmd.arg("--cache-reuse").arg("0");
+    if kv_cache_q8 {
+        cmd.arg("--cache-type-k").arg("q8_0");
+        cmd.arg("--cache-type-v").arg("q8_0");
+    }
     validate_rpc_offload_flags(rpc_servers, tensor_split)?;
     if !rpc_servers.is_empty() {
         let normalized: Vec<String> = rpc_servers.iter().map(|s| s.trim().to_string()).collect();
@@ -2057,6 +2071,7 @@ async fn supervise(
                     embeddings,
                     rpc_endpoints,
                     config.tensor_split.as_deref(),
+                    config.kv_cache_q8,
                 )
                 .and_then(spawn_llama_child)
                 {

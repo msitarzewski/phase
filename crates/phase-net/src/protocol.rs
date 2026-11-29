@@ -1096,6 +1096,144 @@ fn validate_shard_rpc_schema(schema_version: u16) -> Result<(), ShardRpcError> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Point-to-point capacity offers
+// ---------------------------------------------------------------------------
+
+/// Bounded request/response protocol for signed capacity offers between two
+/// authenticated peers. Offers only ever travel point-to-point over the
+/// Noise-secured connection; nothing here touches the DHT. `phase-net`
+/// carries the payloads as opaque bytes: the workload layer defines, signs
+/// and verifies them.
+pub const CAPACITY_OFFER_PROTOCOL: &str = "/phase/capacity-offer/1.0.0";
+pub const CAPACITY_OFFER_SCHEMA_VERSION: u16 = 1;
+/// Largest request payload a server reads.
+pub const CAPACITY_OFFER_MAX_REQUEST_BYTES: usize = 512;
+/// Largest offer payload a requester accepts.
+pub const CAPACITY_OFFER_MAX_PAYLOAD_BYTES: usize = 4 * 1024 - 64;
+/// Largest refusal reason.
+pub const CAPACITY_OFFER_MAX_REASON_BYTES: usize = 256;
+/// Wire bound for one encoded response frame (payload plus envelope).
+pub const CAPACITY_OFFER_MAX_FRAME_BYTES: usize = 4 * 1024;
+
+/// Requester-to-server frame on [`CAPACITY_OFFER_PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityOfferRequestFrame {
+    pub schema_version: u16,
+    #[serde(with = "serde_bytes")]
+    pub payload: Vec<u8>,
+}
+
+impl CapacityOfferRequestFrame {
+    pub fn new(payload: Vec<u8>) -> Self {
+        Self {
+            schema_version: CAPACITY_OFFER_SCHEMA_VERSION,
+            payload,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CapacityOfferError> {
+        validate_capacity_offer_schema(self.schema_version)?;
+        if self.payload.is_empty() || self.payload.len() > CAPACITY_OFFER_MAX_REQUEST_BYTES {
+            return Err(CapacityOfferError::InvalidRequestSize {
+                actual: self.payload.len(),
+                maximum: CAPACITY_OFFER_MAX_REQUEST_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Server-to-requester frame on [`CAPACITY_OFFER_PROTOCOL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityOfferResponseFrame {
+    pub schema_version: u16,
+    pub kind: CapacityOfferResponseKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapacityOfferResponseKind {
+    Offer {
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+impl CapacityOfferResponseFrame {
+    pub fn offer(payload: Vec<u8>) -> Self {
+        Self {
+            schema_version: CAPACITY_OFFER_SCHEMA_VERSION,
+            kind: CapacityOfferResponseKind::Offer { payload },
+        }
+    }
+
+    /// A refusal whose reason is clamped (on a UTF-8 boundary) to
+    /// [`CAPACITY_OFFER_MAX_REASON_BYTES`] and never empty.
+    pub fn refused(reason: impl Into<String>) -> Self {
+        let mut reason = reason.into();
+        if reason.len() > CAPACITY_OFFER_MAX_REASON_BYTES {
+            let mut end = CAPACITY_OFFER_MAX_REASON_BYTES;
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            reason.truncate(end);
+        }
+        if reason.is_empty() {
+            reason.push_str("refused");
+        }
+        Self {
+            schema_version: CAPACITY_OFFER_SCHEMA_VERSION,
+            kind: CapacityOfferResponseKind::Refused { reason },
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CapacityOfferError> {
+        validate_capacity_offer_schema(self.schema_version)?;
+        match &self.kind {
+            CapacityOfferResponseKind::Offer { payload } => {
+                if payload.is_empty() || payload.len() > CAPACITY_OFFER_MAX_PAYLOAD_BYTES {
+                    return Err(CapacityOfferError::InvalidPayloadSize {
+                        actual: payload.len(),
+                        maximum: CAPACITY_OFFER_MAX_PAYLOAD_BYTES,
+                    });
+                }
+            }
+            CapacityOfferResponseKind::Refused { reason } => {
+                if reason.is_empty() || reason.len() > CAPACITY_OFFER_MAX_REASON_BYTES {
+                    return Err(CapacityOfferError::InvalidReason);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CapacityOfferError {
+    #[error("unsupported capacity offer schema {actual}; expected {expected}")]
+    UnsupportedSchema { actual: u16, expected: u16 },
+    #[error("capacity offer request size {actual} is outside 1..={maximum}")]
+    InvalidRequestSize { actual: usize, maximum: usize },
+    #[error("capacity offer payload size {actual} is outside 1..={maximum}")]
+    InvalidPayloadSize { actual: usize, maximum: usize },
+    #[error("capacity offer refusal reason is empty or exceeds its size limit")]
+    InvalidReason,
+}
+
+fn validate_capacity_offer_schema(schema_version: u16) -> Result<(), CapacityOfferError> {
+    if schema_version == CAPACITY_OFFER_SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(CapacityOfferError::UnsupportedSchema {
+            actual: schema_version,
+            expected: CAPACITY_OFFER_SCHEMA_VERSION,
+        })
+    }
+}
+
 /// Job offer from client to node
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobOffer {

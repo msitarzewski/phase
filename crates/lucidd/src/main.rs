@@ -253,6 +253,11 @@ struct Cli {
     #[arg(long, default_value_t = 8192)]
     llama_ctx_size: usize,
 
+    /// Store llama-server's KV cache as q8_0 (`--cache-type-k/-v q8_0`):
+    /// about half the memory per token of context, at a small quality cost.
+    #[arg(long, default_value_t = false)]
+    llama_kv_cache_q8: bool,
+
     /// Optional loopback-only `ggml-rpc-server` endpoints (`127.0.0.1:<PORT>`)
     /// for Tier-1 Trusted-Circle sliced-layer execution across invited peers.
     #[arg(long, value_delimiter = ',')]
@@ -1771,6 +1776,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rpc_servers: cli.llama_rpc_servers.clone(),
                     rpc_peer_offload,
                     tensor_split: effective_tensor_split.clone(),
+                    kv_cache_q8: cli.llama_kv_cache_q8,
                     // Layer offload ships prompt-derived activations to RPC
                     // peers, so it follows the live `cluster_enabled` opt-in.
                     rpc_cluster_gate: Some(lucidd::worker_llama::RpcClusterGate::from_node_config(
@@ -1921,6 +1927,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tunnels drop as soon as either stops holding.
     // Without a manual bridge port, lucidd runs the pinned ggml-rpc-server
     // itself, on demand, only while `cluster_enabled` is on.
+    // SHA-256 of the pinned RPC server lucidd manages, for capacity offers.
+    let mut managed_rpc_sha256: Option<String> = None;
     let managed_shard_rpc = if let Some(bridge_port) = cli.shard_rpc_bridge_port {
         let shard_rpc_handler = lucidd::shard_worker::make_opt_in_inbound_shard_rpc_handler(
             policy.clone(),
@@ -1946,6 +1954,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cluster_enabled = node_cfg.cluster_enabled,
                     "armed auto-managed ggml-rpc-server: it runs on 127.0.0.1 only while cluster_enabled is on"
                 );
+                managed_rpc_sha256 = Some(config.binary.sha256().to_string());
                 Some(lucidd::shard_worker::ManagedShardRpcProvider::start(
                     discovery.clone(),
                     policy.clone(),
@@ -2106,6 +2115,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
             *probe_cache.write().await = Some(result);
         });
+    }
+
+    // Helper side of slice quorums: nodes that serve shard-rpc tunnels answer
+    // enrolled coordinators' capacity-offer requests point-to-point. Nodes
+    // that cannot serve tunnels install no responder, so requests to them
+    // are dropped unread.
+    let offer_serving: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
+        match (cli.shard_rpc_bridge_port, managed_shard_rpc.as_ref()) {
+            // The operator runs the RPC server behind the bridge port.
+            (Some(_), _) => Some(Arc::new(|| true)),
+            (None, Some(provider)) => {
+                let serving = provider.serving_watch();
+                Some(Arc::new(move || serving.borrow().is_some()))
+            }
+            (None, None) => None,
+        };
+    if let Some(serving) = offer_serving {
+        let probe = cached_probe.clone();
+        let source = lucidd::shard_worker::CapacityOfferSource {
+            capacity: Arc::new(move || {
+                let probe = probe.try_read().ok()?;
+                let hardware = &probe.as_ref()?.hardware;
+                Some(lucidd::cluster::offer::HelperCapacity {
+                    backend: hardware.gpu_backend.clone(),
+                    safe_working_set_bytes: hardware.recommended_max_model_bytes,
+                })
+            }),
+            serving,
+            rpc_runtime_sha256: managed_rpc_sha256.clone(),
+        };
+        discovery.set_capacity_offer_handler(Some(
+            lucidd::shard_worker::make_capacity_offer_handler(
+                node_identity.clone(),
+                policy.clone(),
+                node_config_store.clone(),
+                source,
+            ),
+        ))?;
     }
 
     let (verified_model_dir, artifact_store) = match content_storage {

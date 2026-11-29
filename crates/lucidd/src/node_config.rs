@@ -17,6 +17,7 @@
 //!   credential directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/phase`)
 //!   before adding any model search folder.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -29,6 +30,31 @@ pub const NODE_CONFIG_SCHEMA: u32 = 1;
 const MAX_MODEL_DIRS: usize = 16;
 const MAX_APPROVED_MODELS: usize = 256;
 const MAX_BOOTSTRAP_PEERS: usize = 8;
+/// Per-model slice-count overrides kept in `node.toml`.
+pub const MAX_CLUSTER_SLICE_OVERRIDES: usize = 64;
+/// Inclusive bounds on a per-model slice count (at most 16 RPC devices).
+pub const MIN_CLUSTER_SLICES: u32 = 2;
+pub const MAX_CLUSTER_SLICES: u32 = 16;
+/// Upper bound on an operator's helper memory budget (1 TiB); offers above
+/// it are refused by every coordinator anyway.
+pub const MAX_CLUSTER_HELPER_BUDGET_BYTES: u64 = 1 << 40;
+/// Smallest helper budget worth offering: one slice plus reserves.
+pub const MIN_CLUSTER_HELPER_BUDGET_BYTES: u64 = 1 << 30;
+
+fn default_true() -> bool {
+    true
+}
+
+/// How a coordinator splits layers across its trusted-circle helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterSplitMode {
+    /// The operator's explicit `cluster_tensor_split`, used verbatim.
+    Manual(String),
+    /// Slice-quorum planning derives the split from helper offers.
+    Auto,
+    /// Neither: llama.cpp's own default placement.
+    Default,
+}
 
 /// A local model file explicitly approved by the user for serving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +104,21 @@ pub struct NodeConfig {
     pub cluster_rpc_peers: Vec<String>,
     /// Optional comma-separated GPU layer split ratios (`--tensor-split`, e.g.
     /// `10,10,80`) paired with `cluster_rpc_peers` (RPC peers first, then local).
+    /// When set it always wins over automatic slice planning (manual mode).
     pub cluster_tensor_split: Option<String>,
+    /// Helper side: the most memory (bytes) this node offers trusted-circle
+    /// coordinators for model slices. `None` offers the measured safe budget.
+    /// Never more than the hardware probe's safe working set.
+    #[serde(default)]
+    pub cluster_helper_budget_bytes: Option<u64>,
+    /// Coordinator side: per-model slice counts (`model CID hex → N`) that
+    /// replace the computed default.
+    #[serde(default)]
+    pub cluster_slice_overrides: BTreeMap<String, u32>,
+    /// Coordinator side: derive the layer split from helper capacity offers.
+    /// Ignored while a manual `cluster_tensor_split` is set.
+    #[serde(default = "default_true")]
+    pub cluster_auto_split: bool,
     /// Optional custom relay/bootstrap multiaddrs (empty = use default
     /// `bootstrap.phasebased.net` DNS TXT discovery).
     pub bootstrap_peers: Vec<String>,
@@ -100,7 +140,41 @@ impl Default for NodeConfig {
             cluster_enabled: false,
             cluster_rpc_peers: Vec::new(),
             cluster_tensor_split: None,
+            cluster_helper_budget_bytes: None,
+            cluster_slice_overrides: BTreeMap::new(),
+            cluster_auto_split: true,
             bootstrap_peers: Vec::new(),
+        }
+    }
+}
+
+impl NodeConfig {
+    /// The effective split mode. A manual split always wins, so an operator
+    /// who typed one never has it silently replaced; clearing it (or turning
+    /// automatic splitting on through [`Self::set_cluster_auto_split`])
+    /// hands control back to slice planning.
+    pub fn cluster_split_mode(&self) -> ClusterSplitMode {
+        match &self.cluster_tensor_split {
+            Some(split) => ClusterSplitMode::Manual(split.clone()),
+            None if self.cluster_auto_split => ClusterSplitMode::Auto,
+            None => ClusterSplitMode::Default,
+        }
+    }
+
+    /// Set or clear the manual split. Setting one turns automatic splitting
+    /// off, so the two never disagree.
+    pub fn set_cluster_tensor_split(&mut self, split: Option<String>) {
+        if split.is_some() {
+            self.cluster_auto_split = false;
+        }
+        self.cluster_tensor_split = split;
+    }
+
+    /// Toggle automatic splitting. Turning it on drops a manual split.
+    pub fn set_cluster_auto_split(&mut self, enabled: bool) {
+        self.cluster_auto_split = enabled;
+        if enabled {
+            self.cluster_tensor_split = None;
         }
     }
 }
@@ -305,6 +379,26 @@ fn validate_node_config(cfg: &NodeConfig) -> Result<()> {
         cfg.cluster_tensor_split.as_deref(),
     )
     .map_err(|err| anyhow::anyhow!("{err}"))?;
+    if let Some(budget) = cfg.cluster_helper_budget_bytes {
+        if !(MIN_CLUSTER_HELPER_BUDGET_BYTES..=MAX_CLUSTER_HELPER_BUDGET_BYTES).contains(&budget) {
+            bail!(
+                "cluster_helper_budget_bytes must be within {MIN_CLUSTER_HELPER_BUDGET_BYTES}..={MAX_CLUSTER_HELPER_BUDGET_BYTES}"
+            );
+        }
+    }
+    if cfg.cluster_slice_overrides.len() > MAX_CLUSTER_SLICE_OVERRIDES {
+        bail!("at most {MAX_CLUSTER_SLICE_OVERRIDES} cluster_slice_overrides may be configured");
+    }
+    for (cid, slices) in &cfg.cluster_slice_overrides {
+        if cid.len() != 64 || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("cluster_slice_overrides keys must be 64-character hex model CIDs");
+        }
+        if !(MIN_CLUSTER_SLICES..=MAX_CLUSTER_SLICES).contains(slices) {
+            bail!(
+                "cluster_slice_overrides values must be within {MIN_CLUSTER_SLICES}..={MAX_CLUSTER_SLICES}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -398,6 +492,96 @@ mod tests {
         });
         assert!(err.is_err());
         assert!(reloaded.snapshot().llama_server_sha256.is_none());
+    }
+
+    #[test]
+    fn legacy_node_toml_loads_with_cluster_quorum_defaults() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("node.toml");
+        // A v0.2.0-era file: none of the slice-quorum keys exist.
+        fs::write(
+            &cfg_path,
+            "schema = 1\ncluster_enabled = true\ncluster_rpc_peers = []\n",
+        )
+        .unwrap();
+        let cfg = NodeConfigStore::load_or_default(Some(cfg_path))
+            .unwrap()
+            .snapshot();
+        assert!(cfg.cluster_enabled);
+        assert_eq!(cfg.cluster_helper_budget_bytes, None);
+        assert!(cfg.cluster_slice_overrides.is_empty());
+        assert!(cfg.cluster_auto_split, "automatic splitting defaults on");
+        assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Auto);
+    }
+
+    #[test]
+    fn quorum_settings_round_trip_and_are_validated() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(cfg_path.clone())).unwrap();
+        let cid = "ab".repeat(32);
+        store
+            .update(|cfg| {
+                cfg.cluster_helper_budget_bytes = Some(12 << 30);
+                cfg.cluster_slice_overrides.insert(cid.clone(), 10);
+                Ok(())
+            })
+            .unwrap();
+        let reloaded = NodeConfigStore::load_or_default(Some(cfg_path))
+            .unwrap()
+            .snapshot();
+        assert_eq!(reloaded.cluster_helper_budget_bytes, Some(12 << 30));
+        assert_eq!(reloaded.cluster_slice_overrides.get(&cid), Some(&10));
+
+        for bad in [0, (1 << 30) - 1, (1 << 40) + 1] {
+            assert!(store
+                .update(|cfg| {
+                    cfg.cluster_helper_budget_bytes = Some(bad);
+                    Ok(())
+                })
+                .is_err());
+        }
+        for (key, value) in [
+            ("not-a-cid".to_string(), 4),
+            (cid.clone(), 1),
+            (cid.clone(), 17),
+        ] {
+            assert!(store
+                .update(|cfg| {
+                    cfg.cluster_slice_overrides.insert(key, value);
+                    Ok(())
+                })
+                .is_err());
+        }
+        assert_eq!(
+            store.snapshot().cluster_slice_overrides.get(&cid),
+            Some(&10)
+        );
+    }
+
+    #[test]
+    fn a_manual_split_wins_and_toggling_auto_split_is_clean() {
+        let mut cfg = NodeConfig::default();
+        assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Auto);
+        cfg.set_cluster_tensor_split(Some("30,70".to_string()));
+        assert!(!cfg.cluster_auto_split);
+        assert_eq!(
+            cfg.cluster_split_mode(),
+            ClusterSplitMode::Manual("30,70".to_string())
+        );
+        // A hand-edited file with both set still honours the manual split.
+        cfg.cluster_auto_split = true;
+        assert_eq!(
+            cfg.cluster_split_mode(),
+            ClusterSplitMode::Manual("30,70".to_string())
+        );
+        cfg.set_cluster_auto_split(true);
+        assert_eq!(cfg.cluster_tensor_split, None);
+        assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Auto);
+        cfg.set_cluster_auto_split(false);
+        assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Default);
+        cfg.set_cluster_tensor_split(None);
+        assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Default);
     }
 
     #[test]

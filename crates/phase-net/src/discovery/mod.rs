@@ -52,17 +52,42 @@ use tracing::{debug, info, warn};
 
 use crate::peer::PeerCapabilities;
 use crate::protocol::{
-    BlobStreamFrame, BlobStreamFrameKind, BlobStreamRequest, BlobStreamValidator, JobOffer,
+    BlobStreamFrame, BlobStreamFrameKind, BlobStreamRequest, BlobStreamValidator,
+    CapacityOfferRequestFrame, CapacityOfferResponseFrame, CapacityOfferResponseKind, JobOffer,
     JobRelayRequest, JobRelayResponse, JobRelayStreamControl, JobRelayStreamControlKind,
     JobRelayStreamFrame, JobRelayStreamFrameKind, JobRelayStreamOpen, JobRelayStreamValidator,
     JobResponse, RejectionReason, ShardRpcDecision, ShardRpcDecisionKind, ShardRpcOpen,
     ShardStageRequest, ShardStageResponse, ShardStageResponseKind, BLOB_STREAM_MAX_CHUNK_BYTES,
-    BLOB_STREAM_MAX_METADATA_BYTES, BLOB_STREAM_PROTOCOL, JOB_RELAY_STREAM_DEFAULT_IDLE_TIMEOUT_MS,
-    JOB_RELAY_STREAM_MAX_EVENT_BYTES, JOB_RELAY_STREAM_MAX_OPEN_BYTES, JOB_RELAY_STREAM_PROTOCOL,
-    JOB_RELAY_STREAM_SCHEMA_VERSION, SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL,
-    SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES,
-    SHARD_STAGE_PROTOCOL, SHARD_STAGE_SCHEMA_VERSION,
+    BLOB_STREAM_MAX_METADATA_BYTES, BLOB_STREAM_PROTOCOL, CAPACITY_OFFER_MAX_FRAME_BYTES,
+    CAPACITY_OFFER_MAX_PAYLOAD_BYTES, CAPACITY_OFFER_MAX_REQUEST_BYTES, CAPACITY_OFFER_PROTOCOL,
+    JOB_RELAY_STREAM_DEFAULT_IDLE_TIMEOUT_MS, JOB_RELAY_STREAM_MAX_EVENT_BYTES,
+    JOB_RELAY_STREAM_MAX_OPEN_BYTES, JOB_RELAY_STREAM_PROTOCOL, JOB_RELAY_STREAM_SCHEMA_VERSION,
+    SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL, SHARD_STAGE_MAX_PAYLOAD_BYTES,
+    SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES, SHARD_STAGE_PROTOCOL,
+    SHARD_STAGE_SCHEMA_VERSION,
 };
+
+/// Concurrent inbound capacity-offer exchanges, across all peers and per peer.
+const MAX_INBOUND_CAPACITY_OFFERS: usize = 16;
+const MAX_INBOUND_CAPACITY_OFFERS_PER_PEER: usize = 4;
+/// Concurrent outbound capacity-offer requests from this node.
+pub const MAX_OUTBOUND_CAPACITY_OFFERS: usize = 4;
+/// One served offer per peer per interval; faster requests are refused
+/// without reaching the workload handler.
+pub const CAPACITY_OFFER_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Rate-limit entries kept before stale ones are pruned.
+const MAX_CAPACITY_OFFER_RATE_ENTRIES: usize = 1024;
+const CAPACITY_OFFER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPACITY_OFFER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on the workload handler producing (and signing) one offer.
+#[cfg(not(test))]
+const CAPACITY_OFFER_HANDLER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CAPACITY_OFFER_HANDLER_TIMEOUT: Duration = Duration::from_millis(500);
+/// Whole-exchange bound on the requesting side.
+const CAPACITY_OFFER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Encoded request frame bound: the payload plus its small envelope.
+const CAPACITY_OFFER_REQUEST_WIRE_MAX_BYTES: usize = CAPACITY_OFFER_MAX_REQUEST_BYTES + 32;
 
 /// Wire protocol identifier for the JobOffer request/response exchange.
 const JOB_OFFER_PROTOCOL: &str = "/phase/job-offer/1.0.0";
@@ -253,6 +278,115 @@ impl std::fmt::Debug for ShardRpcHandler {
         f.debug_struct("ShardRpcHandler")
             .field("peer_filter", &self.peer_filter.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+type CapacityOfferRespond = Arc<
+    dyn Fn(PeerId, Vec<u8>) -> Pin<Box<dyn Future<Output = CapacityOfferReply> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a [`CapacityOfferHandler`] answers for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapacityOfferReply {
+    /// An opaque (workload-signed) offer, at most
+    /// [`CAPACITY_OFFER_MAX_PAYLOAD_BYTES`].
+    Offer(Vec<u8>),
+    /// A bounded, human-readable refusal.
+    Refused(String),
+}
+
+/// Workload-neutral responder for [`CAPACITY_OFFER_PROTOCOL`].
+///
+/// `phase-net` supplies the authenticated libp2p `PeerId` and the opaque
+/// request bytes; the workload layer decides what (if anything) to offer.
+/// An optional synchronous peer filter runs before any byte is read, so
+/// peers the workload would never answer are dropped without learning
+/// anything. Exchanges are point-to-point only: nothing is published.
+#[derive(Clone)]
+pub struct CapacityOfferHandler {
+    respond_fn: CapacityOfferRespond,
+    peer_filter: Option<ShardRpcPeerFilter>,
+}
+
+impl CapacityOfferHandler {
+    pub fn new<F, Fut>(respond: F) -> Self
+    where
+        F: Fn(PeerId, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = CapacityOfferReply> + Send + 'static,
+    {
+        Self {
+            respond_fn: Arc::new(move |peer, request| Box::pin(respond(peer, request))),
+            peer_filter: None,
+        }
+    }
+
+    /// Drop inbound requests from peers for which `filter` returns `false`
+    /// before reading anything from them.
+    pub fn with_peer_filter(
+        mut self,
+        filter: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.peer_filter = Some(Arc::new(filter));
+        self
+    }
+
+    /// The synchronous pre-filter: `false` means requests from `peer` are
+    /// dropped before anything is read.
+    pub fn accepts_peer(&self, peer: &PeerId) -> bool {
+        self.peer_filter.as_ref().is_none_or(|filter| filter(peer))
+    }
+
+    /// Run the workload responder.
+    pub async fn respond(&self, peer: PeerId, request: Vec<u8>) -> CapacityOfferReply {
+        (self.respond_fn)(peer, request).await
+    }
+}
+
+impl std::fmt::Debug for CapacityOfferHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapacityOfferHandler")
+            .field("peer_filter", &self.peer_filter.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per-peer minimum interval between served capacity offers.
+struct CapacityOfferRateLimiter {
+    interval: Duration,
+    last_served: StdMutex<HashMap<PeerId, tokio::time::Instant>>,
+}
+
+impl CapacityOfferRateLimiter {
+    fn new(interval: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            interval,
+            last_served: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    /// `true` (and the peer's clock restarts) when `peer` has not been served
+    /// within the interval.
+    fn allow(&self, peer: PeerId) -> bool {
+        let now = tokio::time::Instant::now();
+        let Ok(mut last_served) = self.last_served.lock() else {
+            return false;
+        };
+        if last_served.len() >= MAX_CAPACITY_OFFER_RATE_ENTRIES {
+            last_served.retain(|_, at| now.duration_since(*at) < self.interval);
+            if last_served.len() >= MAX_CAPACITY_OFFER_RATE_ENTRIES {
+                return false;
+            }
+        }
+        match last_served.get(&peer) {
+            Some(at) if now.duration_since(*at) < self.interval => false,
+            _ => {
+                last_served.insert(peer, now);
+                true
+            }
+        }
     }
 }
 
@@ -1107,6 +1241,8 @@ pub struct Discovery {
     /// the same effect.
     shard_rpc_generation: tokio::sync::watch::Sender<u64>,
     outbound_shard_rpc_sessions: Arc<Semaphore>,
+    capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>>,
+    outbound_capacity_offers: Arc<Semaphore>,
     #[cfg(test)]
     shard_rpc_sessions: Arc<InboundStreamAdmission>,
     /// Background driver task. `run()` takes this to await shutdown; if the
@@ -1315,6 +1451,20 @@ impl Discovery {
         let incoming_shard_rpc_streams = job_relay_stream_control
             .accept(StreamProtocol::new(SHARD_RPC_PROTOCOL))
             .context("register shard rpc protocol")?;
+        let incoming_capacity_offer_streams = job_relay_stream_control
+            .accept(StreamProtocol::new(CAPACITY_OFFER_PROTOCOL))
+            .context("register capacity offer protocol")?;
+        let capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>> =
+            Arc::new(RwLock::new(None));
+        tokio::spawn(run_incoming_capacity_offer_streams(
+            incoming_capacity_offer_streams,
+            capacity_offer_handler.clone(),
+            InboundStreamAdmission::new(
+                MAX_INBOUND_CAPACITY_OFFERS,
+                MAX_INBOUND_CAPACITY_OFFERS_PER_PEER,
+            ),
+            CapacityOfferRateLimiter::new(CAPACITY_OFFER_MIN_INTERVAL),
+        ));
         let job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>> =
             Arc::new(RwLock::new(None));
         let blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>> =
@@ -1440,6 +1590,8 @@ impl Discovery {
             shard_rpc_handler,
             shard_rpc_generation,
             outbound_shard_rpc_sessions: Arc::new(Semaphore::new(MAX_OUTBOUND_SHARD_RPC_SESSIONS)),
+            capacity_offer_handler,
+            outbound_capacity_offers: Arc::new(Semaphore::new(MAX_OUTBOUND_CAPACITY_OFFERS)),
             #[cfg(test)]
             shard_rpc_sessions,
             driver: Some(driver),
@@ -2032,6 +2184,70 @@ impl Discovery {
                 Err(anyhow!("shard rpc tunnel rejected by {peer}: {reason}"))
             }
         }
+    }
+
+    /// Ask `peer` for a capacity offer over [`CAPACITY_OFFER_PROTOCOL`].
+    ///
+    /// `request` is the workload's opaque request (at most
+    /// [`CAPACITY_OFFER_MAX_REQUEST_BYTES`]); the reply is the peer's opaque
+    /// offer or its bounded refusal. The exchange is point-to-point over the
+    /// authenticated connection and is never published. At most
+    /// [`MAX_OUTBOUND_CAPACITY_OFFERS`] requests run at once.
+    pub async fn request_capacity_offer(
+        &self,
+        peer: PeerId,
+        request: Vec<u8>,
+    ) -> Result<CapacityOfferReply> {
+        let frame = CapacityOfferRequestFrame::new(request);
+        frame.validate().map_err(anyhow::Error::new)?;
+        let _permit = self
+            .outbound_capacity_offers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("outbound capacity offer request limit reached"))?;
+        let deadline = tokio::time::Instant::now() + CAPACITY_OFFER_REQUEST_TIMEOUT;
+
+        let mut control = self.job_relay_stream_control.clone();
+        let mut stream = tokio::time::timeout_at(
+            deadline,
+            control.open_stream(peer, StreamProtocol::new(CAPACITY_OFFER_PROTOCOL)),
+        )
+        .await
+        .map_err(|_| anyhow!("capacity offer negotiation timed out"))?
+        .map_err(|error| anyhow!("open capacity offer stream to {peer}: {error}"))?;
+        drop(control);
+
+        tokio::time::timeout_at(
+            deadline,
+            write_postcard_frame(&mut stream, &frame, CAPACITY_OFFER_REQUEST_WIRE_MAX_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("capacity offer request write timed out"))?
+        .context("write capacity offer request")?;
+        let response: CapacityOfferResponseFrame = tokio::time::timeout_at(
+            deadline,
+            read_postcard_frame(&mut stream, CAPACITY_OFFER_MAX_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("capacity offer response timed out"))?
+        .context("read capacity offer response")?;
+        response.validate().map_err(anyhow::Error::new)?;
+        let _ = tokio::time::timeout(SHARD_RPC_TEARDOWN_TIMEOUT, stream.close()).await;
+        Ok(match response.kind {
+            CapacityOfferResponseKind::Offer { payload } => CapacityOfferReply::Offer(payload),
+            CapacityOfferResponseKind::Refused { reason } => CapacityOfferReply::Refused(reason),
+        })
+    }
+
+    /// Install or clear the inbound capacity-offer responder. With no
+    /// handler, inbound requests are dropped before anything is read.
+    pub fn set_capacity_offer_handler(&self, handler: Option<CapacityOfferHandler>) -> Result<()> {
+        let mut slot = self
+            .capacity_offer_handler
+            .write()
+            .map_err(|_| anyhow!("capacity offer handler lock poisoned"))?;
+        *slot = handler;
+        Ok(())
     }
 
     /// Install or clear the inbound shard-rpc admission callback. With no
@@ -2762,6 +2978,85 @@ async fn run_incoming_shard_rpc_streams(
             }
         });
     }
+}
+
+async fn run_incoming_capacity_offer_streams(
+    mut incoming: libp2p_stream::IncomingStreams,
+    handler_slot: Arc<RwLock<Option<CapacityOfferHandler>>>,
+    admission: Arc<InboundStreamAdmission>,
+    rate_limiter: Arc<CapacityOfferRateLimiter>,
+) {
+    while let Some((peer, stream)) = incoming.next().await {
+        let handler = handler_slot
+            .read()
+            .ok()
+            .and_then(|handler| handler.as_ref().filter(|h| h.accepts_peer(&peer)).cloned());
+        let Some(handler) = handler else {
+            // No responder, or a peer the workload would never answer: drop
+            // before reading anything (indistinguishable to the peer).
+            debug!(peer = %peer, "dropping inbound capacity offer stream");
+            drop(stream);
+            continue;
+        };
+        let Some(permit) = admission.try_acquire(peer) else {
+            warn!(peer = %peer, "dropping inbound capacity offer stream at concurrency limit");
+            drop(stream);
+            continue;
+        };
+        let rate_limiter = rate_limiter.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) =
+                serve_incoming_capacity_offer_stream(peer, stream, handler, rate_limiter).await
+            {
+                debug!(peer = %peer, error = %error, "capacity offer inbound stream failed");
+            }
+        });
+    }
+}
+
+async fn serve_incoming_capacity_offer_stream(
+    peer: PeerId,
+    mut stream: libp2p::swarm::Stream,
+    handler: CapacityOfferHandler,
+    rate_limiter: Arc<CapacityOfferRateLimiter>,
+) -> Result<()> {
+    let request: CapacityOfferRequestFrame = tokio::time::timeout(
+        CAPACITY_OFFER_READ_TIMEOUT,
+        read_postcard_frame(&mut stream, CAPACITY_OFFER_REQUEST_WIRE_MAX_BYTES),
+    )
+    .await
+    .map_err(|_| anyhow!("capacity offer request timed out"))?
+    .context("read capacity offer request")?;
+    let response = if let Err(error) = request.validate() {
+        CapacityOfferResponseFrame::refused(format!("invalid capacity offer request: {error}"))
+    } else if !rate_limiter.allow(peer) {
+        CapacityOfferResponseFrame::refused("capacity offer requested too often")
+    } else {
+        match tokio::time::timeout(
+            CAPACITY_OFFER_HANDLER_TIMEOUT,
+            handler.respond(peer, request.payload),
+        )
+        .await
+        {
+            Ok(CapacityOfferReply::Offer(payload))
+                if !payload.is_empty() && payload.len() <= CAPACITY_OFFER_MAX_PAYLOAD_BYTES =>
+            {
+                CapacityOfferResponseFrame::offer(payload)
+            }
+            Ok(CapacityOfferReply::Offer(_)) => {
+                CapacityOfferResponseFrame::refused("capacity offer exceeds its size limit")
+            }
+            Ok(CapacityOfferReply::Refused(reason)) => CapacityOfferResponseFrame::refused(reason),
+            Err(_) => CapacityOfferResponseFrame::refused("capacity offer timed out"),
+        }
+    };
+    tokio::time::timeout(CAPACITY_OFFER_WRITE_TIMEOUT, async {
+        write_postcard_frame(&mut stream, &response, CAPACITY_OFFER_MAX_FRAME_BYTES).await?;
+        stream.close().await.context("close capacity offer stream")
+    })
+    .await
+    .map_err(|_| anyhow!("capacity offer response write timed out"))?
 }
 
 async fn reject_shard_rpc_open(

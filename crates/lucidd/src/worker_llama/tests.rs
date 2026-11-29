@@ -848,6 +848,7 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
         false,
         &[],
         None,
+        false,
     )
     .expect("command builds");
 
@@ -872,6 +873,40 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
     );
     assert!(joined.contains("--host 127.0.0.1"), "{joined}");
     assert!(!joined.contains("--rpc"), "{joined}");
+    assert!(
+        !joined.contains("--cache-type"),
+        "the KV cache stays f16 unless q8 is requested: {joined}"
+    );
+}
+
+#[test]
+fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
+    let key = LlamaApiKey::generate().expect("key");
+    let cmd = llama_server_command(
+        Path::new("/opt/llama/llama-server"),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        0,
+        131_072,
+        &[],
+        false,
+        &[],
+        None,
+        true,
+    )
+    .expect("command builds");
+    let joined = command_args(&cmd).join(" ");
+    assert!(
+        joined.contains("--cache-type-k q8_0 --cache-type-v q8_0"),
+        "{joined}"
+    );
+    // The KV-cache isolation flags are unaffected.
+    assert!(
+        joined.contains("--no-cache-prompt --cache-ram 0 --cache-reuse 0"),
+        "{joined}"
+    );
+    assert!(!LlamaCppConfig::default().kv_cache_q8);
 }
 
 #[test]
@@ -889,6 +924,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
         false,
         &rpc,
         Some("30,70"),
+        false,
     )
     .expect("command builds");
     let joined = command_args(&cmd).join(" ");
@@ -915,6 +951,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
             false,
             &servers,
             split,
+            false,
         )
         .is_err());
     }

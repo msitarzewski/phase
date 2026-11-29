@@ -34,9 +34,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use phase_identity::NodeIdentity;
 use phase_net::{
-    Discovery, PeerId, ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint,
-    ShardStageHandler, ShardStageRequest, ShardStageResponse, ShardStageResponseKind,
-    SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS, SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_SCHEMA_VERSION,
+    CapacityOfferHandler, CapacityOfferReply, Discovery, PeerId, ShardRpcAdmission,
+    ShardRpcHandler, ShardRpcLocalEndpoint, ShardStageHandler, ShardStageRequest,
+    ShardStageResponse, ShardStageResponseKind, SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS,
+    SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command};
@@ -511,6 +512,91 @@ pub fn make_opt_in_inbound_shard_rpc_handler(
     Ok(handler.with_peer_filter(move |peer| is_enrolled_shard_rpc_peer(&filter_policy, peer)))
 }
 
+/// Live inputs the capacity-offer responder reads on every request.
+#[derive(Clone)]
+pub struct CapacityOfferSource {
+    /// The helper's measured backend and safe working set; `None` until the
+    /// hardware probe has run, in which case the helper refuses to guess.
+    pub capacity: Arc<dyn Fn() -> Option<crate::cluster::offer::HelperCapacity> + Send + Sync>,
+    /// Whether this node's RPC server is up right now.
+    pub serving: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// SHA-256 of the pinned RPC server binary lucidd manages, if any.
+    pub rpc_runtime_sha256: Option<String>,
+}
+
+impl std::fmt::Debug for CapacityOfferSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapacityOfferSource")
+            .field("rpc_runtime_sha256", &self.rpc_runtime_sha256)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build the helper's `/phase/capacity-offer/1.0.0` responder.
+///
+/// Strangers are dropped by the same enrolled-peer pre-filter as shard-rpc
+/// tunnels, before anything is read. An enrolled coordinator is refused with
+/// the same reasons as a tunnel would be while cluster mode is off or the
+/// node is paused, and while the hardware has not been measured. Otherwise
+/// it gets a freshly signed offer that echoes its nonce, is addressed to it,
+/// and expires within 60 s. The offer carries no PeerIds other than the two
+/// parties and is never published.
+pub fn make_capacity_offer_handler(
+    identity: NodeIdentity,
+    policy: Arc<PolicyEngine>,
+    node_config: Arc<NodeConfigStore>,
+    source: CapacityOfferSource,
+) -> CapacityOfferHandler {
+    use crate::cluster::offer::{build_capacity_offer, CapacityOfferRequest, OfferContext};
+
+    let filter_policy = policy.clone();
+    CapacityOfferHandler::new(move |caller: PeerId, request: Vec<u8>| {
+        let identity = identity.clone();
+        let policy = policy.clone();
+        let node_config = node_config.clone();
+        let source = source.clone();
+        async move {
+            let request = match CapacityOfferRequest::decode(&request) {
+                Ok(request) => request,
+                Err(error) => {
+                    return CapacityOfferReply::Refused(format!(
+                        "invalid capacity offer request: {error}"
+                    ))
+                }
+            };
+            if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
+                return CapacityOfferReply::Refused(reason.to_string());
+            }
+            let Some(capacity) = (source.capacity)() else {
+                return CapacityOfferReply::Refused(
+                    "helper capacity has not been measured yet".to_string(),
+                );
+            };
+            let offer = build_capacity_offer(
+                &identity,
+                OfferContext {
+                    coordinator: caller,
+                    request: &request,
+                    capacity: &capacity,
+                    operator_budget: node_config.snapshot().cluster_helper_budget_bytes,
+                    serving: (source.serving)(),
+                    rpc_runtime_sha256: source.rpc_runtime_sha256.clone(),
+                    now_ms: unix_time_ms(),
+                },
+            )
+            .and_then(|signed| signed.encode());
+            match offer {
+                Ok(bytes) => CapacityOfferReply::Offer(bytes),
+                Err(error) => {
+                    tracing::warn!(peer = %caller, %error, "could not build a capacity offer");
+                    CapacityOfferReply::Refused("helper could not sign a capacity offer".into())
+                }
+            }
+        }
+    })
+    .with_peer_filter(move |peer| is_enrolled_shard_rpc_peer(&filter_policy, peer))
+}
+
 /// Uniform refusal for any caller that is not an enrolled member.
 const SHARD_RPC_NOT_ENROLLED: &str = "caller peer is not an enrolled trusted-circle member";
 
@@ -951,6 +1037,12 @@ impl ManagedShardRpcProvider {
         *self.serving.borrow()
     }
 
+    /// A live view of [`Self::serving_port`] that outlives borrows of the
+    /// provider (for the capacity-offer responder).
+    pub fn serving_watch(&self) -> tokio::sync::watch::Receiver<Option<u16>> {
+        self.serving.clone()
+    }
+
     /// Withdraw the shard-rpc handler, kill and reap the server, and wait
     /// (bounded) for the manager to finish.
     pub async fn shutdown(mut self) {
@@ -1214,6 +1306,11 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     cmd.arg("-H").arg("127.0.0.1");
     cmd.arg("-p").arg(port.to_string());
     cmd.arg("-c");
+    // No memory cap flag: the pinned b12651 `ggml-rpc-server` accepts only
+    // `-t`, `-d`, `-H`, `-p` and `-c` (it has no `-m/--mem`), and an
+    // unknown flag would stop it from starting. The helper's budget is
+    // signed into its capacity offer instead, and coordinators plan within
+    // it.
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
@@ -2936,5 +3033,212 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             );
             managed.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_offer_tests {
+    use super::shard_rpc_test_support::*;
+    use super::*;
+    use crate::cluster::offer::{verify_capacity_offer, CapacityOfferRequest, HelperCapacity};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn measured() -> HelperCapacity {
+        HelperCapacity {
+            backend: "metal".to_string(),
+            safe_working_set_bytes: 21 << 30,
+        }
+    }
+
+    fn source(capacity: Option<HelperCapacity>, serving: Arc<AtomicBool>) -> CapacityOfferSource {
+        CapacityOfferSource {
+            capacity: Arc::new(move || capacity.clone()),
+            serving: Arc::new(move || serving.load(Ordering::SeqCst)),
+            rpc_runtime_sha256: Some("cd".repeat(32)),
+        }
+    }
+
+    async fn ask(
+        handler: &CapacityOfferHandler,
+        caller: PeerId,
+        request: &CapacityOfferRequest,
+    ) -> CapacityOfferReply {
+        handler.respond(caller, request.encode().unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn only_enrolled_active_helpers_answer_and_their_offer_verifies() {
+        let helper = NodeIdentity::generate();
+        let coordinator = NodeIdentity::generate();
+        let stranger = NodeIdentity::generate();
+        let policy = policy_enrolling(&[&coordinator]);
+        let node_config = cluster_config(false);
+        let serving = Arc::new(AtomicBool::new(true));
+        let handler = make_capacity_offer_handler(
+            helper.clone(),
+            policy.clone(),
+            node_config.clone(),
+            source(Some(measured()), serving.clone()),
+        );
+        let request = CapacityOfferRequest::with_nonce([3; 32]);
+
+        // Strangers are dropped before phase-net reads anything.
+        assert!(handler.accepts_peer(&peer_id_of(&coordinator)));
+        assert!(!handler.accepts_peer(&peer_id_of(&stranger)));
+        assert!(!handler.accepts_peer(&PeerId::random()));
+        assert_eq!(
+            ask(&handler, peer_id_of(&stranger), &request).await,
+            CapacityOfferReply::Refused(SHARD_RPC_NOT_ENROLLED.to_string())
+        );
+
+        // Cluster mode off, then paused: refused like a tunnel would be.
+        let CapacityOfferReply::Refused(reason) =
+            ask(&handler, peer_id_of(&coordinator), &request).await
+        else {
+            panic!("cluster mode is off");
+        };
+        assert!(reason.contains("cluster mode is disabled"), "{reason}");
+        set_cluster(&node_config, true);
+        policy.set_manual_pause(true).await;
+        assert_eq!(
+            ask(&handler, peer_id_of(&coordinator), &request).await,
+            CapacityOfferReply::Refused("node is manually paused".to_string())
+        );
+        policy.set_manual_pause(false).await;
+
+        // Active: a signed offer addressed to this coordinator for this nonce.
+        node_config
+            .update(|config| {
+                config.cluster_helper_budget_bytes = Some(8 << 30);
+                Ok(())
+            })
+            .unwrap();
+        let CapacityOfferReply::Offer(bytes) =
+            ask(&handler, peer_id_of(&coordinator), &request).await
+        else {
+            panic!("an enrolled, active helper answers");
+        };
+        let verified = verify_capacity_offer(
+            &bytes,
+            &peer_id_of(&helper),
+            &peer_id_of(&coordinator),
+            &request,
+            unix_time_ms(),
+        )
+        .expect("the helper's own offer verifies");
+        assert_eq!(verified.usable_bytes(), 8 << 30, "the operator budget wins");
+        assert_eq!(verified.offer().backend, "metal");
+        assert!(verified.offer().serving);
+        assert_eq!(verified.offer().rpc_runtime_sha256, Some("cd".repeat(32)));
+        // The offer names only the two parties.
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains(&peer_id_of(&stranger).to_string()));
+
+        // Without an operator budget the measured safe working set (less
+        // headroom) is offered; `serving` follows the RPC server.
+        node_config
+            .update(|config| {
+                config.cluster_helper_budget_bytes = None;
+                Ok(())
+            })
+            .unwrap();
+        serving.store(false, Ordering::SeqCst);
+        let CapacityOfferReply::Offer(bytes) =
+            ask(&handler, peer_id_of(&coordinator), &request).await
+        else {
+            panic!("offer");
+        };
+        let verified = verify_capacity_offer(
+            &bytes,
+            &peer_id_of(&helper),
+            &peer_id_of(&coordinator),
+            &request,
+            unix_time_ms(),
+        )
+        .unwrap();
+        assert_eq!(verified.usable_bytes(), 20 << 30);
+        assert!(!verified.offer().serving);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_coordinator_gets_a_verifiable_offer_over_real_noise_peers_and_strangers_do_not() {
+        let _gate = two_node_gate().await;
+        let helper = NodeIdentity::generate();
+        let coordinator = NodeIdentity::generate();
+        let stranger = NodeIdentity::generate();
+        let helper_net = discovery_for(&helper);
+        let coordinator_net = discovery_for(&coordinator);
+        let stranger_net = discovery_for(&stranger);
+        connect(&coordinator_net, &helper_net).await;
+        connect(&stranger_net, &helper_net).await;
+        helper_net
+            .set_capacity_offer_handler(Some(make_capacity_offer_handler(
+                helper.clone(),
+                policy_enrolling(&[&coordinator]),
+                cluster_config(true),
+                source(Some(measured()), Arc::new(AtomicBool::new(true))),
+            )))
+            .unwrap();
+
+        let request = CapacityOfferRequest::random().unwrap();
+        let reply = coordinator_net
+            .request_capacity_offer(*helper_net.local_peer_id(), request.encode().unwrap())
+            .await
+            .expect("offer exchange");
+        let CapacityOfferReply::Offer(bytes) = reply else {
+            panic!("expected an offer, got {reply:?}");
+        };
+        let verified = verify_capacity_offer(
+            &bytes,
+            helper_net.local_peer_id(),
+            coordinator_net.local_peer_id(),
+            &request,
+            unix_time_ms(),
+        )
+        .expect("offer verifies against the answering PeerId");
+        assert_eq!(verified.usable_bytes(), 20 << 30);
+
+        // A peer that is not enrolled is dropped before anything is read.
+        assert!(stranger_net
+            .request_capacity_offer(
+                *helper_net.local_peer_id(),
+                CapacityOfferRequest::random().unwrap().encode().unwrap(),
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn unmeasured_helpers_and_malformed_requests_are_refused() {
+        let helper = NodeIdentity::generate();
+        let coordinator = NodeIdentity::generate();
+        let handler = make_capacity_offer_handler(
+            helper,
+            policy_enrolling(&[&coordinator]),
+            cluster_config(true),
+            source(None, Arc::new(AtomicBool::new(true))),
+        );
+        assert_eq!(
+            ask(
+                &handler,
+                peer_id_of(&coordinator),
+                &CapacityOfferRequest::with_nonce([1; 32])
+            )
+            .await,
+            CapacityOfferReply::Refused("helper capacity has not been measured yet".to_string())
+        );
+        let CapacityOfferReply::Refused(reason) = handler
+            .respond(
+                peer_id_of(&coordinator),
+                br#"{"schema_version":9,"nonce_hex":"x"}"#.to_vec(),
+            )
+            .await
+        else {
+            panic!("malformed request");
+        };
+        assert!(
+            reason.starts_with("invalid capacity offer request"),
+            "{reason}"
+        );
     }
 }

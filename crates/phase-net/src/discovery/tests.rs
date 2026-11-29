@@ -2314,3 +2314,204 @@ async fn wildcard_node_keeps_only_first_hand_lan_routes_in_wan_kademlia() {
     })
     .await;
 }
+
+// --- Point-to-point capacity offers ---------------------------------------
+
+/// Every `(authenticated caller, request)` a test responder saw.
+type SeenCapacityOfferRequests = Arc<StdMutex<Vec<(PeerId, Vec<u8>)>>>;
+
+/// A responder that records every authenticated caller and request, and
+/// answers with `reply(request)`.
+fn recording_capacity_offer_handler(
+    reply: impl Fn(&[u8]) -> CapacityOfferReply + Send + Sync + 'static,
+) -> (CapacityOfferHandler, SeenCapacityOfferRequests) {
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let reply = Arc::new(reply);
+    let handler = CapacityOfferHandler::new(move |peer, request: Vec<u8>| {
+        let recorded = recorded.clone();
+        let reply = reply.clone();
+        async move {
+            let answer = reply(&request);
+            recorded.lock().unwrap().push((peer, request));
+            answer
+        }
+    });
+    (handler, seen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capacity_offer_round_trips_point_to_point_with_the_authenticated_peer() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let (handler, seen) =
+        recording_capacity_offer_handler(|request| CapacityOfferReply::Offer(request.repeat(2)));
+    server.set_capacity_offer_handler(Some(handler)).unwrap();
+
+    let reply = requester
+        .request_capacity_offer(*server.local_peer_id(), b"nonce-1".to_vec())
+        .await
+        .expect("offer exchange");
+    assert_eq!(reply, CapacityOfferReply::Offer(b"nonce-1nonce-1".to_vec()));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [(*requester.local_peer_id(), b"nonce-1".to_vec())],
+        "the responder sees the Noise-authenticated PeerId and the exact request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capacity_offers_are_dropped_before_reading_for_unaccepted_peers() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let server_peer = *server.local_peer_id();
+
+    // No responder installed: the stream is dropped unread.
+    assert!(requester
+        .request_capacity_offer(server_peer, b"hello".to_vec())
+        .await
+        .is_err());
+
+    let (handler, seen) =
+        recording_capacity_offer_handler(|_| CapacityOfferReply::Offer(b"secret".to_vec()));
+    server
+        .set_capacity_offer_handler(Some(handler.with_peer_filter(|_| false)))
+        .unwrap();
+    let error = requester
+        .request_capacity_offer(server_peer, b"hello".to_vec())
+        .await
+        .expect_err("a filtered peer gets no answer");
+    assert!(!error.to_string().contains("secret"));
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the responder never runs for a filtered peer"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capacity_offer_sizes_are_bounded_in_both_directions() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let server_peer = *server.local_peer_id();
+
+    // An oversized request never leaves the requester.
+    let error = requester
+        .request_capacity_offer(server_peer, vec![7; CAPACITY_OFFER_MAX_REQUEST_BYTES + 1])
+        .await
+        .expect_err("oversized request");
+    assert!(error.to_string().contains("request size"), "{error}");
+    assert!(requester
+        .request_capacity_offer(server_peer, Vec::new())
+        .await
+        .is_err());
+
+    // An oversized offer is replaced by a refusal on the serving side.
+    let (handler, seen) = recording_capacity_offer_handler(|_| {
+        CapacityOfferReply::Offer(vec![1; CAPACITY_OFFER_MAX_PAYLOAD_BYTES + 1])
+    });
+    server.set_capacity_offer_handler(Some(handler)).unwrap();
+    let reply = requester
+        .request_capacity_offer(server_peer, b"x".to_vec())
+        .await
+        .expect("refusal frame");
+    assert_eq!(
+        reply,
+        CapacityOfferReply::Refused("capacity offer exceeds its size limit".to_string())
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_capacity_offer_responder_times_out_into_a_refusal() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    server
+        .set_capacity_offer_handler(Some(CapacityOfferHandler::new(|_, _| async {
+            std::future::pending::<CapacityOfferReply>().await
+        })))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let reply = requester
+        .request_capacity_offer(*server.local_peer_id(), b"x".to_vec())
+        .await
+        .expect("refusal frame");
+    assert_eq!(
+        reply,
+        CapacityOfferReply::Refused("capacity offer timed out".to_string())
+    );
+    assert!(started.elapsed() < CAPACITY_OFFER_REQUEST_TIMEOUT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capacity_offers_are_rate_limited_per_peer() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let (handler, seen) =
+        recording_capacity_offer_handler(|_| CapacityOfferReply::Offer(b"ok".to_vec()));
+    server.set_capacity_offer_handler(Some(handler)).unwrap();
+    let server_peer = *server.local_peer_id();
+
+    assert_eq!(
+        requester
+            .request_capacity_offer(server_peer, b"first".to_vec())
+            .await
+            .unwrap(),
+        CapacityOfferReply::Offer(b"ok".to_vec())
+    );
+    assert_eq!(
+        requester
+            .request_capacity_offer(server_peer, b"second".to_vec())
+            .await
+            .unwrap(),
+        CapacityOfferReply::Refused("capacity offer requested too often".to_string())
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a rate-limited request never reaches the responder"
+    );
+}
+
+#[test]
+fn capacity_offer_rate_limiter_is_per_peer_and_bounded() {
+    let limiter = CapacityOfferRateLimiter::new(Duration::from_secs(60));
+    let first = PeerId::random();
+    assert!(limiter.allow(first));
+    assert!(!limiter.allow(first));
+    assert!(
+        limiter.allow(PeerId::random()),
+        "other peers are unaffected"
+    );
+    // The table never grows past its bound with live entries.
+    for _ in 0..MAX_CAPACITY_OFFER_RATE_ENTRIES {
+        limiter.allow(PeerId::random());
+    }
+    assert!(limiter.last_served.lock().unwrap().len() <= MAX_CAPACITY_OFFER_RATE_ENTRIES);
+}
+
+#[test]
+fn capacity_offer_frames_validate_schema_and_bounds() {
+    use crate::protocol::{
+        CapacityOfferError, CapacityOfferRequestFrame, CapacityOfferResponseFrame,
+        CAPACITY_OFFER_MAX_REASON_BYTES, CAPACITY_OFFER_SCHEMA_VERSION,
+    };
+    assert!(CapacityOfferRequestFrame::new(b"n".to_vec())
+        .validate()
+        .is_ok());
+    let mut future = CapacityOfferRequestFrame::new(b"n".to_vec());
+    future.schema_version = CAPACITY_OFFER_SCHEMA_VERSION + 1;
+    assert!(matches!(
+        future.validate(),
+        Err(CapacityOfferError::UnsupportedSchema { .. })
+    ));
+    assert!(CapacityOfferResponseFrame::offer(Vec::new())
+        .validate()
+        .is_err());
+    let long = CapacityOfferResponseFrame::refused("é".repeat(CAPACITY_OFFER_MAX_REASON_BYTES));
+    assert!(
+        long.validate().is_ok(),
+        "reasons are clamped on a char boundary"
+    );
+    assert!(CapacityOfferResponseFrame::refused("").validate().is_ok());
+}
