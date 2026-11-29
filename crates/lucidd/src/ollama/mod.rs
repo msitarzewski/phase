@@ -897,11 +897,24 @@ fn parse_local_only(headers: &HeaderMap) -> bool {
 
 /// Build a 503 response carrying the human-readable refusal reason.
 fn refused_response(reason: &str) -> Response {
-    (
+    let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
         format!("router refused: {reason}"),
     )
-        .into_response()
+        .into_response();
+    if is_quorum_refusal(reason) {
+        // The model comes back as soon as its helpers do.
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static(BUSY_RETRY_AFTER_SECS),
+        );
+    }
+    response
+}
+
+/// A refusal because a model's trusted-circle slices are not all online.
+pub(crate) fn is_quorum_refusal(reason: &str) -> bool {
+    reason.starts_with(crate::cluster::quorum::QUORUM_REFUSAL_PREFIX)
 }
 
 async fn route_job(
@@ -1053,6 +1066,10 @@ fn build_router(
             post(handle_create_invitation).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/lucid/cluster", get(handle_control_cluster))
+        .route(
+            "/api/lucid/cluster/rebalance",
+            post(handle_control_cluster_rebalance).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/lucid/cluster/plan",
             post(handle_control_cluster_plan).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -1569,6 +1586,17 @@ async fn handle_control_telemetry(
     let (helper_pcts, local_slice_pct) =
         compute_slice_percentages(node_cfg.cluster_tensor_split.as_deref(), helper_count);
 
+    let resident_models: Vec<String> = match monitor.resident_models.as_ref() {
+        Some(provider) => provider().await.into_iter().map(|m| m.name).collect(),
+        None => Vec::new(),
+    };
+    // Slice counts and the quorum of the loaded (or first) sliced model.
+    // Labels and counts only: never PeerIds or addresses.
+    let quorum = state
+        .router
+        .cluster_quorum()
+        .and_then(|quorum| quorum.telemetry(&resident_models));
+
     let helpers: Vec<serde_json::Value> = traffic_rows
         .into_iter()
         .enumerate()
@@ -1577,21 +1605,23 @@ async fn handle_control_telemetry(
                 .get(&row.peer_id)
                 .cloned()
                 .unwrap_or_else(|| "offline".to_string());
-            serde_json::json!({
+            let mut helper = serde_json::json!({
                 "label": format!("Helper {}", idx + 1),
                 "slice_pct": helper_pcts.get(idx).copied().flatten(),
                 "path": path,
                 "active_tunnels": row.active_tunnels,
                 "tx_bytes": row.tx_bytes,
                 "rx_bytes": row.rx_bytes,
-            })
+            });
+            if let Some(slices) = quorum
+                .as_ref()
+                .and_then(|quorum| quorum.slices_for(&row.peer_id))
+            {
+                helper["slices"] = serde_json::json!(slices);
+            }
+            helper
         })
         .collect();
-
-    let resident_models: Vec<String> = match monitor.resident_models.as_ref() {
-        Some(provider) => provider().await.into_iter().map(|m| m.name).collect(),
-        None => Vec::new(),
-    };
 
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1611,6 +1641,12 @@ async fn handle_control_telemetry(
                 "tensor_split": node_cfg.cluster_tensor_split,
                 "local_backend": local_backend,
                 "local_slice_pct": local_slice_pct,
+                "local_slices": quorum.as_ref().map(|quorum| quorum.local_slices),
+                "quorum": quorum.as_ref().map(|quorum| serde_json::json!({
+                    "required": quorum.required,
+                    "online": quorum.online,
+                    "state": quorum.state,
+                })),
                 "resident_models": resident_models,
                 "helpers": helpers,
             }
@@ -2102,6 +2138,25 @@ struct SettingsUpdateRequest {
     cluster_rpc_peers: Option<Vec<String>>,
     #[serde(default)]
     cluster_tensor_split: Option<Option<String>>,
+    /// Helper memory budget: omitted leaves it, `null` or `0` returns to the
+    /// measured safe budget, a number sets it (validated by `node.toml`).
+    #[serde(default, deserialize_with = "present_or_null")]
+    cluster_helper_budget_bytes: Option<Option<u64>>,
+    #[serde(default)]
+    cluster_auto_split: Option<bool>,
+    /// Replaces every per-model slice-count override (`model CID → N`).
+    #[serde(default)]
+    cluster_slice_overrides: Option<std::collections::BTreeMap<String, u32>>,
+}
+
+/// `Some(None)` for an explicit `null`, `Some(Some(v))` for a value; a
+/// missing field stays `None` through `#[serde(default)]`.
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 async fn handle_control_settings(
@@ -2148,9 +2203,24 @@ async fn handle_control_settings(
             cfg.cluster_rpc_peers = cleaned;
         }
         if let Some(split_opt) = req.cluster_tensor_split.clone() {
-            cfg.cluster_tensor_split = split_opt
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            // A manual split turns automatic slice planning off.
+            cfg.set_cluster_tensor_split(
+                split_opt
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+        if let Some(auto_split) = req.cluster_auto_split {
+            cfg.set_cluster_auto_split(auto_split);
+        }
+        if let Some(budget) = req.cluster_helper_budget_bytes {
+            cfg.cluster_helper_budget_bytes = budget.filter(|bytes| *bytes > 0);
+        }
+        if let Some(overrides) = req.cluster_slice_overrides.clone() {
+            cfg.cluster_slice_overrides = overrides
+                .into_iter()
+                .map(|(cid, slices)| (cid.trim().to_ascii_lowercase(), slices))
+                .collect();
         }
         Ok(())
     }) {
@@ -2162,8 +2232,11 @@ async fn handle_control_settings(
             );
         }
     };
+    // The helper budget and slice overrides apply live; switching between
+    // manual and automatic splitting changes how the worker starts.
     let rpc_config_changed = node_cfg.cluster_rpc_peers != prev_cfg.cluster_rpc_peers
         || node_cfg.cluster_tensor_split != prev_cfg.cluster_tensor_split
+        || node_cfg.cluster_auto_split != prev_cfg.cluster_auto_split
         || (node_cfg.cluster_enabled != prev_cfg.cluster_enabled
             && !node_cfg.cluster_rpc_peers.is_empty());
 
@@ -2195,6 +2268,9 @@ async fn handle_control_settings(
             "cluster_enabled": node_cfg.cluster_enabled,
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
             "cluster_tensor_split": node_cfg.cluster_tensor_split,
+            "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
+            "cluster_auto_split": node_cfg.cluster_auto_split,
+            "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "restart_required": rpc_config_changed,
             "policy": {
                 "manual_pause": pol_cfg.manual_pause,
@@ -2218,6 +2294,30 @@ async fn handle_control_runtime(State(state): State<AppState>, headers: HeaderMa
         }),
     )
 }
+
+/// `POST /api/lucid/cluster/rebalance`: poll every helper now, repack every
+/// sliced model onto the best current plan, and return the cluster status.
+async fn handle_control_cluster_rebalance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let Some(quorum) = state.router.cluster_quorum().cloned() else {
+        return control_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "automatic slice planning is not active on this node"
+            }),
+        );
+    };
+    quorum.rebalance(CLUSTER_REBALANCE_WAIT).await;
+    handle_control_cluster(State(state), headers).await
+}
+
+/// Longest `POST /api/lucid/cluster/rebalance` waits for the replan.
+const CLUSTER_REBALANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
@@ -2271,6 +2371,14 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
             "cluster_enabled": node_cfg.cluster_enabled,
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
             "cluster_tensor_split": node_cfg.cluster_tensor_split,
+            "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
+            "cluster_auto_split": node_cfg.cluster_auto_split,
+            "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
+            "quorum": state
+                .router
+                .cluster_quorum()
+                .map(|quorum| quorum.snapshot())
+                .unwrap_or_default(),
             "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
             "shard_stage_bridge_configured": state.shard_stage_bridge_port.is_some(),
             "trust_tier": "trusted-circle",
@@ -2700,8 +2808,14 @@ async fn handle_create_invitation(
 }
 
 async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
-    let installed = state.registry.local_installed_async().await;
+    let mut installed = state.registry.local_installed_async().await;
     let mut loaded_only = state.registry.local_models_async().await;
+    // A sliced model is listed only while all of its slices are online, so
+    // clients never pick a model that would be refused.
+    if let Some(quorum) = state.router.cluster_quorum() {
+        installed.retain(|model| !quorum.hides(&model.model_cid.to_hex()));
+        loaded_only.retain(|caps| !quorum.hides(&caps.model_cid.to_hex()));
+    }
     loaded_only.retain(|caps| {
         !installed
             .iter()

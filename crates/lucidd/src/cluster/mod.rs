@@ -14,3 +14,4 @@
 //! required".
 
 pub mod offer;
+pub mod quorum;

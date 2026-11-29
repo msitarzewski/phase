@@ -94,6 +94,7 @@ use phase_protocol::{
 };
 use phase_receipt::ReceiptBuilder;
 
+use crate::cluster::quorum::{QuorumHandle, SpawnPlan};
 use crate::router::tools::ToolCallPolicy;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -251,6 +252,13 @@ pub struct LlamaCppConfig {
     /// default. Flash attention, which a quantized V cache needs, is on
     /// `auto` in the pinned llama-server.
     pub kv_cache_q8: bool,
+
+    /// Slice-quorum plans, when this coordinator splits models across
+    /// trusted-circle helpers automatically. Every generation load then uses
+    /// the model's active plan: only the plan's helpers are bound (in plan
+    /// order), the plan's split is passed, and a model whose quorum is not
+    /// ready is not loaded. A loaded instance whose plan changes is retired.
+    pub cluster_quorum: Option<QuorumHandle>,
 }
 
 /// Runtime gate for Tier-1 Trusted-Circle `ggml-rpc` layer offload. Layer
@@ -379,6 +387,7 @@ impl Default for LlamaCppConfig {
             tensor_split: None,
             rpc_cluster_gate: None,
             kv_cache_q8: false,
+            cluster_quorum: None,
         }
     }
 }
@@ -593,6 +602,48 @@ struct LoadedModel {
     /// What this instance is and whether its child is healthy right now;
     /// shared with the supervisor, which keeps it current.
     residency: Arc<Residency>,
+    /// Fingerprint of the slice plan this instance was spawned with, when
+    /// slice planning manages it.
+    plan_fingerprint: Option<[u8; 32]>,
+}
+
+/// Clears a model's "loading" quorum state however the load ends.
+struct QuorumLoadReport {
+    quorum: QuorumHandle,
+    model_cid: String,
+    fingerprint: [u8; 32],
+}
+
+impl Drop for QuorumLoadReport {
+    fn drop(&mut self) {
+        self.quorum.report_loaded(&self.model_cid, self.fingerprint);
+    }
+}
+
+/// Retire loaded instances whose slice plan is no longer the active one
+/// (a helper dropped, the model is repacked, or its quorum is lost), so the
+/// next request reloads with the current plan or is refused.
+fn retire_stale_slice_plans(inner: &Inner, quorum: &QuorumHandle) {
+    let stale: Vec<String> = inner
+        .loaded_models
+        .iter()
+        .filter(|entry| {
+            // Embedding instances are never split across helpers.
+            !entry.key().contains('\u{0}')
+                && entry.value().plan_fingerprint
+                    != match quorum.spawn_plan(entry.key()) {
+                        SpawnPlan::Ready(plan) => Some(plan.fingerprint()),
+                        SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => None,
+                    }
+        })
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in stale {
+        if let Some((_, model)) = inner.loaded_models.remove(&key) {
+            tracing::info!(model = %key, "retiring a model whose slice plan changed");
+            model.shutdown();
+        }
+    }
 }
 
 /// Residency record of one loaded `llama-server` instance: fixed facts about
@@ -821,6 +872,24 @@ impl LlamaCppWorker {
         resident_models_of(&self.inner)
     }
 
+    /// Follow slice-quorum plan changes: whenever the active plan of a
+    /// loaded model changes (or its quorum is lost), retire that instance.
+    /// Returns `None` without slice planning. The task holds the worker
+    /// weakly and ends with it.
+    pub fn watch_cluster_plans(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let quorum = self.inner.config.cluster_quorum.clone()?;
+        let inner = Arc::downgrade(&self.inner);
+        let mut updates = quorum.subscribe();
+        Some(tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                retire_stale_slice_plans(&inner, &quorum);
+            }
+        }))
+    }
+
     /// [`ResidentModels`] source for this worker that does not keep it alive.
     pub fn resident_models_handle(&self) -> ResidentModels {
         let inner = Arc::downgrade(&self.inner);
@@ -913,11 +982,32 @@ impl LlamaCppWorker {
         } else {
             model_id.to_string()
         };
+        // Slice planning manages generation loads; embedding instances are
+        // always local.
+        let spawn_plan = match (&self.inner.config.cluster_quorum, embeddings) {
+            (Some(quorum), false) => {
+                quorum.report_used(model_id);
+                quorum.spawn_plan(model_id)
+            }
+            _ => SpawnPlan::Unmanaged,
+        };
+        let wanted_plan = match &spawn_plan {
+            SpawnPlan::Ready(plan) => Some(plan.fingerprint()),
+            SpawnPlan::Unmanaged => None,
+            SpawnPlan::NotReady(reason) => {
+                // An instance of a plan that is no longer ready must not
+                // keep serving.
+                if let Some((_, stale)) = self.inner.loaded_models.remove(&load_key) {
+                    stale.shutdown();
+                }
+                return Err(WorkerError::Other(reason.clone()));
+            }
+        };
 
         // Fast path: warm hits avoid serializing behind an unrelated cold
         // model load (which can hold `load_gate` for up to `model_load_timeout`).
         if let Some(existing) = self.inner.loaded_models.get(&load_key) {
-            if !existing.is_failed() {
+            if !existing.is_failed() && existing.plan_fingerprint == wanted_plan {
                 return Ok(existing.clone());
             }
         }
@@ -930,13 +1020,17 @@ impl LlamaCppWorker {
         let _load_guard = self.inner.load_gate.lock().await;
 
         let stale = match self.inner.loaded_models.get(&load_key) {
-            Some(existing) if !existing.is_failed() => return Ok(existing.clone()),
+            Some(existing) if !existing.is_failed() && existing.plan_fingerprint == wanted_plan => {
+                return Ok(existing.clone())
+            }
+            // Dead, or spawned with a slice plan that is no longer active.
             Some(existing) => Some(existing.clone()),
             None => None,
         };
         if let Some(stale) = stale {
             // The previous instance was declared dead (crash budget spent,
-            // hang detected, or protocol violation). Make sure its child is
+            // hang detected, or protocol violation), or was spawned with a
+            // slice plan that is no longer active. Make sure its child is
             // killed and reaped and its port is back in the pool before the
             // replacement allocates one.
             self.inner.loaded_models.remove(&load_key);
@@ -979,16 +1073,73 @@ impl LlamaCppWorker {
         // Enrolled-peer offload: this spawn's own loopback proxies, owned (like
         // the port) by whoever owns the child, so a lost tunnel retires only
         // the model that used it.
-        let rpc_peer_proxies = match &self.inner.config.rpc_peer_offload {
-            Some(offload) => Some(offload.bind(self.rpc_gate()).await.map_err(|error| {
-                WorkerError::Other(format!("bind trusted-circle RPC peer proxies: {error}"))
-            })?),
-            None => None,
+        // A slice plan binds only its own helpers, in plan order, and needs
+        // every layer on a GPU device (full offload) for its split to hold.
+        let mut spawn_config = self.inner.config.clone();
+        let mut load_report = None;
+        let rpc_peer_proxies = match &spawn_plan {
+            SpawnPlan::Ready(plan) => {
+                spawn_config.tensor_split = plan.launch_tensor_split();
+                spawn_config.rpc_servers.clear();
+                if let Some(quorum) = &self.inner.config.cluster_quorum {
+                    quorum.report_loading(model_id, plan.fingerprint());
+                    load_report = Some(QuorumLoadReport {
+                        quorum: quorum.clone(),
+                        model_cid: model_id.to_string(),
+                        fingerprint: plan.fingerprint(),
+                    });
+                }
+                if plan.uses_helpers() {
+                    spawn_config.default_n_gpu_layers = i32::MAX;
+                    let offload = self.inner.config.rpc_peer_offload.as_ref().ok_or_else(|| {
+                        WorkerError::Other(
+                            "slice plan needs trusted-circle helpers, but none are configured"
+                                .to_string(),
+                        )
+                    })?;
+                    Some(
+                        offload
+                            .bind_subset(self.rpc_gate(), &plan.helpers)
+                            .await
+                            .map_err(|error| {
+                                WorkerError::Other(format!(
+                                    "bind trusted-circle RPC peer proxies: {error}"
+                                ))
+                            })?,
+                    )
+                } else {
+                    None
+                }
+            }
+            SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => {
+                match &self.inner.config.rpc_peer_offload {
+                    Some(offload) => {
+                        Some(offload.bind(self.rpc_gate()).await.map_err(|error| {
+                            WorkerError::Other(format!(
+                                "bind trusted-circle RPC peer proxies: {error}"
+                            ))
+                        })?)
+                    }
+                    None => None,
+                }
+            }
         };
-        let mut rpc_endpoints = self.inner.config.rpc_servers.clone();
+        let mut rpc_endpoints = spawn_config.rpc_servers.clone();
         if let Some(proxies) = &rpc_peer_proxies {
             rpc_endpoints.extend(proxies.rpc_endpoints());
         }
+        // Reports which helpers failed to attach so the quorum excludes them.
+        let report_attach_failure = |proxies: Option<&rpc_peers::RpcPeerProxySet>| {
+            if let (SpawnPlan::Ready(plan), Some(quorum), Some(proxies)) =
+                (&spawn_plan, &self.inner.config.cluster_quorum, proxies)
+            {
+                quorum.report_load_failed(
+                    model_id,
+                    plan.fingerprint(),
+                    &proxies.unattached_peers(),
+                );
+            }
+        };
         // Subscribe *before* spawning so even an immediate RPC dial refusal is
         // observed by `wait_for_health` and aborts startup before llama-server
         // shifts `--tensor-split` onto surviving helpers.
@@ -996,17 +1147,17 @@ impl LlamaCppWorker {
             .as_ref()
             .map(rpc_peers::RpcPeerProxySet::attach_failures);
         let mut child = llama_server_command(
-            &self.inner.config.server_binary_path,
+            &spawn_config.server_binary_path,
             &model_path,
             port,
             &api_key,
-            self.inner.config.default_n_gpu_layers,
-            self.inner.config.default_context_size,
-            &self.inner.config.extra_env,
+            spawn_config.default_n_gpu_layers,
+            spawn_config.default_context_size,
+            &spawn_config.extra_env,
             embeddings,
             &rpc_endpoints,
-            self.inner.config.tensor_split.as_deref(),
-            self.inner.config.kv_cache_q8,
+            spawn_config.tensor_split.as_deref(),
+            spawn_config.kv_cache_q8,
         )
         .and_then(spawn_llama_child)
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
@@ -1031,6 +1182,7 @@ impl LlamaCppWorker {
                         model = %model_id,
                         "trusted-circle RPC peer failed to attach during llama-server startup; aborting load early"
                     );
+                    report_attach_failure(rpc_peer_proxies.as_ref());
                     Err(rpc_peers_not_attached())
                 }
                 HealthWaitError::Failed(e) => Err(WorkerError::Other(format!(
@@ -1054,6 +1206,7 @@ impl LlamaCppWorker {
                 peers = ?unattached,
                 "llama-server passed /health without attaching every trusted-circle RPC peer; refusing the load"
             );
+            report_attach_failure(rpc_peer_proxies.as_ref());
             let _ = child.kill().await;
             return Err(rpc_peers_not_attached());
         }
@@ -1092,12 +1245,16 @@ impl LlamaCppWorker {
             kill: kill_rx,
             stopped: stopped_tx,
             client: self.inner.client.clone(),
-            config: self.inner.config.clone(),
+            config: spawn_config,
             model_path,
             embeddings,
             rpc_endpoints,
             rpc_peer_proxies,
             residency: residency.clone(),
+            quorum: match &spawn_plan {
+                SpawnPlan::Ready(_) => self.inner.config.cluster_quorum.clone(),
+                SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => None,
+            },
         };
 
         // The supervisor task owns the child and its port for the model's
@@ -1115,7 +1272,9 @@ impl LlamaCppWorker {
             stopped: stopped_rx,
             supervisor,
             residency,
+            plan_fingerprint: wanted_plan,
         });
+        drop(load_report);
         // `load_gate` makes this insert a single-flight commit. Keep the
         // replacement guard as defense in depth if the synchronization model
         // changes later.
@@ -1842,6 +2001,8 @@ struct SupervisorInput {
     rpc_peer_proxies: Option<rpc_peers::RpcPeerProxySet>,
     /// Kept current with what supervision observes about the child.
     residency: Arc<Residency>,
+    /// The slice quorum to tell when a helper tunnel of this plan is lost.
+    quorum: Option<QuorumHandle>,
 }
 
 /// Long-running task: watch the child, restart on crash up to 3 times in
@@ -1868,6 +2029,7 @@ async fn run_supervisor(input: SupervisorInput, initial_child: ManagedLlamaChild
         rpc_endpoints,
         rpc_peer_proxies,
         residency,
+        quorum,
     } = input;
     let port = port_guard.port();
     let mut slot = Some(initial_child);
@@ -1887,6 +2049,9 @@ async fn run_supervisor(input: SupervisorInput, initial_child: ManagedLlamaChild
         // cold-loads over fresh tunnels.
         () = rpc_tunnel_lost(&mut tunnel_losses) => {
             tracing::warn!(model = %model_id, port, "trusted-circle RPC tunnel lost; retiring model");
+            if let (Some(quorum), Some(proxies)) = (&quorum, rpc_peer_proxies.as_ref()) {
+                quorum.report_helpers_lost(&proxies.unattached_peers());
+            }
             true
         }
         () = supervise(

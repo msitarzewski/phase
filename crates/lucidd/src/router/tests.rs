@@ -1375,6 +1375,84 @@ async fn rpc_offload_worker_refuses_local_only_and_reports_trusted_circle_sharde
     );
 }
 
+#[tokio::test]
+async fn slice_quorum_routes_each_local_model_by_its_own_plan() {
+    use crate::cluster::quorum::test_support::cluster;
+    use crate::cluster::quorum::QUORUM_REFUSAL_PREFIX;
+
+    let caps = sample_caps("big-model", 0x51);
+    let cid = caps.model_cid.to_hex();
+    let router_for = |quorum: crate::cluster::quorum::QuorumHandle| {
+        let caps = caps.clone();
+        async move {
+            let identity = NodeIdentity::generate();
+            let registry = Arc::new(ModelRegistry::new(
+                identity.clone(),
+                Arc::new(MockDht::default()),
+            ));
+            registry.advertise_loaded(caps).await.unwrap();
+            Router::new(
+                Some(Arc::new(EchoWorker::new())),
+                registry,
+                Arc::new(PolicyEngine::new_for_tests(
+                    PolicyConfig::default(),
+                    PolicyState::default(),
+                )),
+                identity,
+                build_test_discovery(),
+            )
+            // The worker has helpers configured; each plan decides.
+            .with_local_rpc_offload(true)
+            .with_cluster_quorum(quorum)
+        }
+    };
+
+    // Not all slices online: refused (local-only too), with the reason the
+    // HTTP layer turns into 503 + Retry-After.
+    let sharded = cluster(&cid, 3, &[4, 4]);
+    let router = router_for(sharded.handle.clone()).await;
+    sharded.poll().await;
+    for local_only in [false, true] {
+        let decision = router.route("big-model", local_only).await;
+        let RouteVia::Refused { reason } = &decision.via else {
+            panic!("expected a quorum refusal, got {:?}", decision.via);
+        };
+        assert!(reason.starts_with(QUORUM_REFUSAL_PREFIX), "{reason}");
+        if !local_only {
+            assert!(reason.ends_with("slices online"), "{reason}");
+        }
+    }
+
+    // Quorum met with helpers: trusted-circle-sharded; local-only refused.
+    sharded.poll().await;
+    let decision = router.route("big-model", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::TrustedCircleSharded),
+        "{:?}",
+        decision.via
+    );
+    let local_only = router.route("big-model", true).await;
+    assert!(
+        matches!(&local_only.via, RouteVia::Refused { reason } if reason.contains("trusted-circle RPC")),
+        "{:?}",
+        local_only.via
+    );
+
+    // A model that fits on this device alone is plain local and satisfies
+    // local-only, even though the worker has helpers configured.
+    let alone = cluster(&cid, 64, &[]);
+    let router = router_for(alone.handle.clone()).await;
+    alone.poll().await;
+    for local_only in [false, true] {
+        let decision = router.route("big-model", local_only).await;
+        assert!(
+            matches!(decision.via, RouteVia::Local),
+            "{local_only}: {:?}",
+            decision.via
+        );
+    }
+}
+
 // --- SEC-05: receipt verify + bind -----------------------------------
 
 /// Derive the libp2p PeerId an identity's Ed25519 key maps to — the same

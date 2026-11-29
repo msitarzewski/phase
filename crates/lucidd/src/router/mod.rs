@@ -303,6 +303,9 @@ pub struct Router {
     /// Execution slots shared with the inbound relay handlers. `None` keeps
     /// direct, unqueued local dispatch (library embedders, unit tests).
     slot_queue: Option<Arc<SlotQueue>>,
+    /// Slice-quorum plans, when this coordinator splits models across
+    /// trusted-circle helpers automatically.
+    cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
 }
 
 struct InFlightPeerGuard {
@@ -371,7 +374,22 @@ impl Router {
             redundant_gate: Arc::new(Semaphore::new(1)),
             in_flight_by_peer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             slot_queue: None,
+            cluster_quorum: None,
         }
+    }
+
+    /// Route local models by their slice-quorum plan: a ready plan that uses
+    /// no helper is plain local (and satisfies local-only), one that uses
+    /// helpers is trusted-circle-sharded, and a model whose quorum is not
+    /// ready is refused with a `cluster quorum not met` reason.
+    pub fn with_cluster_quorum(mut self, quorum: crate::cluster::quorum::QuorumHandle) -> Self {
+        self.cluster_quorum = Some(quorum);
+        self
+    }
+
+    /// The slice-quorum plans, when attached.
+    pub fn cluster_quorum(&self) -> Option<&crate::cluster::quorum::QuorumHandle> {
+        self.cluster_quorum.as_ref()
     }
 
     /// Queue local dispatch on the execution slots shared with the inbound
@@ -477,18 +495,28 @@ impl Router {
             .map(|caps| caps.model_id.as_str())
             .or(normalized_alias.as_deref())
             .unwrap_or(model_id);
+        // With slice planning, whether layers leave this host is decided per
+        // model by its active plan rather than for the whole worker.
+        let quorum_route = match (&self.cluster_quorum, local_model) {
+            (Some(quorum), Some(caps)) if has_local_worker => {
+                quorum.route_quorum(&caps.model_cid.to_hex())
+            }
+            _ => crate::cluster::quorum::RouteQuorum::Unmanaged,
+        };
+        let model_uses_offload = match &quorum_route {
+            crate::cluster::quorum::RouteQuorum::Ready { uses_helpers } => *uses_helpers,
+            // No plan yet (it may still turn out local-only): refused below
+            // with the retryable quorum reason rather than as offloaded.
+            crate::cluster::quorum::RouteQuorum::NotReady { .. } => false,
+            crate::cluster::quorum::RouteQuorum::Unmanaged => self.local_worker_uses_rpc_offload,
+        };
 
         // 1. Local-only privacy posture wins over everything else.
         //    A local worker using Tier-1 RPC layer offload ships prompt-derived
         //    activations to trusted-circle peers, so it does not satisfy
         //    `X-Lucid-Local-Only`.
-        if local_only
-            && !(has_local_worker && local_has_model && !self.local_worker_uses_rpc_offload)
-        {
-            let reason = if has_local_worker
-                && local_has_model
-                && self.local_worker_uses_rpc_offload
-            {
+        if local_only && !(has_local_worker && local_has_model && !model_uses_offload) {
+            let reason = if has_local_worker && local_has_model && model_uses_offload {
                 format!(
                     "local-only requested but model '{model_id}' runs on trusted-circle RPC layer offload"
                 )
@@ -553,7 +581,19 @@ impl Router {
 
         // 3. Local has the model — fast path (labelled honestly if RPC-offloaded).
         if let Some(local_model) = local_model_for_job.filter(|_| has_local_worker) {
-            let (via, explanation) = if self.local_worker_uses_rpc_offload {
+            if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
+                return (
+                    RouteDecision {
+                        via: RouteVia::Refused { reason },
+                        model_id: model_id.to_string(),
+                        fallback_peers: Vec::new(),
+                        explanation: "the model's trusted-circle slices are not all online"
+                            .to_string(),
+                    },
+                    None,
+                );
+            }
+            let (via, explanation) = if model_uses_offload {
                 (
                     RouteVia::TrustedCircleSharded,
                     "local coordinator offloads layers to trusted-circle RPC peers; remote reputation was not consulted"

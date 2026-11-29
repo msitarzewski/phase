@@ -2756,3 +2756,250 @@ async fn long_tool_requests_bound_for_a_peer_are_a_clean_400() {
     assert_eq!(response.status, StatusCode::BAD_REQUEST);
     assert_eq!(response.json()["error"], REMOTE_INPUT_TOO_LARGE);
 }
+
+// ---------------------------------------------------------------------------
+// Slice quorum: hidden models, retryable refusals, cluster status, settings
+// ---------------------------------------------------------------------------
+
+async fn send_with_bearer(
+    app: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> CollectedResponse {
+    use tower::ServiceExt as _;
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    CollectedResponse {
+        status,
+        headers,
+        body,
+        trailers: None,
+    }
+}
+
+fn lists_tool_model(response: &CollectedResponse) -> bool {
+    String::from_utf8_lossy(&response.body).contains(TOOL_MODEL)
+}
+
+#[tokio::test]
+async fn a_model_waiting_for_its_slices_is_hidden_refused_with_retry_after_and_reported() {
+    use crate::cluster::quorum::test_support::{cluster, Cluster};
+
+    let cid = crate::registry::ModelCid([42; 32]).to_hex();
+    let cluster = cluster(&cid, 3, &[4, 4]);
+    let quorum = cluster.handle.clone();
+    let (app, temp) = test_app_with(
+        |identity| {
+            Some(Arc::new(crate::echo::EchoWorker {
+                token_delay: Duration::from_millis(0),
+                identity: identity.clone(),
+            }) as Arc<dyn phase_protocol::DynWorker>)
+        },
+        "llama.cpp",
+        None,
+        move |router| router.with_cluster_quorum(quorum),
+    )
+    .await;
+    let token_text = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let token = Some(token_text.as_str());
+    let chat = || {
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+        })
+    };
+
+    // Helpers seen once: not counted yet.
+    cluster.poll().await;
+    let required = cluster.layout.required_slices;
+    for path in ["/api/tags", "/v1/models"] {
+        let listed = send_with_bearer(&app, Method::GET, path, None, None).await;
+        assert_eq!(listed.status, StatusCode::OK);
+        assert!(!lists_tool_model(&listed), "{path} hides a waiting model");
+    }
+    let expected = format!("cluster quorum not met: 3/{required} slices online");
+    for path in ["/api/chat", "/v1/chat/completions"] {
+        let refused = post_json(&app, path, chat()).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(refused.headers[header::RETRY_AFTER], "5", "{path}");
+        let body = String::from_utf8_lossy(&refused.body);
+        assert!(body.contains(&expected), "{path}: {body}");
+    }
+
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/cluster", token, None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    let status = status.json();
+    assert_eq!(status["cluster_auto_split"], true);
+    assert!(status["cluster_helper_budget_bytes"].is_null());
+    let entry = &status["quorum"][0];
+    // The alias the engine's model source reports.
+    assert_eq!(entry["model"], "big-model");
+    assert_eq!(entry["model_cid"], cid);
+    assert_eq!(entry["state"], "waiting");
+    assert_eq!(entry["required_slices"], required);
+    assert_eq!(entry["online_slices"], 3);
+    assert_eq!(entry["local_slices"], 3);
+    assert_eq!(entry["helpers"].as_array().unwrap().len(), 2);
+    assert_eq!(entry["helpers"][1]["label"], "Helper 2");
+    assert_eq!(entry["helpers"][1]["status"], "stale");
+
+    let telemetry = get_with_bearer(&app, "/api/lucid/telemetry", &token_text)
+        .await
+        .json();
+    assert_eq!(
+        telemetry["cluster"]["quorum"],
+        serde_json::json!({"required": required, "online": 3, "state": "waiting"})
+    );
+    assert_eq!(telemetry["cluster"]["local_slices"], 3);
+    let serialized = telemetry.to_string();
+    for helper in &cluster.helpers {
+        assert!(!serialized.contains(&helper.to_string()), "no PeerIds");
+    }
+
+    // Second offer: every slice online, so the model is listed and served.
+    cluster.poll().await;
+    assert!(lists_tool_model(
+        &send_with_bearer(&app, Method::GET, "/api/tags", None, None).await
+    ));
+    let served = post_json(&app, "/api/chat", chat()).await;
+    assert_eq!(
+        served.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&served.body)
+    );
+    assert_eq!(
+        served.headers[HEADER_ROUTED_VIA], "trusted-circle-sharded",
+        "the plan uses helpers"
+    );
+
+    // Rebalance needs the control token and returns the cluster status.
+    let Cluster { engine, .. } = cluster;
+    let _engine = engine.spawn();
+    let path = "/api/lucid/cluster/rebalance";
+    let unauthorized = send_with_bearer(&app, Method::POST, path, None, None).await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+    let rebalanced = send_with_bearer(&app, Method::POST, path, token, None).await;
+    assert_eq!(rebalanced.status, StatusCode::OK);
+    assert_eq!(rebalanced.json()["quorum"][0]["state"], "ready");
+}
+
+#[tokio::test]
+async fn cluster_settings_round_trip_and_rebalance_needs_slice_planning() {
+    let (app, temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let token = Some(token.as_str());
+    let settings = |body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            send_with_bearer(&app, Method::POST, "/api/lucid/settings", token, Some(body)).await
+        }
+    };
+    let cid = "ab".repeat(32);
+
+    let set = settings(serde_json::json!({
+        "cluster_helper_budget_bytes": 8_u64 << 30,
+        "cluster_slice_overrides": {cid.clone(): 4},
+    }))
+    .await;
+    assert_eq!(
+        set.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&set.body)
+    );
+    let set = set.json();
+    assert_eq!(set["cluster_helper_budget_bytes"], 8_u64 << 30);
+    assert_eq!(set["cluster_slice_overrides"][&cid], 4);
+    assert_eq!(set["cluster_auto_split"], true);
+    assert_eq!(
+        set["restart_required"], false,
+        "budget and overrides apply live"
+    );
+
+    // Omitted leaves the budget; null and 0 both return to the measured one.
+    let unchanged = settings(serde_json::json!({"onboarding_completed": true}))
+        .await
+        .json();
+    assert_eq!(unchanged["cluster_helper_budget_bytes"], 8_u64 << 30);
+    for clear in [serde_json::Value::Null, serde_json::json!(0)] {
+        settings(serde_json::json!({"cluster_helper_budget_bytes": 8_u64 << 30})).await;
+        let cleared = settings(serde_json::json!({"cluster_helper_budget_bytes": clear}))
+            .await
+            .json();
+        assert!(
+            cleared["cluster_helper_budget_bytes"].is_null(),
+            "{cleared}"
+        );
+    }
+    for invalid in [
+        serde_json::json!({"cluster_helper_budget_bytes": 1024}),
+        serde_json::json!({"cluster_slice_overrides": {cid.clone(): 1}}),
+        serde_json::json!({"cluster_slice_overrides": {"not-a-cid": 4}}),
+    ] {
+        let refused = settings(invalid.clone()).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+
+    // A manual split turns automatic planning off; turning it back on
+    // clears the manual split. Both need a restart.
+    let manual = settings(serde_json::json!({
+        "cluster_rpc_peers": [phase_net::PeerId::random().to_string()],
+        "cluster_tensor_split": "30,70",
+    }))
+    .await;
+    assert_eq!(
+        manual.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&manual.body)
+    );
+    let manual = manual.json();
+    assert_eq!(manual["cluster_auto_split"], false);
+    assert_eq!(manual["restart_required"], true);
+    let auto = settings(serde_json::json!({"cluster_auto_split": true}))
+        .await
+        .json();
+    assert_eq!(auto["cluster_auto_split"], true);
+    assert!(auto["cluster_tensor_split"].is_null());
+
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/cluster", token, None)
+        .await
+        .json();
+    assert_eq!(status["quorum"], serde_json::json!([]));
+    assert_eq!(status["cluster_slice_overrides"][&cid], 4);
+
+    // Without slice planning there is nothing to rebalance.
+    let path = "/api/lucid/cluster/rebalance";
+    let conflict = send_with_bearer(&app, Method::POST, path, token, None).await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    // The endpoint takes no body; one sent is never read.
+    let with_body = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        token,
+        Some(serde_json::json!({"padding": "x".repeat(2048)})),
+    )
+    .await;
+    assert_eq!(with_body.status, StatusCode::CONFLICT);
+}

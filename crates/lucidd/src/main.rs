@@ -583,6 +583,22 @@ fn resolve_effective_rpc_offload(
     Ok((Vec::new(), None))
 }
 
+/// This node's measured backend and safe working set, read from the cached
+/// hardware probe; `None` until the probe has run. Feeds both the helper's
+/// capacity offers and the coordinator's own slice capacity.
+fn probed_capacity(
+    probe: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
+) -> Arc<dyn Fn() -> Option<lucidd::cluster::offer::HelperCapacity> + Send + Sync> {
+    Arc::new(move || {
+        let probe = probe.try_read().ok()?;
+        let hardware = &probe.as_ref()?.hardware;
+        Some(lucidd::cluster::offer::HelperCapacity {
+            backend: hardware.gpu_backend.clone(),
+            safe_working_set_bytes: hardware.recommended_max_model_bytes,
+        })
+    })
+}
+
 /// SEC-09: validate one TXT-derived bootstrap string. Returns `Some` only
 /// for a multiaddr that (a) starts with `/` (multiaddr shape) and (b)
 /// pins a `/p2p/<peer-id>` component. The PeerID pin is what makes a
@@ -1513,6 +1529,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Live residency of the local worker's models, for `/api/ps`. Echo and
     // consume-only nodes hold no model processes, so theirs stays empty.
     let mut resident_models = lucidd::worker_llama::ResidentModels::none();
+    // Automatic slice planning (Wave 4 slice quorums): shared by the worker,
+    // the router and the HTTP layer; driven by the engine started below.
+    let mut cluster_quorum: Option<lucidd::cluster::quorum::QuorumHandle> = None;
     let local_worker: Option<Arc<dyn DynWorker>> = if no_local_worker {
         tracing::info!(
             mode = ?effective_mode,
@@ -1766,6 +1785,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "trusted-circle RPC layer offload is configured but cluster_enabled = false: every llama-cpp job is refused until the trusted-circle opt-in is enabled in node.toml / settings"
                     );
                 }
+                // Slice planning manages this worker when cluster mode is on,
+                // no manual split is set, and no CLI offload flags override
+                // `node.toml`.
+                let startup_cfg = node_config_store.snapshot();
+                if startup_cfg.cluster_enabled
+                    && startup_cfg.cluster_split_mode()
+                        == lucidd::node_config::ClusterSplitMode::Auto
+                    && cli.llama_rpc_servers.is_empty()
+                    && cli.llama_rpc_peers.is_empty()
+                    && cli.llama_tensor_split.is_none()
+                {
+                    cluster_quorum = Some(lucidd::cluster::quorum::QuorumHandle::new(
+                        lucidd::cluster::quorum::QuorumSettings {
+                            local_peer: *discovery.local_peer_id(),
+                            helpers: llama_rpc_peers.clone(),
+                            ctx_size: cli.llama_ctx_size as u32,
+                            kv_cache_q8: cli.llama_kv_cache_q8,
+                        },
+                    ));
+                }
                 let config = LlamaCppConfig {
                     server_binary_path,
                     model_dir: verified_model_dir,
@@ -1777,6 +1816,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rpc_peer_offload,
                     tensor_split: effective_tensor_split.clone(),
                     kv_cache_q8: cli.llama_kv_cache_q8,
+                    cluster_quorum: cluster_quorum.clone(),
                     // Layer offload ships prompt-derived activations to RPC
                     // peers, so it follows the live `cluster_enabled` opt-in.
                     rpc_cluster_gate: Some(lucidd::worker_llama::RpcClusterGate::from_node_config(
@@ -1790,6 +1830,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // PeerId (a random key would fail that bind). See the echo arm.
                 let worker_identity = node_identity.clone();
                 let worker = Arc::new(LlamaCppWorker::new(worker_identity, config));
+                // Retire loaded models whose slice plan changes.
+                let _cluster_plan_watcher = worker.watch_cluster_plans();
                 resident_models = worker.resident_models_handle();
                 local_worker_uses_rpc_offload = worker.uses_rpc_layer_offload();
                 if local_worker_uses_rpc_offload {
@@ -2051,6 +2093,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
     .with_evidence_runtime(evidence)
     .with_redundant_verification(redundant_config);
+    let router = match &cluster_quorum {
+        Some(quorum) => router.with_cluster_quorum(quorum.clone()),
+        None => router,
+    };
     // The monitor reads aggregate queue counters through the router.
     let router = Arc::new(match slot_queue {
         Some(queue) => router.with_slot_queue(queue),
@@ -2132,16 +2178,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (None, None) => None,
         };
     if let Some(serving) = offer_serving {
-        let probe = cached_probe.clone();
         let source = lucidd::shard_worker::CapacityOfferSource {
-            capacity: Arc::new(move || {
-                let probe = probe.try_read().ok()?;
-                let hardware = &probe.as_ref()?.hardware;
-                Some(lucidd::cluster::offer::HelperCapacity {
-                    backend: hardware.gpu_backend.clone(),
-                    safe_working_set_bytes: hardware.recommended_max_model_bytes,
-                })
-            }),
+            capacity: probed_capacity(cached_probe.clone()),
             serving,
             rpc_runtime_sha256: managed_rpc_sha256.clone(),
         };
@@ -2153,6 +2191,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 source,
             ),
         ))?;
+    }
+
+    // Coordinator side of slice quorums: poll the helpers and plan every
+    // local model.
+    if let (Some(quorum), Some((verified_dir, _))) =
+        (cluster_quorum.clone(), content_storage.as_ref())
+    {
+        tracing::info!(
+            helpers = quorum.settings().helpers.len(),
+            "automatic trusted-circle slice planning is active"
+        );
+        lucidd::cluster::quorum::QuorumEngine::new(
+            quorum,
+            discovery.clone(),
+            Arc::new(lucidd::cluster::quorum::RegistryModels::new(
+                registry.clone(),
+                verified_dir.clone(),
+            )),
+            probed_capacity(cached_probe.clone()),
+            node_config_store.clone(),
+            managed_rpc_sha256.clone(),
+        )
+        .spawn();
     }
 
     let (verified_model_dir, artifact_store) = match content_storage {

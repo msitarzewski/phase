@@ -19,6 +19,7 @@ fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<
         stopped,
         supervisor,
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
+        plan_fingerprint: None,
     })
 }
 
@@ -1091,6 +1092,7 @@ async fn closing_rpc_gate_at_runtime_kills_resident_rpc_backed_children() {
             true,
             SystemTime::now(),
         )),
+        plan_fingerprint: None,
     });
     worker
         .inner
@@ -1128,6 +1130,7 @@ async fn shutdown_signals_supervisor_and_wait_stopped_observes_completion() {
         stopped,
         supervisor,
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
+        plan_fingerprint: None,
     };
     assert!(!model.wait_stopped(Duration::from_millis(50)).await);
     model.shutdown();
@@ -1183,6 +1186,7 @@ async fn supervisor_kills_reaps_and_releases_port_on_kill_signal() {
                 false,
                 SystemTime::now(),
             )),
+            quorum: None,
         },
         ManagedLlamaChild::unmanaged(child),
     ));
@@ -1253,6 +1257,7 @@ async fn dropping_the_loaded_model_handle_kills_the_supervised_child() {
                 false,
                 SystemTime::now(),
             )),
+            quorum: None,
         },
         ManagedLlamaChild::unmanaged(child),
     ));
@@ -2600,4 +2605,77 @@ async fn streamed_tool_call_deltas_count_as_progress() {
         JobEvent::Output(chunk) if chunk.kind == phase_protocol::OUTPUT_CHUNK_KIND_TOOL_CALL
     )));
     assert!(!*model.kill.borrow());
+}
+
+#[tokio::test]
+async fn slice_planned_loads_follow_the_active_plan_and_retire_stale_instances() {
+    use crate::cluster::quorum::test_support::cluster;
+    use crate::cluster::quorum::{SpawnPlan, QUORUM_REFUSAL_PREFIX};
+
+    let cid = "6262626262626262626262626262626262626262626262626262626262626262";
+    let cluster = cluster(cid, 3, &[4, 4]);
+    let model_dir = tempfile::tempdir().unwrap();
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            model_dir: model_dir.path().to_path_buf(),
+            cluster_quorum: Some(cluster.handle.clone()),
+            ..LlamaCppConfig::default()
+        },
+    );
+    let insert = |key: String, plan: Option<[u8; 32]>| {
+        let mut model = Arc::into_inner(test_loaded_model(1, tokio::spawn(async {}))).unwrap();
+        model.plan_fingerprint = plan;
+        worker.inner.loaded_models.insert(key, Arc::new(model));
+    };
+
+    // Quorum not met: a loaded instance of the model is retired and the
+    // load refused with the retryable quorum reason, before any spawn.
+    cluster.poll().await;
+    insert(cid.to_string(), Some([9; 32]));
+    let Err(WorkerError::Other(reason)) = worker.ensure_loaded(cid, false).await else {
+        panic!("a model without its quorum is not loaded");
+    };
+    assert!(reason.starts_with(QUORUM_REFUSAL_PREFIX), "{reason}");
+    assert!(!worker.inner.loaded_models.contains_key(cid));
+    // Embedding instances are never sliced: they take the ordinary path
+    // (here: no model file).
+    let Err(error) = worker.ensure_loaded(cid, true).await else {
+        panic!("no model file");
+    };
+    assert!(
+        !error.to_string().contains(QUORUM_REFUSAL_PREFIX),
+        "{error}"
+    );
+
+    // Quorum met: an instance of the active plan is reused; one of an older
+    // plan, or of a model that is not ready, is retired by the watcher.
+    cluster.poll().await;
+    let SpawnPlan::Ready(plan) = cluster.handle.spawn_plan(cid) else {
+        panic!("ready");
+    };
+    insert(cid.to_string(), Some(plan.fingerprint()));
+    assert_eq!(
+        worker
+            .ensure_loaded(cid, false)
+            .await
+            .unwrap()
+            .plan_fingerprint,
+        Some(plan.fingerprint())
+    );
+    let other = "7".repeat(64);
+    let embedding = format!("{cid}\u{0}emb");
+    insert(other.clone(), Some([9; 32]));
+    insert(embedding.clone(), None);
+    let _watcher = worker.watch_cluster_plans().expect("slice planning is on");
+    cluster.poll().await;
+    for _ in 0..200 {
+        if !worker.inner.loaded_models.contains_key(&other) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!worker.inner.loaded_models.contains_key(&other));
+    assert!(worker.inner.loaded_models.contains_key(cid));
+    assert!(worker.inner.loaded_models.contains_key(&embedding));
 }

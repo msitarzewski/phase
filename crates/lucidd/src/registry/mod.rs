@@ -1695,6 +1695,42 @@ impl ModelRegistry {
         Ok(())
     }
 
+    /// Pause or resume the network advertisement of a loaded model while
+    /// keeping it in the local loaded set, so this node still routes local
+    /// requests to it. Used by slice-quorum clusters: a model is offered to
+    /// the network only while all of its slices are online.
+    ///
+    /// Pausing stops the refresh task; the last published record lapses on
+    /// its own within [`ADVERTISEMENT_TTL`]. Resuming republishes at once.
+    /// Unknown CIDs are ignored.
+    pub async fn set_network_advertisement(
+        &self,
+        model_cid: &ModelCid,
+        advertised: bool,
+    ) -> Result<()> {
+        if advertised {
+            let running = self.refresh_tasks.lock().await.contains_key(model_cid);
+            if running {
+                return Ok(());
+            }
+            let caps = self.loaded.read().await.get(model_cid).cloned();
+            match caps {
+                Some(mut caps) => {
+                    // A long pause may have outlived the original validity.
+                    caps.advertised_at = unix_ms_now();
+                    caps.valid_until = caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
+                    self.advertise_loaded(caps).await
+                }
+                None => Ok(()),
+            }
+        } else {
+            if let Some(task) = self.refresh_tasks.lock().await.remove(model_cid) {
+                task.abort();
+            }
+            Ok(())
+        }
+    }
+
     /// Stop advertising `model_cid`. Cancels the refresh task and drops
     /// the entry from the loaded set.
     ///

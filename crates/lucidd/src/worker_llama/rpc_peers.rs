@@ -299,14 +299,52 @@ impl RpcPeerOffload {
     /// Bind one `127.0.0.1:0` proxy per peer, in order, for one spawned
     /// model. Each accepted connection is admitted only while `gate` is open.
     pub(crate) async fn bind(&self, gate: RpcClusterGate) -> std::io::Result<RpcPeerProxySet> {
+        let peers = self.peers.clone();
+        self.bind_peers(gate, &peers).await
+    }
+
+    /// [`Self::bind`] for exactly `peers`, in the given order: the helpers a
+    /// slice plan assigns at least one slice. Helpers left out get no proxy
+    /// and do not appear in `--rpc`. Every peer must be one of this
+    /// offload's configured peers, at most once.
+    pub(crate) async fn bind_subset(
+        &self,
+        gate: RpcClusterGate,
+        peers: &[PeerId],
+    ) -> std::io::Result<RpcPeerProxySet> {
+        if peers.is_empty() {
+            return Err(invalid_input(
+                "a slice plan with RPC helpers names at least one peer".to_string(),
+            ));
+        }
+        for (index, peer) in peers.iter().enumerate() {
+            if !self.peers.contains(peer) {
+                return Err(invalid_input(format!(
+                    "slice plan helper {peer} is not a configured RPC peer"
+                )));
+            }
+            if peers[..index].contains(peer) {
+                return Err(invalid_input(format!(
+                    "slice plan names RPC peer {peer} twice"
+                )));
+            }
+        }
+        self.bind_peers(gate, peers).await
+    }
+
+    async fn bind_peers(
+        &self,
+        gate: RpcClusterGate,
+        peers: &[PeerId],
+    ) -> std::io::Result<RpcPeerProxySet> {
         let (losses_tx, remote_losses) = watch::channel(0_u64);
         let losses_tx = Arc::new(losses_tx);
         let (attach_failures_tx, attach_failures) = watch::channel(0_u64);
         let attach_failures_tx = Arc::new(attach_failures_tx);
         let live = Arc::new(AtomicUsize::new(0));
         let spawn_generation = Arc::new(AtomicU64::new(0));
-        let mut proxies = Vec::with_capacity(self.peers.len());
-        for &peer in &self.peers {
+        let mut proxies = Vec::with_capacity(peers.len());
+        for &peer in peers {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let endpoint = listener.local_addr()?;
             let attached = Arc::new(std::sync::Mutex::new(Attachment::default()));
@@ -708,6 +746,10 @@ async fn serve_rpc_peer_connection(
         tracing::debug!(%peer, ?report, "trusted-circle RPC tunnel closed by llama-server");
     } else {
         tracing::warn!(%peer, ?report, "trusted-circle RPC tunnel ended outside llama-server's control");
+        // The tunnel no longer counts as attached by the time anyone woken
+        // by the loss asks which peers are unattached.
+        drop(attached);
+        drop(active_traffic);
         context
             .losses
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -982,6 +1024,40 @@ mod tests {
             };
             assert!(RpcPeerOffload::new(coordinator, vec![other], no_slots).is_err());
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slice_plan_binds_only_its_own_helpers_in_plan_order() {
+        let coordinator = discovery_for(&NodeIdentity::generate());
+        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let offload =
+            RpcPeerOffload::new(coordinator, vec![a, b, c], RpcPeerTunnelConfig::default())
+                .unwrap();
+        let (gate, _) = switch_gate(true);
+
+        let subset = offload.bind_subset(gate.clone(), &[c, a]).await.unwrap();
+        assert_eq!(subset.rpc_endpoints().len(), 2);
+        assert_eq!(
+            subset.unattached_peers(),
+            [c, a],
+            "one loopback endpoint per plan helper, in the plan's device order"
+        );
+        super::super::validate_loopback_rpc_servers(&subset.rpc_endpoints()).unwrap();
+
+        for (peers, needle) in [
+            (vec![], "at least one peer"),
+            (vec![a, PeerId::random()], "not a configured RPC peer"),
+            (vec![b, b], "twice"),
+        ] {
+            let error = offload
+                .bind_subset(gate.clone(), &peers)
+                .await
+                .err()
+                .expect("an invalid subset is refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(needle), "{error}");
+        }
+        assert_eq!(offload.bind(gate).await.unwrap().rpc_endpoints().len(), 3);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

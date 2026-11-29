@@ -452,6 +452,58 @@ fn assert_semantically_rejected(caps: ModelCapabilities, now_ms: u64, expected_e
 }
 
 #[tokio::test]
+async fn a_paused_advertisement_keeps_the_model_local_and_resumes_fresh() {
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(identity, transport.clone() as _);
+    let caps = sample_caps();
+    let cid = caps.model_cid;
+    registry.advertise_loaded(caps).await.unwrap();
+    let model_puts = || transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    assert_eq!(model_puts(), 1);
+
+    // Paused (twice: idempotent): no refresh, but still routed locally.
+    for _ in 0..2 {
+        registry
+            .set_network_advertisement(&cid, false)
+            .await
+            .unwrap();
+    }
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    assert!(registry
+        .local_models_async()
+        .await
+        .iter()
+        .any(|loaded| loaded.model_cid == cid));
+
+    // Resumed after a pause longer than the advertisement TTL: published
+    // again at once, with a fresh validity window; resuming twice is a no-op.
+    let stale = unix_ms_now() - 2 * ADVERTISEMENT_TTL.as_millis() as u64;
+    if let Some(loaded) = registry.loaded.write().await.get_mut(&cid) {
+        loaded.advertised_at = stale;
+        loaded.valid_until = stale + ADVERTISEMENT_TTL.as_millis() as u64;
+    }
+    for _ in 0..2 {
+        registry
+            .set_network_advertisement(&cid, true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(model_puts(), 2);
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+    let (_, value) = transport.last_put().unwrap();
+    let ad = SignedModelAdvertisement::decode(&value).unwrap();
+    assert!(ad.caps.valid_until > unix_ms_now());
+
+    // Unknown models are ignored.
+    registry
+        .set_network_advertisement(&ModelCid([9; 32]), true)
+        .await
+        .unwrap();
+    assert_eq!(model_puts(), 2);
+}
+
+#[tokio::test]
 async fn advertise_emits_exactly_one_put() {
     let identity = NodeIdentity::generate();
     let transport = Arc::new(MockTransport::default());

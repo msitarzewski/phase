@@ -332,6 +332,9 @@ pub(super) async fn handle_chat_completions(
         if uses_tools && crate::router::tools::is_tool_backend_refusal(reason) {
             return bad_request(TOOL_BACKEND_UNSUPPORTED);
         }
+        if is_quorum_refusal(reason) {
+            return busy_openai_error(&format!("router refused: {}", sanitize_for_log(reason)));
+        }
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!("router refused: {}", sanitize_for_log(reason)),
