@@ -424,10 +424,16 @@ jobs:
           LUCID_AZURE_SIGN_PROFILE: ${{ secrets.LUCID_AZURE_SIGN_PROFILE }}
         run: |
           $signScript = Join-Path $env:GITHUB_WORKSPACE "scripts\sign-windows-binary.ps1"
+          $release = "src-tauri\target\x86_64-pc-windows-msvc\release"
+          $inner = (Resolve-Path -LiteralPath "$release\lucid-desktop.exe").ProviderPath
           $configPath = Join-Path $env:RUNNER_TEMP "tauri-windows-bundling.json"
           $config = @{ build = @{ beforeBundleCommand = $null } }
           $bundleArgs = @("bundle", "--target", "x86_64-pc-windows-msvc", "--bundles", "nsis", "--config", $configPath)
           if ($env:SIGNING_MODE -eq "oidc") {
+            # `tauri bundle` only runs signCommand on the NSIS uninstaller and
+            # setup executable; sign the inner desktop binary first so the
+            # packaged app executable carries the same Authenticode signature.
+            & $signScript -Path @($inner)
             $config.bundle = @{ windows = @{ signCommand = @{
               cmd = "pwsh"
               args = @("-NoProfile", "-NonInteractive", "-File", $signScript, "-Path", "%1")
@@ -442,10 +448,8 @@ jobs:
           node ./node_modules/@tauri-apps/cli/tauri.js @bundleArgs
           if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS bundle failed ($LASTEXITCODE)" }
 
-          $release = "src-tauri\target\x86_64-pc-windows-msvc\release"
           $setups = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -File -Filter "*-setup.exe")
           if ($setups.Count -ne 1) { throw "Expected one NSIS setup executable, found $($setups.Count)" }
-          $inner = (Resolve-Path -LiteralPath "$release\lucid-desktop.exe").ProviderPath
           $setup = $setups[0].FullName
           if ($env:SIGNING_MODE -eq "oidc") {
             & $signScript -VerifyOnly -Path @($inner, $setup)
