@@ -14,7 +14,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["Michael Sitarzewski"]
 repository = "https://github.com/msitarzewski/phase"
 

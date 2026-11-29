@@ -367,8 +367,17 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err("This command is only permitted from the main LUCID window.".to_string())
+    }
+}
+
 #[tauri::command]
-async fn open_monitor_window(app: AppHandle) -> Result<(), String> {
+async fn open_monitor_window(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
+    require_main_window(&window)?;
     show_or_create_monitor_window(&app).map_err(|e| e.to_string())
 }
 
@@ -387,9 +396,11 @@ async fn set_monitor_always_on_top(
 
 #[tauri::command]
 async fn get_overview(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
 }
 
@@ -431,9 +442,11 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
 
 #[tauri::command]
 async fn refresh_probe(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/probe/refresh",
@@ -445,7 +458,9 @@ async fn refresh_probe(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn set_provide_permission(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     model_name: String,
@@ -454,6 +469,7 @@ async fn set_provide_permission(
     make_available_locally: Option<bool>,
     local_path: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/provide",
@@ -472,11 +488,13 @@ async fn set_provide_permission(
 
 #[tauri::command]
 async fn pull_model(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     model: String,
     cid: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/pull",
@@ -492,11 +510,13 @@ async fn pull_model(
 
 #[tauri::command]
 async fn setup_runtime(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     action: String,
     confirm_permission: bool,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/runtime/setup",
@@ -512,10 +532,12 @@ async fn setup_runtime(
 
 #[tauri::command]
 async fn add_model_folder(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     path: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/folders",
@@ -529,10 +551,12 @@ async fn add_model_folder(
 
 #[tauri::command]
 async fn remove_model_folder(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     path: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/folders",
@@ -546,10 +570,12 @@ async fn remove_model_folder(
 
 #[tauri::command]
 async fn update_settings(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     settings: SettingsPatch,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     if let Some(chat_url) = &settings.chat_app_url {
         let validated = validate_chat_app_url(chat_url).map_err(|e| e.to_string())?;
         let mut prefs = ctrl.prefs.lock().await;
@@ -583,10 +609,12 @@ async fn update_settings(
 
 #[tauri::command]
 async fn create_invite(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     ttl_seconds: u64,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/invitations",
@@ -599,10 +627,12 @@ async fn create_invite(
 
 #[tauri::command]
 async fn join_invite(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     invitation: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     let clean = validate_invitation(&invitation).map_err(|e| e.to_string())?;
     ctrl.api_post(
         &app,
@@ -616,10 +646,12 @@ async fn join_invite(
 
 #[tauri::command]
 async fn open_chat(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     model_id: String,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let prefs = ctrl.prefs.lock().await.clone();
     let target =
         build_chat_launch_url(&prefs.chat_app_url, &model_id).map_err(|e| e.to_string())?;
@@ -630,18 +662,22 @@ async fn open_chat(
 
 #[tauri::command]
 async fn restart_daemon(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.stop_daemon().await;
     build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn get_cluster_status(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     let (status, trust_label) = ctrl
         .api_get_with_trust_label(&app, "/api/lucid/cluster")
         .await
@@ -654,10 +690,12 @@ async fn get_cluster_status(
 
 #[tauri::command]
 async fn preview_cluster_plan(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
     ctrl.api_post(
         &app,
         "/api/lucid/cluster/plan",
@@ -922,7 +960,7 @@ pub fn run() {
                 for url in event.urls() {
                     let s = url.to_string();
                     if s.starts_with("lucid://join/") {
-                        let _ = handle.emit("lucid-invitation", s);
+                        let _ = handle.emit_to("main", "lucid-invitation", s);
                         if let Some(win) = handle.get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.set_focus();

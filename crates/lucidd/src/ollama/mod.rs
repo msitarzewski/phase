@@ -450,15 +450,32 @@ impl TelemetryTracker {
         }
     }
 
-    fn set_routed(&self, id: u64, route: Option<&str>, trust_label: Option<&str>) {
+    fn set_routed(
+        &self,
+        id: u64,
+        resolved_model: &str,
+        route: Option<&str>,
+        trust_label: Option<&str>,
+    ) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(rec) = inner.active.iter_mut().find(|r| r.id == id) {
+            rec.model = sanitize_for_log(resolved_model);
             rec.phase = "loading";
             rec.route = route.map(ToString::to_string);
             rec.trust_label = trust_label.map(ToString::to_string);
+        }
+    }
+
+    fn set_unresolved_model(&self, id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = inner.active.iter_mut().find(|r| r.id == id) {
+            rec.model = "unmatched".to_string();
         }
     }
 
@@ -545,8 +562,14 @@ struct RequestTelemetryGuard {
 }
 
 impl RequestTelemetryGuard {
-    fn set_routed(&self, route: Option<&str>, trust_label: Option<&str>) {
-        self.tracker.set_routed(self.id, route, trust_label);
+    fn set_routed(
+        &self,
+        resolved_model: &str,
+        route: Option<&str>,
+        trust_label: Option<&str>,
+    ) {
+        self.tracker
+            .set_routed(self.id, resolved_model, route, trust_label);
     }
 
     fn record_token(&self) {
@@ -573,6 +596,11 @@ impl RequestTelemetryGuard {
         self.finished = true;
         self.tracker
             .complete(self.id, "error", Some(reason), None, None);
+    }
+
+    fn fail_unresolved(self, reason: &str) {
+        self.tracker.set_unresolved_model(self.id);
+        self.fail(reason);
     }
 }
 
@@ -2936,7 +2964,7 @@ async fn handle_generate(
     let model = req.model.clone();
     let stream_mode = req.stream.unwrap_or(true);
     let prompt = req.prompt.clone().unwrap_or_default();
-    let telemetry_guard = monitor.telemetry.begin("generate", &model);
+    let telemetry_guard = monitor.telemetry.begin("generate", "resolving");
 
     let local_only = parse_local_only(&headers);
 
@@ -2945,13 +2973,14 @@ async fn handle_generate(
     let (decision, model_cid) = match route_job(&state, &model, local_only).await {
         Ok(route) => route,
         Err(response) => {
-            telemetry_guard.fail("refused");
+            telemetry_guard.fail_unresolved("refused");
             return *response;
         }
     };
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
+        &model,
         routed_via.as_deref(),
         match routed_via.as_deref() {
             Some("local") => Some("local"),
@@ -3195,7 +3224,7 @@ async fn handle_chat(
     }
     let model = req.model.clone();
     let stream_mode = req.stream.unwrap_or(true);
-    let telemetry_guard = monitor.telemetry.begin("chat", &model);
+    let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
 
     let local_only = parse_local_only(&headers);
 
@@ -3204,13 +3233,14 @@ async fn handle_chat(
     let (decision, model_cid) = match route_job(&state, &model, local_only).await {
         Ok(route) => route,
         Err(response) => {
-            telemetry_guard.fail("refused");
+            telemetry_guard.fail_unresolved("refused");
             return *response;
         }
     };
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
+        &model,
         routed_via.as_deref(),
         match routed_via.as_deref() {
             Some("local") => Some("local"),

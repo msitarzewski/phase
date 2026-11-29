@@ -865,8 +865,9 @@ fn chat_validator_accepts_empty_tools_array_for_open_webui() {
 #[test]
 fn telemetry_tracker_records_metadata_only_and_computes_slice_percentages() {
     let tracker = Arc::new(TelemetryTracker::default());
-    let guard = tracker.begin("chat", "gemma-4-12b-it-qat-q4_0");
+    let guard = tracker.begin("chat", "resolving");
     guard.set_routed(
+        "gemma-4-12b-it-qat-q4_0",
         Some("trusted-circle-sharded"),
         Some("trusted-circle-sharded"),
     );
@@ -876,6 +877,7 @@ fn telemetry_tracker_records_metadata_only_and_computes_slice_percentages() {
     let (active, recent) = tracker.snapshot();
     assert_eq!(active.len(), 1);
     assert!(recent.is_empty());
+    assert_eq!(active[0].model, "gemma-4-12b-it-qat-q4_0");
     assert_eq!(active[0].phase, "streaming");
     assert_eq!(active[0].tokens, 2);
     assert!(active[0].ttft_ms.is_some());
@@ -887,6 +889,13 @@ fn telemetry_tracker_records_metadata_only_and_computes_slice_percentages() {
     assert_eq!(recent[0].phase, "done");
     assert_eq!(recent[0].tokens, 12);
     assert_eq!(recent[0].done_reason.as_deref(), Some("stop"));
+
+    // Unresolved/refused requests never export arbitrary caller-supplied text.
+    let refused = tracker.begin("chat", "resolving");
+    refused.fail_unresolved("refused");
+    let (_, recent) = tracker.snapshot();
+    assert_eq!(recent[0].model, "unmatched");
+    assert_eq!(recent[0].done_reason.as_deref(), Some("refused"));
 
     // Privacy check: serialized snapshot contains zero prompt/reply/peer fields.
     let serialized = serde_json::to_string(&recent).unwrap();

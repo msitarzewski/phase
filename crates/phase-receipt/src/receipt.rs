@@ -217,7 +217,7 @@ fn decode_hex64(hex: &str) -> Option<[u8; SIGNATURE_LENGTH]> {
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -373,5 +373,21 @@ mod tests {
             msg.starts_with(b"phase-receipt:v1:"),
             "receipt signing message must be domain-separated"
         );
+    }
+
+    #[test]
+    fn decode_hex_rejects_non_ascii_utf8_without_panicking() {
+        // Multi-byte UTF-8 with an even byte length previously panicked when
+        // slicing `&s[i..i + 2]` across a codepoint boundary.
+        assert_eq!(decode_hex("é"), None);
+        assert_eq!(decode_hex("aéa"), None);
+        assert_eq!(decode_hex("🦀"), None);
+
+        let id = NodeIdentity::generate();
+        let mut tampered = ReceiptBuilder::new(sample_result(), JOB_ID)
+            .sign_with(&id)
+            .expect("sign");
+        tampered.worker_pubkey = "aé".repeat(32);
+        assert!(matches!(tampered.verify(), Err(ReceiptError::BadPublicKey)));
     }
 }

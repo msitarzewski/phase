@@ -693,6 +693,41 @@ fn identity_sidecar_path(identity_path: &std::path::Path, suffix: &str) -> PathB
     identity_path.with_file_name(name)
 }
 
+/// Acquire an advisory exclusive OS lock beside `identity_path` so two `lucidd`
+/// daemons can never run simultaneously under the same PeerId / state files.
+/// The returned `File` must remain alive for the duration of the daemon; the
+/// kernel releases the lock automatically on normal exit or SIGKILL.
+fn acquire_identity_instance_lock(
+    identity_path: &std::path::Path,
+) -> Result<std::fs::File, String> {
+    let lock_path = identity_sidecar_path(identity_path, ".lock");
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create identity lock dir ({parent:?}): {e}"))?;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("open identity lock ({lock_path:?}): {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another lucidd instance is already running for this identity ({lock_path:?})"
+        )),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("lock identity ({lock_path:?}): {e}"))
+        }
+    }
+}
+
 fn start_reachability_maintenance(
     discovery: Arc<Discovery>,
     rendezvous_nodes: Vec<PeerId>,
@@ -1107,6 +1142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let node_identity = NodeIdentity::load_or_create(&identity_path)
         .map_err(|e| format!("identity load_or_create({identity_path:?}): {e}"))?;
+    let _identity_lock = acquire_identity_instance_lock(&identity_path)?;
     tracing::info!(
         path = %identity_path.display(),
         "identity loaded (phase-net will log the libp2p peer-id on swarm init)"
@@ -2857,5 +2893,19 @@ mod tests {
                 .unwrap();
         assert_eq!(peers, vec![peer_c]);
         assert_eq!(split.as_deref(), Some("20,80"));
+    }
+
+    #[test]
+    fn identity_instance_lock_prevents_concurrent_daemons() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_path = dir.path().join("identity.key");
+        let first = acquire_identity_instance_lock(&id_path).expect("first lock succeeds");
+        let second = acquire_identity_instance_lock(&id_path)
+            .expect_err("second concurrent lock on same identity must fail");
+        assert!(second.contains("already running"), "{second}");
+        drop(first);
+        let third = acquire_identity_instance_lock(&id_path)
+            .expect("lock succeeds again after first holder drops");
+        drop(third);
     }
 }

@@ -2432,6 +2432,7 @@ fn make_inbound_relay_stream_handler_with_context(
             }
 
             let mut saw_terminal = false;
+            let mut controls_open = true;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => {
@@ -2446,9 +2447,13 @@ fn make_inbound_relay_stream_handler_with_context(
                         });
                         return;
                     }
-                    control = controls.recv() => {
+                    control = controls.recv(), if controls_open => {
                         match control.map(|control| control.kind) {
-                            Some(JobRelayStreamControlKind::Cancel { .. }) | None => {
+                            Some(JobRelayStreamControlKind::Cancel { .. }) => {
+                                handle.cancel();
+                            }
+                            None => {
+                                controls_open = false;
                                 handle.cancel();
                             }
                             Some(JobRelayStreamControlKind::ReceiptAck) => {

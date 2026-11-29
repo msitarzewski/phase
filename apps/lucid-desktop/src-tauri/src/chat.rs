@@ -122,6 +122,7 @@ pub async fn send_chat_message(
     messages: Vec<ChatMessage>,
     local_only: bool,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     let id = Uuid::parse_str(&request_id).map_err(|_| "Invalid chat request ID.")?;
     let (cancel, cancelled) = oneshot::channel();
     let mut active = ctrl.active_chat.lock().await;
@@ -203,6 +204,7 @@ pub async fn cancel_chat_message(
     ctrl: State<'_, Arc<AppController>>,
     request_id: String,
 ) -> Result<(), String> {
+    crate::require_main_window(&window)?;
     let id = Uuid::parse_str(&request_id).map_err(|_| "Invalid chat request ID.")?;
     let mut active = ctrl.active_chat.lock().await;
     if let Some(cancel) = active

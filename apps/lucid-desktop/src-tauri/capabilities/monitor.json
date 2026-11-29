@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "monitor",
+  "description": "Least-privilege capability for the floating LUCID Activity Monitor window: telemetry read and pin toggle only (no dialog, no URL opener).",
+  "windows": ["monitor"],
+  "permissions": [
+    "core:default"
+  ]
+}

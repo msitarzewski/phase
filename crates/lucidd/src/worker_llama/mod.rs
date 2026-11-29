@@ -979,8 +979,11 @@ impl LlamaCppWorker {
             &rpc_endpoints,
             self.inner.config.tensor_split.as_deref(),
         )
-        .and_then(|mut cmd| cmd.spawn())
+        .and_then(spawn_llama_child)
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
+        // Drain stdout/stderr immediately so a verbose cold load cannot fill
+        // the OS pipe buffer and deadlock before `/health` goes 200.
+        child.drain_pipes();
 
         // Wait for /health to go 200 before declaring the model loaded.
         if let Err(err) = wait_for_health(
@@ -1009,9 +1012,10 @@ impl LlamaCppWorker {
         let healthy_since = SystemTime::now();
 
         // An RPC cold load can take minutes; if the operator withdrew the
-        // trusted-circle opt-in meanwhile, refuse admission (dropping `child`
-        // kills it and `port_guard` releases its port).
+        // trusted-circle opt-in meanwhile, refuse admission (kill & reap
+        // `child` before `port_guard` drops).
         if !self.rpc_offload_permitted() {
+            let _ = child.kill().await;
             return Err(rpc_offload_refused());
         }
         let unattached = unattached_rpc_peers(rpc_peer_proxies.as_ref());
@@ -1021,6 +1025,7 @@ impl LlamaCppWorker {
                 peers = ?unattached,
                 "llama-server passed /health without attaching every trusted-circle RPC peer; refusing the load"
             );
+            let _ = child.kill().await;
             return Err(rpc_peers_not_attached());
         }
 
@@ -1488,6 +1493,122 @@ fn llama_server_command(
     Ok(cmd)
 }
 
+/// `/bin/sh` parent-death lifeline guard matching `shard_worker`'s pattern:
+/// holds fd 3 open on `lucidd`'s stdin pipe so if `lucidd` dies (SIGKILL
+/// included) or closes stdin during shutdown, the watcher immediately sends
+/// SIGKILL to `llama-server` instead of orphaning VRAM and ports.
+#[cfg(unix)]
+const LLAMA_SERVER_LIFELINE_GUARD: &str = r#"exec 3<&0
+server=$1
+shift
+"$server" "$@" </dev/null 3<&- &
+child=$!
+{
+    while read -r _; do :; done
+    kill -KILL "$child" 2>/dev/null
+} <&3 &
+watcher=$!
+exec 3<&-
+wait "$child"
+status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"#;
+
+/// Owned `llama-server` child paired with its Unix lifeline pipe write end.
+/// Holding `lifeline` separately from `Child` is essential because Tokio's
+/// `Child::wait()` drops `Child::stdin` before waiting; keeping it here keeps
+/// the lifeline alive across supervision while guaranteeing immediate SIGKILL
+/// of `llama-server` on drop, `kill()`, or `lucidd` SIGKILL.
+struct ManagedLlamaChild {
+    child: Child,
+    lifeline: Option<tokio::process::ChildStdin>,
+}
+
+impl ManagedLlamaChild {
+    #[cfg(test)]
+    fn unmanaged(child: Child) -> Self {
+        Self {
+            child,
+            lifeline: None,
+        }
+    }
+
+    fn drain_pipes(&mut self) {
+        drain_child_pipes(&mut self.child);
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        let had_lifeline = self.lifeline.take().is_some();
+        #[cfg(unix)]
+        if had_lifeline {
+            if let Ok(wait_res) =
+                tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await
+            {
+                let _ = wait_res?;
+                return Ok(());
+            }
+        }
+        let _ = had_lifeline;
+        self.child.kill().await
+    }
+}
+
+/// Spawn a configured `llama-server` command under the Unix parent-death
+/// lifeline guard (preserving its program, arguments, and environment).
+#[allow(unused_mut)]
+fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
+    #[cfg(unix)]
+    {
+        let std_cmd = cmd.as_std();
+        let mut wrapped = Command::new("/bin/sh");
+        wrapped
+            .arg("-c")
+            .arg(LLAMA_SERVER_LIFELINE_GUARD)
+            .arg("llama-server-guard")
+            .arg(std_cmd.get_program());
+        for arg in std_cmd.get_args() {
+            wrapped.arg(arg);
+        }
+        for (key, value) in std_cmd.get_envs() {
+            match value {
+                Some(val) => {
+                    wrapped.env(key, val);
+                }
+                None => {
+                    wrapped.env_remove(key);
+                }
+            }
+        }
+        if let Some(dir) = std_cmd.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        wrapped.stdin(Stdio::piped());
+        wrapped.stdout(Stdio::piped());
+        wrapped.stderr(Stdio::piped());
+        wrapped.kill_on_drop(true);
+        let mut child = wrapped.spawn()?;
+        let lifeline = child.stdin.take();
+        Ok(ManagedLlamaChild { child, lifeline })
+    }
+    #[cfg(not(unix))]
+    {
+        let child = cmd.spawn()?;
+        Ok(ManagedLlamaChild {
+            child,
+            lifeline: None,
+        })
+    }
+}
+
 enum HealthWaitError {
     RpcPeerAttachFailed,
     Failed(String),
@@ -1512,7 +1633,7 @@ async fn wait_for_health(
     client: &reqwest::Client,
     port: u16,
     deadline: Duration,
-    child: &mut Child,
+    child: &mut ManagedLlamaChild,
     mut attach_failures: Option<watch::Receiver<u64>>,
 ) -> Result<(), HealthWaitError> {
     tokio::select! {
@@ -1526,7 +1647,7 @@ async fn wait_for_health_loop(
     client: &reqwest::Client,
     port: u16,
     deadline: Duration,
-    child: &mut Child,
+    child: &mut ManagedLlamaChild,
 ) -> Result<(), String> {
     let url = format!("http://127.0.0.1:{port}/health");
     let started = Instant::now();
@@ -1618,7 +1739,7 @@ struct SupervisorInput {
 /// kill switch wins the race the child is still reachable here and can be
 /// SIGKILLed **and reaped** before the port is released — the next owner of
 /// the port never races a dying process for it.
-async fn run_supervisor(input: SupervisorInput, initial_child: Child) {
+async fn run_supervisor(input: SupervisorInput, initial_child: ManagedLlamaChild) {
     let SupervisorInput {
         model_id,
         port_guard,
@@ -1675,8 +1796,8 @@ async fn run_supervisor(input: SupervisorInput, initial_child: Child) {
         if killed {
             tracing::info!(model = %model_id, port, "killing llama-server on request");
         }
-        // `kill()` sends SIGKILL and then waits, so the process is reaped
-        // (and its listener closed) before `port_guard` drops below.
+        // Close the lifeline pipe and reap the child so its listener and VRAM
+        // are released before `port_guard` drops below.
         if let Err(error) = child.kill().await {
             tracing::warn!(model = %model_id, %error, "failed to kill llama-server child");
         }
@@ -1705,7 +1826,7 @@ async fn rpc_tunnel_lost(losses: &mut Option<watch::Receiver<u64>>) {
 /// must kill.
 #[allow(clippy::too_many_arguments)]
 async fn supervise(
-    slot: &mut Option<Child>,
+    slot: &mut Option<ManagedLlamaChild>,
     model_id: &str,
     port: u16,
     api_key: &LlamaApiKey,
@@ -1838,7 +1959,7 @@ async fn supervise(
                     rpc_endpoints,
                     config.tensor_split.as_deref(),
                 )
-                .and_then(|mut cmd| cmd.spawn())
+                .and_then(spawn_llama_child)
                 {
                     Ok(respawned) => {
                         *slot = Some(respawned);
@@ -1904,13 +2025,18 @@ enum ChildExit {
 /// Drain a child's stdout/stderr in the background so a chatty subprocess
 /// can't block on a full pipe. Logs lines at TRACE so they're visible
 /// under `RUST_LOG=lucidd::worker_llama=trace` without polluting INFO.
-fn drain_child_io(child: &mut Option<Child>) {
-    let Some(child) = child.as_mut() else { return };
+fn drain_child_pipes(child: &mut Child) {
     if let Some(stdout) = child.stdout.take() {
         tokio::spawn(drain_child_reader(stdout, "stdout"));
     }
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(drain_child_reader(stderr, "stderr"));
+    }
+}
+
+fn drain_child_io(child: &mut Option<ManagedLlamaChild>) {
+    if let Some(child) = child.as_mut() {
+        child.drain_pipes();
     }
 }
 

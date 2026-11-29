@@ -1103,7 +1103,7 @@ async fn supervisor_kills_reaps_and_releases_port_on_kill_signal() {
                 SystemTime::now(),
             )),
         },
-        child,
+        ManagedLlamaChild::unmanaged(child),
     ));
 
     assert!(worker.inner.ports_in_use.lock().unwrap().contains(&port));
@@ -1173,7 +1173,7 @@ async fn dropping_the_loaded_model_handle_kills_the_supervised_child() {
                 SystemTime::now(),
             )),
         },
-        child,
+        ManagedLlamaChild::unmanaged(child),
     ));
     // Losing every handle to the model is the same as an explicit kill.
     drop(kill_tx);
