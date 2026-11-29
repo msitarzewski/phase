@@ -23,7 +23,7 @@
 
 | Header | Values | Effect |
 |---|---|---|
-| `X-Lucid-Local-Only` | `1`, `true`, `yes`, `on` (case-insensitive) | Refuses remote peer routing **and** refuses local RPC-offloaded (`trusted-circle-sharded`) execution (`503`). |
+| `X-Lucid-Local-Only` | `1`, `true`, `yes`, `on` (case-insensitive) | Refuses remote peer routing **and** refuses RPC-offloaded (`trusted-circle-sharded`) execution (`503`). Under automatic Slice Quorum, enforced per model: models whose active plan fits 100% locally still run locally; models whose active plan uses helpers are refused. |
 | `Authorization` | `Bearer <64-hex-token>` | Required on all `/api/lucid/*` control endpoints (`401` on failure). |
 
 ### Response headers, HTTP trailers, and terminal fields
@@ -34,7 +34,7 @@
 | `X-Lucid-Route-Explanation` | Response header | Sanitized ASCII routing summary (≤192 B; alphanumeric runs >32 chars redacted to `[redacted]`). |
 | `X-Lucid-Receipt-Verified` | Response header & terminal NDJSON (`x_lucid_receipt_verified`) | `"pending"` on initial peer stream headers; final verdict `"true"`, `"false"`, or `"unverifiable"` (omitted on local path). |
 | `X-Lucid-Trust-Label` | Initial header, HTTP trailer (`Trailer: x-lucid-trust-label`), & terminal NDJSON (`x_lucid_trust_label`) | One of the five canonical `TrustLabel` values below. |
-| `Retry-After` | `503 Service Unavailable` busy responses | `"5"` (seconds) when the Prompt Queue or caller share is full. |
+| `Retry-After` | `503 Service Unavailable` busy & quorum responses | `"5"` (seconds) when the Prompt Queue or caller share is full, or when a sliced model's quorum is not met (`cluster quorum not met: ...`). |
 | `X-Phase-Worker` | Streaming `/api/chat` & `/api/generate` | `"lucidd"`. |
 | `X-Phase-Receipt` | Non-streaming `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Base64-encoded 32-byte `output_commitment`. |
 | `x_phase_commitment` | Terminal NDJSON on streaming `/api/chat` & `/api/generate` | 64-hex SHA-256 streaming output commitment. |
@@ -62,7 +62,7 @@ Both `/api/*` and `/v1/*` share one fair FIFO **`SlotQueue`** (`1` active GPU sl
 |---|---|---|
 | `GET /` | None | `200 text/plain`: `"lucidd ready: see /api/version"` |
 | `GET /api/version` | None | `200`: `{"version": "<crate-version>"}` |
-| `GET /api/tags` | None (serves startup cache immediately without blocking on DHT) | `200`: `{"models": [{name, model, modified_at, size (integer; 0 if unavailable), digest ("sha256:<cid>"), details: {format?, family, families, parameter_size, quantization_level}, x_lucid_access? ("authorized"\|"access_not_confirmed")}]}` |
+| `GET /api/tags` | None (serves startup cache immediately without blocking on DHT; omits local models whose Slice Quorum is not ready) | `200`: `{"models": [{name, model, modified_at, size (integer; 0 if unavailable), digest ("sha256:<cid>"), details: {format?, family, families, parameter_size, quantization_level}, x_lucid_access? ("authorized"\|"access_not_confirmed")}]}` |
 | `POST /api/show` | `{model?, name?}` | `200`: `{details, capabilities (includes "tools" for llama.cpp models), model_info: {"phase.model_cid", "phase.backend", "phase.context_length", "phase.max_concurrent", "phase.advertised_at", "phase.valid_until", "phase.verification"?, "phase.size_bytes"?, "phase.installed_at"?}}`. `404` unknown, `409` ambiguous alias. |
 | `GET /api/ps` | None | `200`: `{"models": [{name, model, digest?}]}`. Reports only live, health-verified models; omits unknown `size`/`size_vram`/`expires_at`. |
 | `POST /api/chat` | `{model, messages?: [{role, content? (nullable), tool_calls?, tool_call_id?, tool_name?, thinking?}], stream? (default true), tools?, tool_choice?, think?, options?}` (`deny_unknown_fields`). Rejects (`400`) `keep_alive`, `format`, `images`, invalid roles (only `system\|user\|assistant\|tool`), or oversized input (> `1.5 MiB` local / > `256 KiB` peer relay). | Streaming (`application/x-ndjson`): delta lines `{model, created_at, message: {role:"assistant", content}, done: false}`, optional empty-content `x_lucid_status` queue frames, and terminal line `{..., message: {..., tool_calls? (JSON-object arguments, id, function.index)}, done: true, done_reason ("stop" for normal & tool turns), total_duration, prompt_eval_count, eval_count, eval_duration, x_lucid_receipt_verified?, x_phase_commitment?, x_lucid_trust_label?}` + trailer. Tool calls are released **only** after terminal receipt + contract verification passes. |
@@ -84,7 +84,7 @@ Built for coding agents (`Pi 1.6.1`, `OpenCode 2.4.2`, SDK clients) over the exa
 
 | Method & Path | Request Shape & Limits | Response Shape |
 |---|---|---|
-| `GET /v1/models` | None | `200`: `{"object": "list", "data": [{"id", "object": "model", "created", "owned_by"}]}` |
+| `GET /v1/models` | None (same catalog as `/api/tags`; omits local models whose Slice Quorum is not ready) | `200`: `{"object": "list", "data": [{"id", "object": "model", "created", "owned_by"}]}` |
 | `POST /v1/chat/completions` | `{model, messages: [{role ("system"\|"developer"\|"user"\|"assistant"\|"tool"), content (string, null, or text parts), name?, tool_calls?, tool_call_id?}], stream? (default false), stream_options?: {include_usage?}, store? (false ok; true rejected 400), max_tokens?, max_completion_tokens?, temperature?, top_p?, top_k?, min_p?, repeat_penalty?, presence_penalty?, frequency_penalty?, seed?, stop?, tools?, tool_choice?, parallel_tool_calls?, n? (must be 1), user?}` | Non-streaming (`stream: false`): `chat.completion` JSON with `choices[0].message.tool_calls` (JSON-**string** `arguments`), `finish_reason: "stop" \| "tool_calls" \| "length"`, and real `llama.cpp` `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`). Streaming (`stream: true`): `text/event-stream` (`data: {...}\n\n` ... `data: [DONE]\n\n`) with SSE queue heartbeats, optional final usage chunk (`stream_options.include_usage: true`), and `X-Lucid-Trust-Label` HTTP trailer. |
 
 ### Shared tool-calling bounds and receipt gate
@@ -105,7 +105,7 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 |---|---|---|---|
 | `GET /api/lucid/status` | — | None | `{state ("connected"\|"connecting"\|"offline"), peer_count, active_path, model_count, enrollment: {state, message}, onboarding_completed, providing_enabled, cluster_enabled, providing_models, paused_reason, policy}` |
 | `GET /api/lucid/peers` | — | None | `{peer_count, active_path, nat, peers: [{peer_id, path, authorized}]}` |
-| `GET /api/lucid/telemetry` | — | None | Strictly metadata-only live Activity Monitor snapshot (never includes prompts, replies, PeerIds, or IPs): `{timestamp_ms, active_requests, recent_requests (max 16), queue (SlotQueue counters), cluster: {cluster_enabled, active_rpc_offload, tensor_split, local_backend, local_slice_pct, resident_models, helpers: [{label ("Helper 1"..), slice_pct, path, active_tunnels, tx_bytes, rx_bytes}]}}` |
+| `GET /api/lucid/telemetry` | — | None | Strictly metadata-only live Activity Monitor snapshot (never includes prompts, replies, PeerIds, or IPs): `{timestamp_ms, active_requests, recent_requests (max 16), queue (SlotQueue counters), cluster: {cluster_enabled, active_rpc_offload, tensor_split, local_backend, local_slice_pct, local_slices (u32 \| null), quorum ({required, online, state} \| null), resident_models, helpers: [{label ("Helper 1"..), slice_pct, slices? (u32 when quorum active), path, active_tunnels, tx_bytes, rx_bytes}]}}` |
 | `GET /api/lucid/probe` | — | None | `SystemProbe` (`{hardware, existing_inference, runtime, discovered_models, onboarding_completed, providing_enabled}`) |
 | `POST /api/lucid/probe/refresh` | `1 KiB` | Empty | Fresh `SystemProbe` |
 | `GET /api/lucid/models` | — | None | `{models: [{id, name, cid, source ("local"\|"ollama"\|"lmstudio"\|"network"), size_bytes, quantization, peer_count, on_device, available_locally, providing, can_request, fits_hardware, local_path}], model_dirs, providing_enabled, onboarding_completed}` |
@@ -129,9 +129,11 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 - **Response:** `{model_dirs, probe}`
 
 #### `POST /api/lucid/settings`
-- **Cap:** `4 KiB`
-- **Request:** `{onboarding_completed?, manual_pause?, auto_pause_on_battery?, thermal_limit_c?: f32 | null (40..=105), serve_model_content?, cluster_enabled?, cluster_rpc_peers?, cluster_tensor_split?}`
-- **Response:** `{onboarding_completed, serve_model_content, cluster_enabled, cluster_rpc_peers, cluster_tensor_split, policy: {manual_pause, auto_pause_on_battery, thermal_limit_c}}`
+- **Cap:** `4 KiB` (read current values via `GET /api/lucid/status` and `GET /api/lucid/cluster`)
+- **Request:** `{onboarding_completed?, manual_pause?, auto_pause_on_battery?, thermal_limit_c?: f32 | null (40..=105), serve_model_content?, cluster_enabled?, cluster_rpc_peers?, cluster_tensor_split?: string | null, cluster_helper_budget_bytes?: u64 | null, cluster_auto_split?: bool, cluster_slice_overrides?: {"<64-hex-cid>": 2..=16}}`
+  - **Nullable clears:** Omitting `cluster_tensor_split` or `cluster_helper_budget_bytes` leaves the current value unchanged. Passing `cluster_tensor_split: null` (or `""`) clears a manual split; setting a non-empty manual split turns `cluster_auto_split` off, while setting `cluster_auto_split: true` clears `cluster_tensor_split`. Passing `cluster_helper_budget_bytes: null` or `0` returns the helper to `Auto` (measured safe budget minus `1 GiB`); otherwise validated in `1 GiB..=1 TiB`.
+  - **Live vs restart:** `cluster_helper_budget_bytes` and `cluster_slice_overrides` (max `64` entries) apply live; changing `cluster_enabled`, `cluster_rpc_peers`, `cluster_tensor_split`, or `cluster_auto_split` sets `restart_required: true`.
+- **Response:** `{onboarding_completed, serve_model_content, cluster_enabled, cluster_rpc_peers, cluster_tensor_split, cluster_helper_budget_bytes, cluster_auto_split, cluster_slice_overrides, restart_required, policy: {manual_pause, auto_pause_on_battery, thermal_limit_c}}`
 
 #### `POST /api/lucid/runtime/setup`
 - **Cap:** `4 KiB` · **Gate:** requires `confirm_permission: true` (else `428`).
@@ -153,7 +155,12 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 ### Tier-1 Trusted-Circle cluster endpoints
 
 #### `GET /api/lucid/cluster`
-- **Response:** `{cluster_enabled, cluster_rpc_peers, cluster_tensor_split, shard_stage_bridge_configured, trust_tier: "trusted-circle", trust_label: "trusted-circle-sharded", untrusted_sharding_allowed: false, local_node, connected_peers, models}`
+- **Response:** `{cluster_enabled, cluster_rpc_peers, cluster_tensor_split, cluster_helper_budget_bytes, cluster_auto_split, cluster_slice_overrides, quorum: [{model, model_cid, ctx_size, required_slices, online_slices, state ("waiting"|"ready"|"loading"|"blocked"), reason, slice_bytes, local_slices, helpers: [{label ("Helper 1"..), slices, backend, status ("online"|"stale"|"refused"|"update_required")}]}], active_rpc_offload, shard_stage_bridge_configured, trust_tier: "trusted-circle", trust_label: "trusted-circle-sharded", untrusted_sharding_allowed: false, local_node, connected_peers, models}`
+
+#### `POST /api/lucid/cluster/rebalance`
+- **Cap:** `1 KiB` · **Gate:** returns `409 Conflict` when automatic Slice Quorum planning is not active on this node (e.g. `cluster_enabled = false`, manual `cluster_tensor_split`, or CLI RPC flags override `node.toml`).
+- **Request:** Empty
+- **Response:** Immediately polls eligible helpers, repacks every sliced model onto the best current plan (waiting up to `20s`), and returns the updated `GET /api/lucid/cluster` JSON payload.
 
 #### `POST /api/lucid/cluster/plan`
 - **Cap:** `16 KiB` · **Gate:** rejects non-`trusted-circle` tiers and unverified `model_path` with `403 Forbidden`.

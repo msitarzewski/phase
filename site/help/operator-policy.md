@@ -93,12 +93,15 @@ All local HTTP prompts and remote peer jobs share one fair FIFO **`SlotQueue`** 
 | `llama_server_binary` | `null` | Absolute path to pinned `llama-server`. |
 | `llama_server_sha256` | `null` | 64-hex SHA-256 verified on every daemon startup. |
 | `serve_model_content` | `false` | Opt-in to upload verified model blobs over `/phase/blob/1.0.0`. |
-| `cluster_enabled` | `false` | Live gate for Tier-1 Trusted-Circle `/phase/shard-rpc/1.0.0` and `/phase/shard-stage/1.0.0`. |
+| `cluster_enabled` | `false` | Live gate for Tier-1 Trusted-Circle `/phase/shard-rpc/1.0.0`, `/phase/capacity-offer/1.0.0`, and `/phase/shard-stage/1.0.0`. |
 | `cluster_rpc_peers` | `[]` | Ordered list of enrolled `PeerId`s saved as Tier-1 GPU helpers (used when CLI `--llama-rpc-peers` is unset). |
-| `cluster_tensor_split` | `null` | Optional RPC-first comma-separated split ratios paired with `cluster_rpc_peers` (e.g., `"10,10,80"`). |
+| `cluster_tensor_split` | `null` | Optional RPC-first comma-separated split ratios paired with `cluster_rpc_peers` (e.g., `"10,10,80"`). When set, always wins over automatic Slice Quorum planning. |
+| `cluster_auto_split` | `true` | Derive per-model slice splits automatically from helper capacity offers when `cluster_enabled = true` and `cluster_tensor_split` is unset. |
+| `cluster_helper_budget_bytes` | `null` | Helper-side maximum GPU/unified memory (bytes) offered to trusted coordinators (`1 GiB..=1 TiB`). `null` = `Auto` (measured safe working set minus `1 GiB` headroom). |
+| `cluster_slice_overrides` | `{}` | Coordinator-side map of `64-hex model CID → N` (`2..=16`, max 64 entries) overriding the default ~3 GiB slice count for specific models. |
 | `bootstrap_peers` | `[]` | Optional custom bootstrap multiaddrs (max 8). |
 
 ## Updating settings live
 
-- **Desktop app:** Open **Settings & Safety (⚙)** to toggle Manual Pause, Auto-pause on battery, select the **Context Window** (`8K`–`256K`, automatically restarting the local engine), check **Software Updates**, set your Open WebUI URL, or manage model folders; open **Cluster** to toggle `cluster_enabled` or pick saved GPU helpers.
-- **HTTP Control API:** `POST /api/lucid/settings` updates `manual_pause`, `auto_pause_on_battery`, `thermal_limit_c` (clamped `40..=105`), `serve_model_content`, `cluster_enabled`, `cluster_rpc_peers`, and `cluster_tensor_split` atomically at runtime. See [HTTP API reference](http-api.md#post-apilucidsettings).
+- **Desktop app:** Open **Settings & Safety (⚙)** to toggle Manual Pause, Auto-pause on battery, select **Context Window** (`8K`–`256K`) and **Quantized KV Cache (`q8_0`)** (automatically restarting the local engine with rollback on failure), check **Software Updates**, set your Open WebUI URL, or manage model folders; open **Cluster** to toggle `cluster_enabled`, toggle **Auto-Split (Slice Quorum)**, set **Share up to X GB as helper**, click **Rebalance**, or pick saved GPU helpers.
+- **HTTP Control API:** `POST /api/lucid/settings` updates `manual_pause`, `auto_pause_on_battery`, `thermal_limit_c` (clamped `40..=105`), `serve_model_content`, `cluster_enabled`, `cluster_rpc_peers`, `cluster_tensor_split` (nullable clear), `cluster_auto_split`, `cluster_helper_budget_bytes` (nullable clear; live), and `cluster_slice_overrides` (live) atomically at runtime. See [HTTP API reference](http-api.md#post-apilucidsettings).

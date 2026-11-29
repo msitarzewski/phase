@@ -2,6 +2,9 @@
 
 LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, and OpenCode.
 
+> [!NOTE]
+> **Using the `v0.2.0-rc12` download?** Prompt Queue, floating Activity Monitor (`Metrics | Flow`), Context Window (`8K–256K`), Quantized KV Cache (`q8_0`), Native Tool Calling, in-app Software Updates, and Discrete Slice Quorum are on `main` and **aren't in the `rc12` download**. See [Download & Release Notes](../releases.html#release-notes) for what is in `rc12` vs `main`.
+
 ## Using the built-in Desktop Chat
 
 1. Open **LUCID** and complete the brief welcome screen (click **Start Privately (Don't Share)** to stay consume-only).
@@ -32,8 +35,8 @@ Click **Monitor** in the top bar of LUCID Desktop to open the floating **Activit
 
 Toggle between two live views at the top of the monitor window:
 
-- **`Metrics` view:** Live request stream, token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), and per-helper encrypted RPC bandwidth when pooling GPUs.
-- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N`) with animated outbound/inbound connectors, live connection path badges (`direct`, `hole-punched`, `relayed`, `offline`), tensor-split slices, and round-trip stage flow.
+- **`Metrics` view:** Live request stream, token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), GPU slice distribution (`Helper 1 · 2 slices`, `This Device · <BACKEND>` slice count, and quorum badge such as `10 / 10 slices` or `7 / 10 slices · waiting`), and per-helper encrypted RPC bandwidth when pooling GPUs.
+- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N`) with animated outbound/inbound connectors, live connection path badges (`Direct LAN`, `Direct (DCUtR)`, `Relayed`, `Offline`), live slice badges (`Helper 1 · 2 slices`, `10 / 10 slices` quorum pill on the coordinator), and round-trip stage flow.
 
 ## Context window sizing and memory headroom
 
@@ -47,7 +50,13 @@ By default, LUCID runs local `llama.cpp` models with an **`8K` context window** 
 | **64K** | Long documents & large codebases | Moderate extra RAM/VRAM; check headroom on 16 GB GPUs. |
 | **128K (High VRAM)** / **256K (Max VRAM)** | Very long transcripts & full-book analysis | **High memory:** FP16 KV cache at `128K`–`256K` uses ~`16`–`64+ GiB` extra RAM/VRAM and may OOM smaller cluster helpers. |
 
-Changing the preset restarts the local engine automatically (and because LUCID caches signed GGUF hashes on restart, big models come back fast without re-hashing gigabytes of weights). On the CLI, pass `--llama-ctx-size <TOKENS>`.
+### Quantized KV Cache (`q8_0`) — opt-in
+
+Right below **Context Window**, you can turn on **Quantized KV Cache (`q8_0`)** (**off by default**):
+
+- **What it does:** Stores `llama-server`'s key/value cache in `q8_0` (`--cache-type-k q8_0 --cache-type-v q8_0`), cutting KV-cache RAM roughly in half—so much larger contexts (`32K`–`256K`) fit on your local GPU or across fewer cluster slices, at a small precision trade-off.
+- **Safe restart & rollback:** Changing either **Context Window** or **Quantized KV Cache (`q8_0`)** restarts the local engine automatically (skipping GGUF re-hashing thanks to signed hash caching). Desktop tests the new setting *before* saving it to disk; if the engine fails to restart, LUCID automatically rolls back to your previous setting and restarts cleanly.
+- **CLI flag:** Pass `--llama-ctx-size <TOKENS>` and `--llama-kv-cache-q8` when running `lucidd` directly.
 
 ## Reading trust badges
 

@@ -45,7 +45,7 @@ description: Run open-weight AI models on your own machines and share spare GPU 
     <a class="card" href="help/first-chat.html">
       <span class="glyph" aria-hidden="true">💬</span>
       <h3>Built-in Chat, Queue &amp; Context</h3>
-      <p>Token-by-token streaming chat (Stop, Copy, <strong>Local Only</strong> toggle, memory-only history), a fair FIFO <strong>Prompt Queue</strong> showing live wait position when sharing, and an <strong>8K–256K Context Window</strong> selector in Settings.</p>
+      <p>Token-by-token streaming chat (Stop, Copy, <strong>Local Only</strong> toggle, memory-only history), a fair FIFO <strong>Prompt Queue</strong> showing live wait position when sharing, and an <strong>8K–256K Context Window</strong> selector with opt-in <strong>Q8_0 KV Cache</strong>.</p>
     </a>
     <a class="card" href="help/apps-and-agents.html">
       <span class="glyph" aria-hidden="true">🧰</span>
@@ -74,8 +74,8 @@ description: Run open-weight AI models on your own machines and share spare GPU 
     </a>
     <a class="card" href="help/trusted-circle-sharding.html">
       <span class="glyph" aria-hidden="true">⚡</span>
-      <h3>Pool GPUs Across Machines</h3>
-      <p>Split large models across trusted machines with Desktop's visual <strong>Cluster</strong> helper picker over Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>, auto-managed SHA-256-pinned <code>ggml-rpc-server</code>, and fail-fast attach checks.</p>
+      <h3>Pool GPUs (Discrete Slice Quorum)</h3>
+      <p>Split large models automatically into ~3 GiB slices across trusted machines over Noise-encrypted <code>/phase/capacity-offer/1.0.0</code> and <code>/phase/shard-rpc/1.0.0</code> with quorum-gated availability, helper memory caps, idle repacking, and live slice badges.</p>
     </a>
     <a class="card" href="help/cloud-relay-and-privacy.html">
       <span class="glyph" aria-hidden="true">🌐</span>
@@ -106,7 +106,7 @@ description: Run open-weight AI models on your own machines and share spare GPU 
       <span class="lbl">Apple Silicon MLX over Cellular + VPN + Relay</span>
     </div>
   </div>
-  <p style="margin-top:16px"><a href="releases.html#v020-beta">Read the full v0.2 release notes and verification status →</a></p>
+  <p style="margin-top:16px"><a href="releases.html#release-notes">Read the full release notes (what's in v0.2.0-rc12 vs on main) →</a></p>
 </section>
 
 <section class="band">

@@ -4,6 +4,9 @@ Install LUCID in under a minute on **macOS Apple Silicon**, **Windows 11 / 10 (x
 
 Every GitHub Release ships a unified `SHA256SUMS.txt`, and every installer verifies checksums and platform code signatures before unpacking anything.
 
+> [!NOTE]
+> **Testing `v0.2.0-rc12`?** The newest published GitHub Release download is currently `v0.2.0-rc12`. The signed Windows Desktop `.exe` installer, in-app Software Updates, Prompt Queue, floating Activity Monitor (`Metrics | Flow`), Context Window selector (`8K–256K`), Quantized KV Cache (`q8_0`), Native Tool Calling, and Discrete Slice Quorum are on `main` and **aren't in the `rc12` download**. They will arrive in the next tagged release (or you can [build from source](#build-from-source) on `main` now).
+
 ## macOS (Apple Silicon, macOS 14+)
 
 ### Desktop app (recommended)

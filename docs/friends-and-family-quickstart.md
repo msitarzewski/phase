@@ -6,6 +6,14 @@ about a minute. You do not need Open WebUI or any command-line setup.
 > **Only accept installers and invitations from people you trust.** A circle
 > invitation is a secret key to a private group. Never post one publicly.
 
+> **Using the `v0.2.0-rc12` download?** The newest published GitHub Release is
+> currently `v0.2.0-rc12`. The Prompt Queue, floating Activity Monitor
+> (`Metrics | Flow`), Context Window selector (`8K–256K`), Quantized KV Cache
+> (`q8_0`), in-app Software Updates, signed Windows Desktop `.exe` installer,
+> Native Tool Calling, and Discrete Slice Quorum are on `main` and **aren't in
+> the `rc12` download**. Don't reinstall `rc12` looking for them—they will ship
+> in the next tagged release (or build from `main`).
+
 ## 1. Install LUCID (about 30 seconds)
 
 Download the file for your computer from the
@@ -104,6 +112,29 @@ Open **Settings & Safety (⚙) → Context Window**:
   **OpenCode** (see [Connect Open WebUI, Pi and OpenCode](../site/help/apps-and-agents.md)).
 - **64K – 256K** — for very long documents on high-memory machines (128K–256K
   uses ~16–64+ GiB extra RAM/VRAM).
+
+Running tight on memory at `32K–256K`? Check **Quantized KV Cache (`q8_0`)**
+right below **Context Window** (off by default). It cuts KV cache RAM roughly in
+half—so much more context fits on your GPU or cluster slices—and automatically
+rolls back if restarting the local engine fails.
+
+### Pooling big models with friends (Slice Quorum)
+
+Want to run a model that is too big for one computer? Open **Cluster** in the
+top bar and turn on **Participate in Tier 1** on machines you fully trust.
+LUCID automatically divides large models into uniform ~3 GiB **slices** across
+your device and online helpers:
+
+- While helpers are coming online, **Cluster → Slice Quorum** shows live
+  progress—for example, **`7 / 10 slices online — waiting for 3 more`**—and
+  hides the model from chat until every slice is ready.
+- As soon as all required slices are online, the model goes live automatically
+  (**`10 / 10 slices ready`**).
+- Every helper can cap how much memory it shares (**Share up to X GB as
+  helper**, set to **`Auto`** by default).
+
+See [Pool GPUs across machines](../site/help/trusted-circle-sharding.md) for
+the full guide and trust boundary.
 
 ### Keeping LUCID up to date
 

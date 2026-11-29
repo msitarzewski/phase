@@ -12,7 +12,7 @@
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the built-in streaming Desktop chat, watch live traffic in Activity Monitor (Metrics & Flow), share fairly with the Prompt Queue, adjust Context Window (8K–256K), and join private circles."
+          "summary": "Use the built-in streaming Desktop chat, watch live traffic and slice badges in Activity Monitor (Metrics & Flow), share fairly with the Prompt Queue, adjust Context Window (8K–256K) and Quantized KV Cache (q8_0), and join private circles."
         },
         {
           "slug": "apps-and-agents",
@@ -32,7 +32,7 @@
         {
           "slug": "operator-policy",
           "title": "Operator policy and safety controls",
-          "summary": "Complete reference for policy.toml and node.toml: hot-reload, SIGHUP, battery and thermal auto-pause, fair Prompt Queue concurrency caps, saved cluster helpers, and default-deny allowlists."
+          "summary": "Complete reference for policy.toml and node.toml: hot-reload, SIGHUP, battery and thermal auto-pause, fair Prompt Queue concurrency caps, Slice Quorum and helper budget settings, and default-deny allowlists."
         },
         {
           "slug": "workers-and-backends",
@@ -42,7 +42,7 @@
         {
           "slug": "trusted-circle-sharding",
           "title": "Pool GPUs across machines (Tier-1 Trusted-Circle)",
-          "summary": "Split large GGUF models across trusted machines over Noise-encrypted /phase/shard-rpc/1.0.0 with Desktop's GPU helper picker, auto-managed SHA-256-pinned ggml-rpc-server, and fail-fast attach verification."
+          "summary": "Split large GGUF models automatically via Discrete Slice Quorum (~3 GiB uniform slices, quorum-gated availability, Auto/explicit helper budgets, idle repacking & Rebalance, Q8_0 KV cache) over Noise-encrypted /phase/capacity-offer/1.0.0 and /phase/shard-rpc/1.0.0."
         },
         {
           "slug": "cloud-relay-and-privacy",
@@ -57,12 +57,12 @@
         {
           "slug": "http-api",
           "title": "HTTP API reference",
-          "summary": "Every Ollama /api/* and OpenAI /v1/* endpoint (including native tool calling and queue heartbeats), Bearer-authenticated /api/lucid/* control & telemetry endpoints, caps, and all five X-Lucid-Trust-Label values."
+          "summary": "Every Ollama /api/* and OpenAI /v1/* endpoint (including native tool calling, quorum 503 + Retry-After, and queue heartbeats), Bearer-authenticated /api/lucid/* control, cluster rebalance & telemetry endpoints, caps, and all five X-Lucid-Trust-Label values."
         },
         {
           "slug": "cli-and-env",
           "title": "CLI, subcommands and environment variables",
-          "summary": "Every lucidd subcommand (probe, models, peers, invite, join, update, bench, cluster), all daemon flags grouped by role, and every runtime, desktop, and signing environment variable."
+          "summary": "Every lucidd subcommand (probe, models, peers, invite, join, update, bench, cluster), all daemon flags including --llama-kv-cache-q8, node.toml Slice Quorum keys, and runtime/desktop/signing environment variables."
         }
       ]
     },
@@ -72,7 +72,7 @@
         {
           "slug": "protocols",
           "title": "Phase network protocols and wire formats",
-          "summary": "Wire specifications for all seven /phase/* libp2p protocols, fair FIFO SlotQueue heartbeats, self-healing roaming, Kademlia/Relay v2/DCUtR/Ping/AutoNAT behaviours, and all ten DHT key namespaces."
+          "summary": "Wire specifications for all eight /phase/* libp2p protocols (including /phase/capacity-offer/1.0.0), fair FIFO SlotQueue heartbeats, self-healing roaming, Kademlia/Relay v2/DCUtR/Ping/AutoNAT behaviours, and all ten DHT key namespaces."
         },
         {
           "slug": "cryptography-and-receipts",

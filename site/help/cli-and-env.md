@@ -50,6 +50,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `--llama-server-binary <ABS_PATH>` | — | Absolute path to `llama-server` (no `PATH` lookup). |
 | `--llama-n-gpu-layers <INT>` | `-1` (`all`) | GPU layer offload count passed to `llama-server`. |
 | `--llama-ctx-size <USIZE>` | `8192` | Context window (`1..=u32::MAX`). Desktop presets: `8192` (8K default), `16384`, `32768` (32K recommended for coding agents), `65536`, `131072`, `262144`. |
+| `--llama-kv-cache-q8` | `false` | Store `llama-server`'s KV cache as `q8_0` (`--cache-type-k q8_0 --cache-type-v q8_0`): roughly halves KV-cache memory per token of context (for large contexts and tighter Slice Quorum packing) at a small precision trade-off. |
 | `--mlx-server-binary <ABS_PATH>` | — | Pinned `mlx_lm.server` binary (macOS Apple Silicon). |
 | `--mlx-model-bundle <ABS_PATH>` | — | Immutable read-only canonical MLX model directory. |
 | `--mlx-model-alias <ALIAS>` | — | Canonical alias advertised for the MLX bundle. |
@@ -80,11 +81,14 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 
 | Flag | Purpose |
 |---|---|
-| `--llama-rpc-peers <PEER_ID,...>` | Comma-separated enrolled `PeerId`s tunneled over `/phase/shard-rpc/1.0.0` (combined RPC limit: 16). |
+| `--llama-rpc-peers <PEER_ID,...>` | Comma-separated enrolled `PeerId`s tunneled over `/phase/shard-rpc/1.0.0` (combined RPC limit: 16). Overrides persisted `node.toml` `cluster_rpc_peers` and disables automatic Slice Quorum planning for this run. |
 | `--llama-rpc-servers <ADDR,...>` | Comma-separated loopback-only (`127.0.0.1:PORT` / `[::1]:PORT`) `ggml-rpc-server` endpoints. |
 | `--llama-tensor-split <W0,W1,...>` | Layer split weights (1–16 non-negative weights, sum > 0; **RPC-first order**, then local GPUs). |
 | `--shard-rpc-bridge-port <U16>` | Manual loopback port for operator-run `ggml-rpc-server` (omitting arms auto-managed `ggml-rpc-server`). |
 | `--shard-stage-bridge-port <U16>` | Loopback port for `/phase/shard-stage/1.0.0` pipeline stage runner. |
+
+> [!NOTE]
+> **Slice Quorum settings in `node.toml`:** When you manage Tier-1 pooling via `node.toml` (instead of explicit `--llama-rpc-*` CLI flags), automatic Discrete Slice Quorum is configured by `cluster_auto_split` (bool, default `true`; cleared if a manual `cluster_tensor_split` is set), `cluster_helper_budget_bytes` (optional `u64` in `1 GiB..=1 TiB`; omitted = `Auto` safe working set minus `1 GiB`), and `cluster_slice_overrides` (table mapping 64-hex model CID → `2..=16` slices, max 64 entries). See [Operator policy and safety controls](operator-policy.md#nodetoml-reference) and [Pool GPUs across machines](trusted-circle-sharding.md).
 
 ## Environment variables
 
