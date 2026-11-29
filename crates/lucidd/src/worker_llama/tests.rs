@@ -87,7 +87,6 @@ async fn exercise_raw_sse_with<D: SseFrameDecoder>(
         model,
         CompletionRequest {
             body: serde_json::json!({"prompt": "test", "stream": true}),
-            prompt_chars: 4,
             endpoint,
         },
         manifest_hash,
@@ -466,7 +465,6 @@ fn completion_request_forwards_only_validated_sampling() {
     assert_eq!(body["repetition_penalty"], serde_json::json!(1.1));
     assert_eq!(body["seed"], serde_json::json!(42));
     assert_eq!(body["stop"], serde_json::json!(["END", "STOP"]));
-    assert_eq!(request.prompt_chars, 14);
 }
 
 #[test]
@@ -799,7 +797,6 @@ fn chat_request_waits_for_loaded_model_template() {
     };
     let request = build_completion_request(&spec).unwrap();
     assert_eq!(request.body["prompt"], "");
-    assert_eq!(request.prompt_chars, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,6 +1388,10 @@ fn chat_completions_request_maps_tools_history_and_server_owned_fields() {
 
     let request = build_chat_completions_request(&spec).expect("valid tool request");
     assert_eq!(request.endpoint, CHAT_COMPLETIONS_ENDPOINT);
+    assert_eq!(
+        request.body["stream_options"],
+        serde_json::json!({"include_usage": true})
+    );
     let body = &request.body;
     assert_eq!(body["temperature"], 0.2);
     assert_eq!(body["stream"], true);
@@ -1555,6 +1556,15 @@ fn chat_decoder_reassembles_parallel_tool_calls_in_index_order() {
     assert_eq!(texts, ["Checking"]);
     assert_eq!(decoded.iter().filter(|frame| frame.terminal).count(), 1);
     assert!(decoded.last().unwrap().terminal);
+    let usage = &decoded[decoded.len() - 2];
+    assert_eq!(
+        usage.usage,
+        Some(TokenUsage {
+            prompt_tokens: Some(5),
+            completion_tokens: Some(9),
+        })
+    );
+    assert!(!usage.progress);
 
     let finished = decoder.finish().expect("clean tool-call terminal");
     assert_eq!(finished.completion, Completion::ToolCalls);
@@ -2051,7 +2061,6 @@ async fn cancellation_while_tool_calls_buffer_emits_no_partial_call() {
         test_loaded_model(port, tokio::spawn(std::future::pending::<()>())),
         CompletionRequest {
             body: serde_json::json!({"stream": true}),
-            prompt_chars: 1,
             endpoint: CHAT_COMPLETIONS_ENDPOINT,
         },
         manifest_hash,
@@ -2157,7 +2166,6 @@ async fn run_scripted_backend_with<D: SseFrameDecoder>(
         Arc::clone(&model),
         CompletionRequest {
             body: serde_json::json!({"prompt": "long prompt", "stream": true}),
-            prompt_chars: 11,
             endpoint,
         },
         manifest_hash,
@@ -2182,6 +2190,56 @@ fn final_of(events: &[JobEvent]) -> (&JobResult, Option<&str>) {
         Some(JobEvent::Final { result, error }) => (result, error.as_deref()),
         other => panic!("expected a terminal event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn native_usage_comes_from_the_terminal_frame_or_defaults_to_zero() {
+    const PARTIAL_WITH_USAGE: &[u8] =
+        b"data: {\"content\":\"A\",\"stop\":false,\"tokens_evaluated\":999,\"tokens_predicted\":999}\n\n";
+    for (terminal, prompt_tokens, completion_tokens) in [
+        (
+            &b"data: {\"stop\":true,\"tokens_evaluated\":15,\"tokens_predicted\":7,\"timings\":{\"prompt_n\":1,\"predicted_n\":2}}\n\n"[..],
+            15, 7,
+        ),
+        (
+            &b"data: {\"stop\":true,\"timings\":{\"prompt_n\":12,\"predicted_n\":4}}\n\n"[..],
+            12, 4,
+        ),
+        (SCRIPTED_TOKEN_B_STOP, 0, 0),
+    ] {
+        let (events, _, _) = run_scripted_backend(
+            Duration::ZERO,
+            vec![(Duration::ZERO, PARTIAL_WITH_USAGE), (Duration::ZERO, terminal)],
+            false,
+            InferenceTimeouts {
+                first_token: Duration::from_secs(2),
+                idle: Duration::from_secs(1),
+            },
+        )
+        .await;
+        let (result, error) = final_of(&events);
+        assert_eq!(error, None);
+        assert_eq!(result.completion, Completion::Stop);
+        assert_eq!(result.metrics.prompt_tokens, prompt_tokens);
+        assert_eq!(result.metrics.completion_tokens, completion_tokens);
+    }
+}
+
+#[test]
+fn chat_decoder_accepts_usage_on_a_finish_chunk() {
+    let mut decoder = chat_decoder();
+    let frame = decoder.decode(
+        br#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":21,"completion_tokens":0}}"#,
+    ).unwrap();
+    assert_eq!(
+        frame.usage,
+        Some(TokenUsage {
+            prompt_tokens: Some(21),
+            completion_tokens: Some(0),
+        })
+    );
+    assert!(decoder.decode(b"[DONE]").unwrap().terminal);
+    assert_eq!(decoder.finish().unwrap().completion, Completion::Stop);
 }
 
 #[test]

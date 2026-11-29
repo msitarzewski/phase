@@ -28,6 +28,8 @@ pub(super) struct OpenAiChatRequest {
     #[serde(default)]
     stream_options: Option<OpenAiStreamOptions>,
     #[serde(default)]
+    store: Option<bool>,
+    #[serde(default)]
     max_tokens: Option<serde_json::Value>,
     #[serde(default)]
     max_completion_tokens: Option<serde_json::Value>,
@@ -200,6 +202,9 @@ fn ollama_options(request: &OpenAiChatRequest) -> Result<Option<serde_json::Valu
 pub(super) fn job_from_request(
     request: OpenAiChatRequest,
 ) -> Result<(String, InferenceJobSpec, bool), String> {
+    if request.store == Some(true) {
+        return Err("store=true is not supported by LUCID".to_string());
+    }
     if request.n.is_some_and(|n| n != 1) {
         return Err("only n=1 is supported".to_string());
     }

@@ -19,7 +19,8 @@
 //!   OpenAI streaming frames: `delta.content`, fragmented parallel
 //!   `delta.tool_calls`, `finish_reason`, and `data: [DONE]`. It returns 400
 //!   unless the worker sent its server-owned fields (`stream`, `cache_prompt`,
-//!   `max_tokens`, `chat_template_kwargs`) and never `prompt`/`n_predict`.
+//!   `max_tokens`, `chat_template_kwargs`, `stream_options.include_usage`)
+//!   and never `prompt`/`n_predict`.
 //!   With `tools` declared it calls `get_weather` and `get_time`; after a
 //!   `role: "tool"` turn it answers with text that quotes the tool result.
 //!
@@ -60,6 +61,12 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+
+// These model token counts intentionally differ from character and SSE frame counts.
+pub(crate) const NATIVE_PROMPT_TOKENS: u64 = 17;
+pub(crate) const NATIVE_COMPLETION_TOKENS: u64 = 9;
+pub(crate) const CHAT_PROMPT_TOKENS: u64 = 38;
+pub(crate) const CHAT_COMPLETION_TOKENS: u64 = 19;
 
 #[derive(Clone)]
 struct Config {
@@ -298,8 +305,8 @@ struct FinalCompletionChunk<'a> {
     content: &'a str,
     stop: bool,
     stop_type: &'a str,
-    tokens_predicted: usize,
-    tokens_evaluated: usize,
+    tokens_predicted: u64,
+    tokens_evaluated: u64,
 }
 
 #[derive(Deserialize)]
@@ -355,8 +362,8 @@ async fn handle_completion(
             content: "",
             stop: true,
             stop_type: "eos",
-            tokens_predicted: cfg.tokens.len(),
-            tokens_evaluated: 1,
+            tokens_predicted: NATIVE_COMPLETION_TOKENS,
+            tokens_evaluated: NATIVE_PROMPT_TOKENS,
         };
         let mut frame = b"data: ".to_vec();
         frame.extend_from_slice(&serde_json::to_vec(&final_chunk).unwrap());
@@ -394,6 +401,7 @@ async fn handle_chat_completions(
     // The worker owns these fields; refusing anything else proves the
     // request builder inserted them (and never the native-path fields).
     if request["stream"] != true
+        || request["stream_options"]["include_usage"] != true
         || request["cache_prompt"] != false
         || !request["max_tokens"].is_u64()
         || request["chat_template_kwargs"]["enable_thinking"] != false
@@ -466,7 +474,11 @@ async fn handle_chat_completions(
     }
     frames.push(sse_frame(&serde_json::json!({
         "choices": [],
-        "usage": {"prompt_tokens": messages.len(), "completion_tokens": frames.len()},
+        "usage": {
+            "prompt_tokens": CHAT_PROMPT_TOKENS,
+            "completion_tokens": CHAT_COMPLETION_TOKENS,
+            "total_tokens": CHAT_PROMPT_TOKENS + CHAT_COMPLETION_TOKENS,
+        },
     })));
     frames.push(Bytes::from_static(b"data: [DONE]\n\n"));
 

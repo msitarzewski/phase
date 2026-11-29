@@ -349,6 +349,17 @@ async fn happy_path_streams_tokens_and_signs_receipt() {
     // Receipt should be deliverable.
     let receipt = handle.finish().await.expect("receipt");
     assert_eq!(receipt.result.completion, Completion::Stop);
+    receipt
+        .verify()
+        .expect("native completion receipt verifies");
+    assert_eq!(
+        receipt.result.metrics.prompt_tokens,
+        fake_llama_server::NATIVE_PROMPT_TOKENS
+    );
+    assert_eq!(
+        receipt.result.metrics.completion_tokens,
+        fake_llama_server::NATIVE_COMPLETION_TOKENS
+    );
     // Commitment is a non-empty hash.
     assert_ne!(receipt.result.output_commitment, [0u8; 32]);
 }
@@ -2382,6 +2393,14 @@ async fn tool_calls_round_trip_through_llama_server_with_signed_receipts() {
     assert_eq!(first.receipt.result.job_spec_hash, first.manifest_hash);
     assert_eq!(first.receipt.result.completion, Completion::ToolCalls);
     assert_eq!(
+        first.receipt.result.metrics.prompt_tokens,
+        fake_llama_server::CHAT_PROMPT_TOKENS
+    );
+    assert_eq!(
+        first.receipt.result.metrics.completion_tokens,
+        fake_llama_server::CHAT_COMPLETION_TOKENS
+    );
+    assert_eq!(
         (
             first.receipt.result.output_commitment,
             first.receipt.result.output_chunk_count
@@ -2422,6 +2441,162 @@ async fn tool_calls_round_trip_through_llama_server_with_signed_receipts() {
         ),
         second.replay
     );
+}
+
+#[tokio::test]
+async fn llama_usage_reaches_openai_and_ollama_in_both_response_modes() {
+    use std::sync::Arc;
+
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Request, StatusCode},
+    };
+    use lucidd::{
+        consumer::ConsumerControl,
+        dht_transport::PhaseNetDhtTransport,
+        node_config::NodeConfigStore,
+        ollama::{self, AppState},
+        policy::PolicyEngine,
+        registry::{ModelCapabilities, ModelCid, ModelRegistry},
+        router::Router,
+    };
+    use phase_net::{Discovery, DiscoveryConfig};
+    use serde_json::{json, Value};
+    use tower::ServiceExt as _;
+
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    let cid = ModelCid([42; 32]);
+    let setup = setup(&cid.to_hex());
+    let dir = setup._dir.path();
+    let identity = NodeIdentity::generate();
+    let worker = Arc::new(LlamaCppWorker::new(identity.clone(), setup.config));
+    let discovery = Arc::new(
+        Discovery::new(DiscoveryConfig {
+            identity: Some(identity.clone()),
+            ..DiscoveryConfig::default()
+        })
+        .unwrap(),
+    );
+    let transport = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    registry
+        .advertise_loaded(ModelCapabilities::now(
+            "usage-model",
+            cid,
+            "Q4_K_M",
+            2048,
+            1,
+            "llama.cpp",
+        ))
+        .await
+        .unwrap();
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(dir.join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let consumer = ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        dir.join("grants.json"),
+        dir.join("control.token"),
+    )
+    .unwrap();
+    let app = ollama::router(
+        AppState {
+            router: Arc::new(Router::new(
+                Some(worker),
+                registry.clone(),
+                policy.clone(),
+                identity.clone(),
+                discovery.clone(),
+            )),
+            client_identity: identity,
+            registry,
+            model_dir: None,
+            artifact_store: None,
+            verified_model_dir: None,
+            content_plane: None,
+            consumer,
+            discovery,
+            policy,
+            node_config: NodeConfigStore::load_or_default(Some(dir.join("node.toml"))).unwrap(),
+            cached_probe: Default::default(),
+            runtime_lock: Default::default(),
+            started_at: tokio::time::Instant::now(),
+            shard_stage_bridge_port: None,
+        },
+        true,
+    );
+
+    for path in ["/v1/chat/completions", "/api/chat", "/api/generate"] {
+        for stream in [false, true] {
+            let mut body = json!({"model": "usage-model", "stream": stream});
+            if path == "/api/generate" {
+                body["prompt"] = json!("Hello");
+            } else {
+                body["messages"] =
+                    json!([{"role": "user", "content": "What is the weather and time?"}]);
+            }
+            if path.starts_with("/v1") {
+                body["store"] = json!(false);
+                body["tools"] = json!([
+                    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+                    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}},
+                ]);
+                if stream {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header(header::HOST, "127.0.0.1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(status, StatusCode::OK, "{path}, stream={stream}: {text}");
+            if path.starts_with("/v1") {
+                let usage_chunk: Value = if stream {
+                    let mut frames = text.lines().filter_map(|line| line.strip_prefix("data: "));
+                    assert_eq!(frames.next_back(), Some("[DONE]"));
+                    let chunk: Value = serde_json::from_str(frames.next_back().unwrap()).unwrap();
+                    assert_eq!(chunk["choices"], json!([]));
+                    chunk
+                } else {
+                    serde_json::from_str(text).unwrap()
+                };
+                assert_eq!(
+                    usage_chunk["usage"],
+                    json!({
+                        "prompt_tokens": fake_llama_server::CHAT_PROMPT_TOKENS,
+                        "completion_tokens": fake_llama_server::CHAT_COMPLETION_TOKENS,
+                        "total_tokens": fake_llama_server::CHAT_PROMPT_TOKENS + fake_llama_server::CHAT_COMPLETION_TOKENS,
+                    })
+                );
+            } else {
+                let terminal: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+                assert_eq!(terminal["done"], true);
+                assert_eq!(
+                    terminal["prompt_eval_count"],
+                    fake_llama_server::NATIVE_PROMPT_TOKENS
+                );
+                assert_eq!(
+                    terminal["eval_count"],
+                    fake_llama_server::NATIVE_COMPLETION_TOKENS
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ fn http_manifest_is_short_lived_and_remote_valid() {
 }
 
 #[test]
-fn registry_metadata_uses_real_capabilities_without_fake_zero_fields() {
+fn registry_metadata_uses_real_capabilities_and_ollama_unknown_values() {
     let cid = crate::registry::ModelCid([9u8; 32]);
     let mut caps =
         crate::registry::ModelCapabilities::now("qwen3", cid, "Q4_K_M", 32_768, 2, "llama.cpp");
@@ -48,10 +48,8 @@ fn registry_metadata_uses_real_capabilities_without_fake_zero_fields() {
     assert_eq!(listing["digest"], format!("sha256:{}", cid.to_hex()));
     assert_ne!(listing["digest"], format!("sha256:{}", "0".repeat(64)));
     assert_eq!(listing["modified_at"], "1970-01-01T00:00:00.000000000Z");
-    assert!(
-        listing.get("size").is_none(),
-        "unknown size must be omitted"
-    );
+    assert_eq!(listing["size"].as_u64(), Some(0));
+    assert_eq!(listing["details"]["parameter_size"], "");
     assert_eq!(listing["details"]["format"], "gguf");
     assert_eq!(listing["details"]["quantization_level"], "Q4_K_M");
 
@@ -59,6 +57,7 @@ fn registry_metadata_uses_real_capabilities_without_fake_zero_fields() {
         .expect("serialize registry-backed show response");
     assert_eq!(shown["model_info"]["phase.model_cid"], cid.to_hex());
     assert_eq!(shown["model_info"]["phase.context_length"], 32_768);
+    assert_eq!(shown["details"]["parameter_size"], "");
     assert!(shown.get("modelfile").is_none());
     assert!(shown.get("template").is_none());
     assert!(shown.get("parameters").is_none());
@@ -91,7 +90,11 @@ fn show_merges_verified_install_metadata_with_loaded_capabilities() {
     assert_eq!(shown["model_info"]["phase.backend"], "llama.cpp");
     assert_eq!(shown["model_info"]["phase.context_length"], 32_768);
     assert_eq!(shown["details"]["format"], "gguf");
+    assert_eq!(shown["details"]["parameter_size"], "");
     assert_eq!(shown["details"]["quantization_level"], "Q4_K_M");
+    let tag = serde_json::to_value(tag_model_from_installed(&installed)).unwrap();
+    assert_eq!(tag["size"].as_u64(), Some(42_000));
+    assert_eq!(tag["details"]["parameter_size"], "");
     // llama.cpp executes tool calls; clients (Open WebUI) key native
     // function calling off this capability list.
     assert_eq!(
@@ -370,7 +373,8 @@ fn remote_model_picker_dispatches_exact_cid_without_claiming_installation_or_acc
     assert_eq!(tag["name"], "gemma:latest");
     assert_eq!(tag["model"], entry.caps.model_cid.to_hex());
     assert_eq!(tag["x_lucid_access"], "access_not_confirmed");
-    assert!(tag.get("size").is_none());
+    assert_eq!(tag["size"].as_u64(), Some(0));
+    assert_eq!(tag["details"]["parameter_size"], "");
     assert!(tag.get("providers").is_none());
     assert!(tag.get("host").is_none());
 }
@@ -1421,6 +1425,8 @@ async fn ollama_chat_returns_tool_calls_with_object_arguments_non_streaming() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
     let body = response.json();
     assert_eq!(body["done"], true);
+    assert_eq!(body["prompt_eval_count"], 7);
+    assert_eq!(body["eval_count"], 2);
     assert_eq!(body["done_reason"], "stop");
     assert_eq!(body["message"]["content"], "Let me check.");
     let calls = body["message"]["tool_calls"].as_array().unwrap();
@@ -1467,12 +1473,53 @@ async fn ollama_chat_streams_text_then_verified_tool_calls_then_done() {
     assert_eq!(calls[0]["function"]["arguments"]["city"], "Austin");
     assert_eq!(calls[1]["function"]["name"], "get_time");
     assert_eq!(lines[3]["done"], true);
+    assert_eq!(lines[3]["prompt_eval_count"], 7);
+    assert_eq!(lines[3]["eval_count"], 2);
     assert_eq!(lines[3]["done_reason"], "stop");
     assert_eq!(lines[3][TERMINAL_TRUST_LABEL], "local");
     assert!(lines[3].get("x_phase_commitment").is_some());
     assert_eq!(
         response.trailers.as_ref().unwrap()[HEADER_TRUST_LABEL],
         "local"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_accepts_pi_no_store_payload_and_rejects_store_true() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
+    // Pi 1.6.1 openai-completions sends these fields with its default
+    // usage and store compatibility flags.
+    let mut request = serde_json::json!({
+        "model": TOOL_MODEL,
+        "messages": [
+            {"role": "developer", "content": "Be concise."},
+            {"role": "user", "content": "What is the weather?"}
+        ],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "store": false,
+        "max_completion_tokens": 64,
+        "tools": weather_tools_json(),
+    });
+    let response = post_json(&app, "/v1/chat/completions", request.clone()).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let events = response.sse();
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert_eq!(
+        events[events.len() - 2]["usage"],
+        serde_json::json!({
+            "prompt_tokens": 7,
+            "completion_tokens": 2,
+            "total_tokens": 9,
+        })
+    );
+
+    request["store"] = serde_json::json!(true);
+    let response = post_json(&app, "/v1/chat/completions", request).await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.json()["error"]["message"],
+        "store=true is not supported by LUCID"
     );
 }
 
@@ -1504,7 +1551,14 @@ async fn openai_chat_completions_returns_string_arguments_and_tool_calls_finish(
     assert_eq!(calls[0]["type"], "function");
     assert_eq!(calls[0]["id"], "call_a");
     assert_eq!(calls[0]["function"]["arguments"], r#"{"city":"Austin"}"#);
-    assert_eq!(body["usage"]["prompt_tokens"], 7);
+    assert_eq!(
+        body["usage"],
+        serde_json::json!({
+            "prompt_tokens": 7,
+            "completion_tokens": 2,
+            "total_tokens": 9,
+        })
+    );
     assert_eq!(response.headers[HEADER_TRUST_LABEL], "local");
 }
 

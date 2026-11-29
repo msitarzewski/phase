@@ -230,8 +230,8 @@ struct TagModel {
     name: String,
     model: String,
     modified_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    size: Option<u64>,
+    // Ollama clients require an integer. Zero means size is unavailable.
+    size: u64,
     digest: String,
     details: TagModelDetails,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,6 +244,8 @@ struct TagModelDetails {
     format: Option<String>,
     family: String,
     families: Vec<String>,
+    // Neither installed nor advertised metadata records parameter counts.
+    parameter_size: String,
     quantization_level: String,
 }
 
@@ -2847,12 +2849,13 @@ fn tag_model_from_installed(model: &crate::registry::InstalledModel) -> TagModel
         name: name.clone(),
         model: name,
         modified_at: rfc3339_from_unix_millis(model.installed_at),
-        size: Some(model.size_bytes),
+        size: model.size_bytes,
         digest: format!("sha256:{}", model.model_cid.to_hex()),
         details: TagModelDetails {
             format: Some(model.format.clone()),
             family: family.clone(),
             families: vec![family],
+            parameter_size: String::new(),
             quantization_level: "unknown".to_string(),
         },
         x_lucid_access: None,
@@ -2892,7 +2895,7 @@ fn tag_model_from_caps_with_size(
         name: name.clone(),
         model: name,
         modified_at: rfc3339_from_unix_millis(caps.advertised_at),
-        size,
+        size: size.unwrap_or_default(),
         digest: format!("sha256:{}", caps.model_cid.to_hex()),
         details: model_details_from_caps(caps),
         x_lucid_access: None,
@@ -2927,6 +2930,7 @@ fn model_details_from_caps(caps: &crate::registry::ModelCapabilities) -> TagMode
         format,
         family: family.clone(),
         families: vec![family],
+        parameter_size: String::new(),
         quantization_level: caps.quantization.clone(),
     }
 }
@@ -3029,6 +3033,7 @@ fn show_response_from_installed_and_caps(
             format: Some(model.format.clone()),
             family: family.clone(),
             families: vec![family],
+            parameter_size: String::new(),
             quantization_level: caps
                 .map(|caps| caps.quantization.clone())
                 .unwrap_or_else(|| "unknown".to_string()),

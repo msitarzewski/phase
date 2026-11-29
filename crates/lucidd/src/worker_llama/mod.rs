@@ -2242,7 +2242,6 @@ fn sanitize_bounded_log_text(input: &[u8], max_chars: usize, truncated: bool) ->
 #[derive(Debug)]
 struct CompletionRequest {
     body: serde_json::Value,
-    prompt_chars: u64,
     /// `llama-server` path the body is posted to.
     endpoint: &'static str,
 }
@@ -2253,12 +2252,13 @@ const CHAT_COMPLETIONS_ENDPOINT: &str = "/v1/chat/completions";
 /// Body fields the tool path owns on `/v1/chat/completions`. They are
 /// inserted after client sampling keys, so a signed request can never
 /// override them.
-const CHAT_COMPLETIONS_SERVER_OWNED: [&str; 5] = [
+const CHAT_COMPLETIONS_SERVER_OWNED: [&str; 6] = [
     "max_tokens",
     "tools",
     "tool_choice",
     "chat_template_kwargs",
     "parallel_tool_calls",
+    "stream_options",
 ];
 
 fn build_completion_request(inference: &InferenceJobSpec) -> Result<CompletionRequest, String> {
@@ -2267,7 +2267,6 @@ fn build_completion_request(inference: &InferenceJobSpec) -> Result<CompletionRe
     } else {
         String::new() // Replaced by the loaded model's template before dispatch.
     };
-    let prompt_chars = prompt.chars().count() as u64;
     let mut body = validated_sampling_params(&inference.sampling)?;
 
     body.insert("prompt".to_string(), serde_json::Value::String(prompt));
@@ -2287,7 +2286,6 @@ fn build_completion_request(inference: &InferenceJobSpec) -> Result<CompletionRe
 
     Ok(CompletionRequest {
         body: serde_json::Value::Object(body),
-        prompt_chars,
         endpoint: NATIVE_COMPLETION_ENDPOINT,
     })
 }
@@ -2317,11 +2315,6 @@ fn build_chat_completions_request(
     }
     let mut body = validated_sampling_params(&inference.sampling)?;
 
-    let prompt_chars = inference
-        .messages
-        .iter()
-        .map(|message| message.content.chars().count() as u64)
-        .sum();
     let messages = inference
         .messages
         .iter()
@@ -2361,6 +2354,10 @@ fn build_chat_completions_request(
     }
 
     body.insert("stream".to_string(), serde_json::Value::Bool(true));
+    body.insert(
+        "stream_options".to_string(),
+        serde_json::json!({"include_usage": true}),
+    );
     body.insert("cache_prompt".to_string(), serde_json::Value::Bool(false));
     let n_predict = inference
         .max_tokens
@@ -2376,7 +2373,6 @@ fn build_chat_completions_request(
 
     Ok(CompletionRequest {
         body: serde_json::Value::Object(body),
-        prompt_chars,
         endpoint: CHAT_COMPLETIONS_ENDPOINT,
     })
 }
@@ -2586,7 +2582,7 @@ fn run_inference<D: SseFrameDecoder>(
 ) -> impl futures::Stream<Item = JobEvent> + Send + 'static {
     stream! {
         let started_at = Instant::now();
-        let CompletionRequest { body, prompt_chars, endpoint } = request;
+        let CompletionRequest { body, endpoint } = request;
         let url = format!("http://127.0.0.1:{}{endpoint}", model.port);
         let idle_timeout = timeouts.idle;
         // llama-server may hold the response headers until the first result
@@ -2615,7 +2611,7 @@ fn run_inference<D: SseFrameDecoder>(
                     &mut producer,
                     &identity,
                     manifest_hash,
-                    prompt_chars,
+                    0,
                     0,
                     started_at,
                     format!(
@@ -2641,7 +2637,7 @@ fn run_inference<D: SseFrameDecoder>(
                         &mut producer,
                         &identity,
                         manifest_hash,
-                        prompt_chars,
+                        0,
                         0,
                         started_at,
                         format!("llama-server returned {status}; {error}"),
@@ -2655,7 +2651,7 @@ fn run_inference<D: SseFrameDecoder>(
                     &mut producer,
                     &identity,
                     manifest_hash,
-                    prompt_chars,
+                    0,
                     0,
                     started_at,
                     format!("llama-server returned {status}"),
@@ -2667,7 +2663,7 @@ fn run_inference<D: SseFrameDecoder>(
                     &mut producer,
                     &identity,
                     manifest_hash,
-                    prompt_chars,
+                    0,
                     0,
                     started_at,
                     format!("request to llama-server failed: {e}"),
@@ -2683,7 +2679,7 @@ fn run_inference<D: SseFrameDecoder>(
         let mut buf = BytesMut::with_capacity(4096);
         let mut acc = CommitmentAccumulator::new();
         let mut seq: u64 = 0;
-        let mut completion_tokens: u64 = 0;
+        let mut metrics = JobMetrics::default();
         let mut cancelled = false;
         // One absolute deadline bounds every wait. It starts as the prefill
         // budget and moves to `now + idle_timeout` only when a decoded frame
@@ -2710,8 +2706,8 @@ fn run_inference<D: SseFrameDecoder>(
                         &mut producer,
                         &identity,
                         manifest_hash,
-                        prompt_chars,
-                        completion_tokens,
+                        metrics.prompt_tokens,
+                        metrics.completion_tokens,
                         started_at,
                         format!("SSE stream broke: {e}"),
                         acc.peek(),
@@ -2728,8 +2724,8 @@ fn run_inference<D: SseFrameDecoder>(
                         &mut producer,
                         &identity,
                         manifest_hash,
-                        prompt_chars,
-                        completion_tokens,
+                        metrics.prompt_tokens,
+                        metrics.completion_tokens,
                         started_at,
                         reason,
                         acc.peek(),
@@ -2766,8 +2762,8 @@ fn run_inference<D: SseFrameDecoder>(
                         &mut producer,
                         &identity,
                         manifest_hash,
-                        prompt_chars,
-                        completion_tokens,
+                        metrics.prompt_tokens,
+                        metrics.completion_tokens,
                         started_at,
                         reason,
                         acc.peek(),
@@ -2786,8 +2782,8 @@ fn run_inference<D: SseFrameDecoder>(
                         &mut producer,
                         &identity,
                         manifest_hash,
-                        prompt_chars,
-                        completion_tokens,
+                        metrics.prompt_tokens,
+                        metrics.completion_tokens,
                         started_at,
                         error.to_string(),
                         acc.peek(),
@@ -2804,8 +2800,8 @@ fn run_inference<D: SseFrameDecoder>(
                                 &mut producer,
                                 &identity,
                                 manifest_hash,
-                                prompt_chars,
-                                completion_tokens,
+                                metrics.prompt_tokens,
+                                metrics.completion_tokens,
                                 started_at,
                                 error.to_string(),
                                 acc.peek(),
@@ -2816,6 +2812,15 @@ fn run_inference<D: SseFrameDecoder>(
                     if let Some(json_part) = strip_sse_data_prefix(&frame) {
                         match decoder.decode(json_part) {
                             Ok(decoded) => {
+                                if let Some(usage) = decoded.usage {
+                                    // JobMetrics uses zero for an unreported count.
+                                    if let Some(prompt_tokens) = usage.prompt_tokens {
+                                        metrics.prompt_tokens = prompt_tokens;
+                                    }
+                                    if let Some(completion_tokens) = usage.completion_tokens {
+                                        metrics.completion_tokens = completion_tokens;
+                                    }
+                                }
                                 if decoded.progress {
                                     generating = true;
                                     progress_deadline = tokio::time::Instant::now() + idle_timeout;
@@ -2828,7 +2833,6 @@ fn run_inference<D: SseFrameDecoder>(
                                     };
                                     acc.update(&chunk);
                                     seq += 1;
-                                    completion_tokens += 1;
                                     yield JobEvent::Output(chunk);
                                 }
                                 if decoded.terminal {
@@ -2847,8 +2851,8 @@ fn run_inference<D: SseFrameDecoder>(
                                     &mut producer,
                                     &identity,
                                     manifest_hash,
-                                    prompt_chars,
-                                    completion_tokens,
+                                    metrics.prompt_tokens,
+                                    metrics.completion_tokens,
                                     started_at,
                                     e.message,
                                     acc.peek(),
@@ -2894,8 +2898,8 @@ fn run_inference<D: SseFrameDecoder>(
                         &mut producer,
                         &identity,
                         manifest_hash,
-                        prompt_chars,
-                        completion_tokens,
+                        metrics.prompt_tokens,
+                        metrics.completion_tokens,
                         started_at,
                         reason,
                         acc.peek(),
@@ -2905,6 +2909,7 @@ fn run_inference<D: SseFrameDecoder>(
             }
         };
         let (commitment, count) = acc.finalize();
+        metrics.total_duration_ms = started_at.elapsed().as_millis() as u64;
 
         let result = JobResult {
             job_spec_hash: manifest_hash,
@@ -2912,12 +2917,7 @@ fn run_inference<D: SseFrameDecoder>(
             output_chunk_count: count,
             completion,
             resumption: None,
-            metrics: JobMetrics {
-                total_duration_ms: started_at.elapsed().as_millis() as u64,
-                prompt_tokens: prompt_chars,
-                completion_tokens,
-                ..Default::default()
-            },
+            metrics,
         };
 
         let receipt = ReceiptBuilder::new(result.clone(), manifest_hash)
@@ -3246,8 +3246,8 @@ fn emit_final_error_with_output(
     }
 }
 
-/// One streamed frame on `POST /completion`. We only care about three
-/// fields — anything else (timings, generation_settings, etc.) we skip.
+/// One streamed frame on `POST /completion`. Usage fields are best-effort
+/// metadata and only used from the terminal frame.
 #[derive(Debug, Deserialize)]
 struct CompletionFrame {
     #[serde(default)]
@@ -3256,6 +3256,12 @@ struct CompletionFrame {
     stop: bool,
     #[serde(default)]
     stop_type: Option<String>,
+    #[serde(default)]
+    tokens_evaluated: serde_json::Value,
+    #[serde(default)]
+    tokens_predicted: serde_json::Value,
+    #[serde(default)]
+    timings: serde_json::Value,
 }
 
 fn decode_completion_frame(json: &[u8]) -> Result<CompletionFrame, String> {
@@ -3281,6 +3287,12 @@ fn validate_completion_eof(saw_terminal_stop: bool, buffered: &[u8]) -> Result<(
 // SSE frame decoders
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq, Eq)]
+struct TokenUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+}
+
 /// What one SSE `data:` payload contributed to the job stream.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DecodedFrame {
@@ -3293,6 +3305,7 @@ struct DecodedFrame {
     /// hang watchdog's deadline; empty role-only or content-less frames
     /// (which llama-server may send before prefill finishes) do not.
     progress: bool,
+    usage: Option<TokenUsage>,
 }
 
 /// A frame the decoder refused. Error text is fixed or numeric — never
@@ -3358,6 +3371,16 @@ impl SseFrameDecoder for NativeCompletionDecoder {
             progress: !frame.content.is_empty() || frame.stop,
             text: (!frame.content.is_empty()).then_some(frame.content),
             terminal: frame.stop,
+            usage: frame.stop.then(|| TokenUsage {
+                prompt_tokens: frame
+                    .tokens_evaluated
+                    .as_u64()
+                    .or_else(|| frame.timings["prompt_n"].as_u64()),
+                completion_tokens: frame
+                    .tokens_predicted
+                    .as_u64()
+                    .or_else(|| frame.timings["predicted_n"].as_u64()),
+            }),
         })
     }
 
@@ -3385,13 +3408,15 @@ impl SseFrameDecoder for NativeCompletionDecoder {
 }
 
 /// One OpenAI-style streamed chunk from `POST /v1/chat/completions`.
-/// Unknown fields (`usage`, `timings`, `model`, ...) are ignored.
+/// Only choices, errors, and best-effort token usage are read.
 #[derive(Debug, Deserialize)]
 struct ChatCompletionChunk {
     #[serde(default)]
     choices: Vec<ChatCompletionChoice>,
     #[serde(default)]
     error: Option<serde_json::Value>,
+    #[serde(default)]
+    usage: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3560,6 +3585,7 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
                 text: None,
                 terminal: true,
                 progress: true,
+                usage: None,
             });
         }
         let chunk: ChatCompletionChunk = serde_json::from_slice(data).map_err(|_| {
@@ -3570,10 +3596,17 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
                 "llama-server reported an error mid-stream",
             ));
         }
+        let usage = chunk.usage.is_object().then(|| TokenUsage {
+            prompt_tokens: chunk.usage["prompt_tokens"].as_u64(),
+            completion_tokens: chunk.usage["completion_tokens"].as_u64(),
+        });
         let mut choices = chunk.choices.into_iter();
         let Some(choice) = choices.next() else {
-            // Usage/timings-only frames carry no choices.
-            return Ok(DecodedFrame::default());
+            // A usage-only frame carries no output and cannot move the watchdog.
+            return Ok(DecodedFrame {
+                usage,
+                ..Default::default()
+            });
         };
         if choices.next().is_some() {
             return Err(DecodeError::protocol(
@@ -3607,6 +3640,7 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
             text: delta.content.filter(|text| !text.is_empty()),
             terminal: false,
             progress,
+            usage,
         })
     }
 
@@ -3764,7 +3798,6 @@ async fn apply_chat_template(
     })
     .await
     .map_err(|_| WorkerError::Other("chat template request timed out".into()))??;
-    request.prompt_chars = formatted.chars().count() as u64;
     request.body["prompt"] = serde_json::Value::String(formatted);
     Ok(())
 }
