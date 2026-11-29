@@ -1040,7 +1040,13 @@ async fn install_update(
     {
         return Err("An update is already in progress.".to_string());
     }
-    let res = install_update_inner(&ctrl, &tag).await;
+    let res = install_update_inner(
+        ctrl.inner(),
+        &tag,
+        #[cfg(windows)]
+        window.app_handle(),
+    )
+    .await;
     if !res.as_ref().is_ok_and(|update| update.installed) {
         ctrl.updating
             .store(false, std::sync::atomic::Ordering::Release);
@@ -1049,8 +1055,9 @@ async fn install_update(
 }
 
 async fn install_update_inner(
-    ctrl: &AppController,
+    ctrl: &Arc<AppController>,
     requested_tag: &str,
+    #[cfg(windows)] app: &AppHandle,
 ) -> Result<DesktopUpdateInstall> {
     validate_release_tag(requested_tag)?;
     // Re-run our own release check rather than trusting an arbitrary webview tag,
@@ -1156,9 +1163,15 @@ async fn install_update_inner(
 
     #[cfg(windows)]
     {
-        let result =
-            install_verified_windows_app(ctrl, &archive_path, tag, &asset_name, &expected_sha256)
-                .await;
+        let result = install_verified_windows_app(
+            ctrl,
+            app,
+            &archive_path,
+            tag,
+            &asset_name,
+            &expected_sha256,
+        )
+        .await;
         let _ = fs::remove_dir_all(&temp_dir);
         result
     }
@@ -1374,7 +1387,8 @@ async fn run_windows_update_helper(command: std::process::Command, action: &str)
 
 #[cfg(windows)]
 async fn install_verified_windows_app(
-    ctrl: &AppController,
+    ctrl: &Arc<AppController>,
+    app: &AppHandle,
     archive_path: &Path,
     tag: &str,
     asset_name: &str,
@@ -1441,12 +1455,27 @@ async fn install_verified_windows_app(
         .await?;
 
         ctrl.stop_daemon().await;
-        std::process::Command::new(&staged)
+        let mut installer = std::process::Command::new(&staged)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .context("launch verified LUCID NSIS installer")?;
+        let ctrl = Arc::clone(ctrl);
+        let app = app.clone();
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || installer.wait()).await {
+                Ok(Ok(status)) if !status.success() => {
+                    ctrl.updating.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Err(error) = ctrl.ensure_started(&app).await {
+                        eprintln!("LUCID could not restart the local engine after setup exited ({status}): {error}");
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => eprintln!("LUCID could not wait for setup: {error}"),
+                Err(error) => eprintln!("LUCID setup watcher stopped: {error}"),
+            }
+        });
         Ok(DesktopUpdateInstall {
             tag: tag.to_string(),
             asset_name: asset_name.to_string(),

@@ -63,13 +63,13 @@ Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitar
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
 ```
 
-Add `-Silent` for unattended setup or `-Tag <release-tag>` for a particular release. Check for updates in **Settings & Safety → Software Updates**. Desktop checks the published SHA-256, Authenticode signature, Code Signing EKU, RFC 3161 timestamp, and the publisher pinned in the signed release. Complete setup and reopen LUCID.
+Add `-Silent` for unattended setup or `-Tag <release-tag>` for a particular release. Check for updates in **Settings & Safety → Software Updates**. Desktop checks the published SHA-256, Authenticode signature, Code Signing EKU, RFC 3161 timestamp, and the exact release publisher subject embedded at build time. Complete setup and reopen LUCID.
 
 ### Standalone CLI
 
 Run the same script without `-Desktop` to install `lucidd.exe` to `%LOCALAPPDATA%\LUCID\bin` and add it to your user `PATH`. Open a new terminal after setup.
 
-Both PowerShell install modes require a matching SHA-256 and valid, timestamped Authenticode signature. Use `-ExpectedPublisher '<exact certificate subject>'` when you have a publisher subject from a trusted source. Offline installs use `-FromDir <folder>` with the asset and `SHA256SUMS.txt`. For an intentionally unsigned local test build, also pass `-AllowUnsigned`. Desktop auto-update refuses unsigned development builds and unverified installers.
+Both PowerShell install modes require a matching SHA-256 and a valid Authenticode signature with an RFC 3161 timestamp and the Code Signing EKU. By default, the signature must chain through the Microsoft Azure Artifact Signing public-trust CA. Use `-ExpectedPublisher '<exact certificate subject>'` to require an exact subject from a trusted source in place of the Azure signing requirement. Offline installs use `-FromDir <folder>` with the asset and `SHA256SUMS.txt`. For an intentionally unsigned local test build, also pass `-AllowUnsigned`. Desktop auto-update refuses unsigned development builds and unverified installers.
 
 ## Verify checksums manually
 

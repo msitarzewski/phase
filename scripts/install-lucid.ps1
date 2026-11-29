@@ -17,8 +17,11 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 if ($PSVersionTable.PSEdition -eq "Desktop") {
-    # Windows PowerShell 5.1 (.NET Framework 4.8) may default to older TLS protocols.
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    # Preserve the OS defaults and add TLS 1.2 only to an explicit protocol list.
+    $protocols = [Net.ServicePointManager]::SecurityProtocol
+    if ($protocols -ne [Net.SecurityProtocolType]::SystemDefault) {
+        [Net.ServicePointManager]::SecurityProtocol = $protocols -bor [Net.SecurityProtocolType]::Tls12
+    }
 }
 
 $Target = "x86_64-pc-windows-msvc"
@@ -78,6 +81,110 @@ function Get-ExpectedHash {
     return $checksumMatches[0]
 }
 
+# Windows verifies the executable and timestamp with WinVerifyTrust. Read the
+# single embedded signature to distinguish RFC 3161 from legacy countersigning
+# and to supply the embedded intermediate certificates to X509Chain.
+function Get-LucidAuthenticodeCms {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+
+    if ($PSVersionTable.PSEdition -eq "Desktop") {
+        Add-Type -AssemblyName System.Security
+    }
+    else {
+        Add-Type -AssemblyName System.Security.Cryptography.Pkcs
+    }
+
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($FilePath))
+    try {
+        $stream = $reader.BaseStream
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) {
+            throw "Expected a Windows PE executable."
+        }
+        $stream.Position = 0x3c
+        $peOffset = [long]$reader.ReadUInt32()
+        if ($peOffset -lt 64 -or ($peOffset + 24) -gt $stream.Length) {
+            throw "Invalid Windows PE header offset."
+        }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550) {
+            throw "Invalid Windows PE header."
+        }
+        $stream.Position = $peOffset + 20
+        $optionalLength = $reader.ReadUInt16()
+        $optionalOffset = $peOffset + 24
+        if ($optionalLength -lt 2 -or ($optionalOffset + $optionalLength) -gt $stream.Length) {
+            throw "Invalid Windows PE optional header."
+        }
+        $stream.Position = $optionalOffset
+        $directoryOffset = switch ($reader.ReadUInt16()) {
+            { $_ -eq 0x10b } { 96 }
+            { $_ -eq 0x20b } { 112 }
+            default { throw "Unsupported Windows PE optional header." }
+        }
+        if ($optionalLength -lt ($directoryOffset + 40)) {
+            throw "The Windows PE certificate directory is missing."
+        }
+        $stream.Position = $optionalOffset + $directoryOffset - 4
+        if ($reader.ReadUInt32() -lt 5) {
+            throw "The Windows PE certificate directory is missing."
+        }
+        $stream.Position = $optionalOffset + $directoryOffset + 32
+        $certOffset = [long]$reader.ReadUInt32()
+        $tableLength = [long]$reader.ReadUInt32()
+        if ($certOffset -lt ($optionalOffset + $optionalLength) -or ($certOffset % 8) -ne 0 -or
+            $tableLength -le 8 -or $tableLength -gt 1MB -or ($certOffset + $tableLength) -gt $stream.Length) {
+            throw "Invalid Windows PE certificate table."
+        }
+        $stream.Position = $certOffset
+        $certLength = [long]$reader.ReadUInt32()
+        $revision = $reader.ReadUInt16()
+        $certType = $reader.ReadUInt16()
+        if ($certLength -le 8 -or $certLength -gt $tableLength -or ($tableLength - $certLength) -gt 7 -or
+            $revision -ne 0x0200 -or $certType -ne 0x0002) {
+            throw "Expected one embedded Authenticode signature."
+        }
+        $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+        $cms.Decode($reader.ReadBytes([int]($certLength - 8)))
+        return $cms
+    }
+    finally {
+        $reader.Dispose()
+    }
+}
+
+function Assert-LucidArtifactSigningChain {
+    param(
+        [Security.Cryptography.X509Certificates.X509Certificate2]$Signer,
+        [Security.Cryptography.X509Certificates.X509Certificate2Collection]$EmbeddedCertificates
+    )
+
+    # Microsoft ID Verified Code Signing PCA 2021, SHA-256 of the CA certificate.
+    $artifactSigningPca = "3D29798CC5D3F0644A7E0DC9CB1CADE523EA5EC83B335109B605BFEAA7D5F5C1"
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $chain.ChainPolicy.ExtraStore.AddRange($EmbeddedCertificates)
+        # Windows already verified trust at signing time. Rebuild the chain for
+        # the CA comparison even after the 72-hour signing certificate expires.
+        $chain.ChainPolicy.VerificationFlags = "IgnoreNotTimeValid"
+        $chain.ChainPolicy.RevocationMode = "NoCheck"
+        if ($chain.Build($Signer)) {
+            for ($i = 1; $i -lt $chain.ChainElements.Count; $i++) {
+                $certificate = $chain.ChainElements[$i].Certificate
+                $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($certificate.RawData)).Replace("-", "")
+                if ($fingerprint -ceq $artifactSigningPca) {
+                    return
+                }
+            }
+        }
+        throw "The signer must chain through Microsoft ID Verified Code Signing PCA 2021. Use -ExpectedPublisher to pin a different trusted signer explicitly."
+    }
+    finally {
+        $sha256.Dispose()
+        $chain.Dispose()
+    }
+}
+
 function Assert-LucidAuthenticode {
     param([Parameter(Mandatory = $true)][string]$FilePath)
 
@@ -87,7 +194,8 @@ function Assert-LucidAuthenticode {
         Write-Warning "Installing an unsigned test build because -AllowUnsigned was supplied."
         return
     }
-    if ($sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate -or
+    if ($sig.Status -ne "Valid" -or $sig.SignatureType -ne "Authenticode" -or
+        $null -eq $sig.SignerCertificate -or
         $null -eq $sig.TimeStamperCertificate) {
         throw "A valid, timestamped Authenticode signature is required for $FilePath (status: $($sig.Status))."
     }
@@ -95,8 +203,38 @@ function Assert-LucidAuthenticode {
     if ($null -eq $eku -or "1.3.6.1.5.5.7.3.3" -notin $eku.EnhancedKeyUsages.Value) {
         throw "The signer does not have the Code Signing certificate EKU."
     }
-    if ($ExpectedPublisher -and $sig.SignerCertificate.Subject -cne $ExpectedPublisher) {
-        throw "The installer signature does not match the expected publisher."
+    $cms = Get-LucidAuthenticodeCms -FilePath $FilePath
+    if ($cms.SignerInfos.Count -ne 1 -or $null -eq $cms.SignerInfos[0].Certificate -or
+        $cms.SignerInfos[0].Certificate.Thumbprint -cne $sig.SignerCertificate.Thumbprint) {
+        throw "The embedded Authenticode signer does not match the signer validated by Windows."
+    }
+    $signerInfo = $cms.SignerInfos[0]
+    $unsignedAttributes = $signerInfo.UnsignedAttributes
+    if ($signerInfo.CounterSignerInfos.Count -ne 0 -or
+        ($unsignedAttributes | Where-Object { $_.Oid.Value -eq "1.3.6.1.4.1.311.2.4.1" })) {
+        throw "Legacy countersignatures and nested Authenticode signatures are unsupported."
+    }
+    $timestamps = @($unsignedAttributes | Where-Object { $_.Oid.Value -eq "1.3.6.1.4.1.311.3.3.1" })
+    if ($timestamps.Count -ne 1 -or $timestamps[0].Values.Count -ne 1) {
+        throw "The signature must include one RFC 3161 Authenticode timestamp."
+    }
+    $timestamp = [Security.Cryptography.Pkcs.SignedCms]::new()
+    $timestamp.Decode($timestamps[0].Values[0].RawData)
+    if ($timestamp.ContentInfo.ContentType.Value -ne "1.2.840.113549.1.9.16.1.4" -or
+        $timestamp.SignerInfos.Count -ne 1 -or $null -eq $timestamp.SignerInfos[0].Certificate -or
+        $timestamp.SignerInfos[0].Certificate.Thumbprint -cne $sig.TimeStamperCertificate.Thumbprint) {
+        throw "The RFC 3161 timestamp does not match the timestamp validated by Windows."
+    }
+    if ($ExpectedPublisher) {
+        if ($sig.SignerCertificate.Subject -cne $ExpectedPublisher) {
+            throw "The signature does not match the expected publisher."
+        }
+    }
+    else {
+        if ("1.3.6.1.4.1.311.97.1.0" -notin $eku.EnhancedKeyUsages.Value) {
+            throw "The signer does not have the Microsoft Artifact Signing Public Trust EKU."
+        }
+        Assert-LucidArtifactSigningChain -Signer $sig.SignerCertificate -EmbeddedCertificates $cms.Certificates
     }
     Write-Host "Verified Authenticode publisher: $($sig.SignerCertificate.Subject)"
 }
@@ -220,11 +358,12 @@ try {
 
     if ($Desktop) {
         Assert-LucidAuthenticode -FilePath $archivePath
-        $launch = @{ FilePath = $archivePath; Wait = $true; PassThru = $true }
+        $launch = @{ FilePath = $archivePath; PassThru = $true }
         if ($Silent) {
             $launch.ArgumentList = "/S"
         }
         $proc = Start-Process @launch
+        $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) {
             throw "LUCID Desktop setup exited with code $($proc.ExitCode)"
         }

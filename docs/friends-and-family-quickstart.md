@@ -60,7 +60,7 @@ Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitar
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
 ```
 
-The script checks the release SHA-256 and timestamped Authenticode signature. Add `-Silent` for unattended setup or `-Tag <release-tag>` to select a release. Omit `-Desktop` to install only `lucidd.exe` under your local app-data folder. Desktop updates are available under **Settings & Safety → Software Updates**.
+The script checks the release SHA-256 and a valid, RFC 3161–timestamped Microsoft Azure Artifact Signing signature. Use `-ExpectedPublisher` with the exact certificate subject from a trusted source to pin that publisher explicitly. Add `-Silent` for unattended setup or `-Tag <release-tag>` to select a release. Omit `-Desktop` to install only `lucidd.exe` under your local app-data folder. In-app Desktop updates are available under **Settings & Safety → Software Updates** and pin the exact release publisher subject embedded at build time.
 
 ## 2. Join your friend's circle (about 5 seconds)
 

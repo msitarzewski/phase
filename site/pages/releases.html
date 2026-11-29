@@ -55,7 +55,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
     </div>
     <div>
       <h3>Windows (Azure Artifact Signing)</h3>
-      <p>Release CI uses <strong>Azure Artifact Signing</strong> to sign <code>lucidd.exe</code>, the Desktop executable, and the NSIS installer and uninstaller with timestamped Authenticode signatures. Desktop updates verify the release SHA-256, the Windows signature, and the pinned publisher before opening setup.</p>
+      <p>Release CI uses <strong>Azure Artifact Signing</strong> to sign <code>lucidd.exe</code>, the Desktop executable, and the NSIS installer and uninstaller with timestamped Authenticode signatures. The PowerShell installer verifies SHA-256 and a valid, RFC 3161&ndash;timestamped Microsoft Azure Artifact Signing signature by default. Use <code>-ExpectedPublisher</code> to pin the exact signer subject explicitly. In-app Desktop updates verify SHA-256 and Authenticode and pin the exact release publisher subject embedded at build time.</p>
     </div>
   </div>
 </section>
