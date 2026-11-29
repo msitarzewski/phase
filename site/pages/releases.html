@@ -37,9 +37,9 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
     <div class="card">
       <span class="glyph" aria-hidden="true">⊞</span>
-      <h3>Windows x86_64 <span class="pill">CLI</span></h3>
-      <p>Native <code>x86_64-pc-windows-msvc</code> binary (<code>lucidd.exe</code>) installed to <code>%LOCALAPPDATA%\LUCID\bin</code> with zip traversal protection and fail-closed SHA-256 verification.</p>
-      <div class="cmd-box"><code>irm https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 | iex</code></div>
+      <h3>Windows x86_64 <span class="pill ok">Desktop + CLI</span></h3>
+      <p>Download the signed <code>LUCID-&lt;version&gt;-x86_64-pc-windows-msvc-setup.exe</code> for per-user setup without elevation. PowerShell supports <code>install-lucid.ps1 -Desktop</code> for the GUI or the default CLI install to <code>%LOCALAPPDATA%\LUCID\bin</code>.</p>
+      <p><a href="help/install.html#windows-x86_64">Windows install and update instructions →</a></p>
     </div>
   </div>
 
@@ -55,7 +55,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
     </div>
     <div>
       <h3>Windows (Azure Artifact Signing)</h3>
-      <p>Windows release builds sign <code>lucidd.exe</code> via <strong>Azure Artifact Signing</strong> (Public Trust, SHA-256 Authenticode + RFC 3161 timestamp via <code>http://timestamp.acs.microsoft.com</code>) using SHA-256-pinned NuGet SDK tools and GitHub OIDC inside a reviewer-gated <code>release</code> environment, then verify with <code>signtool verify /pa</code> before zipping.</p>
+      <p>Release CI uses <strong>Azure Artifact Signing</strong> to sign <code>lucidd.exe</code>, the Desktop executable, and the NSIS installer and uninstaller with timestamped Authenticode signatures. The PowerShell installer verifies SHA-256 and a valid, RFC 3161&ndash;timestamped Microsoft Azure Artifact Signing signature by default. Use <code>-ExpectedPublisher</code> to pin the exact signer subject explicitly. In-app Desktop updates verify SHA-256 and Authenticode and pin the exact release publisher subject embedded at build time.</p>
     </div>
   </div>
 </section>

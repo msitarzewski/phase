@@ -38,6 +38,8 @@ use tokio::sync::Mutex;
 const DEFAULT_API_PORT: u16 = 11435;
 const DEFAULT_CHAT_URL: &str = "http://localhost:3000";
 const MAX_INVITATION_LEN: usize = 16 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn response_trust_label(headers: &reqwest::header::HeaderMap) -> Option<&'static str> {
     let mut values = headers.get_all("x-lucid-trust-label").iter();
@@ -117,10 +119,10 @@ impl AppController {
     }
 
     async fn ensure_started(&self, app: &AppHandle) -> Result<(u16, String)> {
+        let mut guard = self.daemon.lock().await;
         if self.updating.load(std::sync::atomic::Ordering::Acquire) {
             bail!("LUCID is installing an update; reopen LUCID once complete.");
         }
-        let mut guard = self.daemon.lock().await;
         if let Some(d) = guard.as_mut() {
             if d.child.try_wait()?.is_none() {
                 return Ok((d.port, d.token.clone()));
@@ -156,11 +158,36 @@ impl AppController {
         cmd.env("LUCIDD_PORT", port.to_string());
         cmd.env("RUST_LOG", "warn,lucidd=info");
         cmd.env("NO_COLOR", "1");
-        if let Some(home) = dirs::home_dir() {
-            cmd.env("HOME", home);
+        #[cfg(unix)]
+        {
+            if let Some(home) = dirs::home_dir() {
+                cmd.env("HOME", home);
+            }
+            cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+            cmd.env("TMPDIR", std::env::temp_dir());
         }
-        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-        cmd.env("TMPDIR", std::env::temp_dir());
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let sys_root = windows_system_root()?;
+            cmd.env("SystemRoot", &sys_root);
+            for key in [
+                "WINDIR",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "TEMP",
+                "TMP",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            cmd.env(
+                "PATH",
+                format!("{}\\System32;{}", sys_root.display(), sys_root.display()),
+            );
+        }
         cmd.current_dir(&self.state_dir);
         cmd.arg("--identity-path").arg(&identity_path);
         cmd.arg("--policy-config").arg(&policy_path);
@@ -240,6 +267,7 @@ impl AppController {
     async fn stop_daemon(&self) {
         let mut guard = self.daemon.lock().await;
         if let Some(mut d) = guard.take() {
+            drop(d._lifeline.take());
             // Try graceful SIGTERM first on Unix so lucidd's shutdown handler
             // reaps child llama-server / mlx_lm.server / ggml-rpc-server
             // processes cleanly and frees GPU VRAM before falling back to SIGKILL.
@@ -259,7 +287,12 @@ impl AppController {
             } else {
                 false
             };
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let exited_gracefully = matches!(
+                tokio::time::timeout(Duration::from_secs(3), d.child.wait()).await,
+                Ok(Ok(_))
+            );
+            #[cfg(not(any(unix, windows)))]
             let exited_gracefully = false;
 
             if !exited_gracefully {
@@ -394,10 +427,7 @@ async fn open_monitor_window(window: tauri::WebviewWindow, app: AppHandle) -> Re
 }
 
 #[tauri::command]
-async fn set_monitor_always_on_top(
-    app: AppHandle,
-    always_on_top: bool,
-) -> Result<(), String> {
+async fn set_monitor_always_on_top(app: AppHandle, always_on_top: bool) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("monitor") {
         window
             .set_always_on_top(always_on_top)
@@ -764,11 +794,15 @@ struct GhAsset {
 }
 
 fn desktop_update_asset_pattern() -> Result<(&'static str, &'static str, bool)> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    desktop_asset_pattern_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn desktop_asset_pattern_for(os: &str, arch: &str) -> Result<(&'static str, &'static str, bool)> {
+    match (os, arch) {
         ("macos", "aarch64") => Ok(("LUCID-", "-aarch64-apple-darwin.zip", true)),
         ("linux", "x86_64") => Ok(("LUCID_", "_amd64.deb", false)),
         ("linux", "aarch64") => Ok(("LUCID_", "_arm64.deb", false)),
-        ("windows", "x86_64") => Ok(("lucidd-", "-x86_64-pc-windows-msvc.zip", false)),
+        ("windows", "x86_64") => Ok(("LUCID-", "-x86_64-pc-windows-msvc-setup.exe", true)),
         (os, arch) => bail!("unsupported desktop update platform: {os}/{arch}"),
     }
 }
@@ -909,17 +943,20 @@ fn select_verified_sum_entry(sums: &str, prefix: &str, suffix: &str) -> Result<(
         );
     }
     let (name, hash) = matches.remove(0);
-    if name.contains('/')
-        || name.contains('\\')
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || name.contains("..")
-        || Path::new(&name).file_name().and_then(|s| s.to_str()) != Some(name.as_str())
     {
         bail!("unsafe release asset filename in SHA256SUMS.txt");
     }
     Ok((name, hash))
 }
 
-async fn read_bounded_reqwest_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+async fn read_bounded_reqwest_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.context("read HTTP chunk")? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
@@ -1003,15 +1040,25 @@ async fn install_update(
     {
         return Err("An update is already in progress.".to_string());
     }
-    let res = install_update_inner(&ctrl, &tag).await;
-    if res.is_err() {
+    let res = install_update_inner(
+        ctrl.inner(),
+        &tag,
+        #[cfg(windows)]
+        window.app_handle(),
+    )
+    .await;
+    if !res.as_ref().is_ok_and(|update| update.installed) {
         ctrl.updating
             .store(false, std::sync::atomic::Ordering::Release);
     }
     res.map_err(|e| e.to_string())
 }
 
-async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Result<DesktopUpdateInstall> {
+async fn install_update_inner(
+    ctrl: &Arc<AppController>,
+    requested_tag: &str,
+    #[cfg(windows)] app: &AppHandle,
+) -> Result<DesktopUpdateInstall> {
     validate_release_tag(requested_tag)?;
     // Re-run our own release check rather than trusting an arbitrary webview tag,
     // and refuse silent downgrades.
@@ -1041,7 +1088,10 @@ async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Resu
         .await
         .context("download SHA256SUMS.txt")?;
     if !sums_resp.status().is_success() {
-        bail!("SHA256SUMS.txt download failed (HTTP {})", sums_resp.status());
+        bail!(
+            "SHA256SUMS.txt download failed (HTTP {})",
+            sums_resp.status()
+        );
     }
     let sums_bytes = read_bounded_reqwest_bytes(sums_resp, MAX_UPDATE_SUMS_BYTES).await?;
     let sums_text = String::from_utf8(sums_bytes).context("invalid UTF-8 in SHA256SUMS.txt")?;
@@ -1062,11 +1112,18 @@ async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Resu
         .with_context(|| format!("download {asset_name}"))?;
     if !asset_resp.status().is_success() {
         let _ = fs::remove_dir_all(&temp_dir);
-        bail!("download {asset_name} failed (HTTP {})", asset_resp.status());
+        bail!(
+            "download {asset_name} failed (HTTP {})",
+            asset_resp.status()
+        );
     }
     {
         use std::io::Write;
-        let mut file = fs::File::create(&archive_path).context("create staged update file")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&archive_path)
+            .context("create staged update file")?;
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
         while let Some(chunk) = asset_resp.chunk().await.context("read update archive")? {
@@ -1079,7 +1136,7 @@ async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Resu
             hasher.update(&chunk);
             file.write_all(&chunk).context("write update archive")?;
         }
-        file.sync_all().ok();
+        file.sync_all().context("sync staged update file")?;
         let actual_sha256 = hex::encode(hasher.finalize());
         if actual_sha256 != expected_sha256 {
             let _ = fs::remove_dir_all(&temp_dir);
@@ -1091,12 +1148,35 @@ async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Resu
 
     #[cfg(target_os = "macos")]
     {
-        let res = install_verified_macos_app(ctrl, &archive_path, &temp_dir, tag, &asset_name, &expected_sha256).await;
+        let res = install_verified_macos_app(
+            ctrl,
+            &archive_path,
+            &temp_dir,
+            tag,
+            &asset_name,
+            &expected_sha256,
+        )
+        .await;
         let _ = fs::remove_dir_all(&temp_dir);
         res
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let result = install_verified_windows_app(
+            ctrl,
+            app,
+            &archive_path,
+            tag,
+            &asset_name,
+            &expected_sha256,
+        )
+        .await;
+        let _ = fs::remove_dir_all(&temp_dir);
+        result
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = ctrl;
         let dest_dir = dirs::download_dir().unwrap_or_else(|| ctrl.state_dir.join("updates"));
@@ -1127,6 +1207,290 @@ async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Resu
             detail,
         })
     }
+}
+
+#[cfg(windows)]
+fn windows_system_root() -> Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    if !root.is_absolute() {
+        bail!("SystemRoot must be an absolute Windows path");
+    }
+    Ok(root)
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_VERIFY_INSTALLER: &str = r#"
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$sig = Get-AuthenticodeSignature -LiteralPath $env:LUCID_VERIFY_INSTALLER
+if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or $null -eq $sig.TimeStamperCertificate) {
+    throw "Installer requires a valid, timestamped Authenticode signature"
+}
+$eku = $sig.SignerCertificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' }
+if ($null -eq $eku -or '1.3.6.1.5.5.7.3.3' -notin $eku.EnhancedKeyUsages.Value) {
+    throw "Installer certificate lacks the Code Signing EKU"
+}
+if ([string]::IsNullOrWhiteSpace($env:LUCID_EXPECTED_PUBLISHER) -or
+    $sig.SignerCertificate.Subject -cne $env:LUCID_EXPECTED_PUBLISHER) {
+    throw "Installer publisher does not match the LUCID release signing profile"
+}
+$cur = Get-AuthenticodeSignature -LiteralPath $env:LUCID_CURRENT_EXE
+if ($cur.Status -eq 'Valid' -and $null -ne $cur.SignerCertificate) {
+    if ($sig.SignerCertificate.Subject -cne $cur.SignerCertificate.Subject) {
+        throw "Installer publisher does not match the running LUCID executable"
+    }
+} else {
+    throw "The running LUCID executable is unsigned or its signature could not be verified"
+}
+
+# WinVerifyTrust validated the signature and timestamp above. Confirm that the
+# authenticated signer carries an RFC 3161 token, not a legacy countersignature.
+Add-Type -AssemblyName System.Security
+$reader = [IO.BinaryReader]::new([IO.File]::OpenRead($env:LUCID_VERIFY_INSTALLER))
+try {
+    $reader.BaseStream.Position = 0x3c
+    $pe = [long]$reader.ReadUInt32()
+    $reader.BaseStream.Position = $pe
+    if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid installer PE header" }
+    $optional = $pe + 24
+    $reader.BaseStream.Position = $optional
+    $magic = $reader.ReadUInt16()
+    if ($magic -eq 0x10b) { $directories = $optional + 96 }
+    elseif ($magic -eq 0x20b) { $directories = $optional + 112 }
+    else { throw "Unsupported installer PE header" }
+    $reader.BaseStream.Position = $directories + 32
+    $offset = [long]$reader.ReadUInt32()
+    $tableSize = [long]$reader.ReadUInt32()
+    $end = $offset + $tableSize
+    if ($offset -eq 0 -or $tableSize -gt 4194304 -or $end -gt $reader.BaseStream.Length) {
+        throw "Invalid installer certificate table"
+    }
+    while ($offset + 8 -le $end) {
+        $reader.BaseStream.Position = $offset
+        $length = [long]$reader.ReadUInt32()
+        $revision = $reader.ReadUInt16()
+        $type = $reader.ReadUInt16()
+        if ($length -le 8 -or $offset + $length -gt $end) { throw "Invalid installer certificate entry" }
+        if ($revision -eq 0x200 -and $type -eq 2) {
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode($reader.ReadBytes([int]($length - 8)))
+            foreach ($signer in $cms.SignerInfos) {
+                if ($null -eq $signer.Certificate -or
+                    $signer.Certificate.Thumbprint -ne $sig.SignerCertificate.Thumbprint) { continue }
+                foreach ($attribute in $signer.UnsignedAttributes) {
+                    if ($attribute.Oid.Value -ne '1.3.6.1.4.1.311.3.3.1' -and
+                        $attribute.Oid.Value -ne '1.2.840.113549.1.9.16.2.14') { continue }
+                    foreach ($value in $attribute.Values) {
+                        $timestamp = [Security.Cryptography.Pkcs.SignedCms]::new()
+                        $timestamp.Decode($value.RawData)
+                        if ($timestamp.ContentInfo.ContentType.Value -eq '1.2.840.113549.1.9.16.1.4') {
+                            foreach ($tsa in $timestamp.SignerInfos) {
+                                if ($null -ne $tsa.Certificate -and
+                                    $tsa.Certificate.Thumbprint -eq $sig.TimeStamperCertificate.Thumbprint) {
+                                    $timestamp.CheckSignature($true)
+                                    exit 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        $offset += $length + ((8 - ($length % 8)) % 8)
+    }
+} finally { $reader.Dispose() }
+throw "Installer lacks an RFC 3161 timestamp for its Authenticode signer"
+"#;
+
+#[cfg(windows)]
+const WINDOWS_PRIVATE_UPDATE_DIRECTORY: &str = r#"
+$ErrorActionPreference = 'Stop'
+$path = $env:LUCID_UPDATE_DIR
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($user)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $user, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+if ([IO.Directory]::Exists($path)) {
+    if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Update staging directory cannot be a reparse point"
+    }
+    [IO.Directory]::SetAccessControl($path, $acl)
+} else {
+    [void][IO.Directory]::CreateDirectory($path, $acl)
+}
+"#;
+
+#[cfg(any(windows, test))]
+fn windows_powershell_command(root: &Path, script: &str) -> std::process::Command {
+    let powershell_dir = root.join("System32").join("WindowsPowerShell").join("v1.0");
+    let mut cmd = std::process::Command::new(powershell_dir.join("powershell.exe"));
+    cmd.env_clear()
+        .env("SystemRoot", root)
+        .env("WINDIR", root)
+        .env("PSModulePath", powershell_dir.join("Modules"));
+    for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(any(windows, test))]
+fn windows_signature_command(
+    root: &Path,
+    installer: &Path,
+    current_exe: &Path,
+    publisher: &str,
+) -> std::process::Command {
+    let mut cmd = windows_powershell_command(root, WINDOWS_VERIFY_INSTALLER);
+    cmd.env("LUCID_VERIFY_INSTALLER", installer)
+        .env("LUCID_CURRENT_EXE", current_exe)
+        .env("LUCID_EXPECTED_PUBLISHER", publisher);
+    cmd
+}
+
+#[cfg(windows)]
+async fn run_windows_update_helper(command: std::process::Command, action: &str) -> Result<()> {
+    let mut command = Command::from(command);
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(45), command.output())
+        .await
+        .with_context(|| format!("{action} timed out"))?
+        .with_context(|| format!("start PowerShell to {action}"))?;
+    if !output.status.success() {
+        bail!(
+            "Could not {action}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn install_verified_windows_app(
+    ctrl: &Arc<AppController>,
+    app: &AppHandle,
+    archive_path: &Path,
+    tag: &str,
+    asset_name: &str,
+    sha256: &str,
+) -> Result<DesktopUpdateInstall> {
+    let publisher = option_env!("LUCID_WINDOWS_PUBLISHER_SUBJECT")
+        .filter(|subject| !subject.trim().is_empty())
+        .context("This build has no LUCID Windows release publisher pin")?;
+    let state_dir = ctrl
+        .state_dir
+        .canonicalize()
+        .context("resolve app state directory")?;
+    let profile = dirs::data_local_dir()
+        .context("resolve LocalAppData")?
+        .canonicalize()
+        .context("resolve LocalAppData directory")?;
+    if !state_dir.starts_with(&profile) {
+        bail!("Windows updates require the app state directory to be inside LocalAppData");
+    }
+
+    let root = windows_system_root()?;
+    let updates = ctrl.state_dir.join("updates");
+    let mut prepare = windows_powershell_command(&root, WINDOWS_PRIVATE_UPDATE_DIRECTORY);
+    prepare.env("LUCID_UPDATE_DIR", &updates);
+    run_windows_update_helper(prepare, "secure the update staging directory").await?;
+
+    for entry in fs::read_dir(&updates)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file()
+            && name
+                .to_str()
+                .is_some_and(|name| name.starts_with("LUCID-update-") && name.ends_with(".exe"))
+        {
+            if let Err(error) = fs::remove_file(entry.path()) {
+                if error.kind() != std::io::ErrorKind::NotFound
+                    && error.kind() != std::io::ErrorKind::PermissionDenied
+                    && error.raw_os_error() != Some(32)
+                // Windows sharing violation
+                {
+                    return Err(error).context("remove stale LUCID installer");
+                }
+            }
+        }
+    }
+
+    let staged = updates.join(format!(
+        "LUCID-update-{}.exe",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = async {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&staged)?;
+        std::io::copy(&mut File::open(archive_path)?, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        if sha256_file_hex(&staged)? != sha256 {
+            bail!("SHA-256 mismatch for the persisted Windows installer");
+        }
+        let current = std::env::current_exe().context("resolve current LUCID executable")?;
+        run_windows_update_helper(
+            windows_signature_command(&root, &staged, &current, publisher),
+            "verify the Windows installer signature",
+        )
+        .await?;
+
+        ctrl.stop_daemon().await;
+        let mut installer = std::process::Command::new(&staged)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("launch verified LUCID NSIS installer")?;
+        let ctrl = Arc::clone(ctrl);
+        let app = app.clone();
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || installer.wait()).await {
+                Ok(Ok(status)) if !status.success() => {
+                    ctrl.updating.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Err(error) = ctrl.ensure_started(&app).await {
+                        eprintln!("LUCID could not restart the local engine after setup exited ({status}): {error}");
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => eprintln!("LUCID could not wait for setup: {error}"),
+                Err(error) => eprintln!("LUCID setup watcher stopped: {error}"),
+            }
+        });
+        Ok(DesktopUpdateInstall {
+            tag: tag.to_string(),
+            asset_name: asset_name.to_string(),
+            sha256: sha256.to_string(),
+            installed: true,
+            restart_required: true,
+            downloaded_path: Some(staged.display().to_string()),
+            detail: "Verified SHA-256 + Windows Authenticode signature. Complete the LUCID installer and reopen LUCID.".to_string(),
+        })
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
 }
 
 #[cfg(target_os = "macos")]
@@ -1192,8 +1556,12 @@ async fn install_verified_macos_app(
         bail!("verified macOS update archive LUCID.app is not a real directory");
     }
 
-    let backup_app = app_parent.join(format!(".LUCID.app.backup-{}", uuid::Uuid::new_v4().simple()));
-    let staged_sibling = app_parent.join(format!(".LUCID.app.new-{}", uuid::Uuid::new_v4().simple()));
+    let backup_app = app_parent.join(format!(
+        ".LUCID.app.backup-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let staged_sibling =
+        app_parent.join(format!(".LUCID.app.new-{}", uuid::Uuid::new_v4().simple()));
     let copy_status = std::process::Command::new("/usr/bin/ditto")
         .arg(&staged_app)
         .arg(&staged_sibling)
@@ -1201,13 +1569,15 @@ async fn install_verified_macos_app(
         .context("stage verified LUCID.app beside current bundle")?;
     if !copy_status.success() {
         let _ = fs::remove_dir_all(&staged_sibling);
-        bail!("failed to stage LUCID.app (check write permissions on {})", app_parent.display());
+        bail!(
+            "failed to stage LUCID.app (check write permissions on {})",
+            app_parent.display()
+        );
     }
 
     // Fail-closed macOS Developer ID + bundle identifier + Gatekeeper check on
     // the FINAL staged sibling bundle (rejects ad-hoc and wrong-publisher apps).
-    const DEV_ID_REQ: &str =
-        r#"=identifier "net.phasebased.lucid" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"#;
+    const DEV_ID_REQ: &str = r#"=identifier "net.phasebased.lucid" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"#;
     let verify_status = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict", "-R", DEV_ID_REQ])
         .arg(&staged_sibling)
@@ -1269,7 +1639,12 @@ fn resolve_state_dir() -> Result<PathBuf> {
     Ok(base.join("LUCID"))
 }
 
+fn sidecar_binary_name(exe_suffix: &str) -> String {
+    format!("lucidd{exe_suffix}")
+}
+
 fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
+    let bin_name = sidecar_binary_name(std::env::consts::EXE_SUFFIX);
     if let Ok(override_path) = std::env::var("LUCID_DAEMON_PATH") {
         let p = PathBuf::from(override_path);
         if p.is_absolute() && p.is_file() {
@@ -1281,7 +1656,7 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
     // 1. Check sibling executable directory (Tauri bundled externalBin location).
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let direct = dir.join("lucidd");
+            let direct = dir.join(&bin_name);
             if direct.is_file() {
                 return direct
                     .canonicalize()
@@ -1290,11 +1665,12 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.starts_with("lucidd-") && !n.ends_with(".d"))
-                        && path.is_file()
+                    if path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        n.starts_with("lucidd-")
+                            && n.ends_with(std::env::consts::EXE_SUFFIX)
+                            && !n.ends_with(".d")
+                            && !n.ends_with(".pdb")
+                    }) && path.is_file()
                     {
                         return path
                             .canonicalize()
@@ -1306,8 +1682,8 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
     }
     // 2. Check Tauri resource directory.
     if let Ok(res_dir) = app.path().resource_dir() {
-        for rel in ["lucidd", "binaries/lucidd"] {
-            let p = res_dir.join(rel);
+        for dir in [res_dir.clone(), res_dir.join("binaries")] {
+            let p = dir.join(&bin_name);
             if p.is_file() {
                 return p
                     .canonicalize()
@@ -1315,14 +1691,16 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
             }
         }
     }
-    // 3. Fallback for local development (`~/.local/bin/lucidd`).
-    if let Some(home) = dirs::home_dir() {
-        let local_bin = home.join(".local/bin/lucidd");
-        if local_bin.is_file() {
-            return local_bin
-                .canonicalize()
-                .context("failed to canonicalize ~/.local/bin/lucidd");
-        }
+    #[cfg(unix)]
+    let local_bin = dirs::home_dir().map(|home| home.join(".local/bin").join(&bin_name));
+    #[cfg(windows)]
+    let local_bin = dirs::data_local_dir().map(|dir| dir.join("LUCID").join("bin").join(&bin_name));
+    #[cfg(not(any(unix, windows)))]
+    let local_bin: Option<PathBuf> = None;
+    if let Some(path) = local_bin.filter(|path| path.is_file()) {
+        return path
+            .canonicalize()
+            .context("failed to canonicalize local lucidd");
     }
     bail!("Bundled lucidd binary not found. Reinstall LUCID or set LUCID_DAEMON_PATH for development.")
 }
@@ -1557,6 +1935,106 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_update_selects_setup_exe_and_rejects_cli_zip() {
+        let (prefix, suffix, auto_install) =
+            desktop_asset_pattern_for("windows", "x86_64").unwrap();
+        assert!(auto_install);
+        let asset = "LUCID-0.2.0-x86_64-pc-windows-msvc-setup.exe";
+        let hash = "a".repeat(64);
+        let cli = format!("{hash}  lucidd-0.2.0-x86_64-pc-windows-msvc.zip");
+        assert!(select_verified_sum_entry(&cli, prefix, suffix).is_err());
+        let sums = format!("{cli}\n{hash}  {asset}");
+        assert_eq!(
+            select_verified_sum_entry(&sums, prefix, suffix).unwrap(),
+            (asset.to_string(), hash)
+        );
+    }
+
+    #[test]
+    fn sidecar_binary_name_respects_platform_suffix() {
+        assert_eq!(sidecar_binary_name(""), "lucidd");
+        assert_eq!(sidecar_binary_name(".exe"), "lucidd.exe");
+        assert_eq!(
+            sidecar_binary_name(std::env::consts::EXE_SUFFIX),
+            format!("lucidd{}", std::env::consts::EXE_SUFFIX)
+        );
+    }
+
+    #[test]
+    fn windows_verifier_passes_untrusted_paths_only_by_environment() {
+        let root = Path::new(r"C:\Windows");
+        let installer = Path::new(r"C:\Updates\O'Brien & [new]\LUCID.exe");
+        let current = Path::new(r"C:\Program Files\LUCID\LUCID.exe");
+        let publisher = "CN=Release Publisher";
+        let cmd = windows_signature_command(root, installer, current, publisher);
+        assert_eq!(
+            Path::new(cmd.get_program()),
+            root.join("System32/WindowsPowerShell/v1.0/powershell.exe")
+        );
+        let args = cmd.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            &args[..5],
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command"
+            ]
+        );
+        assert_eq!(args[5], WINDOWS_VERIFY_INSTALLER);
+        assert!(!WINDOWS_VERIFY_INSTALLER.contains("O'Brien"));
+        assert!(WINDOWS_VERIFY_INSTALLER
+            .contains("Get-AuthenticodeSignature -LiteralPath $env:LUCID_VERIFY_INSTALLER"));
+        assert!(WINDOWS_VERIFY_INSTALLER.contains("$sig.Status -ne 'Valid'"));
+        assert!(WINDOWS_VERIFY_INSTALLER.contains("$sig.TimeStamperCertificate"));
+        assert!(WINDOWS_VERIFY_INSTALLER.contains("1.3.6.1.5.5.7.3.3"));
+        assert!(WINDOWS_VERIFY_INSTALLER.contains("1.3.6.1.4.1.311.3.3.1"));
+        assert!(WINDOWS_VERIFY_INSTALLER
+            .contains("$sig.SignerCertificate.Subject -cne $cur.SignerCertificate.Subject"));
+        let env = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LUCID_VERIFY_INSTALLER")],
+            Some(installer.as_os_str())
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("LUCID_CURRENT_EXE")],
+            Some(current.as_os_str())
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("LUCID_EXPECTED_PUBLISHER")],
+            Some(std::ffi::OsStr::new(publisher))
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_release_installer_signature_verifies() {
+        let installer = std::env::var_os("LUCID_TEST_SIGNED_INSTALLER");
+        let current = std::env::var_os("LUCID_TEST_SIGNED_DESKTOP");
+        let (installer, current) = match (installer, current) {
+            (None, None) => return,
+            (Some(installer), Some(current)) => (PathBuf::from(installer), PathBuf::from(current)),
+            _ => panic!("signed installer and signed desktop fixtures must be supplied together"),
+        };
+        let root = windows_system_root().unwrap();
+        let publisher = option_env!("LUCID_WINDOWS_PUBLISHER_SUBJECT").expect("release publisher pin");
+        run_windows_update_helper(
+            windows_signature_command(&root, &installer, &current, publisher),
+            "verify signed release fixture",
+        )
+        .await
+        .unwrap();
+        let error = run_windows_update_helper(
+            windows_signature_command(&root, &installer, &current, "CN=Wrong LUCID test publisher"),
+            "reject mismatched release fixture",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("publisher does not match"));
+    }
 
     #[test]
     fn trust_label_requires_one_recognized_header_value() {

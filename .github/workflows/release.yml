@@ -24,9 +24,9 @@ on:
         default: true
         type: boolean
       require_windows_signing:
-        description: "Fail Windows build if Azure Artifact Signing secrets are not configured"
+        description: "Require Azure Artifact Signing for Windows release assets"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -34,6 +34,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  LUCID_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-linux:
@@ -161,33 +162,61 @@ jobs:
             ${{ runner.temp }}/dist-upload/*.zip
             ${{ runner.temp }}/dist-upload/*.dmg
 
-  build-windows-x86_64:
-    name: Build Windows x86_64 (CLI)
+  build-windows-cli:
+    name: Build Windows x86_64 CLI
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows CLI
+        shell: pwsh
+        run: cargo build --release --locked --bin lucidd --target x86_64-pc-windows-msvc
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: windows-cli-unsigned
+          path: target/x86_64-pc-windows-msvc/release/lucidd.exe
+          if-no-files-found: error
+
+  # GitHub grants id-token permission for the whole job. Use fresh runners
+  # for signing, and pass only the required binaries between the jobs.
+  sign-windows-cli:
+    name: Sign Windows x86_64 CLI
+    needs: build-windows-cli
     runs-on: windows-latest
     environment: release
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 60
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      mode: ${{ steps.sign_cfg.outputs.mode }}
+      publisher: ${{ steps.sign.outputs.publisher }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
         with:
-          targets: x86_64-pc-windows-msvc
+          persist-credentials: false
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          workspaces: . -> target
-
-      - name: Build Windows CLI
-        shell: pwsh
-        run: |
-          cargo fetch --locked
-          cargo build --release --locked --bin lucidd --target x86_64-pc-windows-msvc
+          artifact-ids: ${{ needs.build-windows-cli.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/windows-cli
 
       - name: Check Windows signing configuration
         id: sign_cfg
@@ -199,34 +228,27 @@ jobs:
           AZ_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZ_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZ_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          AZ_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          REQUIRE_SIGNING: ${{ inputs.require_windows_signing }}
+          REQUIRE_SIGNING: ${{ github.event_name != 'workflow_dispatch' || inputs.require_windows_signing }}
         run: |
           $signVars = @($env:SIGN_ENDPOINT, $env:SIGN_ACCOUNT, $env:SIGN_PROFILE) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-          if ($signVars.Count -eq 0) {
-            if ($env:REQUIRE_SIGNING -eq 'true') {
-              throw "require_windows_signing=true, but LUCID_AZURE_SIGN_* secrets are not configured in the 'release' environment."
-            }
+          if ($signVars.Count -eq 0 -and $env:REQUIRE_SIGNING -ne 'true') {
             Write-Host "Windows signing skipped: LUCID_AZURE_SIGN_* secrets not configured."
             "mode=skip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             exit 0
           }
           if ($signVars.Count -ne 3) {
-            throw "Partial Azure Artifact Signing configuration detected ($($signVars.Count)/3 LUCID_AZURE_SIGN_* secrets set). Configure all three or none."
+            throw "Configure all three LUCID_AZURE_SIGN_* secrets in the release environment."
           }
-          $hasClient = -not [string]::IsNullOrWhiteSpace($env:AZ_CLIENT_ID)
-          $hasTenant = -not [string]::IsNullOrWhiteSpace($env:AZ_TENANT_ID)
-          $hasSecret = -not [string]::IsNullOrWhiteSpace($env:AZ_CLIENT_SECRET)
-          $hasSub    = -not [string]::IsNullOrWhiteSpace($env:AZ_SUBSCRIPTION_ID)
-          if ($hasClient -and $hasTenant -and $hasSecret) {
-            Write-Host "Windows signing enabled (Azure Artifact Signing via Service Principal)."
-            "mode=sp" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } elseif ($hasClient -and $hasTenant -and $hasSub) {
-            Write-Host "Windows signing enabled (Azure Artifact Signing via GitHub OIDC)."
-            "mode=oidc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } else {
-            throw "LUCID_AZURE_SIGN_* secrets are set, but Azure auth is incomplete. Provide AZURE_CLIENT_ID + AZURE_TENANT_ID + (AZURE_SUBSCRIPTION_ID for OIDC or AZURE_CLIENT_SECRET for Service Principal)."
+          foreach ($value in @($env:AZ_CLIENT_ID, $env:AZ_TENANT_ID, $env:AZ_SUBSCRIPTION_ID)) {
+            if ([string]::IsNullOrWhiteSpace($value)) {
+              throw "Windows release signing requires AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_SUBSCRIPTION_ID for GitHub OIDC."
+            }
           }
+          "mode=oidc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Set isolated Azure CLI profile
+        shell: pwsh
+        run: '"AZURE_CONFIG_DIR=$env:RUNNER_TEMP\azure-cli-signing" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
 
       - name: Azure Login (OIDC)
         if: steps.sign_cfg.outputs.mode == 'oidc'
@@ -237,24 +259,299 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           enable-AzPSSession: false
 
-      - name: Sign and verify lucidd.exe (Azure Artifact Signing)
-        if: steps.sign_cfg.outputs.mode != 'skip'
+      - name: Sign lucidd.exe and capture the release publisher
+        id: sign
+        if: steps.sign_cfg.outputs.mode == 'oidc'
         shell: pwsh
         env:
           LUCID_AZURE_SIGN_ENDPOINT: ${{ secrets.LUCID_AZURE_SIGN_ENDPOINT }}
           LUCID_AZURE_SIGN_ACCOUNT: ${{ secrets.LUCID_AZURE_SIGN_ACCOUNT }}
           LUCID_AZURE_SIGN_PROFILE: ${{ secrets.LUCID_AZURE_SIGN_PROFILE }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: |
-          pwsh -NoProfile -File scripts/sign-windows-binary.ps1 `
-            -Path "target\x86_64-pc-windows-msvc\release\lucidd.exe"
+          $binary = Join-Path $env:RUNNER_TEMP "windows-cli\lucidd.exe"
+          & ./scripts/sign-windows-binary.ps1 -Path $binary
+          $signature = Get-AuthenticodeSignature -LiteralPath $binary
+          $subject = $signature.SignerCertificate.Subject
+          if ($signature.Status -ne "Valid" -or [string]::IsNullOrWhiteSpace($subject) -or $subject -match "[\r\n]") {
+            throw "Unable to pin the Azure-signed LUCID publisher subject."
+          }
+          "LUCID_WINDOWS_PUBLISHER_SUBJECT=$subject" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "publisher=$subject" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Azure Logout (OIDC)
         if: always() && steps.sign_cfg.outputs.mode == 'oidc'
         shell: pwsh
-        run: az logout 2>$null; exit 0
+        run: |
+          az logout 2>$null
+          if (Test-Path -LiteralPath $env:AZURE_CONFIG_DIR) {
+            Remove-Item -LiteralPath $env:AZURE_CONFIG_DIR -Recurse -Force
+          }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: windows-cli-release
+          path: ${{ runner.temp }}/windows-cli/lucidd.exe
+          if-no-files-found: error
+
+  build-windows-desktop:
+    name: Build Windows x86_64 Desktop
+    needs: sign-windows-cli
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      LUCID_WINDOWS_PUBLISHER_SUBJECT: ${{ needs.sign-windows-cli.outputs.publisher }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/lucid-desktop/src-tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-windows-cli.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/windows-cli
+
+      - name: Stage the release sidecar
+        shell: pwsh
+        run: |
+          $stage = "apps\lucid-desktop\src-tauri\binaries"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP\windows-cli\lucidd.exe" -Destination "$stage\lucidd-x86_64-pc-windows-msvc.exe"
+
+      - name: Install and check the Windows frontend
+        working-directory: apps/lucid-desktop
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE)" }
+          npm run check
+
+      - name: Test and compile Windows Desktop
+        working-directory: apps/lucid-desktop
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Windows Desktop tests failed ($LASTEXITCODE)" }
+          npx --no-install tauri build --target x86_64-pc-windows-msvc --no-bundle -- --locked
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: windows-desktop-unsigned
+          path: apps/lucid-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/lucid-desktop.exe
+          if-no-files-found: error
+
+  sign-windows-desktop:
+    name: Bundle and sign Windows x86_64 Desktop
+    needs: [sign-windows-cli, build-windows-desktop]
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      SIGNING_MODE: ${{ needs.sign-windows-cli.outputs.mode }}
+      LUCID_WINDOWS_PUBLISHER_SUBJECT: ${{ needs.sign-windows-cli.outputs.publisher }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build-windows-desktop.outputs.artifact }}
+          merge-multiple: true
+          path: apps/lucid-desktop/src-tauri/target/x86_64-pc-windows-msvc/release
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-windows-cli.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/windows-cli
+
+      - name: Prepare the bundler without dependency scripts
+        working-directory: apps/lucid-desktop
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri\binaries" | Out-Null
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP\windows-cli\lucidd.exe" -Destination "src-tauri\binaries\lucidd-x86_64-pc-windows-msvc.exe"
+          npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Set isolated Azure CLI profile
+        shell: pwsh
+        run: '"AZURE_CONFIG_DIR=$env:RUNNER_TEMP\azure-desktop-signing" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+
+      - name: Azure Login (OIDC)
+        if: env.SIGNING_MODE == 'oidc'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Bundle and verify Windows Desktop without building
+        working-directory: apps/lucid-desktop
+        shell: pwsh
+        env:
+          LUCID_AZURE_SIGN_ENDPOINT: ${{ secrets.LUCID_AZURE_SIGN_ENDPOINT }}
+          LUCID_AZURE_SIGN_ACCOUNT: ${{ secrets.LUCID_AZURE_SIGN_ACCOUNT }}
+          LUCID_AZURE_SIGN_PROFILE: ${{ secrets.LUCID_AZURE_SIGN_PROFILE }}
+        run: |
+          $signScript = Join-Path $env:GITHUB_WORKSPACE "scripts\sign-windows-binary.ps1"
+          $configPath = Join-Path $env:RUNNER_TEMP "tauri-windows-bundling.json"
+          $config = @{ build = @{ beforeBundleCommand = $null } }
+          $bundleArgs = @("bundle", "--target", "x86_64-pc-windows-msvc", "--bundles", "nsis", "--config", $configPath)
+          if ($env:SIGNING_MODE -eq "oidc") {
+            $config.bundle = @{ windows = @{ signCommand = @{
+              cmd = "pwsh"
+              args = @("-NoProfile", "-NonInteractive", "-File", $signScript, "-Path", "%1")
+            } } }
+          } elseif ($env:SIGNING_MODE -eq "skip") {
+            $bundleArgs += "--no-sign"
+          } else {
+            throw "Unexpected Windows signing mode."
+          }
+          $config | ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
+
+          node ./node_modules/@tauri-apps/cli/tauri.js @bundleArgs
+          if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS bundle failed ($LASTEXITCODE)" }
+
+          $release = "src-tauri\target\x86_64-pc-windows-msvc\release"
+          $setups = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -File -Filter "*-setup.exe")
+          if ($setups.Count -ne 1) { throw "Expected one NSIS setup executable, found $($setups.Count)" }
+          $inner = (Resolve-Path -LiteralPath "$release\lucid-desktop.exe").ProviderPath
+          $setup = $setups[0].FullName
+          if ($env:SIGNING_MODE -eq "oidc") {
+            & $signScript -VerifyOnly -Path @($inner, $setup)
+            foreach ($path in @($inner, $setup)) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $path
+              if ($signature.SignerCertificate.Subject -cne $env:LUCID_WINDOWS_PUBLISHER_SUBJECT) {
+                throw "Windows Desktop publisher does not match the signed sidecar: $path"
+              }
+            }
+          }
+
+          $versionMatch = Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if ($null -eq $versionMatch) { throw "Could not read LUCID Desktop version" }
+          $version = $versionMatch.Matches[0].Groups[1].Value
+          $output = Join-Path $env:RUNNER_TEMP "windows-desktop"
+          New-Item -ItemType Directory -Force -Path $output | Out-Null
+          Copy-Item -LiteralPath $inner -Destination $output
+          Copy-Item -LiteralPath $setup -Destination "$output\LUCID-$version-x86_64-pc-windows-msvc-setup.exe"
+
+      - name: Azure Logout (OIDC)
+        if: always() && env.SIGNING_MODE == 'oidc'
+        shell: pwsh
+        run: |
+          az logout 2>$null
+          if (Test-Path -LiteralPath $env:AZURE_CONFIG_DIR) {
+            Remove-Item -LiteralPath $env:AZURE_CONFIG_DIR -Recurse -Force
+          }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: windows-desktop-release
+          path: ${{ runner.temp }}/windows-desktop/*.exe
+          if-no-files-found: error
+
+  verify-windows-release:
+    name: Verify and package Windows x86_64 release
+    needs: [sign-windows-cli, sign-windows-desktop]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-windows-cli.outputs.artifact }}
+          merge-multiple: true
+          path: target/x86_64-pc-windows-msvc/release
+
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.sign-windows-desktop.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/windows-desktop
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.sign-windows-cli.outputs.mode == 'oidc'
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        if: needs.sign-windows-cli.outputs.mode == 'oidc'
+        with:
+          workspaces: apps/lucid-desktop/src-tauri -> target
+          save-if: false
+
+      - name: Verify embedded Authenticode with Windows PowerShell 5.1
+        if: needs.sign-windows-cli.outputs.mode == 'oidc'
+        shell: powershell
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          $installerScript = (Resolve-Path -LiteralPath scripts/install-lucid.ps1).ProviderPath
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($installerScript, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -ne 0) { throw $parseErrors[0] }
+          # Load the verifier functions without launching setup or modifying PATH.
+          foreach ($statement in $ast.EndBlock.Statements) {
+            if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+              . ([scriptblock]::Create($statement.Extent.Text))
+            }
+          }
+          $AllowUnsigned = $false
+          $ExpectedPublisher = ""
+          $setup = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\windows-desktop" -File -Filter "LUCID-*-setup.exe"
+          Assert-LucidAuthenticode -FilePath $setup.FullName
+          Assert-LucidAuthenticode -FilePath "target\x86_64-pc-windows-msvc\release\lucidd.exe"
+
+      - name: Verify the Windows updater against the release fixtures
+        if: needs.sign-windows-cli.outputs.mode == 'oidc'
+        shell: pwsh
+        env:
+          LUCID_WINDOWS_PUBLISHER_SUBJECT: ${{ needs.sign-windows-cli.outputs.publisher }}
+        run: |
+          $release = Join-Path $env:RUNNER_TEMP "windows-desktop"
+          $setup = Get-ChildItem -LiteralPath $release -File -Filter "LUCID-*-setup.exe"
+          $env:LUCID_TEST_SIGNED_INSTALLER = $setup.FullName
+          $env:LUCID_TEST_SIGNED_DESKTOP = Join-Path $release "lucid-desktop.exe"
+          $stage = "apps\lucid-desktop\src-tauri\binaries"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath "target\x86_64-pc-windows-msvc\release\lucidd.exe" -Destination "$stage\lucidd-x86_64-pc-windows-msvc.exe"
+          cargo test --locked --manifest-path apps/lucid-desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc windows_release_installer_signature_verifies
 
       - name: Package Windows CLI
         shell: pwsh
@@ -271,10 +568,13 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "$bundleName"
           $upload = Join-Path $env:RUNNER_TEMP "dist-upload"
           New-Item -ItemType Directory -Force -Path "$stage\bin", $upload | Out-Null
+          $installer = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\windows-desktop" -File -Filter "LUCID-*-setup.exe"
+          Copy-Item -LiteralPath $installer.FullName -Destination $upload
           Copy-Item `
             "target\x86_64-pc-windows-msvc\release\lucidd.exe" `
             "$stage\bin\lucidd.exe"
           & "$stage\bin\lucidd.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "lucidd.exe smoke test failed ($LASTEXITCODE)" }
           Compress-Archive `
             -Path "$stage\*" `
             -DestinationPath "$upload\$bundleName.zip" `
@@ -284,23 +584,30 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bundle-x86_64-pc-windows-msvc
-          path: ${{ runner.temp }}/dist-upload/*.zip
+          path: |
+            ${{ runner.temp }}/dist-upload/*.zip
+            ${{ runner.temp }}/dist-upload/*.exe
+          if-no-files-found: error
 
   publish:
     name: Checksum & Publish GitHub Release
-    needs: [build-linux, build-macos, build-windows-x86_64]
+    needs: [build-linux, build-macos, verify-windows-release]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download publishable release bundles
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
+          pattern: bundle-*
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-artifacts
         run: |
-          LC_ALL=C sha256sum -- *.tar.gz *.zip *.dmg *.deb | sort -k2 > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(*.tar.gz *.zip *.dmg *.deb *.exe)
+          ((${#files[@]} > 0))
+          LC_ALL=C sha256sum -- "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Resolve release tag

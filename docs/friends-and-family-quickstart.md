@@ -51,20 +51,16 @@ To install a particular release, add `--tag <release-tag>`.
 
 ### Windows 11 x86_64
 
-Run this in PowerShell:
+Download `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from [GitHub Releases](https://github.com/msitarzewski/phase/releases). Run the signed setup, then open **LUCID** from Start. It installs for your account without administrator access.
+
+To download, verify, and launch setup from PowerShell:
 
 ```powershell
-Invoke-WebRequest `
-  https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 `
-  -OutFile "$env:TEMP\install-lucid.ps1"
-
-powershell -ExecutionPolicy Bypass -File "$env:TEMP\install-lucid.ps1"
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 -OutFile .\install-lucid.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
 ```
 
-The script verifies the download against the release's `SHA256SUMS.txt` before
-it installs `lucidd.exe` under your local app-data folder. Open a new terminal
-after installation. To install a particular release, add
-`-Tag <release-tag>` to the second command.
+The script checks the release SHA-256 and a valid, RFC 3161–timestamped Microsoft Azure Artifact Signing signature. Use `-ExpectedPublisher` with the exact certificate subject from a trusted source to pin that publisher explicitly. Add `-Silent` for unattended setup or `-Tag <release-tag>` to select a release. Omit `-Desktop` to install only `lucidd.exe` under your local app-data folder. In-app Desktop updates are available under **Settings & Safety → Software Updates** and pin the exact release publisher subject embedded at build time.
 
 ## 2. Join your friend's circle (about 5 seconds)
 

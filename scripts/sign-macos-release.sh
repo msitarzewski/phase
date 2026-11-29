@@ -395,12 +395,13 @@ if [[ -n "$PUBLISH_TAG" ]]; then
         --pattern "*.tar.gz" \
         --pattern "*.zip" \
         --pattern "*.dmg" \
-        --pattern "*.deb"
+        --pattern "*.deb" \
+        --pattern "*.exe"
 
     (
         cd "$ALL_ASSETS"
         shopt -s nullglob
-        files=(*.tar.gz *.zip *.dmg *.deb)
+        files=(*.tar.gz *.zip *.dmg *.deb *.exe)
         [[ ${#files[@]} -gt 0 ]] || die "no release assets found when regenerating SHA256SUMS.txt"
         LC_ALL=C shasum -a 256 -- "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
         cat SHA256SUMS.txt
