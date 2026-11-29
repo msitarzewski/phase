@@ -297,6 +297,8 @@ impl RpcPeerOffload {
     pub(crate) async fn bind(&self, gate: RpcClusterGate) -> std::io::Result<RpcPeerProxySet> {
         let (losses_tx, remote_losses) = watch::channel(0_u64);
         let losses_tx = Arc::new(losses_tx);
+        let (attach_failures_tx, attach_failures) = watch::channel(0_u64);
+        let attach_failures_tx = Arc::new(attach_failures_tx);
         let live = Arc::new(AtomicUsize::new(0));
         let spawn_generation = Arc::new(AtomicU64::new(0));
         let mut proxies = Vec::with_capacity(self.peers.len());
@@ -313,6 +315,7 @@ impl RpcPeerOffload {
                     gate: gate.clone(),
                     config: self.tunnel.clone(),
                     losses: losses_tx.clone(),
+                    attach_failures: attach_failures_tx.clone(),
                     live: live.clone(),
                     attached: attached.clone(),
                     spawn_generation: spawn_generation.clone(),
@@ -332,6 +335,7 @@ impl RpcPeerOffload {
         Ok(RpcPeerProxySet {
             proxies,
             remote_losses,
+            attach_failures,
             spawn_generation,
             #[cfg(test)]
             live,
@@ -353,6 +357,7 @@ impl std::fmt::Debug for RpcPeerOffload {
 pub(crate) struct RpcPeerProxySet {
     proxies: Vec<RpcPeerProxy>,
     remote_losses: watch::Receiver<u64>,
+    attach_failures: watch::Receiver<u64>,
     /// Bumped before every respawn of the owning model, so only tunnels the
     /// current child established count as attached.
     spawn_generation: Arc<AtomicU64>,
@@ -373,6 +378,15 @@ impl RpcPeerProxySet {
     /// its own socket (remote side, local gate, or a bound).
     pub(crate) fn remote_losses(&self) -> watch::Receiver<u64> {
         self.remote_losses.clone()
+    }
+
+    /// Ticks when a post-HELLO RPC connection for the current spawn generation
+    /// fails to establish its libp2p tunnel (unreachable, refused, or gate
+    /// closed). Subscribe *before* spawning `llama-server` so startup can fail
+    /// fast instead of letting `llama-server` drop the device and shift
+    /// `--tensor-split` onto surviving helpers.
+    pub(crate) fn attach_failures(&self) -> watch::Receiver<u64> {
+        self.attach_failures.clone()
     }
 
     /// Peers, in order, that hold no tunnel established for the current
@@ -483,6 +497,7 @@ struct ProxyContext {
     gate: RpcClusterGate,
     config: RpcPeerTunnelConfig,
     losses: Arc<watch::Sender<u64>>,
+    attach_failures: Arc<watch::Sender<u64>>,
     live: Arc<AtomicUsize>,
     /// Established tunnels of this proxy (see [`AttachedTunnel`]).
     attached: Arc<std::sync::Mutex<Attachment>>,
@@ -580,6 +595,7 @@ async fn serve_rpc_peer_connection(
 
     let Some(session_id) = random_session_id() else {
         tracing::error!(%peer, "OS CSPRNG unavailable; refusing RPC peer tunnel");
+        record_attach_failure(context, generation);
         return;
     };
     let open = ShardRpcOpen {
@@ -591,16 +607,18 @@ async fn serve_rpc_peer_connection(
     let tunnel = match context.discovery.open_shard_rpc_tunnel(peer, open).await {
         Ok(tunnel) => tunnel,
         Err(error) => {
-            // Dropping `local` fails `llama-server`'s RPC handshake. It then
-            // drops this device and loads its layers locally, which the
-            // worker refuses (`unattached_peers`).
+            // Dropping `local` fails `llama-server`'s RPC handshake. Signal
+            // `attach_failures` immediately so startup aborts before
+            // `llama-server` shifts `--tensor-split` onto surviving helpers.
             tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
+            record_attach_failure(context, generation);
             return;
         }
     };
     // The opt-in may have been withdrawn while the tunnel was negotiated.
     if !context.gate.is_open() {
         tracing::warn!(%peer, "cluster_enabled turned off during tunnel setup; dropping it");
+        record_attach_failure(context, generation);
         return;
     }
     // Counted before the HELLO is relayed, so `llama-server` cannot finish
@@ -628,6 +646,14 @@ async fn serve_rpc_peer_connection(
         tracing::warn!(%peer, ?report, "trusted-circle RPC tunnel ended outside llama-server's control");
         context
             .losses
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+}
+
+fn record_attach_failure(context: &ProxyContext, generation: u64) {
+    if context.spawn_generation.load(Ordering::SeqCst) == generation {
+        context
+            .attach_failures
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
@@ -992,6 +1018,11 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || proxies.live_connections() == 0).await);
         assert_eq!(pair.backend.accepted.load(Ordering::SeqCst), 0);
         assert_eq!(*proxies.remote_losses().borrow(), 0);
+        assert_eq!(
+            *proxies.attach_failures().borrow(),
+            0,
+            "non-HELLO or silent clients must never trigger a startup attach failure"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1036,12 +1067,18 @@ mod tests {
         let (gate, _) = switch_gate(true);
         let (proxies, endpoint) =
             bind_one(&pair, gate.clone(), RpcPeerTunnelConfig::default()).await;
+        let attach_failures = proxies.attach_failures();
         let mut refused = TcpStream::connect(endpoint).await.unwrap();
         refused.write_all(&hello()).await.unwrap();
         assert!(closed_within(&mut refused, Duration::from_secs(5)).await);
         assert!(wait_until(Duration::from_secs(5), || proxies.live_connections() == 0).await);
         assert_eq!(pair.backend.accepted.load(Ordering::SeqCst), 0);
         assert_eq!(*proxies.remote_losses().borrow(), 0);
+        assert_eq!(
+            *attach_failures.borrow(),
+            1,
+            "a post-HELLO refused tunnel must tick attach_failures immediately"
+        );
         assert_eq!(
             proxies.unattached_peers(),
             [pair.provider_peer],
@@ -1059,6 +1096,7 @@ mod tests {
             },
         )
         .await;
+        let cap_attach_failures = proxies.attach_failures();
         // Silent clients waiting for HELLO never take the only tunnel slot.
         let mut silent = Vec::new();
         for _ in 0..3 {
@@ -1071,6 +1109,11 @@ mod tests {
         second.write_all(&hello()).await.unwrap();
         assert!(closed_within(&mut second, Duration::from_millis(500)).await);
         assert_eq!(pair.backend.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *cap_attach_failures.borrow(),
+            0,
+            "rejecting an excess connection at cap must not abort startup"
+        );
         for mut stream in silent {
             assert!(closed_within(&mut stream, Duration::from_secs(3)).await);
         }

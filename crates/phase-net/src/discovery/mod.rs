@@ -686,10 +686,14 @@ impl Default for RelayServerLimits {
     fn default() -> Self {
         Self {
             max_reservations: 128,
-            max_reservations_per_peer: 2,
+            // Matches upstream libp2p's default (4) within MAX_RELAY_RESERVATIONS_PER_PEER (8)
+            // so Wi-Fi <-> Cellular roaming can re-reserve before stale pre-roam sockets time out.
+            max_reservations_per_peer: 4,
             reservation_duration: Duration::from_secs(60 * 60),
             max_circuits: 256,
-            max_circuits_per_peer: 4,
+            // Gives multi-peer roaming enough headroom within MAX_RELAY_CIRCUITS_PER_PEER (16)
+            // while pre-roam circuits drain on idle/duration bounds.
+            max_circuits_per_peer: 8,
             max_circuit_duration: Duration::from_secs(2 * 60),
             max_circuit_bytes: 64 * 1024 * 1024,
         }

@@ -1756,6 +1756,79 @@ async fn rpc_peer_offload_refuses_a_load_whose_peer_device_never_attached() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_peer_offload_aborts_cold_load_early_when_peer_tunnel_fails() {
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    use shard_rpc_tunnel::*;
+    use tokio::io::AsyncWriteExt;
+
+    // A slow-loading child (15 s warmup, simulating multi-GB weight offload)
+    // whose configured RPC peer refuses the tunnel must be killed immediately
+    // on the failed HELLO handshake — never left running to shift
+    // `--tensor-split` onto surviving helpers.
+    let coordinator_identity = NodeIdentity::generate();
+    let other_identity = NodeIdentity::generate();
+    let coordinator = discovery_for(&coordinator_identity);
+    let backend = counting_forwarder(None).await;
+    let provider = provider_enrolling(&other_identity, backend.port).await;
+    connect(&coordinator, &provider.discovery).await;
+    let (gate, _gate_open) = switch_gate(true);
+    let fx = flexible_worker(
+        &["fastfail"],
+        1,
+        1,
+        &[("FAKE_LLAMA_WARMUP_MS", "15000")],
+        Duration::from_secs(20),
+        |config| {
+            config.rpc_peer_offload = Some(offload_to(
+                &coordinator,
+                *provider.discovery.local_peer_id(),
+            ));
+            config.rpc_cluster_gate = Some(gate);
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let loading = tokio::spawn({
+        let worker = fx.worker.clone();
+        async move { run_to_final(&worker, "fastfail").await }
+    });
+    let (port, endpoint) = loop {
+        if let Some(found) = try_rpc_endpoint_for(fx.dir.path(), fx.ports.clone(), "fastfail") {
+            break found;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fastfail never spawned"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Simulate llama-server opening its `--rpc` connection and sending HELLO.
+    let mut rpc = tokio::net::TcpStream::connect(&endpoint)
+        .await
+        .expect("--rpc proxy accepts");
+    rpc.write_all(&hello()).await.unwrap();
+    assert!(closed_within(&mut rpc, Duration::from_secs(5)).await);
+
+    let refused = loading
+        .await
+        .unwrap()
+        .expect_err("failed RPC tunnel must abort cold load");
+    let elapsed = started.elapsed();
+    assert!(refused.contains("did not attach"), "{refused}");
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "cold load must abort early instead of waiting for 15 s warmup (took {elapsed:?})"
+    );
+    assert!(fx.worker.resident_models().is_empty());
+    assert!(
+        wait_port_bindable(port, Duration::from_secs(5)).await,
+        "aborted child is killed and its port released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rpc_peer_offload_retires_a_respawn_that_did_not_reattach_its_peer() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;

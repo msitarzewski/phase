@@ -961,6 +961,12 @@ impl LlamaCppWorker {
         if let Some(proxies) = &rpc_peer_proxies {
             rpc_endpoints.extend(proxies.rpc_endpoints());
         }
+        // Subscribe *before* spawning so even an immediate RPC dial refusal is
+        // observed by `wait_for_health` and aborts startup before llama-server
+        // shifts `--tensor-split` onto surviving helpers.
+        let attach_failures = rpc_peer_proxies
+            .as_ref()
+            .map(rpc_peers::RpcPeerProxySet::attach_failures);
         let mut child = llama_server_command(
             &self.inner.config.server_binary_path,
             &model_path,
@@ -977,14 +983,29 @@ impl LlamaCppWorker {
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
 
         // Wait for /health to go 200 before declaring the model loaded.
-        wait_for_health(
+        if let Err(err) = wait_for_health(
             &self.inner.client,
             port,
             self.inner.config.model_load_timeout,
             &mut child,
+            attach_failures,
         )
         .await
-        .map_err(|e| WorkerError::Other(format!("llama-server health check: {e}")))?;
+        {
+            let _ = child.kill().await;
+            return match err {
+                HealthWaitError::RpcPeerAttachFailed => {
+                    tracing::warn!(
+                        model = %model_id,
+                        "trusted-circle RPC peer failed to attach during llama-server startup; aborting load early"
+                    );
+                    Err(rpc_peers_not_attached())
+                }
+                HealthWaitError::Failed(e) => {
+                    Err(WorkerError::Other(format!("llama-server health check: {e}")))
+                }
+            };
+        }
         let healthy_since = SystemTime::now();
 
         // An RPC cold load can take minutes; if the operator withdrew the
@@ -1467,10 +1488,41 @@ fn llama_server_command(
     Ok(cmd)
 }
 
-/// Block (asynchronously) until `GET /health` returns 200 or `timeout`
-/// elapses. 503 means "still loading" per the research brief — keep
-/// polling. Connect-refused with no response after the timeout is fatal.
+enum HealthWaitError {
+    RpcPeerAttachFailed,
+    Failed(String),
+}
+
+/// Resolves when a post-HELLO RPC tunnel fails to establish during startup;
+/// never without enrolled-peer offload.
+async fn rpc_attach_failed(failures: &mut Option<watch::Receiver<u64>>) {
+    if let Some(failures) = failures {
+        if failures.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Block (asynchronously) until `GET /health` returns 200, an enrolled RPC peer
+/// fails to attach during startup, or `deadline` elapses. 503 means "still
+/// loading" per the research brief — keep polling. Connect-refused with no
+/// response after the timeout is fatal.
 async fn wait_for_health(
+    client: &reqwest::Client,
+    port: u16,
+    deadline: Duration,
+    child: &mut Child,
+    mut attach_failures: Option<watch::Receiver<u64>>,
+) -> Result<(), HealthWaitError> {
+    tokio::select! {
+        biased;
+        () = rpc_attach_failed(&mut attach_failures) => Err(HealthWaitError::RpcPeerAttachFailed),
+        res = wait_for_health_loop(client, port, deadline, child) => res.map_err(HealthWaitError::Failed),
+    }
+}
+
+async fn wait_for_health_loop(
     client: &reqwest::Client,
     port: u16,
     deadline: Duration,
@@ -1772,6 +1824,8 @@ async fn supervise(
                 if let Some(proxies) = rpc_peer_proxies {
                     proxies.begin_respawn();
                 }
+                let attach_failures =
+                    rpc_peer_proxies.map(rpc_peers::RpcPeerProxySet::attach_failures);
                 match llama_server_command(
                     &config.server_binary_path,
                     model_path,
@@ -1792,15 +1846,30 @@ async fn supervise(
                         let Some(respawned) = slot.as_mut() else {
                             return;
                         };
-                        if let Err(e) =
-                            wait_for_health(client, port, config.model_load_timeout, respawned)
-                                .await
+                        if let Err(err) = wait_for_health(
+                            client,
+                            port,
+                            config.model_load_timeout,
+                            respawned,
+                            attach_failures,
+                        )
+                        .await
                         {
-                            tracing::warn!(
-                                model = %model_id,
-                                error = %e,
-                                "respawned llama-server failed health check"
-                            );
+                            match err {
+                                HealthWaitError::RpcPeerAttachFailed => {
+                                    tracing::warn!(
+                                        model = %model_id,
+                                        "respawned llama-server failed to attach trusted-circle RPC peer; retiring it early"
+                                    );
+                                }
+                                HealthWaitError::Failed(e) => {
+                                    tracing::warn!(
+                                        model = %model_id,
+                                        error = %e,
+                                        "respawned llama-server failed health check"
+                                    );
+                                }
+                            }
                             // The caller kills and reaps the child still in
                             // `slot`.
                             return;
