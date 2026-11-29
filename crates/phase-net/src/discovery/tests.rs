@@ -2145,6 +2145,21 @@ fn wan_kademlia_rejects_local_ip_ranges_and_local_dns_names() {
         "/ip6/::ffff:192.168.1.2/tcp/443",
         "/dns4/localhost/tcp/443",
         "/dns4/host.local/tcp/443",
+        "/dns4/HOST.INTERNAL./tcp/443",
+        "/dns/host.lan/tcp/443",
+        "/dns4/host.home.arpa/tcp/443",
+        "/dns6/host.localhost/tcp/443",
+        "/dns/home.arpa/tcp/443",
+        "/ip4/0.1.2.3/tcp/443",
+        "/ip4/192.0.2.1/tcp/443",
+        "/ip4/198.18.0.1/tcp/443",
+        "/ip4/198.19.255.254/tcp/443",
+        "/ip4/198.51.100.1/tcp/443",
+        "/ip4/203.0.113.1/tcp/443",
+        "/ip4/240.0.0.1/tcp/443",
+        "/ip6/2001:db8:ffff::1/tcp/443",
+        "/ip6/::ffff:192.0.2.1/tcp/443",
+        "/dns4/203.0.113.1/tcp/443",
     ] {
         let addr = addr.parse().unwrap();
         assert!(!is_kademlia_routable_addr(&addr, false), "{addr}");
@@ -2172,6 +2187,8 @@ fn wan_kademlia_accepts_public_ips_and_checks_the_outer_relay_hop() {
         "/ip4/172.32.0.1/tcp/443",
         "/ip4/100.128.0.1/tcp/443",
         "/dns4/relay.example/tcp/443",
+        "/dns4/internal.example.net/tcp/443",
+        "/dns4/host.notlan/tcp/443",
     ] {
         assert!(
             is_kademlia_routable_addr(&addr.parse().unwrap(), false),
@@ -2192,4 +2209,108 @@ fn wan_kademlia_accepts_public_ips_and_checks_the_outer_relay_hop() {
         assert_eq!(is_kademlia_routable_addr(&addr, false), public, "{addr}");
         assert!(is_kademlia_routable_addr(&addr, true), "{addr}");
     }
+}
+
+async fn inspect_kademlia<T: Send + 'static>(
+    discovery: &Discovery,
+    inspect: impl FnOnce(&mut Driver) -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = oneshot::channel();
+    assert!(discovery
+        .cmd_tx
+        .send(Command::InspectDriver(Box::new(move |driver| {
+            let result = inspect(driver);
+            let _ = tx.send(result);
+        })))
+        .await
+        .is_ok());
+    rx.await.expect("discovery driver returned the inspection")
+}
+
+fn kademlia_peer_addresses(driver: &mut Driver, peer: PeerId) -> Vec<Multiaddr> {
+    driver
+        .swarm
+        .behaviour_mut()
+        .kademlia
+        .kbuckets()
+        .find_map(|bucket| {
+            bucket.iter().find_map(|entry| {
+                (*entry.node.key.preimage() == peer)
+                    .then(|| entry.node.value.iter().cloned().collect())
+            })
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn wildcard_listener_preserves_private_bootstrap_route() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let seed = Discovery::new(DiscoveryConfig::default()).unwrap();
+    seed.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    let peer = *seed.local_peer_id();
+    let address = loopback_dial_addr(&seed).await.with_p2p(peer).unwrap();
+    let discovery = Discovery::new(DiscoveryConfig {
+        bootstrap_peers: vec![address.to_string()],
+        ..DiscoveryConfig::default()
+    })
+    .unwrap();
+    discovery.listen("/ip4/0.0.0.0/tcp/0").await.unwrap();
+
+    let (allow_local, addresses) = inspect_kademlia(&discovery, move |driver| {
+        assert!(
+            driver.direct_listeners.is_empty(),
+            "wildcard binds are neutral"
+        );
+        (
+            driver.allow_local_kademlia_addresses(),
+            kademlia_peer_addresses(driver, peer),
+        )
+    })
+    .await;
+    assert!(allow_local);
+    assert!(addresses.contains(&address), "{addresses:?}");
+}
+
+#[tokio::test]
+async fn wildcard_node_keeps_only_first_hand_lan_routes_in_wan_kademlia() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let discovery = Discovery::new(DiscoveryConfig::default()).unwrap();
+    discovery.listen("/ip4/0.0.0.0/tcp/0").await.unwrap();
+
+    inspect_kademlia(&discovery, |driver| {
+        assert!(!driver.allow_local_kademlia_addresses());
+        let key = Keypair::generate_ed25519().public();
+        let peer = key.to_peer_id();
+        let local: Multiaddr = "/ip4/192.168.8.2/tcp/443".parse().unwrap();
+        let local_route = local.clone().with_p2p(peer).unwrap();
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+        let public_route = public.clone().with_p2p(peer).unwrap();
+        driver.handle_mdns_event(mdns::Event::Discovered(vec![(peer, local.clone())]));
+        driver.handle_identify_event(identify::Event::Received {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(1),
+            info: identify::Info {
+                public_key: key,
+                protocol_version: String::new(),
+                agent_version: String::new(),
+                listen_addrs: vec![
+                    "/ip4/192.168.9.9/tcp/443".parse().unwrap(),
+                    "/ip4/100.64.1.2/tcp/443".parse().unwrap(),
+                    public,
+                ],
+                protocols: Vec::new(),
+                observed_addr: "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+                signed_peer_record: None,
+            },
+        });
+        driver.prune_local_kademlia_addresses();
+        let addresses = kademlia_peer_addresses(driver, peer);
+        assert_eq!(addresses.len(), 2, "{addresses:?}");
+        assert!(addresses.contains(&local_route));
+        assert!(addresses.contains(&public_route));
+
+        driver.handle_mdns_event(mdns::Event::Expired(vec![(peer, local)]));
+        assert_eq!(kademlia_peer_addresses(driver, peer), [public_route]);
+    })
+    .await;
 }

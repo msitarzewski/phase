@@ -1548,15 +1548,20 @@ impl ModelRegistry {
         };
         let mut registry = Self::new(identity, transport);
         registry.accepted_alias_records = Arc::new(RwLock::new(accepted));
-        let mut cache_name = path
-            .file_name()
-            .context("missing registry state filename")?
-            .to_os_string();
-        cache_name.push(".gguf-hashes-v1.json");
-        registry.gguf_hash_cache = Some(Arc::new(GgufHashCache::new(
-            path.with_file_name(cache_name),
-            registry.identity.clone(),
-        )));
+        // Cache hits require a stable file identity and change time in addition
+        // to size and mtime. Standard Windows metadata does not guarantee both,
+        // so always verify the bytes there.
+        if cfg!(unix) {
+            let mut cache_name = path
+                .file_name()
+                .context("missing registry state filename")?
+                .to_os_string();
+            cache_name.push(".gguf-hashes-v1.json");
+            registry.gguf_hash_cache = Some(Arc::new(GgufHashCache::new(
+                path.with_file_name(cache_name),
+                registry.identity.clone(),
+            )));
+        }
         registry.alias_replay_state_path = Some(Arc::new(path));
         Ok(registry)
     }

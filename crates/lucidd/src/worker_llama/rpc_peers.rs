@@ -86,7 +86,6 @@ const GGML_RPC_MAX_HELLO_PAYLOAD_BYTES: u64 = 4096;
 /// never count against the tunnel cap, so stray or silent local clients
 /// cannot crowd out `llama-server`'s own connection.
 const MAX_PENDING_RPC_HANDSHAKES: usize = 16;
-const RPC_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tunables for the per-peer loopback proxies.
 #[derive(Debug, Clone)]
@@ -103,6 +102,8 @@ pub struct RpcPeerTunnelConfig {
     /// before it is dropped without a tunnel ever being opened.
     /// `llama-server` sends it immediately after connecting.
     pub handshake_timeout: Duration,
+    /// How long an opened tunnel may wait for the helper's first response.
+    pub first_response_timeout: Duration,
 }
 
 impl Default for RpcPeerTunnelConfig {
@@ -112,6 +113,7 @@ impl Default for RpcPeerTunnelConfig {
             max_session: Duration::from_millis(SHARD_RPC_DEFAULT_SESSION_MS),
             max_connections_per_peer: MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
             handshake_timeout: Duration::from_secs(1),
+            first_response_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -689,8 +691,8 @@ async fn serve_rpc_peer_connection(
         tokio::select! {
             biased;
             report = &mut splice => report,
-            _ = &mut first_response => splice.await,
-            () = tokio::time::sleep(RPC_FIRST_RESPONSE_TIMEOUT) => {
+            Ok(()) = &mut first_response => splice.await,
+            () = tokio::time::sleep(context.config.first_response_timeout) => {
                 tracing::warn!(%peer, "trusted-circle RPC helper did not respond before the startup deadline");
                 record_attach_failure(context, generation);
                 return;
@@ -1154,7 +1156,7 @@ mod tests {
         let mut client = TcpStream::connect(endpoint).await.unwrap();
         client.write_all(&hello()).await.unwrap();
 
-        tokio::time::timeout(RPC_FIRST_RESPONSE_TIMEOUT, failures.changed())
+        tokio::time::timeout(Duration::from_secs(5), failures.changed())
             .await
             .unwrap()
             .unwrap();
@@ -1170,18 +1172,23 @@ mod tests {
         let pair = provider_and_coordinator(true).await;
         set_one_shot_helper(&pair, None);
         let (gate, _) = switch_gate(true);
-        let (proxies, endpoint) = bind_one(&pair, gate, RpcPeerTunnelConfig::default()).await;
+        assert_eq!(
+            RpcPeerTunnelConfig::default().first_response_timeout,
+            Duration::from_secs(5)
+        );
+        let config = RpcPeerTunnelConfig {
+            first_response_timeout: Duration::from_millis(200),
+            ..RpcPeerTunnelConfig::default()
+        };
+        let (proxies, endpoint) = bind_one(&pair, gate, config).await;
         let mut failures = proxies.attach_failures();
         let mut client = TcpStream::connect(endpoint).await.unwrap();
         client.write_all(&hello()).await.unwrap();
 
-        tokio::time::timeout(
-            RPC_FIRST_RESPONSE_TIMEOUT + Duration::from_secs(4),
-            failures.changed(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), failures.changed())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(*failures.borrow(), 1);
         assert_eq!(proxies.unattached_peers(), [pair.provider_peer]);
         assert!(closed_within(&mut client, Duration::from_secs(2)).await);
