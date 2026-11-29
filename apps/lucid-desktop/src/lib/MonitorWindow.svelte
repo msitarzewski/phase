@@ -14,6 +14,7 @@
   interface HelperSeries {
     label: string;
     slicePct: number | null;
+    slices: number | null;
     path: string;
     activeTunnels: number;
     txRate: number;
@@ -35,6 +36,10 @@
   let prevHelperBytes = new Map<string, { tx: number; rx: number }>();
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let inFlightPoll = false;
+
+  function sliceCount(value: number | null | undefined): number | null {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
 
   function formatRate(bytesPerSec: number): string {
     if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
@@ -110,6 +115,7 @@
         return {
           label: helper.label,
           slicePct: helper.slice_pct,
+          slices: sliceCount(helper.slices),
           path: helper.path,
           activeTunnels: helper.active_tunnels,
           txRate,
@@ -175,6 +181,17 @@
   );
   let helperCount = $derived(telemetry?.cluster.helpers.length ?? 0);
   let localPct = $derived<number | null>(telemetry?.cluster.local_slice_pct ?? null);
+  let localSlices = $derived.by(() => {
+    if (helperSeries.some((helper) => helper.slices === null)) return null;
+    return (
+      sliceCount(telemetry?.cluster.local_slices) ??
+      sliceCount(telemetry?.local_slices) ??
+      sliceCount(activeReq?.local_slices)
+    );
+  });
+  let telemetryQuorum = $derived(
+    telemetry?.quorum ?? telemetry?.cluster.quorum ?? activeReq?.quorum ?? null,
+  );
   let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
   let localActive = $derived(Boolean(activeReq && activeReq.route !== "peer"));
   let latestVerified = $derived(
@@ -196,11 +213,26 @@
       : "queued";
   }
 
+  function formatSliceCount(slices: number): string {
+    return slices === 1 ? "1 slice" : `${slices} slices`;
+  }
+
+  function quorumPillText(
+    q: { required: number; online: number; state: string },
+    compact = false,
+  ): string {
+    if (compact || q.state === "ready") {
+      return `${q.online} / ${q.required} slices`;
+    }
+    return `${q.online} / ${q.required} slices · ${q.state}`;
+  }
+
   interface FlowNode {
     key: string;
     label: string;
     isLocal: boolean;
     slicePct: number | null;
+    slices: number | null;
     path: string;
     pathText: string;
     activeTunnels: number;
@@ -219,6 +251,7 @@
         label: h.label,
         isLocal: false,
         slicePct: h.slicePct,
+        slices: localSlices === null ? null : h.slices,
         path: h.path,
         pathText: pathBadge(h.path),
         activeTunnels: h.activeTunnels,
@@ -229,11 +262,12 @@
       })),
       {
         key: "local",
-        label: `This Device · ${localBackend}`,
+        label: localSlices !== null ? "This Device" : `This Device · ${localBackend}`,
         isLocal: true,
         slicePct: localPct,
+        slices: localSlices,
         path: "local",
-        pathText: "Local GPU",
+        pathText: localSlices !== null ? `Local GPU · ${localBackend}` : "Local GPU",
         activeTunnels: activeReq ? 1 : 0,
         txRate: 0,
         rxRate: 0,
@@ -489,7 +523,7 @@
           />
           <text x="130" y="129" class="flow-node-title">LUCID Coordinator</text>
           <text x="304" y="129" text-anchor="end" class="flow-node-badge">
-            {telemetry?.cluster.tensor_split ?? "100%"}
+            {telemetry?.cluster.tensor_split ?? (telemetryQuorum ? telemetryQuorum.state : "100%")}
           </text>
           <text x="118" y="146" class="flow-node-mono">
             {truncateLabel(latestReq?.model ?? telemetry?.cluster.resident_models[0] ?? "No active model", 28)}
@@ -499,6 +533,31 @@
               ? `${queuedReq ? queuedLabel(queuedReq) : (latestReq.trust_label ?? routeBadge(latestReq.route, helperCount))} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
               : `${helperCount + 1} GPU${helperCount > 0 ? "s" : ""} configured · loopback`}
           </text>
+          {#if telemetryQuorum}
+            {@const quorumX = queuedWaiting > 0 ? 166 : 230}
+            <rect
+              x={quorumX}
+              y="100"
+              width="82"
+              height="15"
+              rx="7.5"
+              class="flow-quorum-pill"
+              class:ready={telemetryQuorum.state === "ready"}
+              class:loading={telemetryQuorum.state === "loading"}
+              class:waiting={telemetryQuorum.state !== "ready" && telemetryQuorum.state !== "loading"}
+            />
+            <text
+              x={quorumX + 41}
+              y="111"
+              text-anchor="middle"
+              class="flow-quorum-text"
+              class:ready={telemetryQuorum.state === "ready"}
+              class:loading={telemetryQuorum.state === "loading"}
+              class:waiting={telemetryQuorum.state !== "ready" && telemetryQuorum.state !== "loading"}
+            >
+              {quorumPillText(telemetryQuorum, true)}
+            </text>
+          {/if}
           {#if queuedWaiting > 0}
             <!-- Slot-queue badge straddling the hub's top-right corner -->
             <rect x="252" y="100" width="60" height="15" rx="7.5" class="flow-queue-pill" />
@@ -535,9 +594,24 @@
               class:led-off={!node.isLocal && node.activeTunnels === 0 && (node.path === "unknown" || node.path === "offline")}
             />
             <text x={left + 21} y="256" class="flow-node-title">
-              {truncateLabel(node.label, node.width < 140 ? 13 : 20)}
+              {truncateLabel(
+                !node.isLocal && node.slices !== null
+                  ? `${node.label} · ${formatSliceCount(node.slices)}`
+                  : node.label,
+                !node.isLocal && node.slices !== null
+                  ? node.width < 140
+                    ? 18
+                    : 24
+                  : node.width < 140
+                    ? 13
+                    : 20,
+              )}
             </text>
-            {#if node.slicePct !== null}
+            {#if node.isLocal && node.slices !== null}
+              <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
+                {formatSliceCount(node.slices)}
+              </text>
+            {:else if node.slices === null && node.slicePct !== null}
               <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
                 {node.slicePct}%
               </text>
@@ -665,14 +739,26 @@
   <!-- GPU Slice Topology & Encrypted Tunnel I/O -->
   <section class="panel">
     <div class="panel-head">
-      <span class="panel-label">
-        GPU Distribution
-        {#if telemetry?.cluster.active_rpc_offload}
-          · {helperCount + 1} GPUs
-        {:else}
-          · Single GPU
+      <div class="panel-head-group">
+        <span class="panel-label">
+          GPU Distribution
+          {#if telemetry?.cluster.active_rpc_offload}
+            · {helperCount + 1} GPUs
+          {:else}
+            · Single GPU
+          {/if}
+        </span>
+        {#if telemetryQuorum}
+          <span
+            class="pill quorum-pill"
+            class:ready={telemetryQuorum.state === "ready"}
+            class:loading={telemetryQuorum.state === "loading"}
+            class:waiting={telemetryQuorum.state !== "ready" && telemetryQuorum.state !== "loading"}
+          >
+            {quorumPillText(telemetryQuorum)}
+          </span>
         {/if}
-      </span>
+      </div>
       <span class="mono metric-right dim">
         {totalHelperRate > 0 ? formatRate(totalHelperRate) : (telemetry?.cluster.tensor_split ?? "100% local")}
       </span>
@@ -681,25 +767,37 @@
     <!-- Proportional slice bar -->
     <div class="slice-bar" aria-label="GPU layer distribution">
       {#each helperSeries as helper, idx}
-        {@const w = helper.slicePct ?? (100 / (helperSeries.length + 1))}
+        {@const slices = localSlices === null ? null : helper.slices}
+        {@const w =
+          slices !== null
+            ? Math.max(slices, 0.5)
+            : Math.max(helper.slicePct ?? 100 / (helperSeries.length + 1), 6)}
         <div
           class="slice-seg"
           class:helper-a={idx % 2 === 0}
           class:helper-b={idx % 2 === 1}
-          style={`flex-grow: ${Math.max(w, 6)};`}
-          title={`${helper.label}: ${helper.slicePct !== null ? `${helper.slicePct}%` : "auto"} (${pathBadge(helper.path)})`}
+          style={`flex-grow: ${w};`}
+          title={`${helper.label}: ${slices !== null ? formatSliceCount(slices) : helper.slicePct !== null ? `${helper.slicePct}%` : "auto"} (${pathBadge(helper.path)})`}
         >
-          <span>{helper.label}</span>
-          {#if helper.slicePct !== null}<span class="mono">{helper.slicePct}%</span>{/if}
+          {#if slices !== null}
+            <span>{helper.label} · {formatSliceCount(slices)}</span>
+          {:else}
+            <span>{helper.label}</span>
+            {#if helper.slicePct !== null}<span class="mono">{helper.slicePct}%</span>{/if}
+          {/if}
         </div>
       {/each}
       <div
         class="slice-seg local"
-        style={`flex-grow: ${Math.max(localPct ?? 80, 12)};`}
-        title={`This Device (${localBackend}): ${localPct !== null ? `${localPct}%` : "auto"}`}
+        style={`flex-grow: ${localSlices !== null ? Math.max(localSlices, 0.5) : Math.max(localPct ?? 80, 12)};`}
+        title={`This Device (${localBackend}): ${localSlices !== null ? formatSliceCount(localSlices) : localPct !== null ? `${localPct}%` : "auto"}`}
       >
         <span>This Device · {localBackend}</span>
-        {#if localPct !== null}<span class="mono">{localPct}%</span>{/if}
+        {#if localSlices !== null}
+          <span class="mono">{formatSliceCount(localSlices)}</span>
+        {:else if localPct !== null}
+          <span class="mono">{localPct}%</span>
+        {/if}
       </div>
     </div>
 
@@ -717,7 +815,14 @@
                   class:a={idx % 2 === 0}
                   class:b={idx % 2 === 1}
                 ></span>
-                <strong>{helper.label}</strong>
+                <strong>
+                  {helper.slices !== null
+                    ? `${helper.label} · ${formatSliceCount(helper.slices)}`
+                    : helper.label}
+                </strong>
+                {#if helper.slices === null && helper.slicePct !== null}
+                  <span class="mono dim">{helper.slicePct}%</span>
+                {/if}
                 <span class="dim">{pathBadge(helper.path)}</span>
               </div>
               <span class="mono helper-rates">
@@ -1036,6 +1141,46 @@
     font-weight: 700;
   }
 
+  .flow-quorum-pill {
+    fill: #1b212c;
+    stroke: #3b4254;
+    stroke-width: 1;
+  }
+
+  .flow-quorum-pill.ready {
+    fill: #102a22;
+    stroke: rgba(52, 211, 153, 0.7);
+  }
+
+  .flow-quorum-pill.waiting {
+    fill: #2a2111;
+    stroke: rgba(245, 158, 11, 0.65);
+  }
+
+  .flow-quorum-pill.loading {
+    fill: #112233;
+    stroke: rgba(56, 189, 248, 0.7);
+  }
+
+  .flow-quorum-text {
+    fill: #cbd5e1;
+    font-size: 8.5px;
+    font-weight: 700;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .flow-quorum-text.ready {
+    fill: #6ee7b7;
+  }
+
+  .flow-quorum-text.waiting {
+    fill: #fbbf24;
+  }
+
+  .flow-quorum-text.loading {
+    fill: #7dd3fc;
+  }
+
   .flow-node-sub {
     fill: #8b93a2;
     font-size: 9px;
@@ -1212,6 +1357,14 @@
     gap: 8px;
   }
 
+  .panel-head-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
   .panel-label {
     font-size: 11px;
     font-weight: 600;
@@ -1229,10 +1382,23 @@
     border: 1px solid #303542;
   }
 
-  .pill.sharded {
+  .pill.sharded,
+  .pill.quorum-pill.ready {
     background: rgba(52, 211, 153, 0.14);
     border-color: rgba(52, 211, 153, 0.4);
     color: #6ee7b7;
+  }
+
+  .pill.quorum-pill.waiting {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fbbf24;
+  }
+
+  .pill.quorum-pill.loading {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
   }
 
   .pill.idle {

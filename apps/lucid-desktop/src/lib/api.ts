@@ -22,6 +22,9 @@ export interface DaemonStatus {
   api_address: string;
   chat_app_url: string;
   llama_ctx_size: number;
+  llama_kv_cache_q8?: boolean;
+  cluster_helper_budget_bytes?: number | null;
+  cluster_auto_split?: boolean;
   onboarding_completed: boolean;
   providing_enabled: boolean;
   providing_models: string[];
@@ -127,10 +130,33 @@ export interface ClusterNodeInfo {
   backend?: string | null;
 }
 
+export interface ClusterQuorumHelper {
+  label: string;
+  slices: number;
+  backend: string | null;
+  status: "online" | "stale" | "refused" | "update_required" | string;
+}
+
+export interface ClusterQuorumModel {
+  model: string;
+  model_cid: string;
+  ctx_size: number;
+  required_slices: number;
+  online_slices: number;
+  state: "waiting" | "ready" | "loading" | "blocked" | string;
+  reason: string | null;
+  slice_bytes: number;
+  local_slices: number;
+  helpers: ClusterQuorumHelper[];
+}
+
 export interface ClusterStatus {
   cluster_enabled?: boolean | null;
   cluster_rpc_peers?: string[] | null;
   cluster_tensor_split?: string | null;
+  cluster_helper_budget_bytes?: number | null;
+  cluster_auto_split?: boolean;
+  quorum?: ClusterQuorumModel[];
   active_rpc_offload?: boolean | null;
   trust_label?: string | null;
   local_node?: ClusterNodeInfo | null;
@@ -147,6 +173,15 @@ export type TrustLabel =
 export interface ClusterStatusResponse {
   status: ClusterStatus;
   response_trust_label: TrustLabel | null;
+  quorum?: ClusterQuorumModel[];
+  cluster_helper_budget_bytes?: number | null;
+  cluster_auto_split?: boolean;
+}
+
+export interface TelemetryQuorum {
+  required: number;
+  online: number;
+  state: string;
 }
 
 export interface TelemetryRequest {
@@ -166,11 +201,14 @@ export interface TelemetryRequest {
   /** Present on daemons with a model-slot queue; null when not queued. */
   queue_position?: number | null;
   queue_depth?: number | null;
+  local_slices?: number | null;
+  quorum?: TelemetryQuorum | null;
 }
 
 export interface TelemetryHelper {
   label: string;
   slice_pct: number | null;
+  slices?: number | null;
   path: string;
   active_tunnels: number;
   tx_bytes: number;
@@ -187,9 +225,13 @@ export interface TelemetryPayload {
     tensor_split: string | null;
     local_backend: string;
     local_slice_pct: number | null;
+    local_slices?: number | null;
+    quorum?: TelemetryQuorum | null;
     resident_models: string[];
     helpers: TelemetryHelper[];
   };
+  local_slices?: number | null;
+  quorum?: TelemetryQuorum | null;
   /** Model-slot queue counters; null/absent when the daemon has no slot queue. */
   queue?: {
     active_slots: number;
@@ -262,12 +304,16 @@ export const lucidApi = {
     cluster_enabled?: boolean;
     cluster_rpc_peers?: string[];
     cluster_tensor_split?: string | null;
+    cluster_helper_budget_bytes?: number | null;
+    cluster_auto_split?: boolean;
     chat_app_url?: string;
     llama_ctx_size?: number;
+    llama_kv_cache_q8?: boolean;
   }) => invoke<DaemonStatus>("update_settings", { settings }),
   createInvite: (ttlSeconds = 1800) => invoke<InviteResponse>("create_invite", { ttlSeconds }),
   joinInvite: (invitation: string) => invoke<EnrollmentStatus>("join_invite", { invitation }),
   openChat: (modelId: string) => invoke<void>("open_chat", { modelId }),
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),
   getClusterStatus: () => invoke<ClusterStatusResponse>("get_cluster_status"),
+  rebalanceCluster: () => invoke<ClusterStatus>("rebalance_cluster"),
 };
