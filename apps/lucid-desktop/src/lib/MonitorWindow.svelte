@@ -37,6 +37,10 @@
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let inFlightPoll = false;
 
+  function sliceCount(value: number | null | undefined): number | null {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+
   function formatRate(bytesPerSec: number): string {
     if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
     if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
@@ -111,7 +115,7 @@
         return {
           label: helper.label,
           slicePct: helper.slice_pct,
-          slices: typeof helper.slices === "number" ? helper.slices : null,
+          slices: sliceCount(helper.slices),
           path: helper.path,
           activeTunnels: helper.active_tunnels,
           txRate,
@@ -177,9 +181,14 @@
   );
   let helperCount = $derived(telemetry?.cluster.helpers.length ?? 0);
   let localPct = $derived<number | null>(telemetry?.cluster.local_slice_pct ?? null);
-  let localSlices = $derived<number | null>(
-    telemetry?.cluster.local_slices ?? telemetry?.local_slices ?? null,
-  );
+  let localSlices = $derived.by(() => {
+    if (helperSeries.some((helper) => helper.slices === null)) return null;
+    return (
+      sliceCount(telemetry?.cluster.local_slices) ??
+      sliceCount(telemetry?.local_slices) ??
+      sliceCount(activeReq?.local_slices)
+    );
+  });
   let telemetryQuorum = $derived(
     telemetry?.quorum ?? telemetry?.cluster.quorum ?? activeReq?.quorum ?? null,
   );
@@ -242,7 +251,7 @@
         label: h.label,
         isLocal: false,
         slicePct: h.slicePct,
-        slices: h.slices,
+        slices: localSlices === null ? null : h.slices,
         path: h.path,
         pathText: pathBadge(h.path),
         activeTunnels: h.activeTunnels,
@@ -758,19 +767,20 @@
     <!-- Proportional slice bar -->
     <div class="slice-bar" aria-label="GPU layer distribution">
       {#each helperSeries as helper, idx}
+        {@const slices = localSlices === null ? null : helper.slices}
         {@const w =
-          helper.slices !== null
-            ? Math.max(helper.slices, 0.5)
+          slices !== null
+            ? Math.max(slices, 0.5)
             : Math.max(helper.slicePct ?? 100 / (helperSeries.length + 1), 6)}
         <div
           class="slice-seg"
           class:helper-a={idx % 2 === 0}
           class:helper-b={idx % 2 === 1}
           style={`flex-grow: ${w};`}
-          title={`${helper.label}: ${helper.slices !== null ? formatSliceCount(helper.slices) : helper.slicePct !== null ? `${helper.slicePct}%` : "auto"} (${pathBadge(helper.path)})`}
+          title={`${helper.label}: ${slices !== null ? formatSliceCount(slices) : helper.slicePct !== null ? `${helper.slicePct}%` : "auto"} (${pathBadge(helper.path)})`}
         >
-          {#if helper.slices !== null}
-            <span>{helper.label} · {formatSliceCount(helper.slices)}</span>
+          {#if slices !== null}
+            <span>{helper.label} · {formatSliceCount(slices)}</span>
           {:else}
             <span>{helper.label}</span>
             {#if helper.slicePct !== null}<span class="mono">{helper.slicePct}%</span>{/if}

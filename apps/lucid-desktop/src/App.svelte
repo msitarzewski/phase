@@ -45,6 +45,7 @@
   let clusterLoading = $state(false);
   let clusterError = $state<string | null>(null);
   let clusterRequest = 0;
+  let clusterPollInFlight = false;
   const HELPER_BUDGET_PRESETS_GB = [4, 8, 12, 16, 24, 32, 64] as const;
   const GIB_BYTES = 1024 * 1024 * 1024;
   const MAX_HELPER_BUDGET_GB = 1024;
@@ -110,7 +111,7 @@
     try {
       const data = await lucidApi.getOverview();
       overview = data;
-      chatUrlDraft = data.status.chat_app_url;
+      if (!showSettingsModal) chatUrlDraft = data.status.chat_app_url;
       if (!selectedId || !data.models.some((m) => m.id === selectedId)) {
         selectedId = data.models[0]?.id ?? null;
       }
@@ -162,7 +163,9 @@
     await refresh();
     void handleCheckForUpdate(true);
     pollTimer = setInterval(() => {
-      if (!document.hidden) void refresh(true);
+      if (document.hidden) return;
+      void refresh(true);
+      if (showClusterModal || showSettingsModal) void loadClusterStatus(true);
     }, 10000);
 
     unlistenDeepLink = await listen<string>("lucid-invitation", (event) => {
@@ -480,6 +483,12 @@
     }
   }
 
+  function handleOpenSettings() {
+    chatUrlDraft = overview?.status.chat_app_url ?? chatUrlDraft;
+    showSettingsModal = true;
+    void loadClusterStatus(true);
+  }
+
   function handleOpenCluster() {
     showClusterModal = true;
     void loadClusterStatus();
@@ -488,28 +497,44 @@
   function handleCloseCluster() {
     showClusterModal = false;
     clusterRequest += 1;
+    clusterLoading = false;
   }
 
-  async function loadClusterStatus() {
+  async function loadClusterStatus(preserveDrafts = false) {
+    if (preserveDrafts && (clusterLoading || clusterPollInFlight)) return;
     const request = ++clusterRequest;
-    clusterResponse = null;
-    clusterError = null;
-    clusterLoading = true;
+    if (preserveDrafts) {
+      clusterPollInFlight = true;
+    } else {
+      clusterResponse = null;
+      clusterError = null;
+      clusterLoading = true;
+    }
     try {
       const response = await lucidApi.getClusterStatus();
       if (request === clusterRequest) {
+        if (preserveDrafts && clusterResponse) {
+          // Refresh live quorum without replacing the form's peer choices.
+          clusterResponse = {
+            ...clusterResponse,
+            quorum: response.quorum,
+            status: { ...clusterResponse.status, quorum: response.status.quorum },
+          };
+          return;
+        }
         clusterResponse = response;
+        if (preserveDrafts) return;
         const selected: Record<string, boolean> = {};
         for (const id of response.status.cluster_rpc_peers ?? []) {
           selected[id] = true;
         }
         clusterSelectedPeers = selected;
         clusterSplitDraft = response.status.cluster_tensor_split ?? "";
-        const budgetBytes =
-          response.status.cluster_helper_budget_bytes ??
-          response.cluster_helper_budget_bytes ??
-          overview?.status.cluster_helper_budget_bytes ??
-          null;
+        const budgetBytes = [
+          response.status.cluster_helper_budget_bytes,
+          response.cluster_helper_budget_bytes,
+          overview?.status.cluster_helper_budget_bytes,
+        ].find((value) => value !== undefined) ?? null;
         if (!budgetBytes || budgetBytes <= 0) {
           clusterHelperBudgetPreset = "auto";
           clusterHelperBudgetCustomGb = "";
@@ -533,9 +558,12 @@
             : !(response.status.cluster_tensor_split && response.status.cluster_tensor_split.trim().length > 0);
       }
     } catch {
-      if (request === clusterRequest) clusterError = "Cluster status could not be loaded.";
+      if (!preserveDrafts && request === clusterRequest) {
+        clusterError = "Cluster status could not be loaded.";
+      }
     } finally {
-      if (request === clusterRequest) clusterLoading = false;
+      if (preserveDrafts) clusterPollInFlight = false;
+      else if (request === clusterRequest) clusterLoading = false;
     }
   }
 
@@ -562,7 +590,7 @@
     }
   }
 
-  async function saveHelperBudgetBytes(bytes: number, label: string) {
+  async function saveHelperBudgetBytes(bytes: number | null, label: string) {
     try {
       savingHelperBudget = true;
       clusterError = null;
@@ -584,7 +612,7 @@
     if (preset === "custom") return;
     if (preset === "auto") {
       clusterHelperBudgetCustomGb = "";
-      await saveHelperBudgetBytes(0, "Auto");
+      await saveHelperBudgetBytes(null, "Auto");
       return;
     }
     const gb = Number(preset);
@@ -608,7 +636,11 @@
     try {
       busy = true;
       clusterError = null;
-      const status = await lucidApi.updateSettings({ cluster_auto_split: enabled });
+      const status = await lucidApi.updateSettings(
+        enabled
+          ? { cluster_auto_split: true, cluster_tensor_split: null }
+          : { cluster_auto_split: false },
+      );
       if (overview) overview = { ...overview, status };
       if (showClusterModal) await loadClusterStatus();
       showToast(enabled ? "Auto-Split (Slice Quorum) enabled" : "Manual tensor split mode enabled");
@@ -653,7 +685,6 @@
         cluster_enabled: peers.length > 0 ? true : (clusterStatus?.cluster_enabled ?? false),
         cluster_rpc_peers: peers,
         cluster_tensor_split: split,
-        cluster_auto_split: clusterAutoSplit,
       });
       overview = await lucidApi.restartDaemon();
       if (showClusterModal) await loadClusterStatus();
@@ -738,13 +769,13 @@
       {#if updateCheck?.update_available}
         <button
           class="ghost"
-          onclick={() => (showSettingsModal = true)}
+          onclick={handleOpenSettings}
           title={`Update available: ${updateCheck.latest_tag}`}
         >
           Update
         </button>
       {/if}
-      <button class="ghost" onclick={() => (showSettingsModal = true)} aria-label="Settings">
+      <button class="ghost" onclick={handleOpenSettings} aria-label="Settings">
         ⚙
       </button>
     </div>
@@ -1501,7 +1532,7 @@
         {#if clusterStatus}
           <button disabled aria-describedby="cluster-preview-unavailable">Preview Layer Split</button>
         {:else if !clusterLoading}
-          <button onclick={loadClusterStatus}>Retry</button>
+          <button onclick={() => loadClusterStatus()}>Retry</button>
         {/if}
         <button class="primary" onclick={handleCloseCluster}>Done</button>
       </div>

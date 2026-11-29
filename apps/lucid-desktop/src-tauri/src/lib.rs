@@ -17,6 +17,7 @@
 mod chat;
 
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use tokio::sync::Mutex;
 const DEFAULT_API_PORT: u16 = 11435;
 const DEFAULT_CHAT_URL: &str = "http://localhost:3000";
 const ALLOWED_LLAMA_CTX_SIZES: [u32; 6] = [8192, 16384, 32768, 65536, 131072, 262144];
+const MIN_HELPER_BUDGET_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_HELPER_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
 
 fn default_llama_ctx_size() -> u32 {
@@ -51,17 +53,21 @@ fn validate_llama_ctx_size(size: u32) -> Result<u32> {
     Ok(size)
 }
 
-fn validate_helper_budget_bytes(bytes: u64) -> Result<u64> {
-    if bytes > MAX_HELPER_BUDGET_BYTES {
-        bail!("Helper memory budget cannot exceed 1 TiB.");
+fn validate_helper_budget_bytes(bytes: u64) -> Result<()> {
+    if !(MIN_HELPER_BUDGET_BYTES..=MAX_HELPER_BUDGET_BYTES).contains(&bytes) {
+        bail!("Helper memory budget must be between 1 GiB and 1 TiB.");
     }
-    Ok(bytes)
+    Ok(())
 }
 
-fn deserialize_optional_nullable_u64<'de, D: serde::Deserializer<'de>>(
+fn deserialize_optional_nullable<'de, D, T>(
     deserializer: D,
-) -> std::result::Result<Option<Option<u64>>, D::Error> {
-    Option::<u64>::deserialize(deserializer).map(Some)
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn llama_spawn_args(prefs: &DesktopPrefs) -> Vec<String> {
@@ -323,6 +329,36 @@ impl AppController {
         );
     }
 
+    /// Start the candidate engine before committing its preferences to disk.
+    /// The caller holds `settings_update` across the trial and any rollback.
+    async fn restart_with_prefs<F, Fut>(
+        &self,
+        next: DesktopPrefs,
+        mut restart: F,
+    ) -> Result<serde_json::Value>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<serde_json::Value>>,
+    {
+        let previous = std::mem::replace(&mut *self.prefs.lock().await, next.clone());
+        let result = match restart().await {
+            Ok(overview) => save_prefs(&self.state_dir, &next).map(|()| overview),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(overview) => Ok(overview),
+            Err(error) => {
+                *self.prefs.lock().await = previous;
+                match restart().await {
+                    Ok(_) => bail!("Could not apply the engine settings. Previous settings restored: {error:#}"),
+                    Err(rollback) => bail!(
+                        "Could not apply the engine settings: {error:#}. Restarting with the previous settings also failed: {rollback:#}"
+                    ),
+                }
+            }
+        }
+    }
+
     async fn stop_daemon(&self) {
         let mut guard = self.daemon.lock().await;
         if let Some(mut d) = guard.take() {
@@ -427,21 +463,53 @@ impl AppController {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct SettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     onboarding_completed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     manual_pause: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     auto_pause_on_battery: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     thermal_limit_c: Option<Option<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cluster_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cluster_rpc_peers: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     cluster_tensor_split: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
     cluster_helper_budget_bytes: Option<Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cluster_auto_split: Option<bool>,
+    #[serde(skip_serializing)]
     chat_app_url: Option<String>,
+    #[serde(skip_serializing)]
     llama_ctx_size: Option<u32>,
+    #[serde(skip_serializing)]
     llama_kv_cache_q8: Option<bool>,
+}
+
+impl SettingsPatch {
+    fn daemon_payload(&self) -> Result<Option<serde_json::Value>> {
+        if let Some(Some(bytes)) = self.cluster_helper_budget_bytes {
+            validate_helper_budget_bytes(bytes)?;
+        }
+        let payload = serde_json::to_value(self)?;
+        Ok(payload
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+            .then_some(payload))
+    }
 }
 
 #[tauri::command]
@@ -692,52 +760,16 @@ async fn update_settings(
         .map(validate_llama_ctx_size)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let helper_budget_bytes = settings
-        .cluster_helper_budget_bytes
-        .map(|opt| validate_helper_budget_bytes(opt.unwrap_or(0)))
-        .transpose()
-        .map_err(|e| e.to_string())?;
     let chat_url = settings
         .chat_app_url
         .as_deref()
         .map(validate_chat_app_url)
         .transpose()
         .map_err(|e| e.to_string())?;
+    let payload = settings.daemon_payload().map_err(|e| e.to_string())?;
     let _update = ctrl.settings_update.lock().await;
 
-    if settings.onboarding_completed.is_some()
-        || settings.manual_pause.is_some()
-        || settings.auto_pause_on_battery.is_some()
-        || settings.thermal_limit_c.is_some()
-        || settings.cluster_enabled.is_some()
-        || settings.cluster_rpc_peers.is_some()
-        || settings.cluster_tensor_split.is_some()
-        || helper_budget_bytes.is_some()
-        || settings.cluster_auto_split.is_some()
-    {
-        let mut payload = serde_json::json!({
-            "onboarding_completed": settings.onboarding_completed,
-            "manual_pause": settings.manual_pause,
-            "auto_pause_on_battery": settings.auto_pause_on_battery,
-            "thermal_limit_c": settings.thermal_limit_c,
-            "cluster_enabled": settings.cluster_enabled,
-            "cluster_rpc_peers": settings.cluster_rpc_peers,
-            "cluster_tensor_split": settings.cluster_tensor_split,
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            if let Some(budget) = helper_budget_bytes {
-                obj.insert(
-                    "cluster_helper_budget_bytes".to_string(),
-                    serde_json::json!(budget),
-                );
-            }
-            if let Some(auto_split) = settings.cluster_auto_split {
-                obj.insert(
-                    "cluster_auto_split".to_string(),
-                    serde_json::json!(auto_split),
-                );
-            }
-        }
+    if let Some(payload) = payload {
         ctrl.api_post(
             &app,
             "/api/lucid/settings",
@@ -748,33 +780,38 @@ async fn update_settings(
         .map_err(|e| e.to_string())?;
     }
 
-    let mut prefs = ctrl.prefs.lock().await;
-    let ctx_changed = context_size.is_some_and(|size| size != prefs.llama_ctx_size);
-    let kv_q8_changed = settings
-        .llama_kv_cache_q8
-        .is_some_and(|q8| q8 != prefs.llama_kv_cache_q8);
-    let restart = ctx_changed || kv_q8_changed;
-    if restart || chat_url.is_some() {
-        let mut next = prefs.clone();
-        if let Some(size) = context_size {
-            next.llama_ctx_size = size;
-        }
-        if let Some(q8) = settings.llama_kv_cache_q8 {
-            next.llama_kv_cache_q8 = q8;
-        }
-        if let Some(url) = chat_url {
-            next.chat_app_url = url;
-        }
-        save_prefs(&ctrl.state_dir, &next).map_err(|e| e.to_string())?;
-        *prefs = next;
+    let mut next = ctrl.prefs.lock().await.clone();
+    let restart = context_size.is_some_and(|size| size != next.llama_ctx_size)
+        || settings
+            .llama_kv_cache_q8
+            .is_some_and(|q8| q8 != next.llama_kv_cache_q8);
+    if let Some(size) = context_size {
+        next.llama_ctx_size = size;
     }
-    drop(prefs);
-    if restart {
-        ctrl.stop_daemon().await;
+    if let Some(q8) = settings.llama_kv_cache_q8 {
+        next.llama_kv_cache_q8 = q8;
     }
-    let ov = build_overview(&app, &ctrl)
+    let update_chat_url = chat_url.is_some();
+    if let Some(url) = chat_url {
+        next.chat_app_url = url;
+    }
+
+    let ov = if restart {
+        let app = &app;
+        let ctrl = ctrl.inner().as_ref();
+        ctrl.restart_with_prefs(next, move || async move {
+            ctrl.stop_daemon().await;
+            build_overview(app, ctrl).await
+        })
         .await
-        .map_err(|e| e.to_string())?;
+    } else {
+        if update_chat_url {
+            save_prefs(&ctrl.state_dir, &next).map_err(|e| e.to_string())?;
+            *ctrl.prefs.lock().await = next;
+        }
+        build_overview(&app, &ctrl).await
+    }
+    .map_err(|e| e.to_string())?;
     Ok(ov
         .get("status")
         .cloned()
@@ -2123,18 +2160,22 @@ mod tests {
     }
 
     #[test]
-    fn helper_budget_validation_bounds_to_one_tib() {
-        assert_eq!(validate_helper_budget_bytes(0).unwrap(), 0);
-        assert_eq!(
-            validate_helper_budget_bytes(16 * 1024 * 1024 * 1024).unwrap(),
-            16 * 1024 * 1024 * 1024
-        );
-        assert_eq!(
-            validate_helper_budget_bytes(MAX_HELPER_BUDGET_BYTES).unwrap(),
-            MAX_HELPER_BUDGET_BYTES
-        );
-        assert!(validate_helper_budget_bytes(MAX_HELPER_BUDGET_BYTES + 1).is_err());
-        assert!(validate_helper_budget_bytes(u64::MAX).is_err());
+    fn helper_budget_validation_bounds_explicit_values() {
+        for valid in [
+            MIN_HELPER_BUDGET_BYTES,
+            16 * 1024 * 1024 * 1024,
+            MAX_HELPER_BUDGET_BYTES,
+        ] {
+            validate_helper_budget_bytes(valid).unwrap();
+        }
+        for invalid in [
+            0,
+            MIN_HELPER_BUDGET_BYTES - 1,
+            MAX_HELPER_BUDGET_BYTES + 1,
+            u64::MAX,
+        ] {
+            assert!(validate_helper_budget_bytes(invalid).is_err());
+        }
     }
 
     #[test]
@@ -2150,29 +2191,102 @@ mod tests {
     }
 
     #[test]
-    fn settings_patch_deserializes_quorum_and_q8_fields() {
-        let empty: SettingsPatch = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(empty.cluster_helper_budget_bytes, None);
-        assert_eq!(empty.cluster_auto_split, None);
-        assert_eq!(empty.llama_kv_cache_q8, None);
+    fn settings_patch_preserves_omitted_clear_and_set_values_on_the_wire() {
+        use serde_json::json;
 
-        let cleared: SettingsPatch =
-            serde_json::from_value(serde_json::json!({"cluster_helper_budget_bytes": null}))
-                .unwrap();
-        assert_eq!(cleared.cluster_helper_budget_bytes, Some(None));
+        let parse = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
+        assert!(parse(json!({})).daemon_payload().unwrap().is_none());
+        let local_only = parse(json!({"llama_kv_cache_q8": true, "llama_ctx_size": 8192}));
+        assert_eq!(local_only.llama_kv_cache_q8, Some(true));
+        assert!(local_only.daemon_payload().unwrap().is_none());
 
-        let set: SettingsPatch = serde_json::from_value(serde_json::json!({
-            "cluster_helper_budget_bytes": 17_179_869_184u64,
-            "cluster_auto_split": true,
-            "llama_kv_cache_q8": true
-        }))
-        .unwrap();
+        let legacy = json!({"cluster_rpc_peers": ["test-helper"]});
         assert_eq!(
-            set.cluster_helper_budget_bytes,
-            Some(Some(17_179_869_184u64))
+            parse(legacy.clone()).daemon_payload().unwrap(),
+            Some(legacy)
         );
-        assert_eq!(set.cluster_auto_split, Some(true));
-        assert_eq!(set.llama_kv_cache_q8, Some(true));
+        let clear = json!({"cluster_helper_budget_bytes": null, "cluster_tensor_split": null});
+        let cleared = parse(clear.clone());
+        assert_eq!(cleared.cluster_helper_budget_bytes, Some(None));
+        assert_eq!(cleared.cluster_tensor_split, Some(None));
+        assert_eq!(cleared.daemon_payload().unwrap(), Some(clear));
+
+        let set = json!({
+            "cluster_helper_budget_bytes": 17_179_869_184u64,
+            "cluster_tensor_split": "10,90",
+            "cluster_auto_split": false
+        });
+        assert_eq!(parse(set.clone()).daemon_payload().unwrap(), Some(set));
+        assert!(parse(json!({"cluster_helper_budget_bytes": 0}))
+            .daemon_payload()
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_q8_start_restarts_with_previous_prefs_and_preserves_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = AppController::new(dir.path().to_path_buf()).unwrap();
+        let previous = DesktopPrefs {
+            llama_ctx_size: 32768,
+            ..DesktopPrefs::default()
+        };
+        save_prefs(dir.path(), &previous).unwrap();
+        *ctrl.prefs.lock().await = previous.clone();
+        let trial = DesktopPrefs {
+            llama_kv_cache_q8: true,
+            ..previous.clone()
+        };
+        let calls = std::sync::Mutex::new(Vec::new());
+        let error = ctrl
+            .restart_with_prefs(trial, || async {
+                let prefs = ctrl.prefs.lock().await;
+                calls.lock().unwrap().push(llama_spawn_args(&prefs));
+                assert!(
+                    !load_prefs(dir.path()).llama_kv_cache_q8,
+                    "trial must stay off disk"
+                );
+                if prefs.llama_kv_cache_q8 {
+                    bail!("older sidecar rejected the Q8 flag");
+                }
+                Ok(serde_json::json!({}))
+            })
+            .await
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("older sidecar rejected the Q8 flag"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                vec!["--llama-ctx-size", "32768", "--llama-kv-cache-q8"],
+                vec!["--llama-ctx-size", "32768"],
+            ]
+        );
+        assert!(!ctrl.prefs.lock().await.llama_kv_cache_q8);
+        assert_eq!(load_prefs(dir.path()).llama_ctx_size, 32768);
+        assert!(!load_prefs(dir.path()).llama_kv_cache_q8);
+    }
+
+    #[tokio::test]
+    async fn successful_q8_start_commits_prefs_after_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = AppController::new(dir.path().to_path_buf()).unwrap();
+        let trial = DesktopPrefs {
+            llama_kv_cache_q8: true,
+            ..DesktopPrefs::default()
+        };
+        let overview = ctrl
+            .restart_with_prefs(trial, || async {
+                assert!(ctrl.prefs.lock().await.llama_kv_cache_q8);
+                assert!(!load_prefs(dir.path()).llama_kv_cache_q8);
+                Ok(serde_json::json!({"status": {"running": true}}))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(overview["status"]["running"], true);
+        assert!(load_prefs(dir.path()).llama_kv_cache_q8);
     }
 
     #[test]
