@@ -3,7 +3,7 @@
 LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, and OpenCode.
 
 > [!NOTE]
-> **Using the `v0.2.0-rc12` download?** Prompt Queue, floating Activity Monitor (`Metrics | Flow`), Context Window (`8K–256K`), Quantized KV Cache (`q8_0`), Native Tool Calling, in-app Software Updates, and Discrete Slice Quorum are on `main` and **aren't in the `rc12` download**. See [Download & Release Notes](../releases.html#release-notes) for what is in `rc12` vs `main`.
+> Prompt Queue, floating Activity Monitor (`Metrics | Flow`), Context Window (`8K–256K`), Quantized KV Cache (`q8_0`), Native Tool Calling, in-app Software Updates, and Discrete Slice Quorum require **`v0.2.0-rc13`** or newer. See [Download & Release Notes](../releases.html#release-notes) if you are upgrading from `v0.2.0-rc12`.
 
 ## Using the built-in Desktop Chat
 

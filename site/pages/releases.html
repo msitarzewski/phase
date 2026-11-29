@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. <strong>Note for testers:</strong> the newest published GitHub Release download is currently <code>v0.2.0-rc12</code>; newer features listed under <a href="#unreleased-main">On <code>main</code> (unreleased)</a> below aren't in the <code>rc12</code> download yet.</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc13</code></strong> (see <a href="#v020-rc13">what's new in <code>v0.2.0-rc13</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,12 +62,12 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of unreleased work on <code>main</code>, the current <code>v0.2.0-rc12</code> beta download, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc13</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
 
-  <article class="release-entry" id="unreleased-main">
-    <h3>On <code>main</code> (unreleased — not in <code>v0.2.0-rc12</code>) <span class="pill warn">On main · Unreleased</span></h3>
-    <p class="release-meta">Merged on <code>main</code> through <code>490eb74</code> · November 2026</p>
-    <p><strong>These features are on <code>main</code> and aren't in the <code>rc12</code> download.</strong> They will ship in the next tagged GitHub Release (or you can <a href="help/install.html#build-from-source">build from source</a> on <code>main</code> now):</p>
+  <article class="release-entry" id="v020-rc13">
+    <h3>LUCID <code>v0.2.0-rc13</code> <span class="pill ok">Latest download · v0.2.0-rc13</span></h3>
+    <p class="release-meta">Published GitHub Release (<code>ac74584</code>) · November 2026</p>
+    <p>Latest downloadable beta on GitHub Releases (macOS Apple Silicon <code>.dmg</code> + CLI, Linux <code>.deb</code> + CLI, and Azure Artifact Signed Windows Desktop <code>setup.exe</code> + CLI):</p>
     <ul class="list">
       <li><strong>Discrete Slice Quorum &amp; Quantized KV Cache (<code>q8_0</code>) (Wave 4, <code>490eb74</code>):</strong> Automatic ~3 GiB uniform model slicing across your device and online trusted-circle helpers over Noise-encrypted <code>/phase/capacity-offer/1.0.0</code> (nonce-only requests—zero model leakage; 60s Ed25519-signed offers). Models stay hidden from <code>/api/tags</code> &amp; <code>/v1/models</code> (and direct calls return <code>503 + Retry-After: 5</code>) until 100% of required slices are online, while Desktop's <strong>Cluster → Slice Quorum</strong> panel shows live progress (<code>7 / 10 slices online — waiting for 3 more</code> → <code>10 / 10 slices ready</code>) and Activity Monitor shows per-node slice badges (<code>Helper 1 · 2 slices</code>, <code>10 / 10 slices</code>). Includes local-first fewest-helpers packing, live <strong>Share up to X GB as helper</strong> budget (<code>Auto</code> or explicit cap), idle-only repacking (<code>&gt;10 min</code> idle onto fewer helpers) + manual <strong>Rebalance</strong> (<code>POST /api/lucid/cluster/rebalance</code>), single-GPU eligibility guard, per-model <code>X-Lucid-Local-Only</code> enforcement, and opt-in <strong>Quantized KV Cache (<code>q8_0</code>)</strong> (<code>--llama-kv-cache-q8</code>, off by default, safe rollback on restart failure).</li>
       <li><strong>Windows Desktop GUI Installer &amp; Verified Auto-Updates (All Platforms):</strong> Per-user signed Windows NSIS installer (zero UAC prompt, registers <code>lucid://</code> and <code>.lucidinvite</code>) plus PowerShell 5.1 / Windows 11 Home support in <code>install-lucid.ps1 -Desktop [-Silent]</code>. In-app <strong>Software Updates</strong> (top-bar <code>Update</code> pill + Settings → Software Updates) and CLI <code>lucidd update [--check] [--tag ...] [--yes] [--json]</code> verify SHA-256 plus Apple Developer ID/Gatekeeper on macOS and Authenticode + RFC 3161 + build-time publisher pinning on Windows.</li>
@@ -81,9 +81,9 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
   </article>
 
   <article class="release-entry" id="v020-beta">
-    <h3>LUCID <code>v0.2.0-rc12</code> <span class="pill ok">Latest download · v0.2.0-rc12</span></h3>
+    <h3>LUCID <code>v0.2.0-rc12</code> <span class="pill">Earlier beta · v0.2.0-rc8–rc12</span></h3>
     <p class="release-meta">Published GitHub Release (pre-releases v0.2.0-rc8 through v0.2.0-rc12) · November 2026</p>
-    <p>Current downloadable beta on GitHub Releases (macOS notarized <code>.dmg</code> + CLI, Linux <code>.deb</code> + CLI, and signed Windows <code>lucidd.exe</code> CLI):</p>
+    <p>Earlier beta milestones (superseded by <code>v0.2.0-rc13</code>):</p>
     <ul class="list">
       <li><strong>Built-in Streaming Desktop Chat &amp; Honest <code>/api/ps</code> Residency:</strong> Token-by-token NDJSON streaming in LUCID Desktop (Tauri v2 + Svelte 5, Stop, Copy, Local Only, memory-only history, verified trust badges) plus live, health-verified <code>/api/ps</code> residency across <code>llama.cpp</code> and <code>MLX</code> workers.</li>
       <li><strong>Zero-CLI Tier-1 Trusted-Circle GPU Pooling &amp; NVIDIA CUDA 12.8:</strong> Auto-managed SHA-256-pinned loopback <code>ggml-rpc-server</code> over Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>, physically verified on 2-Mac and <strong>3-GPU cross-OS cross-vendor sliced <code>gemma-4-12B</code></strong> (two Apple Silicon Macs + Linux NVIDIA RTX 5060 Ti CUDA 12.8 at 37.5 tok/s c=4) plus RTX 5060 Ti standalone at 50.9 tok/s c=2.</li>

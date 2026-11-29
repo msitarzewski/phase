@@ -248,7 +248,9 @@ jobs:
 
       - name: Set isolated Azure CLI profile
         shell: pwsh
-        run: '"AZURE_CONFIG_DIR=$env:RUNNER_TEMP\azure-cli-signing" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+        run: |
+          "AZURE_CONFIG_DIR=$env:RUNNER_TEMP\azure-cli-signing" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AZURE_CORE_COLLECT_TELEMETRY=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Azure Login (OIDC)
         if: steps.sign_cfg.outputs.mode == 'oidc'
@@ -284,7 +286,7 @@ jobs:
         run: |
           az logout 2>$null
           if (Test-Path -LiteralPath $env:AZURE_CONFIG_DIR) {
-            Remove-Item -LiteralPath $env:AZURE_CONFIG_DIR -Recurse -Force
+            Remove-Item -LiteralPath $env:AZURE_CONFIG_DIR -Recurse -Force -ErrorAction SilentlyContinue
           }
           exit 0
 
@@ -404,7 +406,9 @@ jobs:
 
       - name: Set isolated Azure CLI profile
         shell: pwsh
-        run: '"AZURE_CONFIG_DIR=$env:RUNNER_TEMP\azure-desktop-signing" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+        run: |
+          "AZURE_CONFIG_DIR=$env:RUNNER_TEMP\azure-desktop-signing" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AZURE_CORE_COLLECT_TELEMETRY=false" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Azure Login (OIDC)
         if: env.SIGNING_MODE == 'oidc'
@@ -475,7 +479,7 @@ jobs:
         run: |
           az logout 2>$null
           if (Test-Path -LiteralPath $env:AZURE_CONFIG_DIR) {
-            Remove-Item -LiteralPath $env:AZURE_CONFIG_DIR -Recurse -Force
+            Remove-Item -LiteralPath $env:AZURE_CONFIG_DIR -Recurse -Force -ErrorAction SilentlyContinue
           }
           exit 0
 

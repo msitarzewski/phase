@@ -6,13 +6,12 @@ about a minute. You do not need Open WebUI or any command-line setup.
 > **Only accept installers and invitations from people you trust.** A circle
 > invitation is a secret key to a private group. Never post one publicly.
 
-> **Using the `v0.2.0-rc12` download?** The newest published GitHub Release is
-> currently `v0.2.0-rc12`. The Prompt Queue, floating Activity Monitor
-> (`Metrics | Flow`), Context Window selector (`8K–256K`), Quantized KV Cache
-> (`q8_0`), in-app Software Updates, signed Windows Desktop `.exe` installer,
-> Native Tool Calling, and Discrete Slice Quorum are on `main` and **aren't in
-> the `rc12` download**. Don't reinstall `rc12` looking for them—they will ship
-> in the next tagged release (or build from `main`).
+> **Version note:** Make sure you download **`v0.2.0-rc13`** (or newer) from
+> [GitHub Releases](https://github.com/msitarzewski/phase/releases) for the
+> signed Windows Desktop `.exe` installer, Prompt Queue, floating Activity
+> Monitor (`Metrics | Flow`), Context Window selector (`8K–256K`), Quantized KV
+> Cache (`q8_0`), in-app Software Updates, Native Tool Calling, and Discrete
+> Slice Quorum. Earlier `v0.2.0-rc12` downloads do not include those features.
 
 ## 1. Install LUCID (about 30 seconds)
 
