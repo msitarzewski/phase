@@ -361,7 +361,10 @@ pub async fn check_for_update(
     let release_url = if release.html_url.starts_with("https://github.com/") {
         release.html_url
     } else {
-        format!("https://github.com/{repo}/releases/tag/{}", release.tag_name)
+        format!(
+            "https://github.com/{repo}/releases/tag/{}",
+            release.tag_name
+        )
     };
     Ok(UpdateCheckResult {
         current_version: CURRENT_VERSION.to_string(),
@@ -396,11 +399,13 @@ pub async fn download_verified_asset(
         .await
         .context("download SHA256SUMS.txt")?;
     if !sums_resp.status().is_success() {
-        bail!("failed to download SHA256SUMS.txt: HTTP {}", sums_resp.status());
+        bail!(
+            "failed to download SHA256SUMS.txt: HTTP {}",
+            sums_resp.status()
+        );
     }
     let sums_bytes = read_bounded_bytes(sums_resp, MAX_SUMS_BYTES).await?;
-    let sums_text =
-        String::from_utf8(sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    let sums_text = String::from_utf8(sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
     let (asset_name, expected_sha256) = select_verified_asset(&sums_text, prefix, suffix)?;
 
     let asset_resp = client
@@ -410,13 +415,16 @@ pub async fn download_verified_asset(
         .await
         .with_context(|| format!("download {asset_name}"))?;
     if !asset_resp.status().is_success() {
-        bail!("failed to download {asset_name}: HTTP {}", asset_resp.status());
+        bail!(
+            "failed to download {asset_name}: HTTP {}",
+            asset_resp.status()
+        );
     }
 
     fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
     let dest_path = dest_dir.join(&asset_name);
-    let mut file = fs::File::create(&dest_path)
-        .with_context(|| format!("create {}", dest_path.display()))?;
+    let mut file =
+        fs::File::create(&dest_path).with_context(|| format!("create {}", dest_path.display()))?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut stream = asset_resp.bytes_stream();
@@ -438,9 +446,7 @@ pub async fn download_verified_asset(
     let actual_sha256 = hex::encode(hasher.finalize());
     if actual_sha256 != expected_sha256 {
         let _ = fs::remove_file(&dest_path);
-        bail!(
-            "SHA-256 mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha256}"
-        );
+        bail!("SHA-256 mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha256}");
     }
     Ok((dest_path, asset_name, actual_sha256))
 }
@@ -479,7 +485,11 @@ pub async fn install_cli_update(
         fs::create_dir_all(&unpack_dir).context("create unpack directory")?;
         extract_verified_archive(&archive_path, &unpack_dir)?;
 
-        let bin_name = if cfg!(windows) { "lucidd.exe" } else { "lucidd" };
+        let bin_name = if cfg!(windows) {
+            "lucidd.exe"
+        } else {
+            "lucidd"
+        };
         let staged_bin = find_single_file(&unpack_dir, bin_name)?;
 
         #[cfg(unix)]
@@ -594,8 +604,7 @@ fn find_single_file(root: &Path, filename: &str) -> Result<PathBuf> {
             }
             if meta.is_dir() {
                 stack.push(path);
-            } else if meta.is_file()
-                && path.file_name().and_then(|s| s.to_str()) == Some(filename)
+            } else if meta.is_file() && path.file_name().and_then(|s| s.to_str()) == Some(filename)
             {
                 found.push(path);
             }
@@ -713,11 +722,15 @@ mod tests {
         assert_eq!(hash, good_hash);
 
         // Missing match fails closed.
-        assert!(select_verified_asset(&sums, "lucidd-", "-x86_64-unknown-linux-gnu.tar.gz").is_err());
+        assert!(
+            select_verified_asset(&sums, "lucidd-", "-x86_64-unknown-linux-gnu.tar.gz").is_err()
+        );
 
         // Path traversal in SHA256SUMS.txt fails closed.
         let evil = format!("{good_hash}  ../lucidd-0.2.0-aarch64-apple-darwin.tar.gz\n");
-        assert!(select_verified_asset(&evil, "../lucidd-", "-aarch64-apple-darwin.tar.gz").is_err());
+        assert!(
+            select_verified_asset(&evil, "../lucidd-", "-aarch64-apple-darwin.tar.gz").is_err()
+        );
     }
 
     #[test]

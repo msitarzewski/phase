@@ -397,18 +397,14 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
         let _ = existing.set_focus();
         return Ok(());
     }
-    WebviewWindowBuilder::new(
-        app,
-        "monitor",
-        WebviewUrl::App("index.html#monitor".into()),
-    )
-    .title("LUCID Activity Monitor")
-    .inner_size(450.0, 580.0)
-    .min_inner_size(380.0, 420.0)
-    .resizable(true)
-    .always_on_top(true)
-    .build()
-    .context("failed to open LUCID Activity Monitor window")?;
+    WebviewWindowBuilder::new(app, "monitor", WebviewUrl::App("index.html#monitor".into()))
+        .title("LUCID Activity Monitor")
+        .inner_size(450.0, 580.0)
+        .min_inner_size(380.0, 420.0)
+        .resizable(true)
+        .always_on_top(true)
+        .build()
+        .context("failed to open LUCID Activity Monitor window")?;
     Ok(())
 }
 
@@ -2020,7 +2016,8 @@ mod tests {
             _ => panic!("signed installer and signed desktop fixtures must be supplied together"),
         };
         let root = windows_system_root().unwrap();
-        let publisher = option_env!("LUCID_WINDOWS_PUBLISHER_SUBJECT").expect("release publisher pin");
+        let publisher =
+            option_env!("LUCID_WINDOWS_PUBLISHER_SUBJECT").expect("release publisher pin");
         run_windows_update_helper(
             windows_signature_command(&root, &installer, &current, publisher),
             "verify signed release fixture",
@@ -2104,9 +2101,8 @@ mod tests {
 
         let h1 = "1".repeat(64);
         let h2 = "2".repeat(64);
-        let sums = format!(
-            "{h1}  LUCID-0.2.0-aarch64-apple-darwin.zip\n{h2}  LUCID_0.2.0_amd64.deb\n"
-        );
+        let sums =
+            format!("{h1}  LUCID-0.2.0-aarch64-apple-darwin.zip\n{h2}  LUCID_0.2.0_amd64.deb\n");
         let (file, hash) =
             select_verified_sum_entry(&sums, "LUCID-", "-aarch64-apple-darwin.zip").unwrap();
         assert_eq!(file, "LUCID-0.2.0-aarch64-apple-darwin.zip");

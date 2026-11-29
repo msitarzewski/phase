@@ -749,9 +749,7 @@ fn acquire_identity_instance_lock(
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "another lucidd instance is already running for this identity ({lock_path:?})"
         )),
-        Err(std::fs::TryLockError::Error(e)) => {
-            Err(format!("lock identity ({lock_path:?}): {e}"))
-        }
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("lock identity ({lock_path:?}): {e}")),
     }
 }
 
@@ -1501,9 +1499,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Optional local worker.
     let mut local_worker_uses_rpc_offload = false;
-    let mut rpc_traffic_tracker: Option<
-        Arc<lucidd::worker_llama::rpc_peers::RpcTrafficTracker>,
-    > = None;
+    let mut rpc_traffic_tracker: Option<Arc<lucidd::worker_llama::rpc_peers::RpcTrafficTracker>> =
+        None;
     // Live residency of the local worker's models, for `/api/ps`. Echo and
     // consume-only nodes hold no model processes, so theirs stays empty.
     let mut resident_models = lucidd::worker_llama::ResidentModels::none();
@@ -2530,7 +2527,11 @@ async fn run_cli_subcommand(
                     println!(
                         "Latest release  : {}{}",
                         status.latest_tag,
-                        if status.prerelease { " (prerelease)" } else { "" }
+                        if status.prerelease {
+                            " (prerelease)"
+                        } else {
+                            ""
+                        }
                     );
                     println!("Target          : {}", status.target);
                     if let Some(asset) = &status.asset_name {
@@ -3136,7 +3137,10 @@ mod tests {
             .unwrap();
         let direct: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
 
-        assert!(has_active_relay_circuit(&[direct.clone(), circuit_a.clone()], &relay_a));
+        assert!(has_active_relay_circuit(
+            &[direct.clone(), circuit_a.clone()],
+            &relay_a
+        ));
         assert!(!has_active_relay_circuit(&[direct, circuit_a], &relay_b));
 
         let b1 = next_relay_backoff(1, &relay_a);
