@@ -343,6 +343,7 @@ fn model_api_keeps_peer_addresses_and_backend_paths_private() {
         Some("model execution failed")
     );
     let decision = RouteDecision {
+        local_only: false,
         via: RouteVia::Peer {
             peer_id: PeerId::random(),
         },
@@ -2916,6 +2917,17 @@ async fn cluster_settings_round_trip_and_rebalance_needs_slice_planning() {
     };
     let cid = "ab".repeat(32);
 
+    // Cluster mode decides whether slice planning runs at all, helpers or
+    // not: flipping it needs a restart even with no helpers configured.
+    let enabled = settings(serde_json::json!({"cluster_enabled": true}))
+        .await
+        .json();
+    assert_eq!(enabled["restart_required"], true);
+    let unchanged = settings(serde_json::json!({"cluster_enabled": true}))
+        .await
+        .json();
+    assert_eq!(unchanged["restart_required"], false);
+
     let set = settings(serde_json::json!({
         "cluster_helper_budget_bytes": 8_u64 << 30,
         "cluster_slice_overrides": {cid.clone(): 4},
@@ -2976,6 +2988,24 @@ async fn cluster_settings_round_trip_and_rebalance_needs_slice_planning() {
     let manual = manual.json();
     assert_eq!(manual["cluster_auto_split"], false);
     assert_eq!(manual["restart_required"], true);
+    // An explicit null clears the saved manual split (helpers kept).
+    let cleared = settings(serde_json::json!({"cluster_tensor_split": null}))
+        .await
+        .json();
+    assert!(cleared["cluster_tensor_split"].is_null(), "{cleared}");
+    assert_eq!(cleared["cluster_auto_split"], false);
+    assert_eq!(cleared["cluster_rpc_peers"].as_array().unwrap().len(), 1);
+    assert_eq!(cleared["restart_required"], true);
+    let omitted = settings(serde_json::json!({
+        "cluster_tensor_split": "30,70",
+    }))
+    .await
+    .json();
+    assert_eq!(omitted["cluster_tensor_split"], "30,70");
+    let kept = settings(serde_json::json!({"onboarding_completed": true}))
+        .await
+        .json();
+    assert_eq!(kept["cluster_tensor_split"], "30,70", "omitted leaves it");
     let auto = settings(serde_json::json!({"cluster_auto_split": true}))
         .await
         .json();
@@ -3002,4 +3032,47 @@ async fn cluster_settings_round_trip_and_rebalance_needs_slice_planning() {
     )
     .await;
     assert_eq!(with_body.status, StatusCode::CONFLICT);
+}
+
+/// A local worker that finds the slice quorum unmet at dispatch time (the
+/// plan changed after routing).
+struct QuorumLostAtDispatch;
+
+impl phase_protocol::Worker for QuorumLostAtDispatch {
+    fn supported_kinds(&self) -> &[phase_protocol::JobSpecKind] {
+        &[phase_protocol::JobSpecKind::Inference]
+    }
+
+    async fn execute(
+        &self,
+        _job: phase_protocol::SignedManifest<phase_protocol::JobSpec>,
+    ) -> Result<(phase_protocol::JobHandle, phase_protocol::JobStream), WorkerError> {
+        Err(WorkerError::Other(
+            "cluster quorum not met: this model's slice plan changed while it was loading"
+                .to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_quorum_lost_between_routing_and_dispatch_is_a_retryable_refusal() {
+    let (app, _temp) = test_app_with(
+        |_| Some(Arc::new(QuorumLostAtDispatch) as Arc<dyn phase_protocol::DynWorker>),
+        "llama.cpp",
+        None,
+        |router| router,
+    )
+    .await;
+    let chat = serde_json::json!({
+        "model": TOOL_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": false,
+    });
+    for path in ["/api/chat", "/v1/chat/completions"] {
+        let refused = post_json(&app, path, chat.clone()).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(refused.headers[header::RETRY_AFTER], "5", "{path}");
+        let body = String::from_utf8_lossy(&refused.body);
+        assert!(body.contains("slice plan changed"), "{path}: {body}");
+    }
 }

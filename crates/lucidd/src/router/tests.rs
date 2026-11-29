@@ -333,6 +333,7 @@ async fn open_network_opt_in_allows_dht_advertisers_that_are_refused_by_default(
 
     let expected = peer_id_of(&foreign);
     let stale_decision = RouteDecision {
+        local_only: false,
         via: RouteVia::Peer { peer_id: expected },
         model_id: "qwen3-big".to_string(),
         fallback_peers: Vec::new(),
@@ -947,6 +948,7 @@ async fn independent_spot_check_compares_two_verified_text_streams() {
         sample_cap_permille: 1_000,
     });
     let decision = RouteDecision {
+        local_only: false,
         via: RouteVia::Peer { peer_id: primary },
         model_id: cid.clone(),
         fallback_peers: vec![validator],
@@ -1289,6 +1291,7 @@ async fn sec01_relay_rejects_max_tokens_above_ceiling() {
 #[test]
 fn header_value_local_and_peer_shapes() {
     let d = RouteDecision {
+        local_only: false,
         via: RouteVia::Local,
         model_id: "x".into(),
         fallback_peers: Vec::new(),
@@ -1297,6 +1300,7 @@ fn header_value_local_and_peer_shapes() {
     assert_eq!(d.header_value().as_deref(), Some("local"));
 
     let sharded = RouteDecision {
+        local_only: false,
         via: RouteVia::TrustedCircleSharded,
         model_id: "x".into(),
         fallback_peers: Vec::new(),
@@ -1315,6 +1319,7 @@ fn header_value_local_and_peer_shapes() {
     let pk: PublicKey = ed.into();
     let peer = PeerId::from(pk);
     let d = RouteDecision {
+        local_only: false,
         via: RouteVia::Peer { peer_id: peer },
         model_id: "x".into(),
         fallback_peers: Vec::new(),
@@ -3189,6 +3194,7 @@ async fn an_oversized_job_for_a_peer_is_refused_before_any_relay() {
 
     let (router, _registry) = make_router_with_local_model().await;
     let decision = RouteDecision {
+        local_only: false,
         via: RouteVia::Peer {
             peer_id: PeerId::random(),
         },
@@ -3827,4 +3833,123 @@ async fn a_zero_remote_ceiling_stops_waiting_peers_without_blocking_local_work()
     assert_eq!(result.completion, Completion::Stop);
     assert_eq!(worker.calls(), 2, "no peer job reached the worker");
     assert_eq!(queue.stats().queued, 0);
+}
+
+/// Records the `X-Lucid-Local-Only` posture each dispatch carried (read when
+/// called, before polling) and answers the way the llama worker would.
+struct PostureProbe {
+    seen: StdMutex<Vec<bool>>,
+}
+
+impl phase_protocol::Worker for PostureProbe {
+    fn supported_kinds(&self) -> &[phase_protocol::JobSpecKind] {
+        &[phase_protocol::JobSpecKind::Inference]
+    }
+
+    fn capacity_hint(&self) -> usize {
+        4
+    }
+
+    fn execute(
+        &self,
+        _job: SignedManifest<JobSpec>,
+    ) -> impl std::future::Future<Output = Result<(JobHandle, JobStream), WorkerError>> + Send {
+        let local_only = local_only_dispatch();
+        self.seen.lock().unwrap().push(local_only);
+        async move {
+            Err(WorkerError::Other(if local_only {
+                local_only_offload_refusal("big-model")
+            } else {
+                "backend crashed".to_string()
+            }))
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_only_rides_every_local_dispatch_and_worker_refusals_stay_refusals() {
+    let identity = NodeIdentity::generate();
+    let probe = Arc::new(PostureProbe {
+        seen: StdMutex::new(Vec::new()),
+    });
+    let decision = |local_only| RouteDecision {
+        via: RouteVia::Local,
+        model_id: "big-model".to_string(),
+        local_only,
+        fallback_peers: Vec::new(),
+        explanation: "test".to_string(),
+    };
+
+    // Unqueued dispatch.
+    let router = Router::new(
+        Some(probe.clone() as Arc<dyn DynWorker>),
+        registry_with_model("big-model").await,
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        identity.clone(),
+        build_test_discovery(),
+    );
+    let manifest = || inference_manifest(&identity, &loaded_test_model_cid(), Some(8));
+    match router.execute(&decision(true), manifest()).await {
+        Err(RouterError::Refused { reason }) => {
+            assert!(reason.starts_with(LOCAL_ONLY_REFUSAL_PREFIX), "{reason}")
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert!(matches!(
+        router.execute(&decision(false), manifest()).await,
+        Err(RouterError::Worker(WorkerError::Other(_)))
+    ));
+    assert_eq!(*probe.seen.lock().unwrap(), [true, false]);
+
+    // Queued dispatch: the posture survives the wait for a slot.
+    probe.seen.lock().unwrap().clear();
+    let queue = SlotQueue::new(
+        SlotQueueConfig {
+            max_active_slots: 1,
+            ..SlotQueueConfig::default()
+        },
+        || 4,
+    );
+    let Ok(Admission::Ready(held)) = queue.admit(QueueCaller::Local) else {
+        panic!("first slot");
+    };
+    let Ok(Admission::Queued(ticket)) = queue.admit(QueueCaller::Local) else {
+        panic!("queued");
+    };
+    let (_handle, mut stream, _) =
+        queued_local_execution(probe.clone(), manifest(), ticket, true).unwrap();
+    let collect = tokio::spawn(async move {
+        let mut terminal = None;
+        while let Some(event) = futures::StreamExt::next(&mut stream).await {
+            if let JobEvent::Final { error, .. } = event {
+                terminal = error;
+            }
+        }
+        terminal
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(probe.seen.lock().unwrap().is_empty(), "still waiting");
+    drop(held);
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), collect)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_or_default();
+    assert_eq!(*probe.seen.lock().unwrap(), [true]);
+    assert!(terminal.contains(LOCAL_ONLY_REFUSAL_PREFIX), "{terminal}");
+
+    // A local-only decision that names a peer is never dispatched.
+    let to_peer = RouteDecision {
+        via: RouteVia::Peer {
+            peer_id: PeerId::random(),
+        },
+        ..decision(true)
+    };
+    assert!(matches!(
+        router.execute(&to_peer, manifest()).await,
+        Err(RouterError::Refused { .. })
+    ));
 }

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Test doubles for the slice-quorum engine, shared by the cluster, router
-//! and HTTP test suites.
+//! Test doubles for the slice-quorum engine, shared by the cluster, router,
+//! worker and HTTP test suites.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use phase_identity::NodeIdentity;
-use phase_net::{CapacityOfferReply, PeerId};
+use phase_net::{CapacityOfferReply, PeerId, CAPACITY_OFFER_RATE_LIMITED_REASON};
 
 use super::{
     ModelSource, OfferTransport, QuorumEngine, QuorumHandle, QuorumSettings, SliceableModel,
@@ -40,6 +41,14 @@ pub(crate) enum Behavior {
     OtherRuntime {
         slices: u32,
     },
+    /// A serving offer from different hardware.
+    Hardware {
+        slices: u32,
+        backend: &'static str,
+        devices: u8,
+    },
+    /// Asked again inside the helper's rate-limit interval.
+    RateLimited,
 }
 
 pub(crate) struct FakeHelper {
@@ -80,9 +89,23 @@ impl OfferTransport for FakeTransport {
             let helper = helpers.get(&peer).expect("known fake helper");
             (helper.identity.clone(), helper.behavior.clone())
         };
+        let (mut backend, mut devices) = ("cuda", 1);
         let (slices, serving, runtime) = match behavior {
             Behavior::Offer { slices, serving } => (slices, serving, "ab".repeat(32)),
             Behavior::OtherRuntime { slices } => (slices, true, "cd".repeat(32)),
+            Behavior::Hardware {
+                slices,
+                backend: other_backend,
+                devices: other_devices,
+            } => {
+                (backend, devices) = (other_backend, other_devices);
+                (slices, true, "ab".repeat(32))
+            }
+            Behavior::RateLimited => {
+                return Ok(CapacityOfferReply::Refused(
+                    CAPACITY_OFFER_RATE_LIMITED_REASON.to_string(),
+                ))
+            }
             Behavior::Refuse => {
                 return Ok(CapacityOfferReply::Refused(
                     "node is manually paused".into(),
@@ -100,8 +123,9 @@ impl OfferTransport for FakeTransport {
                 coordinator: self.coordinator,
                 request: &request,
                 capacity: &HelperCapacity {
-                    backend: "cuda".to_string(),
+                    backend: backend.to_string(),
                     safe_working_set_bytes: u64::MAX / 2,
+                    devices,
                 },
                 operator_budget: Some(usable),
                 serving,
@@ -170,11 +194,26 @@ pub(crate) struct Cluster {
     pub helpers: Vec<PeerId>,
     pub node_config: Arc<NodeConfigStore>,
     pub layout: SliceLayout,
+    /// Added to the engine's wall clock (offer validity).
+    pub clock_skew_ms: Arc<AtomicU64>,
+    /// The coordinator's measured safe working set.
+    pub local_safe_bytes: Arc<AtomicU64>,
 }
 
 /// `local_slices` on the coordinator and one fake helper per entry of
 /// `helper_slices`, all serving. Models: one 40-layer model with `cid`.
 pub(crate) fn cluster(cid: &str, local_slices: u32, helper_slices: &[u32]) -> Cluster {
+    cluster_on(cid, local_slices, helper_slices, "metal", 1)
+}
+
+/// [`cluster`] with this coordinator's backend and GPU count.
+pub(crate) fn cluster_on(
+    cid: &str,
+    local_slices: u32,
+    helper_slices: &[u32],
+    local_backend: &'static str,
+    local_devices: u8,
+) -> Cluster {
     let coordinator = NodeIdentity::generate();
     let model = sliced_model(cid, "big-model");
     let layout = layout_of(&model);
@@ -205,16 +244,19 @@ pub(crate) fn cluster(cid: &str, local_slices: u32, helper_slices: &[u32]) -> Cl
         models: Mutex::new(vec![model]),
         advertised: Mutex::new(Vec::new()),
     });
-    let handle = QuorumHandle::new(QuorumSettings {
-        local_peer: peer_id_of(&coordinator),
-        helpers: helpers.clone(),
-        ctx_size: CTX,
-        kv_cache_q8: false,
-    });
-    let local_safe = layout.coordinator_overhead_bytes
-        + layout.slice_bytes * u64::from(local_slices)
-        + layout.slice_bytes / 2
-        + HELPER_HEADROOM_BYTES;
+    let clock_skew_ms = Arc::new(AtomicU64::new(0));
+    let skew = clock_skew_ms.clone();
+    let handle = QuorumHandle::with_wall_clock(
+        QuorumSettings {
+            local_peer: peer_id_of(&coordinator),
+            helpers: helpers.clone(),
+            ctx_size: CTX,
+            kv_cache_q8: false,
+        },
+        Arc::new(move || unix_time_ms() + skew.load(Ordering::SeqCst)),
+    );
+    let local_safe_bytes = Arc::new(AtomicU64::new(local_safe_for(&layout, local_slices)));
+    let local_safe = local_safe_bytes.clone();
     let node_config = NodeConfigStore::in_memory(NodeConfig {
         cluster_enabled: true,
         ..NodeConfig::default()
@@ -225,8 +267,9 @@ pub(crate) fn cluster(cid: &str, local_slices: u32, helper_slices: &[u32]) -> Cl
         models.clone(),
         Arc::new(move || {
             Some(HelperCapacity {
-                backend: "metal".to_string(),
-                safe_working_set_bytes: local_safe,
+                backend: local_backend.to_string(),
+                safe_working_set_bytes: local_safe.load(Ordering::SeqCst),
+                devices: local_devices,
             })
         }),
         node_config.clone(),
@@ -240,13 +283,36 @@ pub(crate) fn cluster(cid: &str, local_slices: u32, helper_slices: &[u32]) -> Cl
         helpers,
         node_config,
         layout,
+        clock_skew_ms,
+        local_safe_bytes,
     }
+}
+
+/// A safe working set that holds exactly `slices` slices besides the
+/// coordinator's fixed overhead.
+fn local_safe_for(layout: &SliceLayout, slices: u32) -> u64 {
+    layout.coordinator_overhead_bytes
+        + layout.slice_bytes * u64::from(slices)
+        + layout.slice_bytes / 2
+        + HELPER_HEADROOM_BYTES
 }
 
 impl Cluster {
     /// Poll every helper once (no forced repack).
     pub(crate) async fn poll(&self) {
-        self.engine.poll_once(true, false).await;
+        self.engine.poll_everyone(false).await;
+    }
+
+    /// Re-measure the coordinator as holding `slices` slices.
+    pub(crate) fn set_local_slices(&self, slices: u32) {
+        self.local_safe_bytes
+            .store(local_safe_for(&self.layout, slices), Ordering::SeqCst);
+    }
+
+    /// Move the engine's wall clock forward (offers age; real time does not).
+    pub(crate) fn skew_wall_clock(&self, by: std::time::Duration) {
+        self.clock_skew_ms
+            .fetch_add(by.as_millis() as u64, Ordering::SeqCst);
     }
 }
 

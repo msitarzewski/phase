@@ -211,6 +211,18 @@ pub struct HelperCapacity {
     pub backend: String,
     /// The probe's safe working set (`recommended_max_model_bytes`).
     pub safe_working_set_bytes: u64,
+    /// GPU devices the probe found (`0` without a GPU). A helper's RPC
+    /// server serves every device it sees; slice planning requires exactly
+    /// one GPU per participant.
+    pub devices: u8,
+}
+
+impl HelperCapacity {
+    /// One GPU device and a GPU backend: what a sliced plan's
+    /// `--tensor-split` assumes for every participant (one weight each).
+    pub fn single_gpu(&self) -> bool {
+        self.devices == 1 && !self.backend.eq_ignore_ascii_case("cpu")
+    }
 }
 
 /// The most memory a helper offers: the operator's budget when set, never
@@ -253,7 +265,8 @@ pub fn build_capacity_offer(
             context.operator_budget,
             context.capacity.safe_working_set_bytes,
         ),
-        devices: 1,
+        // Devices behind the RPC server (a CPU-only server still serves one).
+        devices: context.capacity.devices.clamp(1, MAX_OFFER_DEVICES),
         serving: context.serving,
         lucid_version: env!("CARGO_PKG_VERSION").to_string(),
         rpc_runtime_sha256: context.rpc_runtime_sha256,
@@ -401,6 +414,7 @@ mod tests {
         HelperCapacity {
             backend: "cuda".to_string(),
             safe_working_set_bytes: 13 << 30,
+            devices: 1,
         }
     }
 

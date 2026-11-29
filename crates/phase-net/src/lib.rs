@@ -23,10 +23,10 @@ pub use discovery::{
     ReachabilitySnapshot, RelayServerLimits, RendezvousPeer, RendezvousServerLimits,
     ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint, ShardRpcRevocation,
     ShardRpcSessionEnd, ShardRpcSessionReport, ShardRpcTrafficCounters, ShardRpcTunnel,
-    ShardStageHandler, CAPACITY_OFFER_MIN_INTERVAL, MAX_INBOUND_SHARD_RPC_SESSIONS,
-    MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER, MAX_OUTBOUND_CAPACITY_OFFERS,
-    MAX_OUTBOUND_SHARD_RPC_SESSIONS, MAX_PENDING_SHARD_RPC_HANDSHAKES,
-    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+    ShardStageHandler, CAPACITY_OFFER_MIN_INTERVAL, CAPACITY_OFFER_RATE_LIMITED_REASON,
+    MAX_INBOUND_SHARD_RPC_SESSIONS, MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
+    MAX_OUTBOUND_CAPACITY_OFFERS, MAX_OUTBOUND_SHARD_RPC_SESSIONS,
+    MAX_PENDING_SHARD_RPC_HANDSHAKES, MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
 };
 pub use peer::{BandwidthBucket, LatencyBucket, PeerCapabilities, PeerInfo};
 pub use protocol::{

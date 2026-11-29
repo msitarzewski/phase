@@ -2136,7 +2136,8 @@ struct SettingsUpdateRequest {
     cluster_enabled: Option<bool>,
     #[serde(default)]
     cluster_rpc_peers: Option<Vec<String>>,
-    #[serde(default)]
+    /// Manual split: omitted leaves it, `null` (or empty) clears it.
+    #[serde(default, deserialize_with = "present_or_null")]
     cluster_tensor_split: Option<Option<String>>,
     /// Helper memory budget: omitted leaves it, `null` or `0` returns to the
     /// measured safe budget, a number sets it (validated by `node.toml`).
@@ -2232,13 +2233,14 @@ async fn handle_control_settings(
             );
         }
     };
-    // The helper budget and slice overrides apply live; switching between
-    // manual and automatic splitting changes how the worker starts.
+    // The helper budget and slice overrides apply live. Switching between
+    // manual and automatic splitting, or cluster mode itself (which decides
+    // whether slice planning runs at all, helpers or not), changes how the
+    // worker starts.
     let rpc_config_changed = node_cfg.cluster_rpc_peers != prev_cfg.cluster_rpc_peers
         || node_cfg.cluster_tensor_split != prev_cfg.cluster_tensor_split
         || node_cfg.cluster_auto_split != prev_cfg.cluster_auto_split
-        || (node_cfg.cluster_enabled != prev_cfg.cluster_enabled
-            && !node_cfg.cluster_rpc_peers.is_empty());
+        || node_cfg.cluster_enabled != prev_cfg.cluster_enabled;
 
     let pol_cfg = match state.policy.update_config(|pol| {
         if let Some(pause) = req.manual_pause {

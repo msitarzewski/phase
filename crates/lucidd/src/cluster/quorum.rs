@@ -16,7 +16,14 @@
 //!   when it refuses (cluster off, paused, not enrolled), when it runs a
 //!   different runtime build, or when a live tunnel to it is lost.
 //! - A helper whose capacity a load could not use (it failed to attach) is
-//!   excluded for [`LOAD_FAILURE_EXCLUSION`].
+//!   excluded for [`LOAD_FAILURE_EXCLUSION`]. A failed load that no helper
+//!   can be blamed for holds the model back for [`LOAD_RETRY_BACKOFF`].
+//! - An offer counts only until it expires, and an active plan holds only
+//!   while every helper's latest offer still covers its assigned bytes.
+//! - Every participant of a sliced plan has exactly one GPU: a plan's
+//!   `--tensor-split` has one weight per RPC endpoint plus one for this
+//!   node, so CPU-only or multi-GPU helpers are not planned with, and a
+//!   coordinator without exactly one GPU serves only what fits locally.
 //!
 //! ## Repacking
 //!
@@ -24,9 +31,9 @@
 //!   plan without it, or the model waits. The worker unloads the old plan.
 //! - A helper joins while the model waits: replan, the model becomes ready.
 //! - A helper joins while the model is ready: nothing moves mid-session.
-//!   The model is repacked only once it has been idle for
-//!   [`IDLE_REPACK_AFTER`] and the new plan needs fewer helpers, or when the
-//!   operator asks (`POST /api/lucid/cluster/rebalance`).
+//!   The model is repacked only once no generation is running on it, it has
+//!   been idle for [`IDLE_REPACK_AFTER`] and the new plan needs fewer
+//!   helpers, or when the operator asks (`POST /api/lucid/cluster/rebalance`).
 //!
 //! Public views carry labels (`Helper 1`), slice counts and backend names
 //! only: never PeerIds or addresses.
@@ -38,7 +45,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use phase_net::{CapacityOfferReply, Discovery, PeerId};
+use phase_net::{
+    CapacityOfferReply, Discovery, PeerId, CAPACITY_OFFER_MIN_INTERVAL,
+    CAPACITY_OFFER_RATE_LIMITED_REASON,
+};
 use serde::Serialize;
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
@@ -64,6 +74,8 @@ pub const STABLE_OFFERS_TO_COUNT: u32 = 2;
 pub const MISSED_POLLS_TO_DROP: u32 = 3;
 /// How long a helper that failed a load stays excluded.
 pub const LOAD_FAILURE_EXCLUSION: Duration = Duration::from_secs(10 * 60);
+/// How long a model waits after a failed load no helper can be blamed for.
+pub const LOAD_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 /// Idle time after which a ready model may be repacked onto fewer helpers.
 pub const IDLE_REPACK_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Prefix of every refusal for a model whose quorum is not ready. HTTP maps
@@ -241,7 +253,12 @@ struct Shared {
     state: Mutex<EngineState>,
     updates: watch::Sender<u64>,
     rebalance: Notify,
+    /// Unix milliseconds, for offer validity windows.
+    wall_clock: WallClock,
 }
+
+/// Source of Unix milliseconds (tests move it to expire offers).
+pub(crate) type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 struct EngineState {
     helpers: Vec<HelperRecord>,
@@ -251,6 +268,8 @@ struct EngineState {
     /// Operator rebalances asked for, and the last one carried out.
     rebalance_requested: u64,
     rebalance_completed: u64,
+    /// Generations running per model (see [`QuorumHandle::begin_generation`]).
+    in_flight: HashMap<String, usize>,
 }
 
 struct HelperRecord {
@@ -286,6 +305,14 @@ impl HelperRecord {
         self.counted && !self.excluded(now)
     }
 
+    /// The offer this helper is planned with: it counts, is not excluded,
+    /// and its offer has not expired.
+    fn live_offer(&self, now: Instant, now_ms: u64) -> Option<&VerifiedCapacityOffer> {
+        self.offer
+            .as_ref()
+            .filter(|offer| self.usable(now) && now_ms <= offer.expires_at_ms())
+    }
+
     fn drop_now(&mut self, status: HelperStatus) {
         self.counted = false;
         self.consecutive_ok = 0;
@@ -313,6 +340,8 @@ struct ModelEntry {
     loading: Option<[u8; 32]>,
     last_used: Instant,
     advertised: Option<bool>,
+    /// A failed load no helper could be blamed for holds the model back.
+    retry_after: Option<Instant>,
 }
 
 /// One poll result for one helper.
@@ -320,11 +349,39 @@ enum PollOutcome {
     Offer(VerifiedCapacityOffer),
     Refused,
     UpdateRequired,
+    /// Asked again inside the helper's rate-limit interval: no news.
+    RateLimited,
     Missed,
 }
 
+/// Counts one running generation of a model (held until its response stream
+/// finishes or is dropped), so the model is never considered idle mid-stream.
+pub struct GenerationGuard {
+    handle: QuorumHandle,
+    model_cid: String,
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        let mut state = self.handle.lock();
+        if let Some(count) = state.in_flight.get_mut(&self.model_cid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.in_flight.remove(&self.model_cid);
+            }
+        }
+        if let Some(entry) = state.models.get_mut(&self.model_cid) {
+            entry.last_used = Instant::now();
+        }
+    }
+}
+
 impl QuorumHandle {
-    pub fn new(mut settings: QuorumSettings) -> Self {
+    pub fn new(settings: QuorumSettings) -> Self {
+        Self::with_wall_clock(settings, Arc::new(unix_time_ms))
+    }
+
+    pub(crate) fn with_wall_clock(mut settings: QuorumSettings, wall_clock: WallClock) -> Self {
         settings.helpers.truncate(MAX_QUORUM_HELPERS);
         let helpers = settings
             .helpers
@@ -342,15 +399,21 @@ impl QuorumHandle {
                     local: None,
                     rebalance_requested: 0,
                     rebalance_completed: 0,
+                    in_flight: HashMap::new(),
                 }),
                 updates,
                 rebalance: Notify::new(),
+                wall_clock,
             }),
         }
     }
 
     pub fn settings(&self) -> &QuorumSettings {
         &self.shared.settings
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.shared.wall_clock)()
     }
 
     fn lock(&self) -> MutexGuard<'_, EngineState> {
@@ -374,10 +437,24 @@ impl QuorumHandle {
     /// The plan to spawn `model_cid` with. Every model is managed while the
     /// engine runs: one it has not evaluated yet is not ready.
     pub fn spawn_plan(&self, model_cid: &str) -> SpawnPlan {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
         let state = self.lock();
         match state.models.get(model_cid) {
+            Some(entry) if entry.retry_after.is_some_and(|until| now < until) => {
+                SpawnPlan::NotReady(format!(
+                    "{QUORUM_REFUSAL_PREFIX}: the last load of this model's slice plan failed; retrying shortly"
+                ))
+            }
             Some(entry) => match &entry.active {
-                Some(active) => SpawnPlan::Ready(active.clone()),
+                // Re-checked at use: an offer may have expired, or a budget
+                // shrunk, since the last evaluation.
+                Some(active) if active_plan_holds(&state.helpers, active, now, now_ms) => {
+                    SpawnPlan::Ready(active.clone())
+                }
+                Some(_) => SpawnPlan::NotReady(format!(
+                    "{QUORUM_REFUSAL_PREFIX}: this model's slice plan is being replaced"
+                )),
                 None => SpawnPlan::NotReady(refusal_reason(entry)),
             },
             None => SpawnPlan::NotReady(format!(
@@ -409,12 +486,13 @@ impl QuorumHandle {
 
     /// The `quorum[]` array of `/api/lucid/cluster`.
     pub fn snapshot(&self) -> Vec<ModelQuorumView> {
-        let state = self.lock();
         let now = Instant::now();
+        let now_ms = self.now_ms();
+        let state = self.lock();
         state
             .models
             .iter()
-            .map(|(cid, entry)| model_view(&self.shared.settings, &state, cid, entry, now))
+            .map(|(cid, entry)| model_view(&self.shared.settings, &state, cid, entry, now, now_ms))
             .collect()
     }
 
@@ -461,6 +539,27 @@ impl QuorumHandle {
         .await;
     }
 
+    /// A generation of `model_cid` starts; the model counts as in use (and
+    /// is never repacked as idle) until the guard drops.
+    pub fn begin_generation(&self, model_cid: &str) -> GenerationGuard {
+        let mut state = self.lock();
+        *state.in_flight.entry(model_cid.to_string()).or_insert(0) += 1;
+        if let Some(entry) = state.models.get_mut(model_cid) {
+            entry.last_used = Instant::now();
+        }
+        drop(state);
+        GenerationGuard {
+            handle: self.clone(),
+            model_cid: model_cid.to_string(),
+        }
+    }
+
+    /// Generations of `model_cid` currently running.
+    #[cfg(test)]
+    pub(crate) fn generations_in_flight(&self, model_cid: &str) -> usize {
+        self.lock().in_flight.get(model_cid).copied().unwrap_or(0)
+    }
+
     /// A request is about to use `model_cid` (keeps it from being repacked).
     pub fn report_used(&self, model_cid: &str) {
         if let Some(entry) = self.lock().models.get_mut(model_cid) {
@@ -487,10 +586,14 @@ impl QuorumHandle {
         self.publish();
     }
 
-    /// A load with plan `fingerprint` failed because `failed` helpers did
-    /// not attach after offering capacity: exclude them and replan.
+    /// A load with plan `fingerprint` failed because helpers did not attach
+    /// after offering capacity. `failed` are the helpers whose own tunnels
+    /// failed: they are excluded and the model is replanned without them.
+    /// With nobody to blame, the model instead waits [`LOAD_RETRY_BACKOFF`]
+    /// before its plan is tried again.
     pub fn report_load_failed(&self, model_cid: &str, fingerprint: [u8; 32], failed: &[PeerId]) {
         let now = Instant::now();
+        let now_ms = self.now_ms();
         {
             let mut state = self.lock();
             for helper in state.helpers.iter_mut() {
@@ -503,9 +606,12 @@ impl QuorumHandle {
                 if entry.loading == Some(fingerprint) {
                     entry.loading = None;
                 }
+                if failed.is_empty() {
+                    entry.retry_after = Some(now + LOAD_RETRY_BACKOFF);
+                }
             }
             let settings = self.shared.settings.clone();
-            reevaluate(&settings, &mut state, now, false);
+            reevaluate(&settings, &mut state, now, now_ms, false);
         }
         self.publish();
     }
@@ -517,6 +623,7 @@ impl QuorumHandle {
             return;
         }
         let now = Instant::now();
+        let now_ms = self.now_ms();
         {
             let mut state = self.lock();
             for helper in state.helpers.iter_mut() {
@@ -525,10 +632,34 @@ impl QuorumHandle {
                 }
             }
             let settings = self.shared.settings.clone();
-            reevaluate(&settings, &mut state, now, false);
+            reevaluate(&settings, &mut state, now, now_ms, false);
         }
         self.publish();
     }
+}
+
+/// Whether every helper of `active` still counts, with an unexpired offer
+/// that covers the bytes the plan assigned to it.
+fn active_plan_holds(
+    helpers: &[HelperRecord],
+    active: &ActiveSlicePlan,
+    now: Instant,
+    now_ms: u64,
+) -> bool {
+    let assigned: Vec<_> = active
+        .plan
+        .assignments
+        .iter()
+        .filter(|device| device.peer_id.is_some())
+        .collect();
+    active.helpers.len() == assigned.len()
+        && active.helpers.iter().zip(assigned).all(|(peer, device)| {
+            helpers
+                .iter()
+                .find(|helper| helper.peer == *peer)
+                .and_then(|helper| helper.live_offer(now, now_ms))
+                .is_some_and(|offer| offer.usable_bytes() >= device.estimated_bytes)
+        })
 }
 
 fn refusal_reason(entry: &ModelEntry) -> String {
@@ -554,35 +685,51 @@ fn model_view(
     cid: &str,
     entry: &ModelEntry,
     now: Instant,
+    now_ms: u64,
 ) -> ModelQuorumView {
-    let (required, online, slice_bytes, local_slices) = match &entry.candidate {
-        Ok(plan) => (
+    // Every count comes from one plan: the active plan when there is one
+    // (all of its slices are held), otherwise the latest candidate.
+    let snapshot = entry
+        .active
+        .as_ref()
+        .map(|active| &active.plan)
+        .or(entry.candidate.as_ref().ok());
+    let (required, slice_bytes, local_slices) = snapshot.map_or((0, 0, 0), |plan| {
+        (
             plan.required_slices,
-            plan.online_slices.min(plan.required_slices),
             plan.slice_bytes,
             plan.local_slices.min(plan.required_slices),
-        ),
-        Err(_) => (0, 0, 0, 0),
+        )
+    });
+    let online = match (&entry.active, snapshot) {
+        (Some(active), _) => active.plan.required_slices,
+        (None, Some(plan)) => plan.online_slices.min(plan.required_slices),
+        (None, None) => 0,
     };
-    let shown = entry.active.as_ref().map(|active| &active.plan);
     let helpers = state
         .helpers
         .iter()
         .enumerate()
         .map(|(index, helper)| {
             let peer = helper.peer.to_string();
-            let slices = match shown {
-                Some(plan) => plan
+            let live = helper.live_offer(now, now_ms);
+            let slices = match snapshot {
+                // A plan with assignments: what this helper holds in it.
+                Some(plan) if !plan.assignments.is_empty() => plan
                     .assignments
                     .iter()
                     .find(|device| device.peer_id.as_deref() == Some(peer.as_str()))
                     .map_or(0, |device| device.slices),
-                None if helper.usable(now) && slice_bytes > 0 => {
-                    helper.offer.as_ref().map_or(0, |offer| {
-                        (offer.usable_bytes() / slice_bytes).min(u64::from(required)) as u32
-                    })
-                }
-                None => 0,
+                // A waiting plan counted each live offer's whole capacity.
+                Some(_) if slice_bytes > 0 => live.map_or(0, |offer| {
+                    (offer.usable_bytes() / slice_bytes).min(u64::from(required)) as u32
+                }),
+                _ => 0,
+            };
+            let status = match helper.status {
+                // Counted, but excluded or with an expired offer.
+                HelperStatus::Online if live.is_none() => HelperStatus::Stale,
+                status => status,
             };
             HelperQuorumView {
                 label: format!("Helper {}", index + 1),
@@ -591,11 +738,7 @@ fn model_view(
                     .offer
                     .as_ref()
                     .map(|offer| offer.offer().backend.clone()),
-                status: if helper.excluded(now) {
-                    HelperStatus::Stale
-                } else {
-                    helper.status
-                },
+                status,
             }
         })
         .collect();
@@ -635,21 +778,21 @@ fn reevaluate(
     settings: &QuorumSettings,
     state: &mut EngineState,
     now: Instant,
+    now_ms: u64,
     force: bool,
 ) -> Vec<(String, bool)> {
     let EngineState {
         helpers,
         models,
         local,
+        in_flight,
         ..
     } = state;
-    let usable: Vec<PeerId> = helpers
-        .iter()
-        .filter(|helper| helper.usable(now) && helper.offer.is_some())
-        .map(|helper| helper.peer)
-        .collect();
     let mut changes = Vec::new();
     for (cid, entry) in models.iter_mut() {
+        if entry.retry_after.is_some_and(|until| now >= until) {
+            entry.retry_after = None;
+        }
         entry.candidate = plan_model(
             settings,
             helpers,
@@ -657,16 +800,21 @@ fn reevaluate(
             &entry.spec,
             entry.override_slices,
             now,
+            now_ms,
         );
         let next = match (&entry.active, entry.candidate.as_ref()) {
             (_, Err(_)) => None,
             (None, Ok(plan)) => ready_plan(cid, plan),
             (Some(active), Ok(plan)) => {
-                let helpers_ok = active.helpers.iter().all(|peer| usable.contains(peer));
+                // Every helper still counts, its offer is live, and it still
+                // offers at least the bytes the plan gave it.
+                let helpers_ok = active_plan_holds(helpers, active, now, now_ms);
                 let reshaped = active.plan.required_slices != plan.required_slices
                     || active.plan.slice_bytes != plan.slice_bytes
                     || active.plan.local_slices > plan.local_slices;
-                let idle = now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
+                // Never idle while a generation is still streaming.
+                let idle = !in_flight.contains_key(cid)
+                    && now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
                 let candidate = ready_plan(cid, plan);
                 let fewer = candidate
                     .as_ref()
@@ -862,18 +1010,39 @@ impl QuorumEngine {
         })
     }
 
-    /// One evaluation: poll the helpers that are due (every helper with
-    /// `poll_all`), refresh the local capacity and model list, replan, and
-    /// publish. `repack` moves ready models onto the best current plan even
-    /// mid-session (an operator rebalance).
+    /// One evaluation: poll the helpers that are due (with `poll_all`, every
+    /// helper not already asked within its rate-limit interval, which would
+    /// only answer "too soon"), refresh the local capacity and model list,
+    /// replan, and publish. `repack` moves ready models onto the best
+    /// current plan even mid-session (an operator rebalance).
     pub async fn poll_once(&self, poll_all: bool, repack: bool) {
         let now = Instant::now();
+        self.poll_selected(
+            |helper| {
+                let recently = helper
+                    .last_polled
+                    .is_some_and(|last| now.duration_since(last) < CAPACITY_OFFER_MIN_INTERVAL);
+                helper.due(now) || (poll_all && !recently)
+            },
+            repack,
+        )
+        .await;
+    }
+
+    /// [`Self::poll_once`] asking every helper, however recently (test fakes
+    /// have no rate limit and run on a paused clock).
+    #[cfg(test)]
+    pub(crate) async fn poll_everyone(&self, repack: bool) {
+        self.poll_selected(|_| true, repack).await;
+    }
+
+    async fn poll_selected(&self, select: impl Fn(&HelperRecord) -> bool, repack: bool) {
         let due: Vec<PeerId> = {
             let state = self.handle.lock();
             state
                 .helpers
                 .iter()
-                .filter(|helper| poll_all || helper.due(now))
+                .filter(|helper| select(helper))
                 .map(|helper| helper.peer)
                 .collect()
         };
@@ -923,12 +1092,19 @@ impl QuorumEngine {
                         loading: None,
                         last_used: polled_at,
                         advertised: None,
+                        retry_after: None,
                     },
                 };
                 next_models.insert(model.cid, entry);
             }
             state.models = next_models;
-            let changes = reevaluate(&settings, &mut state, polled_at, repack);
+            let changes = reevaluate(
+                &settings,
+                &mut state,
+                polled_at,
+                self.handle.now_ms(),
+                repack,
+            );
             // Content activation re-advertises a model on its own, so the
             // withdrawal of a model that is not ready is re-asserted.
             let withheld: Vec<String> = state
@@ -965,7 +1141,7 @@ impl QuorumEngine {
                     &peer,
                     &settings.local_peer,
                     &request,
-                    unix_time_ms(),
+                    self.handle.now_ms(),
                 ) {
                     Ok(offer) => {
                         let runtime_matches = match (
@@ -990,6 +1166,11 @@ impl QuorumEngine {
                     }
                 }
             }
+            Ok(CapacityOfferReply::Refused(reason))
+                if reason == CAPACITY_OFFER_RATE_LIMITED_REASON =>
+            {
+                PollOutcome::RateLimited
+            }
             Ok(CapacityOfferReply::Refused(_)) => PollOutcome::Refused,
             Err(error) => {
                 let text = error.to_string().to_ascii_lowercase();
@@ -1006,6 +1187,18 @@ impl QuorumEngine {
 
 fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
     match outcome {
+        PollOutcome::Offer(offer) if !single_gpu_offer(&offer) => {
+            // A sliced plan gives each RPC endpoint one `--tensor-split`
+            // weight: a CPU-only or multi-GPU helper would shift layers.
+            tracing::warn!(
+                peer = %helper.peer,
+                backend = %offer.offer().backend,
+                devices = offer.offer().devices,
+                "not slicing onto a helper without exactly one GPU"
+            );
+            helper.offer = None;
+            helper.drop_now(HelperStatus::Refused);
+        }
         PollOutcome::Offer(offer) if offer.offer().serving => {
             helper.missed = 0;
             helper.consecutive_ok = helper.consecutive_ok.saturating_add(1);
@@ -1033,6 +1226,7 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             helper.offer = None;
             helper.drop_now(HelperStatus::UpdateRequired);
         }
+        PollOutcome::RateLimited => {}
         PollOutcome::Missed => {
             helper.consecutive_ok = 0;
             helper.missed = helper.missed.saturating_add(1);
@@ -1045,6 +1239,11 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
     }
 }
 
+/// One GPU behind the helper's RPC server (see [`HelperCapacity::single_gpu`]).
+fn single_gpu_offer(offer: &VerifiedCapacityOffer) -> bool {
+    offer.offer().devices == 1 && !offer.offer().backend.eq_ignore_ascii_case("cpu")
+}
+
 fn plan_model(
     settings: &QuorumSettings,
     helpers: &[HelperRecord],
@@ -1052,15 +1251,19 @@ fn plan_model(
     spec: &Result<GgufModelShardSpec, String>,
     override_slices: Option<u32>,
     now: Instant,
+    now_ms: u64,
 ) -> Result<SliceQuorumPlan, String> {
     let spec = spec.as_ref().map_err(Clone::clone)?;
     let local =
         local.ok_or_else(|| "this device's memory has not been measured yet".to_string())?;
+    // A sliced plan gives this node exactly one `--tensor-split` weight, so
+    // without exactly one GPU here only what fits locally is served.
+    let can_slice = local.single_gpu();
     let offers: Vec<HelperSliceOffer> = helpers
         .iter()
-        .filter(|helper| helper.usable(now))
+        .filter(|_| can_slice)
         .filter_map(|helper| {
-            let offer = helper.offer.as_ref()?;
+            let offer = helper.live_offer(now, now_ms)?;
             Some(HelperSliceOffer {
                 peer_id: helper.peer.to_string(),
                 usable_bytes: offer.usable_bytes(),
@@ -1068,7 +1271,7 @@ fn plan_model(
             })
         })
         .collect();
-    plan_slice_quorum(
+    let mut plan = plan_slice_quorum(
         spec,
         settings.ctx_size,
         settings.kv_cache_q8,
@@ -1077,7 +1280,16 @@ fn plan_model(
         &local.backend,
         &offers,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if !can_slice && matches!(plan.state, QuorumState::Waiting { .. }) {
+        plan.state = QuorumState::Blocked {
+            reason: format!(
+                "splitting a model across helpers needs exactly one GPU on this device (found {} on {})",
+                local.devices, local.backend
+            ),
+        };
+    }
+    Ok(plan)
 }
 
 fn unix_time_ms() -> u64 {

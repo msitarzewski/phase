@@ -595,6 +595,7 @@ fn probed_capacity(
         Some(lucidd::cluster::offer::HelperCapacity {
             backend: hardware.gpu_backend.clone(),
             safe_working_set_bytes: hardware.recommended_max_model_bytes,
+            devices: u8::try_from(hardware.gpu_count).unwrap_or(u8::MAX),
         })
     })
 }

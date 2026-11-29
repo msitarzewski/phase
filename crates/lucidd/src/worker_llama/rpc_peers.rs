@@ -341,6 +341,7 @@ impl RpcPeerOffload {
         let losses_tx = Arc::new(losses_tx);
         let (attach_failures_tx, attach_failures) = watch::channel(0_u64);
         let attach_failures_tx = Arc::new(attach_failures_tx);
+        let failed_attaches = Arc::new(std::sync::Mutex::new(Vec::new()));
         let live = Arc::new(AtomicUsize::new(0));
         let spawn_generation = Arc::new(AtomicU64::new(0));
         let mut proxies = Vec::with_capacity(peers.len());
@@ -358,6 +359,7 @@ impl RpcPeerOffload {
                     config: self.tunnel.clone(),
                     losses: losses_tx.clone(),
                     attach_failures: attach_failures_tx.clone(),
+                    failed_attaches: failed_attaches.clone(),
                     live: live.clone(),
                     attached: attached.clone(),
                     spawn_generation: spawn_generation.clone(),
@@ -378,6 +380,7 @@ impl RpcPeerOffload {
             proxies,
             remote_losses,
             attach_failures,
+            failed_attaches,
             spawn_generation,
             #[cfg(test)]
             live,
@@ -400,6 +403,8 @@ pub(crate) struct RpcPeerProxySet {
     proxies: Vec<RpcPeerProxy>,
     remote_losses: watch::Receiver<u64>,
     attach_failures: watch::Receiver<u64>,
+    /// `(spawn generation, peer)` of every tunnel that failed to attach.
+    failed_attaches: FailedAttaches,
     /// Bumped before every respawn of the owning model, so only tunnels the
     /// current child established count as attached.
     spawn_generation: Arc<AtomicU64>,
@@ -429,6 +434,23 @@ impl RpcPeerProxySet {
     /// `--tensor-split` onto surviving helpers.
     pub(crate) fn attach_failures(&self) -> watch::Receiver<u64> {
         self.attach_failures.clone()
+    }
+
+    /// Peers, in order, whose own tunnel failed to attach during the current
+    /// spawn generation. Unlike [`Self::unattached_peers`], this never names
+    /// a helper `llama-server` simply had not dialled yet when another one
+    /// failed.
+    pub(crate) fn attach_failed_peers(&self) -> Vec<PeerId> {
+        let generation = self.spawn_generation.load(Ordering::SeqCst);
+        let failed = self
+            .failed_attaches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.proxies
+            .iter()
+            .map(|proxy| proxy.peer)
+            .filter(|peer| failed.contains(&(generation, *peer)))
+            .collect()
     }
 
     /// Peers, in order, that hold no tunnel established for the current
@@ -532,6 +554,9 @@ impl Drop for RpcPeerProxy {
     }
 }
 
+/// Which peer's tunnel failed to attach in which spawn generation.
+type FailedAttaches = Arc<std::sync::Mutex<Vec<(u64, PeerId)>>>;
+
 #[derive(Clone)]
 struct ProxyContext {
     discovery: Arc<Discovery>,
@@ -540,6 +565,7 @@ struct ProxyContext {
     config: RpcPeerTunnelConfig,
     losses: Arc<watch::Sender<u64>>,
     attach_failures: Arc<watch::Sender<u64>>,
+    failed_attaches: FailedAttaches,
     live: Arc<AtomicUsize>,
     /// Established tunnels of this proxy (see [`AttachedTunnel`]).
     attached: Arc<std::sync::Mutex<Attachment>>,
@@ -758,6 +784,18 @@ async fn serve_rpc_peer_connection(
 
 fn record_attach_failure(context: &ProxyContext, generation: u64) {
     if context.spawn_generation.load(Ordering::SeqCst) == generation {
+        // Named before the tick, so whoever the tick wakes can attribute it.
+        {
+            let mut failed = context
+                .failed_attaches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Older generations can no longer be asked about.
+            failed.retain(|(recorded, _)| *recorded == generation);
+            if !failed.contains(&(generation, context.peer)) {
+                failed.push((generation, context.peer));
+            }
+        }
         context
             .attach_failures
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -1240,6 +1278,47 @@ mod tests {
         assert_eq!(proxies.unattached_peers(), [pair.provider_peer]);
         assert_eq!(*proxies.remote_losses().borrow(), 0);
         assert!(closed_within(&mut client, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_attach_failure_names_only_the_helper_whose_tunnel_failed() {
+        let _gate = two_node_gate().await;
+        let pair = provider_and_coordinator(true).await;
+        set_one_shot_helper(&pair, Some(b""));
+        let (gate, _) = switch_gate(true);
+        // llama-server dials helpers one by one: the first fails before the
+        // second is ever dialled.
+        let not_yet_dialled = PeerId::random();
+        let proxies = RpcPeerOffload::new(
+            pair.coordinator.clone(),
+            vec![pair.provider_peer, not_yet_dialled],
+            RpcPeerTunnelConfig::default(),
+        )
+        .unwrap()
+        .bind(gate)
+        .await
+        .unwrap();
+        let mut failures = proxies.attach_failures();
+        let endpoint: SocketAddr = proxies.rpc_endpoints()[0].parse().unwrap();
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_all(&hello()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), failures.changed())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            proxies.unattached_peers(),
+            [pair.provider_peer, not_yet_dialled]
+        );
+        assert_eq!(
+            proxies.attach_failed_peers(),
+            [pair.provider_peer],
+            "only the helper whose own tunnel failed is to blame"
+        );
+        // A respawn starts a clean slate.
+        proxies.begin_respawn();
+        assert!(proxies.attach_failed_peers().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -133,6 +133,10 @@ pub struct RouteDecision {
     /// Human-readable account of policy, evidence ordering, and cold-start
     /// opportunity. This is explanatory only, never a correctness claim.
     pub explanation: String,
+    /// `X-Lucid-Local-Only`: carried to the dispatch, where the local
+    /// worker enforces it against the instance that actually serves (a
+    /// slice plan may change between routing and execution).
+    pub local_only: bool,
 }
 
 /// Operator-owned limits for automatic and explicit redundant verification.
@@ -230,6 +234,61 @@ impl ReceiptVerification {
             ReceiptVerification::Unverifiable => Some("unverifiable"),
             ReceiptVerification::Pending => Some("pending"),
         }
+    }
+}
+
+/// Prefix of every `X-Lucid-Local-Only` refusal.
+pub(crate) const LOCAL_ONLY_REFUSAL_PREFIX: &str = "local-only requested but";
+
+/// The refusal for a local-only request whose model would run (partly) on
+/// trusted-circle RPC helpers.
+pub(crate) fn local_only_offload_refusal(model_id: &str) -> String {
+    format!(
+        "{LOCAL_ONLY_REFUSAL_PREFIX} model '{model_id}' runs on trusted-circle RPC layer offload"
+    )
+}
+
+tokio::task_local! {
+    /// Set for the duration of a local dispatch whose request asked for
+    /// `X-Lucid-Local-Only`. The job spec has no field for it, so it rides
+    /// along with the dispatch future, queued or not.
+    static LOCAL_ONLY_DISPATCH: bool;
+}
+
+/// Run a local dispatch with its `X-Lucid-Local-Only` posture visible to
+/// the worker ([`local_only_dispatch`]). The dispatch future is also
+/// created inside the scope, so a worker that reads the posture when called
+/// (not only when polled) sees it too.
+pub(crate) async fn dispatch_with_local_only<F, Fut>(local_only: bool, dispatch: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    LOCAL_ONLY_DISPATCH
+        .scope(local_only, async move { dispatch().await })
+        .await
+}
+
+/// Whether the dispatch being executed asked for `X-Lucid-Local-Only`
+/// (`false` outside a router dispatch, e.g. an inbound relay job).
+pub(crate) fn local_only_dispatch() -> bool {
+    LOCAL_ONLY_DISPATCH
+        .try_with(|local_only| *local_only)
+        .unwrap_or(false)
+}
+
+/// A worker error that is really a refusal (slice quorum not met, or a
+/// local-only request that would reach helpers) is reported as one, so HTTP
+/// answers `503` (with `Retry-After` for quorum) rather than a failure.
+fn worker_dispatch_error(error: WorkerError) -> RouterError {
+    match error {
+        WorkerError::Other(reason)
+            if reason.starts_with(crate::cluster::quorum::QUORUM_REFUSAL_PREFIX)
+                || reason.starts_with(LOCAL_ONLY_REFUSAL_PREFIX) =>
+        {
+            RouterError::Refused { reason }
+        }
+        other => RouterError::Worker(other),
     }
 }
 
@@ -517,14 +576,13 @@ impl Router {
         //    `X-Lucid-Local-Only`.
         if local_only && !(has_local_worker && local_has_model && !model_uses_offload) {
             let reason = if has_local_worker && local_has_model && model_uses_offload {
-                format!(
-                    "local-only requested but model '{model_id}' runs on trusted-circle RPC layer offload"
-                )
+                local_only_offload_refusal(model_id)
             } else {
-                format!("local-only requested but model '{model_id}' not loaded locally")
+                format!("{LOCAL_ONLY_REFUSAL_PREFIX} model '{model_id}' not loaded locally")
             };
             return (
                 RouteDecision {
+                    local_only,
                     via: RouteVia::Refused { reason },
                     model_id: model_id.to_string(),
                     fallback_peers: Vec::new(),
@@ -536,6 +594,7 @@ impl Router {
         if local_only && local_model_for_job.is_none() {
             return (
                 RouteDecision {
+                    local_only,
                     via: RouteVia::Refused {
                         reason: tools::tool_backend_refusal(model_id),
                     },
@@ -565,6 +624,7 @@ impl Router {
             PolicyDecision::Pause { reason } => {
                 return (
                     RouteDecision {
+                        local_only,
                         via: RouteVia::Refused {
                             reason: pause_reason_string(&reason),
                         },
@@ -584,6 +644,7 @@ impl Router {
             if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
                 return (
                     RouteDecision {
+                        local_only,
                         via: RouteVia::Refused { reason },
                         model_id: model_id.to_string(),
                         fallback_peers: Vec::new(),
@@ -607,6 +668,7 @@ impl Router {
             };
             return (
                 RouteDecision {
+                    local_only,
                     via,
                     model_id: model_id.to_string(),
                     fallback_peers: Vec::new(),
@@ -659,6 +721,7 @@ impl Router {
             let fallback_peers: Vec<PeerId> = iter.map(|(p, _)| p).collect();
             return (
                 RouteDecision {
+                    local_only,
                     via: RouteVia::Peer { peer_id },
                     model_id: model_id.to_string(),
                     fallback_peers,
@@ -671,6 +734,7 @@ impl Router {
         // 5. Nobody can serve.
         (
             RouteDecision {
+                local_only,
                 via: RouteVia::Refused {
                     reason: if tool_filtered {
                         tools::tool_backend_refusal(model_id)
@@ -814,6 +878,16 @@ impl Router {
         decision: &RouteDecision,
         job: SignedManifest<JobSpec>,
     ) -> Result<(RoutedExecution, Option<SpotCheckResult>), RouterError> {
+        // Routing never sends a local-only request to a peer; a decision
+        // that says otherwise is refused rather than dispatched.
+        if decision.local_only && matches!(decision.via, RouteVia::Peer { .. }) {
+            return Err(RouterError::Refused {
+                reason: format!(
+                    "{LOCAL_ONLY_REFUSAL_PREFIX} model '{}' was routed to a network peer",
+                    decision.model_id
+                ),
+            });
+        }
         match &decision.via {
             RouteVia::Refused { reason } => Err(RouterError::Refused {
                 reason: reason.clone(),
@@ -824,21 +898,30 @@ impl Router {
                     .as_ref()
                     .ok_or(RouterError::NoLocalWorker)?
                     .clone();
+                let local_only = decision.local_only;
                 let Some(queue) = self.slot_queue.as_ref() else {
-                    let (handle, stream) = worker.execute_boxed(job).await?;
+                    let (handle, stream) =
+                        dispatch_with_local_only(local_only, || worker.execute_boxed(job))
+                            .await
+                            .map_err(worker_dispatch_error)?;
                     return Ok(((handle, stream, ReceiptVerification::Local), None));
                 };
                 let execution = match queue.admit(QueueCaller::Local) {
                     Err(_) => return Err(RouterError::Worker(WorkerError::Capacity)),
                     Ok(Admission::Ready(permit)) => {
-                        let (handle, stream) = worker.execute_boxed(job).await?;
+                        let (handle, stream) =
+                            dispatch_with_local_only(local_only, || worker.execute_boxed(job))
+                                .await
+                                .map_err(worker_dispatch_error)?;
                         (
                             handle,
                             stream_holding_permit(stream, permit),
                             ReceiptVerification::Local,
                         )
                     }
-                    Ok(Admission::Queued(ticket)) => queued_local_execution(worker, job, ticket)?,
+                    Ok(Admission::Queued(ticket)) => {
+                        queued_local_execution(worker, job, ticket, local_only)?
+                    }
                 };
                 Ok((execution, None))
             }
@@ -2130,6 +2213,7 @@ fn queued_local_execution(
     worker: Arc<dyn DynWorker>,
     job: SignedManifest<JobSpec>,
     mut ticket: QueueTicket,
+    local_only: bool,
 ) -> Result<RoutedExecution, RouterError> {
     let manifest_hash = job
         .manifest_hash()
@@ -2200,7 +2284,9 @@ fn queued_local_execution(
         let dispatched = tokio::select! {
             biased;
             _ = producer.cancelled() => None,
-            result = worker.execute_boxed(job) => Some(result),
+            // The posture travels with the job through the wait: by now the
+            // slice plan may differ from the one routing saw.
+            result = dispatch_with_local_only(local_only, || worker.execute_boxed(job)) => Some(result),
         };
         let (inner_handle, mut inner_stream) = match dispatched {
             None => {

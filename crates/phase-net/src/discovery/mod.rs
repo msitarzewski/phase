@@ -75,6 +75,9 @@ pub const MAX_OUTBOUND_CAPACITY_OFFERS: usize = 4;
 /// One served offer per peer per interval; faster requests are refused
 /// without reaching the workload handler.
 pub const CAPACITY_OFFER_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Refusal reason for a request inside [`CAPACITY_OFFER_MIN_INTERVAL`], so a
+/// requester can tell "too soon" apart from the workload refusing.
+pub const CAPACITY_OFFER_RATE_LIMITED_REASON: &str = "capacity offer requested too often";
 /// Rate-limit entries kept before stale ones are pruned.
 const MAX_CAPACITY_OFFER_RATE_ENTRIES: usize = 1024;
 const CAPACITY_OFFER_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -3021,17 +3024,37 @@ async fn serve_incoming_capacity_offer_stream(
     handler: CapacityOfferHandler,
     rate_limiter: Arc<CapacityOfferRateLimiter>,
 ) -> Result<()> {
-    let request: CapacityOfferRequestFrame = tokio::time::timeout(
-        CAPACITY_OFFER_READ_TIMEOUT,
-        read_postcard_frame(&mut stream, CAPACITY_OFFER_REQUEST_WIRE_MAX_BYTES),
-    )
+    // Charged before anything is read: a malformed, oversized or stalled
+    // request costs the peer the same budget as a well-formed one, and a
+    // rate-limited request is answered without being read at all.
+    let response = if !rate_limiter.allow(peer) {
+        CapacityOfferResponseFrame::refused(CAPACITY_OFFER_RATE_LIMITED_REASON)
+    } else {
+        let request: CapacityOfferRequestFrame = tokio::time::timeout(
+            CAPACITY_OFFER_READ_TIMEOUT,
+            read_postcard_frame(&mut stream, CAPACITY_OFFER_REQUEST_WIRE_MAX_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("capacity offer request timed out"))?
+        .context("read capacity offer request")?;
+        respond_to_capacity_offer(peer, request, handler).await
+    };
+    tokio::time::timeout(CAPACITY_OFFER_WRITE_TIMEOUT, async {
+        write_postcard_frame(&mut stream, &response, CAPACITY_OFFER_MAX_FRAME_BYTES).await?;
+        stream.close().await.context("close capacity offer stream")
+    })
     .await
-    .map_err(|_| anyhow!("capacity offer request timed out"))?
-    .context("read capacity offer request")?;
-    let response = if let Err(error) = request.validate() {
+    .map_err(|_| anyhow!("capacity offer response write timed out"))?
+}
+
+/// The workload's answer to one admitted, read request.
+async fn respond_to_capacity_offer(
+    peer: PeerId,
+    request: CapacityOfferRequestFrame,
+    handler: CapacityOfferHandler,
+) -> CapacityOfferResponseFrame {
+    if let Err(error) = request.validate() {
         CapacityOfferResponseFrame::refused(format!("invalid capacity offer request: {error}"))
-    } else if !rate_limiter.allow(peer) {
-        CapacityOfferResponseFrame::refused("capacity offer requested too often")
     } else {
         match tokio::time::timeout(
             CAPACITY_OFFER_HANDLER_TIMEOUT,
@@ -3050,13 +3073,7 @@ async fn serve_incoming_capacity_offer_stream(
             Ok(CapacityOfferReply::Refused(reason)) => CapacityOfferResponseFrame::refused(reason),
             Err(_) => CapacityOfferResponseFrame::refused("capacity offer timed out"),
         }
-    };
-    tokio::time::timeout(CAPACITY_OFFER_WRITE_TIMEOUT, async {
-        write_postcard_frame(&mut stream, &response, CAPACITY_OFFER_MAX_FRAME_BYTES).await?;
-        stream.close().await.context("close capacity offer stream")
-    })
-    .await
-    .map_err(|_| anyhow!("capacity offer response write timed out"))?
+    }
 }
 
 async fn reject_shard_rpc_open(

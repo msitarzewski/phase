@@ -2674,3 +2674,227 @@ async fn progressive_tool_name_prefixes_from_llama_cpp_are_accepted() {
         run.replay
     );
 }
+
+/// Slice planning with no helpers: plans one small model on this device,
+/// whose measured capacity the test can change.
+mod slice_plan_fixture {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use lucidd::cluster::offer::HelperCapacity;
+    use lucidd::cluster::quorum::{
+        ModelSource, OfferTransport, QuorumEngine, QuorumHandle, QuorumSettings, SliceableModel,
+    };
+    use lucidd::node_config::{NodeConfig, NodeConfigStore};
+    use lucidd::shard_plan::{GgufModelShardSpec, KvCacheGeometry, ModelShardSpec};
+    use phase_net::{CapacityOfferReply, PeerId};
+
+    struct NoHelpers;
+
+    #[async_trait]
+    impl OfferTransport for NoHelpers {
+        async fn request_offer(
+            &self,
+            _peer: PeerId,
+            _request: Vec<u8>,
+        ) -> anyhow::Result<CapacityOfferReply> {
+            anyhow::bail!("no helpers in this test")
+        }
+    }
+
+    struct OneModel(String);
+
+    #[async_trait]
+    impl ModelSource for OneModel {
+        async fn sliceable_models(&self) -> Vec<SliceableModel> {
+            vec![SliceableModel {
+                cid: self.0.clone(),
+                alias: "small".to_string(),
+                spec: Ok(GgufModelShardSpec {
+                    model: ModelShardSpec {
+                        model_cid_hex: self.0.clone(),
+                        model_alias: "small".to_string(),
+                        total_layers: 8,
+                        per_layer_bytes: 64 << 20,
+                        embedding_bytes: 32 << 20,
+                        lm_head_bytes: 32 << 20,
+                    },
+                    kv_cache: Some(KvCacheGeometry {
+                        n_kv_heads: 4,
+                        head_dim: 64,
+                        value_head_dim: 64,
+                    }),
+                    layer_weight_bytes: vec![64 << 20; 8],
+                }),
+            }]
+        }
+
+        async fn set_advertised(&self, _model_cid: &str, _advertised: bool) {}
+    }
+
+    pub(super) fn engine(cid: &str) -> (QuorumHandle, QuorumEngine, Arc<AtomicU64>) {
+        let handle = QuorumHandle::new(QuorumSettings {
+            local_peer: PeerId::random(),
+            helpers: Vec::new(),
+            ctx_size: 2048,
+            kv_cache_q8: false,
+        });
+        let node_config = NodeConfigStore::in_memory(NodeConfig {
+            cluster_enabled: true,
+            ..NodeConfig::default()
+        });
+        let local_bytes = Arc::new(AtomicU64::new(64 << 30));
+        let measured = local_bytes.clone();
+        let engine = QuorumEngine::new(
+            handle.clone(),
+            Arc::new(NoHelpers),
+            Arc::new(OneModel(cid.to_string())),
+            Arc::new(move || {
+                Some(HelperCapacity {
+                    backend: "metal".to_string(),
+                    safe_working_set_bytes: measured.load(Ordering::SeqCst),
+                    devices: 1,
+                })
+            }),
+            node_config,
+            None,
+        );
+        (handle, engine, local_bytes)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slice_plan_withdrawn_mid_load_is_never_published() {
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    let cid = "71".repeat(32);
+    let (quorum, engine, local_bytes) = slice_plan_fixture::engine(&cid);
+    engine.poll_once(true, false).await;
+    let lucidd::cluster::quorum::SpawnPlan::Ready(first) = quorum.spawn_plan(&cid) else {
+        panic!("the model fits on this device alone");
+    };
+
+    // The fixture answers `/health` with 503 for its first 1.5 s: the plan
+    // is withdrawn while the cold load waits on it.
+    let fx = flexible_worker(
+        &[cid.as_str()],
+        2,
+        3,
+        &[("FAKE_LLAMA_WARMUP_MS", "1500")],
+        Duration::from_secs(10),
+        |config| config.cluster_quorum = Some(quorum.clone()),
+    );
+    let loading = tokio::spawn({
+        let worker = fx.worker.clone();
+        let cid = cid.clone();
+        async move { run_to_final(&worker, &cid).await }
+    });
+    let started = std::time::Instant::now();
+    while spawned_models(fx.dir.path()).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no spawn");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // This device is re-measured with too little memory for the model.
+    local_bytes.store(2 << 30, std::sync::atomic::Ordering::SeqCst);
+    engine.poll_once(true, false).await;
+    assert!(matches!(
+        quorum.spawn_plan(&cid),
+        lucidd::cluster::quorum::SpawnPlan::NotReady(_)
+    ));
+
+    let error = loading
+        .await
+        .unwrap()
+        .expect_err("the stale load is refused");
+    assert!(
+        error.contains("slice plan changed while it was loading"),
+        "{error}"
+    );
+    assert!(
+        fx.worker.resident_models().is_empty(),
+        "the child spawned for the old plan was never published"
+    );
+
+    // Measured back: the next request loads the (current) plan.
+    local_bytes.store(64 << 30, std::sync::atomic::Ordering::SeqCst);
+    engine.poll_once(true, false).await;
+    let lucidd::cluster::quorum::SpawnPlan::Ready(again) = quorum.spawn_plan(&cid) else {
+        panic!("fits again");
+    };
+    assert_eq!(again.fingerprint(), first.fingerprint());
+    let (completion, error) = run_to_final(&fx.worker, &cid)
+        .await
+        .expect("load the current plan");
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(completion, Completion::Stop);
+    assert_eq!(fx.worker.resident_models().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_slice_planning_local_plans_and_embeddings_never_bind_helpers() {
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    let cid = "72".repeat(32);
+    let (quorum, engine, _local_bytes) = slice_plan_fixture::engine(&cid);
+    engine.poll_once(true, false).await;
+
+    // Helpers are configured (as on any slicing coordinator), but neither
+    // a plan this device holds alone nor an embedding instance uses them.
+    let discovery = std::sync::Arc::new(
+        phase_net::Discovery::new(phase_net::DiscoveryConfig {
+            identity: Some(NodeIdentity::generate()),
+            ..phase_net::DiscoveryConfig::default()
+        })
+        .unwrap(),
+    );
+    let offload = lucidd::worker_llama::rpc_peers::RpcPeerOffload::new(
+        discovery,
+        vec![phase_net::PeerId::random()],
+        Default::default(),
+    )
+    .unwrap();
+    let fx = flexible_worker(
+        &[cid.as_str()],
+        2,
+        3,
+        &[],
+        Duration::from_secs(10),
+        |config| {
+            config.cluster_quorum = Some(quorum.clone());
+            config.rpc_peer_offload = Some(offload);
+            config.rpc_cluster_gate = Some(lucidd::worker_llama::RpcClusterGate::new(|| true));
+        },
+    );
+
+    let (_, error) = run_to_final(&fx.worker, &cid).await.expect("generation");
+    assert!(error.is_none(), "{error:?}");
+    let embedding = phase_manifest::ManifestBuilder::new(JobSpec::Embedding(EmbeddingJobSpec {
+        model_cid: cid.clone(),
+        input: vec!["one".to_string()],
+    }))
+    .sign_with(&NodeIdentity::generate())
+    .expect("sign manifest");
+    let (_handle, mut stream) = fx
+        .worker
+        .execute(embedding)
+        .await
+        .expect("dispatch embedding");
+    while stream.next().await.is_some() {}
+
+    let mut spawns = 0;
+    for port in fx.ports.clone() {
+        if !fx.dir.path().join(format!("fixture.{port}.argv")).exists() {
+            continue;
+        }
+        spawns += 1;
+        let argv = spawn_argv(fx.dir.path(), port);
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--rpc" || arg == "--tensor-split"),
+            "{argv:?}"
+        );
+    }
+    assert_eq!(spawns, 2, "one generation and one embedding instance");
+}

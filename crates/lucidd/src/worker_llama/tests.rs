@@ -20,6 +20,7 @@ fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<
         supervisor,
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
         plan_fingerprint: None,
+        instance: 0,
     })
 }
 
@@ -409,7 +410,8 @@ async fn concurrent_cold_loads_are_serialized_before_capacity_mutation() {
     let worker = LlamaCppWorker::new(NodeIdentity::generate(), LlamaCppConfig::default());
     let guard = worker.inner.load_gate.lock().await;
     let contender = worker.clone();
-    let task = tokio::spawn(async move { contender.ensure_loaded("missing-model", false).await });
+    let task =
+        tokio::spawn(async move { contender.ensure_loaded("missing-model", false, false).await });
 
     assert!(tokio::time::timeout(Duration::from_millis(25), task)
         .await
@@ -420,7 +422,7 @@ async fn concurrent_cold_loads_are_serialized_before_capacity_mutation() {
     // second direct call proves the gate is usable and fails at the model
     // boundary rather than leaking a port reservation.
     assert!(matches!(
-        worker.ensure_loaded("missing-model", false).await,
+        worker.ensure_loaded("missing-model", false, false).await,
         Err(WorkerError::ArtifactUnavailable(_))
     ));
     assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
@@ -641,7 +643,7 @@ async fn ensure_loaded_warm_hit_does_not_block_on_load_gate() {
     let _gate = worker.inner.load_gate.lock().await;
     let hit = timeout(
         Duration::from_millis(200),
-        worker.ensure_loaded("warm-model", false),
+        worker.ensure_loaded("warm-model", false, false),
     )
     .await
     .expect("warm hit must not block while load_gate is held")
@@ -1093,6 +1095,7 @@ async fn closing_rpc_gate_at_runtime_kills_resident_rpc_backed_children() {
             SystemTime::now(),
         )),
         plan_fingerprint: None,
+        instance: 0,
     });
     worker
         .inner
@@ -1131,6 +1134,7 @@ async fn shutdown_signals_supervisor_and_wait_stopped_observes_completion() {
         supervisor,
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
         plan_fingerprint: None,
+        instance: 0,
     };
     assert!(!model.wait_stopped(Duration::from_millis(50)).await);
     model.shutdown();
@@ -2633,14 +2637,14 @@ async fn slice_planned_loads_follow_the_active_plan_and_retire_stale_instances()
     // load refused with the retryable quorum reason, before any spawn.
     cluster.poll().await;
     insert(cid.to_string(), Some([9; 32]));
-    let Err(WorkerError::Other(reason)) = worker.ensure_loaded(cid, false).await else {
+    let Err(WorkerError::Other(reason)) = worker.ensure_loaded(cid, false, false).await else {
         panic!("a model without its quorum is not loaded");
     };
     assert!(reason.starts_with(QUORUM_REFUSAL_PREFIX), "{reason}");
     assert!(!worker.inner.loaded_models.contains_key(cid));
     // Embedding instances are never sliced: they take the ordinary path
     // (here: no model file).
-    let Err(error) = worker.ensure_loaded(cid, true).await else {
+    let Err(error) = worker.ensure_loaded(cid, true, false).await else {
         panic!("no model file");
     };
     assert!(
@@ -2657,7 +2661,7 @@ async fn slice_planned_loads_follow_the_active_plan_and_retire_stale_instances()
     insert(cid.to_string(), Some(plan.fingerprint()));
     assert_eq!(
         worker
-            .ensure_loaded(cid, false)
+            .ensure_loaded(cid, false, false)
             .await
             .unwrap()
             .plan_fingerprint,
@@ -2678,4 +2682,189 @@ async fn slice_planned_loads_follow_the_active_plan_and_retire_stale_instances()
     assert!(!worker.inner.loaded_models.contains_key(&other));
     assert!(worker.inner.loaded_models.contains_key(cid));
     assert!(worker.inner.loaded_models.contains_key(&embedding));
+}
+
+/// A fake instance with the given plan, instance id and offload flag whose
+/// child "stops" when `stopped` is sent `true` (or dropped).
+fn fake_instance(
+    plan: Option<[u8; 32]>,
+    instance: u64,
+    offloads: bool,
+) -> (Arc<LoadedModel>, watch::Sender<bool>) {
+    let (kill, _kill_rx) = watch::channel(false);
+    let (stopped_tx, stopped) = watch::channel(false);
+    let model = Arc::new(LoadedModel {
+        port: 1,
+        api_key: LlamaApiKey::generate().expect("test API key"),
+        last_used: Mutex::new(Instant::now()),
+        failed: Arc::new(Notify::new()),
+        failed_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        kill,
+        stopped,
+        supervisor: tokio::spawn(async {}),
+        residency: Arc::new(Residency::healthy(
+            "fake",
+            false,
+            offloads,
+            SystemTime::now(),
+        )),
+        plan_fingerprint: plan,
+        instance,
+    });
+    (model, stopped_tx)
+}
+
+#[tokio::test]
+async fn local_only_never_loads_or_serves_on_trusted_circle_helpers() {
+    use crate::cluster::quorum::test_support::cluster;
+    use crate::router::LOCAL_ONLY_REFUSAL_PREFIX;
+
+    let cid = "6363636363636363636363636363636363636363636363636363636363636363";
+    let model_dir = tempfile::tempdir().unwrap();
+    let worker_with = |quorum| {
+        LlamaCppWorker::new(
+            NodeIdentity::generate(),
+            LlamaCppConfig {
+                model_dir: model_dir.path().to_path_buf(),
+                cluster_quorum: Some(quorum),
+                ..LlamaCppConfig::default()
+            },
+        )
+    };
+
+    // The active plan uses helpers (it may have changed since routing):
+    // refused before anything is spawned.
+    let sharded = cluster(cid, 3, &[4, 4]);
+    sharded.poll().await;
+    sharded.poll().await;
+    let worker = worker_with(sharded.handle.clone());
+    let Err(WorkerError::Other(reason)) = worker.ensure_loaded(cid, false, true).await else {
+        panic!("a local-only load of a helper plan is refused");
+    };
+    assert!(reason.starts_with(LOCAL_ONLY_REFUSAL_PREFIX), "{reason}");
+    assert!(worker.inner.loaded_models.is_empty());
+    // The same request without the posture proceeds to load (here: no file).
+    assert!(matches!(
+        worker.ensure_loaded(cid, false, false).await,
+        Err(WorkerError::ArtifactUnavailable(_))
+    ));
+
+    // A plan this device holds alone satisfies local-only.
+    let alone = cluster(cid, 64, &[]);
+    alone.poll().await;
+    let worker = worker_with(alone.handle.clone());
+    assert!(matches!(
+        worker.ensure_loaded(cid, false, true).await,
+        Err(WorkerError::ArtifactUnavailable(_))
+    ));
+
+    // Configured (unplanned) offload is refused too.
+    let configured = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            model_dir: model_dir.path().to_path_buf(),
+            rpc_servers: vec!["127.0.0.1:50052".to_string()],
+            ..LlamaCppConfig::default()
+        },
+    );
+    let Err(WorkerError::Other(reason)) = configured.ensure_loaded(cid, false, true).await else {
+        panic!("configured offload is refused for local-only");
+    };
+    assert!(reason.starts_with(LOCAL_ONLY_REFUSAL_PREFIX), "{reason}");
+
+    // And the instance that would actually serve is checked last.
+    let (offloading, _stopped) = fake_instance(None, 1, true);
+    assert!(require_local_instance(&offloading, true).is_err());
+    assert!(require_local_instance(&offloading, false).is_ok());
+    let (local, _stopped) = fake_instance(None, 2, false);
+    assert!(require_local_instance(&local, true).is_ok());
+}
+
+#[tokio::test]
+async fn retiring_an_old_instance_never_removes_its_replacement() {
+    let worker = LlamaCppWorker::new(NodeIdentity::generate(), LlamaCppConfig::default());
+    let (replacement, _stopped) = fake_instance(Some([2; 32]), 7, false);
+    worker
+        .inner
+        .loaded_models
+        .insert("model".to_string(), replacement);
+
+    // A retirement decided for the older instance 6 finds instance 7.
+    assert!(!retire_instance(&worker.inner, "model", 6));
+    assert_eq!(worker.inner.loaded_models.get("model").unwrap().instance, 7);
+    assert!(worker.inner.retiring.lock().unwrap().is_empty());
+
+    assert!(retire_instance(&worker.inner, "model", 7));
+    assert!(worker.inner.loaded_models.is_empty());
+    assert_eq!(worker.inner.retiring.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_load_waits_for_retired_children_to_stop_before_spawning() {
+    use crate::cluster::quorum::test_support::cluster;
+
+    let cid = "6464646464646464646464646464646464646464646464646464646464646464";
+    let alone = cluster(cid, 64, &[]);
+    alone.poll().await;
+    let model_dir = tempfile::tempdir().unwrap();
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            model_dir: model_dir.path().to_path_buf(),
+            cluster_quorum: Some(alone.handle.clone()),
+            ..LlamaCppConfig::default()
+        },
+    );
+    let (old, stopped) = fake_instance(Some([1; 32]), 3, false);
+    worker
+        .inner
+        .loaded_models
+        .insert("retired".to_string(), old);
+    assert!(retire_instance(&worker.inner, "retired", 3));
+
+    let stops_after = Duration::from_millis(300);
+    tokio::spawn(async move {
+        tokio::time::sleep(stops_after).await;
+        let _ = stopped.send(true);
+    });
+    let started = Instant::now();
+    // The load gets as far as resolving the model file, after the retired
+    // child has stopped.
+    assert!(matches!(
+        worker.ensure_loaded(cid, false, false).await,
+        Err(WorkerError::ArtifactUnavailable(_))
+    ));
+    assert!(started.elapsed() >= stops_after - Duration::from_millis(50));
+    assert!(worker.inner.retiring.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_generation_counts_as_in_use_until_its_stream_ends_or_drops() {
+    use crate::cluster::quorum::test_support::cluster;
+
+    let cid = "6565656565656565656565656565656565656565656565656565656565656565";
+    let alone = cluster(cid, 64, &[]);
+    alone.poll().await;
+    let events = || -> JobStream {
+        let progress = || {
+            JobEvent::Progress(phase_protocol::ProgressUpdate {
+                kind: "first_token".to_string(),
+                fraction: None,
+                message: None,
+            })
+        };
+        Box::pin(futures::stream::iter([progress(), progress()]))
+    };
+
+    let mut stream = stream_holding_generation(events(), Some(alone.handle.begin_generation(cid)));
+    assert_eq!(alone.handle.generations_in_flight(cid), 1);
+    assert!(futures::StreamExt::next(&mut stream).await.is_some());
+    assert_eq!(alone.handle.generations_in_flight(cid), 1, "mid-stream");
+    while futures::StreamExt::next(&mut stream).await.is_some() {}
+    assert_eq!(alone.handle.generations_in_flight(cid), 0, "finished");
+
+    let stream = stream_holding_generation(events(), Some(alone.handle.begin_generation(cid)));
+    assert_eq!(alone.handle.generations_in_flight(cid), 1);
+    drop(stream);
+    assert_eq!(alone.handle.generations_in_flight(cid), 0, "dropped");
 }

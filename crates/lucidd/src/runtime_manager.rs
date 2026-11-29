@@ -114,6 +114,11 @@ pub struct HardwareCapability {
     pub gpu_backend: String,
     pub gpu_name: Option<String>,
     pub gpu_vram_bytes: Option<u64>,
+    /// GPU devices llama.cpp would see: `1` on Apple Silicon, the NVIDIA
+    /// device count on Linux, `0` without a GPU. Slice planning needs
+    /// exactly one per participant.
+    #[serde(default)]
+    pub gpu_count: u32,
     pub recommended_max_model_bytes: u64,
     pub summary: String,
 }
@@ -710,7 +715,7 @@ fn probe_hardware_blocking() -> HardwareCapability {
     let total_memory_bytes = sys.total_memory();
     let available_memory_bytes = sys.available_memory();
 
-    let (gpu_backend, gpu_name, gpu_vram_bytes) = detect_gpu_blocking(&os, &arch);
+    let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count) = detect_gpu_blocking(&os, &arch);
 
     let recommended_max_model_bytes = match gpu_backend.as_str() {
         "metal" => (total_memory_bytes as f64 * 0.65) as u64,
@@ -746,6 +751,7 @@ fn probe_hardware_blocking() -> HardwareCapability {
         gpu_backend,
         gpu_name,
         gpu_vram_bytes,
+        gpu_count,
         recommended_max_model_bytes,
         summary,
     }
@@ -761,12 +767,14 @@ fn fallback_hardware() -> HardwareCapability {
         gpu_backend: "cpu".to_string(),
         gpu_name: None,
         gpu_vram_bytes: None,
+        gpu_count: 0,
         recommended_max_model_bytes: 0,
         summary: "Unknown hardware".to_string(),
     }
 }
 
-fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<u64>) {
+/// `(backend, first GPU name, its VRAM, GPU device count)`.
+fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<u64>, u32) {
     if os == "macos" && arch == "aarch64" {
         let chip = std::process::Command::new("/usr/sbin/sysctl")
             .env_clear()
@@ -777,7 +785,7 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
-        return ("metal".to_string(), chip, None);
+        return ("metal".to_string(), chip, None, 1);
     }
 
     if os == "linux" {
@@ -796,6 +804,8 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
+                    let devices = line.lines().filter(|row| !row.trim().is_empty()).count();
+                    let devices = u32::try_from(devices).unwrap_or(u32::MAX);
                     if let Some(first) = line.lines().next() {
                         let mut parts = first.split(',').map(str::trim);
                         let name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -809,14 +819,14 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
                             // `libcublas.so.12`); otherwise use Vulkan GPU
                             // acceleration (zero CUDA toolkit required) so
                             // `llama-server` never silently falls back to CPU.
-                            let backend = if has_linux_cuda12_runtime() {
-                                "cuda"
+                            let (backend, devices) = if has_linux_cuda12_runtime() {
+                                ("cuda", devices)
                             } else if has_linux_vulkan_runtime() {
-                                "vulkan"
+                                ("vulkan", devices)
                             } else {
-                                "cpu"
+                                ("cpu", 0)
                             };
-                            return (backend.to_string(), name, vram);
+                            return (backend.to_string(), name, vram, devices);
                         }
                     }
                 }
@@ -824,7 +834,7 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
         }
     }
 
-    ("cpu".to_string(), None, None)
+    ("cpu".to_string(), None, None, 0)
 }
 
 /// Locate a directory on Linux containing the CUDA 12 shared runtime libraries

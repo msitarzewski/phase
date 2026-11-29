@@ -1303,6 +1303,11 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     // ggml also searches the working directory for backend plugins; keep it
     // the verified binary directory rather than wherever lucidd started.
     cmd.current_dir(directory);
+    // One GPU per participant (Wave 4 slice quorums): the server exposes
+    // every device it sees, and this helper's capacity offer reports that
+    // count (`HelperCapacity::devices`). Coordinators only slice onto
+    // single-GPU helpers, because a sliced plan gives each RPC endpoint
+    // exactly one `--tensor-split` weight; more devices would shift layers.
     cmd.arg("-H").arg("127.0.0.1");
     cmd.arg("-p").arg(port.to_string());
     cmd.arg("-c");
@@ -3047,6 +3052,7 @@ mod capacity_offer_tests {
         HelperCapacity {
             backend: "metal".to_string(),
             safe_working_set_bytes: 21 << 30,
+            devices: 1,
         }
     }
 

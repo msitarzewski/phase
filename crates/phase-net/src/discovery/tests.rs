@@ -2464,13 +2464,47 @@ async fn capacity_offers_are_rate_limited_per_peer() {
             .request_capacity_offer(server_peer, b"second".to_vec())
             .await
             .unwrap(),
-        CapacityOfferReply::Refused("capacity offer requested too often".to_string())
+        CapacityOfferReply::Refused(CAPACITY_OFFER_RATE_LIMITED_REASON.to_string())
     );
     assert_eq!(
         seen.lock().unwrap().len(),
         1,
         "a rate-limited request never reaches the responder"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_malformed_capacity_offer_frame_costs_the_same_rate_budget() {
+    use futures::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let (handler, seen) =
+        recording_capacity_offer_handler(|_| CapacityOfferReply::Offer(b"ok".to_vec()));
+    server.set_capacity_offer_handler(Some(handler)).unwrap();
+    let server_peer = *server.local_peer_id();
+
+    // A frame that never decodes, sent on a raw stream.
+    let mut control = requester.job_relay_stream_control.clone();
+    let mut raw = control
+        .open_stream(server_peer, StreamProtocol::new(CAPACITY_OFFER_PROTOCOL))
+        .await
+        .unwrap();
+    raw.write_all(&[0xff; 16]).await.unwrap();
+    raw.flush().await.unwrap();
+    // The server gives up on it and closes the stream.
+    let mut sink = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), raw.read_to_end(&mut sink)).await;
+
+    assert_eq!(
+        requester
+            .request_capacity_offer(server_peer, b"valid".to_vec())
+            .await
+            .unwrap(),
+        CapacityOfferReply::Refused(CAPACITY_OFFER_RATE_LIMITED_REASON.to_string()),
+        "the malformed frame already used this interval's budget"
+    );
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[test]

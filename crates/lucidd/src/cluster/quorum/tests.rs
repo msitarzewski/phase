@@ -412,7 +412,7 @@ async fn a_ready_model_is_not_repacked_mid_session_but_is_when_idle_or_on_rebala
         panic!("ready");
     };
     assert_eq!(still.fingerprint(), back.fingerprint());
-    cluster.engine.poll_once(true, true).await;
+    cluster.engine.poll_everyone(true).await;
     let SpawnPlan::Ready(rebalanced) = cluster.handle.spawn_plan(CID) else {
         panic!("ready");
     };
@@ -511,4 +511,284 @@ async fn rebalance_returns_once_its_own_repack_has_run() {
     let state = handle.lock();
     assert_eq!(state.rebalance_completed, state.rebalance_requested);
     assert_eq!(state.rebalance_completed, 1);
+}
+
+fn ready_plan_of(cluster: &Cluster) -> ActiveSlicePlan {
+    match cluster.handle.spawn_plan(CID) {
+        SpawnPlan::Ready(plan) => plan,
+        other => panic!("expected a ready plan, got {other:?}"),
+    }
+}
+
+fn slices_held(plan: &ActiveSlicePlan, peer: &PeerId) -> u32 {
+    let peer = peer.to_string();
+    plan.plan
+        .assignments
+        .iter()
+        .find(|device| device.peer_id.as_deref() == Some(peer.as_str()))
+        .map_or(0, |device| device.slices)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_offer_never_sustains_a_ready_plan() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    ready_plan_of(&cluster);
+
+    // The helpers go quiet. Long before three missed polls, their offers
+    // expire: the plan stops being handed out at once, before any replan.
+    for helper in &cluster.helpers {
+        cluster.transport.set(*helper, Behavior::Fail);
+    }
+    cluster.skew_wall_clock(Duration::from_millis(
+        crate::cluster::offer::CAPACITY_OFFER_TTL_MS + 1_000,
+    ));
+    let SpawnPlan::NotReady(reason) = cluster.handle.spawn_plan(CID) else {
+        panic!("an expired offer cannot back a ready plan");
+    };
+    assert!(reason.starts_with(QUORUM_REFUSAL_PREFIX), "{reason}");
+    assert!(cluster.handle.snapshot()[0]
+        .helpers
+        .iter()
+        .all(|helper| helper.status == HelperStatus::Stale));
+
+    // One missed poll later the model is waiting (not still "ready").
+    cluster.poll().await;
+    assert_eq!(
+        cluster.handle.snapshot()[0].state,
+        PublicQuorumState::Waiting
+    );
+    assert!(cluster.handle.hides(CID));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_helper_whose_budget_shrinks_below_its_share_is_replanned() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    let first = ready_plan_of(&cluster);
+    let (busy, other) = if slices_held(&first, &cluster.helpers[0]) == 4 {
+        (cluster.helpers[0], cluster.helpers[1])
+    } else {
+        (cluster.helpers[1], cluster.helpers[0])
+    };
+    assert_eq!(slices_held(&first, &busy), 4);
+    cluster.handle.report_used(CID);
+
+    // Still counted, still offering, but no longer enough for its 4 slices:
+    // replanned at once (not left to run out of memory).
+    cluster.transport.set(
+        busy,
+        Behavior::Offer {
+            slices: 2,
+            serving: true,
+        },
+    );
+    cluster.poll().await;
+    let second = ready_plan_of(&cluster);
+    assert_ne!(second.fingerprint(), first.fingerprint());
+    assert_eq!(slices_held(&second, &busy), 2);
+    assert_eq!(slices_held(&second, &other), 4);
+
+    // Shrinking further leaves too few slices: the model waits.
+    cluster.transport.set(
+        busy,
+        Behavior::Offer {
+            slices: 1,
+            serving: true,
+        },
+    );
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.spawn_plan(CID),
+        SpawnPlan::NotReady(_)
+    ));
+    assert_eq!(
+        cluster.handle.snapshot()[0].state,
+        PublicQuorumState::Waiting
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_generation_is_never_repacked_as_idle() {
+    let cluster = cluster(CID, 3, &[3, 3, 16]);
+    let big = cluster.helpers[2];
+    cluster.transport.set(big, Behavior::Fail);
+    cluster.poll().await;
+    cluster.poll().await;
+    let first = ready_plan_of(&cluster);
+    assert_eq!(first.helpers.len(), 2);
+
+    // A generation starts and streams for longer than the idle window
+    // while a helper that would allow a smaller plan joins.
+    let generation = cluster.handle.begin_generation(CID);
+    assert_eq!(cluster.handle.generations_in_flight(CID), 1);
+    cluster.transport.set(
+        big,
+        Behavior::Offer {
+            slices: 16,
+            serving: true,
+        },
+    );
+    cluster.poll().await;
+    cluster.poll().await;
+    tokio::time::advance(IDLE_REPACK_AFTER * 2).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), first.fingerprint());
+
+    // Once it ends, the idle window starts over from its end.
+    drop(generation);
+    assert_eq!(cluster.handle.generations_in_flight(CID), 0);
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), first.fingerprint());
+    tokio::time::advance(IDLE_REPACK_AFTER + Duration::from_secs(1)).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).helpers, [big]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_load_with_nobody_to_blame_backs_the_plan_off_briefly() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    let plan = ready_plan_of(&cluster);
+
+    cluster
+        .handle
+        .report_load_failed(CID, plan.fingerprint(), &[]);
+    let SpawnPlan::NotReady(reason) = cluster.handle.spawn_plan(CID) else {
+        panic!("the plan backs off");
+    };
+    assert!(reason.contains("retrying shortly"), "{reason}");
+    // No helper is sidelined for it.
+    assert!(cluster.handle.snapshot()[0]
+        .helpers
+        .iter()
+        .all(|helper| helper.status == HelperStatus::Online));
+
+    tokio::time::advance(LOAD_RETRY_BACKOFF + Duration::from_secs(1)).await;
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), plan.fingerprint());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_single_gpu_participants_take_part_in_a_sliced_plan() {
+    // A multi-GPU helper and a CPU-only helper are not sliced onto, even
+    // with plenty of memory: their RPC servers would not line up with one
+    // tensor-split weight each.
+    let cluster = cluster(CID, 3, &[8, 8, 4]);
+    cluster.transport.set(
+        cluster.helpers[0],
+        Behavior::Hardware {
+            slices: 8,
+            backend: "cuda",
+            devices: 2,
+        },
+    );
+    cluster.transport.set(
+        cluster.helpers[1],
+        Behavior::Hardware {
+            slices: 8,
+            backend: "cpu",
+            devices: 1,
+        },
+    );
+    cluster.poll().await;
+    cluster.poll().await;
+    let view = &cluster.handle.snapshot()[0];
+    assert_eq!(view.helpers[0].status, HelperStatus::Refused);
+    assert_eq!(view.helpers[1].status, HelperStatus::Refused);
+    assert_eq!(view.helpers[2].status, HelperStatus::Online);
+    assert_eq!(view.state, PublicQuorumState::Waiting);
+    assert_eq!(view.online_slices, 3 + 4);
+
+    // A coordinator without exactly one GPU never slices (blocked, with
+    // the reason), but still serves what fits on it alone.
+    for (backend, devices) in [("cuda", 2), ("cpu", 0)] {
+        let coordinator = cluster_on(CID, 3, &[8], backend, devices);
+        coordinator.poll().await;
+        coordinator.poll().await;
+        let view = &coordinator.handle.snapshot()[0];
+        assert_eq!(view.state, PublicQuorumState::Blocked, "{backend}");
+        assert!(
+            view.reason.as_deref().unwrap().contains("exactly one GPU"),
+            "{view:?}"
+        );
+        let alone = cluster_on(CID, 64, &[8], backend, devices);
+        alone.poll().await;
+        let SpawnPlan::Ready(plan) = alone.handle.spawn_plan(CID) else {
+            panic!("{backend}: a model that fits locally is served");
+        };
+        assert!(!plan.uses_helpers());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limited_answers_change_nothing_and_rebalance_skips_recent_helpers() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    let plan = ready_plan_of(&cluster);
+
+    // "Too soon" is not a refusal: the helper keeps counting.
+    cluster
+        .transport
+        .set(cluster.helpers[0], Behavior::RateLimited);
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), plan.fingerprint());
+    assert_eq!(
+        cluster.handle.snapshot()[0].helpers[0].status,
+        HelperStatus::Online
+    );
+
+    // A rebalance right after a poll does not re-ask those helpers.
+    let asked = cluster.transport.requests.lock().unwrap().len();
+    cluster.engine.poll_once(true, true).await;
+    assert_eq!(cluster.transport.requests.lock().unwrap().len(), asked);
+    tokio::time::advance(phase_net::CAPACITY_OFFER_MIN_INTERVAL).await;
+    cluster.engine.poll_once(true, true).await;
+    assert_eq!(
+        cluster.transport.requests.lock().unwrap().len(),
+        asked + cluster.helpers.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn views_and_telemetry_take_every_count_from_one_plan() {
+    let cluster = cluster(CID, 3, &[4, 4]);
+    cluster.poll().await;
+    // Waiting: the counts are the candidate's.
+    let view = &cluster.handle.snapshot()[0];
+    assert_eq!(
+        view.local_slices + view.helpers.iter().map(|h| h.slices).sum::<u32>(),
+        view.online_slices
+    );
+
+    cluster.poll().await;
+    let plan = ready_plan_of(&cluster);
+    cluster.handle.report_used(CID);
+    // This device grows; the model in use keeps its plan, and the counts
+    // shown stay that plan's (never this device's new capacity mixed with
+    // the old plan's helper shares).
+    cluster.set_local_slices(6);
+    cluster.poll().await;
+    assert_eq!(ready_plan_of(&cluster).fingerprint(), plan.fingerprint());
+    let view = &cluster.handle.snapshot()[0];
+    assert_eq!(view.local_slices, plan.plan.local_slices);
+    assert_eq!(
+        view.local_slices + view.helpers.iter().map(|h| h.slices).sum::<u32>(),
+        view.required_slices
+    );
+    let telemetry = cluster.handle.telemetry(&[]).unwrap();
+    assert_eq!(telemetry.local_slices, plan.plan.local_slices);
+    assert_eq!(
+        telemetry.local_slices
+            + telemetry
+                .helper_slices
+                .iter()
+                .map(|(_, slices)| slices)
+                .sum::<u32>(),
+        telemetry.required
+    );
 }

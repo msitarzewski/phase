@@ -94,7 +94,7 @@ use phase_protocol::{
 };
 use phase_receipt::ReceiptBuilder;
 
-use crate::cluster::quorum::{QuorumHandle, SpawnPlan};
+use crate::cluster::quorum::{GenerationGuard, QuorumHandle, SpawnPlan, QUORUM_REFUSAL_PREFIX};
 use crate::router::tools::ToolCallPolicy;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -412,6 +412,25 @@ fn unattached_rpc_peers(proxies: Option<&rpc_peers::RpcPeerProxySet>) -> Vec<Str
         .unwrap_or_default()
 }
 
+/// `X-Lucid-Local-Only` holds against the instance that would serve: one
+/// whose layers run on RPC helpers is refused.
+fn require_local_instance(model: &LoadedModel, local_only: bool) -> Result<(), WorkerError> {
+    if local_only && model.residency.rpc_layer_offload {
+        return Err(local_only_offload_refused(&model.residency.model_id));
+    }
+    Ok(())
+}
+
+fn local_only_offload_refused(model_id: &str) -> WorkerError {
+    WorkerError::Other(crate::router::local_only_offload_refusal(model_id))
+}
+
+fn slice_plan_changed_while_loading() -> WorkerError {
+    WorkerError::Other(format!(
+        "{QUORUM_REFUSAL_PREFIX}: this model's slice plan changed while it was loading"
+    ))
+}
+
 /// Caller-facing refusal for a load whose peer devices did not all attach.
 /// Peer ids go to the log only: the caller may be a remote requester, and
 /// circle membership is not theirs to learn.
@@ -605,6 +624,9 @@ struct LoadedModel {
     /// Fingerprint of the slice plan this instance was spawned with, when
     /// slice planning manages it.
     plan_fingerprint: Option<[u8; 32]>,
+    /// Unique per spawned instance, so retiring one never removes a newer
+    /// replacement stored under the same key.
+    instance: u64,
 }
 
 /// Clears a model's "loading" quorum state however the load ends.
@@ -624,7 +646,7 @@ impl Drop for QuorumLoadReport {
 /// (a helper dropped, the model is repacked, or its quorum is lost), so the
 /// next request reloads with the current plan or is refused.
 fn retire_stale_slice_plans(inner: &Inner, quorum: &QuorumHandle) {
-    let stale: Vec<String> = inner
+    let stale: Vec<(String, u64)> = inner
         .loaded_models
         .iter()
         .filter(|entry| {
@@ -636,14 +658,46 @@ fn retire_stale_slice_plans(inner: &Inner, quorum: &QuorumHandle) {
                         SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => None,
                     }
         })
-        .map(|entry| entry.key().clone())
+        .map(|entry| (entry.key().clone(), entry.value().instance))
         .collect();
-    for key in stale {
-        if let Some((_, model)) = inner.loaded_models.remove(&key) {
-            tracing::info!(model = %key, "retiring a model whose slice plan changed");
-            model.shutdown();
+    for (key, instance) in stale {
+        if retire_instance(inner, &key, instance) {
+            tracing::info!(model = %key, "retired a model whose slice plan changed");
         }
     }
+}
+
+/// Remove and shut down the instance `instance` stored under `key`, if that
+/// exact instance is still there (a newer replacement is left alone). Its
+/// teardown is awaited by the next load before that spawns.
+fn retire_instance(inner: &Inner, key: &str, instance: u64) -> bool {
+    let Some((_, model)) = inner
+        .loaded_models
+        .remove_if(key, |_, model| model.instance == instance)
+    else {
+        return false;
+    };
+    model.shutdown();
+    inner
+        .retiring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(model);
+    true
+}
+
+/// Holds `guard` until `stream` finishes or is dropped.
+fn stream_holding_generation(stream: JobStream, guard: Option<GenerationGuard>) -> JobStream {
+    let Some(guard) = guard else {
+        return stream;
+    };
+    Box::pin(async_stream::stream! {
+        let _guard = guard;
+        let mut stream = stream;
+        while let Some(event) = futures::StreamExt::next(&mut stream).await {
+            yield event;
+        }
+    })
 }
 
 /// Residency record of one loaded `llama-server` instance: fixed facts about
@@ -788,6 +842,11 @@ struct Inner {
     /// allocate + "is the range full?" is one atomic decision and
     /// `PortGuard::drop` can release without a runtime.
     ports_in_use: Arc<std::sync::Mutex<std::collections::HashSet<u16>>>,
+    /// Instances retired because their slice plan changed, until a load
+    /// has seen their children stop (so a reload never overlaps them).
+    retiring: std::sync::Mutex<Vec<Arc<LoadedModel>>>,
+    /// Source of [`LoadedModel::instance`].
+    next_instance: std::sync::atomic::AtomicU64,
 }
 
 fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
@@ -853,6 +912,8 @@ impl LlamaCppWorker {
                 client,
                 load_gate: Mutex::new(()),
                 ports_in_use: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                retiring: std::sync::Mutex::new(Vec::new()),
+                next_instance: std::sync::atomic::AtomicU64::new(1),
             }),
         }
     }
@@ -974,6 +1035,7 @@ impl LlamaCppWorker {
         &self,
         model_id: &str,
         embeddings: bool,
+        local_only: bool,
     ) -> Result<Arc<LoadedModel>, WorkerError> {
         // The DashMap key distinguishes chat vs embedding instances; the
         // path resolved below strips the suffix back off.
@@ -982,8 +1044,9 @@ impl LlamaCppWorker {
         } else {
             model_id.to_string()
         };
-        // Slice planning manages generation loads; embedding instances are
-        // always local.
+        // Slice planning manages generation loads; embedding instances then
+        // run on this device alone.
+        let managed = self.inner.config.cluster_quorum.is_some();
         let spawn_plan = match (&self.inner.config.cluster_quorum, embeddings) {
             (Some(quorum), false) => {
                 quorum.report_used(model_id);
@@ -997,12 +1060,28 @@ impl LlamaCppWorker {
             SpawnPlan::NotReady(reason) => {
                 // An instance of a plan that is no longer ready must not
                 // keep serving.
-                if let Some((_, stale)) = self.inner.loaded_models.remove(&load_key) {
-                    stale.shutdown();
+                let stale = self
+                    .inner
+                    .loaded_models
+                    .get(&load_key)
+                    .map(|existing| existing.instance);
+                if let Some(instance) = stale {
+                    retire_instance(&self.inner, &load_key, instance);
                 }
                 return Err(WorkerError::Other(reason.clone()));
             }
         };
+        // X-Lucid-Local-Only: never load a plan (or a configured offload)
+        // that ships activations to helpers; the instance is checked again
+        // by the caller.
+        let offloads = match &spawn_plan {
+            SpawnPlan::Ready(plan) => plan.uses_helpers(),
+            SpawnPlan::Unmanaged => !managed && self.uses_rpc_layer_offload(),
+            SpawnPlan::NotReady(_) => false,
+        };
+        if local_only && offloads {
+            return Err(local_only_offload_refused(model_id));
+        }
 
         // Fast path: warm hits avoid serializing behind an unrelated cold
         // model load (which can hold `load_gate` for up to `model_load_timeout`).
@@ -1033,7 +1112,9 @@ impl LlamaCppWorker {
             // slice plan that is no longer active. Make sure its child is
             // killed and reaped and its port is back in the pool before the
             // replacement allocates one.
-            self.inner.loaded_models.remove(&load_key);
+            self.inner
+                .loaded_models
+                .remove_if(&load_key, |_, model| model.instance == stale.instance);
             stale.shutdown();
             if !stale.wait_stopped(SUPERVISOR_STOP_TIMEOUT).await {
                 tracing::warn!(
@@ -1042,6 +1123,9 @@ impl LlamaCppWorker {
                 );
             }
         }
+        // Instances retired for a changed slice plan still hold device (and
+        // helper) memory until their children stop: never overlap them.
+        self.await_retired_teardown().await;
 
         // SEC-04: confine the resolved path to `model_dir`. Any traversal
         // / absolute / leading-dash / nul id is rejected here, before the
@@ -1078,6 +1162,13 @@ impl LlamaCppWorker {
         let mut spawn_config = self.inner.config.clone();
         let mut load_report = None;
         let rpc_peer_proxies = match &spawn_plan {
+            // Under slice planning, anything not loaded from a plan (the
+            // embedding instances) stays on this device.
+            SpawnPlan::Unmanaged if managed => {
+                spawn_config.rpc_servers.clear();
+                spawn_config.tensor_split = None;
+                None
+            }
             SpawnPlan::Ready(plan) => {
                 spawn_config.tensor_split = plan.launch_tensor_split();
                 spawn_config.rpc_servers.clear();
@@ -1128,17 +1219,24 @@ impl LlamaCppWorker {
         if let Some(proxies) = &rpc_peer_proxies {
             rpc_endpoints.extend(proxies.rpc_endpoints());
         }
-        // Reports which helpers failed to attach so the quorum excludes them.
+        // Tells the quorum which helpers' own tunnels failed (only those are
+        // excluded); with nobody to blame the plan backs off briefly instead.
         let report_attach_failure = |proxies: Option<&rpc_peers::RpcPeerProxySet>| {
-            if let (SpawnPlan::Ready(plan), Some(quorum), Some(proxies)) =
-                (&spawn_plan, &self.inner.config.cluster_quorum, proxies)
+            if let (SpawnPlan::Ready(plan), Some(quorum)) =
+                (&spawn_plan, &self.inner.config.cluster_quorum)
             {
-                quorum.report_load_failed(
-                    model_id,
-                    plan.fingerprint(),
-                    &proxies.unattached_peers(),
-                );
+                let failed = proxies
+                    .map(rpc_peers::RpcPeerProxySet::attach_failed_peers)
+                    .unwrap_or_default();
+                quorum.report_load_failed(model_id, plan.fingerprint(), &failed);
             }
+        };
+        let plan_still_active = || match (&spawn_plan, &self.inner.config.cluster_quorum) {
+            (SpawnPlan::Ready(plan), Some(quorum)) => matches!(
+                quorum.spawn_plan(model_id),
+                SpawnPlan::Ready(current) if current.fingerprint() == plan.fingerprint()
+            ),
+            _ => true,
         };
         // Subscribe *before* spawning so even an immediate RPC dial refusal is
         // observed by `wait_for_health` and aborts startup before llama-server
@@ -1210,6 +1308,12 @@ impl LlamaCppWorker {
             let _ = child.kill().await;
             return Err(rpc_peers_not_attached());
         }
+        // Re-validated under the load lock before anything is published: a
+        // plan replaced during a long cold load must not start serving.
+        if !plan_still_active() {
+            let _ = child.kill().await;
+            return Err(slice_plan_changed_while_loading());
+        }
 
         // Admission is committed: the replacement is spawned and healthy.
         // Only now enforce the resident-model cap (SEC-07) by evicting the
@@ -1273,17 +1377,51 @@ impl LlamaCppWorker {
             supervisor,
             residency,
             plan_fingerprint: wanted_plan,
+            instance: self
+                .inner
+                .next_instance
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         });
         drop(load_report);
         // `load_gate` makes this insert a single-flight commit. Keep the
         // replacement guard as defense in depth if the synchronization model
         // changes later.
-        if let Some(prev) = self.inner.loaded_models.insert(load_key, loaded.clone()) {
+        if let Some(prev) = self
+            .inner
+            .loaded_models
+            .insert(load_key.clone(), loaded.clone())
+        {
             if prev.port != port {
                 prev.shutdown();
             }
         }
+        // A plan change that raced the insert (the plan watcher may have
+        // looked before this instance existed) retires it right away.
+        if !plan_still_active() {
+            retire_instance(&self.inner, &load_key, loaded.instance);
+            return Err(slice_plan_changed_while_loading());
+        }
         Ok(loaded)
+    }
+
+    /// Wait (bounded per instance) for every retired instance's child to
+    /// stop, releasing its memory and port.
+    async fn await_retired_teardown(&self) {
+        let retiring = std::mem::take(
+            &mut *self
+                .inner
+                .retiring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for model in retiring {
+            if !model.wait_stopped(SUPERVISOR_STOP_TIMEOUT).await {
+                tracing::warn!(
+                    model = %model.residency.model_id,
+                    "a retired llama-server did not stop in time; loading anyway"
+                );
+            }
+        }
     }
 
     /// SEC-07: reserve a port not currently bound by a live child. Scans
@@ -1438,7 +1576,19 @@ impl Worker for LlamaCppWorker {
                 // `Final::Error` event with no chunks. Once we get past
                 // this point the only failure mode is in-stream. The chat
                 // path always loads the non-embedding flavour.
-                let model = self.ensure_loaded(&inference.model_cid, false).await?;
+                // Counted as in use until the response stream ends, so the
+                // slice quorum never repacks it mid-stream.
+                let generation = self
+                    .inner
+                    .config
+                    .cluster_quorum
+                    .as_ref()
+                    .map(|quorum| quorum.begin_generation(&inference.model_cid));
+                let local_only = crate::router::local_only_dispatch();
+                let model = self
+                    .ensure_loaded(&inference.model_cid, false, local_only)
+                    .await?;
+                require_local_instance(&model, local_only)?;
                 if !uses_tools && !inference.messages.is_empty() {
                     apply_chat_template(
                         &self.inner.client,
@@ -1484,7 +1634,7 @@ impl Worker for LlamaCppWorker {
                         NativeCompletionDecoder::default(),
                     ))
                 };
-                Ok((handle, stream))
+                Ok((handle, stream_holding_generation(stream, generation)))
             }
             JobSpec::Embedding(spec) => {
                 let embedding = spec.clone();
@@ -1495,7 +1645,11 @@ impl Worker for LlamaCppWorker {
                 // `--embeddings`, keyed apart from any chat instance of the
                 // same model (see `ensure_loaded`). Same up-front-load
                 // contract as the inference path.
-                let model = self.ensure_loaded(&embedding.model_cid, true).await?;
+                let local_only = crate::router::local_only_dispatch();
+                let model = self
+                    .ensure_loaded(&embedding.model_cid, true, local_only)
+                    .await?;
+                require_local_instance(&model, local_only)?;
 
                 let (handle, producer) = JobHandle::new(job_id);
                 let identity = self.inner.identity.clone();
