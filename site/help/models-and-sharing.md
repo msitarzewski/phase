@@ -13,6 +13,14 @@ When `lucidd probe` or LUCID Desktop inspects your machine, it performs a strict
 > [!IMPORTANT]
 > Folder validation fails closed on relative paths, `..`, symlinks, system roots (`/`, `/etc`, `/usr`, `/System`, `/Library`, `/proc`, `/sys`, `/dev`), `$HOME` root, and sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, Keychains, `.config/phase`, `.config/lucidd`).
 
+## Fast restarts without re-hashing large models
+
+Importing a 27 GB GGUF file hashes the entire file once to verify its `ModelCid`. On subsequent restarts (for example, when changing the **Context Window** or saving **Cluster** helpers), LUCID does **not** make you wait to re-hash unchanged multi-gigabyte files:
+
+- **Signed GGUF hash cache:** `lucidd` stores an Ed25519-signed local metadata cache (`<alias-replay-state>.gguf-hashes-v1.json`) keyed on each file's canonical path, size, read-only status, modification time, and—on macOS/Linux—device, inode, and `ctime` (or `creation_time` on Windows).
+- **Tamper-safe invalidation:** Any byte change, file replacement, or signature mismatch automatically invalidates the cache entry and falls back to a full SHA-256 re-hash.
+- **Immediate `/api/tags` on startup:** Installed and cached models are served immediately by `/api/tags` on startup so Open WebUI, Pi, and OpenCode never stall waiting for remote DHT lookups.
+
 ## Installing or pinning the `llama.cpp` runtime
 
 To run GGUF models locally, LUCID uses a SHA-256-pinned `llama.cpp` release (`b12651`):

@@ -1,23 +1,57 @@
 # Your first chat and joining a circle
 
-LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly enable sharing. You can chat locally on your own models, join a friend's private circle with a one-time link, or connect any Ollama-compatible app.
+LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, and OpenCode.
 
 ## Using the built-in Desktop Chat
 
-1. Open **LUCID** and complete the brief onboarding screen (you can click **Start Privately (Don't Share)** to stay consume-only).
-2. Pick any model in the left sidebar—either an **On Device** model or a model shared by an authorized circle peer—and click **Chat**.
-3. Type a message and press Send. Tokens stream live as they arrive.
+1. Open **LUCID** and complete the brief welcome screen (click **Start Privately (Don't Share)** to stay consume-only).
+2. Pick any model in the left sidebar—either an **On Device** model or a model shared by an invited circle peer—and click **Chat**.
+3. Type a message and press Enter or **Send**. Replies stream live token by token (up to `4096` output tokens per Desktop Chat turn).
 
 What the chat panel guarantees:
 
 - **Memory-only history:** Conversations live only in the window's in-memory state. Nothing is written to disk or `localStorage`, and clicking **Clear** resets the conversation immediately.
-- **Stop cancels upstream:** Clicking **Stop** cancels the in-flight request and closes the upstream HTTP stream to `lucidd` (and any remote peer stream). Stopped or interrupted replies remain visible on screen as partial output and are excluded from future prompt context.
-- **Copy:** One-click copy on any assistant reply.
-- **Local Only toggle:** Sends `X-Lucid-Local-Only: true`. `lucidd` refuses remote peer routing *and* refuses local RPC-offloaded models when Local Only is checked.
+- **Stop cancels immediately:** Clicking **Stop** cancels the in-flight request, closes the upstream HTTP stream to `lucidd` (and any remote peer stream), or immediately frees your spot if you were waiting in the Prompt Queue. Stopped replies stay visible as partial output and are excluded from future prompt context.
+- **Copy:** One-click copy on any assistant reply or the whole transcript.
+- **Local Only toggle:** Sends `X-Lucid-Local-Only: true`. `lucidd` refuses remote peer routing *and* refuses local RPC-offloaded models when **Local Only** is checked.
+
+## Sharing smoothly with the Prompt Queue
+
+When several friends or family members chat with the same GPU at the same time—or when a background coding agent is busy—LUCID does **not** drop requests or interrupt someone else's reply.
+
+- Requests line up fairly in arrival order (FIFO) while one active GPU job runs at a time, preventing double-booked `llama-server` hangs.
+- While waiting, Desktop Chat shows **`Waiting for an open slot (position N of M)`** and Activity Monitor displays the live queue badge and depth.
+- Clicking **Stop** cancels your wait immediately and moves everyone behind you forward.
+- Your own local prompts always keep reserved waiting slots so remote peers can never lock you out of your own machine.
+
+See [Operator policy and safety controls](operator-policy.md#fair-prompt-queue-and-remote-concurrency) and [HTTP API reference](http-api.md#prompt-queue-and-busy-responses) for queue caps (`16` total, `4` local-reserved, `2` per peer, `120s` wait cap, `503 + Retry-After: 5`).
+
+## Watching live traffic with Activity Monitor
+
+Click **Monitor** in the top bar of LUCID Desktop to open the floating **Activity Monitor** HUD. It lets you see where every prompt is running in real time—with **strictly metadata-only privacy**: it never captures or displays prompt text, reply text, PeerIds, or IP addresses.
+
+Toggle between two live views at the top of the monitor window:
+
+- **`Metrics` view:** Live request stream, token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), and per-helper encrypted RPC bandwidth when pooling GPUs.
+- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N`) with animated outbound/inbound connectors, live connection path badges (`direct`, `hole-punched`, `relayed`, `offline`), tensor-split slices, and round-trip stage flow.
+
+## Context window sizing and memory headroom
+
+By default, LUCID runs local `llama.cpp` models with an **`8K` context window** (`8,192` tokens)—fast and lightweight for everyday chat. For coding agents or long documents, open **Settings & Safety (⚙) → Context Window** and pick a larger preset:
+
+| Preset | Best For | Memory / Headroom Guidance |
+|---|---|---|
+| **8K (Default)** | Everyday chat & quick Q&A | Minimal KV-cache overhead; works on almost any GPU or laptop. |
+| **16K** | Medium conversations & short files | Low extra memory overhead. |
+| **32K (Coding)** | **Recommended for coding agents** (Pi, OpenCode) | Comfortable room for repo context and multi-step tool calls. |
+| **64K** | Long documents & large codebases | Moderate extra RAM/VRAM; check headroom on 16 GB GPUs. |
+| **128K (High VRAM)** / **256K (Max VRAM)** | Very long transcripts & full-book analysis | **High memory:** FP16 KV cache at `128K`–`256K` uses ~`16`–`64+ GiB` extra RAM/VRAM and may OOM smaller cluster helpers. |
+
+Changing the preset restarts the local engine automatically (and because LUCID caches signed GGUF hashes on restart, big models come back fast without re-hashing gigabytes of weights). On the CLI, pass `--llama-ctx-size <TOKENS>`.
 
 ## Reading trust badges
 
-Every reply displays three provenance badges derived directly from verified HTTP headers and terminal NDJSON evidence (the Desktop Rust backend rejects unearned badges):
+Every reply displays provenance badges derived directly from verified HTTP headers and terminal NDJSON evidence (the Desktop Rust backend rejects unearned badges):
 
 | Badge (`X-Lucid-Trust-Label`) | Meaning |
 |---|---|
@@ -46,7 +80,7 @@ Each invitation embeds a signed descriptor and an ephemeral delegation seed (whi
 
 ### On your machine (accept an invite)
 
-- **Click a link or `.lucidinvite` file:** LUCID Desktop registers the `lucid://` URL scheme and `.lucidinvite` file association—clicking either opens the **Join Invite** dialog pre-filled.
+- **Click a link or `.lucidinvite` file:** LUCID Desktop registers the `lucid://` URL scheme and `.lucidinvite` file association on macOS, Linux, and Windows—clicking either opens the **Join Invite** dialog pre-filled.
 - **Paste manually in Desktop:** Click **Join Invite** (the input field is masked like a password) and confirm.
 - **CLI:**
   ```bash
@@ -55,12 +89,14 @@ Each invitation embeds a signed descriptor and an ephemeral delegation seed (whi
 
 Behind the scenes, your node publishes a doubly signed `EnrollmentRequest` to the issuer's DHT mailbox and polls for a signed `Approval` (typically completing in 3–6 seconds). Once approved, the issuer's models appear in your sidebar and `/api/tags`.
 
-## Connecting Ollama-compatible clients
+## Connecting Open WebUI, Pi, OpenCode, and other tools
 
-Point any Ollama-compatible tool (Open WebUI, Continue, Zed, LangChain, `curl`) at LUCID's loopback HTTP address:
+Point any Ollama-compatible or OpenAI-compatible tool at LUCID's loopback HTTP address:
 
-- **Standalone `lucidd` CLI:** `http://127.0.0.1:11434`
 - **LUCID Desktop sidecar:** `http://127.0.0.1:11435` (click **Copy API Address** in the model detail pane, or click **Open WebUI ↗** after configuring its URL in Settings)
+- **Standalone `lucidd` CLI:** `http://127.0.0.1:11434`
+
+Ready-to-paste configs for **Open WebUI** (with native tool calling + Docker `host.docker.internal`), **`Pi 1.6.1`**, and **`OpenCode 2.4.2`** live in [Connect Open WebUI, Pi and OpenCode](apps-and-agents.md).
 
 Example streaming chat via `curl`:
 

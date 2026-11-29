@@ -1,7 +1,7 @@
 # LUCID Friends & Family Quickstart
 
 Start with LUCID, join a trusted friend's circle, and send your first chat in
-about a minute. You do not need an Open WebUI installation.
+about a minute. You do not need Open WebUI or any command-line setup.
 
 > **Only accept installers and invitations from people you trust.** A circle
 > invitation is a secret key to a private group. Never post one publicly.
@@ -14,16 +14,28 @@ Download the file for your computer from the
 ### macOS with Apple Silicon
 
 1. Open the `.dmg` file and drag **LUCID** into **Applications**.
-2. Open **LUCID** from Applications. This beta is not Apple-notarized yet, so
-   macOS may stop it once with a warning.
-3. If macOS asks, choose **Done** in the warning. Then open **System Settings
-   > Privacy & Security**, find the LUCID message, and choose **Open Anyway**.
-   Alternatively, Control-click **LUCID** in Applications and choose **Open**.
-4. Confirm that you want to open it. If you did not download LUCID from the
-   Releases page above, stop instead and delete the file.
+2. Open **LUCID** from Applications. Release builds are signed with an Apple
+   Developer ID certificate and Apple-notarized, so they open cleanly without
+   Gatekeeper warnings.
 
-This warning is expected during the unsigned-beta period. The release file is
-still code-signed ad hoc; it is not a substitute for future Apple notarization.
+### Windows 11 / 10 (x86_64)
+
+1. Download the signed `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from
+   [GitHub Releases](https://github.com/msitarzewski/phase/releases).
+2. Run the setup wizard—it installs for your account with **no administrator /
+   UAC prompt** and registers `lucid://` links and `.lucidinvite` files.
+3. Open **LUCID** from Start.
+
+Prefer PowerShell? This works on built-in Windows PowerShell 5.1 (including
+Windows 11 Home) as well as PowerShell 7:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 -OutFile .\install-lucid.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
+```
+
+Add `-Silent` for unattended setup or `-Tag <release-tag>` to select a specific
+release. Omit `-Desktop` to install only the standalone `lucidd.exe` CLI.
 
 ### Ubuntu
 
@@ -36,7 +48,7 @@ still code-signed ad hoc; it is not a substitute for future Apple notarization.
 
 3. Open **LUCID** from your applications list.
 
-### Other Linux
+### Other Linux (CLI)
 
 Use the verified command-line installer. It chooses the right Linux release,
 downloads `SHA256SUMS.txt`, checks the archive, and only then installs it:
@@ -49,25 +61,12 @@ bash install-lucid.sh
 
 To install a particular release, add `--tag <release-tag>`.
 
-### Windows 11 x86_64
-
-Download `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from [GitHub Releases](https://github.com/msitarzewski/phase/releases). Run the signed setup, then open **LUCID** from Start. It installs for your account without administrator access.
-
-To download, verify, and launch setup from PowerShell:
-
-```powershell
-Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 -OutFile .\install-lucid.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
-```
-
-The script checks the release SHA-256 and a valid, RFC 3161–timestamped Microsoft Azure Artifact Signing signature. Use `-ExpectedPublisher` with the exact certificate subject from a trusted source to pin that publisher explicitly. Add `-Silent` for unattended setup or `-Tag <release-tag>` to select a release. Omit `-Desktop` to install only `lucidd.exe` under your local app-data folder. In-app Desktop updates are available under **Settings & Safety → Software Updates** and pin the exact release publisher subject embedded at build time.
-
 ## 2. Join your friend's circle (about 5 seconds)
 
 1. Ask your friend to send you a private `lucid://join/...` invitation.
 2. Click or tap the invitation on the same device where LUCID is installed.
 3. When LUCID opens, review the circle request and choose **Join**.
-4. Wait for the connected message. A normal join should take about 3-6 seconds.
+4. Wait for the connected message. A normal join takes about 3–6 seconds.
 
 If your operating system does not recognize the link, open LUCID and paste it
 into **Join Invite**.
@@ -80,6 +79,39 @@ into **Join Invite**.
 3. Type a message and press Enter or choose **Send**.
 4. Leave **Local Only** on if the request must stay on your own computer. Turn
    it off only when you intentionally want the approved circle to serve it.
+
+### When several people chat at once (Prompt Queue)
+
+If your friend's GPU is already answering someone else's message, LUCID lines
+your prompt up fairly instead of dropping it. You will see **`Waiting for an
+open slot (position N of M)`** right in Chat—and clicking **Stop** cancels your
+wait and frees your spot immediately.
+
+### Watch what is happening (Activity Monitor)
+
+Click **Monitor** in the top bar anytime to open the floating **Activity
+Monitor**. Switch between **Metrics** (live throughput and queue counters) and
+**Flow** (a live map showing whether traffic is running on **This Device**, a
+**Helper**, or an invited peer—and whether the connection is **direct** or
+**relayed**). Activity Monitor never shows prompts, replies, PeerIds, or IPs.
+
+### Need more room for long chats or coding tools?
+
+Open **Settings & Safety (⚙) → Context Window**:
+
+- **8K (Default)** — fast and light for everyday chat.
+- **32K (Coding)** — recommended if you connect coding agents like **Pi** or
+  **OpenCode** (see [Connect Open WebUI, Pi and OpenCode](../site/help/apps-and-agents.md)).
+- **64K – 256K** — for very long documents on high-memory machines (128K–256K
+  uses ~16–64+ GiB extra RAM/VRAM).
+
+### Keeping LUCID up to date
+
+When a new version ships, an **Update** button appears in the top bar (or open
+**Settings & Safety (⚙) → Software Updates → Check Now**). LUCID checks
+SHA-256 and platform code signatures (Apple Developer ID + Gatekeeper on macOS;
+Authenticode + RFC 3161 + pinned release publisher on Windows) before
+installing.
 
 ## Optional: safely share a model
 

@@ -9,31 +9,31 @@ description: Run open-weight AI models on your own machines and share spare GPU 
   <img class="mark only-light" src="static/icon-light.png" alt="The LUCID icon: six dark peer nodes linked in a ring around a red four-point sparkle on a brushed aluminum plate." width="120" height="120">
   <h1>Phase &amp; LUCID</h1>
   <p class="tagline">Private AI across the machines you trust.</p>
-  <p class="lede"><strong>LUCID</strong> is a desktop app and background daemon that runs open-weight AI models on your own GPU—or securely borrows spare GPU capacity from friends you explicitly invite. It speaks the standard Ollama API on <code>127.0.0.1</code> and runs on the open <strong>Phase</strong> peer-to-peer substrate.</p>
+  <p class="lede"><strong>LUCID</strong> is a desktop app and background daemon that runs open-weight AI models on your own GPU—or securely borrows spare GPU capacity from friends you explicitly invite. It speaks both the standard <strong>Ollama API</strong> and <strong>OpenAI <code>/v1</code></strong> (with native tool calling) on <code>127.0.0.1</code> and runs on the open <strong>Phase</strong> peer-to-peer substrate.</p>
   <div class="cta">
     <a class="button primary" href="releases.html">Download LUCID</a>
     <a class="button" href="help/install.html">60-second setup</a>
-    <a class="button" href="help/http-api.html">APIs &amp; Protocols</a>
+    <a class="button" href="help/apps-and-agents.html">Open WebUI, Pi &amp; OpenCode</a>
     <a class="button" href="security.html">Security &amp; Trust</a>
   </div>
-  <p class="facts">LUCID v0.2 beta · macOS Apple Silicon (.dmg &amp; CLI) · Linux x86_64 &amp; ARM64 (.deb &amp; CLI) · Windows x86_64 (.exe &amp; CLI) · Apache-2.0 substrate / AGPL-3.0-or-later app · no accounts, no telemetry</p>
+  <p class="facts">LUCID v0.2 beta · macOS Apple Silicon (.dmg &amp; CLI) · Linux x86_64 &amp; ARM64 (.deb &amp; CLI) · Windows x86_64 (per-user .exe &amp; CLI) · Verified auto-updates · Apache-2.0 substrate / AGPL-3.0-or-later app</p>
 </header>
 
 <section class="band">
   <h2>Up and running in three steps</h2>
-  <p class="intro">Nothing is shared until you turn it on. Install the app, chat locally or paste a one-time invitation from a friend, and point any Ollama-compatible tool at localhost.</p>
+  <p class="intro">Nothing is shared until you turn it on. Install the app, chat locally or paste a one-time invitation from a friend, and plug in Open WebUI, Pi, or OpenCode.</p>
   <ol class="steps">
     <li>
-      <h3>Install</h3>
-      <p>Download the macOS <code>.dmg</code>, Ubuntu <code>.deb</code>, Linux tarball, or signed Windows Desktop <code>-setup.exe</code>. Platform installers check downloads against <code>SHA256SUMS.txt</code>. <a href="help/install.html">Install guide →</a></p>
+      <h3>Install &amp; stay updated</h3>
+      <p>Download the notarized macOS <code>.dmg</code>, Ubuntu <code>.deb</code>, Linux tarball, or per-user signed Windows <code>-setup.exe</code> (no admin prompt). Built-in <strong>Software Updates</strong> and <code>lucidd update</code> verify SHA-256 and OS signatures automatically. <a href="help/install.html">Install &amp; update guide →</a></p>
     </li>
     <li>
       <h3>Join a circle—or stay local</h3>
-      <p>Use your own local models immediately, or click a one-time <code>lucid://join/…</code> link from someone you trust. Uninvited strangers are refused by default. <a href="help/first-chat.html">First chat &amp; invites →</a></p>
+      <p>Use your own local models immediately, or click a one-time <code>lucid://join/…</code> link from someone you trust. Uninvited strangers are refused by default, and a fair Prompt Queue keeps multi-user sharing smooth. <a href="help/first-chat.html">First chat &amp; invites →</a></p>
     </li>
     <li>
-      <h3>Chat or plug in your tools</h3>
-      <p>Use the built-in streaming Desktop Chat, or point Open WebUI, Continue, Zed, or <code>curl</code> at <code>http://127.0.0.1:11434</code> (Desktop sidecar: <code>:11435</code>). <a href="help/http-api.html">HTTP API →</a></p>
+      <h3>Chat or plug in coding agents</h3>
+      <p>Use built-in streaming Desktop Chat, watch live traffic in <strong>Activity Monitor</strong>, or point Open WebUI, Pi, OpenCode, or <code>curl</code> at <code>http://127.0.0.1:11435</code> (CLI: <code>:11434</code>) with native tool calling. <a href="help/apps-and-agents.html">Connect apps &amp; agents →</a></p>
     </li>
   </ol>
 </section>
@@ -44,8 +44,18 @@ description: Run open-weight AI models on your own machines and share spare GPU 
   <div class="grid">
     <a class="card" href="help/first-chat.html">
       <span class="glyph" aria-hidden="true">💬</span>
-      <h3>Built-in Chat &amp; Ollama API</h3>
-      <p>Token-by-token streaming chat with Stop, Copy, and a <strong>Local Only</strong> toggle. History stays in memory only. Works with existing Ollama clients on <code>/api/chat</code>, <code>/api/generate</code>, <code>/api/embed</code>, <code>/api/tags</code>, <code>/api/ps</code>, and <code>/api/pull</code>.</p>
+      <h3>Built-in Chat, Queue &amp; Context</h3>
+      <p>Token-by-token streaming chat (Stop, Copy, <strong>Local Only</strong> toggle, memory-only history), a fair FIFO <strong>Prompt Queue</strong> showing live wait position when sharing, and an <strong>8K–256K Context Window</strong> selector in Settings.</p>
+    </a>
+    <a class="card" href="help/apps-and-agents.html">
+      <span class="glyph" aria-hidden="true">🧰</span>
+      <h3>Native Tool Calling &amp; Agents</h3>
+      <p>Works out of the box with <strong>Open WebUI</strong> (including Docker <code>host.docker.internal</code>), <strong>Pi 1.6.1</strong>, and <strong>OpenCode 2.4.2</strong> on Ollama <code>/api/chat</code> and OpenAI <code>/v1/chat/completions</code>—releasing tool calls only after receipt verification.</p>
+    </a>
+    <a class="card" href="help/first-chat.html#watching-live-traffic-with-activity-monitor">
+      <span class="glyph" aria-hidden="true">📡</span>
+      <h3>Activity Monitor (Metrics &amp; Flow)</h3>
+      <p>Floating live HUD with a <strong>Metrics | Flow</strong> toggle displaying a real-time topology map (<code>Local Client → LUCID Coordinator → This Device + Helpers</code>), animated path badges, and queue depth—strictly metadata-only (zero prompts, replies, or PeerIds).</p>
     </a>
     <a class="card" href="help/first-chat.html#joining-a-trusted-circle">
       <span class="glyph" aria-hidden="true">🔑</span>
@@ -55,22 +65,22 @@ description: Run open-weight AI models on your own machines and share spare GPU 
     <a class="card" href="help/operator-policy.html">
       <span class="glyph" aria-hidden="true">🛡</span>
       <h3>Share Your GPU Safely</h3>
-      <p>Sharing is strictly opt-in. A hot-reloadable <code>policy.toml</code> automatically pauses remote jobs on battery power, over your temperature ceiling, outside your hours, or above your concurrency cap—while your own prompts always run.</p>
+      <p>Sharing is strictly opt-in. A hot-reloadable <code>policy.toml</code> automatically pauses remote jobs on battery power, over your temperature ceiling, outside your hours, or above concurrency caps—while your own prompts keep reserved queue slots.</p>
     </a>
     <a class="card" href="help/models-and-sharing.html">
       <span class="glyph" aria-hidden="true">📦</span>
-      <h3>Zero-Copy Discovery &amp; P2P Pull</h3>
-      <p>Finds existing GGUF models from Ollama and LM Studio read-only. Download missing models peer-to-peer over <code>/phase/blob/1.0.0</code> with exact-offset resume, automatic provider failover, and whole-file SHA-256 verification.</p>
+      <h3>Fast Restarts &amp; P2P Model Pull</h3>
+      <p>Read-only discovery of Ollama and LM Studio GGUFs, signed hash caching so restarts never re-hash 27 GB models, and resumable <code>/phase/blob/1.0.0</code> P2P pulls with whole-file SHA-256 verification.</p>
     </a>
     <a class="card" href="help/trusted-circle-sharding.html">
       <span class="glyph" aria-hidden="true">⚡</span>
       <h3>Pool GPUs Across Machines</h3>
-      <p>Split large models across your own trusted machines over Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>. LUCID auto-manages a SHA-256-pinned loopback <code>ggml-rpc-server</code> and refuses silent local fallback if a peer drops.</p>
+      <p>Split large models across trusted machines with Desktop's visual <strong>Cluster</strong> helper picker over Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>, auto-managed SHA-256-pinned <code>ggml-rpc-server</code>, and fail-fast attach checks.</p>
     </a>
-    <a class="card" href="help/protocols.html">
+    <a class="card" href="help/cloud-relay-and-privacy.html">
       <span class="glyph" aria-hidden="true">🌐</span>
-      <h3>Open Verifiable Substrate</h3>
-      <p>Built on six Apache-2.0 Rust crates (<code>libp2p 0.57</code>, QUIC/Noise, Kademlia DHT, Circuit Relay v2, DCUtR hole punching, Ed25519 receipts) with <code>#![deny(unsafe_code)]</code>. The same substrate runs WASM via <code>plasmd</code>.</p>
+      <h3>Self-Healing Roaming &amp; Relays</h3>
+      <p>Laptops and helpers roam smoothly across Wi-Fi, VPN, and cellular with QUIC + TCP listeners, 15-second ping keepalives, self-healing relays, automatic direct-path upgrade, LAN discovery, and Apache-2.0 Phase protocols.</p>
     </a>
   </div>
 </section>
@@ -106,7 +116,7 @@ description: Run open-weight AI models on your own machines and share spare GPU 
     <li><strong>Bootstrap DNS (optional):</strong> On startup, <code>lucidd</code> queries TXT records on <code>bootstrap.phasebased.net</code> via your system resolver for PeerID-pinned relay addresses. Pass <code>--no-default-bootstrap</code> to disable it completely.</li>
     <li><strong>Encrypted libp2p peers &amp; relays:</strong> Traffic uses Noise XX (over TCP or Circuit Relay v2) or TLS 1.3 (over QUIC). Pass <code>--outbound-only</code> to disable direct listeners, mDNS, and hole punching.</li>
     <li><strong>Prompts—only when routed remotely:</strong> Requests marked <code>X-Lucid-Local-Only</code> (or the Desktop <strong>Local Only</strong> toggle) never leave your machine and refuse remote or RPC-offloaded execution. When routed to an invited peer, that serving peer sees the plaintext prompt in order to run inference.</li>
-    <li><strong>Model downloads:</strong> Only when you explicitly run <code>/api/pull</code> or click <strong>Download Locally</strong>, or when you explicitly approve downloading the SHA-256-pinned <code>llama.cpp b12651</code> runtime.</li>
+    <li><strong>Model downloads &amp; release checks:</strong> Model weights download only when you explicitly run <code>/api/pull</code> or click <strong>Download Locally</strong> (or approve downloading the SHA-256-pinned <code>llama.cpp b12651</code> runtime). LUCID Desktop checks GitHub Releases for newer versions on launch and installs only after you click <strong>Install</strong> and SHA-256 + OS signature verification passes.</li>
   </ul>
   <p><a href="security.html">Read the full Security &amp; Trust Model →</a></p>
 </section>
@@ -138,7 +148,7 @@ description: Run open-weight AI models on your own machines and share spare GPU 
   <h2>Leaving (no lock-in)</h2>
   <p class="intro">You can stop using LUCID at any time without migrating your models, prompts, or clients.</p>
   <ul class="list">
-    <li><strong>Standard Ollama API:</strong> Every client pointed at <code>127.0.0.1:11434</code> can point back to Ollama, llama.cpp, or LM Studio with a one-line URL change.</li>
+    <li><strong>Standard Ollama &amp; OpenAI APIs:</strong> Every client pointed at <code>127.0.0.1:11435</code> (or <code>:11434</code>) can point back to Ollama, llama.cpp, or LM Studio with a one-line URL change.</li>
     <li><strong>Read-only model discovery:</strong> LUCID never modifies or moves your existing Ollama or LM Studio folders; removing a folder from settings leaves your files untouched.</li>
     <li><strong>Open licenses:</strong> All six Phase substrate crates and <code>plasmd</code> are <strong>Apache-2.0</strong>; <code>lucidd</code> and LUCID Desktop are <strong>AGPL-3.0-or-later</strong>. You can audit, fork, or self-host your own relay in one command.</li>
   </ul>

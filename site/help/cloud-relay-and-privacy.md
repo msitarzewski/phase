@@ -2,6 +2,16 @@
 
 Peers behind residential NATs or cellular carriers reach each other through a lightweight **Circuit Relay v2** node (`--mode infrastructure`) and upgrade to direct connections via DCUtR hole punching whenever possible. A relay only forwards Noise-encrypted bytes and never sees plaintext prompts or responses.
 
+## Roaming reliability and private-network discovery
+
+Laptops and GPU helpers move between home Wi-Fi, office networks, VPNs, and cellular hotspots without needing manual restarts:
+
+- **Dual QUIC + TCP listeners:** Nodes listen on both QUIC v1 (UDP/TLS 1.3) and TCP (Noise XX) so fast direct links establish cleanly wherever UDP is allowed while TCP relays keep working through restrictive firewalls.
+- **Fast dead-link eviction (`15s` ping keepalives):** `phase-net` runs libp2p `ping` every `15s` (`15s` timeout) and immediately closes unresponsive sockets after sleep, Wi-Fi switches, or carrier NAT drops instead of waiting minutes for a stale TCP timeout.
+- **Self-healing relay reservations:** When a relay listener closes or its reservation address expires, background maintenance automatically re-dials the relay and re-establishes the circuit reservation.
+- **Automatic direct-path preference:** As soon as a direct or DCUtR hole-punched connection comes up to a peer, `phase-net` automatically prunes redundant relayed circuits to that peer so inference and `/phase/shard-rpc/1.0.0` tunnels never accidentally ride a slower relay.
+- **Private-network-friendly discovery:** Local mDNS and explicit LAN `--bootstrap-peer` routes keep their provenance and remain routable in Kademlia even when mixed with public bootstrap seeds—so machines on the same Wi-Fi or studio LAN discover and talk directly without hairpinning through the internet.
+
 ## One-command Linux Cloud Relay setup
 
 Any small Linux VPS with a public IPv4 address (~24 MiB RSS in practice) can serve as a private or community relay using `scripts/setup-cloud-relay.sh`:

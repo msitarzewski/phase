@@ -69,6 +69,15 @@ For every inbound peer job, `PolicyEngine` checks gates in strict order:
 
 Battery and thermal sensors refresh every 30 seconds in a background poller on macOS and Linux (desktops without batteries or Windows hosts without sensor readings report `None` and do not false-pause).
 
+## Fair Prompt Queue and remote concurrency
+
+All local HTTP prompts and remote peer jobs share one fair FIFO **`SlotQueue`** on the local worker so requests never double-book `llama-server` or interrupt an in-flight reply:
+
+- **One active GPU slot by default:** Additional callers wait cleanly in arrival order rather than failing immediately or triggering hang kills.
+- **Bounded waiting line:** Maximum `16` waiters total, `2` per remote peer, and `4` reserved for your own local HTTP callers (remote waiters together can hold at most `12` slots, so friends can never fill the queue ahead of you).
+- **Live policy enforcement:** `max_concurrent_remote_jobs` is re-read on every admission and every wakeup. Setting it to `0` immediately stops admitting remote peers while keeping local prompts running. Queued remote jobs also re-check manifest expiry, submitter authorization, and pause policy on every heartbeat and again right before dispatch.
+- **Bounded wait & instant cancel:** Waiters give up after `120s` (clamped to the job's manifest expiry) and return `503 Service Unavailable` + `Retry-After: 5` when full. Cancelling a prompt (e.g., clicking **Stop** in Desktop Chat) drops the RAII queue ticket and advances the line immediately.
+
 ## `node.toml` reference
 
 `node.toml` (schema `1`) records explicit operator opt-ins managed via Desktop or `/api/lucid/*` control calls:
@@ -85,9 +94,11 @@ Battery and thermal sensors refresh every 30 seconds in a background poller on m
 | `llama_server_sha256` | `null` | 64-hex SHA-256 verified on every daemon startup. |
 | `serve_model_content` | `false` | Opt-in to upload verified model blobs over `/phase/blob/1.0.0`. |
 | `cluster_enabled` | `false` | Live gate for Tier-1 Trusted-Circle `/phase/shard-rpc/1.0.0` and `/phase/shard-stage/1.0.0`. |
+| `cluster_rpc_peers` | `[]` | Ordered list of enrolled `PeerId`s saved as Tier-1 GPU helpers (used when CLI `--llama-rpc-peers` is unset). |
+| `cluster_tensor_split` | `null` | Optional RPC-first comma-separated split ratios paired with `cluster_rpc_peers` (e.g., `"10,10,80"`). |
 | `bootstrap_peers` | `[]` | Optional custom bootstrap multiaddrs (max 8). |
 
 ## Updating settings live
 
-- **Desktop app:** Open **Settings & Safety** to toggle Manual Pause, Auto-pause on battery, Open WebUI URL, or remove model folders; open **Trusted-Circle Cluster** to toggle `cluster_enabled`.
-- **HTTP Control API:** `POST /api/lucid/settings` updates `manual_pause`, `auto_pause_on_battery`, `thermal_limit_c` (clamped `40..=105`), `serve_model_content`, and `cluster_enabled` atomically at runtime without restarting `lucidd`. See [HTTP API reference](http-api.md#post-apilucidsettings).
+- **Desktop app:** Open **Settings & Safety (⚙)** to toggle Manual Pause, Auto-pause on battery, select the **Context Window** (`8K`–`256K`, automatically restarting the local engine), check **Software Updates**, set your Open WebUI URL, or manage model folders; open **Cluster** to toggle `cluster_enabled` or pick saved GPU helpers.
+- **HTTP Control API:** `POST /api/lucid/settings` updates `manual_pause`, `auto_pause_on_battery`, `thermal_limit_c` (clamped `40..=105`), `serve_model_content`, `cluster_enabled`, `cluster_rpc_peers`, and `cluster_tensor_split` atomically at runtime. See [HTTP API reference](http-api.md#post-apilucidsettings).

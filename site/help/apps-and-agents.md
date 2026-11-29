@@ -1,0 +1,125 @@
+# Connect Open WebUI, Pi and OpenCode
+
+LUCID speaks both the **Ollama API** (`/api/*`) and the **OpenAI Chat Completions API** (`/v1/chat/completions`, `/v1/models`) on your machine, with full native **tool calling** across local GPUs and invited peers. Pick your favorite chat interface or terminal coding agent below—everything stays private on `127.0.0.1`.
+
+> [!TIP]
+> **Which port should I use?**
+> - **LUCID Desktop app:** `http://127.0.0.1:11435` (click **Copy API Address** in the model pane to verify the active port)
+> - **Standalone `lucidd` CLI:** `http://127.0.0.1:11434`
+
+## 1. Set your context window for coding agents
+
+Before wiring up a coding agent, open **LUCID Desktop → Settings & Safety (⚙) → Context Window** and switch from **8K (Default)** to **32K (Coding)**. LUCID restarts its local engine automatically so system prompts, file reads, and multi-step tool histories fit comfortably without truncation.
+
+If you run `lucidd` from the command line, pass `--llama-ctx-size 32768`. See [Context window sizing and memory headroom](first-chat.md#context-window-sizing-and-memory-headroom) for `64K`–`256K` RAM/VRAM guidance.
+
+## 2. Open WebUI (native tool calling out of the box)
+
+Open WebUI works directly with LUCID using **native tool calling**—you do **not** need to switch Open WebUI to Legacy tool mode.
+
+1. Open Open WebUI → **Admin Panel → Settings → Connections → Ollama API**.
+2. Set the Ollama base URL:
+   - **Open WebUI installed natively:** `http://127.0.0.1:11435` (or `:11434` for CLI `lucidd`).
+   - **Open WebUI running in Docker:** `http://host.docker.internal:11435` (or `:11434` for CLI `lucidd`). LUCID allows `Host: host.docker.internal` on the Ollama and OpenAI APIs while keeping the private `/api/lucid/*` control API strictly loopback-only.
+3. Click **Verify Connection**. Your local and invited circle models appear immediately (served from LUCID's startup cache without blocking).
+4. Optional: paste your Open WebUI URL into **LUCID Desktop → Settings & Safety → Chat App URL (Open WebUI)** so you can launch it in one click from the model pane.
+
+Open WebUI `v0.12.3+` features—including native `tools` / `tool_choice`, `think` flags, conversation history `thinking` fields, and `presence_penalty` / `frequency_penalty`—are handled cleanly on both `/api/chat` and `/v1/chat/completions`.
+
+## 3. Pi (`1.6.1+`)
+
+Point **Pi** at LUCID's OpenAI-compatible `/v1` endpoint in `~/.pi/agent/models.json`. Replace `your-model-name` with any model shown in LUCID Desktop or `curl -s http://127.0.0.1:11435/v1/models`:
+
+```json
+{
+  "providers": {
+    "lucid": {
+      "baseUrl": "http://127.0.0.1:11435/v1",
+      "api": "openai-completions",
+      "apiKey": "lucid",
+      "models": [
+        {
+          "id": "your-model-name",
+          "name": "Your Model (LUCID)",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 32768,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}
+```
+
+Then select the model in Pi with `/model`. No extra compatibility hacks are needed: LUCID accepts Pi `1.6.1`'s default `"developer"` system role, `"stream_options": {"include_usage": true}`, `"store": false`, `"max_completion_tokens"`, and returns real `llama.cpp` prompt and completion token counts. (If you run standalone CLI `lucidd`, change `:11435` to `:11434`.)
+
+## 4. OpenCode (`2.4.2+`)
+
+OpenCode can connect to LUCID through `~/.config/opencode/opencode.json` and automatically discovers models and tool support via Ollama's `/api/tags` and `/api/show` endpoints.
+
+### Configure `~/.config/opencode/opencode.json`
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "lucid": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "LUCID",
+      "options": {
+        "baseURL": "http://127.0.0.1:11435/v1",
+        "apiKey": "lucid"
+      },
+      "models": {
+        "your-model-name": {
+          "name": "Your Model (LUCID)",
+          "tools": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Automatic Ollama discovery (`/api/tags` and `/api/show`)
+
+If you use OpenCode's native Ollama discovery (`OLLAMA_HOST=http://127.0.0.1:11435`, or `:11434` for standalone `lucidd`), LUCID serves:
+
+- `GET /api/tags` with the integer `size` and `details.parameter_size` fields required by Ollama clients.
+- `POST /api/show` listing `"tools"` in `capabilities` for every `llama.cpp` model so agents enable native tool calling automatically.
+
+Verify both endpoints in a terminal anytime:
+
+```bash
+curl -s http://127.0.0.1:11435/api/tags
+curl -s http://127.0.0.1:11435/api/show -H "Content-Type: application/json" -d '{"model":"your-model-name"}'
+```
+
+## Technical details: how tool calling works under the hood
+
+Both HTTP surfaces—Ollama `POST /api/chat` and OpenAI `POST /v1/chat/completions`—route through the exact same signed-manifest, fair-queue, and Ed25519 receipt-verification pipeline.
+
+### Wire format differences
+
+| Surface | Streaming default | Tool `arguments` format | Tool finish marker | Token usage |
+|---|---|---|---|---|
+| **Ollama `POST /api/chat`** | `stream: true` (NDJSON) | JSON object (`{"city":"Austin"}`) | `done_reason: "stop"` | `prompt_eval_count` & `eval_count` from `llama.cpp` |
+| **OpenAI `POST /v1/chat/completions`** | `stream: false` (SSE + `data: [DONE]` when `true`) | JSON string (`"{\"city\":\"Austin\"}"`) | `finish_reason: "tool_calls"` | Real `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`), including streaming when `stream_options.include_usage: true` |
+
+### Receipt verification & contract enforcement before releasing tool calls
+
+Because tool calls can trigger file edits or shell commands inside a coding agent, LUCID **never releases unverified or partial tool calls**:
+
+1. **Buffered until terminal verification:** While plain assistant text streams immediately, tool-call chunks are reassembled by index, committed into the streaming SHA-256 `CommitmentAccumulator`, and held until the terminal Ed25519 `SignedReceipt` verifies (binding manifest hash, signer/delivering `PeerId`, and exact streamed chunks—both on remote peers *and* locally).
+2. **Signed tool contract (`ToolCallPolicy`):** Before returning tool calls to your client, `lucidd` verifies that every call has a unique non-empty ID, calls only a declared function name, respects `tool_choice` (`auto`, `none`, `required`, or a forced function), and honors `parallel_tool_calls: false` (at most one call per turn). Cancellation never commits a partial call.
+3. **Backend routing & fail-closed bounds:**
+   - Tool requests automatically route only to `llama.cpp` workers (using `llama-server --jinja`). `mlx` and `echo` workers fail closed with `400 Bad Request` on tool requests.
+   - `store: false` is accepted on `/v1/chat/completions`; `store: true` is rejected with `400 Bad Request` (LUCID never stores server-side conversation transcripts).
+   - Shared fail-closed bounds: up to `64` tools per request, `32` tool calls per message/turn, `4 KiB` tool descriptions, `16 KiB` / depth-`16` schemas (`64 KiB` total), `32 KiB` arguments per call (`128 KiB` per turn), and `1.5 MiB` combined input locally (`4 MiB` HTTP body cap) vs `256 KiB` when relayed to a peer.
+
+For exact request/response schemas and headers, see the [HTTP API reference](http-api.md).

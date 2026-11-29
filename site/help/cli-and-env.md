@@ -15,6 +15,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `lucidd peers [--api URL]` | Lists connected libp2p peers, active transport path (`direct` / `relayed` / `hole-punched`), and circle authorization. |
 | `lucidd invite [--api URL] [--ttl-seconds 1800]` | Mints a single-use `lucid://join/...` invitation link (TTL `1..=3600` seconds). |
 | `lucidd join <INVITATION> [--api URL]` | Submits a `lucid://join/...` invitation to enroll with the issuing node. |
+| `lucidd update [--check] [--tag TAG] [--repo OWNER/REPO] [--yes] [--json]` | Checks GitHub Releases or installs a SHA-256-verified `lucidd` CLI update (smoke-tests `--help` and replaces the running binary atomically across macOS, Linux, and Windows). |
 
 ### Benchmarking and Tier-1 cluster commands
 
@@ -48,7 +49,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `--serve-model-content` | `false` | Opt in to serving verified blobs over `/phase/blob/1.0.0`. |
 | `--llama-server-binary <ABS_PATH>` | — | Absolute path to `llama-server` (no `PATH` lookup). |
 | `--llama-n-gpu-layers <INT>` | `-1` (`all`) | GPU layer offload count passed to `llama-server`. |
-| `--llama-ctx-size <USIZE>` | `8192` | Context window (`1..=u32::MAX`). |
+| `--llama-ctx-size <USIZE>` | `8192` | Context window (`1..=u32::MAX`). Desktop presets: `8192` (8K default), `16384`, `32768` (32K recommended for coding agents), `65536`, `131072`, `262144`. |
 | `--mlx-server-binary <ABS_PATH>` | — | Pinned `mlx_lm.server` binary (macOS Apple Silicon). |
 | `--mlx-model-bundle <ABS_PATH>` | — | Immutable read-only canonical MLX model directory. |
 | `--mlx-model-alias <ALIAS>` | — | Canonical alias advertised for the MLX bundle. |
@@ -104,3 +105,4 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 - `LUCIDD_EXTERNAL_ADDRESS`, `LUCIDD_LIBP2P_PORT` — used by `lucidd-relay.service`.
 - `LUCID_APPLE_TEAM_ID` (or `LUCID_APPLE_SIGNING_IDENTITY`), `LUCID_APPLE_NOTARY_PROFILE` — local macOS Keychain signing/notarization in `scripts/sign-macos-release.sh`.
 - `LUCID_AZURE_SIGN_ENDPOINT`, `LUCID_AZURE_SIGN_ACCOUNT`, `LUCID_AZURE_SIGN_PROFILE`, plus `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (OIDC) or `AZURE_CLIENT_SECRET` (Service Principal) — used by `scripts/sign-windows-binary.ps1` and `.github/workflows/release.yml`.
+- `LUCID_RELEASE_TAG`, `LUCID_WINDOWS_PUBLISHER_SUBJECT` — compile-time release metadata embedded by release CI for `lucidd update` version comparison and Windows Desktop auto-update publisher pinning.

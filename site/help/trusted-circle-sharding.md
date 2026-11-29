@@ -27,6 +27,14 @@ What `ManagedShardRpcProvider` enforces automatically on the helper:
 
 ## Coordinator setup
 
+### Desktop app (visual GPU helper picker — no CLI required)
+
+1. Open **Cluster** in the top bar of LUCID Desktop.
+2. Turn on **Participate in Tier 1** (`cluster_enabled`) on both the coordinator and each enrolled helper machine.
+3. Check the enrolled helper machines you want to pool with, enter your RPC-first tensor split (optional), and click **Save Helpers & Restart Service**. LUCID persists `cluster_rpc_peers` and `cluster_tensor_split` into `node.toml`, restarts its local sidecar cleanly (skipping GGUF re-hashing), and shows live per-helper TX/RX flow in **Monitor → Flow**.
+
+### Command line
+
 Start `lucidd` on the coordinator with `--llama-rpc-peers` and `--llama-tensor-split`:
 
 ```bash
@@ -42,9 +50,9 @@ lucidd \
 > [!IMPORTANT]
 > **`--llama-tensor-split` is RPC-first:** `llama-server` assigns weights to remote `--rpc` devices *first* (in the order listed), followed by local GPUs. In the example above, `10,90` puts 10% of layers on the remote helper peer and 90% on the coordinator's local GPU.
 
-### Refusal of silent local fallback
+### Fail-fast helper verification & refusal of silent local fallback
 
-Upstream `llama-server b12651` will silently drop an unreachable `--rpc` device and load all layers locally instead. `lucidd` tracks attached tunnel generations per configured peer and **refuses the model load or respawn** if any configured `--llama-rpc-peers` device did not actually attach—guaranteeing that a request labeled `trusted-circle-sharded` never silently ran locally or silently dropped a peer.
+Upstream `llama-server b12651` will silently drop an unreachable `--rpc` device and load all layers locally instead. `lucidd` verifies tunnel attachment on every configured `--llama-rpc-peers` helper, **fails fast** if any helper cannot attach (rather than hanging or falling back silently), and tracks attached tunnel generations across respawns—guaranteeing that a request labeled `trusted-circle-sharded` never silently ran locally or silently dropped a helper. Long-lived `/phase/shard-rpc/1.0.0` tunnels default to a `2h` idle ceiling while `15s` libp2p ping keepalives evict dead helpers promptly.
 
 ### Manual loopback bridge (advanced)
 

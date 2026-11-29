@@ -45,12 +45,13 @@ cargo run -p plasm --bin plasmd -- run examples/hello.wasm
 
 ## LUCID Desktop (`apps/lucid-desktop`)
 
-Cross-platform **Tauri v2 + Svelte 5** app (`net.phasebased.lucid`, `#![deny(unsafe_code)]`) bundling `lucidd` via Tauri `externalBin` (`apps/lucid-desktop/stage-sidecar.sh`):
+Cross-platform **Tauri v2 + Svelte 5** app (`net.phasebased.lucid`, `#![deny(unsafe_code)]`) shipping for **macOS Apple Silicon** (`.dmg`), **Linux** (`.deb`), and **Windows x86_64** (per-user NSIS `-setup.exe`), bundling `lucidd` via Tauri `externalBin` (`apps/lucid-desktop/stage-sidecar.sh`):
 
-- **Strict WebView boundary:** Strict CSP (`default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-ancestors 'none'`), minimal capabilities (`core:default`, `dialog:allow-open`, `opener:allow-open-url` — no shell or filesystem plugins).
-- **Token isolation:** Per-session Bearer token (`control-<uuid>.token`, mode `0600`) stays exclusively inside Rust; Svelte calls 16 typed Tauri commands.
-- **Sidecar lifecycle:** Refuses `root` (`uid == 0`), launches `lucidd` with `env_clear()`, hashes the sidecar binary at launch, integrates with the system tray (`Open LUCID`, `Quit LUCID`), and on exit sends `SIGTERM` (3-second grace window so `lucidd` reaps `llama-server` / `mlx_lm.server` / `ggml-rpc-server` cleanly) before falling back to `SIGKILL` and deleting the session token.
-- **Deep links:** Handles `lucid://join/...` URLs and `.lucidinvite` files directly into the Join Invite modal.
+- **Strict WebView boundary:** Strict CSP (`default-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-ancestors 'none'`), minimal capabilities (`capabilities/default.json` for main window controls, folder picker, and validated URL opening; `capabilities/monitor.json` scoped strictly to the floating **Activity Monitor** window with zero dialog/opener/filesystem permissions).
+- **Token isolation & metadata-only Activity Monitor:** Per-session Bearer token (`control-<uuid>.token`, mode `0600`) stays exclusively inside Rust; Svelte calls typed Tauri commands. The floating **Activity Monitor** (`Metrics | Flow`) reads `GET /api/lucid/telemetry`, which exports strictly metadata-only counters and anonymized `Helper 1..N` labels (zero prompts, replies, PeerIds, or IPs).
+- **Verified Software Updates:** Checks GitHub Releases via Rust and verifies SHA-256 plus OS code signatures before installing (macOS Developer ID + Gatekeeper `spctl`; Windows Authenticode + RFC 3161 + build-time `LUCID_WINDOWS_PUBLISHER_SUBJECT` pinning; Linux `.deb` download). Unsigned dev builds cannot launch auto-updates.
+- **Sidecar lifecycle:** Refuses `root` (`uid == 0`), launches `lucidd` with `env_clear()` (no console window on Windows), supports live `--llama-ctx-size` (`8K`–`256K`) and cluster-helper restarts with a 120-second startup readiness window and crash fail-fast, hashes the sidecar binary at launch, integrates with the system tray (`Open LUCID`, `Quit LUCID`), and on exit sends `SIGTERM` (3-second grace window so `lucidd` reaps `llama-server` / `mlx_lm.server` / `ggml-rpc-server` cleanly) before falling back to `SIGKILL` and deleting the session token.
+- **Deep links:** Handles `lucid://join/...` URLs and `.lucidinvite` files directly into the Join Invite modal on macOS, Linux, and Windows.
 
 ## Validation and release signing scripts (`scripts/`)
 
