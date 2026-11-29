@@ -7,6 +7,7 @@
     type OverviewPayload,
     type ModelEntry,
     type InviteResponse,
+    type ClusterQuorumModel,
     type ClusterStatusResponse,
     type PeerEntry,
     type DesktopUpdateCheck,
@@ -44,9 +45,19 @@
   let clusterLoading = $state(false);
   let clusterError = $state<string | null>(null);
   let clusterRequest = 0;
+  const HELPER_BUDGET_PRESETS_GB = [4, 8, 12, 16, 24, 32, 64] as const;
+  const GIB_BYTES = 1024 * 1024 * 1024;
+  const MAX_HELPER_BUDGET_GB = 1024;
+
   let clusterSelectedPeers = $state<Record<string, boolean>>({});
   let clusterSplitDraft = $state("");
+  let clusterAutoSplit = $state(true);
+  let clusterHelperBudgetPreset = $state<string>("auto");
+  let clusterHelperBudgetCustomGb = $state<string>("");
+  let savingHelperBudget = $state(false);
+  let rebalancing = $state(false);
   let clusterStatus = $derived(clusterResponse?.status ?? null);
+  let clusterQuorum = $derived(clusterStatus?.quorum ?? clusterResponse?.quorum ?? []);
   let clusterHelperCandidates = $derived.by(() => {
     const map = new Map<string, PeerEntry>();
     for (const peer of clusterStatus?.connected_peers ?? []) {
@@ -78,6 +89,8 @@
   let chatUrlDraft = $state("http://localhost:3000");
   let pendingContextSize = $state<number | null>(null);
   let contextSizeError = $state<string | null>(null);
+  let pendingKvCacheQ8 = $state<boolean | null>(null);
+  let kvCacheQ8Error = $state<string | null>(null);
   let updateCheck = $state<DesktopUpdateCheck | null>(null);
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
@@ -387,6 +400,70 @@
     }
   }
 
+  async function handleKvCacheQ8Change(enabled: boolean) {
+    pendingKvCacheQ8 = enabled;
+    kvCacheQ8Error = null;
+    try {
+      const status = await lucidApi.updateSettings({ llama_kv_cache_q8: enabled });
+      if (overview) overview = { ...overview, status };
+      showToast(enabled ? "Quantized KV cache (q8_0) enabled" : "Quantized KV cache disabled");
+    } catch (err) {
+      kvCacheQ8Error = err instanceof Error ? err.message : String(err);
+      await refresh(true);
+    } finally {
+      pendingKvCacheQ8 = null;
+    }
+  }
+
+  function formatSliceCount(slices: number): string {
+    return slices === 1 ? "1 slice" : `${slices} slices`;
+  }
+
+  function formatSliceSize(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "—";
+    if (bytes >= GIB_BYTES) {
+      return `~${(bytes / GIB_BYTES).toFixed(1)} GB/slice`;
+    }
+    return `~${formatBytes(bytes)}/slice`;
+  }
+
+  function quorumBadgeText(item: ClusterQuorumModel): string {
+    switch (item.state) {
+      case "ready":
+        return `${item.online_slices} / ${item.required_slices} slices ready`;
+      case "waiting": {
+        const needed = Math.max(0, item.required_slices - item.online_slices);
+        return `${item.online_slices} / ${item.required_slices} slices online — waiting for ${needed} more`;
+      }
+      case "loading":
+        return `Loading ${item.online_slices} / ${item.required_slices} slices…`;
+      case "blocked":
+        return item.reason ? `Blocked · ${item.reason}` : "Blocked";
+      default:
+        return `${item.online_slices} / ${item.required_slices} slices · ${item.state}`;
+    }
+  }
+
+  function quorumProgressPct(item: ClusterQuorumModel): number {
+    if (!Number.isFinite(item.required_slices) || item.required_slices <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round((item.online_slices / item.required_slices) * 100)));
+  }
+
+  function helperStatusTag(status: string): string {
+    switch (status) {
+      case "online":
+        return "";
+      case "stale":
+        return " · stale";
+      case "refused":
+        return " · refused";
+      case "update_required":
+        return " · update required";
+      default:
+        return status ? ` · ${status}` : "";
+    }
+  }
+
   async function handleOpenChat(model: ModelEntry) {
     try {
       await lucidApi.openChat(model.id);
@@ -428,6 +505,32 @@
         }
         clusterSelectedPeers = selected;
         clusterSplitDraft = response.status.cluster_tensor_split ?? "";
+        const budgetBytes =
+          response.status.cluster_helper_budget_bytes ??
+          response.cluster_helper_budget_bytes ??
+          overview?.status.cluster_helper_budget_bytes ??
+          null;
+        if (!budgetBytes || budgetBytes <= 0) {
+          clusterHelperBudgetPreset = "auto";
+          clusterHelperBudgetCustomGb = "";
+        } else {
+          const gb = Math.round((budgetBytes / GIB_BYTES) * 10) / 10;
+          if (HELPER_BUDGET_PRESETS_GB.includes(gb as (typeof HELPER_BUDGET_PRESETS_GB)[number])) {
+            clusterHelperBudgetPreset = String(gb);
+            clusterHelperBudgetCustomGb = "";
+          } else {
+            clusterHelperBudgetPreset = "custom";
+            clusterHelperBudgetCustomGb = String(gb);
+          }
+        }
+        const rawAutoSplit =
+          response.status.cluster_auto_split ??
+          response.cluster_auto_split ??
+          overview?.status.cluster_auto_split;
+        clusterAutoSplit =
+          typeof rawAutoSplit === "boolean"
+            ? rawAutoSplit
+            : !(response.status.cluster_tensor_split && response.status.cluster_tensor_split.trim().length > 0);
       }
     } catch {
       if (request === clusterRequest) clusterError = "Cluster status could not be loaded.";
@@ -459,6 +562,82 @@
     }
   }
 
+  async function saveHelperBudgetBytes(bytes: number, label: string) {
+    try {
+      savingHelperBudget = true;
+      clusterError = null;
+      const status = await lucidApi.updateSettings({ cluster_helper_budget_bytes: bytes });
+      if (overview) overview = { ...overview, status };
+      if (showClusterModal) await loadClusterStatus();
+      showToast(`Helper share budget set to ${label}`);
+    } catch (err) {
+      if (showClusterModal) {
+        clusterError = err instanceof Error ? err.message : "Could not save helper memory budget.";
+      }
+    } finally {
+      savingHelperBudget = false;
+    }
+  }
+
+  async function handleHelperBudgetPresetChange(preset: string) {
+    clusterHelperBudgetPreset = preset;
+    if (preset === "custom") return;
+    if (preset === "auto") {
+      clusterHelperBudgetCustomGb = "";
+      await saveHelperBudgetBytes(0, "Auto");
+      return;
+    }
+    const gb = Number(preset);
+    if (Number.isFinite(gb) && gb > 0 && gb <= MAX_HELPER_BUDGET_GB) {
+      await saveHelperBudgetBytes(Math.round(gb * GIB_BYTES), `${gb} GB`);
+    }
+  }
+
+  async function handleSaveCustomHelperBudget() {
+    const gb = Number(clusterHelperBudgetCustomGb);
+    if (!Number.isFinite(gb) || gb < 1 || gb > MAX_HELPER_BUDGET_GB) {
+      clusterError = `Enter a helper budget between 1 GB and ${MAX_HELPER_BUDGET_GB} GB.`;
+      return;
+    }
+    await saveHelperBudgetBytes(Math.round(gb * GIB_BYTES), `${gb} GB`);
+  }
+
+  async function handleToggleAutoSplit(enabled: boolean) {
+    const prev = clusterAutoSplit;
+    clusterAutoSplit = enabled;
+    try {
+      busy = true;
+      clusterError = null;
+      const status = await lucidApi.updateSettings({ cluster_auto_split: enabled });
+      if (overview) overview = { ...overview, status };
+      if (showClusterModal) await loadClusterStatus();
+      showToast(enabled ? "Auto-Split (Slice Quorum) enabled" : "Manual tensor split mode enabled");
+    } catch (err) {
+      clusterAutoSplit = prev;
+      if (showClusterModal) {
+        clusterError = err instanceof Error ? err.message : "Could not update Auto-Split setting.";
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleRebalanceCluster() {
+    try {
+      rebalancing = true;
+      clusterError = null;
+      await lucidApi.rebalanceCluster();
+      if (showClusterModal) await loadClusterStatus();
+      showToast("Cluster slices rebalanced");
+    } catch (err) {
+      if (showClusterModal) {
+        clusterError = err instanceof Error ? err.message : "Could not rebalance cluster slices.";
+      }
+    } finally {
+      rebalancing = false;
+    }
+  }
+
   async function handleSaveClusterHelpers() {
     try {
       busy = true;
@@ -466,13 +645,15 @@
       const peers = clusterHelperCandidates
         .map((p) => p.peer_id)
         .filter((id) => Boolean(clusterSelectedPeers[id]));
-      const split = peers.length > 0 && clusterSplitDraft.trim().length > 0
-        ? clusterSplitDraft.trim()
-        : null;
+      const split =
+        !clusterAutoSplit && peers.length > 0 && clusterSplitDraft.trim().length > 0
+          ? clusterSplitDraft.trim()
+          : null;
       await lucidApi.updateSettings({
         cluster_enabled: peers.length > 0 ? true : (clusterStatus?.cluster_enabled ?? false),
         cluster_rpc_peers: peers,
         cluster_tensor_split: split,
+        cluster_auto_split: clusterAutoSplit,
       });
       overview = await lucidApi.restartDaemon();
       if (showClusterModal) await loadClusterStatus();
@@ -1061,6 +1242,168 @@
           {/if}
         </section>
 
+        {#if clusterQuorum.length > 0}
+          <section class="card compact quorum-section" aria-labelledby="cluster-quorum-title">
+            <div class="toggle-row">
+              <div>
+                <h3 class="row-label" id="cluster-quorum-title">Slice Quorum</h3>
+                <p class="row-help">
+                  Live slice allocation across this device and online helpers.
+                </p>
+              </div>
+              <button
+                class="compact-btn"
+                disabled={busy || rebalancing}
+                onclick={handleRebalanceCluster}
+              >
+                {rebalancing ? "Rebalancing…" : "Rebalance"}
+              </button>
+            </div>
+
+            <div class="quorum-list">
+              {#each clusterQuorum as item (item.model_cid || item.model)}
+                {@const pct = quorumProgressPct(item)}
+                <div class="quorum-item">
+                  <div class="quorum-head">
+                    <span class="quorum-model">{item.model}</span>
+                    <span
+                      class="quorum-badge"
+                      class:ready={item.state === "ready"}
+                      class:waiting={item.state === "waiting"}
+                      class:loading={item.state === "loading"}
+                      class:blocked={item.state === "blocked"}
+                    >
+                      {quorumBadgeText(item)}
+                    </span>
+                  </div>
+
+                  <div
+                    class="quorum-progress"
+                    role="progressbar"
+                    aria-valuenow={item.online_slices}
+                    aria-valuemin={0}
+                    aria-valuemax={Math.max(1, item.required_slices)}
+                    aria-label={`${item.model} slice quorum`}
+                  >
+                    <div
+                      class="quorum-progress-fill"
+                      class:ready={item.state === "ready"}
+                      class:waiting={item.state === "waiting"}
+                      class:loading={item.state === "loading"}
+                      class:blocked={item.state === "blocked"}
+                      style={`width: ${pct}%;`}
+                    ></div>
+                  </div>
+
+                  <div class="quorum-meta">
+                    <span>{formatSliceSize(item.slice_bytes)}</span>
+                    {#if item.ctx_size > 0}
+                      <span>· {Math.round(item.ctx_size / 1024)}K ctx</span>
+                    {/if}
+                    <span>· This Device: {formatSliceCount(item.local_slices)}</span>
+                  </div>
+
+                  {#if item.helpers.length > 0}
+                    <div class="quorum-helpers">
+                      {#each item.helpers as helper (helper.label)}
+                        <span
+                          class="chip"
+                          class:sharing={helper.status === "online"}
+                          class:warn={helper.status === "stale" || helper.status === "update_required"}
+                          class:danger={helper.status === "refused"}
+                        >
+                          {helper.label} · {formatSliceCount(helper.slices)} · {helper.backend.toUpperCase()}{helperStatusTag(helper.status)}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if item.reason && item.state !== "blocked"}
+                    <p class="row-help">{item.reason}</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
+
+        <section class="card compact" aria-labelledby="cluster-slice-controls-title">
+          <h3 class="row-label" id="cluster-slice-controls-title">Slice Quorum &amp; Helper Budget</h3>
+
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Auto-Split (Slice Quorum)</div>
+              <p class="row-help">
+                Automatically distributes discrete slices across this device and online helpers.
+              </p>
+            </div>
+            <div class="cluster-inline-actions">
+              <button
+                class="compact-btn"
+                disabled={busy || rebalancing}
+                onclick={handleRebalanceCluster}
+                title="Recompute discrete slice placement across online helpers"
+              >
+                {rebalancing ? "Rebalancing…" : "Rebalance"}
+              </button>
+              <button
+                class:primary={clusterAutoSplit}
+                disabled={busy}
+                onclick={() => handleToggleAutoSplit(!clusterAutoSplit)}
+              >
+                {clusterAutoSplit ? "On" : "Off"}
+              </button>
+            </div>
+          </div>
+
+          <div class="divider compact-divider"></div>
+
+          <div class="toggle-row helper-budget-row">
+            <div>
+              <label class="row-label" for="helper-budget-select">Share up to X GB as helper</label>
+              <p class="row-help">
+                Caps how much GPU/unified memory this device offers when assisting trusted peers.
+              </p>
+            </div>
+            <div class="helper-budget-controls">
+              <select
+                id="helper-budget-select"
+                class="compact-select"
+                value={clusterHelperBudgetPreset}
+                disabled={savingHelperBudget || busy}
+                onchange={(e) => handleHelperBudgetPresetChange(e.currentTarget.value)}
+              >
+                <option value="auto">Auto</option>
+                {#each HELPER_BUDGET_PRESETS_GB as gb (gb)}
+                  <option value={String(gb)}>{gb} GB</option>
+                {/each}
+                <option value="custom">Custom (GB)…</option>
+              </select>
+            </div>
+          </div>
+
+          {#if clusterHelperBudgetPreset === "custom"}
+            <div class="inline-field">
+              <input
+                type="number"
+                min="1"
+                max={MAX_HELPER_BUDGET_GB}
+                step="1"
+                placeholder="Memory cap in GB (1–1024)"
+                bind:value={clusterHelperBudgetCustomGb}
+                disabled={savingHelperBudget || busy}
+              />
+              <button
+                class="primary"
+                disabled={savingHelperBudget || busy || !clusterHelperBudgetCustomGb}
+                onclick={handleSaveCustomHelperBudget}
+              >
+                {savingHelperBudget ? "Saving…" : "Save"}
+              </button>
+            </div>
+          {/if}
+        </section>
+
         <section class="card compact" aria-labelledby="cluster-helpers-title">
           <h3 class="row-label" id="cluster-helpers-title">GPU helpers for sliced chat</h3>
           <p class="row-help">
@@ -1103,14 +1446,18 @@
             </ul>
             <div class="field-row" style="margin-top: 10px;">
               <label class="row-help" for="cluster-split-input">
-                Optional tensor split (helpers in order, then this device — e.g. 10,10,80)
+                {#if clusterAutoSplit}
+                  Manual tensor split override (turn off Auto-Split above to edit)
+                {:else}
+                  Manual tensor split override (overrides Auto-Split — helpers in order, then this device, e.g. 10,10,80)
+                {/if}
               </label>
               <input
                 id="cluster-split-input"
                 type="text"
-                placeholder="Auto (or e.g. 10,10,80)"
+                placeholder={clusterAutoSplit ? "Managed by Auto-Split (Slice Quorum)" : "Auto (or e.g. 10,10,80)"}
                 bind:value={clusterSplitDraft}
-                disabled={busy}
+                disabled={busy || clusterAutoSplit}
               />
             </div>
             <div style="margin-top: 10px; display: flex; justify-content: flex-end;">
@@ -1221,7 +1568,7 @@
         <select
           id="context-window"
           value={pendingContextSize ?? overview.status.llama_ctx_size}
-          disabled={pendingContextSize !== null}
+          disabled={pendingContextSize !== null || pendingKvCacheQ8 !== null}
           aria-describedby="context-window-help"
           onchange={(event) => handleContextSizeChange(Number(event.currentTarget.value))}
         >
@@ -1239,6 +1586,26 @@
           {/if}
         </div>
         {#if contextSizeError}<div class="row-help" role="alert">{contextSizeError}</div>{/if}
+      </div>
+
+      <div class="field kv-cache-field">
+        <label class="kv-toggle-label" for="kv-cache-q8">
+          <input
+            id="kv-cache-q8"
+            type="checkbox"
+            checked={pendingKvCacheQ8 ?? Boolean(overview.status.llama_kv_cache_q8)}
+            disabled={pendingKvCacheQ8 !== null || pendingContextSize !== null}
+            aria-describedby="kv-cache-q8-help"
+            onchange={(event) => handleKvCacheQ8Change(event.currentTarget.checked)}
+          />
+          <span>Quantized KV Cache (<span class="mono">q8_0</span>)</span>
+        </label>
+        <div class="row-help" id="kv-cache-q8-help" aria-live="polite">
+          {pendingKvCacheQ8 === null
+            ? "Roughly doubles how much context fits per slice with minor precision trade-off (restarts local engine)."
+            : "Restarting the local engine…"}
+        </div>
+        {#if kvCacheQ8Error}<div class="row-help" role="alert">{kvCacheQ8Error}</div>{/if}
       </div>
 
       <div class="field">
@@ -1840,7 +2207,8 @@
     font-weight: 600;
   }
 
-  .context-window select {
+  .context-window select,
+  .compact-select {
     align-self: flex-start;
     padding: 6px 10px;
     border: 1px solid var(--border);
@@ -1853,6 +2221,147 @@
   .context-vram-warning {
     color: var(--amber);
     margin-top: 4px;
+  }
+
+  .kv-toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    align-self: flex-start;
+  }
+
+  .quorum-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 4px;
+  }
+
+  .quorum-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 11px;
+    border-radius: 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+  }
+
+  .quorum-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .quorum-model {
+    font-weight: 600;
+    font-size: 13px;
+  }
+
+  .quorum-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .quorum-badge.ready {
+    background: rgba(40, 167, 69, 0.16);
+    color: var(--green);
+  }
+
+  .quorum-badge.waiting {
+    background: rgba(217, 119, 6, 0.16);
+    color: var(--amber);
+  }
+
+  .quorum-badge.loading {
+    background: rgba(0, 113, 227, 0.16);
+    color: var(--accent);
+  }
+
+  .quorum-badge.blocked {
+    background: rgba(220, 38, 38, 0.14);
+    color: var(--red);
+  }
+
+  .quorum-progress {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    overflow: hidden;
+  }
+
+  .quorum-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-secondary);
+    transition: width 180ms ease;
+  }
+
+  .quorum-progress-fill.ready {
+    background: var(--green);
+  }
+
+  .quorum-progress-fill.waiting {
+    background: var(--amber);
+  }
+
+  .quorum-progress-fill.loading {
+    background: var(--accent);
+  }
+
+  .quorum-progress-fill.blocked {
+    background: var(--red);
+  }
+
+  .quorum-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .quorum-helpers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .chip.warn {
+    background: rgba(217, 119, 6, 0.16);
+    color: var(--amber);
+  }
+
+  .chip.danger {
+    background: rgba(220, 38, 38, 0.14);
+    color: var(--red);
+  }
+
+  .cluster-inline-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .compact-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .compact-divider {
+    margin: 6px 0;
+  }
+
+  .helper-budget-controls {
+    flex-shrink: 0;
   }
 
   .inline-field {

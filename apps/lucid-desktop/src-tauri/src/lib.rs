@@ -38,6 +38,7 @@ use tokio::sync::Mutex;
 const DEFAULT_API_PORT: u16 = 11435;
 const DEFAULT_CHAT_URL: &str = "http://localhost:3000";
 const ALLOWED_LLAMA_CTX_SIZES: [u32; 6] = [8192, 16384, 32768, 65536, 131072, 262144];
+const MAX_HELPER_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
 
 fn default_llama_ctx_size() -> u32 {
     ALLOWED_LLAMA_CTX_SIZES[0]
@@ -48,6 +49,29 @@ fn validate_llama_ctx_size(size: u32) -> Result<u32> {
         bail!("Invalid context window {size}. Choose 8K, 16K, 32K, 64K, 128K, or 256K.");
     }
     Ok(size)
+}
+
+fn validate_helper_budget_bytes(bytes: u64) -> Result<u64> {
+    if bytes > MAX_HELPER_BUDGET_BYTES {
+        bail!("Helper memory budget cannot exceed 1 TiB.");
+    }
+    Ok(bytes)
+}
+
+fn deserialize_optional_nullable_u64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+fn llama_spawn_args(prefs: &DesktopPrefs) -> Vec<String> {
+    let ctx_size =
+        validate_llama_ctx_size(prefs.llama_ctx_size).unwrap_or_else(|_| default_llama_ctx_size());
+    let mut args = vec!["--llama-ctx-size".to_string(), ctx_size.to_string()];
+    if prefs.llama_kv_cache_q8 {
+        args.push("--llama-kv-cache-q8".to_string());
+    }
+    args
 }
 
 fn deserialize_llama_ctx_size<'de, D: serde::Deserializer<'de>>(
@@ -93,6 +117,8 @@ struct DesktopPrefs {
         deserialize_with = "deserialize_llama_ctx_size"
     )]
     llama_ctx_size: u32,
+    #[serde(default)]
+    llama_kv_cache_q8: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -101,6 +127,7 @@ impl Default for DesktopPrefs {
             api_port: DEFAULT_API_PORT,
             chat_app_url: DEFAULT_CHAT_URL.to_string(),
             llama_ctx_size: default_llama_ctx_size(),
+            llama_kv_cache_q8: false,
         }
     }
 }
@@ -226,9 +253,7 @@ impl AppController {
         cmd.arg("--artifact-dir").arg(&artifact_dir);
         cmd.arg("--control-token-file").arg(&token_path);
         cmd.arg("--exit-on-stdin-eof");
-        let ctx_size = validate_llama_ctx_size(prefs.llama_ctx_size)
-            .unwrap_or_else(|_| default_llama_ctx_size());
-        cmd.arg("--llama-ctx-size").arg(ctx_size.to_string());
+        cmd.args(llama_spawn_args(&prefs));
 
         // Optional isolated acceptance relay list (validated strictly).
         if let Ok(raw_relays) = std::env::var("LUCID_RELAY_PEERS") {
@@ -411,8 +436,12 @@ struct SettingsPatch {
     cluster_enabled: Option<bool>,
     cluster_rpc_peers: Option<Vec<String>>,
     cluster_tensor_split: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
+    cluster_helper_budget_bytes: Option<Option<u64>>,
+    cluster_auto_split: Option<bool>,
     chat_app_url: Option<String>,
     llama_ctx_size: Option<u32>,
+    llama_kv_cache_q8: Option<bool>,
 }
 
 #[tauri::command]
@@ -503,6 +532,10 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         obj.insert(
             "llama_ctx_size".to_string(),
             serde_json::json!(prefs.llama_ctx_size),
+        );
+        obj.insert(
+            "llama_kv_cache_q8".to_string(),
+            serde_json::json!(prefs.llama_kv_cache_q8),
         );
     }
 
@@ -659,6 +692,11 @@ async fn update_settings(
         .map(validate_llama_ctx_size)
         .transpose()
         .map_err(|e| e.to_string())?;
+    let helper_budget_bytes = settings
+        .cluster_helper_budget_bytes
+        .map(|opt| validate_helper_budget_bytes(opt.unwrap_or(0)))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let chat_url = settings
         .chat_app_url
         .as_deref()
@@ -674,19 +712,36 @@ async fn update_settings(
         || settings.cluster_enabled.is_some()
         || settings.cluster_rpc_peers.is_some()
         || settings.cluster_tensor_split.is_some()
+        || helper_budget_bytes.is_some()
+        || settings.cluster_auto_split.is_some()
     {
+        let mut payload = serde_json::json!({
+            "onboarding_completed": settings.onboarding_completed,
+            "manual_pause": settings.manual_pause,
+            "auto_pause_on_battery": settings.auto_pause_on_battery,
+            "thermal_limit_c": settings.thermal_limit_c,
+            "cluster_enabled": settings.cluster_enabled,
+            "cluster_rpc_peers": settings.cluster_rpc_peers,
+            "cluster_tensor_split": settings.cluster_tensor_split,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(budget) = helper_budget_bytes {
+                obj.insert(
+                    "cluster_helper_budget_bytes".to_string(),
+                    serde_json::json!(budget),
+                );
+            }
+            if let Some(auto_split) = settings.cluster_auto_split {
+                obj.insert(
+                    "cluster_auto_split".to_string(),
+                    serde_json::json!(auto_split),
+                );
+            }
+        }
         ctrl.api_post(
             &app,
             "/api/lucid/settings",
-            serde_json::json!({
-                "onboarding_completed": settings.onboarding_completed,
-                "manual_pause": settings.manual_pause,
-                "auto_pause_on_battery": settings.auto_pause_on_battery,
-                "thermal_limit_c": settings.thermal_limit_c,
-                "cluster_enabled": settings.cluster_enabled,
-                "cluster_rpc_peers": settings.cluster_rpc_peers,
-                "cluster_tensor_split": settings.cluster_tensor_split,
-            }),
+            payload,
             Duration::from_secs(10),
         )
         .await
@@ -694,11 +749,18 @@ async fn update_settings(
     }
 
     let mut prefs = ctrl.prefs.lock().await;
-    let restart = context_size.is_some_and(|size| size != prefs.llama_ctx_size);
+    let ctx_changed = context_size.is_some_and(|size| size != prefs.llama_ctx_size);
+    let kv_q8_changed = settings
+        .llama_kv_cache_q8
+        .is_some_and(|q8| q8 != prefs.llama_kv_cache_q8);
+    let restart = ctx_changed || kv_q8_changed;
     if restart || chat_url.is_some() {
         let mut next = prefs.clone();
         if let Some(size) = context_size {
             next.llama_ctx_size = size;
+        }
+        if let Some(q8) = settings.llama_kv_cache_q8 {
+            next.llama_kv_cache_q8 = q8;
         }
         if let Some(url) = chat_url {
             next.chat_app_url = url;
@@ -812,6 +874,23 @@ async fn preview_cluster_plan(
         &app,
         "/api/lucid/cluster/plan",
         payload,
+        Duration::from_secs(15),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rebalance_cluster(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    ctrl.api_post(
+        &app,
+        "/api/lucid/cluster/rebalance",
+        serde_json::json!({}),
         Duration::from_secs(15),
     )
     .await
@@ -1989,6 +2068,7 @@ pub fn run() {
             restart_daemon,
             get_cluster_status,
             preview_cluster_plan,
+            rebalance_cluster,
             check_for_update,
             install_update,
         ])
@@ -2021,6 +2101,7 @@ mod tests {
         let legacy = serde_json::json!({"api_port": 8080, "chat_app_url": "http://localhost:4000"});
         let prefs: DesktopPrefs = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(prefs.llama_ctx_size, 8192);
+        assert!(!prefs.llama_kv_cache_q8);
         for value in [
             serde_json::json!(4096),
             serde_json::json!("bad"),
@@ -2031,11 +2112,67 @@ mod tests {
             let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
             assert_eq!(prefs.llama_ctx_size, 8192);
             assert_eq!(prefs.api_port, 8080);
+            assert!(!prefs.llama_kv_cache_q8);
         }
         let mut saved = legacy;
         saved["llama_ctx_size"] = serde_json::json!(262144);
+        saved["llama_kv_cache_q8"] = serde_json::json!(true);
         let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
         assert_eq!(prefs.llama_ctx_size, 262144);
+        assert!(prefs.llama_kv_cache_q8);
+    }
+
+    #[test]
+    fn helper_budget_validation_bounds_to_one_tib() {
+        assert_eq!(validate_helper_budget_bytes(0).unwrap(), 0);
+        assert_eq!(
+            validate_helper_budget_bytes(16 * 1024 * 1024 * 1024).unwrap(),
+            16 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            validate_helper_budget_bytes(MAX_HELPER_BUDGET_BYTES).unwrap(),
+            MAX_HELPER_BUDGET_BYTES
+        );
+        assert!(validate_helper_budget_bytes(MAX_HELPER_BUDGET_BYTES + 1).is_err());
+        assert!(validate_helper_budget_bytes(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn llama_spawn_args_includes_q8_flag_only_when_enabled() {
+        let mut prefs = DesktopPrefs::default();
+        assert_eq!(llama_spawn_args(&prefs), vec!["--llama-ctx-size", "8192"]);
+        prefs.llama_ctx_size = 32768;
+        prefs.llama_kv_cache_q8 = true;
+        assert_eq!(
+            llama_spawn_args(&prefs),
+            vec!["--llama-ctx-size", "32768", "--llama-kv-cache-q8"]
+        );
+    }
+
+    #[test]
+    fn settings_patch_deserializes_quorum_and_q8_fields() {
+        let empty: SettingsPatch = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty.cluster_helper_budget_bytes, None);
+        assert_eq!(empty.cluster_auto_split, None);
+        assert_eq!(empty.llama_kv_cache_q8, None);
+
+        let cleared: SettingsPatch =
+            serde_json::from_value(serde_json::json!({"cluster_helper_budget_bytes": null}))
+                .unwrap();
+        assert_eq!(cleared.cluster_helper_budget_bytes, Some(None));
+
+        let set: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "cluster_helper_budget_bytes": 17_179_869_184u64,
+            "cluster_auto_split": true,
+            "llama_kv_cache_q8": true
+        }))
+        .unwrap();
+        assert_eq!(
+            set.cluster_helper_budget_bytes,
+            Some(Some(17_179_869_184u64))
+        );
+        assert_eq!(set.cluster_auto_split, Some(true));
+        assert_eq!(set.llama_kv_cache_q8, Some(true));
     }
 
     #[test]
