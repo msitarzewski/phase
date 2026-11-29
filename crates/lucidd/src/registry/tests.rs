@@ -1918,7 +1918,226 @@ fn verified_gguf_import_rejects_conflicting_worker_file() {
     .unwrap();
 
     let store = ArtifactStore::new(artifact_root).unwrap();
-    let error = import_gguf_bytes(&store, &source_root, &source_path, &verified_root)
+    let error = import_gguf_bytes(&store, &source_root, &source_path, &verified_root, None)
         .expect_err("conflicting worker file must be rejected");
     assert!(error.to_string().contains("verified worker model mismatch"));
+}
+
+#[cfg(unix)]
+struct GgufCacheFixture {
+    dir: tempfile::TempDir,
+    store: ArtifactStore,
+    source: PathBuf,
+    verified: PathBuf,
+    cache: GgufHashCache,
+}
+
+#[cfg(unix)]
+impl GgufCacheFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("small.gguf");
+        fs::write(&source, b"GGUFsmall").unwrap();
+        let store = ArtifactStore::new(dir.path().join("artifacts")).unwrap();
+        let verified = store.base_dir().join("verified");
+        let cache =
+            GgufHashCache::new(dir.path().join("hash-cache.json"), NodeIdentity::generate());
+        Self {
+            dir,
+            store,
+            source,
+            verified,
+            cache,
+        }
+    }
+
+    fn import(&self) -> Result<ModelCid> {
+        import_gguf_bytes(
+            &self.store,
+            self.dir.path(),
+            &self.source,
+            &self.verified,
+            Some(&self.cache),
+        )
+        .map(|(cid, _)| cid)
+    }
+
+    fn hashes(&self) -> usize {
+        self.cache
+            .source_hashes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn advance_mtime(&self, previous: SystemTime) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&self.source)
+            .unwrap()
+            .set_modified(previous + Duration::from_secs(3))
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_hash_cache_survives_reopen_and_skips_hashing() {
+    let mut case = GgufCacheFixture::new();
+    let cid = case.import().unwrap();
+    assert_eq!(case.hashes(), 1);
+    assert_eq!(case.cache.read().unwrap().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&case.cache.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    case.cache = GgufHashCache::new(case.cache.path.clone(), case.cache.identity.clone());
+    assert_eq!(case.import().unwrap(), cid);
+    assert_eq!(
+        case.hashes(),
+        0,
+        "the reopened cache must skip the source and verified-copy hash path"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_hash_cache_invalidates_on_size_change() {
+    let case = GgufCacheFixture::new();
+    let old = case.import().unwrap();
+    let original_time = fs::metadata(&case.source).unwrap().modified().unwrap();
+    fs::write(&case.source, b"GGUFmuch larger").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&case.source)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    let new = case.import().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(case.hashes(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_hash_cache_invalidates_on_mtime_change_without_content_change() {
+    let case = GgufCacheFixture::new();
+    let old = case.import().unwrap();
+    case.advance_mtime(fs::metadata(&case.source).unwrap().modified().unwrap());
+    assert_eq!(case.import().unwrap(), old);
+    assert_eq!(case.hashes(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_hash_cache_rehashes_same_size_modified_bytes() {
+    let case = GgufCacheFixture::new();
+    let old = case.import().unwrap();
+    let original_time = fs::metadata(&case.source).unwrap().modified().unwrap();
+    fs::write(&case.source, b"GGUFother").unwrap();
+    case.advance_mtime(original_time);
+    assert_ne!(case.import().unwrap(), old);
+    assert_eq!(case.hashes(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn corrupt_or_oversized_gguf_hash_cache_falls_back_and_is_rebuilt() {
+    let case = GgufCacheFixture::new();
+    let cid = case.import().unwrap();
+    fs::write(&case.cache.path, b"{corrupt").unwrap();
+    assert!(case.cache.read().is_err());
+    assert_eq!(case.import().unwrap(), cid);
+    assert_eq!(case.hashes(), 2);
+    assert_eq!(case.cache.read().unwrap().len(), 1);
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&case.cache.path)
+        .unwrap()
+        .set_len(MAX_GGUF_HASH_CACHE_BYTES + 1)
+        .unwrap();
+    assert!(case.cache.read().is_err());
+    assert_eq!(case.import().unwrap(), cid);
+    assert_eq!(case.hashes(), 3);
+    assert_eq!(case.cache.read().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_hash_cache_never_masks_modified_content_in_the_store() {
+    let case = GgufCacheFixture::new();
+    let cid = case.import().unwrap();
+    let blob = BlobId::from_hex(&cid.to_hex()).unwrap();
+    let blob_path = case.store.get_blob_path(&blob).unwrap();
+    let mut permissions = fs::metadata(&blob_path).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(false);
+    fs::set_permissions(&blob_path, permissions).unwrap();
+    fs::write(&blob_path, b"GGUFother").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&blob_path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+
+    let error = case.import().unwrap_err();
+    assert!(error.to_string().contains("CID mismatch"), "{error:#}");
+    assert_eq!(case.hashes(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn gguf_hash_cache_refuses_to_read_or_replace_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let case = GgufCacheFixture::new();
+    let cid = case.import().unwrap();
+    let other_file = case.dir.path().join("other.json");
+    fs::rename(&case.cache.path, &other_file).unwrap();
+    let data = fs::read(&other_file).unwrap();
+    symlink(&other_file, &case.cache.path).unwrap();
+    assert!(case.cache.read().is_err());
+    assert_eq!(case.import().unwrap(), cid);
+    assert_eq!(case.hashes(), 2);
+    assert!(fs::symlink_metadata(&case.cache.path).unwrap().is_symlink());
+    assert_eq!(fs::read(&other_file).unwrap(), data);
+}
+
+#[cfg(not(unix))]
+#[test]
+fn gguf_import_hashes_every_time_without_unix_file_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("small.gguf");
+    fs::write(&source, b"GGUFsmall").unwrap();
+    let store = ArtifactStore::new(dir.path().join("artifacts")).unwrap();
+    let verified = store.base_dir().join("verified");
+    let registry = ModelRegistry::new_with_alias_replay_state(
+        NodeIdentity::generate(),
+        Arc::new(MockTransport::default()),
+        dir.path().join("aliases.json"),
+    )
+    .unwrap();
+    let cache = registry.gguf_hash_cache.as_deref();
+    assert!(cache.is_none());
+    let original = import_gguf_bytes(&store, dir.path(), &source, &verified, cache).unwrap();
+
+    let mtime = fs::metadata(&source).unwrap().modified().unwrap();
+    fs::write(&source, b"GGUFother").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let changed = import_gguf_bytes(&store, dir.path(), &source, &verified, cache).unwrap();
+    assert_ne!(original.0, changed.0);
 }

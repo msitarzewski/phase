@@ -53,6 +53,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use phase_net::{
@@ -61,9 +62,9 @@ use phase_net::{
     SHARD_RPC_DEFAULT_SESSION_MS, SHARD_RPC_SCHEMA_VERSION,
 };
 use ring::rand::SecureRandom;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{
@@ -101,6 +102,8 @@ pub struct RpcPeerTunnelConfig {
     /// before it is dropped without a tunnel ever being opened.
     /// `llama-server` sends it immediately after connecting.
     pub handshake_timeout: Duration,
+    /// How long an opened tunnel may wait for the helper's first response.
+    pub first_response_timeout: Duration,
 }
 
 impl Default for RpcPeerTunnelConfig {
@@ -110,6 +113,7 @@ impl Default for RpcPeerTunnelConfig {
             max_session: Duration::from_millis(SHARD_RPC_DEFAULT_SESSION_MS),
             max_connections_per_peer: MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
             handshake_timeout: Duration::from_secs(1),
+            first_response_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -381,8 +385,8 @@ impl RpcPeerProxySet {
     }
 
     /// Ticks when a post-HELLO RPC connection for the current spawn generation
-    /// fails to establish its libp2p tunnel (unreachable, refused, or gate
-    /// closed). Subscribe *before* spawning `llama-server` so startup can fail
+    /// fails to establish its libp2p tunnel or receive initial remote bytes.
+    /// Subscribe *before* spawning `llama-server` so startup can fail
     /// fast instead of letting `llama-server` drop the device and shift
     /// `--tensor-split` onto surviving helpers.
     pub(crate) fn attach_failures(&self) -> watch::Receiver<u64> {
@@ -552,6 +556,42 @@ async fn run_rpc_peer_proxy(listener: TcpListener, context: ProxyContext) {
     }
 }
 
+/// Observe the first nonempty remote write before the client can receive it.
+struct FirstResponseWriter<W, F> {
+    writer: W,
+    on_response: Option<F>,
+}
+
+impl<W: AsyncWrite + Unpin, F: FnOnce() + Unpin> AsyncWrite for FirstResponseWriter<W, F> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if !bytes.is_empty() {
+            if let Some(on_response) = this.on_response.take() {
+                on_response();
+            }
+        }
+        std::pin::Pin::new(&mut this.writer).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().writer).poll_shutdown(cx)
+    }
+}
+
 fn is_ggml_rpc_hello(header: &[u8; GGML_RPC_FRAME_HEADER_BYTES]) -> bool {
     let mut size = [0_u8; 8];
     size.copy_from_slice(&header[1..]);
@@ -621,25 +661,49 @@ async fn serve_rpc_peer_connection(
         record_attach_failure(context, generation);
         return;
     }
-    // Counted before the HELLO is relayed, so `llama-server` cannot finish
-    // attaching this device (and pass `/health`) before it shows here.
-    let _attached = AttachedTunnel::new(&context.attached, generation);
-    let _active_traffic = context
-        .traffic
-        .as_ref()
-        .map(|slot| ActiveTunnelGuard::new(slot.active_tunnels.clone()));
-    let traffic_counters = context.traffic.as_ref().map(|slot| slot.counters.clone());
+    let (responded, mut first_response) = oneshot::channel();
+    let mut attached = None;
+    let mut active_traffic = None;
+    let report = {
+        let traffic_counters = context.traffic.as_ref().map(|slot| slot.counters.clone());
 
-    // Replay the HELLO header we consumed, then splice the rest.
-    let (reader, writer) = local.into_split();
-    let local = tokio::io::join(std::io::Cursor::new(header).chain(reader), writer);
-    let report = tunnel
-        .splice_with_counters(
+        // Replay the consumed header and observe the first remote bytes without
+        // assuming anything about the helper's response format.
+        let (reader, writer) = local.into_split();
+        let writer = FirstResponseWriter {
+            writer,
+            on_response: Some(|| {
+                attached = Some(AttachedTunnel::new(&context.attached, generation));
+                active_traffic = context
+                    .traffic
+                    .as_ref()
+                    .map(|slot| ActiveTunnelGuard::new(slot.active_tunnels.clone()));
+                let _ = responded.send(());
+            }),
+        };
+        let local = tokio::io::join(std::io::Cursor::new(header).chain(reader), writer);
+        let splice = tunnel.splice_with_counters(
             local,
             Some(Box::pin(gate_closed(context.gate.clone()))),
             traffic_counters,
-        )
-        .await;
+        );
+        tokio::pin!(splice);
+        tokio::select! {
+            biased;
+            report = &mut splice => report,
+            Ok(()) = &mut first_response => splice.await,
+            () = tokio::time::sleep(context.config.first_response_timeout) => {
+                tracing::warn!(%peer, "trusted-circle RPC helper did not respond before the startup deadline");
+                record_attach_failure(context, generation);
+                return;
+            }
+        }
+    };
+    if attached.is_none() && report.end != ShardRpcSessionEnd::LocalClosed {
+        tracing::warn!(%peer, ?report, "trusted-circle RPC helper closed before responding");
+        record_attach_failure(context, generation);
+        return;
+    }
     if report.end == ShardRpcSessionEnd::LocalClosed {
         tracing::debug!(%peer, ?report, "trusted-circle RPC tunnel closed by llama-server");
     } else {
@@ -807,6 +871,29 @@ mod tests {
             provider_config,
             backend,
         }
+    }
+
+    fn set_one_shot_helper(pair: &Pair, reply: Option<&'static [u8]>) {
+        use phase_net::{ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint};
+
+        pair._provider
+            .set_shard_rpc_handler(Some(ShardRpcHandler::new(move |_, _| async move {
+                let (mut helper, bridge) = tokio::io::duplex(128);
+                tokio::spawn(async move {
+                    let mut request = vec![0; hello().len()];
+                    helper.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, hello());
+                    if let Some(reply) = reply {
+                        helper.write_all(reply).await.unwrap();
+                        helper.shutdown().await.unwrap();
+                    } else {
+                        let mut probe = [0];
+                        let _ = helper.read(&mut probe).await;
+                    }
+                });
+                ShardRpcAdmission::Accept(ShardRpcLocalEndpoint::new(bridge))
+            })))
+            .unwrap();
     }
 
     fn switch_gate(open: bool) -> (RpcClusterGate, Arc<AtomicBool>) {
@@ -1056,6 +1143,75 @@ mod tests {
         assert!(closed_within(&mut live, Duration::from_secs(3)).await);
         drop(live);
         assert!(wait_until(Duration::from_secs(5), || *losses.borrow() > before).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn helper_closing_without_a_hello_response_reports_attach_failure() {
+        let _gate = two_node_gate().await;
+        let pair = provider_and_coordinator(true).await;
+        set_one_shot_helper(&pair, Some(b""));
+        let (gate, _) = switch_gate(true);
+        let (proxies, endpoint) = bind_one(&pair, gate, RpcPeerTunnelConfig::default()).await;
+        let mut failures = proxies.attach_failures();
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_all(&hello()).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), failures.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*failures.borrow(), 1);
+        assert_eq!(proxies.unattached_peers(), [pair.provider_peer]);
+        assert_eq!(*proxies.remote_losses().borrow(), 0);
+        assert!(closed_within(&mut client, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn silent_helper_reports_attach_failure_at_the_response_deadline() {
+        let _gate = two_node_gate().await;
+        let pair = provider_and_coordinator(true).await;
+        set_one_shot_helper(&pair, None);
+        let (gate, _) = switch_gate(true);
+        assert_eq!(
+            RpcPeerTunnelConfig::default().first_response_timeout,
+            Duration::from_secs(5)
+        );
+        let config = RpcPeerTunnelConfig {
+            first_response_timeout: Duration::from_millis(200),
+            ..RpcPeerTunnelConfig::default()
+        };
+        let (proxies, endpoint) = bind_one(&pair, gate, config).await;
+        let mut failures = proxies.attach_failures();
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_all(&hello()).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), failures.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*failures.borrow(), 1);
+        assert_eq!(proxies.unattached_peers(), [pair.provider_peer]);
+        assert!(closed_within(&mut client, Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn helper_closing_after_a_response_does_not_report_attach_failure() {
+        let _gate = two_node_gate().await;
+        let pair = provider_and_coordinator(true).await;
+        set_one_shot_helper(&pair, Some(b"x"));
+        let (gate, _) = switch_gate(true);
+        let (proxies, endpoint) = bind_one(&pair, gate, RpcPeerTunnelConfig::default()).await;
+        let mut client = TcpStream::connect(endpoint).await.unwrap();
+        client.write_all(&hello()).await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"x");
+        drop(client);
+        assert!(wait_until(Duration::from_secs(5), || proxies.live_connections() == 0).await);
+        assert_eq!(*proxies.attach_failures().borrow(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

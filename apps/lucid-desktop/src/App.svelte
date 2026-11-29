@@ -76,6 +76,8 @@
   let pendingProvideModel = $state<ModelEntry | null>(null);
   let onboardingSelected = $state<Record<string, boolean>>({});
   let chatUrlDraft = $state("http://localhost:3000");
+  let pendingContextSize = $state<number | null>(null);
+  let contextSizeError = $state<string | null>(null);
   let updateCheck = $state<DesktopUpdateCheck | null>(null);
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
@@ -367,6 +369,21 @@
       errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleContextSizeChange(size: number) {
+    pendingContextSize = size;
+    contextSizeError = null;
+    try {
+      const status = await lucidApi.updateSettings({ llama_ctx_size: size });
+      if (overview) overview = { ...overview, status };
+      showToast("Context window updated");
+    } catch (err) {
+      contextSizeError = err instanceof Error ? err.message : String(err);
+      await refresh(true);
+    } finally {
+      pendingContextSize = null;
     }
   }
 
@@ -1199,6 +1216,31 @@
         </div>
       </div>
 
+      <div class="field context-window">
+        <label for="context-window">Context Window</label>
+        <select
+          id="context-window"
+          value={pendingContextSize ?? overview.status.llama_ctx_size}
+          disabled={pendingContextSize !== null}
+          aria-describedby="context-window-help"
+          onchange={(event) => handleContextSizeChange(Number(event.currentTarget.value))}
+        >
+          <option value={8192}>8K (Default)</option>
+          <option value={16384}>16K</option>
+          <option value={32768}>32K (Coding)</option>
+          <option value={65536}>64K</option>
+          <option value={131072}>128K (High VRAM)</option>
+          <option value={262144}>256K (Max VRAM)</option>
+        </select>
+        <div class="row-help" id="context-window-help" aria-live="polite">
+          {pendingContextSize === null ? "Changing the context window restarts the local engine." : "Restarting the local engine…"}
+          {#if (pendingContextSize ?? overview.status.llama_ctx_size) >= 131072}
+            <div class="context-vram-warning">FP16 KV cache at 128K–256K uses ~16–64+ GiB extra RAM/VRAM and may OOM smaller cluster helpers.</div>
+          {/if}
+        </div>
+        {#if contextSizeError}<div class="row-help" role="alert">{contextSizeError}</div>{/if}
+      </div>
+
       <div class="field">
         <label for="chat-url">Chat App URL (Open WebUI)</label>
         <div class="inline-field">
@@ -1796,6 +1838,21 @@
   .field label {
     font-size: 12.5px;
     font-weight: 600;
+  }
+
+  .context-window select {
+    align-self: flex-start;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    color: inherit;
+    font: inherit;
+  }
+
+  .context-vram-warning {
+    color: var(--amber);
+    margin-top: 4px;
   }
 
   .inline-field {

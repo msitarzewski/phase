@@ -62,7 +62,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1303,6 +1303,7 @@ pub struct ModelRegistry {
     /// is fully validated during construction and atomically replaced before a
     /// newly accepted resolution can be returned.
     alias_replay_state_path: Option<Arc<PathBuf>>,
+    gguf_hash_cache: Option<Arc<GgufHashCache>>,
 
     /// Serializes alias replay comparison, durable checkpoint replacement, and
     /// the corresponding in-memory commit.
@@ -1511,6 +1512,7 @@ impl ModelRegistry {
             refresh_interval: TTL_REFRESH_INTERVAL,
             accepted_alias_records: Arc::new(RwLock::new(HashMap::new())),
             alias_replay_state_path: None,
+            gguf_hash_cache: None,
             alias_replay_update: Arc::new(Mutex::new(())),
             accepted_content_provider_records: Arc::new(RwLock::new(HashMap::new())),
             catalog_refresh_task: Mutex::new(None),
@@ -1546,6 +1548,20 @@ impl ModelRegistry {
         };
         let mut registry = Self::new(identity, transport);
         registry.accepted_alias_records = Arc::new(RwLock::new(accepted));
+        // Cache hits require a stable file identity and change time in addition
+        // to size and mtime. Standard Windows metadata does not guarantee both,
+        // so always verify the bytes there.
+        if cfg!(unix) {
+            let mut cache_name = path
+                .file_name()
+                .context("missing registry state filename")?
+                .to_os_string();
+            cache_name.push(".gguf-hashes-v1.json");
+            registry.gguf_hash_cache = Some(Arc::new(GgufHashCache::new(
+                path.with_file_name(cache_name),
+                registry.identity.clone(),
+            )));
+        }
         registry.alias_replay_state_path = Some(Arc::new(path));
         Ok(registry)
     }
@@ -1573,6 +1589,7 @@ impl ModelRegistry {
             refresh_interval,
             accepted_alias_records: Arc::new(RwLock::new(HashMap::new())),
             alias_replay_state_path: None,
+            gguf_hash_cache: None,
             alias_replay_update: Arc::new(Mutex::new(())),
             accepted_content_provider_records: Arc::new(RwLock::new(HashMap::new())),
             catalog_refresh_task: Mutex::new(None),
@@ -1842,12 +1859,14 @@ impl ModelRegistry {
         backend: &str,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
+        let cache = self.gguf_hash_cache.clone();
         let (model_cid, size_bytes) = tokio::task::spawn_blocking(move || {
             import_gguf_bytes(
                 &artifact_store,
                 &source_root,
                 &source_path,
                 &verified_model_dir,
+                cache.as_deref(),
             )
         })
         .await
@@ -1881,12 +1900,14 @@ impl ModelRegistry {
         backend: &str,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
+        let cache = self.gguf_hash_cache.clone();
         let (model_cid, size_bytes) = tokio::task::spawn_blocking(move || {
             import_gguf_file_bytes(
                 &artifact_store,
                 &source_root,
                 &source_path,
                 &verified_model_dir,
+                cache.as_deref(),
             )
         })
         .await
@@ -2802,18 +2823,313 @@ impl ModelRegistry {
     }
 }
 
+const MAX_GGUF_HASH_CACHE_ENTRIES: usize = 4096;
+const MAX_GGUF_HASH_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GgufFileStamp {
+    file_size: u64,
+    read_only: bool,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    // Detect byte changes even if the original mtime is restored.
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+impl GgufFileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+
+        if !metadata.file_type().is_file() {
+            bail!("expected a regular file; symlinks are not accepted");
+        }
+        let (mtime_secs, mtime_nanos) = match metadata.modified()?.duration_since(UNIX_EPOCH) {
+            Ok(time) => (i64::try_from(time.as_secs())?, time.subsec_nanos()),
+            Err(error) => {
+                let time = error.duration();
+                let seconds = i64::try_from(time.as_secs())?;
+                match time.subsec_nanos() {
+                    0 => (-seconds, 0),
+                    nanos => (-seconds - 1, 1_000_000_000 - nanos),
+                }
+            }
+        };
+        Ok(Self {
+            file_size: metadata.len(),
+            read_only: metadata.permissions().readonly(),
+            mtime_secs,
+            mtime_nanos,
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            ctime_secs: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nanos: metadata.ctime_nsec(),
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GgufFileKey {
+    path: PathBuf,
+    stamp: GgufFileStamp,
+}
+
+impl GgufFileKey {
+    fn inspect(path: &Path) -> Result<Self> {
+        let stamp = GgufFileStamp::from_metadata(&fs::symlink_metadata(path)?)?;
+        let canonical = path.canonicalize()?;
+        if GgufFileStamp::from_metadata(&fs::symlink_metadata(&canonical)?)? != stamp {
+            bail!("file changed while resolving path {path:?}");
+        }
+        Ok(Self {
+            path: canonical,
+            stamp,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GgufHashEntry {
+    source: GgufFileKey,
+    stored: GgufFileKey,
+    worker_link: GgufFileKey,
+    cid: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GgufHashCacheFile {
+    entries: Vec<GgufHashEntry>,
+    signature: String,
+}
+
+struct GgufHashCache {
+    path: PathBuf,
+    identity: NodeIdentity,
+    write_lock: std::sync::Mutex<()>,
+    #[cfg(test)]
+    source_hashes: std::sync::atomic::AtomicUsize,
+}
+
+impl GgufHashCache {
+    fn new(path: PathBuf, identity: NodeIdentity) -> Self {
+        Self {
+            path,
+            identity,
+            write_lock: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            source_hashes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn signing_bytes(entries: &[GgufHashEntry]) -> Result<Vec<u8>> {
+        let mut bytes = b"lucidd.gguf-hash-cache.v1\0".to_vec();
+        serde_json::to_writer(&mut bytes, entries)?;
+        Ok(bytes)
+    }
+
+    fn read(&self) -> Result<Vec<GgufHashEntry>> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        let stamp = GgufFileStamp::from_metadata(&metadata)?;
+        validate_alias_replay_permissions(&metadata)?;
+        if stamp.file_size > MAX_GGUF_HASH_CACHE_BYTES {
+            bail!("GGUF hash cache exceeds its byte limit");
+        }
+        let file = fs::File::open(&self.path)?;
+        if GgufFileStamp::from_metadata(&file.metadata()?)? != stamp {
+            bail!("GGUF hash cache changed while opening");
+        }
+        let mut bytes = Vec::with_capacity(stamp.file_size as usize);
+        file.take(MAX_GGUF_HASH_CACHE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != stamp.file_size
+            || GgufFileStamp::from_metadata(&fs::symlink_metadata(&self.path)?)? != stamp
+        {
+            bail!("GGUF hash cache changed while reading");
+        }
+        let cache: GgufHashCacheFile = serde_json::from_slice(&bytes)?;
+        if cache.entries.len() > MAX_GGUF_HASH_CACHE_ENTRIES {
+            bail!("GGUF hash cache exceeds its entry limit");
+        }
+        let signature = Signature::from_slice(&hex::decode(cache.signature)?)?;
+        self.identity
+            .verifying_key()
+            .verify_strict(&Self::signing_bytes(&cache.entries)?, &signature)?;
+        Ok(cache.entries)
+    }
+
+    fn hit(
+        &self,
+        source: &GgufFileKey,
+        store: &ArtifactStore,
+        verified_model_dir: &Path,
+    ) -> Option<ModelCid> {
+        let entry = self
+            .read()
+            .ok()?
+            .into_iter()
+            .find(|entry| entry.source == *source)?;
+        let blob_id = BlobId::from_hex(&entry.cid)?;
+        let model_cid = ModelCid::from_hex(blob_id.as_str()).ok()?;
+        let stored = GgufFileKey::inspect(&store.get_blob_path(&blob_id)?).ok()?;
+        let worker_link =
+            GgufFileKey::inspect(&verified_model_dir.join(format!("{}.gguf", blob_id.as_str())))
+                .ok()?;
+        if stored != entry.stored
+            || worker_link != entry.worker_link
+            || !stored.stamp.read_only
+            || !worker_link.stamp.read_only
+            || stored.stamp.file_size != source.stamp.file_size
+            || worker_link.stamp.file_size != source.stamp.file_size
+            || GgufFileKey::inspect(&source.path).ok()? != *source
+        {
+            return None;
+        }
+        Some(model_cid)
+    }
+
+    fn remember(&self, entry: GgufHashEntry) -> Result<()> {
+        let _lock = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.read().unwrap_or_default();
+        entries.retain(|previous| previous.source.path != entry.source.path);
+        if entries.len() >= MAX_GGUF_HASH_CACHE_ENTRIES {
+            entries.remove(0);
+        }
+        entries.push(entry);
+        let mut cache = GgufHashCacheFile {
+            entries,
+            signature: String::new(),
+        };
+        loop {
+            cache.signature = hex::encode(
+                self.identity
+                    .signing_key()
+                    .sign(&Self::signing_bytes(&cache.entries)?)
+                    .to_bytes(),
+            );
+            let bytes = serde_json::to_vec(&cache)?;
+            if bytes.len() as u64 <= MAX_GGUF_HASH_CACHE_BYTES {
+                return write_private_registry_file(&self.path, &bytes);
+            }
+            if cache.entries.len() == 1 {
+                bail!("GGUF hash cache entry exceeds its byte limit");
+            }
+            // Bound serialization work as well as the on-disk cache size.
+            cache.entries.drain(..cache.entries.len() / 2);
+        }
+    }
+}
+
+fn materialize_gguf(
+    artifact_store: &ArtifactStore,
+    verified_model_dir: &Path,
+    source: GgufFileKey,
+    cache: Option<&GgufHashCache>,
+) -> Result<(ModelCid, u64)> {
+    let size_bytes = source.stamp.file_size;
+    if size_bytes == 0 || size_bytes > MAX_MODEL_SIZE_BYTES {
+        bail!("source GGUF must be non-empty and within the supported model size");
+    }
+    if let Some(cid) =
+        cache.and_then(|cache| cache.hit(&source, artifact_store, verified_model_dir))
+    {
+        return Ok((cid, size_bytes));
+    }
+
+    let mut file = fs::File::open(&source.path)?;
+    if GgufFileStamp::from_metadata(&file.metadata()?)? != source.stamp {
+        bail!("source GGUF changed while opening");
+    }
+    #[cfg(test)]
+    if let Some(cache) = cache {
+        cache
+            .source_hashes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let blob_id = hash_open_gguf(&mut file, size_bytes)?;
+    file.rewind()?;
+    let installed = artifact_store.install_blob(&mut file, &blob_id, size_bytes)?;
+    if GgufFileStamp::from_metadata(&file.metadata()?)? != source.stamp
+        || GgufFileKey::inspect(&source.path)? != source
+    {
+        bail!("source GGUF changed during verification");
+    }
+    let model_cid = ModelCid::from_hex(blob_id.as_str())?;
+    publish_worker_model_link(
+        &installed.path,
+        verified_model_dir,
+        model_cid,
+        &blob_id,
+        size_bytes,
+    )?;
+
+    if let Some(cache) = cache {
+        let result = (|| -> Result<()> {
+            cache.remember(GgufHashEntry {
+                source,
+                stored: GgufFileKey::inspect(&installed.path)?,
+                worker_link: GgufFileKey::inspect(
+                    &verified_model_dir.join(format!("{}.gguf", blob_id.as_str())),
+                )?,
+                cid: blob_id.as_str().to_owned(),
+            })
+        })();
+        if let Err(error) = result {
+            debug!(%error, "could not update the GGUF hash cache");
+        }
+    }
+    Ok((model_cid, size_bytes))
+}
+
+fn hash_open_gguf(file: &mut fs::File, expected_size: u64) -> Result<BlobId> {
+    let mut reader = file.take(expected_size + 1);
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if reader.limit() != 1 {
+        bail!("source GGUF size changed while hashing");
+    }
+    BlobId::from_hex(&hex::encode(hasher.finish().as_ref())).context("encode source GGUF SHA-256")
+}
+
 fn import_gguf_bytes(
     artifact_store: &ArtifactStore,
     source_root: &Path,
     source_path: &Path,
     verified_model_dir: &Path,
+    cache: Option<&GgufHashCache>,
 ) -> Result<(ModelCid, u64)> {
     let canonical_root = source_root
         .canonicalize()
         .with_context(|| format!("canonicalize source model directory {source_root:?}"))?;
-    let canonical_source = source_path
-        .canonicalize()
-        .with_context(|| format!("canonicalize source GGUF {source_path:?}"))?;
+    let source = GgufFileKey::inspect(source_path)
+        .with_context(|| format!("inspect source GGUF {source_path:?}"))?;
+    let canonical_source = &source.path;
     if canonical_source.parent() != Some(canonical_root.as_path()) {
         bail!("source GGUF must be a direct child of the configured model directory");
     }
@@ -2824,29 +3140,8 @@ fn import_gguf_bytes(
     {
         bail!("source model must have the .gguf extension");
     }
-    let metadata = canonical_source
-        .metadata()
-        .with_context(|| format!("inspect source GGUF {canonical_source:?}"))?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        bail!("source GGUF must be a non-empty regular file");
-    }
-    if metadata.len() > MAX_MODEL_SIZE_BYTES {
-        bail!("source GGUF exceeds the supported model size");
-    }
 
-    let (blob_id, size_bytes) = ArtifactStore::compute_blob_id(&canonical_source)?;
-    let installed =
-        artifact_store.install_blob_from_path(&canonical_source, &blob_id, size_bytes)?;
-    let model_cid = ModelCid::from_hex(blob_id.as_str())?;
-
-    publish_worker_model_link(
-        &installed.path,
-        verified_model_dir,
-        model_cid,
-        &blob_id,
-        size_bytes,
-    )?;
-    Ok((model_cid, size_bytes))
+    materialize_gguf(artifact_store, verified_model_dir, source, cache)
 }
 
 fn import_gguf_file_bytes(
@@ -2854,51 +3149,26 @@ fn import_gguf_file_bytes(
     source_root: &Path,
     source_path: &Path,
     verified_model_dir: &Path,
+    cache: Option<&GgufHashCache>,
 ) -> Result<(ModelCid, u64)> {
     let canonical_root = source_root
         .canonicalize()
         .with_context(|| format!("canonicalize source root {source_root:?}"))?;
-    let link_meta = std::fs::symlink_metadata(source_path)
+    let source = GgufFileKey::inspect(source_path)
         .with_context(|| format!("inspect source GGUF {source_path:?}"))?;
-    if link_meta.file_type().is_symlink() {
-        bail!("source GGUF must not be a symlink");
-    }
-    let canonical_source = source_path
-        .canonicalize()
-        .with_context(|| format!("canonicalize source GGUF {source_path:?}"))?;
+    let canonical_source = &source.path;
     if !canonical_source.starts_with(&canonical_root) {
         bail!("source GGUF escapes its approved model root");
-    }
-    let metadata = canonical_source
-        .metadata()
-        .with_context(|| format!("inspect source GGUF {canonical_source:?}"))?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        bail!("source GGUF must be a non-empty regular file");
-    }
-    if metadata.len() > MAX_MODEL_SIZE_BYTES {
-        bail!("source GGUF exceeds the supported model size");
     }
     let has_gguf_ext = canonical_source
         .extension()
         .and_then(|value| value.to_str())
         == Some("gguf");
-    if !has_gguf_ext && !crate::runtime_manager::has_gguf_magic(&canonical_source) {
+    if !has_gguf_ext && !crate::runtime_manager::has_gguf_magic(canonical_source) {
         bail!("source model must have .gguf extension or valid GGUF header");
     }
 
-    let (blob_id, size_bytes) = ArtifactStore::compute_blob_id(&canonical_source)?;
-    let installed =
-        artifact_store.install_blob_from_path(&canonical_source, &blob_id, size_bytes)?;
-    let model_cid = ModelCid::from_hex(blob_id.as_str())?;
-
-    publish_worker_model_link(
-        &installed.path,
-        verified_model_dir,
-        model_cid,
-        &blob_id,
-        size_bytes,
-    )?;
-    Ok((model_cid, size_bytes))
+    materialize_gguf(artifact_store, verified_model_dir, source, cache)
 }
 
 fn publish_worker_model_link(
@@ -3148,10 +3418,6 @@ fn write_alias_replay_state(
     if accepted.len() > MAX_TRACKED_ALIAS_RECORDS {
         bail!("alias replay state exceeds its entry limit");
     }
-    let parent = alias_replay_parent(path);
-    ensure_alias_replay_parent(parent)?;
-    reject_non_regular_alias_replay_path(path, true)?;
-
     let mut entries = accepted
         .iter()
         .map(
@@ -3177,6 +3443,13 @@ fn write_alias_replay_state(
         bail!("alias replay-state file exceeds its byte limit");
     }
 
+    write_private_registry_file(path, &bytes)
+}
+
+fn write_private_registry_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = alias_replay_parent(path);
+    ensure_alias_replay_parent(parent)?;
+    reject_non_regular_alias_replay_path(path, true)?;
     let temporary_path = alias_replay_temporary_path(path);
     let result = (|| -> Result<()> {
         let mut options = fs::OpenOptions::new();
@@ -3189,8 +3462,8 @@ fn write_alias_replay_state(
         let mut file = options
             .open(&temporary_path)
             .with_context(|| format!("create alias replay-state file {temporary_path:?}"))?;
-        file.write_all(&bytes)
-            .context("write alias replay-state file")?;
+        file.write_all(bytes)
+            .context("write private registry file")?;
         file.sync_all().context("sync alias replay-state file")?;
         validate_alias_replay_permissions(
             &file

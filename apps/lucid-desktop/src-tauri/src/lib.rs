@@ -37,6 +37,29 @@ use tokio::sync::Mutex;
 
 const DEFAULT_API_PORT: u16 = 11435;
 const DEFAULT_CHAT_URL: &str = "http://localhost:3000";
+const ALLOWED_LLAMA_CTX_SIZES: [u32; 6] = [8192, 16384, 32768, 65536, 131072, 262144];
+
+fn default_llama_ctx_size() -> u32 {
+    ALLOWED_LLAMA_CTX_SIZES[0]
+}
+
+fn validate_llama_ctx_size(size: u32) -> Result<u32> {
+    if !ALLOWED_LLAMA_CTX_SIZES.contains(&size) {
+        bail!("Invalid context window {size}. Choose 8K, 16K, 32K, 64K, 128K, or 256K.");
+    }
+    Ok(size)
+}
+
+fn deserialize_llama_ctx_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|size| u32::try_from(size).ok())
+        .and_then(|size| validate_llama_ctx_size(size).ok())
+        .unwrap_or_else(default_llama_ctx_size))
+}
 const MAX_INVITATION_LEN: usize = 16 * 1024;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -65,6 +88,11 @@ fn parse_trust_label(value: &str) -> Option<&'static str> {
 struct DesktopPrefs {
     api_port: u16,
     chat_app_url: String,
+    #[serde(
+        default = "default_llama_ctx_size",
+        deserialize_with = "deserialize_llama_ctx_size"
+    )]
+    llama_ctx_size: u32,
 }
 
 impl Default for DesktopPrefs {
@@ -72,6 +100,7 @@ impl Default for DesktopPrefs {
         Self {
             api_port: DEFAULT_API_PORT,
             chat_app_url: DEFAULT_CHAT_URL.to_string(),
+            llama_ctx_size: default_llama_ctx_size(),
         }
     }
 }
@@ -92,6 +121,7 @@ struct AppController {
     state_dir: PathBuf,
     daemon: Mutex<Option<ManagedDaemon>>,
     prefs: Mutex<DesktopPrefs>,
+    settings_update: Mutex<()>,
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
     updating: std::sync::atomic::AtomicBool,
@@ -112,6 +142,7 @@ impl AppController {
             state_dir,
             daemon: Mutex::new(None),
             prefs: Mutex::new(prefs),
+            settings_update: Mutex::new(()),
             http,
             active_chat: Mutex::new(None),
             updating: std::sync::atomic::AtomicBool::new(false),
@@ -195,6 +226,9 @@ impl AppController {
         cmd.arg("--artifact-dir").arg(&artifact_dir);
         cmd.arg("--control-token-file").arg(&token_path);
         cmd.arg("--exit-on-stdin-eof");
+        let ctx_size = validate_llama_ctx_size(prefs.llama_ctx_size)
+            .unwrap_or_else(|_| default_llama_ctx_size());
+        cmd.arg("--llama-ctx-size").arg(ctx_size.to_string());
 
         // Optional isolated acceptance relay list (validated strictly).
         if let Ok(raw_relays) = std::env::var("LUCID_RELAY_PEERS") {
@@ -378,6 +412,7 @@ struct SettingsPatch {
     cluster_rpc_peers: Option<Vec<String>>,
     cluster_tensor_split: Option<Option<String>>,
     chat_app_url: Option<String>,
+    llama_ctx_size: Option<u32>,
 }
 
 #[tauri::command]
@@ -439,6 +474,7 @@ async fn get_overview(
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
+    let _update = ctrl.settings_update.lock().await;
     build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
 }
 
@@ -463,6 +499,10 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         obj.insert(
             "chat_app_url".to_string(),
             serde_json::json!(prefs.chat_app_url),
+        );
+        obj.insert(
+            "llama_ctx_size".to_string(),
+            serde_json::json!(prefs.llama_ctx_size),
         );
     }
 
@@ -614,28 +654,62 @@ async fn update_settings(
     settings: SettingsPatch,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
-    if let Some(chat_url) = &settings.chat_app_url {
-        let validated = validate_chat_app_url(chat_url).map_err(|e| e.to_string())?;
-        let mut prefs = ctrl.prefs.lock().await;
-        prefs.chat_app_url = validated;
-        save_prefs(&ctrl.state_dir, &prefs).map_err(|e| e.to_string())?;
+    let context_size = settings
+        .llama_ctx_size
+        .map(validate_llama_ctx_size)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let chat_url = settings
+        .chat_app_url
+        .as_deref()
+        .map(validate_chat_app_url)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let _update = ctrl.settings_update.lock().await;
+
+    if settings.onboarding_completed.is_some()
+        || settings.manual_pause.is_some()
+        || settings.auto_pause_on_battery.is_some()
+        || settings.thermal_limit_c.is_some()
+        || settings.cluster_enabled.is_some()
+        || settings.cluster_rpc_peers.is_some()
+        || settings.cluster_tensor_split.is_some()
+    {
+        ctrl.api_post(
+            &app,
+            "/api/lucid/settings",
+            serde_json::json!({
+                "onboarding_completed": settings.onboarding_completed,
+                "manual_pause": settings.manual_pause,
+                "auto_pause_on_battery": settings.auto_pause_on_battery,
+                "thermal_limit_c": settings.thermal_limit_c,
+                "cluster_enabled": settings.cluster_enabled,
+                "cluster_rpc_peers": settings.cluster_rpc_peers,
+                "cluster_tensor_split": settings.cluster_tensor_split,
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     }
-    ctrl.api_post(
-        &app,
-        "/api/lucid/settings",
-        serde_json::json!({
-            "onboarding_completed": settings.onboarding_completed,
-            "manual_pause": settings.manual_pause,
-            "auto_pause_on_battery": settings.auto_pause_on_battery,
-            "thermal_limit_c": settings.thermal_limit_c,
-            "cluster_enabled": settings.cluster_enabled,
-            "cluster_rpc_peers": settings.cluster_rpc_peers,
-            "cluster_tensor_split": settings.cluster_tensor_split,
-        }),
-        Duration::from_secs(10),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+
+    let mut prefs = ctrl.prefs.lock().await;
+    let restart = context_size.is_some_and(|size| size != prefs.llama_ctx_size);
+    if restart || chat_url.is_some() {
+        let mut next = prefs.clone();
+        if let Some(size) = context_size {
+            next.llama_ctx_size = size;
+        }
+        if let Some(url) = chat_url {
+            next.chat_app_url = url;
+        }
+        save_prefs(&ctrl.state_dir, &next).map_err(|e| e.to_string())?;
+        *prefs = next;
+    }
+    drop(prefs);
+    if restart {
+        ctrl.stop_daemon().await;
+    }
     let ov = build_overview(&app, &ctrl)
         .await
         .map_err(|e| e.to_string())?;
@@ -1931,6 +2005,38 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_only_allowlisted_context_windows() {
+        for size in ALLOWED_LLAMA_CTX_SIZES {
+            assert_eq!(validate_llama_ctx_size(size).unwrap(), size);
+        }
+        for size in [0, 4096, 999999, u32::MAX] {
+            assert!(validate_llama_ctx_size(size).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_prefs_load_legacy_and_corrupt_context_sizes() {
+        let legacy = serde_json::json!({"api_port": 8080, "chat_app_url": "http://localhost:4000"});
+        let prefs: DesktopPrefs = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(prefs.llama_ctx_size, 8192);
+        for value in [
+            serde_json::json!(4096),
+            serde_json::json!("bad"),
+            serde_json::Value::Null,
+        ] {
+            let mut saved = legacy.clone();
+            saved["llama_ctx_size"] = value;
+            let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
+            assert_eq!(prefs.llama_ctx_size, 8192);
+            assert_eq!(prefs.api_port, 8080);
+        }
+        let mut saved = legacy;
+        saved["llama_ctx_size"] = serde_json::json!(262144);
+        let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(prefs.llama_ctx_size, 262144);
+    }
 
     #[test]
     fn windows_update_selects_setup_exe_and_rejects_cli_zip() {
