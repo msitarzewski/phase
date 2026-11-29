@@ -24,9 +24,9 @@ on:
         default: true
         type: boolean
       require_windows_signing:
-        description: "Fail Windows build if Azure Artifact Signing secrets are not configured"
+        description: "Require Azure Artifact Signing for Windows release assets"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -34,6 +34,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  LUCID_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-linux:
@@ -162,7 +163,7 @@ jobs:
             ${{ runner.temp }}/dist-upload/*.dmg
 
   build-windows-x86_64:
-    name: Build Windows x86_64 (CLI)
+    name: Build Windows x86_64 (CLI + Desktop .exe)
     runs-on: windows-latest
     environment: release
     permissions:
@@ -181,7 +182,14 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: . -> target
+          workspaces: |
+            . -> target
+            apps/lucid-desktop/src-tauri -> target
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Build Windows CLI
         shell: pwsh
@@ -200,7 +208,7 @@ jobs:
           AZ_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZ_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           AZ_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          REQUIRE_SIGNING: ${{ inputs.require_windows_signing }}
+          REQUIRE_SIGNING: ${{ github.event_name != 'workflow_dispatch' || inputs.require_windows_signing }}
         run: |
           $signVars = @($env:SIGN_ENDPOINT, $env:SIGN_ACCOUNT, $env:SIGN_PROFILE) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
           if ($signVars.Count -eq 0) {
@@ -251,6 +259,97 @@ jobs:
           pwsh -NoProfile -File scripts/sign-windows-binary.ps1 `
             -Path "target\x86_64-pc-windows-msvc\release\lucidd.exe"
 
+      - name: Stage Windows Desktop sidecar
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.sign_cfg.outputs.mode }}
+        run: |
+          $source = "target\x86_64-pc-windows-msvc\release\lucidd.exe"
+          $stage = "apps\lucid-desktop\src-tauri\binaries"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $source -Destination "$stage\lucidd-x86_64-pc-windows-msvc.exe"
+          if ($env:SIGNING_MODE -ne "skip") {
+            $signature = Get-AuthenticodeSignature -LiteralPath $source
+            $subject = $signature.SignerCertificate.Subject
+            if ($signature.Status -ne "Valid" -or [string]::IsNullOrWhiteSpace($subject) -or $subject -match "[\r\n]") {
+              throw "Unable to pin the Azure-signed LUCID publisher subject."
+            }
+            "LUCID_WINDOWS_PUBLISHER_SUBJECT=$subject" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Check Windows Desktop
+        shell: pwsh
+        run: |
+          Push-Location apps/lucid-desktop
+          try {
+            npm ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE)" }
+            npm run check
+            if ($LASTEXITCODE -ne 0) { throw "npm run check failed ($LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
+          cargo test --locked --manifest-path apps/lucid-desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Windows Desktop tests failed ($LASTEXITCODE)" }
+
+      - name: Build, sign, and verify Windows Desktop NSIS installer
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.sign_cfg.outputs.mode }}
+          LUCID_AZURE_SIGN_ENDPOINT: ${{ secrets.LUCID_AZURE_SIGN_ENDPOINT }}
+          LUCID_AZURE_SIGN_ACCOUNT: ${{ secrets.LUCID_AZURE_SIGN_ACCOUNT }}
+          LUCID_AZURE_SIGN_PROFILE: ${{ secrets.LUCID_AZURE_SIGN_PROFILE }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          $signScript = Join-Path $env:GITHUB_WORKSPACE "scripts\sign-windows-binary.ps1"
+          $buildArgs = @("tauri", "build", "--target", "x86_64-pc-windows-msvc", "--bundles", "nsis")
+          if ($env:SIGNING_MODE -ne "skip") {
+            $configPath = Join-Path $env:RUNNER_TEMP "tauri-windows-signing.json"
+            @{
+              bundle = @{ windows = @{ signCommand = @{
+                cmd = "pwsh"
+                args = @("-NoProfile", "-NonInteractive", "-File", $signScript, "-Path", "%1")
+              } } }
+            } | ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
+            $buildArgs += @("--config", $configPath)
+          }
+
+          Push-Location apps/lucid-desktop
+          try {
+            npx @buildArgs
+            if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS build failed ($LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
+
+          $release = "apps\lucid-desktop\src-tauri\target\x86_64-pc-windows-msvc\release"
+          $setups = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -File -Filter "*-setup.exe")
+          if ($setups.Count -ne 1) { throw "Expected one NSIS setup executable, found $($setups.Count)" }
+          $inner = (Resolve-Path -LiteralPath "$release\lucid-desktop.exe").ProviderPath
+          $setup = $setups[0].FullName
+          if ($env:SIGNING_MODE -ne "skip") {
+            & $signScript -VerifyOnly -Path @($inner, $setup)
+            foreach ($path in @($inner, $setup)) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $path
+              if ($signature.SignerCertificate.Subject -cne $env:LUCID_WINDOWS_PUBLISHER_SUBJECT) {
+                throw "Windows Desktop publisher does not match the signed sidecar: $path"
+              }
+            }
+            $env:LUCID_TEST_SIGNED_INSTALLER = $setup
+            $env:LUCID_TEST_SIGNED_DESKTOP = $inner
+            cargo test --locked --manifest-path apps/lucid-desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc windows_release_installer_signature_verifies
+            if ($LASTEXITCODE -ne 0) { throw "Windows installer signature contract failed ($LASTEXITCODE)" }
+          }
+
+          $versionMatch = Select-String -Path apps/lucid-desktop/src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if ($null -eq $versionMatch) { throw "Could not read LUCID Desktop version" }
+          $version = $versionMatch.Matches[0].Groups[1].Value
+          $upload = Join-Path $env:RUNNER_TEMP "dist-upload"
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+          Copy-Item -LiteralPath $setup -Destination "$upload\LUCID-$version-x86_64-pc-windows-msvc-setup.exe"
+
       - name: Azure Logout (OIDC)
         if: always() && steps.sign_cfg.outputs.mode == 'oidc'
         shell: pwsh
@@ -275,6 +374,7 @@ jobs:
             "target\x86_64-pc-windows-msvc\release\lucidd.exe" `
             "$stage\bin\lucidd.exe"
           & "$stage\bin\lucidd.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "lucidd.exe smoke test failed ($LASTEXITCODE)" }
           Compress-Archive `
             -Path "$stage\*" `
             -DestinationPath "$upload\$bundleName.zip" `
@@ -284,7 +384,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bundle-x86_64-pc-windows-msvc
-          path: ${{ runner.temp }}/dist-upload/*.zip
+          path: |
+            ${{ runner.temp }}/dist-upload/*.zip
+            ${{ runner.temp }}/dist-upload/*.exe
+          if-no-files-found: error
 
   publish:
     name: Checksum & Publish GitHub Release
@@ -300,7 +403,10 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: release-artifacts
         run: |
-          LC_ALL=C sha256sum -- *.tar.gz *.zip *.dmg *.deb | sort -k2 > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(*.tar.gz *.zip *.dmg *.deb *.exe)
+          ((${#files[@]} > 0))
+          LC_ALL=C sha256sum -- "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Resolve release tag

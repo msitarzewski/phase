@@ -5,6 +5,10 @@ param(
     [string]$Repo = $(if ($env:PHASE_RELEASE_REPO) { $env:PHASE_RELEASE_REPO } else { "msitarzewski/phase" }),
     [string]$Tag = $(if ($env:PHASE_RELEASE_TAG) { $env:PHASE_RELEASE_TAG } else { "latest" }),
     [string]$FromDir = "",
+    [Alias("App")][switch]$Desktop,
+    [switch]$Silent,
+    [switch]$AllowUnsigned,
+    [string]$ExpectedPublisher = "",
     [string]$InstallDir = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "LUCID\bin" } else { throw "LOCALAPPDATA is not set" })
 )
 
@@ -14,8 +18,7 @@ $ProgressPreference = "SilentlyContinue"
 
 if ($PSVersionTable.PSEdition -eq "Desktop") {
     # Windows PowerShell 5.1 (.NET Framework 4.8) may default to older TLS protocols.
-    [Net.ServicePointManager]::SecurityProtocol =
-        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
 
 $Target = "x86_64-pc-windows-msvc"
@@ -75,6 +78,29 @@ function Get-ExpectedHash {
     return $checksumMatches[0]
 }
 
+function Assert-LucidAuthenticode {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+
+    $sig = Get-AuthenticodeSignature -LiteralPath $FilePath
+    if ($AllowUnsigned -and $sig.Status -eq "NotSigned" -and
+        $null -eq $sig.SignerCertificate -and $null -eq $sig.TimeStamperCertificate) {
+        Write-Warning "Installing an unsigned test build because -AllowUnsigned was supplied."
+        return
+    }
+    if ($sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate -or
+        $null -eq $sig.TimeStamperCertificate) {
+        throw "A valid, timestamped Authenticode signature is required for $FilePath (status: $($sig.Status))."
+    }
+    $eku = $sig.SignerCertificate.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.37" }
+    if ($null -eq $eku -or "1.3.6.1.5.5.7.3.3" -notin $eku.EnhancedKeyUsages.Value) {
+        throw "The signer does not have the Code Signing certificate EKU."
+    }
+    if ($ExpectedPublisher -and $sig.SignerCertificate.Subject -cne $ExpectedPublisher) {
+        throw "The installer signature does not match the expected publisher."
+    }
+    Write-Host "Verified Authenticode publisher: $($sig.SignerCertificate.Subject)"
+}
+
 function Assert-SafeArchivePaths {
     param([Parameter(Mandatory = $true)][string]$Archive)
 
@@ -123,6 +149,13 @@ if ($arch -ne "AMD64") {
     throw "This installer supports Windows x86_64 only (detected: $arch)"
 }
 
+if ($Silent -and -not $Desktop) {
+    throw "-Silent applies only to the Windows Desktop installer"
+}
+if ($AllowUnsigned -and $ExpectedPublisher) {
+    throw "-AllowUnsigned cannot be combined with -ExpectedPublisher"
+}
+
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lucid-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
@@ -142,6 +175,12 @@ try {
         Invoke-LucidDownload -Uri "$baseUrl/SHA256SUMS.txt" -Destination $sumsFile
     }
 
+    $assetPattern = if ($Desktop) {
+        "^LUCID-.+-" + [regex]::Escape($Target) + "-setup\.exe$"
+    }
+    else {
+        "^lucidd-.+-" + [regex]::Escape($Target) + "\.zip$"
+    }
     $archiveName = @(
         Get-Content -LiteralPath $sumsFile |
             ForEach-Object {
@@ -149,16 +188,16 @@ try {
                     $Matches.file
                 }
             } |
-            Where-Object { $_ -match ("^lucidd-.+-" + [regex]::Escape($Target) + "\.zip$") }
+            Where-Object { $_ -cmatch $assetPattern }
     )
     if ($archiveName.Count -ne 1) {
-        throw "Expected exactly one $Target archive in SHA256SUMS.txt; found $($archiveName.Count)"
+        throw "Expected exactly one $Target asset matching $assetPattern in SHA256SUMS.txt; found $($archiveName.Count)"
     }
     $archiveName = $archiveName[0]
     if (
-        [System.IO.Path]::GetFileName($archiveName) -ne $archiveName -or
-        $archiveName.Contains("/") -or
-        $archiveName.Contains("\")
+        $archiveName -cnotmatch '^[A-Za-z0-9._-]+$' -or
+        $archiveName.Contains("..") -or
+        [System.IO.Path]::GetFileName($archiveName) -cne $archiveName
     ) {
         throw "Archive name in SHA256SUMS.txt is not a plain file name"
     }
@@ -179,6 +218,20 @@ try {
     }
     Write-Host "Verified SHA-256 ($archiveName): $actualHash"
 
+    if ($Desktop) {
+        Assert-LucidAuthenticode -FilePath $archivePath
+        $launch = @{ FilePath = $archivePath; Wait = $true; PassThru = $true }
+        if ($Silent) {
+            $launch.ArgumentList = "/S"
+        }
+        $proc = Start-Process @launch
+        if ($proc.ExitCode -ne 0) {
+            throw "LUCID Desktop setup exited with code $($proc.ExitCode)"
+        }
+        Write-Host "LUCID Desktop setup completed."
+        return
+    }
+
     Assert-SafeArchivePaths -Archive $archivePath
     $stage = Join-Path $tempRoot "unpack"
     Expand-Archive -LiteralPath $archivePath -DestinationPath $stage
@@ -187,6 +240,7 @@ try {
         throw "Expected exactly one lucidd.exe in the verified archive; found $($executables.Count)"
     }
 
+    Assert-LucidAuthenticode -FilePath $executables[0].FullName
     # Smoke-test the staged binary before replacing any existing installation.
     & $executables[0].FullName --help | Out-Null
     if ($LASTEXITCODE -ne 0) {

@@ -7,7 +7,7 @@
         {
           "slug": "install",
           "title": "Install LUCID",
-          "summary": "Download and verify LUCID on macOS Apple Silicon (.dmg or CLI), Linux (.deb or tarball), Windows (PowerShell installer), or build from source."
+          "summary": "Download and verify LUCID on macOS Apple Silicon (.dmg or CLI), Linux (.deb or tarball), Windows x86_64 (signed Desktop setup or PowerShell CLI), or build from source."
         },
         {
           "slug": "first-chat",

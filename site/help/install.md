@@ -1,6 +1,6 @@
 # Install LUCID
 
-LUCID ships as a **Desktop app** (macOS Apple Silicon and Ubuntu/Debian Linux) and a standalone **`lucidd` CLI daemon** (macOS Apple Silicon, Linux `x86_64`, Linux `aarch64`, and Windows `x86_64`). Every release bundle is verified against `SHA256SUMS.txt` before installation.
+LUCID ships as a **Desktop app** (macOS Apple Silicon, Ubuntu/Debian Linux, and Windows x86_64) and a standalone **`lucidd` CLI daemon** (macOS Apple Silicon, Linux `x86_64`, Linux `aarch64`, and Windows `x86_64`). Every release bundle is verified against `SHA256SUMS.txt` before installation.
 
 ## macOS (Apple Silicon, macOS 14+)
 
@@ -50,26 +50,30 @@ Useful installer flags in `scripts/install-lucid.sh`:
 - `--install-systemd` — install the user-level `lucidd-relay.service` unit
 - `--setup-relay 203.0.113.10` — write a mode-`0600` `infrastructure.env` for a relay host
 
-## Windows (`x86_64` CLI)
+## Windows (x86_64)
 
-Install `lucidd.exe` to `%LOCALAPPDATA%\LUCID\bin` and add it to your user `PATH`:
+### Desktop
 
-```powershell
-irm https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 | iex
-```
+Download `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from [GitHub Releases](https://github.com/msitarzewski/phase/releases) and run the signed setup. It installs for the current user without elevation, uses the WebView2 bootstrapper when needed, and registers `lucid://` and `.lucidinvite`. Open **LUCID** from Start.
 
-`scripts/install-lucid.ps1` fails closed on checksum mismatch, rejects zip path traversal or drive-prefixed archive entries, smoke-tests `lucidd.exe --help`, and exits cleanly without touching system-wide directories.
-
-To pin a specific release tag or install from a local folder:
+To download and verify setup with Windows PowerShell 5.1 or PowerShell 7:
 
 ```powershell
-.\scripts\install-lucid.ps1 -Tag v0.2.0-rc12
-.\scripts\install-lucid.ps1 -FromDir C:\Downloads\lucid-release
+Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 -OutFile .\install-lucid.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
 ```
+
+Add `-Silent` for unattended setup or `-Tag <release-tag>` for a particular release. Check for updates in **Settings & Safety → Software Updates**. Desktop checks the published SHA-256, Authenticode signature, Code Signing EKU, RFC 3161 timestamp, and the publisher pinned in the signed release. Complete setup and reopen LUCID.
+
+### Standalone CLI
+
+Run the same script without `-Desktop` to install `lucidd.exe` to `%LOCALAPPDATA%\LUCID\bin` and add it to your user `PATH`. Open a new terminal after setup.
+
+Both PowerShell install modes require a matching SHA-256 and valid, timestamped Authenticode signature. Use `-ExpectedPublisher '<exact certificate subject>'` when you have a publisher subject from a trusted source. Offline installs use `-FromDir <folder>` with the asset and `SHA256SUMS.txt`. For an intentionally unsigned local test build, also pass `-AllowUnsigned`. Desktop auto-update refuses unsigned development builds and unverified installers.
 
 ## Verify checksums manually
 
-Every GitHub Release includes a single `SHA256SUMS.txt` covering all `.tar.gz`, `.zip`, `.dmg`, and `.deb` assets.
+Every GitHub Release includes a single `SHA256SUMS.txt` covering all `.tar.gz`, `.zip`, `.dmg`, `.deb`, and `.exe` assets.
 
 On macOS:
 
@@ -86,7 +90,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 On Windows PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\lucidd-0.2.0-x86_64-pc-windows-msvc.zip
+Get-FileHash -Algorithm SHA256 .\LUCID-0.2.0-x86_64-pc-windows-msvc-setup.exe
+Get-AuthenticodeSignature -LiteralPath .\LUCID-0.2.0-x86_64-pc-windows-msvc-setup.exe
 ```
 
 ## Build from source

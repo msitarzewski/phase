@@ -21,9 +21,10 @@ Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed befor
   ```bash
   curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash
   ```
-- **Windows (`x86_64` CLI):**
+- **Windows x86_64 (Desktop `.exe` + CLI):** Download the signed `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from [Releases](https://github.com/msitarzewski/phase/releases). Setup installs for your account without administrator access. To install from PowerShell, download the script and run it with `-Desktop`. Omit `-Desktop` for the standalone `lucidd.exe` CLI.
   ```powershell
-  irm https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 | iex
+  Invoke-WebRequest -UseBasicParsing -Uri https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.ps1 -OutFile .\install-lucid.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install-lucid.ps1 -Desktop
   ```
 
 See [site/help/install.md](site/help/install.md) for manual checksum verification, offline installs, and building from source.
