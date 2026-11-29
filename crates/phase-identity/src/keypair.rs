@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore as _};
 
 use crate::error::IdentityError;
 use crate::storage::{create_new_secret, read_secret, write_secret, SECRET_LEN};
@@ -53,8 +53,9 @@ impl NodeIdentity {
     ///
     /// Every call produces an independent keypair.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        Self { signing_key }
+        let mut secret = [0u8; SECRET_LEN];
+        OsRng.fill_bytes(&mut secret);
+        Self::from_secret_bytes(secret)
     }
 
     /// Load an existing identity from `path`. Returns

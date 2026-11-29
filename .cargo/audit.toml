@@ -26,4 +26,13 @@ ignore = [
     # out-of-bounds write is unreachable. battery has no newer release to bump
     # to; clear if/when battery drops or updates the nix dep.
     "RUSTSEC-2021-0119", # OOB write in nix::unistd::getgrouplist (freebsd/dragonfly-only, never built)
+
+    # curve25519-dalek 5.x (used by our workspace ed25519-dalek 3.0 and
+    # libp2p 0.57.1) is patched at 5.1.0. curve25519-dalek 4.1.3 remains ONLY
+    # as an uncompiled optional dependency entry of snow 0.10.0 (latest, pulled
+    # by libp2p-noise 0.47.0, which compiles snow with the `ring` resolver, not
+    # curve25519-dalek). Even if compiled, 4.1.3's AVX-512 backend is
+    # nightly-only and Phase builds exclusively on stable Rust (and with
+    # `-mno-avx2` on Linux x86_64 release builds). Clear once snow drops 4.x.
+    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512; 5.x patched at 5.1.0, 4.1.3 is uncompiled optional dep of snow 0.10.0
 ]
