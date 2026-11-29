@@ -19,11 +19,13 @@ use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::{
-    autonat, connection_limits, dcutr, identify,
+    autonat, connection_limits,
+    core::transport::ListenerId,
+    dcutr, identify,
     identity::Keypair,
     kad::{
-        store::MemoryStore, Behaviour as KademliaBehaviour, Event as KademliaEvent, GetProvidersOk,
-        GetRecordOk, Mode as KademliaMode, QueryId, QueryResult,
+        store::MemoryStore, Behaviour as KademliaBehaviour, BucketInserts, Event as KademliaEvent,
+        GetProvidersOk, GetRecordOk, Mode as KademliaMode, QueryId, QueryResult,
     },
     mdns,
     multiaddr::Protocol,
@@ -40,6 +42,7 @@ use phase_identity::NodeIdentity;
 use std::{
     collections::HashMap,
     future::Future,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -1157,7 +1160,9 @@ impl Discovery {
         // be a server so other peers can resolve our advertised records.
         let store = MemoryStore::new(local_peer_id);
         let kad_behaviour = {
-            let mut k = KademliaBehaviour::new(local_peer_id, store);
+            let mut config = libp2p::kad::Config::default();
+            config.set_kbucket_inserts(BucketInserts::Manual);
+            let mut k = KademliaBehaviour::with_config(local_peer_id, store, config);
             k.set_mode(Some(KademliaMode::Server));
             k
         };
@@ -1357,19 +1362,32 @@ impl Discovery {
         // We extract the trailing /p2p/<id> component, add the address to
         // Kademlia's routing table so DHT queries can route to it, then
         // queue a dial so the connection establishes during driver startup.
+        // Before any listener is opened, an explicitly local bind or an
+        // entirely LAN bootstrap list can opt in to LAN routes.
+        let local_bootstrap = config
+            .listen_addr
+            .parse()
+            .is_ok_and(|addr| is_local_bind(&addr))
+            || (!config.bootstrap_peers.is_empty()
+                && config
+                    .bootstrap_peers
+                    .iter()
+                    .all(|raw| raw.parse().is_ok_and(|addr| is_local_bind(&addr))));
         for peer_addr_str in &config.bootstrap_peers {
             match peer_addr_str.parse::<Multiaddr>() {
                 Ok(addr) => {
-                    let peer_id_opt = addr.iter().find_map(|p| match p {
-                        libp2p::multiaddr::Protocol::P2p(peer_id) => Some(peer_id),
+                    let peer_id_opt = match addr.iter().last() {
+                        Some(Protocol::P2p(peer_id)) => Some(peer_id),
                         _ => None,
-                    });
+                    };
                     match peer_id_opt {
                         Some(peer_id) => {
-                            swarm
-                                .behaviour_mut()
-                                .kademlia
-                                .add_address(&peer_id, addr.clone());
+                            if is_kademlia_routable_addr(&addr, local_bootstrap) {
+                                swarm
+                                    .behaviour_mut()
+                                    .kademlia
+                                    .add_address(&peer_id, addr.clone());
+                            }
                             match swarm.dial(addr.clone()) {
                                 Ok(()) => info!("Dialing bootstrap peer: {}", addr),
                                 Err(e) => warn!("Bootstrap dial failed: {}: {}", addr, e),
@@ -1397,6 +1415,7 @@ impl Discovery {
                 driver_caps,
                 driver_peer_id,
                 driver_reachability,
+                local_bootstrap,
             )
             .await;
         });
@@ -3248,6 +3267,8 @@ struct Driver {
     observed_addresses: Vec<Multiaddr>,
     connection_paths: HashMap<ConnectionId, ReachabilityConnection>,
     ping_failures: HashMap<ConnectionId, u8>,
+    local_bootstrap: bool,
+    direct_listeners: HashMap<ListenerId, bool>,
     pending_relay_listens: Vec<PendingRelayListen>,
     pending_provider_queries: HashMap<QueryId, PendingProviderQuery>,
     pending_rendezvous_registrations: PendingRendezvousRegistrations,
@@ -3391,6 +3412,44 @@ fn validate_kad_record_key(key: &[u8]) -> Result<()> {
 }
 
 impl Driver {
+    fn allow_local_kademlia_addresses(&self) -> bool {
+        if self.direct_listeners.is_empty() {
+            self.local_bootstrap
+        } else {
+            self.direct_listeners.values().all(|local| *local)
+        }
+    }
+
+    fn add_kademlia_address(&mut self, peer: PeerId, address: &Multiaddr) {
+        if is_kademlia_routable_addr(address, self.allow_local_kademlia_addresses()) {
+            self.swarm
+                .behaviour_mut()
+                .kademlia
+                .add_address(&peer, address.clone());
+        }
+    }
+
+    fn prune_local_kademlia_addresses(&mut self) {
+        let kad = &mut self.swarm.behaviour_mut().kademlia;
+        let mut rejected = Vec::new();
+        for bucket in kad.kbuckets() {
+            for entry in bucket.iter() {
+                let peer = *entry.node.key.preimage();
+                rejected.extend(
+                    entry
+                        .node
+                        .value
+                        .iter()
+                        .filter(|addr| !is_kademlia_routable_addr(addr, false))
+                        .map(|addr| (peer, addr.clone())),
+                );
+            }
+        }
+        for (peer, address) in rejected {
+            kad.remove_address(&peer, &address);
+        }
+    }
+
     fn has_direct_connection(&self, peer: &PeerId) -> bool {
         self.connection_paths.values().any(|connection| {
             connection.peer_id == *peer
@@ -3452,7 +3511,18 @@ impl Driver {
         let result = self
             .swarm
             .listen_on(address.clone())
-            .map(|_| {
+            .map(|listener_id| {
+                if !address
+                    .iter()
+                    .any(|part| matches!(part, Protocol::P2pCircuit))
+                {
+                    let was_local = self.allow_local_kademlia_addresses();
+                    self.direct_listeners
+                        .insert(listener_id, is_local_bind(&address));
+                    if was_local && !self.allow_local_kademlia_addresses() {
+                        self.prune_local_kademlia_addresses();
+                    }
+                }
                 info!("Listening on: {}", address);
             })
             .map_err(anyhow::Error::from);
@@ -3524,6 +3594,7 @@ impl Driver {
         capabilities: PeerCapabilities,
         local_peer_id: PeerId,
         reachability: ReachabilityConfig,
+        local_bootstrap: bool,
     ) {
         // SEC-06: channel for spawned relay-handler tasks to hand finished
         // responses back to the driver. Bounded; if it fills, the spawned
@@ -3541,6 +3612,8 @@ impl Driver {
             observed_addresses: Vec::new(),
             connection_paths: HashMap::new(),
             ping_failures: HashMap::new(),
+            local_bootstrap,
+            direct_listeners: HashMap::new(),
             pending_relay_listens: Vec::new(),
             pending_provider_queries: HashMap::new(),
             pending_rendezvous_registrations: HashMap::new(),
@@ -3931,8 +4004,16 @@ impl Driver {
                 self.expire_listen_address(&address);
             }
             SwarmEvent::ListenerClosed {
-                addresses, reason, ..
+                listener_id,
+                addresses,
+                reason,
+                ..
             } => {
+                let was_local = self.allow_local_kademlia_addresses();
+                self.direct_listeners.remove(&listener_id);
+                if was_local && !self.allow_local_kademlia_addresses() {
+                    self.prune_local_kademlia_addresses();
+                }
                 for address in &addresses {
                     if address
                         .iter()
@@ -4002,10 +4083,7 @@ impl Driver {
             }
             SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
                 if is_observable_address(&address) {
-                    self.swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .add_address(&peer_id, address.clone());
+                    self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
                 }
             }
@@ -4070,10 +4148,7 @@ impl Driver {
                     if !is_observable_address(&address) {
                         continue;
                     }
-                    self.swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .add_address(&peer_id, address.clone());
+                    self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
                 }
             }
@@ -4157,10 +4232,7 @@ impl Driver {
                             .cloned()
                             .collect();
                         for address in &addresses {
-                            self.swarm
-                                .behaviour_mut()
-                                .kademlia
-                                .add_address(&peer_id, address.clone());
+                            self.add_kademlia_address(peer_id, address);
                             self.swarm.add_peer_address(peer_id, address.clone());
                         }
                         RendezvousPeer {
@@ -4252,16 +4324,9 @@ impl Driver {
             mdns::Event::Discovered(list) => {
                 for (peer_id, multiaddr) in list {
                     info!("mDNS discovered peer: {} at {}", peer_id, multiaddr);
-                    // Register the discovered address for Kademlia (its own
-                    // routing table) and via Swarm::add_peer_address so the
-                    // request-response behaviour can dial without a prior
-                    // explicit connection. libp2p 0.56 moved per-behaviour
-                    // add_address onto the Swarm API; the older method is
-                    // deprecated but still works for Kademlia's own table.
-                    self.swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .add_address(&peer_id, multiaddr.clone());
+                    // LAN discovery still supplies direct addresses to the
+                    // other behaviours on nodes using WAN DHT routes.
+                    self.add_kademlia_address(peer_id, &multiaddr);
                     self.swarm.add_peer_address(peer_id, multiaddr);
                 }
             }
@@ -4357,14 +4422,25 @@ impl Driver {
                     debug!("Outbound query result: {:?}", result);
                 }
             }
-            KademliaEvent::RoutingUpdated { peer, .. } => {
+            KademliaEvent::RoutingUpdated {
+                peer, addresses, ..
+            } => {
+                // A known peer can acquire another address from the
+                // connection handler even in manual insertion mode.
+                let allow_local = self.allow_local_kademlia_addresses();
+                let kad = &mut self.swarm.behaviour_mut().kademlia;
+                for address in addresses.iter() {
+                    if !is_kademlia_routable_addr(address, allow_local) {
+                        kad.remove_address(&peer, address);
+                    }
+                }
                 debug!("Routing table updated with peer: {}", peer);
             }
             KademliaEvent::UnroutablePeer { peer } => {
                 warn!("Unroutable peer: {}", peer);
             }
             KademliaEvent::RoutablePeer { peer, address } => {
-                info!("Discovered routable peer: {} at {}", peer, address);
+                self.add_kademlia_address(peer, &address);
             }
             KademliaEvent::PendingRoutablePeer { peer, address } => {
                 debug!("Pending routable peer: {} at {}", peer, address);
@@ -4631,6 +4707,71 @@ fn reachability_path_rank(path: ReachabilityPath) -> u8 {
 /// Loopback and private IPs remain valid for LAN peers and deterministic tests;
 /// unspecified, multicast, memory-only, zero-port, and transport-less addresses
 /// are never advertised as reachability candidates.
+fn is_local_ipv4(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (first == 100 && (64..=127).contains(&second))
+}
+
+fn is_local_ipv6(ip: Ipv6Addr) -> bool {
+    ip.to_ipv4_mapped().map_or_else(
+        || ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        is_local_ipv4,
+    )
+}
+
+fn is_local_bind(address: &Multiaddr) -> bool {
+    match address.iter().next() {
+        Some(Protocol::Ip4(ip)) => is_local_ipv4(ip),
+        Some(Protocol::Ip6(ip)) => is_local_ipv6(ip),
+        _ => false,
+    }
+}
+
+fn is_kademlia_routable_addr(address: &Multiaddr, allow_local_addrs: bool) -> bool {
+    if !is_observable_address(address) {
+        return false;
+    }
+    // A circuit's reachable endpoint is its outer relay address.
+    let allow_ipv4 = |ip: Ipv4Addr| {
+        !ip.is_unspecified()
+            && !ip.is_broadcast()
+            && !ip.is_multicast()
+            && (allow_local_addrs || !is_local_ipv4(ip))
+    };
+    let allow_ipv6 = |ip: Ipv6Addr| {
+        ip.to_ipv4_mapped().map_or_else(
+            || {
+                !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && (allow_local_addrs || !is_local_ipv6(ip))
+            },
+            allow_ipv4,
+        )
+    };
+    match address.iter().next() {
+        Some(Protocol::Ip4(ip)) => allow_ipv4(ip),
+        Some(Protocol::Ip6(ip)) => allow_ipv6(ip),
+        Some(Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name)) => {
+            match name.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => allow_ipv4(ip),
+                Ok(IpAddr::V6(ip)) => allow_ipv6(ip),
+                Err(_) => {
+                    let name = name.trim_end_matches('.').to_ascii_lowercase();
+                    allow_local_addrs
+                        || (name != "localhost"
+                            && !name.ends_with(".localhost")
+                            && name != "local"
+                            && !name.ends_with(".local"))
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 fn is_observable_address(address: &Multiaddr) -> bool {
     let mut has_host = false;
     let mut has_tcp = false;

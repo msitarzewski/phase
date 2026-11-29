@@ -2126,3 +2126,70 @@ fn phase_net_sources_stay_workload_neutral_and_deny_unsafe_code() {
         "phase-net must keep #![deny(unsafe_code)]"
     );
 }
+
+#[test]
+fn wan_kademlia_rejects_local_ip_ranges_and_local_dns_names() {
+    for addr in [
+        "/ip4/127.1.2.3/tcp/443",
+        "/ip4/10.1.2.3/tcp/443",
+        "/ip4/172.16.1.2/tcp/443",
+        "/ip4/172.31.1.2/tcp/443",
+        "/ip4/192.168.1.2/tcp/443",
+        "/ip4/169.254.1.2/tcp/443",
+        "/ip4/100.64.1.2/tcp/443",
+        "/ip4/100.127.1.2/tcp/443",
+        "/ip6/::1/tcp/443",
+        "/ip6/fe80::42/tcp/443",
+        "/ip6/fc00::42/tcp/443",
+        "/ip6/fd00::42/udp/443/quic-v1",
+        "/ip6/::ffff:192.168.1.2/tcp/443",
+        "/dns4/localhost/tcp/443",
+        "/dns4/host.local/tcp/443",
+    ] {
+        let addr = addr.parse().unwrap();
+        assert!(!is_kademlia_routable_addr(&addr, false), "{addr}");
+        assert!(is_kademlia_routable_addr(&addr, true), "{addr}");
+    }
+    for addr in [
+        "/ip4/0.0.0.0/tcp/443",
+        "/ip4/224.0.0.1/tcp/443",
+        "/ip4/255.255.255.255/tcp/443",
+        "/ip6/::/tcp/443",
+        "/ip6/ff02::1/tcp/443",
+        "/ip6/::ffff:0.0.0.0/tcp/443",
+    ] {
+        let addr = addr.parse().unwrap();
+        assert!(!is_kademlia_routable_addr(&addr, false), "{addr}");
+        assert!(!is_kademlia_routable_addr(&addr, true), "{addr}");
+    }
+}
+
+#[test]
+fn wan_kademlia_accepts_public_ips_and_checks_the_outer_relay_hop() {
+    for addr in [
+        "/ip4/8.8.8.8/tcp/443",
+        "/ip6/2606:4700::1111/udp/443/quic-v1",
+        "/ip4/172.32.0.1/tcp/443",
+        "/ip4/100.128.0.1/tcp/443",
+        "/dns4/relay.example/tcp/443",
+    ] {
+        assert!(
+            is_kademlia_routable_addr(&addr.parse().unwrap(), false),
+            "{addr}"
+        );
+    }
+    let relay = PeerId::random();
+    let target = PeerId::random();
+    for (host, public) in [
+        ("/ip4/8.8.8.8", true),
+        ("/ip4/10.0.0.2", false),
+        ("/ip6/2606:4700::1111", true),
+        ("/ip6/fd00::42", false),
+    ] {
+        let addr = format!("{host}/tcp/443/p2p/{relay}/p2p-circuit/p2p/{target}")
+            .parse()
+            .unwrap();
+        assert_eq!(is_kademlia_routable_addr(&addr, false), public, "{addr}");
+        assert!(is_kademlia_routable_addr(&addr, true), "{addr}");
+    }
+}

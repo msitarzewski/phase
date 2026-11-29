@@ -21,6 +21,7 @@ export interface DaemonStatus {
   model_count: number;
   api_address: string;
   chat_app_url: string;
+  llama_ctx_size: number;
   onboarding_completed: boolean;
   providing_enabled: boolean;
   providing_models: string[];
@@ -252,6 +253,7 @@ export const lucidApi = {
     cluster_rpc_peers?: string[];
     cluster_tensor_split?: string | null;
     chat_app_url?: string;
+    llama_ctx_size?: number;
   }) => invoke<DaemonStatus>("update_settings", { settings }),
   createInvite: (ttlSeconds = 1800) => invoke<InviteResponse>("create_invite", { ttlSeconds }),
   joinInvite: (invitation: string) => invoke<EnrollmentStatus>("join_invite", { invitation }),
