@@ -9,6 +9,7 @@
     type InviteResponse,
     type ClusterStatusResponse,
     type PeerEntry,
+    type DesktopUpdateCheck,
   } from "./lib/api";
   import {
     connectionPathLabel,
@@ -75,6 +76,10 @@
   let pendingProvideModel = $state<ModelEntry | null>(null);
   let onboardingSelected = $state<Record<string, boolean>>({});
   let chatUrlDraft = $state("http://localhost:3000");
+  let updateCheck = $state<DesktopUpdateCheck | null>(null);
+  let checkingUpdate = $state(false);
+  let installingUpdate = $state(false);
+  let updateNotice = $state<string | null>(null);
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlistenDeepLink: (() => void) | null = null;
@@ -104,8 +109,43 @@
     }
   }
 
+  async function handleCheckForUpdate(silent = false) {
+    checkingUpdate = true;
+    try {
+      const res = await lucidApi.checkForUpdate();
+      updateCheck = res;
+      if (!silent) {
+        updateNotice = res.update_available
+          ? `New release available: ${res.latest_tag}`
+          : `You are up to date (v${res.current_version}).`;
+      }
+    } catch (err) {
+      if (!silent) {
+        updateNotice = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateCheck) return;
+    installingUpdate = true;
+    updateNotice = "Downloading and verifying SHA-256 + code signature…";
+    try {
+      const res = await lucidApi.installUpdate(updateCheck.latest_tag);
+      updateNotice = res.detail;
+      showToast(res.installed ? `Installed ${res.tag} — reopen LUCID` : `Verified ${res.asset_name}`);
+    } catch (err) {
+      updateNotice = err instanceof Error ? err.message : String(err);
+    } finally {
+      installingUpdate = false;
+    }
+  }
+
   onMount(async () => {
     await refresh();
+    void handleCheckForUpdate(true);
     pollTimer = setInterval(() => {
       if (!document.hidden) void refresh(true);
     }, 10000);
@@ -497,6 +537,15 @@
       <button class="primary" onclick={handleCreateInvite} disabled={busy || !overview}>
         Share Invite
       </button>
+      {#if updateCheck?.update_available}
+        <button
+          class="ghost"
+          onclick={() => (showSettingsModal = true)}
+          title={`Update available: ${updateCheck.latest_tag}`}
+        >
+          Update
+        </button>
+      {/if}
       <button class="ghost" onclick={() => (showSettingsModal = true)} aria-label="Settings">
         ⚙
       </button>
@@ -1161,6 +1210,47 @@
             Save
           </button>
         </div>
+      </div>
+
+      <div class="card compact">
+        <div class="toggle-row">
+          <div>
+            <div class="row-label">Software Updates (SHA-256 Verified)</div>
+            <div class="row-help">
+              {#if updateCheck}
+                Current v{updateCheck.current_version} · Latest {updateCheck.latest_tag}
+                {#if updateCheck.prerelease} (prerelease){/if}
+              {:else}
+                Checks GitHub Releases and verifies SHA-256 + OS signature before installing
+              {/if}
+            </div>
+          </div>
+          <div class="actions">
+            <button
+              class="ghost"
+              onclick={() => handleCheckForUpdate(false)}
+              disabled={checkingUpdate || installingUpdate}
+            >
+              {checkingUpdate ? "Checking…" : "Check Now"}
+            </button>
+            {#if updateCheck?.update_available && updateCheck.asset_name}
+              <button
+                class="primary"
+                onclick={handleInstallUpdate}
+                disabled={installingUpdate}
+              >
+                {installingUpdate
+                  ? "Verifying…"
+                  : updateCheck.can_auto_install
+                    ? `Install ${updateCheck.latest_tag}`
+                    : `Download ${updateCheck.latest_tag}`}
+              </button>
+            {/if}
+          </div>
+        </div>
+        {#if updateNotice}
+          <div class="row-help mono">{updateNotice}</div>
+        {/if}
       </div>
 
       {#if overview.model_dirs.length > 0}

@@ -376,7 +376,7 @@ fn decode_hex64(hex: &str) -> Option<[u8; SIGNATURE_LENGTH]> {
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -657,5 +657,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes_a, bytes_b);
+    }
+
+    #[test]
+    fn decode_hex_rejects_non_ascii_utf8_without_panicking() {
+        // Multi-byte UTF-8 with an even byte length must return None, never panic on char boundary.
+        assert!(decode_hex("éé").is_none());
+        assert!(decode_hex("🚀").is_none());
     }
 }

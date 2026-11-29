@@ -76,6 +76,10 @@ impl Default for DesktopPrefs {
 
 struct ManagedDaemon {
     child: Child,
+    /// Held open for the lifetime of the desktop app; if the app is force-quit,
+    /// the kernel closes this pipe and `lucidd --exit-on-stdin-eof` exits cleanly,
+    /// releasing `identity.key.lock` so a relaunched app can start immediately.
+    _lifeline: Option<tokio::process::ChildStdin>,
     port: u16,
     token: String,
     token_path: PathBuf,
@@ -88,6 +92,7 @@ struct AppController {
     prefs: Mutex<DesktopPrefs>,
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
+    updating: std::sync::atomic::AtomicBool,
 }
 
 impl AppController {
@@ -107,10 +112,14 @@ impl AppController {
             prefs: Mutex::new(prefs),
             http,
             active_chat: Mutex::new(None),
+            updating: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     async fn ensure_started(&self, app: &AppHandle) -> Result<(u16, String)> {
+        if self.updating.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("LUCID is installing an update; reopen LUCID once complete.");
+        }
         let mut guard = self.daemon.lock().await;
         if let Some(d) = guard.as_mut() {
             if d.child.try_wait()?.is_none() {
@@ -158,6 +167,7 @@ impl AppController {
         cmd.arg("--node-config").arg(&node_config_path);
         cmd.arg("--artifact-dir").arg(&artifact_dir);
         cmd.arg("--control-token-file").arg(&token_path);
+        cmd.arg("--exit-on-stdin-eof");
 
         // Optional isolated acceptance relay list (validated strictly).
         if let Ok(raw_relays) = std::env::var("LUCID_RELAY_PEERS") {
@@ -175,17 +185,19 @@ impl AppController {
             .open(self.state_dir.join("lucidd.log"))
             .context("failed to open private daemon log")?;
         let err_file = log_file.try_clone()?;
-        cmd.stdin(Stdio::null());
+        cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::from(log_file));
         cmd.stderr(Stdio::from(err_file));
         cmd.kill_on_drop(true);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to start bundled lucidd from {}", binary.display()))?;
+        let lifeline = child.stdin.take();
 
         *guard = Some(ManagedDaemon {
             child,
+            _lifeline: lifeline,
             port,
             token: token.clone(),
             token_path,
@@ -706,6 +718,544 @@ async fn preview_cluster_plan(
     .map_err(|e| e.to_string())
 }
 
+const UPDATE_REPO: &str = "msitarzewski/phase";
+const MAX_UPDATE_META_BYTES: usize = 512 * 1024;
+const MAX_UPDATE_SUMS_BYTES: usize = 128 * 1024;
+const MAX_UPDATE_ARCHIVE_BYTES: u64 = 150 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopUpdateCheck {
+    current_version: String,
+    latest_tag: String,
+    update_available: bool,
+    prerelease: bool,
+    release_url: String,
+    asset_name: Option<String>,
+    can_auto_install: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopUpdateInstall {
+    tag: String,
+    asset_name: String,
+    sha256: String,
+    installed: bool,
+    restart_required: bool,
+    downloaded_path: Option<String>,
+    detail: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+}
+
+fn desktop_update_asset_pattern() -> Result<(&'static str, &'static str, bool)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok(("LUCID-", "-aarch64-apple-darwin.zip", true)),
+        ("linux", "x86_64") => Ok(("LUCID_", "_amd64.deb", false)),
+        ("linux", "aarch64") => Ok(("LUCID_", "_arm64.deb", false)),
+        ("windows", "x86_64") => Ok(("lucidd-", "-x86_64-pc-windows-msvc.zip", false)),
+        (os, arch) => bail!("unsupported desktop update platform: {os}/{arch}"),
+    }
+}
+
+fn validate_release_tag(tag: &str) -> Result<()> {
+    let mut chars = tag.chars();
+    let Some(first) = chars.next() else {
+        bail!("release tag cannot be empty");
+    };
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("invalid release tag");
+    }
+    Ok(())
+}
+
+struct ParsedDesktopVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<(String, u64)>,
+}
+
+fn parse_update_semver(raw: &str) -> Option<ParsedDesktopVersion> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums.next()?.parse::<u64>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let prerelease = pre.map(|p| {
+        let digits_start = p
+            .char_indices()
+            .find(|(_, c)| c.is_ascii_digit())
+            .map(|(i, _)| i)
+            .unwrap_or(p.len());
+        let prefix = p[..digits_start].to_ascii_lowercase();
+        let num = p[digits_start..].parse::<u64>().unwrap_or(0);
+        (prefix, num)
+    });
+    Some(ParsedDesktopVersion {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn is_newer_desktop_release(current: &str, latest_tag: &str) -> bool {
+    let Some(cur) = parse_update_semver(current) else {
+        return false;
+    };
+    let Some(lat) = parse_update_semver(latest_tag) else {
+        return false;
+    };
+    let cur_core = (cur.major, cur.minor, cur.patch);
+    let lat_core = (lat.major, lat.minor, lat.patch);
+    if lat_core != cur_core {
+        return lat_core > cur_core;
+    }
+    match (cur.prerelease, lat.prerelease) {
+        (Some(c), Some(l)) => l > c,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => false,
+    }
+}
+
+fn is_allowed_desktop_update_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+fn build_desktop_update_client(timeout: Duration) -> Result<reqwest::Client> {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects during update download");
+        }
+        let url = attempt.url();
+        let host = url.host_str().unwrap_or("");
+        if url.scheme() != "https" || !is_allowed_desktop_update_host(host) {
+            let origin = url.origin().ascii_serialization();
+            return attempt.error(format!(
+                "refusing update redirect to disallowed URL: {origin}"
+            ));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(redirect)
+        .user_agent("LUCID-Desktop-Updater")
+        .build()
+        .context("build update HTTP client")
+}
+
+fn desktop_current_version() -> &'static str {
+    match option_env!("LUCID_RELEASE_TAG") {
+        Some(tag) => tag,
+        None => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+fn select_verified_sum_entry(sums: &str, prefix: &str, suffix: &str) -> Result<(String, String)> {
+    let mut matches = Vec::new();
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(rest) = parts.next() else { continue };
+        if parts.next().is_some() {
+            continue;
+        }
+        let name = rest.strip_prefix('*').unwrap_or(rest);
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && name.starts_with(prefix)
+            && name.ends_with(suffix)
+        {
+            matches.push((name.to_string(), hash.to_ascii_lowercase()));
+        }
+    }
+    if matches.len() != 1 {
+        bail!(
+            "expected exactly one {prefix}*{suffix} entry in SHA256SUMS.txt; found {}",
+            matches.len()
+        );
+    }
+    let (name, hash) = matches.remove(0);
+    if name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || Path::new(&name).file_name().and_then(|s| s.to_str()) != Some(name.as_str())
+    {
+        bail!("unsafe release asset filename in SHA256SUMS.txt");
+    }
+    Ok((name, hash))
+}
+
+async fn read_bounded_reqwest_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("read HTTP chunk")? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("HTTP response exceeded {max_bytes} byte limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn check_for_update(window: tauri::WebviewWindow) -> Result<DesktopUpdateCheck, String> {
+    require_main_window(&window)?;
+    check_for_update_inner().await.map_err(|e| e.to_string())
+}
+
+async fn check_for_update_inner() -> Result<DesktopUpdateCheck> {
+    let (prefix, suffix, can_auto_install) = desktop_update_asset_pattern()?;
+    let client = build_desktop_update_client(Duration::from_secs(15))?;
+    let resp = client
+        .get(format!(
+            "https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=5"
+        ))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("reach GitHub Releases API")?;
+    if !resp.status().is_success() {
+        bail!("GitHub Releases returned HTTP {}", resp.status());
+    }
+    let bytes = read_bounded_reqwest_bytes(resp, MAX_UPDATE_META_BYTES).await?;
+    let releases: Vec<GhRelease> =
+        serde_json::from_slice(&bytes).context("parse GitHub Releases JSON")?;
+    let release = releases
+        .into_iter()
+        .find(|r| !r.draft)
+        .ok_or_else(|| anyhow!("no published LUCID releases found"))?;
+    validate_release_tag(&release.tag_name)?;
+    let asset_name = release
+        .assets
+        .iter()
+        .find(|a| a.name.starts_with(prefix) && a.name.ends_with(suffix))
+        .map(|a| a.name.clone());
+    let current_version = desktop_current_version().to_string();
+    let update_available = is_newer_desktop_release(&current_version, &release.tag_name);
+    let release_url = if release.html_url.starts_with("https://github.com/") {
+        release.html_url
+    } else {
+        format!(
+            "https://github.com/{UPDATE_REPO}/releases/tag/{}",
+            release.tag_name
+        )
+    };
+    Ok(DesktopUpdateCheck {
+        current_version,
+        latest_tag: release.tag_name,
+        update_available,
+        prerelease: release.prerelease,
+        release_url,
+        asset_name,
+        can_auto_install,
+    })
+}
+
+#[tauri::command]
+async fn install_update(
+    window: tauri::WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    tag: String,
+) -> Result<DesktopUpdateInstall, String> {
+    require_main_window(&window)?;
+    if ctrl
+        .updating
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err("An update is already in progress.".to_string());
+    }
+    let res = install_update_inner(&ctrl, &tag).await;
+    if res.is_err() {
+        ctrl.updating
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    res.map_err(|e| e.to_string())
+}
+
+async fn install_update_inner(ctrl: &AppController, requested_tag: &str) -> Result<DesktopUpdateInstall> {
+    validate_release_tag(requested_tag)?;
+    // Re-run our own release check rather than trusting an arbitrary webview tag,
+    // and refuse silent downgrades.
+    let verified_check = check_for_update_inner().await?;
+    if !verified_check.update_available {
+        bail!(
+            "already up to date (current {}, latest {})",
+            verified_check.current_version,
+            verified_check.latest_tag
+        );
+    }
+    if verified_check.latest_tag != requested_tag {
+        bail!(
+            "requested tag {requested_tag} does not match latest verified release {}",
+            verified_check.latest_tag
+        );
+    }
+    let tag = verified_check.latest_tag.as_str();
+    let (prefix, suffix, _) = desktop_update_asset_pattern()?;
+    let base_url = format!("https://github.com/{UPDATE_REPO}/releases/download/{tag}");
+    let client = build_desktop_update_client(Duration::from_secs(300))?;
+
+    let sums_resp = client
+        .get(format!("{base_url}/SHA256SUMS.txt"))
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .context("download SHA256SUMS.txt")?;
+    if !sums_resp.status().is_success() {
+        bail!("SHA256SUMS.txt download failed (HTTP {})", sums_resp.status());
+    }
+    let sums_bytes = read_bounded_reqwest_bytes(sums_resp, MAX_UPDATE_SUMS_BYTES).await?;
+    let sums_text = String::from_utf8(sums_bytes).context("invalid UTF-8 in SHA256SUMS.txt")?;
+    let (asset_name, expected_sha256) = select_verified_sum_entry(&sums_text, prefix, suffix)?;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "lucid-desktop-update-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    ensure_private_dir(&temp_dir).context("create private update staging directory")?;
+    let archive_path = temp_dir.join(&asset_name);
+
+    let mut asset_resp = client
+        .get(format!("{base_url}/{asset_name}"))
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .with_context(|| format!("download {asset_name}"))?;
+    if !asset_resp.status().is_success() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        bail!("download {asset_name} failed (HTTP {})", asset_resp.status());
+    }
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&archive_path).context("create staged update file")?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        while let Some(chunk) = asset_resp.chunk().await.context("read update archive")? {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_UPDATE_ARCHIVE_BYTES {
+                drop(file);
+                let _ = fs::remove_dir_all(&temp_dir);
+                bail!("update archive exceeded {MAX_UPDATE_ARCHIVE_BYTES} byte limit");
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).context("write update archive")?;
+        }
+        file.sync_all().ok();
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if actual_sha256 != expected_sha256 {
+            let _ = fs::remove_dir_all(&temp_dir);
+            bail!(
+                "SHA-256 mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha256}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let res = install_verified_macos_app(ctrl, &archive_path, &temp_dir, tag, &asset_name, &expected_sha256).await;
+        let _ = fs::remove_dir_all(&temp_dir);
+        res
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctrl;
+        let dest_dir = dirs::download_dir().unwrap_or_else(|| ctrl.state_dir.join("updates"));
+        fs::create_dir_all(&dest_dir).context("create downloads directory")?;
+        let final_path = dest_dir.join(&asset_name);
+        fs::copy(&archive_path, &final_path).context("save verified update package")?;
+        let _ = fs::remove_dir_all(&temp_dir);
+        let detail = if cfg!(target_os = "linux") {
+            format!(
+                "Verified SHA-256 ({}). Install with: sudo apt install \"{}\"",
+                &expected_sha256[..16],
+                final_path.display()
+            )
+        } else {
+            format!(
+                "Verified SHA-256 ({}). Saved to {}",
+                &expected_sha256[..16],
+                final_path.display()
+            )
+        };
+        Ok(DesktopUpdateInstall {
+            tag: tag.to_string(),
+            asset_name,
+            sha256: expected_sha256,
+            installed: false,
+            restart_required: false,
+            downloaded_path: Some(final_path.display().to_string()),
+            detail,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn install_verified_macos_app(
+    ctrl: &AppController,
+    archive_path: &Path,
+    temp_dir: &Path,
+    tag: &str,
+    asset_name: &str,
+    sha256: &str,
+) -> Result<DesktopUpdateInstall> {
+    let exe = std::env::current_exe().context("resolve current app path")?;
+    let current_app = exe
+        .ancestors()
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            anyhow!(
+                "LUCID is not running from a .app bundle; download the verified release from GitHub"
+            )
+        })?;
+    let app_parent = current_app
+        .parent()
+        .ok_or_else(|| anyhow!("current .app bundle has no parent directory"))?;
+
+    // Inspect zip entries before unpacking to block path traversal.
+    let list_out = std::process::Command::new("/usr/bin/unzip")
+        .arg("-Z1")
+        .arg(archive_path)
+        .output()
+        .context("inspect macOS update zip")?;
+    if !list_out.status.success() {
+        bail!("failed to inspect macOS update zip");
+    }
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        let entry = line.trim();
+        let norm = entry.replace('\\', "/");
+        if entry.is_empty()
+            || entry.contains('\0')
+            || norm.starts_with('/')
+            || (norm.len() >= 2 && norm.as_bytes()[1] == b':')
+            || norm.split('/').any(|s| s == "..")
+        {
+            bail!("unsafe entry in macOS update archive: {entry:?}");
+        }
+    }
+
+    let unpack_dir = temp_dir.join("unpack");
+    ensure_private_dir(&unpack_dir)?;
+    let unpack_status = std::process::Command::new("/usr/bin/ditto")
+        .arg("-xk")
+        .arg(archive_path)
+        .arg(&unpack_dir)
+        .status()
+        .context("unpack verified macOS .app zip")?;
+    if !unpack_status.success() {
+        bail!("failed to unpack verified macOS .app zip");
+    }
+    let staged_app = unpack_dir.join("LUCID.app");
+    let staged_meta = fs::symlink_metadata(&staged_app)
+        .context("verified macOS update archive did not contain LUCID.app")?;
+    if staged_meta.file_type().is_symlink() || !staged_meta.is_dir() {
+        bail!("verified macOS update archive LUCID.app is not a real directory");
+    }
+
+    let backup_app = app_parent.join(format!(".LUCID.app.backup-{}", uuid::Uuid::new_v4().simple()));
+    let staged_sibling = app_parent.join(format!(".LUCID.app.new-{}", uuid::Uuid::new_v4().simple()));
+    let copy_status = std::process::Command::new("/usr/bin/ditto")
+        .arg(&staged_app)
+        .arg(&staged_sibling)
+        .status()
+        .context("stage verified LUCID.app beside current bundle")?;
+    if !copy_status.success() {
+        let _ = fs::remove_dir_all(&staged_sibling);
+        bail!("failed to stage LUCID.app (check write permissions on {})", app_parent.display());
+    }
+
+    // Fail-closed macOS Developer ID + bundle identifier + Gatekeeper check on
+    // the FINAL staged sibling bundle (rejects ad-hoc and wrong-publisher apps).
+    const DEV_ID_REQ: &str =
+        r#"=identifier "net.phasebased.lucid" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"#;
+    let verify_status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "-R", DEV_ID_REQ])
+        .arg(&staged_sibling)
+        .status()
+        .context("verify macOS Developer ID code signature")?;
+    if !verify_status.success() {
+        let _ = fs::remove_dir_all(&staged_sibling);
+        bail!("macOS Developer ID signature verification failed (ad-hoc or unsigned release rejected)");
+    }
+    let spctl_status = std::process::Command::new("/usr/sbin/spctl")
+        .args(["-a", "-t", "exec", "-vv"])
+        .arg(&staged_sibling)
+        .status()
+        .context("verify macOS Gatekeeper / notarization assessment")?;
+    if !spctl_status.success() {
+        let _ = fs::remove_dir_all(&staged_sibling);
+        bail!("macOS Gatekeeper/notarization check failed; aborting update");
+    }
+
+    // Stop managed lucidd sidecar cleanly right before the atomic bundle swap.
+    ctrl.stop_daemon().await;
+
+    fs::rename(&current_app, &backup_app).context("back up existing LUCID.app")?;
+    if let Err(err) = fs::rename(&staged_sibling, &current_app) {
+        if let Err(rb_err) = fs::rename(&backup_app, &current_app) {
+            bail!(
+                "swap updated LUCID.app failed ({err}) and rollback from {} also failed ({rb_err})",
+                backup_app.display()
+            );
+        }
+        let _ = fs::remove_dir_all(&staged_sibling);
+        return Err(err).context("swap updated LUCID.app into place");
+    }
+    let _ = fs::remove_dir_all(&backup_app);
+
+    Ok(DesktopUpdateInstall {
+        tag: tag.to_string(),
+        asset_name: asset_name.to_string(),
+        sha256: sha256.to_string(),
+        installed: true,
+        restart_required: true,
+        downloaded_path: None,
+        detail: format!(
+            "Installed {tag} (SHA-256 + Apple Developer ID + Gatekeeper notarization verified). Quit and reopen LUCID to run the new version."
+        ),
+    })
+}
+
 fn resolve_state_dir() -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("LUCID_APP_STATE_DIR") {
         let p = PathBuf::from(explicit);
@@ -991,6 +1541,8 @@ pub fn run() {
             restart_daemon,
             get_cluster_status,
             preview_cluster_plan,
+            check_for_update,
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LUCID desktop app");
@@ -1060,5 +1612,27 @@ mod tests {
         assert_eq!(parse_relay_override(valid).unwrap().len(), 1);
         assert!(parse_relay_override(r#"["/ip4/203.0.113.10/tcp/4001"]"#).is_err());
         assert!(parse_relay_override(r#"["a","b","c","d","e"]"#).is_err());
+    }
+
+    #[test]
+    fn desktop_update_tag_and_checksum_selection_fail_closed() {
+        assert!(validate_release_tag("v0.2.0-rc12").is_ok());
+        assert!(validate_release_tag("../evil").is_err());
+        assert!(is_newer_desktop_release("0.2.0-rc12", "v0.2.0-rc13"));
+        assert!(is_newer_desktop_release("0.2.0-rc12", "v0.2.0"));
+        assert!(!is_newer_desktop_release("0.2.0", "v0.2.0-rc12"));
+        assert!(is_newer_desktop_release("0.2.0", "v0.2.1"));
+        assert!(!is_newer_desktop_release("0.2.1", "v0.2.0"));
+
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let sums = format!(
+            "{h1}  LUCID-0.2.0-aarch64-apple-darwin.zip\n{h2}  LUCID_0.2.0_amd64.deb\n"
+        );
+        let (file, hash) =
+            select_verified_sum_entry(&sums, "LUCID-", "-aarch64-apple-darwin.zip").unwrap();
+        assert_eq!(file, "LUCID-0.2.0-aarch64-apple-darwin.zip");
+        assert_eq!(hash, h1);
+        assert!(select_verified_sum_entry(&sums, "LUCID_", "_arm64.deb").is_err());
     }
 }

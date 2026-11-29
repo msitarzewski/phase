@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Cross-platform, fail-closed SHA-256-verified self-updater for `lucidd`.
+//!
+//! Works across macOS (`aarch64-apple-darwin`), Linux (`x86_64` and `aarch64`),
+//! and Windows (`x86_64-pc-windows-msvc`). Every update resolves a published
+//! GitHub Release tag, downloads `SHA256SUMS.txt`, enforces an exact single
+//! checksum match for the target archive, rejects unsafe archive paths before
+//! extraction, smoke-tests the staged binary (`--help`), and replaces the
+//! running executable atomically (using a `.old` rename dance on Windows).
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_RELEASE_REPO: &str = "msitarzewski/phase";
+pub const CURRENT_VERSION: &str = match option_env!("LUCID_RELEASE_TAG") {
+    Some(tag) => tag,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+const MAX_RELEASE_META_BYTES: usize = 512 * 1024;
+const MAX_SUMS_BYTES: usize = 128 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 150 * 1024 * 1024;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_tag: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub prerelease: bool,
+    pub release_url: String,
+    pub target: String,
+    pub asset_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateInstallResult {
+    pub tag: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub installed_path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+}
+
+/// Return the release target triple for this OS/architecture.
+pub fn current_target_triple() -> Result<&'static str> {
+    target_triple_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn target_triple_for(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
+        _ => bail!("unsupported update target: {os}/{arch}"),
+    }
+}
+
+pub fn validate_repo(repo: &str) -> Result<()> {
+    let mut parts = repo.split('/');
+    let owner = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || owner.is_empty()
+        || name.is_empty()
+        || matches!(owner, "." | "..")
+        || matches!(name, "." | "..")
+        || !owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        bail!("repository must be in OWNER/REPO form");
+    }
+    Ok(())
+}
+
+pub fn validate_tag(tag: &str) -> Result<()> {
+    let mut chars = tag.chars();
+    let Some(first) = chars.next() else {
+        bail!("release tag cannot be empty");
+    };
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        bail!("release tag contains unsupported characters: {tag:?}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<(String, u64)>,
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let (core, pre) = match trimmed.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (trimmed, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums.next()?.parse::<u64>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let prerelease = pre.map(|p| {
+        let digits_start = p
+            .char_indices()
+            .find(|(_, c)| c.is_ascii_digit())
+            .map(|(i, _)| i)
+            .unwrap_or(p.len());
+        let prefix = p[..digits_start].to_ascii_lowercase();
+        let num = p[digits_start..].parse::<u64>().unwrap_or(0);
+        (prefix, num)
+    });
+    Some(ParsedVersion {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// Compare two versions/tags. A stable release (`0.2.0`) is newer than a
+/// prerelease of the same core version (`v0.2.0-rc12`); higher `rcN` beats
+/// lower `rcN`; a stable release (`0.2.0`) is never considered older than a
+/// prerelease of the same core version.
+pub fn is_newer_release(current_version: &str, latest_tag: &str) -> bool {
+    let Some(cur) = parse_version(current_version) else {
+        return false;
+    };
+    let Some(lat) = parse_version(latest_tag) else {
+        return false;
+    };
+    let cur_core = (cur.major, cur.minor, cur.patch);
+    let lat_core = (lat.major, lat.minor, lat.patch);
+    if lat_core != cur_core {
+        return lat_core > cur_core;
+    }
+    match (&cur.prerelease, &lat.prerelease) {
+        (Some(c), Some(l)) => l > c,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => false,
+    }
+}
+
+/// Parse `SHA256SUMS.txt` into `(lowercase_sha256, plain_filename)` pairs.
+pub fn parse_sha256sums(contents: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(rest) = parts.next() else { continue };
+        if parts.next().is_some() {
+            continue;
+        }
+        let filename = rest.strip_prefix('*').unwrap_or(rest);
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.push((hash.to_ascii_lowercase(), filename.to_string()));
+        }
+    }
+    out
+}
+
+/// Select the single verified `(filename, sha256)` entry matching `prefix` and
+/// `suffix` from `SHA256SUMS.txt`, failing closed on ambiguity or unsafe paths.
+pub fn select_verified_asset(sums: &str, prefix: &str, suffix: &str) -> Result<(String, String)> {
+    let matches: Vec<(String, String)> = parse_sha256sums(sums)
+        .into_iter()
+        .filter(|(_, name)| name.starts_with(prefix) && name.ends_with(suffix))
+        .collect();
+    if matches.len() != 1 {
+        bail!(
+            "expected exactly one {prefix}*{suffix} entry in SHA256SUMS.txt; found {}",
+            matches.len()
+        );
+    }
+    let (sha256, filename) = &matches[0];
+    if filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || Path::new(filename).file_name().and_then(|s| s.to_str()) != Some(filename.as_str())
+    {
+        bail!("unsafe archive filename in SHA256SUMS.txt: {filename:?}");
+    }
+    Ok((filename.clone(), sha256.clone()))
+}
+
+/// Reject absolute paths, traversal segments, drive prefixes, and NUL bytes in
+/// archive listings before extraction.
+pub fn validate_archive_entry(entry: &str) -> Result<()> {
+    if entry.is_empty() || entry.contains('\0') {
+        bail!("invalid archive entry");
+    }
+    let normalized = entry.replace('\\', "/");
+    if normalized.starts_with('/') {
+        bail!("archive contains absolute path: {entry:?}");
+    }
+    if normalized.len() >= 2 && normalized.as_bytes()[1] == b':' {
+        bail!("archive contains drive-prefixed path: {entry:?}");
+    }
+    for segment in normalized.split('/') {
+        if segment == ".." {
+            bail!("archive contains path traversal: {entry:?}");
+        }
+    }
+    Ok(())
+}
+
+fn is_allowed_update_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects during update download");
+        }
+        let url = attempt.url();
+        let host = url.host_str().unwrap_or("");
+        if url.scheme() != "https" || !is_allowed_update_host(host) {
+            let origin = url.origin().ascii_serialization();
+            return attempt.error(format!(
+                "refusing update redirect to disallowed URL scheme/host: {origin}"
+            ));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(redirect)
+        .user_agent("LUCID-Updater")
+        .build()
+        .context("build updater HTTP client")
+}
+
+async fn resolve_release(repo: &str, requested_tag: Option<&str>) -> Result<GitHubRelease> {
+    validate_repo(repo)?;
+    let client = build_http_client(HTTP_TIMEOUT)?;
+    if let Some(tag) = requested_tag.filter(|t| !t.trim().is_empty() && *t != "latest") {
+        validate_tag(tag)?;
+        let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .with_context(|| format!("fetch GitHub release {tag}"))?;
+        if !resp.status().is_success() {
+            bail!("GitHub release lookup failed with HTTP {}", resp.status());
+        }
+        let body = read_bounded_bytes(resp, MAX_RELEASE_META_BYTES).await?;
+        let release: GitHubRelease =
+            serde_json::from_slice(&body).context("parse GitHub release JSON")?;
+        validate_tag(&release.tag_name)?;
+        return Ok(release);
+    }
+
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("fetch latest GitHub releases")?;
+    if !resp.status().is_success() {
+        bail!("GitHub releases list failed with HTTP {}", resp.status());
+    }
+    let body = read_bounded_bytes(resp, MAX_RELEASE_META_BYTES).await?;
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_slice(&body).context("parse GitHub releases list")?;
+    let release = releases
+        .into_iter()
+        .find(|r| !r.draft)
+        .ok_or_else(|| anyhow!("no published releases found for {repo}"))?;
+    validate_tag(&release.tag_name)?;
+    Ok(release)
+}
+
+async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("read HTTP response chunk")?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("HTTP response exceeded size limit ({max_bytes} bytes)");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Check GitHub Releases for a newer LUCID release for this platform.
+pub async fn check_for_update(
+    repo: &str,
+    requested_tag: Option<&str>,
+) -> Result<UpdateCheckResult> {
+    let target = current_target_triple()?;
+    let release = resolve_release(repo, requested_tag).await?;
+    let archive_ext = if cfg!(windows) { ".zip" } else { ".tar.gz" };
+    let expected_suffix = format!("-{target}{archive_ext}");
+    let asset_name = release
+        .assets
+        .iter()
+        .find(|a| a.name.starts_with("lucidd-") && a.name.ends_with(&expected_suffix))
+        .map(|a| a.name.clone());
+    let latest_version = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&release.tag_name)
+        .to_string();
+    let update_available = is_newer_release(CURRENT_VERSION, &release.tag_name);
+    let release_url = if release.html_url.starts_with("https://github.com/") {
+        release.html_url
+    } else {
+        format!("https://github.com/{repo}/releases/tag/{}", release.tag_name)
+    };
+    Ok(UpdateCheckResult {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_tag: release.tag_name,
+        latest_version,
+        update_available,
+        prerelease: release.prerelease,
+        release_url,
+        target: target.to_string(),
+        asset_name,
+    })
+}
+
+/// Download a release asset verified against `SHA256SUMS.txt` into `dest_dir`.
+/// Returns `(asset_path, asset_name, verified_sha256)`.
+pub async fn download_verified_asset(
+    repo: &str,
+    tag: &str,
+    prefix: &str,
+    suffix: &str,
+    dest_dir: &Path,
+) -> Result<(PathBuf, String, String)> {
+    validate_repo(repo)?;
+    validate_tag(tag)?;
+    let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
+    let client = build_http_client(DOWNLOAD_TIMEOUT)?;
+
+    let sums_resp = client
+        .get(format!("{base_url}/SHA256SUMS.txt"))
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .context("download SHA256SUMS.txt")?;
+    if !sums_resp.status().is_success() {
+        bail!("failed to download SHA256SUMS.txt: HTTP {}", sums_resp.status());
+    }
+    let sums_bytes = read_bounded_bytes(sums_resp, MAX_SUMS_BYTES).await?;
+    let sums_text =
+        String::from_utf8(sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    let (asset_name, expected_sha256) = select_verified_asset(&sums_text, prefix, suffix)?;
+
+    let asset_resp = client
+        .get(format!("{base_url}/{asset_name}"))
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .with_context(|| format!("download {asset_name}"))?;
+    if !asset_resp.status().is_success() {
+        bail!("failed to download {asset_name}: HTTP {}", asset_resp.status());
+    }
+
+    fs::create_dir_all(dest_dir).with_context(|| format!("create {}", dest_dir.display()))?;
+    let dest_path = dest_dir.join(&asset_name);
+    let mut file = fs::File::create(&dest_path)
+        .with_context(|| format!("create {}", dest_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut stream = asset_resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("stream update archive chunk")?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > MAX_ARCHIVE_BYTES {
+            drop(file);
+            let _ = fs::remove_file(&dest_path);
+            bail!("update archive exceeded {MAX_ARCHIVE_BYTES} byte cap");
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .with_context(|| format!("write {}", dest_path.display()))?;
+    }
+    file.sync_all().ok();
+    drop(file);
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = fs::remove_file(&dest_path);
+        bail!(
+            "SHA-256 mismatch for {asset_name}: expected {expected_sha256}, got {actual_sha256}"
+        );
+    }
+    Ok((dest_path, asset_name, actual_sha256))
+}
+
+/// Download, SHA-256 verify, extract, smoke-test, and atomically install the
+/// latest (or requested) `lucidd` CLI binary for this platform.
+pub async fn install_cli_update(
+    repo: &str,
+    requested_tag: Option<&str>,
+    target_exe: Option<&Path>,
+) -> Result<UpdateInstallResult> {
+    let target = current_target_triple()?;
+    let release = resolve_release(repo, requested_tag).await?;
+    let tag = release.tag_name;
+    let archive_ext = if cfg!(windows) { ".zip" } else { ".tar.gz" };
+    let suffix = format!("-{target}{archive_ext}");
+
+    let install_dest = match target_exe {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().context("resolve current lucidd executable path")?,
+    };
+    let install_parent = install_dest
+        .parent()
+        .ok_or_else(|| anyhow!("executable path has no parent directory"))?;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "lucidd-update-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    create_private_dir(&temp_dir).context("create update staging directory")?;
+    let result = async {
+        let (archive_path, asset_name, sha256) =
+            download_verified_asset(repo, &tag, "lucidd-", &suffix, &temp_dir).await?;
+        let unpack_dir = temp_dir.join("unpack");
+        fs::create_dir_all(&unpack_dir).context("create unpack directory")?;
+        extract_verified_archive(&archive_path, &unpack_dir)?;
+
+        let bin_name = if cfg!(windows) { "lucidd.exe" } else { "lucidd" };
+        let staged_bin = find_single_file(&unpack_dir, bin_name)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))
+                .context("set executable permissions on staged lucidd")?;
+        }
+
+        // Smoke test the staged binary before touching the live executable.
+        let status = Command::new(&staged_bin)
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .context("smoke-test staged lucidd binary")?;
+        if !status.success() {
+            bail!("staged lucidd binary failed smoke test ({status})");
+        }
+
+        replace_executable(&staged_bin, &install_dest, install_parent)?;
+        Ok(UpdateInstallResult {
+            tag: tag.clone(),
+            asset_name,
+            sha256,
+            installed_path: install_dest.clone(),
+        })
+    }
+    .await;
+
+    let _ = fs::remove_dir_all(&temp_dir);
+    result
+}
+
+fn find_tar_binary() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let sys_tar = PathBuf::from(r"C:\Windows\System32\tar.exe");
+        if sys_tar.is_file() {
+            return Ok(sys_tar);
+        }
+        Ok(PathBuf::from("tar.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        for candidate in ["/usr/bin/tar", "/bin/tar"] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return Ok(p.to_path_buf());
+            }
+        }
+        bail!("system tar binary not found at /usr/bin/tar or /bin/tar")
+    }
+}
+
+fn extract_verified_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
+    let tar_bin = find_tar_binary()?;
+    let is_zip = archive
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let list_flag = if is_zip { "-tf" } else { "-tzf" };
+    let list_out = Command::new(&tar_bin)
+        .arg(list_flag)
+        .arg(archive)
+        .output()
+        .context("list update archive entries")?;
+    if !list_out.status.success() {
+        bail!("failed to inspect update archive ({})", list_out.status);
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    let mut entry_count = 0usize;
+    for line in listing.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        validate_archive_entry(entry)?;
+        entry_count += 1;
+        if entry_count > 1_024 {
+            bail!("update archive has too many entries");
+        }
+    }
+    if entry_count == 0 {
+        bail!("update archive is empty");
+    }
+
+    let extract_flag = if is_zip { "-xf" } else { "-xzf" };
+    let status = Command::new(&tar_bin)
+        .arg(extract_flag)
+        .arg(archive)
+        .arg("-C")
+        .arg(dest_dir)
+        .status()
+        .context("extract verified update archive")?;
+    if !status.success() {
+        bail!("archive extraction failed ({status})");
+    }
+    Ok(())
+}
+
+fn find_single_file(root: &Path, filename: &str) -> Result<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && path.file_name().and_then(|s| s.to_str()) == Some(filename)
+            {
+                found.push(path);
+            }
+        }
+    }
+    if found.len() != 1 {
+        bail!(
+            "expected exactly one {filename} in verified archive; found {}",
+            found.len()
+        );
+    }
+    Ok(found.remove(0))
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn replace_executable(staged: &Path, dest: &Path, parent: &Path) -> Result<()> {
+    if fs::symlink_metadata(staged)?.file_type().is_symlink() {
+        bail!("refusing to install symlinked update binary");
+    }
+    let sibling_tmp = parent.join(format!(".lucidd-update-{}", uuid::Uuid::new_v4().simple()));
+    fs::copy(staged, &sibling_tmp).with_context(|| {
+        format!(
+            "stage updated binary next to {} (check write permissions)",
+            dest.display()
+        )
+    })?;
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(&sibling_tmp) {
+        let _ = file.sync_all();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sibling_tmp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&sibling_tmp, dest)
+            .with_context(|| format!("atomically replace {}", dest.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        let backup = dest.with_extension("exe.old");
+        let _ = fs::remove_file(&backup);
+        if dest.exists() {
+            fs::rename(dest, &backup)
+                .with_context(|| format!("move running binary to {}", backup.display()))?;
+        }
+        if let Err(err) = fs::rename(&sibling_tmp, dest) {
+            if let Err(rb_err) = fs::rename(&backup, dest) {
+                bail!(
+                    "install failed ({err}) and rollback from {} also failed ({rb_err})",
+                    backup.display()
+                );
+            }
+            let _ = fs::remove_file(&sibling_tmp);
+            return Err(err).with_context(|| format!("install updated {}", dest.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_triple_maps_supported_platforms_and_rejects_unknown() {
+        assert_eq!(
+            target_triple_for("macos", "aarch64").unwrap(),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            target_triple_for("linux", "x86_64").unwrap(),
+            "x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            target_triple_for("linux", "aarch64").unwrap(),
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            target_triple_for("windows", "x86_64").unwrap(),
+            "x86_64-pc-windows-msvc"
+        );
+        assert!(target_triple_for("freebsd", "x86_64").is_err());
+    }
+
+    #[test]
+    fn version_comparison_handles_stable_and_prerelease_tags() {
+        assert!(is_newer_release("0.2.0", "v0.2.1"));
+        assert!(is_newer_release("0.2.0-rc12", "v0.2.0-rc13"));
+        assert!(is_newer_release("0.2.0-rc12", "v0.2.0"));
+        assert!(!is_newer_release("0.2.0", "v0.2.0"));
+        assert!(!is_newer_release("0.2.0", "v0.2.0-rc12"));
+        assert!(!is_newer_release("0.2.1", "v0.2.0"));
+        assert!(!is_newer_release("0.2.0-rc13", "v0.2.0-rc12"));
+    }
+
+    #[test]
+    fn sha256sums_selection_enforces_exact_match_and_safe_filename() {
+        let good_hash = "a".repeat(64);
+        let other_hash = "b".repeat(64);
+        let sums = format!(
+            "{good_hash}  lucidd-0.2.0-aarch64-apple-darwin.tar.gz\n\
+             {other_hash}  lucidd-0.2.0-x86_64-pc-windows-msvc.zip\n"
+        );
+        let (file, hash) =
+            select_verified_asset(&sums, "lucidd-", "-aarch64-apple-darwin.tar.gz").unwrap();
+        assert_eq!(file, "lucidd-0.2.0-aarch64-apple-darwin.tar.gz");
+        assert_eq!(hash, good_hash);
+
+        // Missing match fails closed.
+        assert!(select_verified_asset(&sums, "lucidd-", "-x86_64-unknown-linux-gnu.tar.gz").is_err());
+
+        // Path traversal in SHA256SUMS.txt fails closed.
+        let evil = format!("{good_hash}  ../lucidd-0.2.0-aarch64-apple-darwin.tar.gz\n");
+        assert!(select_verified_asset(&evil, "../lucidd-", "-aarch64-apple-darwin.tar.gz").is_err());
+    }
+
+    #[test]
+    fn archive_entry_validation_rejects_traversal_and_absolute_paths() {
+        assert!(validate_archive_entry("lucidd").is_ok());
+        assert!(validate_archive_entry("bin/lucidd.exe").is_ok());
+        assert!(validate_archive_entry("../evil").is_err());
+        assert!(validate_archive_entry("a/../../evil").is_err());
+        assert!(validate_archive_entry("/etc/passwd").is_err());
+        assert!(validate_archive_entry(r"C:\Windows\evil.exe").is_err());
+        assert!(validate_archive_entry("bad\0name").is_err());
+    }
+
+    #[test]
+    fn repo_and_tag_validators_enforce_safe_characters() {
+        assert!(validate_repo("msitarzewski/phase").is_ok());
+        assert!(validate_repo("bad/repo/extra").is_err());
+        assert!(validate_repo("../evil").is_err());
+        assert!(validate_tag("v0.2.0-rc12").is_ok());
+        assert!(validate_tag("../v0.2.0").is_err());
+        assert!(validate_tag("v0.2.0?foo=bar").is_err());
+    }
+}

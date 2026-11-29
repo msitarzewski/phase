@@ -3247,6 +3247,7 @@ struct Driver {
     nat_reachability: NatReachability,
     observed_addresses: Vec<Multiaddr>,
     connection_paths: HashMap<ConnectionId, ReachabilityConnection>,
+    ping_failures: HashMap<ConnectionId, u8>,
     pending_relay_listens: Vec<PendingRelayListen>,
     pending_provider_queries: HashMap<QueryId, PendingProviderQuery>,
     pending_rendezvous_registrations: PendingRendezvousRegistrations,
@@ -3400,28 +3401,6 @@ impl Driver {
         })
     }
 
-    /// Close redundant relayed circuits to `peer` once a direct or DCUtR
-    /// connection is up. Pinned `libp2p-stream` chooses among established
-    /// connections randomly, so leaving a relayed circuit open causes new
-    /// `/phase/shard-rpc/1.0.0` tunnels to silently ride the slow/capped relay
-    /// and ties up relay server circuit slots during roaming.
-    fn prune_relayed_connections(&mut self, peer: PeerId) {
-        if !self.has_direct_connection(&peer) {
-            return;
-        }
-        let relayed_ids: Vec<ConnectionId> = self
-            .connection_paths
-            .iter()
-            .filter_map(|(&cid, conn)| {
-                (conn.peer_id == peer && conn.path == ReachabilityPath::Relayed).then_some(cid)
-            })
-            .collect();
-        for cid in relayed_ids {
-            debug!(%peer, ?cid, "pruning redundant relayed connection in favor of direct path");
-            let _ = self.swarm.close_connection(cid);
-        }
-    }
-
     fn expire_listen_address(&mut self, address: &Multiaddr) {
         self.swarm.remove_external_address(address);
         self.observed_addresses
@@ -3561,6 +3540,7 @@ impl Driver {
             nat_reachability: NatReachability::Unknown,
             observed_addresses: Vec::new(),
             connection_paths: HashMap::new(),
+            ping_failures: HashMap::new(),
             pending_relay_listens: Vec::new(),
             pending_provider_queries: HashMap::new(),
             pending_rendezvous_registrations: HashMap::new(),
@@ -3878,17 +3858,42 @@ impl Driver {
             SwarmEvent::Behaviour(CombinedBehaviourEvent::Identify(event)) => {
                 self.handle_identify_event(event);
             }
-            SwarmEvent::Behaviour(CombinedBehaviourEvent::Ping(event)) => {
-                if let Err(error) = event.result {
-                    debug!(
-                        peer = %event.peer,
-                        connection = ?event.connection,
-                        %error,
-                        "reachability: ping failed; closing unresponsive connection"
-                    );
-                    let _ = self.swarm.close_connection(event.connection);
+            SwarmEvent::Behaviour(CombinedBehaviourEvent::Ping(event)) => match event.result {
+                Ok(_) => {
+                    self.ping_failures.remove(&event.connection);
                 }
-            }
+                Err(ping::Failure::Unsupported) => {
+                    // Pre-Wave-B peers (including relays/helpers not yet upgraded)
+                    // do not negotiate `/ipfs/ping/1.0.0`; never treat that as dead.
+                    self.ping_failures.remove(&event.connection);
+                }
+                Err(error) => {
+                    let count = self
+                        .ping_failures
+                        .entry(event.connection)
+                        .and_modify(|c| *c = c.saturating_add(1))
+                        .or_insert(1);
+                    if *count >= 2 {
+                        debug!(
+                            peer = %event.peer,
+                            connection = ?event.connection,
+                            failures = *count,
+                            %error,
+                            "reachability: consecutive ping failures; closing unresponsive connection"
+                        );
+                        self.ping_failures.remove(&event.connection);
+                        let _ = self.swarm.close_connection(event.connection);
+                    } else {
+                        debug!(
+                            peer = %event.peer,
+                            connection = ?event.connection,
+                            failures = *count,
+                            %error,
+                            "reachability: transient ping failure; awaiting confirmation"
+                        );
+                    }
+                }
+            },
             SwarmEvent::Behaviour(CombinedBehaviourEvent::AutonatClient(event)) => {
                 self.handle_autonat_client_event(event);
             }
@@ -3954,7 +3959,6 @@ impl Driver {
                 info!(%peer_id, ?path, "Connected to peer");
                 if !endpoint.is_relayed() {
                     self.finish_relay_listens(peer_id, None);
-                    self.prune_relayed_connections(peer_id);
                 }
             }
             SwarmEvent::OutgoingConnectionError {
@@ -3979,6 +3983,7 @@ impl Driver {
                 ..
             } => {
                 self.connection_paths.remove(&connection_id);
+                self.ping_failures.remove(&connection_id);
                 debug!("Connection closed to {}: {:?}", peer_id, cause);
             }
             SwarmEvent::NewExternalAddrCandidate { address } => {
@@ -4046,7 +4051,6 @@ impl Driver {
                     ?connection_id,
                     "reachability: DCUtR established a direct connection"
                 );
-                self.prune_relayed_connections(event.remote_peer_id);
             }
             Err(error) => {
                 debug!(

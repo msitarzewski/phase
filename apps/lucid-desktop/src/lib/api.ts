@@ -188,12 +188,34 @@ export interface TelemetryPayload {
   };
 }
 
+export interface DesktopUpdateCheck {
+  current_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  prerelease: boolean;
+  release_url: string;
+  asset_name: string | null;
+  can_auto_install: boolean;
+}
+
+export interface DesktopUpdateInstall {
+  tag: string;
+  asset_name: string;
+  sha256: string;
+  installed: boolean;
+  restart_required: boolean;
+  downloaded_path: string | null;
+  detail: string;
+}
+
 export const lucidApi = {
   getOverview: () => invoke<OverviewPayload>("get_overview"),
   getTelemetry: () => invoke<TelemetryPayload>("get_telemetry"),
   openMonitorWindow: () => invoke<void>("open_monitor_window"),
   setMonitorAlwaysOnTop: (alwaysOnTop: boolean) =>
     invoke<void>("set_monitor_always_on_top", { alwaysOnTop }),
+  checkForUpdate: () => invoke<DesktopUpdateCheck>("check_for_update"),
+  installUpdate: (tag: string) => invoke<DesktopUpdateInstall>("install_update", { tag }),
   refreshProbe: () => invoke<SystemProbe>("refresh_probe"),
   setProvidePermission: (
     modelName: string,

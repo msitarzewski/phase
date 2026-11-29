@@ -1570,6 +1570,10 @@ fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
     {
         let std_cmd = cmd.as_std();
         let mut wrapped = Command::new("/bin/sh");
+        // SEC-04 (L8): preserve llama_server_command's cleared environment so
+        // lucidd's own env vars/tokens never leak into the shell guard or child.
+        wrapped.env_clear();
+        wrapped.env("PATH", "/usr/bin:/bin");
         wrapped
             .arg("-c")
             .arg(LLAMA_SERVER_LIFELINE_GUARD)

@@ -138,6 +138,24 @@ enum Command {
         #[command(subcommand)]
         action: ClusterCommand,
     },
+    /// Check for or install a SHA-256-verified LUCID release update (macOS, Linux, Windows).
+    Update {
+        /// Check for a newer release without downloading or replacing the binary.
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. `v0.2.0-rc12`) instead of the latest published tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// GitHub release repository in `OWNER/REPO` form.
+        #[arg(long, default_value = lucidd::updater::DEFAULT_RELEASE_REPO)]
+        repo: String,
+        /// Explicitly confirm replacing the installed `lucidd` executable after SHA-256 verification.
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -425,6 +443,12 @@ struct Cli {
     /// only with `--mode infrastructure`.
     #[arg(long, default_value_t = false)]
     no_autonat_server: bool,
+
+    /// Exit gracefully when stdin reaches EOF (used by parent launchers such as
+    /// LUCID Desktop so force-quitting the GUI never orphans `lucidd` or leaves
+    /// the identity lock held).
+    #[arg(long, default_value_t = false)]
+    exit_on_stdin_eof: bool,
 }
 
 /// SEC-09: per-domain cap on accepted bootstrap multiaddrs. A spoofed or
@@ -2127,9 +2151,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "lucidd listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let exit_on_stdin_eof = cli.exit_on_stdin_eof;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown_signal(exit_on_stdin_eof).await;
             // Withdraw the trusted-circle bridge and kill and reap the
             // auto-managed ggml-rpc-server first, rather than after HTTP
             // clients drain (which has no deadline). If serving fails instead,
@@ -2144,9 +2169,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(exit_on_stdin_eof: bool) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
+    };
+    let stdin_eof = async move {
+        if !exit_on_stdin_eof {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let spawn_res = std::thread::Builder::new()
+            .name("stdin-lifeline".to_string())
+            .spawn(move || {
+                use std::io::Read;
+                let mut stdin = std::io::stdin().lock();
+                let mut buf = [0u8; 64];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(());
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            });
+        if spawn_res.is_ok() {
+            let _ = rx.await;
+            tracing::info!("parent stdin closed; shutting down lucidd cleanly");
+        } else {
+            std::future::pending::<()>().await;
+        }
     };
     #[cfg(unix)]
     let terminate = async {
@@ -2168,6 +2222,7 @@ async fn shutdown_signal() {
         () = terminate => {
             tracing::info!("received SIGTERM; shutting down lucidd cleanly");
         }
+        () = stdin_eof => {}
     }
 }
 
@@ -2458,6 +2513,68 @@ async fn run_cli_subcommand(
                     Ok(())
                 }
             }
+        }
+        Command::Update {
+            check,
+            tag,
+            repo,
+            yes,
+            json,
+        } => {
+            let status = lucidd::updater::check_for_update(&repo, tag.as_deref()).await?;
+            if check || !yes {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!("Current version : v{}", status.current_version);
+                    println!(
+                        "Latest release  : {}{}",
+                        status.latest_tag,
+                        if status.prerelease { " (prerelease)" } else { "" }
+                    );
+                    println!("Target          : {}", status.target);
+                    if let Some(asset) = &status.asset_name {
+                        println!("Verified asset  : {asset}");
+                    }
+                    println!("Release notes   : {}", status.release_url);
+                    if !check {
+                        if status.update_available || tag.is_some() {
+                            println!(
+                                "\nRe-run with `--yes` to download, verify SHA-256, and replace this binary."
+                            );
+                        } else {
+                            println!("\nAlready up to date.");
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            if tag.is_none() && !status.update_available {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "Already up to date (v{}, latest {}). Pass `--tag {}` to reinstall explicitly.",
+                        status.current_version, status.latest_tag, status.latest_tag
+                    );
+                }
+                return Ok(());
+            }
+
+            let target_tag = tag.as_deref().unwrap_or(status.latest_tag.as_str());
+            let installed =
+                lucidd::updater::install_cli_update(&repo, Some(target_tag), None).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&installed)?);
+            } else {
+                println!("Updated to {}", installed.tag);
+                println!("Asset   : {}", installed.asset_name);
+                println!("SHA-256 : {}", installed.sha256);
+                println!("Binary  : {}", installed.installed_path.display());
+                println!("Restart any running lucidd daemon to activate the new version.");
+            }
+            Ok(())
         }
     }
 }

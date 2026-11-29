@@ -27,6 +27,7 @@
   let telemetry = $state<TelemetryPayload | null>(null);
   let error = $state<string | null>(null);
   let alwaysOnTop = $state(true);
+  let viewMode = $state<"metrics" | "flow">("metrics");
   let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
   let helperSeries = $state<HelperSeries[]>([]);
 
@@ -172,8 +173,95 @@
     helperSeries.reduce((sum, h) => sum + h.txRate + h.rxRate, 0),
   );
   let helperCount = $derived(telemetry?.cluster.helpers.length ?? 0);
-  let localPct = $derived(telemetry?.cluster.local_slice_pct ?? 100);
+  let localPct = $derived<number | null>(telemetry?.cluster.local_slice_pct ?? null);
   let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
+  let localActive = $derived(Boolean(activeReq && activeReq.route !== "peer"));
+  let latestVerified = $derived(
+    latestReq?.phase === "done" &&
+      (latestReq.trust_label === "local" ||
+        latestReq.trust_label === "trusted-circle-sharded" ||
+        latestReq.trust_label === "remote-receipt-verified" ||
+        latestReq.trust_label === "remote-spot-checked"),
+  );
+
+  interface FlowNode {
+    key: string;
+    label: string;
+    isLocal: boolean;
+    slicePct: number | null;
+    path: string;
+    pathText: string;
+    activeTunnels: number;
+    txRate: number;
+    rxRate: number;
+    txTotal: number;
+    rxTotal: number;
+    x: number;
+    width: number;
+  }
+
+  let flowNodes = $derived.by<FlowNode[]>(() => {
+    const items: Omit<FlowNode, "x" | "width">[] = [
+      ...helperSeries.map((h) => ({
+        key: h.label,
+        label: h.label,
+        isLocal: false,
+        slicePct: h.slicePct,
+        path: h.path,
+        pathText: pathBadge(h.path),
+        activeTunnels: h.activeTunnels,
+        txRate: h.txRate,
+        rxRate: h.rxRate,
+        txTotal: h.txTotal,
+        rxTotal: h.rxTotal,
+      })),
+      {
+        key: "local",
+        label: `This Device · ${localBackend}`,
+        isLocal: true,
+        slicePct: localPct,
+        path: "local",
+        pathText: "Local GPU",
+        activeTunnels: activeReq ? 1 : 0,
+        txRate: 0,
+        rxRate: 0,
+        txTotal: 0,
+        rxTotal: 0,
+      },
+    ];
+    const totalWidth = 420;
+    const pad = 10;
+    const gap = 8;
+    const count = items.length;
+    const nodeW = Math.min(180, (totalWidth - pad * 2 - gap * (count - 1)) / count);
+    const span = nodeW * count + gap * (count - 1);
+    const startX = (totalWidth - span) / 2;
+    return items.map((item, idx) => ({
+      ...item,
+      width: nodeW,
+      x: startX + idx * (nodeW + gap) + nodeW / 2,
+    }));
+  });
+
+  function truncateLabel(text: string, max: number): string {
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  }
+
+  function linkStrokeClass(node: FlowNode, dir: "tx" | "rx"): string {
+    if (node.isLocal) {
+      return localActive ? "flow-link local-live" : "flow-link local-idle";
+    }
+    if (node.path === "unknown" || node.path === "offline") {
+      return "flow-link offline";
+    }
+    if (node.path === "relayed") {
+      return dir === "tx" && node.txRate > 0 ? "flow-link relayed-live" : "flow-link relayed";
+    }
+    if (dir === "tx") {
+      return node.txRate > 0 ? "flow-link tx-live" : node.activeTunnels > 0 ? "flow-link tx-ready" : "flow-link idle";
+    }
+    return node.rxRate > 0 ? "flow-link rx-live" : node.activeTunnels > 0 ? "flow-link rx-ready" : "flow-link idle";
+  }
 
   const STAGES = [
     { key: "send", label: "Send" },
@@ -197,20 +285,276 @@
         Metadata only
       </span>
     </div>
-    <button
-      class="pin-btn"
-      class:pinned={alwaysOnTop}
-      onclick={togglePin}
-      title={alwaysOnTop ? "Pinned above other windows" : "Allow other windows on top"}
-    >
-      {alwaysOnTop ? "Pinned" : "Float"}
-    </button>
+    <div class="header-actions">
+      <div class="view-toggle" role="tablist" aria-label="Activity Monitor view">
+        <button
+          class="toggle-btn"
+          class:active={viewMode === "metrics"}
+          onclick={() => (viewMode = "metrics")}
+          role="tab"
+          aria-selected={viewMode === "metrics"}
+          title="Live throughput charts and helper metrics"
+        >
+          Metrics
+        </button>
+        <button
+          class="toggle-btn"
+          class:active={viewMode === "flow"}
+          onclick={() => (viewMode = "flow")}
+          role="tab"
+          aria-selected={viewMode === "flow"}
+          title="Live topology flowchart with connectors and links"
+        >
+          Flow
+        </button>
+      </div>
+      <button
+        class="pin-btn"
+        class:pinned={alwaysOnTop}
+        onclick={togglePin}
+        title={alwaysOnTop ? "Pinned above other windows" : "Allow other windows on top"}
+      >
+        {alwaysOnTop ? "Pinned" : "Float"}
+      </button>
+    </div>
   </header>
 
   {#if error}
     <div class="hud-error">{error}</div>
   {/if}
 
+  {#if viewMode === "flow"}
+    <!-- Live Status Topology Flowchart (Metadata Only) -->
+    <section class="panel flow-panel">
+      <div class="panel-head">
+        <span class="panel-label">Status Topology Flowchart</span>
+        {#if latestReq}
+          <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
+            {routeBadge(latestReq.route, helperCount)}
+          </span>
+        {:else}
+          <span class="pill idle">Idle · Ready</span>
+        {/if}
+      </div>
+
+      <svg
+        class="flow-svg"
+        viewBox="0 0 420 338"
+        role="img"
+        aria-label="Live LUCID inference topology flowchart"
+      >
+        <defs>
+          <marker id="arrow-send" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+            <path d="M0,1 L7,4 L0,7 z" fill="#ff6b63" />
+          </marker>
+          <marker id="arrow-tx" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+            <path d="M0,1 L7,4 L0,7 z" fill="#38bdf8" />
+          </marker>
+          <marker id="arrow-rx" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+            <path d="M0,1 L7,4 L0,7 z" fill="#34d399" />
+          </marker>
+          <marker id="arrow-dim" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+            <path d="M0,1 L7,4 L0,7 z" fill="#4b5563" />
+          </marker>
+        </defs>
+
+        <!-- Client -> Router downward Send link -->
+        <path
+          d="M 196 58 L 196 106"
+          class={activeReq ? "flow-link send-live" : activeStageIndex >= 1 ? "flow-link send-done" : "flow-link idle"}
+          marker-end={activeReq || activeStageIndex >= 1 ? "url(#arrow-send)" : "url(#arrow-dim)"}
+        />
+        <text x="188" y="84" text-anchor="end" class="flow-edge-label">
+          {latestReq ? `/${latestReq.endpoint}` : "POST /api/chat"}
+        </text>
+        <text x="188" y="96" text-anchor="end" class="flow-edge-sub">
+          {activeReq ? activeReq.phase : "loopback"}
+        </text>
+
+        <!-- Router -> Client return Stream & Verify arc -->
+        <path
+          d="M 288 134 C 362 134, 362 34, 290 34"
+          class={latestReq?.phase === "streaming"
+            ? "flow-link rx-live"
+            : latestReq?.phase === "done"
+              ? "flow-link rx-ready"
+              : "flow-link idle"}
+          marker-end={latestReq?.phase === "streaming" || latestReq?.phase === "done"
+            ? "url(#arrow-rx)"
+            : "url(#arrow-dim)"}
+        />
+        <text x="355" y="79" text-anchor="middle" class="flow-edge-label rx-label">
+          {latestReq && latestReq.tok_per_s > 0 ? `${latestReq.tok_per_s.toFixed(1)} t/s` : "stream"}
+        </text>
+        <text x="355" y="92" text-anchor="middle" class="flow-edge-sub">
+          {latestVerified
+            ? "verified"
+            : latestReq?.phase === "done"
+              ? "done"
+              : latestReq?.phase === "streaming"
+                ? `${latestReq.tokens} tok`
+                : "NDJSON"}
+        </text>
+
+        <!-- Fan-out & Return Connectors from Router to Compute Nodes -->
+        {#each flowNodes as node (node.key)}
+          {@const txOff = node.isLocal ? 0 : -6}
+          {@const rxOff = 6}
+          <!-- Outbound link (Router -> GPU/Helper) -->
+          <path
+            d={`M ${210 + txOff} 170 C ${210 + txOff} 204, ${node.x + txOff} 198, ${node.x + txOff} 234`}
+            class={linkStrokeClass(node, "tx")}
+            marker-end={node.isLocal
+              ? localActive
+                ? "url(#arrow-send)"
+                : "url(#arrow-dim)"
+              : node.txRate > 0 || node.activeTunnels > 0
+                ? "url(#arrow-tx)"
+                : "url(#arrow-dim)"}
+          />
+          {#if !node.isLocal}
+            <!-- Inbound return link (Helper -> Router) -->
+            <path
+              d={`M ${node.x + rxOff} 234 C ${node.x + rxOff} 198, ${210 + rxOff} 204, ${210 + rxOff} 170`}
+              class={linkStrokeClass(node, "rx")}
+              marker-end={node.rxRate > 0 || node.activeTunnels > 0 ? "url(#arrow-rx)" : "url(#arrow-dim)"}
+            />
+          {/if}
+        {/each}
+
+        <!-- Protocol trunk badge -->
+        {#if helperCount > 0}
+          <rect x="148" y="191" width="124" height="17" rx="8.5" class="flow-proto-pill" />
+          <text x="210" y="203" text-anchor="middle" class="flow-proto-text">
+            Noise · /phase/shard-rpc
+          </text>
+        {/if}
+
+        <!-- Top Node: Local Client -->
+        <g class="flow-node">
+          <rect
+            x="132"
+            y="10"
+            width="156"
+            height="48"
+            rx="9"
+            class="flow-box"
+            class:active-box={Boolean(activeReq)}
+          />
+          <circle
+            cx="146"
+            cy="25"
+            r="4"
+            class="flow-led"
+            class:led-live={Boolean(activeReq)}
+            class:led-ok={!activeReq && latestReq?.phase === "done"}
+          />
+          <text x="156" y="29" class="flow-node-title">Local Client</text>
+          <text x="144" y="46" class="flow-node-sub">
+            {latestReq ? `Chat · TTFT ${formatMs(latestReq.ttft_ms)}` : "LUCID Chat / Open WebUI"}
+          </text>
+        </g>
+
+        <!-- Center Hub: LUCID Router & Coordinator -->
+        <g class="flow-node">
+          <rect
+            x="104"
+            y="108"
+            width="212"
+            height="62"
+            rx="10"
+            class="flow-box hub-box"
+            class:active-box={Boolean(activeReq)}
+          />
+          <circle
+            cx="119"
+            cy="125"
+            r="4.5"
+            class="flow-led"
+            class:led-live={Boolean(activeReq)}
+            class:led-ok={!activeReq && latestReq?.phase === "done"}
+            class:led-err={latestReq?.phase === "error"}
+          />
+          <text x="130" y="129" class="flow-node-title">LUCID Coordinator</text>
+          <text x="304" y="129" text-anchor="end" class="flow-node-badge">
+            {telemetry?.cluster.tensor_split ?? "100%"}
+          </text>
+          <text x="118" y="146" class="flow-node-mono">
+            {truncateLabel(latestReq?.model ?? telemetry?.cluster.resident_models[0] ?? "No active model", 28)}
+          </text>
+          <text x="118" y="160" class="flow-node-sub">
+            {latestReq
+              ? `${latestReq.trust_label ?? routeBadge(latestReq.route, helperCount)} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
+              : `${helperCount + 1} GPU${helperCount > 0 ? "s" : ""} configured · loopback`}
+          </text>
+        </g>
+
+        <!-- Bottom Compute Nodes: Helpers + Local GPU -->
+        {#each flowNodes as node, idx (node.key)}
+          {@const left = node.x - node.width / 2}
+          <g class="flow-node">
+            <rect
+              x={left}
+              y="236"
+              width={node.width}
+              height="90"
+              rx="9"
+              class="flow-box"
+              class:local-box={node.isLocal}
+              class:helper-a-box={!node.isLocal && idx % 2 === 0}
+              class:helper-b-box={!node.isLocal && idx % 2 === 1}
+              class:offline-box={!node.isLocal && (node.path === "unknown" || node.path === "offline")}
+            />
+            <circle
+              cx={left + 12}
+              cy="252"
+              r="3.8"
+              class="flow-led"
+              class:led-live={node.isLocal ? localActive : node.txRate > 0 || node.rxRate > 0}
+              class:led-ok={!node.isLocal && node.activeTunnels > 0 && node.txRate === 0 && node.rxRate === 0}
+              class:led-warn={!node.isLocal && node.path === "relayed"}
+              class:led-off={!node.isLocal && node.activeTunnels === 0 && (node.path === "unknown" || node.path === "offline")}
+            />
+            <text x={left + 21} y="256" class="flow-node-title">
+              {truncateLabel(node.label, node.width < 140 ? 13 : 20)}
+            </text>
+            {#if node.slicePct !== null}
+              <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
+                {node.slicePct}%
+              </text>
+            {/if}
+            <text x={left + 10} y="274" class="flow-node-sub">{node.pathText}</text>
+            {#if node.isLocal}
+              <text x={left + 10} y="292" class="flow-node-mono">
+                {currentTokS > 0 ? `${currentTokS.toFixed(1)} tok/s` : "Ready"}
+              </text>
+              <text x={left + 10} y="310" class="flow-node-sub">
+                {telemetry?.cluster.resident_models.length ? "Model resident" : "On-demand load"}
+              </text>
+            {:else}
+              <text x={left + 10} y="292" class="flow-node-mono tx-fill">
+                ↑ {formatRate(node.txRate)}
+              </text>
+              <text x={left + 10} y="305" class="flow-node-mono rx-fill">
+                ↓ {formatRate(node.rxRate)}
+              </text>
+              <text x={left + 10} y="319" class="flow-node-sub">
+                Σ ↑{formatBytes(node.txTotal, true)} ↓{formatBytes(node.rxTotal, true)}
+              </text>
+            {/if}
+          </g>
+        {/each}
+      </svg>
+
+      <!-- Compact connector legend -->
+      <div class="flow-legend">
+        <span><i class="leg-swatch tx"></i>Outbound TX</span>
+        <span><i class="leg-swatch rx"></i>Return RX / Stream</span>
+        <span><i class="leg-swatch relayed"></i>Relayed</span>
+        <span><i class="leg-swatch local"></i>Local GPU</span>
+      </div>
+    </section>
+  {:else}
   <!-- Live Round-Trip Stage Flow -->
   <section class="panel">
     <div class="panel-head">
@@ -376,6 +720,7 @@
       </p>
     {/if}
   </section>
+  {/if}
 
   <!-- Recent Round-Trips (Metadata Only) -->
   <section class="panel table-panel">
@@ -495,6 +840,38 @@
     white-space: nowrap;
   }
 
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .view-toggle {
+    display: inline-flex;
+    background: #14161b;
+    border: 1px solid #2a2f3a;
+    border-radius: 6px;
+    padding: 1px;
+    gap: 2px;
+  }
+
+  .toggle-btn {
+    background: transparent;
+    border: none;
+    color: #9ca3af;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .toggle-btn.active {
+    background: #262b36;
+    color: #f3f4f6;
+  }
+
   .pin-btn {
     background: #1d2026;
     color: #cbd5e1;
@@ -509,6 +886,259 @@
     background: rgba(255, 45, 32, 0.16);
     border-color: rgba(255, 45, 32, 0.5);
     color: #ff6b63;
+  }
+
+  .flow-panel {
+    gap: 6px;
+  }
+
+  .flow-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: #121418;
+    border: 1px solid #222630;
+    border-radius: 8px;
+  }
+
+  .flow-box {
+    fill: #181b22;
+    stroke: #2c313d;
+    stroke-width: 1.2;
+  }
+
+  .flow-box.hub-box {
+    fill: #1a1e26;
+    stroke: #3b4254;
+  }
+
+  .flow-box.active-box {
+    stroke: rgba(255, 107, 99, 0.75);
+  }
+
+  .flow-box.local-box {
+    stroke: rgba(255, 45, 32, 0.5);
+  }
+
+  .flow-box.helper-a-box {
+    stroke: rgba(56, 189, 248, 0.5);
+  }
+
+  .flow-box.helper-b-box {
+    stroke: rgba(52, 211, 153, 0.5);
+  }
+
+  .flow-box.offline-box {
+    stroke: #374151;
+    stroke-dasharray: 4 3;
+    opacity: 0.72;
+  }
+
+  .flow-led {
+    fill: #4b5563;
+  }
+
+  .flow-led.led-live {
+    fill: #ff3b30;
+  }
+
+  .flow-led.led-ok {
+    fill: #34d399;
+  }
+
+  .flow-led.led-warn {
+    fill: #f59e0b;
+  }
+
+  .flow-led.led-err {
+    fill: #f59e0b;
+  }
+
+  .flow-led.led-off {
+    fill: #4b5563;
+  }
+
+  .flow-node-title {
+    fill: #f3f4f6;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .flow-node-pct {
+    fill: #e5e7eb;
+    font-size: 10px;
+    font-weight: 700;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .flow-node-badge {
+    fill: #9ca3af;
+    font-size: 9.5px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .flow-node-mono {
+    fill: #cbd5e1;
+    font-size: 9.5px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .flow-node-mono.tx-fill {
+    fill: #7dd3fc;
+  }
+
+  .flow-node-mono.rx-fill {
+    fill: #6ee7b7;
+  }
+
+  .flow-node-sub {
+    fill: #8b93a2;
+    font-size: 9px;
+  }
+
+  .flow-edge-label {
+    fill: #cbd5e1;
+    font-size: 9px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .flow-edge-label.rx-label {
+    fill: #6ee7b7;
+  }
+
+  .flow-edge-sub {
+    fill: #6b7280;
+    font-size: 8.5px;
+  }
+
+  .flow-proto-pill {
+    fill: #181c24;
+    stroke: #2e3442;
+    stroke-width: 1;
+  }
+
+  .flow-proto-text {
+    fill: #9ca3af;
+    font-size: 8.5px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .flow-link {
+    fill: none;
+    stroke: #2e3440;
+    stroke-width: 1.5;
+  }
+
+  .flow-link.send-done {
+    stroke: rgba(255, 107, 99, 0.55);
+    stroke-width: 1.8;
+  }
+
+  .flow-link.send-live,
+  .flow-link.local-live {
+    stroke: #ff6b63;
+    stroke-width: 2.2;
+    stroke-dasharray: 6 4;
+    animation: flow-dash 0.7s linear infinite;
+  }
+
+  .flow-link.local-idle {
+    stroke: rgba(255, 107, 99, 0.35);
+    stroke-width: 1.5;
+  }
+
+  .flow-link.tx-ready {
+    stroke: rgba(56, 189, 248, 0.45);
+    stroke-width: 1.6;
+  }
+
+  .flow-link.tx-live {
+    stroke: #38bdf8;
+    stroke-width: 2.2;
+    stroke-dasharray: 6 4;
+    animation: flow-dash 0.65s linear infinite;
+  }
+
+  .flow-link.rx-ready {
+    stroke: rgba(52, 211, 153, 0.5);
+    stroke-width: 1.6;
+  }
+
+  .flow-link.rx-live {
+    stroke: #34d399;
+    stroke-width: 2.2;
+    stroke-dasharray: 6 4;
+    animation: flow-dash 0.65s linear infinite;
+  }
+
+  .flow-link.relayed {
+    stroke: rgba(245, 158, 11, 0.55);
+    stroke-dasharray: 4 3;
+    stroke-width: 1.5;
+  }
+
+  .flow-link.relayed-live {
+    stroke: #f59e0b;
+    stroke-width: 2.2;
+    stroke-dasharray: 5 4;
+    animation: flow-dash 0.85s linear infinite;
+  }
+
+  .flow-link.offline {
+    stroke: #374151;
+    stroke-dasharray: 3 4;
+    stroke-width: 1.2;
+  }
+
+  @keyframes flow-dash {
+    to {
+      stroke-dashoffset: -20;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .flow-link {
+      animation: none !important;
+    }
+  }
+
+  .flow-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 9.5px;
+    color: #8b93a2;
+    padding: 0 2px;
+  }
+
+  .flow-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .leg-swatch {
+    width: 12px;
+    height: 2.5px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+
+  .leg-swatch.tx {
+    background: #38bdf8;
+  }
+
+  .leg-swatch.rx {
+    background: #34d399;
+  }
+
+  .leg-swatch.relayed {
+    background: #f59e0b;
+  }
+
+  .leg-swatch.local {
+    background: #ff6b63;
   }
 
   .hud-error {

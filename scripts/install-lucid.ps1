@@ -187,10 +187,30 @@ try {
         throw "Expected exactly one lucidd.exe in the verified archive; found $($executables.Count)"
     }
 
+    # Smoke-test the staged binary before replacing any existing installation.
+    & $executables[0].FullName --help | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Downloaded lucidd.exe failed smoke test (exit code $LASTEXITCODE)"
+    }
+
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $destination = Join-Path $InstallDir "lucidd.exe"
-    Copy-Item -LiteralPath $executables[0].FullName -Destination $destination -Force
-    & $destination --help | Out-Null
+    $backup = "$destination.old"
+    if (Test-Path -LiteralPath $backup) {
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $destination) {
+        Move-Item -LiteralPath $destination -Destination $backup -Force
+    }
+    try {
+        Copy-Item -LiteralPath $executables[0].FullName -Destination $destination -Force
+    }
+    catch {
+        if (Test-Path -LiteralPath $backup) {
+            Move-Item -LiteralPath $backup -Destination $destination -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
 
     $processPathEntries = @($env:Path -split ";")
     if ($processPathEntries -notcontains $InstallDir) {
