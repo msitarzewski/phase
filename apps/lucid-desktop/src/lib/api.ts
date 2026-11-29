@@ -152,7 +152,7 @@ export interface TelemetryRequest {
   id: number;
   endpoint: string;
   model: string;
-  phase: "routing" | "loading" | "streaming" | "done" | "error" | string;
+  phase: "queued" | "routing" | "loading" | "streaming" | "done" | "error" | string;
   route: string | null;
   trust_label: string | null;
   started_at_ms: number;
@@ -162,6 +162,9 @@ export interface TelemetryRequest {
   tokens: number;
   tok_per_s: number;
   done_reason: string | null;
+  /** Present on daemons with a model-slot queue; null when not queued. */
+  queue_position?: number | null;
+  queue_depth?: number | null;
 }
 
 export interface TelemetryHelper {
@@ -186,6 +189,13 @@ export interface TelemetryPayload {
     resident_models: string[];
     helpers: TelemetryHelper[];
   };
+  /** Model-slot queue counters; null/absent when the daemon has no slot queue. */
+  queue?: {
+    active_slots: number;
+    max_slots: number;
+    queued: number;
+    max_queue_depth: number;
+  } | null;
 }
 
 export interface DesktopUpdateCheck {

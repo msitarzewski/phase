@@ -6,6 +6,7 @@
     inHistory: boolean;
     evidence?: ChatEvidence | null;
     status?: "streaming" | "complete" | "stopped" | "interrupted";
+    statusMessage?: string | null;
   }
 
   interface Props {
@@ -55,6 +56,7 @@
     void lastMessage?.content;
     void lastMessage?.evidence;
     void lastMessage?.status;
+    void lastMessage?.statusMessage;
     if (!messageList || !followReply) return;
 
     const frame = requestAnimationFrame(() => {
@@ -98,7 +100,11 @@
     try {
       const reply = await streamChatMessage(selectedModel, requestMessages, localOnly, request.signal, (chunk) => {
         if (destroyed) return;
-        if (chunk.delta) assistant.content += chunk.delta;
+        if (chunk.status_message && !assistant.content) assistant.statusMessage = chunk.status_message;
+        if (chunk.delta) {
+          assistant.content += chunk.delta;
+          assistant.statusMessage = null;
+        }
         if (chunk.evidence) assistant.evidence = chunk.evidence;
       });
       if (destroyed) return;
@@ -223,7 +229,7 @@
             <div class="message-content">{message.content}</div>
           {/if}
           {#if message.status === "streaming" && !message.content}
-            <div class="reply-status" role="status">Waiting for the model…</div>
+            <div class="reply-status" role="status">{message.statusMessage || "Waiting for the model…"}</div>
           {:else if message.status === "stopped"}
             <div class="reply-status" role="status">Reply stopped</div>
           {:else if message.status === "interrupted"}

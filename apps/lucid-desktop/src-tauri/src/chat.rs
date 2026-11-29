@@ -27,6 +27,10 @@ const OFFLINE_PEER: &str =
     "No active device is serving this model right now. If it’s on this device, make sure Provide is enabled (or restart LUCID); otherwise ask its owner to check LUCID.";
 const NO_LOCAL_MODEL: &str =
     "This model isn’t loaded on this device right now. Enable Provide in Models (or restart LUCID), or turn off Local Only.";
+/// Prefix lucidd uses for slot-queue refusals (503 body or terminal frame error).
+const ROUTER_BUSY_PREFIX: &str = "router busy:";
+const ROUTER_BUSY: &str =
+    "All model slots and the waiting queue are currently full. Try again in a moment.";
 
 type ChatResult<T> = std::result::Result<T, &'static str>;
 
@@ -54,6 +58,8 @@ struct ChatChunk<'a> {
     request_id: &'a str,
     delta: &'a str,
     evidence: Option<ChatEvidence>,
+    /// Derived locally from `x_lucid_status`; never daemon- or peer-supplied text.
+    status_message: Option<&'a str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -77,6 +83,33 @@ struct ChatFrame {
     error: Option<String>,
     x_lucid_trust_label: Option<String>,
     x_lucid_receipt_verified: Option<String>,
+    /// Advisory queue/progress metadata, read leniently by [`status_message`]
+    /// so a malformed or newer status object can never fail a reply.
+    x_lucid_status: Option<serde_json::Value>,
+}
+
+/// Status text for a non-terminal frame's `x_lucid_status`, built locally
+/// from the structured fields. The daemon's free-text `message` is never
+/// read, so it can never reach the WebView. Anything unrecognized yields no
+/// status (or the generic queued text) rather than an error.
+fn status_message(status: &serde_json::Value) -> Option<String> {
+    let number = |key: &str| {
+        status
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    match status.get("phase")?.as_str()? {
+        "queued" => Some(match (number("position"), number("depth")) {
+            (Some(position), Some(depth)) if (1..=depth).contains(&position) => {
+                format!("Waiting for an open slot (position {position} of {depth})")
+            }
+            _ => "Waiting for an open slot…".to_string(),
+        }),
+        "loading" => Some("Preparing the model…".to_string()),
+        // Unknown phases come from newer daemons; ignore them.
+        _ => None,
+    }
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -152,7 +185,7 @@ pub async fn send_chat_message(
                 model,
                 messages,
                 local_only,
-                |delta, evidence| {
+                |delta, evidence, status_message| {
                     window
                         .emit_to(
                             target.clone(),
@@ -161,6 +194,7 @@ pub async fn send_chat_message(
                                 request_id: &request_id,
                                 delta,
                                 evidence,
+                                status_message,
                             },
                         )
                         .map_err(|_| INTERRUPTED)
@@ -236,7 +270,7 @@ async fn stream_chat(
     model: String,
     messages: Vec<ChatMessage>,
     local_only: bool,
-    on_chunk: impl FnMut(&str, Option<ChatEvidence>) -> ChatResult<()> + Send,
+    on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
 ) -> ChatResult<ChatEvidence> {
     let url = loopback_chat_url(port).map_err(|_| "Invalid local LUCID chat endpoint.")?;
     let mut request = client
@@ -279,7 +313,9 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         body.extend_from_slice(&chunk);
     }
     let body = String::from_utf8_lossy(&body);
-    if local_only
+    if status == StatusCode::SERVICE_UNAVAILABLE && body.starts_with(ROUTER_BUSY_PREFIX) {
+        ROUTER_BUSY
+    } else if local_only
         && status == StatusCode::SERVICE_UNAVAILABLE
         && (body.starts_with("router refused: local-only requested")
             || body.starts_with("router refused: no peers serving model")
@@ -302,7 +338,7 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
 
 async fn read_chat_stream(
     mut response: Response,
-    mut on_chunk: impl FnMut(&str, Option<ChatEvidence>) -> ChatResult<()>,
+    mut on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
 ) -> ChatResult<ChatEvidence> {
     let headers = response.headers();
     let media_type = single_header(headers, CONTENT_TYPE.as_str())
@@ -323,7 +359,7 @@ async fn read_chat_stream(
         // Only the terminal frame can report a verified receipt.
         receipt_verified: None,
     };
-    on_chunk("", Some(initial))?;
+    on_chunk("", Some(initial), None)?;
 
     let mut pending = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| INTERRUPTED)? {
@@ -346,7 +382,7 @@ async fn read_chat_stream(
 fn apply_frame(
     line: &[u8],
     routed_via: Option<&'static str>,
-    on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>) -> ChatResult<()>,
+    on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
 ) -> ChatResult<Option<ChatEvidence>> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
@@ -354,11 +390,19 @@ fn apply_frame(
     let frame: ChatFrame = serde_json::from_slice(line).map_err(|_| INVALID_STREAM)?;
     if frame.error.is_some() || matches!(frame.done_reason.as_deref(), Some("error" | "cancelled"))
     {
-        return Err(if routed_via == Some("peer") {
-            "The remote reply couldn’t be completed or verified. Check the model’s device and try again."
-        } else {
-            INTERRUPTED
-        });
+        return Err(
+            if frame
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(ROUTER_BUSY_PREFIX))
+            {
+                ROUTER_BUSY
+            } else if routed_via == Some("peer") {
+                "The remote reply couldn’t be completed or verified. Check the model’s device and try again."
+            } else {
+                INTERRUPTED
+            },
+        );
     }
     let done = frame.done.ok_or(INVALID_STREAM)?;
     if let Some(message) = frame.message {
@@ -366,7 +410,10 @@ fn apply_frame(
             return Err(INVALID_STREAM);
         }
         if !message.content.is_empty() {
-            on_chunk(&message.content, None)?;
+            // Generated text supersedes any queue status on the same frame.
+            on_chunk(&message.content, None, None)?;
+        } else if let Some(status) = frame.x_lucid_status.as_ref().and_then(status_message) {
+            on_chunk("", None, Some(&status))?;
         }
     } else if !done {
         return Err(INVALID_STREAM);
@@ -537,8 +584,8 @@ mod tests {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let mut seen_first = Some(seen_first);
             let mut events = Vec::new();
-            let final_evidence = stream_chat(&client, port, "echo".into(), Vec::new(), false, |delta, evidence| {
-                events.push((delta.to_string(), evidence));
+            let final_evidence = stream_chat(&client, port, "echo".into(), Vec::new(), false, |delta, evidence, status| {
+                events.push((delta.to_string(), evidence, status.map(str::to_string)));
                 if delta == "hé" {
                     seen_first.take().unwrap().send(()).unwrap();
                 }
@@ -557,8 +604,9 @@ mod tests {
                             receipt_verified: None,
                             trust_label: Some("remote-pending"),
                         }),
+                        None,
                     ),
-                    ("hé".to_string(), None),
+                    ("hé".to_string(), None, None),
                 ]
             );
             assert_eq!(final_evidence.trust_label, Some("remote-receipt-verified"));
@@ -596,7 +644,7 @@ mod tests {
             let mut cancel = Some(cancel);
             let result = until_cancelled(
                 cancelled,
-                stream_chat(&client, port, "echo".into(), Vec::new(), true, |delta, _| {
+                stream_chat(&client, port, "echo".into(), Vec::new(), true, |delta, _, _| {
                     if delta == "partial" {
                         cancel.take().unwrap().send(()).unwrap();
                     }
@@ -613,7 +661,7 @@ mod tests {
 
     #[test]
     fn chat_frame_refuses_unearned_or_failed_terminal_evidence() {
-        let mut ignore = |_: &str, _| Ok(());
+        let mut ignore = |_: &str, _, _: Option<&str>| Ok(());
         let final_frame = br#"{"done":true,"x_lucid_trust_label":"remote-spot-checked","x_lucid_receipt_verified":"false"}"#;
         let evidence = apply_frame(final_frame, Some("peer"), &mut ignore)
             .unwrap()
@@ -647,12 +695,266 @@ mod tests {
                 "qwen3-vl:8b".into(),
                 Vec::new(),
                 local_only,
-                |_, _| Ok(()),
+                |_, _, _| Ok(()),
             )
             .await
             .unwrap_err();
             assert_eq!(err, expected);
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn chat_refusal_maps_router_busy_503_ahead_of_other_refusals() {
+        let busy: &'static [u8] =
+            b"router busy: all model slots and the waiting queue are full. Try again in a moment.";
+        for (local_only, status_line, expected) in [
+            (true, "503 Service Unavailable", ROUTER_BUSY),
+            (false, "503 Service Unavailable", ROUTER_BUSY),
+            // Only a 503 carries the queue-full meaning.
+            (
+                false,
+                "500 Internal Server Error",
+                "LUCID couldn’t start this reply. Check the selected model and try again.",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let head = format!(
+                "HTTP/1.1 {status_line}\r\nRetry-After: 5\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+                busy.len()
+            );
+            let server = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut socket = reply_to(listener, head.as_bytes(), local_only).await;
+                socket.write_all(busy).await.unwrap();
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let err = stream_chat(
+                &client,
+                port,
+                "qwen3-vl:8b".into(),
+                Vec::new(),
+                local_only,
+                |_, _, _| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, expected, "{status_line} local_only={local_only}");
+            server.await.unwrap();
+        }
+    }
+
+    /// `(delta, status_message)` pairs emitted through `on_chunk`.
+    type EmittedChunks = Vec<(String, Option<String>)>;
+
+    /// Runs one NDJSON line through `apply_frame`, collecting the chunks it emits.
+    fn apply_one(
+        line: &[u8],
+        routed_via: Option<&'static str>,
+    ) -> (ChatResult<Option<ChatEvidence>>, EmittedChunks) {
+        let mut chunks = Vec::new();
+        let result = apply_frame(
+            line,
+            routed_via,
+            &mut |delta: &str, _: Option<ChatEvidence>, status: Option<&str>| {
+                chunks.push((delta.to_string(), status.map(str::to_string)));
+                Ok(())
+            },
+        );
+        (result, chunks)
+    }
+
+    #[test]
+    fn status_frames_emit_only_locally_derived_text() {
+        for (status, expected) in [
+            (
+                r#"{"phase":"queued","position":2,"depth":3,"message":"Waiting for an open slot (position 2 of 3)"}"#,
+                Some("Waiting for an open slot (position 2 of 3)"),
+            ),
+            // The daemon's free-text message is never forwarded.
+            (
+                r#"{"phase":"queued","position":1,"depth":1,"message":"<b>text from a peer</b>"}"#,
+                Some("Waiting for an open slot (position 1 of 1)"),
+            ),
+            (
+                r#"{"phase":"queued","position":0,"depth":3}"#,
+                Some("Waiting for an open slot…"),
+            ),
+            (
+                r#"{"phase":"queued","position":4,"depth":3}"#,
+                Some("Waiting for an open slot…"),
+            ),
+            (
+                r#"{"phase":"queued","position":2,"depth":null}"#,
+                Some("Waiting for an open slot…"),
+            ),
+            (r#"{"phase":"queued"}"#, Some("Waiting for an open slot…")),
+            (
+                r#"{"phase":"loading","position":null,"depth":null,"message":"Loading weights"}"#,
+                Some("Preparing the model…"),
+            ),
+            (r#"{"phase":"loading"}"#, Some("Preparing the model…")),
+            // Unknown phases (and unknown fields) from newer daemons are ignored.
+            (
+                r#"{"phase":"warming","position":1,"depth":2,"message":"unknown","eta_ms":900}"#,
+                None,
+            ),
+        ] {
+            let line = format!(
+                r#"{{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{{"role":"assistant","content":""}},"done":false,"x_lucid_status":{status}}}"#
+            );
+            let (result, chunks) = apply_one(line.as_bytes(), Some("local"));
+            assert_eq!(
+                result,
+                Ok(None),
+                "status frame must be non-terminal: {status}"
+            );
+            let expected: Vec<_> = expected
+                .map(|text| (String::new(), Some(text.to_string())))
+                .into_iter()
+                .collect();
+            assert_eq!(chunks, expected, "{status}");
+        }
+
+        // Text supersedes status on the same frame; plain empty frames still emit nothing.
+        let (result, chunks) = apply_one(
+            br#"{"done":false,"message":{"role":"assistant","content":"hi"},"x_lucid_status":{"phase":"queued","position":1,"depth":1}}"#,
+            None,
+        );
+        assert_eq!(result, Ok(None));
+        assert_eq!(chunks, [("hi".to_string(), None)]);
+        let (result, chunks) = apply_one(
+            br#"{"done":false,"message":{"role":"assistant","content":""},"x_lucid_status":null}"#,
+            None,
+        );
+        assert_eq!(result, Ok(None));
+        assert!(chunks.is_empty());
+
+        // Status is advisory: malformed values degrade, they never fail the reply.
+        let (result, chunks) = apply_one(
+            br#"{"done":false,"message":{"role":"assistant","content":""},"x_lucid_status":{"phase":"queued","position":-1,"depth":"3"}}"#,
+            None,
+        );
+        assert_eq!(result, Ok(None));
+        assert_eq!(
+            chunks,
+            [(String::new(), Some("Waiting for an open slot…".to_string()))]
+        );
+        for malformed in [r#"{"phase":7}"#, r#""queued""#, "[]"] {
+            let line = format!(
+                r#"{{"done":false,"message":{{"role":"assistant","content":""}},"x_lucid_status":{malformed}}}"#
+            );
+            let (result, chunks) = apply_one(line.as_bytes(), None);
+            assert_eq!(result, Ok(None), "{malformed}");
+            assert!(chunks.is_empty(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn busy_terminal_frame_maps_to_router_busy_on_every_route() {
+        let busy = br#"{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{"role":"assistant","content":""},"done":true,"done_reason":"error","error":"router busy: timed out waiting for an open model slot. Try again in a moment."}"#;
+        for routed_via in [
+            Some("local"),
+            Some("peer"),
+            Some("trusted-circle-sharded"),
+            None,
+        ] {
+            assert_eq!(apply_one(busy, routed_via).0, Err(ROUTER_BUSY));
+        }
+
+        // Other terminal errors keep their route-specific mapping.
+        let failed = br#"{"done":true,"done_reason":"error","error":"backend failed"}"#;
+        assert_eq!(apply_one(failed, Some("local")).0, Err(INTERRUPTED));
+        assert_eq!(apply_one(failed, None).0, Err(INTERRUPTED));
+        assert_eq!(
+            apply_one(failed, Some("peer")).0,
+            Err("The remote reply couldn’t be completed or verified. Check the model’s device and try again.")
+        );
+        let cancelled = br#"{"done":true,"done_reason":"cancelled"}"#;
+        assert_eq!(apply_one(cancelled, Some("local")).0, Err(INTERRUPTED));
+    }
+
+    #[test]
+    fn chat_chunk_serializes_status_message_for_the_webview() {
+        let chunk = |status_message| {
+            serde_json::to_value(ChatChunk {
+                request_id: "r",
+                delta: "",
+                evidence: None,
+                status_message,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            chunk(None).get("status_message"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            chunk(Some("Preparing the model…"))["status_message"],
+            "Preparing the model…"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reports_queue_status_before_text() {
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let mut socket = reply_to(
+                    listener,
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nX-Lucid-Routed-Via: local\r\nX-Lucid-Trust-Label: local\r\n\r\n",
+                    false,
+                )
+                .await;
+                for line in [
+                    r#"{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{"role":"assistant","content":""},"done":false,"x_lucid_status":{"phase":"queued","position":2,"depth":3,"message":"Waiting for an open slot (position 2 of 3)"}}"#,
+                    r#"{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{"role":"assistant","content":""},"done":false,"x_lucid_status":{"phase":"queued","position":1,"depth":2,"message":"Waiting for an open slot (position 1 of 2)"}}"#,
+                    r#"{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{"role":"assistant","content":""},"done":false,"x_lucid_status":{"phase":"loading","position":null,"depth":null,"message":"Preparing"}}"#,
+                    r#"{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{"role":"assistant","content":"hi"},"done":false}"#,
+                    r#"{"model":"m","created_at":"2026-11-29T00:00:00Z","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","x_lucid_trust_label":"local"}"#,
+                ] {
+                    write_chunk(&mut socket, format!("{line}\n").as_bytes()).await;
+                }
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut events = Vec::new();
+            let final_evidence = stream_chat(&client, port, "m".into(), Vec::new(), false, |delta, evidence, status| {
+                events.push((delta.to_string(), evidence, status.map(str::to_string)));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let status = |text: &str| (String::new(), None, Some(text.to_string()));
+            assert_eq!(
+                events,
+                [
+                    (
+                        String::new(),
+                        Some(ChatEvidence {
+                            routed_via: Some("local"),
+                            receipt_verified: None,
+                            trust_label: Some("local"),
+                        }),
+                        None,
+                    ),
+                    status("Waiting for an open slot (position 2 of 3)"),
+                    status("Waiting for an open slot (position 1 of 2)"),
+                    status("Preparing the model…"),
+                    ("hi".to_string(), None, None),
+                ]
+            );
+            assert_eq!(final_evidence.routed_via, Some("local"));
+            assert_eq!(final_evidence.trust_label, Some("local"));
+            server.await.unwrap();
+        })
+        .await
+        .expect("queue status test timed out");
     }
 }

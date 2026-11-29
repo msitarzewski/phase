@@ -37,10 +37,7 @@
 //!   surfaces that as a 503 to the client.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_stream::stream;
@@ -48,7 +45,7 @@ use phase_identity::NodeIdentity;
 use phase_net::{
     Discovery, JobRelayRequest, JobRelayResponse, JobRelayStreamControlKind, JobRelayStreamFrame,
     JobRelayStreamFrameKind, JobRelayStreamHandler, JobRelayStreamOpen, PeerId,
-    JOB_RELAY_STREAM_SCHEMA_VERSION,
+    JOB_RELAY_STREAM_MAX_OPEN_BYTES, JOB_RELAY_STREAM_SCHEMA_VERSION,
 };
 use phase_protocol::{
     CommitmentAccumulator, Completion, DynWorker, JobEvent, JobHandle, JobId, JobMetrics,
@@ -60,7 +57,13 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore}
 use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use tracing::{debug, error, info, warn};
 
+pub mod queue;
 pub(crate) mod tools;
+
+use queue::{
+    Admission, QueueCaller, QueueTicket, SlotPermit, SlotQueue, SlotQueueConfig, TicketUpdate,
+    QUEUE_WAIT_TIMEOUT_REASON,
+};
 
 /// SEC-06: hard ceiling on the total prompt/message character length a relay
 /// peer may submit, enforced in the authz/policy gate *before* dispatch. A
@@ -266,6 +269,10 @@ pub enum RouterError {
     Relay(String),
     #[error("router has no local worker")]
     NoLocalWorker,
+    /// The signed job is larger than a peer relay accepts. Remote peers
+    /// keep the 256 KiB relay bound; long contexts must run locally.
+    #[error("request too large for a peer relay: {bytes} bytes > {limit}-byte limit")]
+    RequestTooLarge { bytes: usize, limit: usize },
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +296,9 @@ pub struct Router {
     /// Live count of active remote jobs dispatched to each peer, used to spread
     /// concurrent requests across equally-ranked healthy peers.
     in_flight_by_peer: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, usize>>>,
+    /// Execution slots shared with the inbound relay handlers. `None` keeps
+    /// direct, unqueued local dispatch (library embedders, unit tests).
+    slot_queue: Option<Arc<SlotQueue>>,
 }
 
 struct InFlightPeerGuard {
@@ -356,7 +366,21 @@ impl Router {
             redundant_config: RedundantVerificationConfig::default(),
             redundant_gate: Arc::new(Semaphore::new(1)),
             in_flight_by_peer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            slot_queue: None,
         }
+    }
+
+    /// Queue local dispatch on the execution slots shared with the inbound
+    /// relay handlers (see [`make_inbound_relay_handlers_with_queue`]), so
+    /// local and remote work never double-book the worker.
+    pub fn with_slot_queue(mut self, queue: Arc<SlotQueue>) -> Self {
+        self.slot_queue = Some(queue);
+        self
+    }
+
+    /// The shared execution-slot queue, when one is attached.
+    pub fn slot_queue(&self) -> Option<&Arc<SlotQueue>> {
+        self.slot_queue.as_ref()
     }
 
     /// Attach live enrollment grants and the operator's open-network opt-in.
@@ -756,14 +780,42 @@ impl Router {
                     .as_ref()
                     .ok_or(RouterError::NoLocalWorker)?
                     .clone();
-                let (handle, stream) = worker.execute_boxed(job).await?;
-                Ok(((handle, stream, ReceiptVerification::Local), None))
+                let Some(queue) = self.slot_queue.as_ref() else {
+                    let (handle, stream) = worker.execute_boxed(job).await?;
+                    return Ok(((handle, stream, ReceiptVerification::Local), None));
+                };
+                let execution = match queue.admit(QueueCaller::Local) {
+                    Err(_) => return Err(RouterError::Worker(WorkerError::Capacity)),
+                    Ok(Admission::Ready(permit)) => {
+                        let (handle, stream) = worker.execute_boxed(job).await?;
+                        (
+                            handle,
+                            stream_holding_permit(stream, permit),
+                            ReceiptVerification::Local,
+                        )
+                    }
+                    Ok(Admission::Queued(ticket)) => queued_local_execution(worker, job, ticket)?,
+                };
+                Ok((execution, None))
             }
             // Multi-peer failover: try the primary peer first; if its relay
             // fails, walk `decision.fallback_peers` in ranking order. The
             // ranking comes from the registry (route step 4). `SignedManifest`
             // is Clone, so each attempt gets its own copy of the job.
             RouteVia::Peer { peer_id } => {
+                // Peers keep the 256 KiB relay bound even though local HTTP
+                // accepts long contexts. Refuse up front instead of letting
+                // every candidate fail (and collect transport evidence) on a
+                // request no peer can accept.
+                let encoded = serde_json::to_vec(&job)
+                    .map_err(|e| RouterError::Relay(format!("encode SignedManifest: {e}")))?
+                    .len();
+                if encoded > JOB_RELAY_STREAM_MAX_OPEN_BYTES {
+                    return Err(RouterError::RequestTooLarge {
+                        bytes: encoded,
+                        limit: JOB_RELAY_STREAM_MAX_OPEN_BYTES,
+                    });
+                }
                 match self.execute_via_peer_tracked(*peer_id, job.clone()).await {
                     Ok(execution) => Ok(self.attach_redundant_probe(
                         *peer_id,
@@ -1395,11 +1447,7 @@ impl Router {
                         persist_runtime_outcome(
                             &evidence_runtime,
                             &evidence_context,
-                            if output_chunk_count == 0 {
-                                EvidenceOutcome::PreOutputTransportFailure
-                            } else {
-                                EvidenceOutcome::MidStreamTransportLoss
-                            },
+                            live_failure_outcome(&reason, output_chunk_count),
                             observed_commitment(output_commitment, output_chunk_count),
                         ).await;
                         yield failed_terminal_event(
@@ -1909,6 +1957,19 @@ fn classify_receipt_failure(reason: &str) -> EvidenceOutcome {
     }
 }
 
+/// Evidence for a `Failed` frame on an accepted live relay. A job that gave
+/// up in the serving peer's slot queue before any output is load, not a
+/// transport fault, so it is recorded like a busy refusal.
+fn live_failure_outcome(reason: &str, output_chunk_count: u64) -> EvidenceOutcome {
+    if output_chunk_count == 0 && reason.starts_with("busy") {
+        EvidenceOutcome::CapacityRefusal
+    } else if output_chunk_count == 0 {
+        EvidenceOutcome::PreOutputTransportFailure
+    } else {
+        EvidenceOutcome::MidStreamTransportLoss
+    }
+}
+
 fn classify_relay_failure(error: &RouterError, output_started: bool) -> EvidenceOutcome {
     let reason = error.to_string().to_ascii_lowercase();
     if reason.contains("remote does not support")
@@ -1976,6 +2037,166 @@ fn failed_terminal_event(
         },
         error: Some(error),
     }
+}
+
+fn cancelled_terminal_event(manifest_hash: [u8; 32]) -> JobEvent {
+    let (output_commitment, output_chunk_count) = CommitmentAccumulator::new().finalize();
+    JobEvent::Final {
+        result: JobResult {
+            job_spec_hash: manifest_hash,
+            output_commitment,
+            output_chunk_count,
+            completion: Completion::Cancelled,
+            resumption: None,
+            metrics: JobMetrics::default(),
+        },
+        error: None,
+    }
+}
+
+/// Keep an execution slot for as long as the worker stream is consumed. The
+/// slot is released when the stream ends or is dropped.
+fn stream_holding_permit(mut inner: JobStream, permit: SlotPermit) -> JobStream {
+    Box::pin(stream! {
+        let _permit = permit;
+        while let Some(event) = futures::StreamExt::next(&mut inner).await {
+            yield event;
+        }
+    })
+}
+
+/// How often a queued local job re-reports its position. Keeps HTTP
+/// clients and proxies from timing out an idle response while it waits.
+const LOCAL_QUEUE_HEARTBEAT: Duration = Duration::from_secs(10);
+
+enum LocalQueueStep {
+    Granted(SlotPermit),
+    Position(queue::QueueStatus),
+    Finished(JobEvent),
+}
+
+/// A local job that has to wait for a slot. Returns at once, so the HTTP
+/// layer can start its response and stream the queue position; the job goes
+/// to the worker when a slot frees and keeps it until the stream ends or is
+/// dropped. The returned handle cancels the wait or the running job, and
+/// resolves to the worker's own signed receipt.
+fn queued_local_execution(
+    worker: Arc<dyn DynWorker>,
+    job: SignedManifest<JobSpec>,
+    mut ticket: QueueTicket,
+) -> Result<RoutedExecution, RouterError> {
+    let manifest_hash = job
+        .manifest_hash()
+        .map_err(|e| WorkerError::BadManifest(format!("manifest hash: {e}")))?;
+    // A queued job must still reach the worker before its manifest expires.
+    let job_deadline = job.expires_at.map(|expires_at| {
+        let remaining = (expires_at - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        TokioInstant::now() + remaining
+    });
+    let wait_deadline = ticket.wait_deadline(job_deadline);
+    let (handle, mut producer) = JobHandle::new(JobId(manifest_hash));
+    let stream: JobStream = Box::pin(stream! {
+        yield JobEvent::Progress(queue::queued_progress(ticket.status()));
+        let mut heartbeat = tokio::time::interval_at(
+            TokioInstant::now() + LOCAL_QUEUE_HEARTBEAT,
+            LOCAL_QUEUE_HEARTBEAT,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let permit = loop {
+            let step = tokio::select! {
+                biased;
+                _ = producer.cancelled() => {
+                    LocalQueueStep::Finished(cancelled_terminal_event(manifest_hash))
+                }
+                update = ticket.next_update() => match update {
+                    TicketUpdate::Granted(permit) => LocalQueueStep::Granted(permit),
+                    TicketUpdate::Moved(status) => LocalQueueStep::Position(status),
+                    TicketUpdate::Closed => {
+                        let (commitment, count) = CommitmentAccumulator::new().finalize();
+                        LocalQueueStep::Finished(failed_terminal_event(
+                            manifest_hash,
+                            commitment,
+                            count,
+                            "busy: slot queue closed".to_string(),
+                        ))
+                    }
+                },
+                _ = heartbeat.tick() => {
+                    ticket.refresh();
+                    LocalQueueStep::Position(ticket.status())
+                }
+                _ = tokio::time::sleep_until(wait_deadline) => {
+                    let (commitment, count) = CommitmentAccumulator::new().finalize();
+                    LocalQueueStep::Finished(failed_terminal_event(
+                        manifest_hash,
+                        commitment,
+                        count,
+                        QUEUE_WAIT_TIMEOUT_REASON.to_string(),
+                    ))
+                }
+            };
+            match step {
+                LocalQueueStep::Granted(permit) => break permit,
+                LocalQueueStep::Position(status) => {
+                    yield JobEvent::Progress(queue::queued_progress(status));
+                }
+                LocalQueueStep::Finished(event) => {
+                    yield event;
+                    return;
+                }
+            }
+        };
+        drop(ticket);
+        yield JobEvent::Progress(queue::dispatched_progress());
+
+        let dispatched = tokio::select! {
+            biased;
+            _ = producer.cancelled() => None,
+            result = worker.execute_boxed(job) => Some(result),
+        };
+        let (inner_handle, mut inner_stream) = match dispatched {
+            None => {
+                yield cancelled_terminal_event(manifest_hash);
+                return;
+            }
+            Some(Ok(execution)) => execution,
+            Some(Err(error)) => {
+                let (commitment, count) = CommitmentAccumulator::new().finalize();
+                yield failed_terminal_event(
+                    manifest_hash,
+                    commitment,
+                    count,
+                    format!("local worker dispatch failed: {error}"),
+                );
+                return;
+            }
+        };
+        let mut cancel_forwarded = false;
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = producer.cancelled(), if !cancel_forwarded => None,
+                event = futures::StreamExt::next(&mut inner_stream) => Some(event),
+            };
+            match next {
+                None => {
+                    inner_handle.cancel();
+                    cancel_forwarded = true;
+                }
+                Some(None) => break,
+                Some(Some(event)) => yield event,
+            }
+        }
+        // The worker signed its receipt before its terminal event; relay it
+        // unchanged so the caller verifies the worker's own signature.
+        if let Ok(receipt) = inner_handle.finish().await {
+            producer.deliver_receipt(receipt);
+        }
+        drop(permit);
+    });
+    Ok((handle, stream, ReceiptVerification::Local))
 }
 
 fn verify_peer_receipt_evidence(
@@ -2200,56 +2421,14 @@ struct RemoteReplayCache {
     expires_at_unix_ms: AsyncMutex<HashMap<RemoteReplayKey, i64>>,
 }
 
-/// Admission counter whose ceiling is supplied from the current policy for
-/// every request. Unlike a fixed-size semaphore, lowering
-/// `max_concurrent_remote_jobs` during a policy reload takes effect
-/// immediately: existing jobs finish, while no new job is admitted until the
-/// active count falls below the new ceiling.
-#[derive(Default)]
-struct RemoteConcurrencyGate {
-    active: AtomicUsize,
-}
-
-impl RemoteConcurrencyGate {
-    fn try_acquire(self: &Arc<Self>, configured_limit: u32) -> Option<RemoteExecutionPermit> {
-        let limit = configured_limit.max(1) as usize;
-        let mut active = self.active.load(Ordering::Acquire);
-        loop {
-            if active >= limit {
-                return None;
-            }
-            match self.active.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(RemoteExecutionPermit { gate: self.clone() });
-                }
-                Err(observed) => active = observed,
-            }
-        }
-    }
-}
-
-struct RemoteExecutionPermit {
-    gate: Arc<RemoteConcurrencyGate>,
-}
-
-impl Drop for RemoteExecutionPermit {
-    fn drop(&mut self) {
-        let previous = self.gate.active.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous > 0, "remote execution permit underflow");
-    }
-}
-
 #[derive(Clone)]
 struct InboundRelayContext {
     worker: Arc<dyn DynWorker>,
     registry: Arc<ModelRegistry>,
     policy: Arc<PolicyEngine>,
-    concurrency: Arc<RemoteConcurrencyGate>,
+    /// Execution slots shared by v1, v2 and (in the daemon) local dispatch.
+    /// Its remote ceiling follows `max_concurrent_remote_jobs` live.
+    slots: Arc<SlotQueue>,
     replay_cache: Arc<RemoteReplayCache>,
 }
 
@@ -2259,11 +2438,21 @@ impl InboundRelayContext {
         registry: Arc<ModelRegistry>,
         policy: Arc<PolicyEngine>,
     ) -> Self {
+        let slots = SlotQueue::with_policy(SlotQueueConfig::default(), policy.clone());
+        Self::with_queue(worker, registry, policy, slots)
+    }
+
+    fn with_queue(
+        worker: Arc<dyn DynWorker>,
+        registry: Arc<ModelRegistry>,
+        policy: Arc<PolicyEngine>,
+        slots: Arc<SlotQueue>,
+    ) -> Self {
         Self {
             worker,
             registry,
             policy,
-            concurrency: Arc::new(RemoteConcurrencyGate::default()),
+            slots,
             replay_cache: Arc::new(RemoteReplayCache::default()),
         }
     }
@@ -2331,12 +2520,20 @@ fn validate_remote_embedding_input(input: &[String]) -> Result<usize, String> {
     Ok(total_chars)
 }
 
-async fn prepare_inbound_relay(
+/// Validate an inbound relay job and admit it to an execution slot.
+///
+/// Admission order: decode + manifest verification → authorization →
+/// size/token/tool bounds → model check → policy → slot admission
+/// (`admit_slot`) → replay-cache admission. Replay admission runs last so a
+/// request refused as busy never consumes its replay entry and can be
+/// retried, and so nothing that fails validation ever holds a slot.
+async fn prepare_inbound_relay<S>(
     delivering_peer: PeerId,
     bytes: Vec<u8>,
     expected_job_id: Option<[u8; 32]>,
     context: &InboundRelayContext,
-) -> Result<(RemoteExecutionPermit, SignedManifest<JobSpec>), String> {
+    admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller) -> Result<S, String>,
+) -> Result<(S, SignedManifest<JobSpec>), String> {
     let job: SignedManifest<JobSpec> =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode SignedManifest: {e}"))?;
     job.verify_for_remote_execution()
@@ -2407,13 +2604,25 @@ async fn prepare_inbound_relay(
         return Err(pause_reason_string(&reason));
     }
 
-    let permit = context
-        .concurrency
-        .try_acquire(config.max_concurrent_remote_jobs)
-        .ok_or_else(|| "busy: max concurrent remote jobs reached".to_string())?;
+    let slot = admit_slot(&context.slots, QueueCaller::Peer(delivering_peer))?;
     context.replay_cache.admit(&job, manifest_hash).await?;
 
-    Ok((permit, job))
+    Ok((slot, job))
+}
+
+/// v1 batch admission: a free slot right now, or an immediate busy refusal.
+/// The batch protocol has no channel to report queue progress.
+fn admit_batch_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<SlotPermit, String> {
+    slots
+        .try_acquire(caller)
+        .ok_or_else(|| "busy: max concurrent remote jobs reached".to_string())
+}
+
+/// v2 live admission: a free slot or a bounded place in line.
+fn admit_live_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<Admission, String> {
+    slots
+        .admit(caller)
+        .map_err(|rejection| rejection.to_string())
 }
 
 /// Both inbound relay protocol handlers, backed by one remote-execution
@@ -2424,13 +2633,32 @@ pub struct InboundRelayHandlers {
     pub stream: JobRelayStreamHandler,
 }
 
-/// Build v1 and v2 inbound relay handlers with one shared concurrency gate.
+/// Build v1 and v2 inbound relay handlers with one shared slot queue
+/// (default bounds, remote ceiling from the live policy).
 pub fn make_inbound_relay_handlers(
     worker: Arc<dyn DynWorker>,
     registry: Arc<ModelRegistry>,
     policy: Arc<PolicyEngine>,
 ) -> InboundRelayHandlers {
-    let context = InboundRelayContext::new(worker, registry, policy);
+    inbound_relay_handlers(InboundRelayContext::new(worker, registry, policy))
+}
+
+/// Build v1 and v2 inbound relay handlers on `queue`, the same slot queue
+/// the daemon's [`Router`] dispatches local work through
+/// ([`Router::with_slot_queue`]), so local and remote jobs share one set of
+/// execution slots and one fair waiting line.
+pub fn make_inbound_relay_handlers_with_queue(
+    worker: Arc<dyn DynWorker>,
+    registry: Arc<ModelRegistry>,
+    policy: Arc<PolicyEngine>,
+    queue: Arc<SlotQueue>,
+) -> InboundRelayHandlers {
+    inbound_relay_handlers(InboundRelayContext::with_queue(
+        worker, registry, policy, queue,
+    ))
+}
+
+fn inbound_relay_handlers(context: InboundRelayContext) -> InboundRelayHandlers {
     InboundRelayHandlers {
         batch: make_inbound_relay_handler_with_context(context.clone()),
         stream: make_inbound_relay_stream_handler_with_context(context),
@@ -2461,14 +2689,20 @@ fn make_inbound_relay_stream_handler_with_context(
             let deadline = TokioInstant::now() + deadline_after;
             let execution = match timeout_at(
                 deadline,
-                prepare_inbound_relay(delivering_peer, open.payload, Some(open.job_id), &context),
+                prepare_inbound_relay(
+                    delivering_peer,
+                    open.payload,
+                    Some(open.job_id),
+                    &context,
+                    admit_live_slot,
+                ),
             )
             .await
             {
                 Ok(execution) => execution,
                 Err(_) => Err("remote job deadline reached before acceptance".to_string()),
             };
-            let (_permit, job) = match execution {
+            let (admission, job) = match execution {
                 Ok(execution) => execution,
                 Err(reason) => {
                     let reason = bounded_reason(&reason);
@@ -2493,15 +2727,119 @@ fn make_inbound_relay_stream_handler_with_context(
                 sequence,
                 kind,
             };
+            let progress_frame = |sequence, progress: ProgressUpdate| {
+                let payload = serde_json::to_vec(&JobEvent::Progress(progress)).ok()?;
+                Some(frame(
+                    sequence,
+                    JobRelayStreamFrameKind::Event {
+                        payload,
+                        terminal: false,
+                    },
+                ))
+            };
+            // Every silent stretch is bounded by half the requester's idle
+            // timeout, so neither a queued nor a prefilling job is ever
+            // reaped by the libp2p idle deadline.
+            let keepalive_every = Duration::from_millis((open.idle_timeout_ms / 2).max(1));
+            let mut sequence = 0;
+
+            // Hold the slot until the stream and its receipt are finished.
+            let _permit = match admission {
+                Admission::Ready(permit) => permit,
+                Admission::Queued(mut ticket) => {
+                    // Accept at once so the requester's acceptance timer
+                    // stops, then report the position until a slot frees.
+                    let accepted = send_live_handler_frame_before(
+                        &frames,
+                        frame(sequence, JobRelayStreamFrameKind::Accepted),
+                        deadline,
+                    )
+                    .await;
+                    if !accepted {
+                        return;
+                    }
+                    sequence = 1;
+                    let wait_deadline = ticket.wait_deadline(Some(deadline));
+                    let mut heartbeat = tokio::time::interval_at(
+                        TokioInstant::now() + keepalive_every,
+                        keepalive_every,
+                    );
+                    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut status = Some(ticket.status());
+                    loop {
+                        if let Some(status) = status.take() {
+                            let Some(update) =
+                                progress_frame(sequence, queue::queued_progress(status))
+                            else {
+                                return;
+                            };
+                            if !send_live_handler_frame_before(&frames, update, deadline).await {
+                                return;
+                            }
+                            sequence += 1;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = controls.recv() => return,
+                            _ = frames.closed() => return,
+                            update = ticket.next_update() => match update {
+                                TicketUpdate::Granted(permit) => break permit,
+                                TicketUpdate::Moved(changed) => status = Some(changed),
+                                TicketUpdate::Closed => {
+                                    let _ = send_live_handler_frame_before(
+                                        &frames,
+                                        frame(sequence, JobRelayStreamFrameKind::Failed {
+                                            reason: "busy: slot queue closed".to_string(),
+                                        }),
+                                        deadline,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            },
+                            _ = heartbeat.tick() => {
+                                ticket.refresh();
+                                status = Some(ticket.status());
+                            }
+                            _ = tokio::time::sleep_until(wait_deadline) => {
+                                let reason = if wait_deadline >= deadline {
+                                    "remote job deadline reached while queued"
+                                } else {
+                                    QUEUE_WAIT_TIMEOUT_REASON
+                                };
+                                let _ = send_live_handler_frame_before(
+                                    &frames,
+                                    frame(sequence, JobRelayStreamFrameKind::Failed {
+                                        reason: reason.to_string(),
+                                    }),
+                                    deadline,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            if sequence > 0 {
+                // Tell the requester the wait is over before cold loading.
+                let Some(update) = progress_frame(sequence, queue::dispatched_progress()) else {
+                    return;
+                };
+                if !send_live_handler_frame_before(&frames, update, deadline).await {
+                    return;
+                }
+                sequence += 1;
+            }
+
             // Keep the usual rejection behavior for fast dispatch failures.
             // If cold loading takes longer, accept once and then send progress
             // events until dispatch returns. The absolute deadline still applies.
-            let interval = Duration::from_millis((open.idle_timeout_ms / 2).max(1));
-            let mut loading = tokio::time::interval_at(TokioInstant::now() + interval, interval);
+            let mut loading =
+                tokio::time::interval_at(TokioInstant::now() + keepalive_every, keepalive_every);
             loading.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let dispatch = timeout_at(deadline, context.worker.execute_boxed(job));
             tokio::pin!(dispatch);
-            let mut sequence = 0;
             let (handle, mut stream) = loop {
                 let kind = tokio::select! {
                     biased;
@@ -2557,7 +2895,9 @@ fn make_inbound_relay_stream_handler_with_context(
             }
 
             let mut saw_terminal = false;
+            let mut saw_output = false;
             let mut controls_open = true;
+            let mut keepalive_at = TokioInstant::now() + keepalive_every;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => {
@@ -2571,6 +2911,27 @@ fn make_inbound_relay_stream_handler_with_context(
                             },
                         });
                         return;
+                    }
+                    // A long prompt can take minutes to prefill before the
+                    // first token. Keep the stream alive through that silence;
+                    // the worker's own first-token and inter-token watchdogs
+                    // still bound a hung backend.
+                    _ = tokio::time::sleep_until(keepalive_at) => {
+                        let progress = ProgressUpdate {
+                            kind: if saw_output { "keepalive" } else { "prefill" }.to_string(),
+                            fraction: None,
+                            message: None,
+                        };
+                        let Some(update) = progress_frame(sequence, progress) else {
+                            handle.cancel();
+                            return;
+                        };
+                        if !send_live_handler_frame_before(&frames, update, deadline).await {
+                            handle.cancel();
+                            return;
+                        }
+                        sequence = sequence.saturating_add(1);
+                        keepalive_at = TokioInstant::now() + keepalive_every;
                     }
                     control = controls.recv(), if controls_open => {
                         match control.map(|control| control.kind) {
@@ -2597,6 +2958,7 @@ fn make_inbound_relay_stream_handler_with_context(
                             return;
                         }
                         saw_terminal = terminal;
+                        saw_output |= matches!(event, JobEvent::Output(_));
                         let payload = match serde_json::to_vec(&event) {
                             Ok(payload) => payload,
                             Err(error) => {
@@ -2622,6 +2984,7 @@ fn make_inbound_relay_stream_handler_with_context(
                             return;
                         }
                         sequence = sequence.saturating_add(1);
+                        keepalive_at = TokioInstant::now() + keepalive_every;
                         if terminal {
                             break;
                         }
@@ -2767,7 +3130,8 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             let deadline = TokioInstant::now() + job_timeout;
             let execution = timeout_at(deadline, async {
                 let (permit, job) =
-                    prepare_inbound_relay(delivering_peer, bytes, None, &context).await?;
+                    prepare_inbound_relay(delivering_peer, bytes, None, &context, admit_batch_slot)
+                        .await?;
                 let (handle, stream) = context
                     .worker
                     .execute_boxed(job)

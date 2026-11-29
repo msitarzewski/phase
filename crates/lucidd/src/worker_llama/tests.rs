@@ -93,7 +93,10 @@ async fn exercise_raw_sse_with<D: SseFrameDecoder>(
         manifest_hash,
         producer,
         NodeIdentity::generate(),
-        Duration::from_secs(1),
+        InferenceTimeouts {
+            first_token: Duration::from_secs(1),
+            idle: Duration::from_secs(1),
+        },
         decoder,
     )
     .collect::<Vec<_>>()
@@ -2054,7 +2057,10 @@ async fn cancellation_while_tool_calls_buffer_emits_no_partial_call() {
         manifest_hash,
         producer,
         NodeIdentity::generate(),
-        Duration::from_secs(5),
+        InferenceTimeouts {
+            first_token: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        },
         ChatCompletionsDecoder::new(&manifest_hash, weather_policy()),
     ));
     let first = stream.next().await.expect("first text chunk");
@@ -2075,4 +2081,194 @@ async fn cancellation_while_tool_calls_buffer_emits_no_partial_call() {
     let receipt = handle.finish().await.expect("cancelled receipt");
     receipt.verify().unwrap();
     server.abort();
+}
+
+/// A raw backend that waits `header_delay` before answering (llama-server
+/// may hold the headers until prefill finishes), then writes each step after
+/// its delay. With `hold_open` the socket then stays open and silent. The
+/// body is close-delimited, so no length is needed up front.
+async fn run_scripted_backend(
+    header_delay: Duration,
+    steps: Vec<(Duration, &'static [u8])>,
+    hold_open: bool,
+    timeouts: InferenceTimeouts,
+) -> (Vec<JobEvent>, Arc<LoadedModel>, Duration) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                return;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        tokio::time::sleep(header_delay).await;
+        let headers =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        if socket.write_all(headers.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = socket.flush().await;
+        for (delay, bytes) in steps {
+            tokio::time::sleep(delay).await;
+            if socket.write_all(bytes).await.is_err() {
+                return;
+            }
+            let _ = socket.flush().await;
+        }
+        if hold_open {
+            std::future::pending::<()>().await;
+        }
+        let _ = socket.shutdown().await;
+    });
+
+    let model = test_loaded_model(port, tokio::spawn(std::future::pending::<()>()));
+    let manifest_hash = [0x63; 32];
+    let (_handle, producer) = JobHandle::new(JobId(manifest_hash));
+    let started = std::time::Instant::now();
+    let events = run_inference(
+        reqwest::Client::new(),
+        Arc::clone(&model),
+        CompletionRequest {
+            body: serde_json::json!({"prompt": "long prompt", "stream": true}),
+            prompt_chars: 11,
+            endpoint: NATIVE_COMPLETION_ENDPOINT,
+        },
+        manifest_hash,
+        producer,
+        NodeIdentity::generate(),
+        timeouts,
+        NativeCompletionDecoder::default(),
+    )
+    .collect::<Vec<_>>()
+    .await;
+    let elapsed = started.elapsed();
+    server.abort();
+    (events, model, elapsed)
+}
+
+const SCRIPTED_TOKEN_A: &[u8] = b"data: {\"content\":\"A\",\"stop\":false}\n\n";
+const SCRIPTED_TOKEN_B_STOP: &[u8] =
+    b"data: {\"content\":\"B\",\"stop\":true,\"stop_type\":\"eos\"}\n\n";
+
+fn final_of(events: &[JobEvent]) -> (&JobResult, Option<&str>) {
+    match events.last() {
+        Some(JobEvent::Final { result, error }) => (result, error.as_deref()),
+        other => panic!("expected a terminal event, got {other:?}"),
+    }
+}
+
+#[test]
+fn first_token_budget_defaults_and_never_undercuts_the_idle_timeout() {
+    let config = LlamaCppConfig::default();
+    assert_eq!(config.first_token_timeout, Duration::from_secs(180));
+    assert_eq!(config.per_request_idle_timeout, Duration::from_secs(30));
+    let misconfigured = InferenceTimeouts {
+        first_token: Duration::from_millis(10),
+        idle: Duration::from_secs(1),
+    };
+    assert_eq!(misconfigured.first_token_budget(), Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn prefill_longer_than_the_idle_timeout_is_not_a_hang() {
+    // The first token takes 3x the inter-token threshold (a long prompt),
+    // then tokens flow normally: the job must succeed.
+    let (events, model, _) = run_scripted_backend(
+        Duration::ZERO,
+        vec![
+            (Duration::from_millis(600), SCRIPTED_TOKEN_A),
+            (Duration::from_millis(20), SCRIPTED_TOKEN_B_STOP),
+        ],
+        false,
+        InferenceTimeouts {
+            first_token: Duration::from_secs(5),
+            idle: Duration::from_millis(200),
+        },
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::Stop, "{error:?}");
+    assert_eq!(result.output_chunk_count, 2);
+    assert!(
+        !*model.kill.borrow(),
+        "a healthy prefill must not kill the child"
+    );
+}
+
+#[tokio::test]
+async fn response_headers_held_through_prefill_use_the_first_token_budget() {
+    let (events, model, _) = run_scripted_backend(
+        Duration::from_millis(600),
+        vec![(Duration::ZERO, SCRIPTED_TOKEN_B_STOP)],
+        false,
+        InferenceTimeouts {
+            first_token: Duration::from_secs(5),
+            idle: Duration::from_millis(200),
+        },
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::Stop, "{error:?}");
+    assert!(!*model.kill.borrow());
+}
+
+#[tokio::test]
+async fn no_first_token_within_the_budget_is_a_prefill_timeout_and_kills_the_child() {
+    for header_delay in [Duration::ZERO, Duration::from_secs(30)] {
+        let (events, model, elapsed) = run_scripted_backend(
+            header_delay,
+            Vec::new(),
+            true,
+            InferenceTimeouts {
+                first_token: Duration::from_millis(400),
+                idle: Duration::from_millis(100),
+            },
+        )
+        .await;
+        let (result, error) = final_of(&events);
+        assert_eq!(result.completion, Completion::Error);
+        let error = error.unwrap_or_default();
+        assert!(
+            error.contains("prefill timeout"),
+            "{header_delay:?}: {error}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(400) && elapsed < Duration::from_secs(5),
+            "{header_delay:?}: the first-token budget, not the idle timeout, decides ({elapsed:?})"
+        );
+        assert!(*model.kill.borrow(), "a wedged prefill must kill the child");
+    }
+}
+
+#[tokio::test]
+async fn a_stall_after_the_first_token_uses_the_idle_timeout() {
+    let (events, model, elapsed) = run_scripted_backend(
+        Duration::ZERO,
+        vec![(Duration::ZERO, SCRIPTED_TOKEN_A)],
+        true,
+        InferenceTimeouts {
+            first_token: Duration::from_secs(30),
+            idle: Duration::from_millis(200),
+        },
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::Error);
+    assert_eq!(result.output_chunk_count, 1);
+    assert!(
+        error.unwrap_or_default().contains("hang detected"),
+        "{error:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "mid-stream hangs must not wait for the prefill budget ({elapsed:?})"
+    );
+    assert!(*model.kill.borrow());
 }

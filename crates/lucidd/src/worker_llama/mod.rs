@@ -25,11 +25,14 @@
 //!    Three failures within the rolling 60 s window stop the loop and emit
 //!    a "failed" sentinel.
 //!
-//! Per-request hang detection lives in [`run_inference`]: if no SSE frame
-//! arrives for 30 s the request is aborted and the model's supervisor is
-//! sent an explicit kill signal, so the wedged `llama-server` is SIGKILLed,
-//! reaped, and its port returned to the pool instead of silently pinning
-//! VRAM/RAM until the host runs out of memory.
+//! Per-request hang detection lives in [`run_inference`]: until the first
+//! SSE data frame arrives (prompt prefill, which takes minutes for a
+//! 32K–256K-token prompt) the request gets `first_token_timeout` (180 s);
+//! after that, a gap of 30 s between frames means the backend hung. Either
+//! way the request is aborted and the model's supervisor is sent an
+//! explicit kill signal, so the wedged `llama-server` is SIGKILLed, reaped,
+//! and its port returned to the pool instead of silently pinning VRAM/RAM
+//! until the host runs out of memory.
 //!
 //! Port reservations are RAII ([`PortGuard`]): whichever task currently
 //! owns a spawned (or spawning) child also owns its port, so a failed or
@@ -199,10 +202,18 @@ pub struct LlamaCppConfig {
     /// 60 s default; big models on slow disks legitimately take longer.
     pub model_load_timeout: Duration,
 
-    /// Inter-token hang threshold. If no SSE frame arrives within this
-    /// window, the in-flight request is aborted and the model marked
-    /// suspect. 30 s default matches the research brief's hang guidance.
+    /// Inter-token hang threshold once tokens are streaming. If no SSE
+    /// frame arrives within this window after the first one, the in-flight
+    /// request is aborted and the model marked suspect. 30 s default matches
+    /// the research brief's hang guidance.
     pub per_request_idle_timeout: Duration,
+
+    /// Budget for the first SSE data frame of a generation, measured from
+    /// sending the request: covers prompt prefill, which for 32K–256K-token
+    /// prompts legitimately takes far longer than the inter-token
+    /// threshold. 180 s default. A value below `per_request_idle_timeout`
+    /// is raised to it.
+    pub first_token_timeout: Duration,
 
     /// Extra environment variables to set on the `llama-server` child.
     /// Production callers typically leave this empty; the test fixture
@@ -354,6 +365,7 @@ impl Default for LlamaCppConfig {
             max_loaded_models: 3,
             model_load_timeout: Duration::from_secs(60),
             per_request_idle_timeout: Duration::from_secs(30),
+            first_token_timeout: Duration::from_secs(180),
             extra_env: Vec::new(),
             rpc_servers: Vec::new(),
             rpc_peer_offload: None,
@@ -1273,7 +1285,10 @@ impl Worker for LlamaCppWorker {
                 let (handle, producer) = JobHandle::new(job_id);
                 let identity = self.inner.identity.clone();
                 let client = self.inner.client.clone();
-                let idle_timeout = self.inner.config.per_request_idle_timeout;
+                let timeouts = InferenceTimeouts {
+                    first_token: self.inner.config.first_token_timeout,
+                    idle: self.inner.config.per_request_idle_timeout,
+                };
 
                 let stream: JobStream = if uses_tools {
                     Box::pin(run_inference(
@@ -1283,7 +1298,7 @@ impl Worker for LlamaCppWorker {
                         manifest_hash,
                         producer,
                         identity,
-                        idle_timeout,
+                        timeouts,
                         ChatCompletionsDecoder::new(
                             &manifest_hash,
                             ToolCallPolicy::for_spec(&inference),
@@ -1297,7 +1312,7 @@ impl Worker for LlamaCppWorker {
                         manifest_hash,
                         producer,
                         identity,
-                        idle_timeout,
+                        timeouts,
                         NativeCompletionDecoder::default(),
                     ))
                 };
@@ -2530,13 +2545,29 @@ fn validate_stop_sequences(value: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Hang thresholds for one generation (see [`LlamaCppConfig`]).
+#[derive(Debug, Clone, Copy)]
+struct InferenceTimeouts {
+    /// From sending the request until the first SSE data frame (prefill).
+    first_token: Duration,
+    /// Between SSE frames once the first one arrived.
+    idle: Duration,
+}
+
+impl InferenceTimeouts {
+    /// The prefill budget, never shorter than the inter-token threshold.
+    fn first_token_budget(self) -> Duration {
+        self.first_token.max(self.idle)
+    }
+}
+
 /// Drive a single inference: render the prompt, fire `POST /completion`
 /// with `stream: true`, decode SSE frames into [`JobEvent::Output`], and
 /// produce a signed receipt at the end.
 ///
-/// The transport discipline (bounded frames, idle hang detection, fail-closed
-/// EOF, kill-on-violation) is shared by both endpoints; `decoder` interprets
-/// each `data:` payload for its endpoint.
+/// The transport discipline (bounded frames, first-token and idle hang
+/// detection, fail-closed EOF, kill-on-violation) is shared by both
+/// endpoints; `decoder` interprets each `data:` payload for its endpoint.
 #[allow(clippy::too_many_arguments)]
 fn run_inference<D: SseFrameDecoder>(
     client: reqwest::Client,
@@ -2545,20 +2576,51 @@ fn run_inference<D: SseFrameDecoder>(
     manifest_hash: [u8; 32],
     mut producer: JobHandleProducer,
     identity: NodeIdentity,
-    idle_timeout: Duration,
+    timeouts: InferenceTimeouts,
     mut decoder: D,
 ) -> impl futures::Stream<Item = JobEvent> + Send + 'static {
     stream! {
         let started_at = Instant::now();
         let CompletionRequest { body, prompt_chars, endpoint } = request;
         let url = format!("http://127.0.0.1:{}{endpoint}", model.port);
+        let idle_timeout = timeouts.idle;
+        // llama-server may hold the response headers until the first result
+        // is ready, so the prefill budget covers the request itself too.
+        let first_token_deadline = tokio::time::Instant::now() + timeouts.first_token_budget();
 
-        let response = client
-            .post(&url)
-            .bearer_auth(model.api_key.as_str())
-            .json(&body)
-            .send()
-            .await;
+        let response = tokio::time::timeout_at(
+            first_token_deadline,
+            client
+                .post(&url)
+                .bearer_auth(model.api_key.as_str())
+                .json(&body)
+                .send(),
+        )
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(_elapsed) => {
+                tracing::warn!(
+                    port = model.port,
+                    first_token_timeout_ms = timeouts.first_token_budget().as_millis() as u64,
+                    "llama-server did not answer within the first-token budget; killing child"
+                );
+                model.shutdown();
+                yield emit_final_error(
+                    &mut producer,
+                    &identity,
+                    manifest_hash,
+                    prompt_chars,
+                    0,
+                    started_at,
+                    format!(
+                        "no first token within {:?} (prefill timeout)",
+                        timeouts.first_token_budget()
+                    ),
+                );
+                return;
+            }
+        };
         let resp = match response {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
@@ -2618,6 +2680,10 @@ fn run_inference<D: SseFrameDecoder>(
         let mut seq: u64 = 0;
         let mut completion_tokens: u64 = 0;
         let mut cancelled = false;
+        // Until the first `data:` frame the backend is prefilling the prompt;
+        // that wait is bounded by the first-token deadline, not the
+        // inter-token threshold.
+        let mut saw_data_frame = false;
 
         'outer: loop {
             if producer.is_cancelled() {
@@ -2627,7 +2693,12 @@ fn run_inference<D: SseFrameDecoder>(
             // Bound the wait so a wedged llama-server doesn't keep us
             // here forever. The combination of `producer.is_cancelled()`
             // and this timeout is what makes hang detection cooperative.
-            let next = timeout(idle_timeout, bytes.next()).await;
+            let wait = if saw_data_frame {
+                idle_timeout
+            } else {
+                first_token_deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
+            let next = timeout(wait, bytes.next()).await;
             let chunk = match next {
                 Ok(Some(Ok(c))) => c,
                 Ok(Some(Err(e))) => {
@@ -2668,11 +2739,24 @@ fn run_inference<D: SseFrameDecoder>(
                     // the next request cold-loads a fresh instance. This must
                     // happen BEFORE the terminal yield — consumers stop
                     // polling at `Final`, so code after it may never run.
-                    tracing::warn!(
-                        port = model.port,
-                        idle_timeout_ms = idle_timeout.as_millis() as u64,
-                        "llama-server stream hung; killing child"
-                    );
+                    let reason = if saw_data_frame {
+                        tracing::warn!(
+                            port = model.port,
+                            idle_timeout_ms = idle_timeout.as_millis() as u64,
+                            "llama-server stream hung; killing child"
+                        );
+                        format!("no token within {:?} (hang detected)", idle_timeout)
+                    } else {
+                        tracing::warn!(
+                            port = model.port,
+                            first_token_timeout_ms = timeouts.first_token_budget().as_millis() as u64,
+                            "llama-server produced no first token within the prefill budget; killing child"
+                        );
+                        format!(
+                            "no first token within {:?} (prefill timeout)",
+                            timeouts.first_token_budget()
+                        )
+                    };
                     model.shutdown();
                     yield emit_final_error_with_output(
                         &mut producer,
@@ -2681,7 +2765,7 @@ fn run_inference<D: SseFrameDecoder>(
                         prompt_chars,
                         completion_tokens,
                         started_at,
-                        format!("no token within {:?} (hang detected)", idle_timeout),
+                        reason,
                         acc.peek(),
                     );
                     return;
@@ -2726,6 +2810,7 @@ fn run_inference<D: SseFrameDecoder>(
                         }
                     };
                     if let Some(json_part) = strip_sse_data_prefix(&frame) {
+                        saw_data_frame = true;
                         match decoder.decode(json_part) {
                             Ok(decoded) => {
                                 if let Some(text) = decoded.text {

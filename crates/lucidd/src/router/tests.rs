@@ -8,6 +8,7 @@ use crate::reputation::OperatorOverride;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
 /// In-memory DHT mock identical in spirit to the one in `registry.rs`.
@@ -1843,19 +1844,35 @@ async fn inbound_embedding_shape_bounds_reject_before_dispatch() {
 
 #[test]
 fn dynamic_remote_concurrency_gate_honors_current_limit() {
-    let gate = Arc::new(RemoteConcurrencyGate::default());
-    let first = gate.try_acquire(2).expect("first permit");
-    let second = gate.try_acquire(2).expect("second permit");
-    assert!(gate.try_acquire(2).is_none());
+    // The shared slot queue reads the remote ceiling on every admission, so
+    // a policy reload takes effect without restarting.
+    let limit = Arc::new(AtomicUsize::new(2));
+    let gate = SlotQueue::new(
+        SlotQueueConfig {
+            max_active_slots: 8,
+            ..SlotQueueConfig::default()
+        },
+        {
+            let limit = Arc::clone(&limit);
+            move || limit.load(Ordering::SeqCst)
+        },
+    );
+    let peer = || QueueCaller::Peer(PeerId::random());
+    let first = gate.try_acquire(peer()).expect("first permit");
+    let second = gate.try_acquire(peer()).expect("second permit");
+    assert!(gate.try_acquire(peer()).is_none());
 
-    // A policy reload lowering the limit is represented by the next
-    // request supplying 1. Existing work is not killed, but admission is
-    // immediately closed until active work drains below the new ceiling.
-    assert!(gate.try_acquire(1).is_none());
+    // A policy reload lowering the limit to 1. Existing work is not killed,
+    // but admission is immediately closed until active work drains below
+    // the new ceiling.
+    limit.store(1, Ordering::SeqCst);
+    assert!(gate.try_acquire(peer()).is_none());
     drop(second);
-    assert!(gate.try_acquire(1).is_none());
+    assert!(gate.try_acquire(peer()).is_none());
     drop(first);
-    assert!(gate.try_acquire(1).is_some());
+    assert!(gate.try_acquire(peer()).is_some());
+    // Local callers are bounded by the slot count, not the remote ceiling.
+    let _local = gate.try_acquire(QueueCaller::Local).expect("local slot");
 }
 
 #[tokio::test]
@@ -2847,4 +2864,650 @@ fn batch_tool_outcome_applies_the_request_contract() {
     assert!(batch_tool_outcome(&spec, &[chunk(0, &good)], &Completion::Stop).is_err());
     assert!(batch_tool_outcome(&spec, &[], &Completion::ToolCalls).is_err());
     assert!(batch_tool_outcome(&spec, &[], &Completion::Stop).is_ok());
+}
+
+// --- Shared slot queue: local dispatch and inbound relays ----------------
+
+use super::queue::test_support::HeldWorker;
+
+fn one_slot_queue(config: SlotQueueConfig) -> Arc<SlotQueue> {
+    SlotQueue::new(config, || 4)
+}
+
+async fn queued_router(worker: Arc<dyn DynWorker>, queue: Arc<SlotQueue>) -> Router {
+    let identity = NodeIdentity::generate();
+    let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
+    registry
+        .advertise_loaded(sample_caps("qwen3-mini", 1))
+        .await
+        .expect("advertise");
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    Router::new(
+        Some(worker),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    )
+    .with_slot_queue(queue)
+}
+
+async fn next_job_event(stream: &mut JobStream) -> JobEvent {
+    timeout(Duration::from_secs(5), futures::StreamExt::next(stream))
+        .await
+        .expect("job event in time")
+        .expect("job stream still open")
+}
+
+fn queue_position_of(event: &JobEvent) -> Option<(u32, u32)> {
+    match event {
+        JobEvent::Progress(progress) => {
+            queue::parse_queued_progress(progress).map(|status| (status.position, status.depth))
+        }
+        _ => None,
+    }
+}
+
+/// Drain a stream, returning the terminal event.
+async fn drain_to_final(stream: &mut JobStream) -> (JobResult, Option<String>) {
+    let mut terminal = None;
+    while let Some(event) = timeout(Duration::from_secs(10), futures::StreamExt::next(stream))
+        .await
+        .expect("stream progresses")
+    {
+        if let JobEvent::Final { result, error } = event {
+            terminal = Some((result, error));
+        }
+    }
+    terminal.expect("terminal event")
+}
+
+#[tokio::test]
+async fn local_dispatch_waits_in_fifo_order_and_reports_its_position() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig::default());
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(matches!(decision.via, RouteVia::Local));
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    let (_first_handle, mut first, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(worker.calls(), 1);
+    let second_manifest = manifest();
+    let second_hash = second_manifest.manifest_hash().unwrap();
+    // Queued: the router returns at once instead of waiting for the slot.
+    let (second_handle, mut second, verification) = timeout(
+        Duration::from_secs(1),
+        router.execute(&decision, second_manifest),
+    )
+    .await
+    .expect("a queued job returns immediately")
+    .unwrap();
+    assert_eq!(verification, ReceiptVerification::Local);
+    assert_eq!(second_handle.job_id().0, second_hash);
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut second).await),
+        Some((1, 1))
+    );
+    let (_third_handle, mut third, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut third).await),
+        Some((2, 2))
+    );
+    // The second job learns the queue grew behind it.
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut second).await),
+        Some((1, 2))
+    );
+    assert_eq!(worker.calls(), 1, "queued jobs must not reach the worker");
+    assert_eq!(queue.stats().queued, 2);
+
+    // Finishing the running job hands the slot to the oldest waiter.
+    worker.release_one();
+    let (result, _) = drain_to_final(&mut first).await;
+    assert_eq!(result.completion, Completion::Stop);
+    assert!(matches!(
+        next_job_event(&mut second).await,
+        JobEvent::Progress(progress) if progress.kind == queue::DISPATCHED_PROGRESS_KIND
+    ));
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut third).await),
+        Some((1, 1))
+    );
+
+    worker.release_one();
+    let (result, error) = drain_to_final(&mut second).await;
+    assert_eq!(worker.calls(), 2);
+    assert_eq!(result.completion, Completion::Stop, "{error:?}");
+    // The worker's own signed receipt is relayed through the queued handle.
+    let receipt = second_handle.finish().await.expect("relayed receipt");
+    receipt.verify().expect("worker signature");
+    assert_eq!(receipt.result.job_spec_hash, second_hash);
+
+    worker.release_one();
+    let (result, _) = drain_to_final(&mut third).await;
+    assert_eq!(result.completion, Completion::Stop);
+    assert_eq!(queue.stats().active_slots, 0);
+    assert_eq!(queue.stats().queued, 0);
+}
+
+#[tokio::test]
+async fn a_full_local_queue_is_a_capacity_error() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig {
+        max_queue_depth: 1,
+        ..SlotQueueConfig::default()
+    });
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let decision = router.route("qwen3-mini", false).await;
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    let _running = router.execute(&decision, manifest()).await.unwrap();
+    let _waiting = router.execute(&decision, manifest()).await.unwrap();
+    assert!(matches!(
+        router.execute(&decision, manifest()).await,
+        Err(RouterError::Worker(WorkerError::Capacity))
+    ));
+    assert_eq!(worker.calls(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_or_dropping_a_queued_local_job_gives_up_its_place() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig::default());
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let decision = router.route("qwen3-mini", false).await;
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    let (_h1, mut first, _) = router.execute(&decision, manifest()).await.unwrap();
+    let (h2, mut second, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut second).await),
+        Some((1, 1))
+    );
+    let (_h3, mut third, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut third).await),
+        Some((2, 2))
+    );
+    let (_h4, mut fourth, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut fourth).await),
+        Some((3, 3))
+    );
+
+    // An explicit cancel ends the queued job cleanly.
+    h2.cancel();
+    let (result, error) = drain_to_final(&mut second).await;
+    assert_eq!(result.completion, Completion::Cancelled);
+    assert_eq!(result.output_chunk_count, 0);
+    assert!(error.is_none());
+    // A client that disconnects just drops the stream.
+    drop(third);
+    let mut seen = Vec::new();
+    while seen.last() != Some(&(1, 1)) {
+        seen.push(queue_position_of(&next_job_event(&mut fourth).await).expect("position"));
+    }
+    assert_eq!(queue.stats().queued, 1);
+
+    worker.release_one();
+    drain_to_final(&mut first).await;
+    worker.release_one();
+    let (result, _) = drain_to_final(&mut fourth).await;
+    assert_eq!(result.completion, Completion::Stop);
+    assert_eq!(worker.calls(), 2, "abandoned waiters never dispatch");
+    assert_eq!(queue.stats().active_slots, 0);
+    assert_eq!(queue.stats().queued, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_local_job_gives_up_after_the_queue_wait_limit() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig {
+        max_queue_wait: Duration::from_secs(25),
+        ..SlotQueueConfig::default()
+    });
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let decision = router.route("qwen3-mini", false).await;
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    let _running = router.execute(&decision, manifest()).await.unwrap();
+    let (_handle, mut waiting, _) = router.execute(&decision, manifest()).await.unwrap();
+    let started = TokioInstant::now();
+    let mut heartbeats = 0;
+    let terminal = loop {
+        match futures::StreamExt::next(&mut waiting).await.expect("event") {
+            JobEvent::Progress(progress) if progress.kind == "queued" => heartbeats += 1,
+            JobEvent::Final { result, error } => break (result, error),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(terminal.0.completion, Completion::Error);
+    assert_eq!(terminal.1.as_deref(), Some(QUEUE_WAIT_TIMEOUT_REASON));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(25) && waited < Duration::from_secs(26),
+        "{waited:?}"
+    );
+    // The initial report plus a heartbeat every 10 s while waiting.
+    assert_eq!(heartbeats, 3);
+    assert!(futures::StreamExt::next(&mut waiting).await.is_none());
+    assert_eq!(queue.stats().queued, 0);
+    assert_eq!(worker.calls(), 1);
+}
+
+#[tokio::test]
+async fn an_oversized_job_for_a_peer_is_refused_before_any_relay() {
+    use phase_manifest::ManifestBuilder;
+    use phase_protocol::{InferenceJobSpec, SamplingParams};
+
+    let (router, _registry) = make_router_with_local_model().await;
+    let decision = RouteDecision {
+        via: RouteVia::Peer {
+            peer_id: PeerId::random(),
+        },
+        model_id: "remote-model".to_string(),
+        fallback_peers: vec![PeerId::random()],
+        explanation: String::new(),
+    };
+    // Local HTTP now accepts long contexts; peers keep the relay bound.
+    let spec = JobSpec::Inference(InferenceJobSpec {
+        model_cid: loaded_test_model_cid(),
+        messages: Vec::new(),
+        prompt: Some("x".repeat(JOB_RELAY_STREAM_MAX_OPEN_BYTES)),
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: Some(16),
+        stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
+        parallel_tool_calls: None,
+    });
+    let manifest = ManifestBuilder::new(spec)
+        .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .sign_with(&NodeIdentity::generate())
+        .unwrap();
+    let started = std::time::Instant::now();
+    match router.execute(&decision, manifest).await {
+        Err(RouterError::RequestTooLarge { bytes, limit }) => {
+            assert_eq!(limit, JOB_RELAY_STREAM_MAX_OPEN_BYTES);
+            assert!(bytes > limit);
+        }
+        Err(other) => panic!("expected RequestTooLarge, got {other}"),
+        Ok(_) => panic!("expected RequestTooLarge, got a stream"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "no peer may be dialed for a request no peer accepts"
+    );
+}
+
+fn queue_test_policy() -> Arc<PolicyEngine> {
+    Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            allow_unauthenticated_jobs: true,
+            max_concurrent_remote_jobs: 4,
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ))
+}
+
+struct LiveRelayRun {
+    frames: tokio::sync::mpsc::Receiver<JobRelayStreamFrame>,
+    _controls: tokio::sync::mpsc::Sender<phase_net::JobRelayStreamControl>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn start_live_relay(
+    handler: &JobRelayStreamHandler,
+    peer: PeerId,
+    manifest: &SignedManifest<JobSpec>,
+    idle_timeout_ms: u64,
+) -> LiveRelayRun {
+    let (controls_tx, controls_rx) = tokio::sync::mpsc::channel(4);
+    let (frames_tx, frames_rx) = tokio::sync::mpsc::channel(64);
+    let open = JobRelayStreamOpen {
+        schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+        job_id: manifest.manifest_hash().unwrap(),
+        payload: serde_json::to_vec(manifest).unwrap(),
+        deadline_unix_ms: unix_time_ms() + 280_000,
+        idle_timeout_ms,
+    };
+    let handler = Arc::clone(handler);
+    let task = tokio::spawn(async move {
+        handler(peer, open, controls_rx, frames_tx).await;
+    });
+    LiveRelayRun {
+        frames: frames_rx,
+        _controls: controls_tx,
+        task,
+    }
+}
+
+async fn next_frame(run: &mut LiveRelayRun) -> JobRelayStreamFrame {
+    timeout(Duration::from_secs(120), run.frames.recv())
+        .await
+        .expect("relay frame in time")
+        .expect("relay stream open")
+}
+
+fn frame_progress(frame: &JobRelayStreamFrame) -> Option<ProgressUpdate> {
+    match &frame.kind {
+        JobRelayStreamFrameKind::Event {
+            payload,
+            terminal: false,
+        } => match serde_json::from_slice::<JobEvent>(payload).ok()? {
+            JobEvent::Progress(progress) => Some(progress),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_v2_relay_is_accepted_heartbeats_past_the_idle_timeout_and_then_runs() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig::default());
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        queue_test_policy(),
+        Arc::clone(&queue),
+    );
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    let mut running = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut running).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+    let mut queued = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    let accepted = next_frame(&mut queued).await;
+    assert_eq!(accepted.sequence, 0);
+    assert!(matches!(accepted.kind, JobRelayStreamFrameKind::Accepted));
+    let position = next_frame(&mut queued).await;
+    assert_eq!(position.sequence, 1);
+    let progress = frame_progress(&position).expect("queued progress");
+    assert_eq!(
+        queue::parse_queued_progress(&progress),
+        Some(queue::QueueStatus {
+            position: 1,
+            depth: 1,
+        })
+    );
+
+    // Wait well past the 30 s idle timeout: heartbeats every 15 s keep the
+    // queued stream alive, and the silent running job sends prefill
+    // keepalives while it has produced no token.
+    let mut last = TokioInstant::now();
+    for sequence in 2..=5 {
+        let heartbeat = next_frame(&mut queued).await;
+        assert_eq!(heartbeat.sequence, sequence);
+        assert_eq!(
+            frame_progress(&heartbeat).map(|progress| progress.kind),
+            Some("queued".to_string())
+        );
+        let gap = last.elapsed();
+        assert!(gap <= Duration::from_secs(15), "heartbeat gap {gap:?}");
+        last = TokioInstant::now();
+    }
+    let keepalive = next_frame(&mut running).await;
+    assert_eq!(
+        frame_progress(&keepalive).map(|progress| progress.kind),
+        Some("prefill".to_string())
+    );
+    assert_eq!(
+        worker.calls(),
+        1,
+        "a queued remote job never reaches the worker"
+    );
+
+    // Free the slot: the queued job is told and then runs to a receipt.
+    worker.release_one();
+    let mut receipt_seen = false;
+    while let Some(frame) = running.frames.recv().await {
+        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
+    }
+    assert!(receipt_seen);
+    running.task.await.unwrap();
+    let dispatched = loop {
+        let frame = next_frame(&mut queued).await;
+        let progress = frame_progress(&frame).expect("progress before output");
+        if progress.kind != "queued" {
+            break progress;
+        }
+    };
+    assert_eq!(dispatched.kind, queue::DISPATCHED_PROGRESS_KIND);
+    worker.release_one();
+    let mut receipt_seen = false;
+    while let Some(frame) = queued.frames.recv().await {
+        assert!(!matches!(
+            frame.kind,
+            JobRelayStreamFrameKind::Failed { .. }
+        ));
+        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
+    }
+    assert!(receipt_seen, "the dequeued job completes with a receipt");
+    queued.task.await.unwrap();
+    assert_eq!(worker.calls(), 2);
+    assert_eq!(queue.stats().active_slots, 0);
+}
+
+#[tokio::test]
+async fn busy_v2_refusals_do_not_consume_the_replay_entry() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig {
+        max_queue_depth: 0,
+        ..SlotQueueConfig::default()
+    });
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        queue_test_policy(),
+        Arc::clone(&queue),
+    );
+    let client = NodeIdentity::generate();
+    let mut running = start_live_relay(
+        &handlers.stream,
+        PeerId::random(),
+        &inference_manifest(&client, &loaded_test_model_cid(), Some(4)),
+        30_000,
+    );
+    assert!(matches!(
+        next_frame(&mut running).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+
+    let retried = inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+    let mut refused = start_live_relay(&handlers.stream, PeerId::random(), &retried, 30_000);
+    let rejection = next_frame(&mut refused).await;
+    assert_eq!(rejection.sequence, 0);
+    assert!(matches!(
+        rejection.kind,
+        JobRelayStreamFrameKind::Rejected { ref reason } if reason == queue::QUEUE_FULL_REASON
+    ));
+    refused.task.await.unwrap();
+
+    worker.release_one();
+    while running.frames.recv().await.is_some() {}
+    running.task.await.unwrap();
+
+    // The exact same signed manifest is accepted once a slot is free.
+    worker.release_one();
+    let mut retry = start_live_relay(&handlers.stream, PeerId::random(), &retried, 30_000);
+    let mut receipt_seen = false;
+    while let Some(frame) = retry.frames.recv().await {
+        assert!(!matches!(
+            frame.kind,
+            JobRelayStreamFrameKind::Rejected { .. }
+        ));
+        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
+    }
+    assert!(receipt_seen);
+}
+
+#[tokio::test]
+async fn one_peer_cannot_take_more_than_its_share_of_the_v2_queue() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig::default());
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        queue_test_policy(),
+        Arc::clone(&queue),
+    );
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+    let mut running = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut running).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+
+    let noisy = PeerId::random();
+    let mut held = Vec::new();
+    for _ in 0..queue::DEFAULT_MAX_QUEUED_PER_PEER {
+        let mut run = start_live_relay(&handlers.stream, noisy, &manifest(), 30_000);
+        assert!(matches!(
+            next_frame(&mut run).await.kind,
+            JobRelayStreamFrameKind::Accepted
+        ));
+        held.push(run);
+    }
+    let mut over = start_live_relay(&handlers.stream, noisy, &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut over).await.kind,
+        JobRelayStreamFrameKind::Rejected { ref reason } if reason.starts_with("busy")
+    ));
+    let mut other = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut other).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+    assert_eq!(queue.stats().queued, 3);
+    for run in held.into_iter().chain([running, other]) {
+        run.task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_v2_relay_fails_busy_when_its_wait_runs_out() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig {
+        max_queue_wait: Duration::from_secs(20),
+        ..SlotQueueConfig::default()
+    });
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        queue_test_policy(),
+        Arc::clone(&queue),
+    );
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+    let running = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    tokio::task::yield_now().await;
+    let mut queued = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    let terminal = loop {
+        let frame = next_frame(&mut queued).await;
+        if !matches!(
+            frame.kind,
+            JobRelayStreamFrameKind::Accepted | JobRelayStreamFrameKind::Event { .. }
+        ) {
+            break frame;
+        }
+    };
+    assert!(matches!(
+        terminal.kind,
+        JobRelayStreamFrameKind::Failed { ref reason } if reason == QUEUE_WAIT_TIMEOUT_REASON
+    ));
+    queued.task.await.unwrap();
+    assert_eq!(queue.stats().queued, 0);
+    assert_eq!(worker.calls(), 1);
+    running.task.abort();
+}
+
+#[tokio::test]
+async fn local_and_remote_work_share_one_slot_and_one_line() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig::default());
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        queue_test_policy(),
+        Arc::clone(&queue),
+    );
+    let decision = router.route("qwen3-mini", false).await;
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    // A local chat holds the only slot...
+    let (_handle, mut local, _) = router.execute(&decision, manifest()).await.unwrap();
+    // ...so a peer's v1 batch job is refused at once and its v2 job queues.
+    let batch = (handlers.batch)(PeerId::random(), serde_json::to_vec(&manifest()).unwrap()).await;
+    assert!(matches!(batch, JobRelayResponse::Err { ref reason } if reason.contains("busy")));
+    let mut remote = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut remote).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+    assert!(frame_progress(&next_frame(&mut remote).await)
+        .and_then(|progress| queue::parse_queued_progress(&progress))
+        .is_some());
+    // And a later local request waits behind the peer, not ahead of it.
+    let (_late_handle, mut late_local, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut late_local).await),
+        Some((2, 2))
+    );
+    assert_eq!(worker.calls(), 1, "the backend is never double-booked");
+
+    worker.release_one();
+    drain_to_final(&mut local).await;
+    worker.release_one();
+    let mut receipt_seen = false;
+    while let Some(frame) = remote.frames.recv().await {
+        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
+    }
+    assert!(receipt_seen);
+    worker.release_one();
+    let (result, _) = drain_to_final(&mut late_local).await;
+    assert_eq!(result.completion, Completion::Stop);
+    assert_eq!(worker.calls(), 3);
+}
+
+#[test]
+fn a_peer_queue_timeout_is_recorded_as_load_not_a_transport_fault() {
+    assert_eq!(
+        live_failure_outcome(QUEUE_WAIT_TIMEOUT_REASON, 0),
+        EvidenceOutcome::CapacityRefusal
+    );
+    assert_eq!(
+        live_failure_outcome("remote job deadline reached", 0),
+        EvidenceOutcome::PreOutputTransportFailure
+    );
+    // Once output flowed, a "busy" claim cannot excuse losing the stream.
+    assert_eq!(
+        live_failure_outcome(QUEUE_WAIT_TIMEOUT_REASON, 3),
+        EvidenceOutcome::MidStreamTransportLoss
+    );
+    // The v2 queue-full refusal is classified as capacity too.
+    assert_eq!(
+        classify_relay_failure(
+            &RouterError::Relay(format!("peer refused: {}", queue::QUEUE_FULL_REASON)),
+            false
+        ),
+        EvidenceOutcome::CapacityRefusal
+    );
 }

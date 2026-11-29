@@ -30,8 +30,9 @@ use lucidd::registry::DhtTransport;
 use lucidd::reputation::{
     EvidenceRuntime, OperatorOverride, DEFAULT_EVIDENCE_RETENTION, MAX_OPERATOR_OVERRIDES,
 };
+use lucidd::router::queue::{SlotQueue, SlotQueueConfig};
 use lucidd::router::{
-    make_inbound_relay_handlers, RedundantVerificationConfig, Router as LucidRouter,
+    make_inbound_relay_handlers_with_queue, RedundantVerificationConfig, Router as LucidRouter,
 };
 use lucidd::{
     LlamaCppConfig, LlamaCppWorker, MlxConfig, MlxWorker, ModelRegistry, PhaseNetDhtTransport,
@@ -459,6 +460,9 @@ const MAX_BOOTSTRAP_ADDRS_PER_DOMAIN: usize = 64;
 const DEFAULT_BOOTSTRAP_DOMAIN: &str = "bootstrap.phasebased.net";
 const MAX_RELAY_CLIENT_CANDIDATES: usize = 8;
 const LUCID_RENDEZVOUS_NAMESPACE: &str = "phase-lucid-workers";
+/// Concurrent executions for the echo worker, which has no GPU backend to
+/// double-book; GPU workers use the queue's single-slot default.
+const ECHO_MAX_ACTIVE_SLOTS: usize = 4;
 const RENDEZVOUS_TTL_SECONDS: u64 = 2 * 60 * 60;
 const RENDEZVOUS_DISCOVER_LIMIT: u64 = 64;
 const RENDEZVOUS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -1853,11 +1857,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // One set of execution slots for everything that runs on the local
+    // worker: this node's own HTTP requests and v1/v2 relay jobs from peers
+    // queue fairly on it instead of double-booking the backend. GPU workers
+    // get one slot; echo has no backend to protect.
+    let slot_queue: Option<Arc<SlotQueue>> = local_worker.as_ref().map(|_| {
+        let max_active_slots = if worker_choice == Some(WorkerChoice::Echo) {
+            ECHO_MAX_ACTIVE_SLOTS
+        } else {
+            SlotQueueConfig::default().max_active_slots
+        };
+        SlotQueue::with_policy(
+            SlotQueueConfig {
+                max_active_slots,
+                ..SlotQueueConfig::default()
+            },
+            policy.clone(),
+        )
+    });
+
     // Register the inbound peer-relay handler so other peers can ask us
     // to serve work. Only installed when we have a local worker —
     // consume-only nodes can't help anyone.
-    if let Some(worker) = local_worker.clone() {
-        let handlers = make_inbound_relay_handlers(worker, registry.clone(), policy.clone());
+    if let (Some(worker), Some(queue)) = (local_worker.clone(), slot_queue.clone()) {
+        let handlers =
+            make_inbound_relay_handlers_with_queue(worker, registry.clone(), policy.clone(), queue);
         if let Err(e) = discovery.set_job_relay_handler(Some(handlers.batch)).await {
             tracing::warn!(error = %e, "set_job_relay_handler failed");
         }
@@ -2007,19 +2031,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enabled: cli.redundant_verification_permille > 0,
         sample_cap_permille: cli.redundant_verification_permille,
     };
-    let router = Arc::new(
-        LucidRouter::new(
-            local_worker.clone(),
-            registry.clone(),
-            policy.clone(),
-            node_identity.clone(),
-            discovery.clone(),
-        )
-        .with_remote_access(Some(consumer.clone()), cli.allow_open_peers)
-        .with_local_rpc_offload(local_worker_uses_rpc_offload)
-        .with_evidence_runtime(evidence)
-        .with_redundant_verification(redundant_config),
-    );
+    let router = LucidRouter::new(
+        local_worker.clone(),
+        registry.clone(),
+        policy.clone(),
+        node_identity.clone(),
+        discovery.clone(),
+    )
+    .with_remote_access(Some(consumer.clone()), cli.allow_open_peers)
+    .with_local_rpc_offload(local_worker_uses_rpc_offload)
+    .with_evidence_runtime(evidence)
+    .with_redundant_verification(redundant_config);
+    // The monitor reads aggregate queue counters through the router.
+    let router = Arc::new(match slot_queue {
+        Some(queue) => router.with_slot_queue(queue),
+        None => router,
+    });
 
     // Outgoing manifests must be signed by the same persistent identity that
     // authenticates this libp2p peer. Inbound peers bind the manifest signer

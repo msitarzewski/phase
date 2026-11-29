@@ -49,6 +49,10 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::content::{ContentError, PullProgress, PullSelection};
+use crate::router::queue::{
+    parse_queued_progress, queued_message, QueueStatus, SlotQueue, QUEUED_PROGRESS_KIND,
+    QUEUE_WAIT_TIMEOUT_REASON,
+};
 use crate::router::{
     find_local_model_by_alias, ReceiptVerification, RedundantCheckResult, RouteDecision, RouteVia,
     Router as LucidRouter, RouterError, SpotCheckResult,
@@ -59,10 +63,15 @@ use crate::router::{
 /// llama.cpp keeps an independent operator-owned ceiling.
 const DEFAULT_MAX_TOKENS: u32 = 512;
 const MAX_HTTP_MAX_TOKENS: u32 = 8192;
-const MAX_HTTP_INPUT_CHARS: usize = 256 * 1024;
+/// Local HTTP input bound, sized for 128K–256K-token contexts on this
+/// node's own worker. Peer relays keep their own 256 KiB bound
+/// (`router::MAX_PROMPT_CHARS`, `JOB_RELAY_STREAM_MAX_OPEN_BYTES`); the
+/// router refuses a larger job for a peer before contacting one.
+const MAX_HTTP_INPUT_CHARS: usize = 1536 * 1024;
 const MAX_EMBED_INPUTS: usize = 128;
 const MAX_EMBED_DIMENSIONS: usize = 65_536;
-const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+/// Request body bound: the input cap plus JSON escaping and message framing.
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ROUTE_EXPLANATION_BYTES: usize = 192;
 
 // ---------------------------------------------------------------------------
@@ -421,6 +430,8 @@ struct MonitorState {
     telemetry: Arc<TelemetryTracker>,
     rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
     resident_models: Option<ResidentModelsProvider>,
+    /// Shared execution-slot queue, for aggregate counters only.
+    queue: Option<Arc<SlotQueue>>,
 }
 
 const MAX_RECENT_TELEMETRY_REQUESTS: usize = 16;
@@ -440,6 +451,10 @@ struct RequestTelemetrySnapshot {
     tokens: u64,
     tok_per_s: f64,
     done_reason: Option<String>,
+    /// 1-based place in the slot queue while `phase == "queued"`.
+    queue_position: Option<u32>,
+    /// Queue length while `phase == "queued"`.
+    queue_depth: Option<u32>,
 }
 
 struct ActiveRequestRecord {
@@ -454,6 +469,8 @@ struct ActiveRequestRecord {
     first_token_instant: Option<std::time::Instant>,
     ttft_ms: Option<u64>,
     tokens: u64,
+    queue_position: Option<u32>,
+    queue_depth: Option<u32>,
 }
 
 impl ActiveRequestRecord {
@@ -480,6 +497,8 @@ impl ActiveRequestRecord {
             tokens: self.tokens,
             tok_per_s,
             done_reason: None,
+            queue_position: self.queue_position,
+            queue_depth: self.queue_depth,
         }
     }
 }
@@ -523,6 +542,8 @@ impl TelemetryTracker {
             first_token_instant: None,
             ttft_ms: None,
             tokens: 0,
+            queue_position: None,
+            queue_depth: None,
         });
         RequestTelemetryGuard {
             tracker: self.clone(),
@@ -550,6 +571,37 @@ impl TelemetryTracker {
         }
     }
 
+    /// Waiting for an execution slot. Position/depth are `None` when a peer
+    /// reported its queue without numbers we accept.
+    fn set_queued(&self, id: u64, status: Option<QueueStatus>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = inner.active.iter_mut().find(|r| r.id == id) {
+            if rec.first_token_instant.is_none() {
+                rec.phase = "queued";
+                rec.queue_position = status.map(|status| status.position);
+                rec.queue_depth = status.map(|status| status.depth);
+            }
+        }
+    }
+
+    /// Left the queue; back to loading until the first token.
+    fn clear_queued(&self, id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = inner.active.iter_mut().find(|r| r.id == id) {
+            if rec.phase == "queued" {
+                rec.phase = "loading";
+            }
+            rec.queue_position = None;
+            rec.queue_depth = None;
+        }
+    }
+
     fn set_unresolved_model(&self, id: u64) {
         let mut inner = self
             .inner
@@ -572,6 +624,8 @@ impl TelemetryTracker {
                 rec.first_token_instant = Some(now);
             }
             rec.phase = "streaming";
+            rec.queue_position = None;
+            rec.queue_depth = None;
             rec.tokens = rec.tokens.saturating_add(1);
         }
     }
@@ -618,6 +672,8 @@ impl TelemetryTracker {
             tokens,
             tok_per_s,
             done_reason: done_reason.map(ToString::to_string),
+            queue_position: None,
+            queue_depth: None,
         };
         inner.recent.push_front(snap);
         while inner.recent.len() > MAX_RECENT_TELEMETRY_REQUESTS {
@@ -654,6 +710,13 @@ impl RequestTelemetryGuard {
 
     fn record_token(&self) {
         self.tracker.record_token(self.id);
+    }
+
+    fn observe_progress(&self, progress: &HttpProgress) {
+        match progress.phase {
+            HttpProgressPhase::Queued => self.tracker.set_queued(self.id, progress.queue),
+            HttpProgressPhase::Loading => self.tracker.clear_queued(self.id),
+        }
     }
 
     fn finish(mut self, done_reason: &str, trust_label: Option<&str>, final_tokens: Option<u64>) {
@@ -925,6 +988,7 @@ fn build_router(
         telemetry: Arc::new(TelemetryTracker::default()),
         rpc_traffic,
         resident_models: resident_models_provider.clone(),
+        queue: state.router.slot_queue().cloned(),
     };
     let app = Router::new()
         .route("/api/chat", post(handle_chat))
@@ -1110,7 +1174,148 @@ fn public_dispatch_error(error: &RouterError) -> &'static str {
         RouterError::Worker(_) => "Local model execution failed.",
         RouterError::Refused { .. } => "Request refused by operator policy.",
         RouterError::NoLocalWorker => "No eligible model worker is available.",
+        RouterError::RequestTooLarge { .. } => REMOTE_INPUT_TOO_LARGE,
     }
+}
+
+/// Every slot and queue position is taken. The `router busy:` prefix is
+/// what clients (LUCID Desktop) match on, mirroring `router refused:`.
+pub(crate) const BUSY_RESPONSE: &str =
+    "router busy: all model slots and the waiting queue are full. Try again in a moment.";
+/// A queued job gave up waiting for a slot.
+pub(crate) const QUEUE_WAIT_TIMEOUT_RESPONSE: &str =
+    "router busy: timed out waiting for an open model slot. Try again in a moment.";
+/// Seconds clients should wait before retrying a busy refusal.
+pub(crate) const BUSY_RETRY_AFTER_SECS: &str = "5";
+pub(crate) const REMOTE_INPUT_TOO_LARGE: &str =
+    "input is too large to send to a network peer (peers accept at most 262144 bytes per request); run this model on this device for long contexts";
+
+/// Dispatch failures that mean "no capacity right now", not "broken":
+/// a full local queue, a worker at capacity, or every peer refusing busy.
+fn is_busy_dispatch_error(error: &RouterError) -> bool {
+    match error {
+        RouterError::Worker(WorkerError::Capacity) => true,
+        RouterError::Relay(reason) => reason.starts_with("peer refused: busy"),
+        _ => false,
+    }
+}
+
+/// `503 Service Unavailable` + `Retry-After` for a busy refusal.
+fn busy_response(message: &str) -> Response {
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, message.to_string()).into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(BUSY_RETRY_AFTER_SECS),
+    );
+    response
+}
+
+/// Did this job give up in a slot queue (ours, or a serving peer's)? The
+/// strings are produced by `router::queue`, never by worker output.
+fn queue_wait_timed_out(terminal: &HttpTerminal) -> bool {
+    terminal.output_error.is_none()
+        && terminal.error.as_deref().is_some_and(|error| {
+            error == QUEUE_WAIT_TIMEOUT_REASON
+                || error
+                    .strip_prefix("serving peer failed: ")
+                    .is_some_and(|reason| reason == QUEUE_WAIT_TIMEOUT_REASON)
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpProgressPhase {
+    /// Waiting for an execution slot.
+    Queued,
+    /// Slot acquired: model loading or prompt processing.
+    Loading,
+}
+
+/// What the HTTP surfaces report for a worker/relay progress event. Built
+/// only from strictly parsed fields, so text a peer put in a progress
+/// message never reaches a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HttpProgress {
+    phase: HttpProgressPhase,
+    queue: Option<QueueStatus>,
+}
+
+impl HttpProgress {
+    fn from_event(progress: &phase_protocol::ProgressUpdate) -> Self {
+        match parse_queued_progress(progress) {
+            Some(status) => Self {
+                phase: HttpProgressPhase::Queued,
+                queue: Some(status),
+            },
+            None if progress.kind == QUEUED_PROGRESS_KIND => Self {
+                phase: HttpProgressPhase::Queued,
+                queue: None,
+            },
+            None => Self {
+                phase: HttpProgressPhase::Loading,
+                queue: None,
+            },
+        }
+    }
+
+    fn phase_str(&self) -> &'static str {
+        match self.phase {
+            HttpProgressPhase::Queued => "queued",
+            HttpProgressPhase::Loading => "loading",
+        }
+    }
+
+    fn message(&self) -> String {
+        match (self.phase, self.queue) {
+            (HttpProgressPhase::Queued, Some(status)) => queued_message(status),
+            (HttpProgressPhase::Queued, None) => "Waiting for an open slot".to_string(),
+            (HttpProgressPhase::Loading, _) => "Preparing the model".to_string(),
+        }
+    }
+
+    /// The optional `x_lucid_status` object on NDJSON progress frames.
+    fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "phase": self.phase_str(),
+            "position": self.queue.map(|status| status.position),
+            "depth": self.queue.map(|status| status.depth),
+            "message": self.message(),
+        })
+    }
+
+    /// An SSE comment line for OpenAI streams: valid SSE that clients
+    /// ignore, keeping proxies and idle timers alive while queued.
+    fn sse_comment(&self) -> Frame<Bytes> {
+        let line = match self.queue {
+            Some(status) => format!(
+                ": lucid-status {} position={} depth={}\n\n",
+                self.phase_str(),
+                status.position,
+                status.depth
+            ),
+            None => format!(": lucid-status {}\n\n", self.phase_str()),
+        };
+        Frame::data(Bytes::from(line))
+    }
+}
+
+/// One empty-content NDJSON frame carrying `x_lucid_status`. `/api/chat`
+/// frames carry `message.content = ""`; `/api/generate` frames carry
+/// `response = ""`, so no client ever appends status text to a reply.
+fn ndjson_status_frame(model: &str, progress: &HttpProgress, chat: bool) -> Option<Frame<Bytes>> {
+    let mut value = serde_json::json!({
+        "model": model,
+        "created_at": rfc3339_now(),
+        "done": false,
+        "x_lucid_status": progress.status_json(),
+    });
+    if chat {
+        value["message"] = serde_json::json!({ "role": "assistant", "content": "" });
+    } else {
+        value["response"] = serde_json::json!("");
+    }
+    let mut bytes = serde_json::to_vec(&value).ok()?;
+    bytes.push(b'\n');
+    Some(Frame::data(Bytes::from(bytes)))
 }
 
 async fn unknown(req: axum::http::Request<Body>) -> impl IntoResponse {
@@ -1396,6 +1601,7 @@ async fn handle_control_telemetry(
             "timestamp_ms": timestamp_ms,
             "active_requests": active_requests,
             "recent_requests": recent_requests,
+            "queue": monitor.queue.as_ref().map(|queue| queue.stats()),
             "cluster": {
                 "cluster_enabled": node_cfg.cluster_enabled,
                 "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
@@ -2928,7 +3134,7 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
             .checked_add(message.content.chars().count())
             .ok_or("chat input is too large")?;
         if total_chars > MAX_HTTP_INPUT_CHARS {
-            return Err("chat input exceeds the 262144-character limit");
+            return Err("chat input exceeds the 1572864-character limit");
         }
     }
     Ok(())
@@ -3278,7 +3484,7 @@ fn validate_generate_request(request: &GenerateRequest) -> Result<(), &'static s
         .count()
         > MAX_HTTP_INPUT_CHARS
     {
-        return Err("generate input exceeds the 262144-character limit");
+        return Err("generate input exceeds the 1572864-character limit");
     }
     Ok(())
 }
@@ -3293,7 +3499,7 @@ fn validate_embedding_input(input: &[String]) -> Result<(), &'static str> {
             .checked_add(item.chars().count())
             .ok_or("embedding input is too large")?;
         if total_chars > MAX_HTTP_INPUT_CHARS {
-            return Err("embedding input exceeds the 262144-character limit");
+            return Err("embedding input exceeds the 1572864-character limit");
         }
     }
     Ok(())
@@ -3459,6 +3665,15 @@ async fn handle_generate(
             telemetry_guard.fail("refused");
             return refused_response(&reason);
         }
+        Err(e) if is_busy_dispatch_error(&e) => {
+            tracing::info!("no free model slot or queue position (/api/generate)");
+            telemetry_guard.fail("busy");
+            return busy_response(BUSY_RESPONSE);
+        }
+        Err(RouterError::RequestTooLarge { .. }) => {
+            telemetry_guard.fail("refused");
+            return invalid_request_response(REMOTE_INPUT_TOO_LARGE);
+        }
         Err(e) => {
             tracing::error!(error = %e, "router dispatch failed (/api/generate)");
             telemetry_guard.fail("dispatch_error");
@@ -3494,7 +3709,9 @@ async fn handle_generate(
                     completion_tokens = result.metrics.completion_tokens;
                     terminal.observe(result.completion, error);
                 }
-                JobEvent::Progress(_) => {}
+                JobEvent::Progress(progress) if next_output_seq == 0 => {
+                    telemetry_guard.observe_progress(&HttpProgress::from_event(&progress));
+                }
                 _ => {}
             }
         }
@@ -3585,7 +3802,18 @@ async fn handle_generate(
                     completion_tokens = result.metrics.completion_tokens;
                     terminal.observe(result.completion, error);
                 }
-                JobEvent::Progress(_) => {}
+                JobEvent::Progress(progress) => {
+                    // Queue position / preparation status, only until the
+                    // first token: empty-content frames keep clients and
+                    // proxies alive without touching the reply text.
+                    if next_output_seq == 0 {
+                        let progress = HttpProgress::from_event(&progress);
+                        telemetry_guard.observe_progress(&progress);
+                        if let Some(frame) = ndjson_status_frame(&model_for_body, &progress, false) {
+                            yield Ok(frame);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -3754,6 +3982,15 @@ async fn handle_chat(
             telemetry_guard.fail("refused");
             return refused_response(&reason);
         }
+        Err(e) if is_busy_dispatch_error(&e) => {
+            tracing::info!("no free model slot or queue position (/api/chat)");
+            telemetry_guard.fail("busy");
+            return busy_response(BUSY_RESPONSE);
+        }
+        Err(RouterError::RequestTooLarge { .. }) => {
+            telemetry_guard.fail("refused");
+            return invalid_request_response(REMOTE_INPUT_TOO_LARGE);
+        }
         Err(e) => {
             tracing::error!(error = %e, "router dispatch failed");
             telemetry_guard.fail("dispatch_error");
@@ -3794,7 +4031,9 @@ async fn handle_chat(
                     }
                     terminal.observe(result.completion, error);
                 }
-                JobEvent::Progress(_) => {}
+                JobEvent::Progress(progress) if next_output_seq == 0 => {
+                    telemetry_guard.observe_progress(&HttpProgress::from_event(&progress));
+                }
                 _ => {}
             }
         }
@@ -3914,7 +4153,18 @@ async fn handle_chat(
                     }
                     terminal.observe(result.completion, error);
                 }
-                JobEvent::Progress(_) => {}
+                JobEvent::Progress(progress) => {
+                    // Queue position / preparation status, only until the
+                    // first token: empty-content frames keep clients and
+                    // proxies alive without touching the reply text.
+                    if next_output_seq == 0 {
+                        let progress = HttpProgress::from_event(&progress);
+                        telemetry_guard.observe_progress(&progress);
+                        if let Some(frame) = ndjson_status_frame(&model_for_body, &progress, true) {
+                            yield Ok(frame);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -4149,6 +4399,13 @@ async fn run_embedding(
             Ok(t) => t,
             Err(RouterError::Refused { reason }) => {
                 return Err(Box::new(refused_response(&reason)))
+            }
+            Err(e) if is_busy_dispatch_error(&e) => {
+                tracing::info!("no free model slot or queue position (/api/embed)");
+                return Err(Box::new(busy_response(BUSY_RESPONSE)));
+            }
+            Err(RouterError::RequestTooLarge { .. }) => {
+                return Err(Box::new(invalid_request_response(REMOTE_INPUT_TOO_LARGE)));
             }
             Err(e) => {
                 tracing::error!(error = %e, "router dispatch failed (/api/embed)");
@@ -4806,6 +5063,9 @@ fn execution_failure_reason(
     terminal: &HttpTerminal,
     verification: ReceiptVerification,
 ) -> Option<String> {
+    if queue_wait_timed_out(terminal) {
+        return Some(QUEUE_WAIT_TIMEOUT_RESPONSE.to_string());
+    }
     if terminal.output_error.is_none() && terminal.error.is_some() {
         // SEC-10: worker/peer diagnostic text can quote prompts, tool
         // arguments or tool results; log a fixed reason code only.
@@ -4854,7 +5114,10 @@ fn execution_failure_response(
     verification: ReceiptVerification,
     route_explanation: Option<&str>,
 ) -> Response {
-    let status = if verification == ReceiptVerification::Local {
+    let busy = reason == QUEUE_WAIT_TIMEOUT_RESPONSE;
+    let status = if busy {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if verification == ReceiptVerification::Local {
         StatusCode::INTERNAL_SERVER_ERROR
     } else {
         StatusCode::BAD_GATEWAY
@@ -4868,6 +5131,12 @@ fn execution_failure_response(
         })),
     )
         .into_response();
+    if busy {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static(BUSY_RETRY_AFTER_SECS),
+        );
+    }
     apply_result_headers(&mut response, routed_via, verification, route_explanation);
     response
 }

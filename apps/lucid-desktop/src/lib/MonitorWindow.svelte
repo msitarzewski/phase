@@ -156,6 +156,7 @@
     if (!latestReq) return -1;
     switch (latestReq.phase) {
       case "routing":
+      case "queued":
         return 1;
       case "loading":
         return 2;
@@ -183,6 +184,17 @@
         latestReq.trust_label === "remote-receipt-verified" ||
         latestReq.trust_label === "remote-spot-checked"),
   );
+  // Slot-queue counters (absent on daemons without a queue).
+  let queue = $derived(telemetry?.queue ?? null);
+  let queuedWaiting = $derived(queue?.queued ?? 0);
+  let queuedReq = $derived(activeReq?.phase === "queued" ? activeReq : null);
+
+  function queuedLabel(req: TelemetryRequest): string {
+    const position = req.queue_position;
+    return typeof position === "number" && Number.isInteger(position) && position >= 1
+      ? `queued (#${position})`
+      : "queued";
+  }
 
   interface FlowNode {
     key: string;
@@ -482,11 +494,18 @@
           <text x="118" y="146" class="flow-node-mono">
             {truncateLabel(latestReq?.model ?? telemetry?.cluster.resident_models[0] ?? "No active model", 28)}
           </text>
-          <text x="118" y="160" class="flow-node-sub">
+          <text x="118" y="160" class="flow-node-sub" class:queued-fill={Boolean(queuedReq)}>
             {latestReq
-              ? `${latestReq.trust_label ?? routeBadge(latestReq.route, helperCount)} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
+              ? `${queuedReq ? queuedLabel(queuedReq) : (latestReq.trust_label ?? routeBadge(latestReq.route, helperCount))} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
               : `${helperCount + 1} GPU${helperCount > 0 ? "s" : ""} configured · loopback`}
           </text>
+          {#if queuedWaiting > 0}
+            <!-- Slot-queue badge straddling the hub's top-right corner -->
+            <rect x="252" y="100" width="60" height="15" rx="7.5" class="flow-queue-pill" />
+            <text x="282" y="111" text-anchor="middle" class="flow-queue-text">
+              {queuedWaiting} waiting
+            </text>
+          {/if}
         </g>
 
         <!-- Bottom Compute Nodes: Helpers + Local GPU -->
@@ -604,6 +623,16 @@
           <span class="kpi-label">Total</span>
           <span class="kpi-val mono">{formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}</span>
         </div>
+      </div>
+    {/if}
+
+    {#if queue}
+      <div
+        class="queue-line mono"
+        class:waiting={queue.queued > 0}
+        title={`Waiting queue holds up to ${queue.max_queue_depth}`}
+      >
+        Queue: {queue.queued} waiting · {queue.active_slots}/{queue.max_slots} slots
       </div>
     {/if}
   </section>
@@ -991,6 +1020,22 @@
     fill: #6ee7b7;
   }
 
+  .flow-node-sub.queued-fill {
+    fill: #fbbf24;
+  }
+
+  .flow-queue-pill {
+    fill: #2a2111;
+    stroke: rgba(245, 158, 11, 0.65);
+    stroke-width: 1;
+  }
+
+  .flow-queue-text {
+    fill: #fbbf24;
+    font-size: 8.5px;
+    font-weight: 700;
+  }
+
   .flow-node-sub {
     fill: #8b93a2;
     font-size: 9px;
@@ -1269,6 +1314,15 @@
   .kpi-val {
     font-size: 12px;
     font-weight: 600;
+  }
+
+  .queue-line {
+    font-size: 10.5px;
+    color: #8b93a2;
+  }
+
+  .queue-line.waiting {
+    color: #f59e0b;
   }
 
   .spark {

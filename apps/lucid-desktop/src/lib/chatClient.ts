@@ -20,6 +20,8 @@ interface ChatChunk {
   request_id: string;
   delta: string;
   evidence: ChatEvidence | null;
+  /** Derived natively from structured queue fields; never remote free text. */
+  status_message?: string | null;
 }
 
 interface ChatDone {

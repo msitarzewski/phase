@@ -106,6 +106,16 @@ fn bad_request(message: &str) -> Response {
     openai_error(StatusCode::BAD_REQUEST, message)
 }
 
+/// `503` + `Retry-After` in OpenAI's error shape.
+fn busy_openai_error(message: &str) -> Response {
+    let mut response = openai_error(StatusCode::SERVICE_UNAVAILABLE, message);
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(BUSY_RETRY_AFTER_SECS),
+    );
+    response
+}
+
 /// Translate an OpenAI message into the shared wire message shape.
 fn wire_message(message: OpenAiMessage) -> Result<WireMessage, String> {
     let role = match message.role.as_str() {
@@ -212,7 +222,7 @@ pub(super) fn job_from_request(
     for message in &messages {
         total_chars = total_chars.saturating_add(message.content.chars().count());
         if total_chars > MAX_HTTP_INPUT_CHARS {
-            return Err("chat input exceeds the 262144-character limit".to_string());
+            return Err("chat input exceeds the 1572864-character limit".to_string());
         }
     }
     let tool_request = chat_tool_request_from_wire(
@@ -382,6 +392,15 @@ pub(super) async fn handle_chat_completions(
                 &format!("router refused: {}", sanitize_for_log(&reason)),
             );
         }
+        Err(error) if is_busy_dispatch_error(&error) => {
+            tracing::info!("no free model slot or queue position (/v1/chat/completions)");
+            telemetry_guard.fail("busy");
+            return busy_openai_error(BUSY_RESPONSE);
+        }
+        Err(RouterError::RequestTooLarge { .. }) => {
+            telemetry_guard.fail("refused");
+            return bad_request(REMOTE_INPUT_TOO_LARGE);
+        }
         Err(error) => {
             tracing::error!(error = %error, "router dispatch failed");
             telemetry_guard.fail("dispatch_error");
@@ -426,6 +445,9 @@ pub(super) async fn handle_chat_completions(
                     }
                     terminal.observe(result.completion, error);
                 }
+                JobEvent::Progress(progress) if next_output_seq == 0 => {
+                    telemetry_guard.observe_progress(&HttpProgress::from_event(&progress));
+                }
                 _ => {}
             }
         }
@@ -439,6 +461,9 @@ pub(super) async fn handle_chat_completions(
         }
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
             telemetry_guard.fail("execution_error");
+            if reason == QUEUE_WAIT_TIMEOUT_RESPONSE {
+                return busy_openai_error(&reason);
+            }
             let status = if finished_receipt.verification == ReceiptVerification::Local {
                 StatusCode::INTERNAL_SERVER_ERROR
             } else {
@@ -568,6 +593,15 @@ pub(super) async fn handle_chat_completions(
                         turn.observe_final(&result);
                     }
                     terminal.observe(result.completion, error);
+                }
+                JobEvent::Progress(progress) => {
+                    // Queue/preparation status as SSE comments until the
+                    // first token: valid SSE that never alters the deltas.
+                    if next_output_seq == 0 {
+                        let progress = HttpProgress::from_event(&progress);
+                        telemetry_guard.observe_progress(&progress);
+                        yield Ok(progress.sse_comment());
+                    }
                 }
                 _ => {}
             }

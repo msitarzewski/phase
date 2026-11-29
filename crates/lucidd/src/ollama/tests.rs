@@ -1226,6 +1226,24 @@ async fn tool_test_app(
     make_worker: impl FnOnce(&NodeIdentity) -> Arc<dyn phase_protocol::DynWorker>,
     backend: &str,
 ) -> (Router, tempfile::TempDir) {
+    test_app_with(
+        |identity| Some(make_worker(identity)),
+        backend,
+        None,
+        |router| router,
+    )
+    .await
+}
+
+/// [`tool_test_app`] with an optional worker (`None` = consume-only), an
+/// optional foreign node that also advertises `TOOL_MODEL`, and a hook to
+/// configure the router (slot queue, open-peer access).
+async fn test_app_with(
+    make_worker: impl FnOnce(&NodeIdentity) -> Option<Arc<dyn phase_protocol::DynWorker>>,
+    backend: &str,
+    foreign_advertiser: Option<&NodeIdentity>,
+    configure: impl FnOnce(LucidRouter) -> LucidRouter,
+) -> (Router, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let identity = NodeIdentity::generate();
     let worker = make_worker(&identity);
@@ -1235,17 +1253,22 @@ async fn tool_test_app(
         identity.clone(),
         transport.clone(),
     ));
-    registry
-        .advertise_loaded(crate::registry::ModelCapabilities::now(
-            TOOL_MODEL,
-            crate::registry::ModelCid([42; 32]),
-            "Q4_K_M",
-            8192,
-            2,
-            backend,
-        ))
-        .await
-        .unwrap();
+    let caps = crate::registry::ModelCapabilities::now(
+        TOOL_MODEL,
+        crate::registry::ModelCid([42; 32]),
+        "Q4_K_M",
+        8192,
+        2,
+        backend,
+    );
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    if let Some(foreign) = foreign_advertiser {
+        let ad = crate::registry::SignedModelAdvertisement::sign(caps.clone(), foreign).unwrap();
+        transport
+            .put_record(caps.model_cid.dht_key(), ad.encode().unwrap())
+            .await
+            .unwrap();
+    }
     let discovery = Arc::new(
         phase_net::Discovery::new(phase_net::DiscoveryConfig {
             identity: Some(identity.clone()),
@@ -1267,13 +1290,13 @@ async fn tool_test_app(
     )
     .unwrap();
     let state = AppState {
-        router: Arc::new(LucidRouter::new(
-            Some(worker),
+        router: Arc::new(configure(LucidRouter::new(
+            worker,
             registry.clone(),
             policy.clone(),
             identity.clone(),
             discovery.clone(),
-        )),
+        ))),
         client_identity: identity,
         registry,
         model_dir: None,
@@ -2045,4 +2068,552 @@ async fn open_webui_requests_are_served_end_to_end_on_both_surfaces() {
     assert!(events
         .iter()
         .any(|event| event["choices"][0]["finish_reason"] == "tool_calls"));
+}
+
+// ---------------------------------------------------------------------------
+// Slot queue: streamed status, busy refusals, telemetry, input caps
+// ---------------------------------------------------------------------------
+
+use crate::router::queue::test_support::HeldWorker;
+use crate::router::queue::{SlotQueue, SlotQueueConfig};
+use std::time::Duration;
+
+async fn queued_test_app(
+    worker: &HeldWorker,
+    config: SlotQueueConfig,
+) -> (Router, tempfile::TempDir, Arc<SlotQueue>) {
+    let queue = SlotQueue::new(config, || 4);
+    let worker = worker.clone();
+    let configured = Arc::clone(&queue);
+    let (app, temp) = test_app_with(
+        move |_| Some(Arc::new(worker) as Arc<dyn phase_protocol::DynWorker>),
+        "llama.cpp",
+        None,
+        move |router| router.with_slot_queue(configured),
+    )
+    .await;
+    (app, temp, queue)
+}
+
+async fn get_with_bearer(app: &Router, path: &str, token: &str) -> CollectedResponse {
+    use tower::ServiceExt as _;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    CollectedResponse {
+        status,
+        headers,
+        body,
+        trailers: None,
+    }
+}
+
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn chat_body(stream: bool) -> serde_json::Value {
+    serde_json::json!({
+        "model": TOOL_MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+    })
+}
+
+/// Occupy the only slot with a non-streaming chat the worker holds.
+async fn occupy_slot(
+    app: &Router,
+    queue: &Arc<SlotQueue>,
+) -> tokio::task::JoinHandle<CollectedResponse> {
+    let app = app.clone();
+    let running = tokio::spawn(async move { post_json(&app, "/api/chat", chat_body(false)).await });
+    let queue = Arc::clone(queue);
+    wait_until("the slot to be taken", move || {
+        queue.stats().active_slots == 1
+    })
+    .await;
+    running
+}
+
+fn status_of(line: &serde_json::Value) -> Option<&serde_json::Value> {
+    line.get("x_lucid_status")
+}
+
+#[tokio::test]
+async fn queued_chat_streams_status_frames_before_the_reply_and_reports_telemetry() {
+    let worker = HeldWorker::new();
+    let (app, temp, queue) = queued_test_app(&worker, SlotQueueConfig::default()).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let running = occupy_slot(&app, &queue).await;
+
+    let waiting = {
+        let app = app.clone();
+        tokio::spawn(async move { post_json(&app, "/api/chat", chat_body(true)).await })
+    };
+    // While queued, telemetry shows the position and the aggregate queue,
+    // metadata only.
+    let telemetry = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let telemetry = get_with_bearer(&app, "/api/lucid/telemetry", &token).await;
+            assert_eq!(telemetry.status, StatusCode::OK);
+            let value = telemetry.json();
+            if value["active_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|request| request["phase"] == "queued")
+            {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("queued phase in telemetry");
+    assert_eq!(
+        telemetry["queue"],
+        serde_json::json!({"active_slots": 1, "max_slots": 1, "queued": 1, "max_queue_depth": 16})
+    );
+    let queued = telemetry["active_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["phase"] == "queued")
+        .unwrap();
+    assert_eq!(queued["queue_position"], 1);
+    assert_eq!(queued["queue_depth"], 1);
+    let serialized = telemetry.to_string();
+    assert!(!serialized.contains("hi\""), "no prompt text in telemetry");
+    assert!(!serialized.contains("peer_id"));
+
+    worker.release_one();
+    worker.release_one();
+    assert_eq!(running.await.unwrap().status, StatusCode::OK);
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    let lines = response.lines();
+    assert_eq!(
+        status_of(&lines[0]),
+        Some(&serde_json::json!({
+            "phase": "queued",
+            "position": 1,
+            "depth": 1,
+            "message": "Waiting for an open slot (position 1 of 1)",
+        }))
+    );
+    let first_text = lines
+        .iter()
+        .position(|line| line["message"]["content"] != "")
+        .expect("reply text");
+    for line in &lines[..first_text] {
+        // Status frames never carry reply text and never end the stream.
+        assert_eq!(
+            line["message"],
+            serde_json::json!({"role": "assistant", "content": ""})
+        );
+        assert_eq!(line["done"], false);
+        assert!(status_of(line).is_some());
+    }
+    assert!(lines[..first_text]
+        .iter()
+        .any(|line| status_of(line).unwrap()["phase"] == "loading"));
+    let reply: String = lines
+        .iter()
+        .filter_map(|line| line["message"]["content"].as_str())
+        .collect();
+    assert_eq!(reply, "ih");
+    assert!(lines[first_text..]
+        .iter()
+        .all(|line| status_of(line).is_none()));
+    let last = lines.last().unwrap();
+    assert_eq!(last["done"], true);
+    assert_eq!(last["done_reason"], "stop");
+
+    let telemetry = get_with_bearer(&app, "/api/lucid/telemetry", &token)
+        .await
+        .json();
+    assert_eq!(telemetry["queue"]["queued"], 0);
+    assert_eq!(telemetry["queue"]["active_slots"], 0);
+    assert!(telemetry["recent_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|request| request["queue_position"].is_null()));
+}
+
+#[tokio::test]
+async fn queued_generate_status_frames_carry_an_empty_response() {
+    let worker = HeldWorker::new();
+    let (app, _temp, queue) = queued_test_app(&worker, SlotQueueConfig::default()).await;
+    let running = occupy_slot(&app, &queue).await;
+    let waiting = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            post_json(
+                &app,
+                "/api/generate",
+                serde_json::json!({"model": TOOL_MODEL, "prompt": "hi", "stream": true}),
+            )
+            .await
+        })
+    };
+    wait_until("the generate request to queue", {
+        let queue = Arc::clone(&queue);
+        move || queue.stats().queued == 1
+    })
+    .await;
+    worker.release_one();
+    worker.release_one();
+    running.await.unwrap();
+    let lines = waiting.await.unwrap().lines();
+    assert_eq!(status_of(&lines[0]).unwrap()["phase"], "queued");
+    assert_eq!(lines[0]["response"], "");
+    assert!(lines[0].get("message").is_none());
+    let reply: String = lines
+        .iter()
+        .filter_map(|line| line["response"].as_str())
+        .collect();
+    assert_eq!(reply, "ih");
+}
+
+#[tokio::test]
+async fn queued_openai_stream_reports_status_as_sse_comments() {
+    let worker = HeldWorker::new();
+    let (app, _temp, queue) = queued_test_app(&worker, SlotQueueConfig::default()).await;
+    let running = occupy_slot(&app, &queue).await;
+    let waiting = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            post_json(
+                &app,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": TOOL_MODEL,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": true,
+                }),
+            )
+            .await
+        })
+    };
+    wait_until("the OpenAI request to queue", {
+        let queue = Arc::clone(&queue);
+        move || queue.stats().queued == 1
+    })
+    .await;
+    worker.release_one();
+    worker.release_one();
+    running.await.unwrap();
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    let body = std::str::from_utf8(&response.body).unwrap();
+    assert!(
+        body.contains(": lucid-status queued position=1 depth=1\n\n"),
+        "{body}"
+    );
+    assert!(body.contains(": lucid-status loading\n\n"), "{body}");
+    // Every non-comment event is still a well-formed data event.
+    let data: Vec<&str> = body
+        .split("\n\n")
+        .filter(|event| !event.is_empty() && !event.starts_with(':'))
+        .collect();
+    let mut content = String::new();
+    for event in &data {
+        let payload = event.strip_prefix("data: ").expect("data event");
+        if payload == "[DONE]" {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+        if let Some(text) = value["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(text);
+        }
+    }
+    assert_eq!(content, "ih");
+    assert_eq!(data.last(), Some(&"data: [DONE]"));
+}
+
+#[tokio::test]
+async fn a_full_queue_is_503_with_retry_after_on_every_surface() {
+    let worker = HeldWorker::new();
+    let (app, _temp, queue) = queued_test_app(
+        &worker,
+        SlotQueueConfig {
+            max_queue_depth: 0,
+            ..SlotQueueConfig::default()
+        },
+    )
+    .await;
+    let running = occupy_slot(&app, &queue).await;
+
+    let chat = post_json(&app, "/api/chat", chat_body(true)).await;
+    assert_eq!(chat.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(chat.headers.get(header::RETRY_AFTER).unwrap(), "5");
+    assert_eq!(std::str::from_utf8(&chat.body).unwrap(), BUSY_RESPONSE);
+    assert!(BUSY_RESPONSE.starts_with("router busy:"));
+
+    let generate = post_json(
+        &app,
+        "/api/generate",
+        serde_json::json!({"model": TOOL_MODEL, "prompt": "hi", "stream": false}),
+    )
+    .await;
+    assert_eq!(generate.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(generate.headers.get(header::RETRY_AFTER).unwrap(), "5");
+
+    let openai = post_json(
+        &app,
+        "/v1/chat/completions",
+        serde_json::json!({"model": TOOL_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(openai.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(openai.headers.get(header::RETRY_AFTER).unwrap(), "5");
+    assert_eq!(openai.json()["error"]["message"], BUSY_RESPONSE);
+    assert_eq!(worker.calls(), 1);
+
+    worker.release_one();
+    assert_eq!(running.await.unwrap().status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn giving_up_in_the_queue_is_a_busy_failure_not_a_server_error() {
+    let worker = HeldWorker::new();
+    let (app, _temp, queue) = queued_test_app(
+        &worker,
+        SlotQueueConfig {
+            max_queue_wait: Duration::from_millis(200),
+            ..SlotQueueConfig::default()
+        },
+    )
+    .await;
+    let running = occupy_slot(&app, &queue).await;
+
+    let blocking = post_json(&app, "/api/chat", chat_body(false)).await;
+    assert_eq!(blocking.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocking.headers.get(header::RETRY_AFTER).unwrap(), "5");
+    assert_eq!(blocking.json()["error"], QUEUE_WAIT_TIMEOUT_RESPONSE);
+
+    let streamed = post_json(&app, "/api/chat", chat_body(true)).await;
+    assert_eq!(streamed.status, StatusCode::OK);
+    let lines = streamed.lines();
+    assert_eq!(status_of(&lines[0]).unwrap()["phase"], "queued");
+    let last = lines.last().unwrap();
+    assert_eq!(last["done"], true);
+    assert_eq!(last["done_reason"], "error");
+    assert_eq!(last["error"], QUEUE_WAIT_TIMEOUT_RESPONSE);
+
+    let openai = post_json(
+        &app,
+        "/v1/chat/completions",
+        serde_json::json!({"model": TOOL_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(openai.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(openai.headers.get(header::RETRY_AFTER).unwrap(), "5");
+    assert_eq!(worker.calls(), 1);
+
+    worker.release_one();
+    assert_eq!(running.await.unwrap().status, StatusCode::OK);
+    assert_eq!(queue.stats().queued, 0);
+}
+
+#[test]
+fn queue_progress_is_rendered_only_from_strictly_parsed_fields() {
+    let queued = HttpProgress::from_event(&crate::router::queue::queued_progress(
+        crate::router::queue::QueueStatus {
+            position: 2,
+            depth: 5,
+        },
+    ));
+    assert_eq!(
+        queued.status_json(),
+        serde_json::json!({
+            "phase": "queued",
+            "position": 2,
+            "depth": 5,
+            "message": "Waiting for an open slot (position 2 of 5)",
+        })
+    );
+    // A peer's free text never reaches a client.
+    let hostile = HttpProgress::from_event(&phase_protocol::ProgressUpdate {
+        kind: "queued".to_string(),
+        fraction: None,
+        message: Some("visit https://example.invalid now".to_string()),
+    });
+    assert_eq!(
+        hostile.status_json(),
+        serde_json::json!({
+            "phase": "queued",
+            "position": null,
+            "depth": null,
+            "message": "Waiting for an open slot",
+        })
+    );
+    let loading = HttpProgress::from_event(&phase_protocol::ProgressUpdate {
+        kind: "model_load".to_string(),
+        fraction: Some(0.5),
+        message: Some("anything".to_string()),
+    });
+    assert_eq!(loading.status_json()["phase"], "loading");
+    assert_eq!(loading.status_json()["message"], "Preparing the model");
+}
+
+#[test]
+fn telemetry_tracks_queue_position_until_the_first_token() {
+    let tracker = Arc::new(TelemetryTracker::default());
+    let guard = tracker.begin("chat", "resolving");
+    guard.set_routed("m", Some("local"), Some("local"));
+    guard.observe_progress(&HttpProgress {
+        phase: HttpProgressPhase::Queued,
+        queue: Some(crate::router::queue::QueueStatus {
+            position: 3,
+            depth: 4,
+        }),
+    });
+    let (active, _) = tracker.snapshot();
+    assert_eq!(active[0].phase, "queued");
+    assert_eq!(active[0].queue_position, Some(3));
+    assert_eq!(active[0].queue_depth, Some(4));
+
+    guard.observe_progress(&HttpProgress {
+        phase: HttpProgressPhase::Loading,
+        queue: None,
+    });
+    let (active, _) = tracker.snapshot();
+    assert_eq!(active[0].phase, "loading");
+    assert_eq!(active[0].queue_position, None);
+
+    guard.record_token();
+    // A late queue report cannot move a streaming request back.
+    guard.observe_progress(&HttpProgress {
+        phase: HttpProgressPhase::Queued,
+        queue: None,
+    });
+    let (active, _) = tracker.snapshot();
+    assert_eq!(active[0].phase, "streaming");
+    guard.finish("stop", Some("local"), Some(1));
+    let (_, recent) = tracker.snapshot();
+    let value = serde_json::to_value(&recent[0]).unwrap();
+    assert!(value["queue_position"].is_null());
+    assert!(value["queue_depth"].is_null());
+}
+
+#[test]
+fn local_http_accepts_long_contexts_up_to_one_and_a_half_mib() {
+    assert_eq!(MAX_HTTP_INPUT_CHARS, 1536 * 1024);
+    assert_eq!(MAX_HTTP_BODY_BYTES, 4 * 1024 * 1024);
+    let at_cap: ChatRequest = serde_json::from_value(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_CHARS)}],
+    }))
+    .unwrap();
+    assert_eq!(validate_chat_request(&at_cap), Ok(()));
+    let over: ChatRequest = serde_json::from_value(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_CHARS + 1)}],
+    }))
+    .unwrap();
+    assert_eq!(
+        validate_chat_request(&over),
+        Err("chat input exceeds the 1572864-character limit")
+    );
+    let generate: GenerateRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "prompt": "x".repeat(MAX_HTTP_INPUT_CHARS + 1),
+    }))
+    .unwrap();
+    assert_eq!(
+        validate_generate_request(&generate),
+        Err("generate input exceeds the 1572864-character limit")
+    );
+    let openai: openai::OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_CHARS + 1)}],
+    }))
+    .unwrap();
+    assert_eq!(
+        openai::job_from_request(openai).err().as_deref(),
+        Some("chat input exceeds the 1572864-character limit")
+    );
+}
+
+#[tokio::test]
+async fn http_body_cap_admits_long_contexts_and_still_bounds_the_body() {
+    let (app, _temp) = test_app_with(|_| None, "llama.cpp", None, |router| router).await;
+    // ~1.4 MB of input passes the body limit and the input cap, reaching
+    // routing (which refuses: this node has no worker and no peers).
+    let long = serde_json::json!({
+        "model": "not-installed",
+        "messages": [{"role": "user", "content": "x".repeat(1_400_000)}],
+        "stream": false,
+    });
+    let response = post_json(&app, "/api/chat", long).await;
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(std::str::from_utf8(&response.body)
+        .unwrap()
+        .starts_with("router refused:"));
+    let too_big = serde_json::json!({
+        "model": "not-installed",
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_BODY_BYTES)}],
+    });
+    let response = post_json(&app, "/api/chat", too_big).await;
+    assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn long_input_for_a_network_peer_is_a_clean_400() {
+    let foreign = NodeIdentity::generate();
+    // Consume-only node: the model is only reachable through a peer.
+    let (app, _temp) = test_app_with(
+        |_| None,
+        "llama.cpp",
+        Some(&foreign),
+        |router| router.with_remote_access(None, true),
+    )
+    .await;
+    let content = "x".repeat(300 * 1024);
+    let chat = post_json(
+        &app,
+        "/api/chat",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "messages": [{"role": "user", "content": content}],
+            "stream": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        chat.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        chat.body.len()
+    );
+    assert_eq!(chat.json()["error"], REMOTE_INPUT_TOO_LARGE);
+
+    let openai = post_json(
+        &app,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "messages": [{"role": "user", "content": content}],
+        }),
+    )
+    .await;
+    assert_eq!(openai.status, StatusCode::BAD_REQUEST);
+    assert_eq!(openai.json()["error"]["message"], REMOTE_INPUT_TOO_LARGE);
 }
