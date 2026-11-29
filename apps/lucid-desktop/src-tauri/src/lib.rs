@@ -747,6 +747,10 @@ async fn remove_model_folder(
     build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
 }
 
+fn settings_response_requires_restart(response: &serde_json::Value) -> bool {
+    response.get("restart_required").and_then(|v| v.as_bool()) == Some(true)
+}
+
 #[tauri::command]
 async fn update_settings(
     window: tauri::WebviewWindow,
@@ -769,19 +773,23 @@ async fn update_settings(
     let payload = settings.daemon_payload().map_err(|e| e.to_string())?;
     let _update = ctrl.settings_update.lock().await;
 
-    if let Some(payload) = payload {
-        ctrl.api_post(
-            &app,
-            "/api/lucid/settings",
-            payload,
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    }
+    let daemon_restart = if let Some(payload) = payload {
+        let response = ctrl
+            .api_post(
+                &app,
+                "/api/lucid/settings",
+                payload,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        settings_response_requires_restart(&response)
+    } else {
+        false
+    };
 
     let mut next = ctrl.prefs.lock().await.clone();
-    let restart = context_size.is_some_and(|size| size != next.llama_ctx_size)
+    let prefs_restart = context_size.is_some_and(|size| size != next.llama_ctx_size)
         || settings
             .llama_kv_cache_q8
             .is_some_and(|q8| q8 != next.llama_kv_cache_q8);
@@ -796,7 +804,7 @@ async fn update_settings(
         next.chat_app_url = url;
     }
 
-    let ov = if restart {
+    let ov = if prefs_restart {
         let app = &app;
         let ctrl = ctrl.inner().as_ref();
         ctrl.restart_with_prefs(next, move || async move {
@@ -808,6 +816,9 @@ async fn update_settings(
         if update_chat_url {
             save_prefs(&ctrl.state_dir, &next).map_err(|e| e.to_string())?;
             *ctrl.prefs.lock().await = next;
+        }
+        if daemon_restart {
+            ctrl.stop_daemon().await;
         }
         build_overview(&app, &ctrl).await
     }
@@ -928,7 +939,7 @@ async fn rebalance_cluster(
         &app,
         "/api/lucid/cluster/rebalance",
         serde_json::json!({}),
-        Duration::from_secs(15),
+        Duration::from_secs(30),
     )
     .await
     .map_err(|e| e.to_string())
@@ -2220,6 +2231,24 @@ mod tests {
         assert!(parse(json!({"cluster_helper_budget_bytes": 0}))
             .daemon_payload()
             .is_err());
+    }
+
+    #[test]
+    fn settings_response_requires_restart_only_for_boolean_true() {
+        use serde_json::json;
+
+        assert!(settings_response_requires_restart(
+            &json!({"restart_required": true})
+        ));
+        for response in [
+            json!({}),
+            json!({"restart_required": false}),
+            json!({"restart_required": null}),
+            json!({"restart_required": "true"}),
+            json!({"restart_required": 1}),
+        ] {
+            assert!(!settings_response_requires_restart(&response));
+        }
     }
 
     #[tokio::test]

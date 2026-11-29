@@ -133,7 +133,7 @@ export interface ClusterNodeInfo {
 export interface ClusterQuorumHelper {
   label: string;
   slices: number;
-  backend: string;
+  backend: string | null;
   status: "online" | "stale" | "refused" | "update_required" | string;
 }
 
@@ -315,5 +315,5 @@ export const lucidApi = {
   openChat: (modelId: string) => invoke<void>("open_chat", { modelId }),
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),
   getClusterStatus: () => invoke<ClusterStatusResponse>("get_cluster_status"),
-  rebalanceCluster: () => invoke<ClusterStatusResponse>("rebalance_cluster"),
+  rebalanceCluster: () => invoke<ClusterStatus>("rebalance_cluster"),
 };

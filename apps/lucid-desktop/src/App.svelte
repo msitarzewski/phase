@@ -574,13 +574,8 @@
       busy = true;
       clusterError = null;
       const next = !enabled;
-      const hasSavedHelpers = (clusterStatus?.cluster_rpc_peers?.length ?? 0) > 0;
       await lucidApi.updateSettings({ cluster_enabled: next });
-      if (hasSavedHelpers) {
-        overview = await lucidApi.restartDaemon();
-      } else {
-        await refresh();
-      }
+      await refresh();
       if (showClusterModal) await loadClusterStatus();
       showToast(next ? "Trusted-Circle cluster enabled" : "Trusted-Circle cluster disabled");
     } catch {
@@ -686,7 +681,7 @@
         cluster_rpc_peers: peers,
         cluster_tensor_split: split,
       });
-      overview = await lucidApi.restartDaemon();
+      await refresh();
       if (showClusterModal) await loadClusterStatus();
       showToast(
         peers.length > 0
@@ -1343,7 +1338,7 @@
                           class:warn={helper.status === "stale" || helper.status === "update_required"}
                           class:danger={helper.status === "refused"}
                         >
-                          {helper.label} · {formatSliceCount(helper.slices)} · {helper.backend.toUpperCase()}{helperStatusTag(helper.status)}
+                          {helper.label} · {formatSliceCount(helper.slices)}{helper.backend == null ? "" : ` · ${helper.backend.toUpperCase()}`}{helperStatusTag(helper.status)}
                         </span>
                       {/each}
                     </div>
