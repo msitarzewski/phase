@@ -44,6 +44,10 @@ pub(super) struct OpenAiChatRequest {
     #[serde(default)]
     seed: Option<serde_json::Value>,
     #[serde(default)]
+    presence_penalty: Option<serde_json::Value>,
+    #[serde(default)]
+    frequency_penalty: Option<serde_json::Value>,
+    #[serde(default)]
     stop: Option<serde_json::Value>,
     #[serde(default)]
     tools: Option<serde_json::Value>,
@@ -144,6 +148,7 @@ fn wire_message(message: OpenAiMessage) -> Result<WireMessage, String> {
         tool_call_id: message.tool_call_id,
         tool_name: None,
         name: message.name,
+        thinking: None,
     })
 }
 
@@ -167,6 +172,8 @@ fn ollama_options(request: &OpenAiChatRequest) -> Result<Option<serde_json::Valu
     put("min_p", &request.min_p);
     put("repeat_penalty", &request.repeat_penalty);
     put("seed", &request.seed);
+    put("presence_penalty", &request.presence_penalty);
+    put("frequency_penalty", &request.frequency_penalty);
     match &request.stop {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::String(stop)) => {
@@ -180,14 +187,11 @@ fn ollama_options(request: &OpenAiChatRequest) -> Result<Option<serde_json::Valu
 }
 
 /// Parse and bound an OpenAI chat request into an unrouted inference spec.
-fn job_from_request(
+pub(super) fn job_from_request(
     request: OpenAiChatRequest,
 ) -> Result<(String, InferenceJobSpec, bool), String> {
     if request.n.is_some_and(|n| n != 1) {
         return Err("only n=1 is supported".to_string());
-    }
-    if request.parallel_tool_calls == Some(false) {
-        return Err("parallel_tool_calls=false is not supported".to_string());
     }
     let (sampling, max_tokens) = parse_ollama_options(ollama_options(&request)?.as_ref())?;
     let include_usage = request
@@ -227,6 +231,12 @@ fn job_from_request(
         sampling,
         max_tokens: Some(max_tokens),
         stream,
+        // `false` is signed into the job so every executor (and the
+        // requester's own check) limits the turn to one call. `true` is the
+        // default and needs no field; without tools the switch is moot.
+        parallel_tool_calls: (request.parallel_tool_calls == Some(false)
+            && !tool_request.tools.is_empty())
+        .then_some(false),
         tools: tool_request.tools,
         tool_choice: tool_request.tool_choice,
     };
@@ -344,6 +354,13 @@ pub(super) async fn handle_chat_completions(
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "manifest signing failed");
         }
     };
+    let mut tool_turn = match tool_turn_for(&manifest, &state.client_identity) {
+        Ok(turn) => turn,
+        Err(error) => {
+            tracing::error!(%error, "manifest hashing failed (/v1/chat/completions)");
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "manifest hashing failed");
+        }
+    };
 
     let ((handle, mut job_stream, receipt_verification), spot_check) = match state
         .router
@@ -386,11 +403,10 @@ pub(super) async fn handle_chat_completions(
         let mut next_output_seq = 0u64;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
-        let mut tool_calls = uses_tools.then(Vec::new);
         while let Some(event) = job_stream.next().await {
             match event {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
-                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_calls) {
+                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_turn) {
                         Ok(Some(text)) => {
                             telemetry_guard.record_token();
                             content.push_str(text);
@@ -405,6 +421,9 @@ pub(super) async fn handle_chat_completions(
                 JobEvent::Final { result, error } => {
                     prompt_tokens = result.metrics.prompt_tokens;
                     completion_tokens = result.metrics.completion_tokens;
+                    if let Some(turn) = tool_turn.as_mut() {
+                        turn.observe_final(&result);
+                    }
                     terminal.observe(result.completion, error);
                 }
                 _ => {}
@@ -413,6 +432,11 @@ pub(super) async fn handle_chat_completions(
         terminal.require_tool_calls_only_for_tool_requests(uses_tools);
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
+        if let Some(turn) = tool_turn.as_ref() {
+            if let Err(reason) = turn.verify(&terminal, &finished_receipt) {
+                terminal.observe_output_error(reason);
+            }
+        }
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
             telemetry_guard.fail("execution_error");
             let status = if finished_receipt.verification == ReceiptVerification::Local {
@@ -430,7 +454,10 @@ pub(super) async fn handle_chat_completions(
             return response;
         }
 
-        let calls = tool_calls.unwrap_or_default();
+        let calls = tool_turn
+            .as_ref()
+            .map(|turn| turn.calls().to_vec())
+            .unwrap_or_default();
         let mut message = serde_json::json!({
             "role": "assistant",
             "content": if content.is_empty() && !calls.is_empty() {
@@ -514,11 +541,10 @@ pub(super) async fn handle_chat_completions(
         let mut next_output_seq = 0u64;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
-        let mut tool_calls = uses_tools.then(Vec::new);
         while let Some(event) = job_stream.next().await {
             match event {
                 JobEvent::Output(output) if terminal.output_error.is_none() => {
-                    match validated_chat_chunk(&output, &mut next_output_seq, &mut tool_calls) {
+                    match validated_chat_chunk(&output, &mut next_output_seq, &mut tool_turn) {
                         Ok(Some(text)) => {
                             telemetry_guard.record_token();
                             if let Some(frame) = sse_event(&chunk(
@@ -538,6 +564,9 @@ pub(super) async fn handle_chat_completions(
                 JobEvent::Final { result, error } => {
                     prompt_tokens = result.metrics.prompt_tokens;
                     completion_tokens = result.metrics.completion_tokens;
+                    if let Some(turn) = tool_turn.as_mut() {
+                        turn.observe_final(&result);
+                    }
                     terminal.observe(result.completion, error);
                 }
                 _ => {}
@@ -546,6 +575,11 @@ pub(super) async fn handle_chat_completions(
         terminal.require_tool_calls_only_for_tool_requests(uses_tools);
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
+        if let Some(turn) = tool_turn.as_ref() {
+            if let Err(reason) = turn.verify(&terminal, &finished_receipt) {
+                terminal.observe_output_error(reason);
+            }
+        }
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
             telemetry_guard.finish(terminal.done_reason(), None, Some(completion_tokens));
             let mut error = serde_json::json!({
@@ -562,7 +596,7 @@ pub(super) async fn handle_chat_completions(
         }
 
         // Tool calls are released only after the receipt verified.
-        if let Some(calls) = tool_calls.as_deref().filter(|calls| !calls.is_empty()) {
+        if let Some(calls) = tool_turn.as_ref().map(ToolTurn::calls).filter(|calls| !calls.is_empty()) {
             if let Some(frame) = sse_event(&chunk(
                 serde_json::json!({"tool_calls": openai_tool_calls_json(calls, true)}),
                 serde_json::Value::Null,

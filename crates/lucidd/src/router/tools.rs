@@ -11,7 +11,12 @@
 //! tool names, descriptions, schemas, arguments or tool outputs, so they are
 //! safe to log and to return to remote peers (SEC-10).
 
-use phase_protocol::{ChatRole, InferenceJobSpec, ToolCall, ToolChoice, ToolDefinition};
+use std::collections::HashSet;
+
+use phase_protocol::{
+    ChatRole, Completion, InferenceJobSpec, OutputChunk, ToolCall, ToolChoice, ToolDefinition,
+    OUTPUT_CHUNK_KIND_TOOL_CALL,
+};
 
 pub(crate) const MAX_TOOLS_PER_REQUEST: usize = 64;
 pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
@@ -69,6 +74,9 @@ pub(crate) fn validate_tool_request(spec: &InferenceJobSpec) -> Result<usize, St
 
     let mut combined = validate_tool_definitions(&spec.tools)?;
     validate_tool_choice(spec.tool_choice.as_ref(), &spec.tools)?;
+    if spec.parallel_tool_calls.is_some() && spec.tools.is_empty() {
+        return Err("parallel_tool_calls needs at least one declared tool".to_string());
+    }
 
     for message in &spec.messages {
         combined = add_bytes(combined, message.content.len())?;
@@ -93,6 +101,145 @@ pub(crate) fn validate_tool_request(spec: &InferenceJobSpec) -> Result<usize, St
         }
     }
     Ok(combined)
+}
+
+/// The tool-use contract a request signed, applied to the calls an executor
+/// produced. Enforced by the worker before it signs, by the router before it
+/// records a remote success, and by the HTTP edge before it releases calls.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolCallPolicy {
+    declared: HashSet<String>,
+    choice: Option<ToolChoice>,
+    parallel: bool,
+}
+
+impl ToolCallPolicy {
+    pub(crate) fn for_spec(spec: &InferenceJobSpec) -> Self {
+        Self {
+            declared: spec
+                .tools
+                .iter()
+                .map(|tool| tool.function.name.clone())
+                .collect(),
+            choice: spec.tool_choice.clone(),
+            parallel: spec.parallel_tool_calls.unwrap_or(true),
+        }
+    }
+
+    /// Most calls one turn may carry.
+    pub(crate) fn max_calls(&self) -> usize {
+        if self.parallel {
+            MAX_TOOL_CALLS_PER_TURN
+        } else {
+            1
+        }
+    }
+
+    /// Check that a signed terminal and the emitted calls are consistent with
+    /// the request:
+    ///
+    /// - `ToolCalls` needs at least one call, unique non-empty ids, only
+    ///   declared function names, the forced function (if any), at most one
+    ///   call when parallel calls are off, and is forbidden by
+    ///   `tool_choice: "none"`.
+    /// - Any other terminal must carry no tool calls.
+    /// - A plain `Stop` is not an answer to `"required"` or a forced function.
+    pub(crate) fn check_outcome(
+        &self,
+        completion: &Completion,
+        calls: &[ToolCall],
+    ) -> Result<(), String> {
+        if !matches!(completion, Completion::ToolCalls) {
+            if !calls.is_empty() {
+                return Err("tool calls are only valid with a tool_calls terminal".to_string());
+            }
+            if matches!(completion, Completion::Stop)
+                && matches!(
+                    self.choice,
+                    Some(ToolChoice::Required) | Some(ToolChoice::Function { .. })
+                )
+            {
+                return Err("tool_choice requires a tool call but the model stopped".to_string());
+            }
+            return Ok(());
+        }
+        if calls.is_empty() {
+            return Err("a tool_calls terminal must carry at least one tool call".to_string());
+        }
+        if matches!(self.choice, Some(ToolChoice::None)) {
+            return Err("tool_choice \"none\" forbids tool calls".to_string());
+        }
+        if calls.len() > self.max_calls() {
+            return Err(format!(
+                "turn carries more than the {} tool call(s) the request allows",
+                self.max_calls()
+            ));
+        }
+        let mut ids = HashSet::with_capacity(calls.len());
+        for call in calls {
+            validate_tool_call(call)?;
+            if call.id.is_empty() {
+                return Err("emitted tool calls must carry an id".to_string());
+            }
+            if !ids.insert(call.id.as_str()) {
+                return Err("tool call ids must be unique within a turn".to_string());
+            }
+            if !self.declared.contains(&call.function.name) {
+                return Err("tool call names a function the request did not declare".to_string());
+            }
+            if let Some(ToolChoice::Function { name }) = &self.choice {
+                if call.function.name != *name {
+                    return Err("tool call does not match the forced function".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Collects the `"tool_call"` chunks of one output stream in order, with the
+/// per-turn count and aggregate-argument bounds, and rejects text after a
+/// call (workers emit calls last).
+#[derive(Debug, Default)]
+pub(crate) struct ToolCallCollector {
+    calls: Vec<ToolCall>,
+    argument_bytes: usize,
+}
+
+impl ToolCallCollector {
+    /// Observe one committed chunk. Returns the decoded call for
+    /// `"tool_call"` chunks and `None` for anything else.
+    pub(crate) fn observe(&mut self, chunk: &OutputChunk) -> Result<Option<&ToolCall>, String> {
+        if chunk.kind != OUTPUT_CHUNK_KIND_TOOL_CALL {
+            if !self.calls.is_empty() {
+                return Err("worker emitted output after a tool call".to_string());
+            }
+            return Ok(None);
+        }
+        if self.calls.len() >= MAX_TOOL_CALLS_PER_TURN {
+            return Err("worker emitted too many tool calls".to_string());
+        }
+        let call: ToolCall = serde_json::from_slice(&chunk.data)
+            .map_err(|_| "worker emitted a malformed tool call chunk".to_string())?;
+        validate_tool_call(&call).map_err(|_| "worker emitted an invalid tool call".to_string())?;
+        if call.id.is_empty() {
+            return Err("worker emitted a tool call without an id".to_string());
+        }
+        self.argument_bytes = self
+            .argument_bytes
+            .saturating_add(call.function.arguments_json.len());
+        if self.argument_bytes > MAX_TOTAL_TOOL_CALL_ARGS_BYTES {
+            return Err(format!(
+                "worker tool call arguments exceed {MAX_TOTAL_TOOL_CALL_ARGS_BYTES} bytes per turn"
+            ));
+        }
+        self.calls.push(call);
+        Ok(self.calls.last())
+    }
+
+    pub(crate) fn calls(&self) -> &[ToolCall] {
+        &self.calls
+    }
 }
 
 /// Validate one completed tool call a worker is about to emit (or an edge
@@ -302,6 +449,20 @@ pub(crate) mod test_support {
     };
     use phase_receipt::ReceiptBuilder;
 
+    /// How [`ScriptedToolWorker`] delivers its receipt.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ScriptedReceipt {
+        /// Signed by the worker identity over exactly the streamed result.
+        Honest,
+        /// No receipt is delivered.
+        Missing,
+        /// Signed over the streamed result, but by an unrelated key.
+        ForeignSigner,
+        /// Signed by the worker identity over a result whose commitment does
+        /// not match the streamed chunks.
+        Tampered,
+    }
+
     /// A worker that streams fixed text tokens, then fixed tool calls, then a
     /// signed terminal — exactly the chunk order `worker_llama` produces.
     #[derive(Clone)]
@@ -310,6 +471,7 @@ pub(crate) mod test_support {
         pub text: Vec<String>,
         pub calls: Vec<ToolCall>,
         pub completion: Completion,
+        pub receipt: ScriptedReceipt,
     }
 
     impl ScriptedToolWorker {
@@ -322,6 +484,7 @@ pub(crate) mod test_support {
                     call("call_b", "get_time", r#"{"tz":"America/Chicago"}"#),
                 ],
                 completion: Completion::ToolCalls,
+                receipt: ScriptedReceipt::Honest,
             }
         }
     }
@@ -387,10 +550,22 @@ pub(crate) mod test_support {
                         ..JobMetrics::default()
                     },
                 };
-                let receipt = ReceiptBuilder::new(result.clone(), manifest_hash)
-                    .sign_with(&script.identity)
-                    .unwrap();
-                producer.deliver_receipt(receipt);
+                let (signed, signer) = match script.receipt {
+                    ScriptedReceipt::Honest => (Some(result.clone()), script.identity.clone()),
+                    ScriptedReceipt::Missing => (None, script.identity.clone()),
+                    ScriptedReceipt::ForeignSigner => (Some(result.clone()), NodeIdentity::generate()),
+                    ScriptedReceipt::Tampered => {
+                        let mut tampered = result.clone();
+                        tampered.output_commitment[0] ^= 0xff;
+                        (Some(tampered), script.identity.clone())
+                    }
+                };
+                if let Some(signed) = signed {
+                    let receipt = ReceiptBuilder::new(signed, manifest_hash)
+                        .sign_with(&signer)
+                        .unwrap();
+                    producer.deliver_receipt(receipt);
+                }
                 yield JobEvent::Final { result, error: None };
             });
             Ok((handle, stream))
@@ -476,6 +651,7 @@ mod tests {
             stream: true,
             tools,
             tool_choice: None,
+            parallel_tool_calls: None,
         }
     }
 
@@ -648,6 +824,156 @@ mod tests {
         assert!(validate_tool_request(&request).is_err());
         request.messages[0].content = "x".repeat(MAX_COMBINED_INPUT_BYTES - 1024);
         assert!(validate_tool_request(&request).is_ok());
+    }
+
+    #[test]
+    fn parallel_switch_needs_declared_tools() {
+        let mut serial = spec(vec![tool("a")]);
+        serial.parallel_tool_calls = Some(false);
+        assert!(validate_tool_request(&serial).is_ok());
+        serial.tools.clear();
+        assert!(serial.uses_tools());
+        assert!(validate_tool_request(&serial).is_err());
+    }
+
+    #[test]
+    fn policy_checks_terminals_against_the_signed_contract() {
+        let policy = |edit: fn(&mut InferenceJobSpec)| {
+            let mut request = spec(vec![tool("a"), tool("b")]);
+            edit(&mut request);
+            ToolCallPolicy::for_spec(&request)
+        };
+        let auto = policy(|_| {});
+        let a = call("c1", "a", "{}");
+        let b = call("c2", "b", "{}");
+        assert!(auto
+            .check_outcome(&Completion::ToolCalls, &[a.clone(), b.clone()])
+            .is_ok());
+        assert!(auto.check_outcome(&Completion::ToolCalls, &[]).is_err());
+        assert!(auto
+            .check_outcome(&Completion::ToolCalls, &[call("c1", "zzz", "{}")])
+            .is_err());
+        assert!(auto
+            .check_outcome(&Completion::ToolCalls, &[a.clone(), call("c1", "b", "{}")])
+            .is_err());
+        assert!(auto
+            .check_outcome(&Completion::ToolCalls, &[call("", "a", "{}")])
+            .is_err());
+        for terminal in [
+            Completion::Stop,
+            Completion::Length,
+            Completion::Cancelled,
+            Completion::Error,
+        ] {
+            assert!(
+                auto.check_outcome(&terminal, std::slice::from_ref(&a))
+                    .is_err(),
+                "{terminal:?}"
+            );
+            assert!(auto.check_outcome(&terminal, &[]).is_ok(), "{terminal:?}");
+        }
+
+        let none = policy(|request| request.tool_choice = Some(ToolChoice::None));
+        assert!(none
+            .check_outcome(&Completion::ToolCalls, std::slice::from_ref(&a))
+            .is_err());
+        assert!(none.check_outcome(&Completion::Stop, &[]).is_ok());
+
+        let required = policy(|request| request.tool_choice = Some(ToolChoice::Required));
+        assert!(required.check_outcome(&Completion::Stop, &[]).is_err());
+        assert!(required.check_outcome(&Completion::Length, &[]).is_ok());
+        assert!(required
+            .check_outcome(&Completion::ToolCalls, std::slice::from_ref(&b))
+            .is_ok());
+
+        let forced =
+            policy(|request| request.tool_choice = Some(ToolChoice::Function { name: "b".into() }));
+        assert!(forced
+            .check_outcome(&Completion::ToolCalls, std::slice::from_ref(&a))
+            .is_err());
+        assert!(forced
+            .check_outcome(&Completion::ToolCalls, std::slice::from_ref(&b))
+            .is_ok());
+        assert!(forced.check_outcome(&Completion::Stop, &[]).is_err());
+
+        let serial = policy(|request| request.parallel_tool_calls = Some(false));
+        assert_eq!(serial.max_calls(), 1);
+        assert!(serial
+            .check_outcome(&Completion::ToolCalls, &[a.clone(), b])
+            .is_err());
+        assert!(serial.check_outcome(&Completion::ToolCalls, &[a]).is_ok());
+    }
+
+    #[test]
+    fn collector_bounds_calls_and_rejects_trailing_output() {
+        let chunk = |seq: u64, kind: &str, data: Vec<u8>| OutputChunk {
+            kind: kind.to_string(),
+            data: data.into(),
+            seq,
+        };
+        let encoded = |call: &ToolCall| serde_json::to_vec(call).unwrap();
+        let mut collector = ToolCallCollector::default();
+        assert!(collector
+            .observe(&chunk(0, "token", b"hi".to_vec()))
+            .unwrap()
+            .is_none());
+        assert!(collector
+            .observe(&chunk(
+                1,
+                OUTPUT_CHUNK_KIND_TOOL_CALL,
+                encoded(&call("c1", "a", "{}"))
+            ))
+            .unwrap()
+            .is_some());
+        assert!(collector
+            .observe(&chunk(2, "token", b"late".to_vec()))
+            .is_err());
+        assert_eq!(collector.calls().len(), 1);
+
+        for bad in [
+            b"not json".to_vec(),
+            encoded(&call("", "a", "{}")),
+            encoded(&call("c", "a", "[]")),
+        ] {
+            let mut collector = ToolCallCollector::default();
+            assert!(collector
+                .observe(&chunk(0, OUTPUT_CHUNK_KIND_TOOL_CALL, bad))
+                .is_err());
+        }
+
+        let mut collector = ToolCallCollector::default();
+        for index in 0..MAX_TOOL_CALLS_PER_TURN {
+            collector
+                .observe(&chunk(
+                    index as u64,
+                    OUTPUT_CHUNK_KIND_TOOL_CALL,
+                    encoded(&call(&format!("c{index}"), "a", "{}")),
+                ))
+                .unwrap();
+        }
+        assert!(collector
+            .observe(&chunk(
+                99,
+                OUTPUT_CHUNK_KIND_TOOL_CALL,
+                encoded(&call("cx", "a", "{}"))
+            ))
+            .is_err());
+
+        let near_cap = format!(r#"{{"k":"{}"}}"#, "v".repeat(MAX_TOOL_CALL_ARGS_BYTES - 16));
+        let mut collector = ToolCallCollector::default();
+        let results: Vec<_> = (0..5)
+            .map(|index| {
+                collector
+                    .observe(&chunk(
+                        index,
+                        OUTPUT_CHUNK_KIND_TOOL_CALL,
+                        encoded(&call(&format!("c{index}"), "a", &near_cap)),
+                    ))
+                    .map(|_| ())
+            })
+            .collect();
+        assert!(results[..4].iter().all(Result::is_ok));
+        assert!(results[4].is_err());
     }
 
     #[test]

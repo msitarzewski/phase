@@ -37,7 +37,7 @@ async fn exercise_raw_chat_sse(body: &'static [u8]) -> (Vec<JobEvent>, SignedRec
     exercise_raw_sse_with(
         body,
         CHAT_COMPLETIONS_ENDPOINT,
-        ChatCompletionsDecoder::new(&[0x61; 32]),
+        ChatCompletionsDecoder::new(&[0x61; 32], weather_policy()),
     )
     .await
 }
@@ -120,6 +120,7 @@ fn inference_with_sampling(entries: &[(&str, &str)], max_tokens: Option<u32>) ->
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     }
 }
 
@@ -754,6 +755,7 @@ fn render_prompt_empty_messages_uses_prompt() {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     };
     assert_eq!(
         build_completion_request(&spec).unwrap().body["prompt"],
@@ -790,6 +792,7 @@ fn chat_request_waits_for_loaded_model_template() {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     };
     let request = build_completion_request(&spec).unwrap();
     assert_eq!(request.body["prompt"], "");
@@ -1513,6 +1516,12 @@ async fn execute_rejects_invalid_tool_requests_before_model_load() {
     );
 }
 
+/// The tool contract of [`tool_spec`]: `get_weather` and `get_time`,
+/// `tool_choice` unset (auto), parallel calls allowed.
+fn weather_policy() -> ToolCallPolicy {
+    ToolCallPolicy::for_spec(&tool_spec())
+}
+
 fn decode_all(decoder: &mut ChatCompletionsDecoder, frames: &[&str]) -> Vec<DecodedFrame> {
     frames
         .iter()
@@ -1522,7 +1531,7 @@ fn decode_all(decoder: &mut ChatCompletionsDecoder, frames: &[&str]) -> Vec<Deco
 
 #[test]
 fn chat_decoder_reassembles_parallel_tool_calls_in_index_order() {
-    let mut decoder = ChatCompletionsDecoder::new(&[0xab; 32]);
+    let mut decoder = ChatCompletionsDecoder::new(&[0xab; 32], weather_policy());
     let decoded = decode_all(
         &mut decoder,
         &[
@@ -1568,7 +1577,7 @@ fn chat_decoder_reassembles_parallel_tool_calls_in_index_order() {
 #[test]
 fn chat_decoder_maps_finish_reasons_and_rejects_unknown_ones() {
     let finish = |reason: &str| {
-        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32], weather_policy());
         decoder
             .decode(
                 format!(
@@ -1582,16 +1591,208 @@ fn chat_decoder_maps_finish_reasons_and_rejects_unknown_ones() {
     };
     assert_eq!(finish("stop").unwrap().completion, Completion::Stop);
     assert_eq!(finish("length").unwrap().completion, Completion::Length);
-    let tool_calls = finish("tool_calls").unwrap();
-    assert_eq!(tool_calls.completion, Completion::ToolCalls);
-    assert!(tool_calls.trailing_chunks.is_empty());
+    // A tool_calls terminal with no call is inconsistent: fail closed.
+    assert!(finish("tool_calls").is_err());
     assert!(finish("content_filter").is_err());
+}
+
+/// Drive a decoder through `frames` (each a full `data:` payload) and finish.
+fn finish_frames(policy: ToolCallPolicy, frames: &[String]) -> Result<FinishedStream, String> {
+    let mut decoder = ChatCompletionsDecoder::new(&[7; 32], policy);
+    for frame in frames {
+        decoder
+            .decode(frame.as_bytes())
+            .map_err(|error| error.message)?;
+    }
+    decoder.decode(b"[DONE]").map_err(|error| error.message)?;
+    decoder.finish()
+}
+
+fn call_frame(index: usize, id: &str, name: &str, arguments: &str) -> String {
+    serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+        "index": index, "id": id, "type": "function",
+        "function": {"name": name, "arguments": arguments}
+    }]}}]})
+    .to_string()
+}
+
+fn finish_frame(reason: &str) -> String {
+    serde_json::json!({"choices": [{"delta": {}, "finish_reason": reason}]}).to_string()
+}
+
+#[test]
+fn chat_decoder_signed_terminal_must_agree_with_emitted_calls() {
+    let weather = call_frame(0, "c0", "get_weather", "{}");
+    // Length can truncate a call mid-arguments: no buffered call is committed.
+    let length =
+        finish_frames(weather_policy(), &[weather.clone(), finish_frame("length")]).unwrap();
+    assert_eq!(length.completion, Completion::Length);
+    assert!(length.trailing_chunks.is_empty());
+    // Calls with a plain stop are inconsistent.
+    assert!(finish_frames(weather_policy(), &[weather.clone(), finish_frame("stop")]).is_err());
+    // The consistent case commits the call.
+    let ok = finish_frames(weather_policy(), &[weather, finish_frame("tool_calls")]).unwrap();
+    assert_eq!(ok.completion, Completion::ToolCalls);
+    assert_eq!(ok.trailing_chunks.len(), 1);
+}
+
+#[test]
+fn chat_decoder_enforces_the_signed_tool_contract() {
+    let policy_for = |edit: fn(&mut InferenceJobSpec)| {
+        let mut spec = tool_spec();
+        edit(&mut spec);
+        ToolCallPolicy::for_spec(&spec)
+    };
+    let tool_calls = finish_frame("tool_calls");
+    let weather = call_frame(0, "c0", "get_weather", "{}");
+    let time = call_frame(1, "c1", "get_time", "{}");
+
+    // Undeclared function name.
+    let rogue = call_frame(0, "c0", "delete_everything", "{}");
+    let error = finish_frames(weather_policy(), &[rogue, tool_calls.clone()]).unwrap_err();
+    assert!(error.contains("did not declare"), "{error}");
+    // Duplicate ids within the turn.
+    let dup = call_frame(1, "c0", "get_time", "{}");
+    let error = finish_frames(
+        weather_policy(),
+        &[weather.clone(), dup, tool_calls.clone()],
+    )
+    .unwrap_err();
+    assert!(error.contains("unique"), "{error}");
+    // tool_choice "none" forbids calls.
+    let none = policy_for(|spec| spec.tool_choice = Some(ToolChoice::None));
+    assert!(finish_frames(none.clone(), &[weather.clone(), tool_calls.clone()]).is_err());
+    assert_eq!(
+        finish_frames(none, &[finish_frame("stop")])
+            .unwrap()
+            .completion,
+        Completion::Stop,
+        "a text answer is fine under tool_choice none"
+    );
+    // A forced function must be the one called, and a call is required.
+    let forced = policy_for(|spec| {
+        spec.tool_choice = Some(ToolChoice::Function {
+            name: "get_time".into(),
+        })
+    });
+    assert!(finish_frames(forced.clone(), &[weather.clone(), tool_calls.clone()]).is_err());
+    assert!(finish_frames(forced.clone(), &[finish_frame("stop")]).is_err());
+    assert!(finish_frames(forced, &[time.clone(), tool_calls.clone()]).is_ok());
+    // parallel_tool_calls=false allows a single call.
+    let serial = policy_for(|spec| spec.parallel_tool_calls = Some(false));
+    assert!(finish_frames(
+        serial.clone(),
+        &[weather.clone(), time.clone(), tool_calls.clone()]
+    )
+    .is_err());
+    assert!(finish_frames(serial, &[weather.clone(), tool_calls.clone()]).is_ok());
+    // Auto: text-only stop stays valid; parallel calls are allowed.
+    assert_eq!(
+        finish_frames(weather_policy(), &[finish_frame("stop")])
+            .unwrap()
+            .completion,
+        Completion::Stop
+    );
+    assert_eq!(
+        finish_frames(weather_policy(), &[weather, time, tool_calls])
+            .unwrap()
+            .trailing_chunks
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn chat_decoder_accepts_llama_cpp_progressive_name_prefixes() {
+    // llama.cpp b12651 re-sends the full name parsed so far on each delta.
+    let grow = |name: &str| {
+        serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "function": {"name": name}
+        }]}}]})
+        .to_string()
+    };
+    let finished = finish_frames(
+        weather_policy(),
+        &[
+            grow("get"),
+            grow("get_"),
+            grow("get_weather"),
+            grow("get_weather"),
+            call_frame(0, "c0", "get_weather", "{}"),
+            finish_frame("tool_calls"),
+        ],
+    )
+    .unwrap();
+    let call: ToolCall = serde_json::from_slice(&finished.trailing_chunks[0].1).unwrap();
+    assert_eq!(call.function.name, "get_weather");
+
+    // Divergence (not a prefix extension) is a protocol violation.
+    let mut decoder = ChatCompletionsDecoder::new(&[7; 32], weather_policy());
+    decoder.decode(grow("get_w").as_bytes()).unwrap();
+    let error = decoder.decode(grow("get_time").as_bytes()).unwrap_err();
+    assert!(error.poisons_backend);
+    // A prefix that never completes to a declared name fails at finish.
+    assert!(finish_frames(weather_policy(), &[grow("get"), finish_frame("tool_calls")]).is_err());
+}
+
+#[test]
+fn chat_completions_request_forwards_the_signed_parallel_switch() {
+    let mut spec = tool_spec();
+    assert_eq!(
+        build_chat_completions_request(&spec).unwrap().body["parallel_tool_calls"],
+        true
+    );
+    spec.parallel_tool_calls = Some(false);
+    assert_eq!(
+        build_chat_completions_request(&spec).unwrap().body["parallel_tool_calls"],
+        false
+    );
+}
+
+#[test]
+fn presence_and_frequency_penalties_are_bounded_sampling_keys() {
+    for key in ["presence_penalty", "frequency_penalty"] {
+        for value in ["-2.0", "0", "1.5", "2"] {
+            let spec = inference_with_sampling(&[(key, value)], Some(8));
+            let body = build_completion_request(&spec).expect(value).body;
+            assert!(body.get(key).is_some(), "{key}={value}");
+        }
+        for value in ["-2.01", "2.5", "\"x\""] {
+            let spec = inference_with_sampling(&[(key, value)], Some(8));
+            assert!(build_completion_request(&spec).is_err(), "{key}={value}");
+        }
+    }
+}
+
+#[test]
+fn windows_llama_server_env_keeps_winsock_prerequisites() {
+    let env = |root: Option<&str>| {
+        windows_child_env(
+            root.map(Into::into),
+            Some(r"C:\Users\a\AppData\Local\Temp".into()),
+            None,
+        )
+        .into_iter()
+        .map(|(key, value)| (key, value.to_string_lossy().into_owned()))
+        .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let explicit = env(Some(r"D:\Win\"));
+    assert_eq!(explicit["SystemRoot"], r"D:\Win");
+    assert_eq!(explicit["WINDIR"], r"D:\Win");
+    assert_eq!(explicit["PATH"], r"D:\Win\System32;D:\Win");
+    assert_eq!(explicit["TEMP"], r"C:\Users\a\AppData\Local\Temp");
+    assert!(!explicit.contains_key("TMP"));
+    for fallback in [None, Some("relative\\path")] {
+        let env = env(fallback);
+        assert_eq!(env["SystemRoot"], r"C:\Windows");
+        assert_eq!(env["PATH"], r"C:\Windows\System32;C:\Windows");
+    }
 }
 
 #[test]
 fn chat_decoder_fails_closed_on_protocol_violations() {
     let protocol = |frames: &[&str]| {
-        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32], weather_policy());
         for frame in &frames[..frames.len() - 1] {
             decoder.decode(frame.as_bytes()).unwrap();
         }
@@ -1624,7 +1825,7 @@ fn chat_decoder_fails_closed_on_protocol_violations() {
         r#"{"choices":[]}"#,
     ]);
 
-    let decoder = ChatCompletionsDecoder::new(&[1; 32]);
+    let decoder = ChatCompletionsDecoder::new(&[1; 32], weather_policy());
     assert!(decoder.validate_eof(b"").is_err(), "EOF before [DONE]");
     assert!(decoder.finish().is_err());
 }
@@ -1636,7 +1837,7 @@ fn chat_decoder_enforces_tool_call_output_bounds_without_poisoning() {
         MAX_TOOL_NAME_BYTES,
     };
     let bound = |frame: String| {
-        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32], weather_policy());
         let error = decoder.decode(frame.as_bytes()).expect_err(&frame);
         assert!(!error.poisons_backend, "{error:?}");
     };
@@ -1657,7 +1858,7 @@ fn chat_decoder_enforces_tool_call_output_bounds_without_poisoning() {
     ));
 
     // Per-turn argument total: five near-cap calls exceed 128 KiB.
-    let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+    let mut decoder = ChatCompletionsDecoder::new(&[1; 32], weather_policy());
     let near_cap = "a".repeat(MAX_TOOL_CALL_ARGS_BYTES - 8);
     let results: Vec<_> = (0..5)
         .map(|index| {
@@ -1681,7 +1882,7 @@ fn chat_decoder_rejects_invalid_buffered_tool_calls_at_finish() {
         ("{}", ""),                        // no function name
         ("{}", "bad name"),                // invalid name charset
     ] {
-        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32], weather_policy());
         decoder
             .decode(
                 format!(
@@ -1854,7 +2055,7 @@ async fn cancellation_while_tool_calls_buffer_emits_no_partial_call() {
         producer,
         NodeIdentity::generate(),
         Duration::from_secs(5),
-        ChatCompletionsDecoder::new(&manifest_hash),
+        ChatCompletionsDecoder::new(&manifest_hash, weather_policy()),
     ));
     let first = stream.next().await.expect("first text chunk");
     assert!(matches!(&first, JobEvent::Output(chunk) if chunk.kind == "token"));

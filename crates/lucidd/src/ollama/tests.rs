@@ -420,6 +420,7 @@ fn stream_terminal_carries_final_verification_or_error() {
     let verified_receipt = FinishedReceipt {
         verification: ReceiptVerification::Verified,
         commitment: Some([7u8; 32]),
+        receipt: None,
     };
     let mut successful = serde_json::json!({ "done": true, "done_reason": "stop" });
     annotate_stream_terminal(&mut successful, &successful_terminal, &verified_receipt);
@@ -430,6 +431,7 @@ fn stream_terminal_carries_final_verification_or_error() {
     let failed_receipt = FinishedReceipt {
         verification: ReceiptVerification::Failed,
         commitment: None,
+        receipt: None,
     };
     let mut failed = serde_json::json!({ "done": true, "done_reason": "stop" });
     annotate_stream_terminal(&mut failed, &successful_terminal, &failed_receipt);
@@ -454,6 +456,7 @@ async fn remote_trust_label_requires_a_matching_and_completed_spot_check() {
     let receipt = FinishedReceipt {
         verification: ReceiptVerification::Verified,
         commitment: Some([7; 32]),
+        receipt: None,
     };
     let initial = inference_stream_response(
         futures::stream::empty(),
@@ -506,6 +509,7 @@ async fn remote_trust_label_requires_a_matching_and_completed_spot_check() {
     let local_sharded = FinishedReceipt {
         verification: ReceiptVerification::Local,
         commitment: Some([9; 32]),
+        receipt: None,
     };
     assert_eq!(
         completed_trust_label(Some("trusted-circle-sharded"), &local_sharded, None).await,
@@ -518,6 +522,7 @@ async fn remote_trust_label_requires_a_matching_and_completed_spot_check() {
     let invalid = FinishedReceipt {
         verification: ReceiptVerification::Failed,
         commitment: None,
+        receipt: None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tx.send(RedundantCheckResult::Agreement {
@@ -998,6 +1003,7 @@ fn chat_tool_translation_accepts_ollama_and_openai_shapes() {
         stream: true,
         tools: request.tools,
         tool_choice: request.tool_choice,
+        parallel_tool_calls: None,
     };
     assert!(spec.uses_tools());
     assert!(crate::router::tools::validate_tool_request(&spec).is_ok());
@@ -1027,6 +1033,7 @@ fn chat_tool_translation_treats_null_and_empty_tools_as_plain_chat() {
             stream: true,
             tools: request.tools,
             tool_choice: None,
+            parallel_tool_calls: None,
         };
         assert!(!spec.uses_tools());
     }
@@ -1083,36 +1090,102 @@ fn chat_chunks_accept_tool_calls_only_for_tool_requests_and_after_text() {
             serde_json::to_vec(&call).unwrap(),
         )
     };
+    let turn = || {
+        Some(ToolTurn::new(
+            &tool_turn_spec(),
+            [9; 32],
+            &NodeIdentity::generate(),
+        ))
+    };
 
     let mut seq = 0;
-    let mut calls = Some(Vec::new());
+    let mut tool_turn = turn();
     assert_eq!(
-        validated_chat_chunk(&output_chunk(0, "token", "hi"), &mut seq, &mut calls),
+        validated_chat_chunk(&output_chunk(0, "token", "hi"), &mut seq, &mut tool_turn),
         Ok(Some("hi"))
     );
     assert_eq!(
-        validated_chat_chunk(&call_chunk(1), &mut seq, &mut calls),
+        validated_chat_chunk(&call_chunk(1), &mut seq, &mut tool_turn),
         Ok(None)
     );
-    assert_eq!(calls.as_deref(), Some(&[call.clone()][..]));
-    assert!(validated_chat_chunk(&output_chunk(2, "token", "late"), &mut seq, &mut calls).is_err());
+    assert_eq!(tool_turn.as_ref().unwrap().calls(), &[call.clone()][..]);
+    assert!(
+        validated_chat_chunk(&output_chunk(2, "token", "late"), &mut seq, &mut tool_turn).is_err()
+    );
 
     let mut seq = 0;
     assert!(validated_chat_chunk(&call_chunk(0), &mut seq, &mut None).is_err());
-    assert!(validated_chat_chunk(&call_chunk(1), &mut 0, &mut Some(Vec::new())).is_err());
+    assert!(validated_chat_chunk(&call_chunk(1), &mut 0, &mut turn()).is_err());
     for data in [
         b"not json".to_vec(),
         serde_json::to_vec(&crate::router::tools::test_support::call("", "a", "{}")).unwrap(),
         serde_json::to_vec(&crate::router::tools::test_support::call("c", "a", "[1]")).unwrap(),
     ] {
         let chunk = output_chunk(0, OUTPUT_CHUNK_KIND_TOOL_CALL, data);
-        assert!(validated_chat_chunk(&chunk, &mut 0, &mut Some(Vec::new())).is_err());
+        assert!(validated_chat_chunk(&chunk, &mut 0, &mut turn()).is_err());
     }
-    let mut full = Some(vec![
-        call.clone();
-        crate::router::tools::MAX_TOOL_CALLS_PER_TURN
-    ]);
-    assert!(validated_chat_chunk(&call_chunk(0), &mut 0, &mut full).is_err());
+
+    // Per-turn count cap.
+    let mut tool_turn = turn();
+    let mut seq = 0;
+    for index in 0..crate::router::tools::MAX_TOOL_CALLS_PER_TURN {
+        let call =
+            crate::router::tools::test_support::call(&format!("c{index}"), "get_weather", "{}");
+        let chunk = output_chunk(
+            seq,
+            OUTPUT_CHUNK_KIND_TOOL_CALL,
+            serde_json::to_vec(&call).unwrap(),
+        );
+        validated_chat_chunk(&chunk, &mut seq, &mut tool_turn).unwrap();
+    }
+    assert!(validated_chat_chunk(&call_chunk(seq), &mut seq, &mut tool_turn).is_err());
+
+    // Aggregate argument cap (128 KiB per turn), even though each call is
+    // within its own 32 KiB bound.
+    let near_cap = format!(
+        r#"{{"k":"{}"}}"#,
+        "v".repeat(crate::router::tools::MAX_TOOL_CALL_ARGS_BYTES - 16)
+    );
+    let mut tool_turn = turn();
+    let mut seq = 0;
+    let results: Vec<_> = (0..5)
+        .map(|index| {
+            let call = crate::router::tools::test_support::call(
+                &format!("c{index}"),
+                "get_weather",
+                &near_cap,
+            );
+            let chunk = output_chunk(
+                seq,
+                OUTPUT_CHUNK_KIND_TOOL_CALL,
+                serde_json::to_vec(&call).unwrap(),
+            );
+            validated_chat_chunk(&chunk, &mut seq, &mut tool_turn).map(|_| ())
+        })
+        .collect();
+    assert!(results[..4].iter().all(Result::is_ok));
+    assert!(results[4]
+        .as_ref()
+        .is_err_and(|error| error.contains("per turn")));
+}
+
+/// A tool-calling spec declaring `get_weather` and `get_time`.
+fn tool_turn_spec() -> InferenceJobSpec {
+    let messages = wire_messages(serde_json::json!([{"role": "user", "content": "weather?"}]));
+    let request =
+        chat_tool_request_from_wire(&messages, Some(&weather_tools_json()), None).unwrap();
+    InferenceJobSpec {
+        model_cid: "ab".repeat(32),
+        messages: request.messages,
+        prompt: None,
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: Some(16),
+        stream: true,
+        tools: request.tools,
+        tool_choice: None,
+        parallel_tool_calls: None,
+    }
 }
 
 #[test]
@@ -1147,12 +1220,15 @@ fn tool_calls_terminal_maps_to_stop_done_reason_and_needs_a_tool_request() {
 
 const TOOL_MODEL: &str = "toolmodel";
 
+/// An in-process app whose local worker is built by `make_worker` from this
+/// node's identity (as `main.rs` does), so local receipts are verifiable.
 async fn tool_test_app(
-    worker: Arc<dyn phase_protocol::DynWorker>,
+    make_worker: impl FnOnce(&NodeIdentity) -> Arc<dyn phase_protocol::DynWorker>,
     backend: &str,
 ) -> (Router, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let identity = NodeIdentity::generate();
+    let worker = make_worker(&identity);
     let transport: Arc<dyn crate::registry::DhtTransport> =
         Arc::new(crate::router::tools::test_support::MemoryDht::default());
     let registry = Arc::new(crate::registry::ModelRegistry::new(
@@ -1219,10 +1295,8 @@ async fn tool_test_app(
     (router(state, false), temp)
 }
 
-fn scripted_tool_worker() -> Arc<dyn phase_protocol::DynWorker> {
-    Arc::new(
-        crate::router::tools::test_support::ScriptedToolWorker::weather(NodeIdentity::generate()),
-    )
+fn scripted_tool_worker(identity: &NodeIdentity) -> Arc<dyn phase_protocol::DynWorker> {
+    Arc::new(crate::router::tools::test_support::ScriptedToolWorker::weather(identity.clone()))
 }
 
 struct CollectedResponse {
@@ -1307,7 +1381,7 @@ fn weather_tools_json() -> serde_json::Value {
 
 #[tokio::test]
 async fn ollama_chat_returns_tool_calls_with_object_arguments_non_streaming() {
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     let response = post_json(
         &app,
         "/api/chat",
@@ -1340,7 +1414,7 @@ async fn ollama_chat_returns_tool_calls_with_object_arguments_non_streaming() {
 
 #[tokio::test]
 async fn ollama_chat_streams_text_then_verified_tool_calls_then_done() {
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     let response = post_json(
         &app,
         "/api/chat",
@@ -1379,7 +1453,7 @@ async fn ollama_chat_streams_text_then_verified_tool_calls_then_done() {
 
 #[tokio::test]
 async fn openai_chat_completions_returns_string_arguments_and_tool_calls_finish() {
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     let response = post_json(
         &app,
         "/v1/chat/completions",
@@ -1411,7 +1485,7 @@ async fn openai_chat_completions_returns_string_arguments_and_tool_calls_finish(
 
 #[tokio::test]
 async fn openai_chat_completions_streams_sse_with_tool_call_deltas_and_done() {
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     let response = post_json(
         &app,
         "/v1/chat/completions",
@@ -1466,7 +1540,7 @@ async fn openai_chat_completions_streams_sse_with_tool_call_deltas_and_done() {
 #[tokio::test]
 async fn openai_models_lists_the_tags_catalog() {
     use tower::ServiceExt as _;
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     let response = app
         .oneshot(
             Request::builder()
@@ -1493,7 +1567,7 @@ async fn openai_models_lists_the_tags_catalog() {
 
 #[tokio::test]
 async fn tool_requests_fail_with_clean_400s() {
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     let too_many: Vec<_> = (0..=crate::router::tools::MAX_TOOLS_PER_REQUEST)
         .map(|i| serde_json::json!({"type": "function", "function": {"name": format!("t{i}")}}))
         .collect();
@@ -1538,7 +1612,7 @@ async fn tool_requests_fail_with_clean_400s() {
 #[tokio::test]
 async fn tool_requests_to_non_llama_backends_are_clean_400s() {
     // Router-level: the only executor advertises a non-tool backend.
-    let (app, _temp) = tool_test_app(Arc::new(crate::echo::EchoWorker::new()), "echo").await;
+    let (app, _temp) = tool_test_app(|_| Arc::new(crate::echo::EchoWorker::new()), "echo").await;
     for path in ["/api/chat", "/v1/chat/completions"] {
         let response = post_json(
             &app,
@@ -1561,7 +1635,8 @@ async fn tool_requests_to_non_llama_backends_are_clean_400s() {
 
     // Worker-level: the advertisement claims llama.cpp but the worker
     // refuses with `BadManifest` — still a client error, not a 500.
-    let (app, _temp) = tool_test_app(Arc::new(crate::echo::EchoWorker::new()), "llama.cpp").await;
+    let (app, _temp) =
+        tool_test_app(|_| Arc::new(crate::echo::EchoWorker::new()), "llama.cpp").await;
     for path in ["/api/chat", "/v1/chat/completions"] {
         let response = post_json(
             &app,
@@ -1584,7 +1659,7 @@ async fn tool_requests_to_non_llama_backends_are_clean_400s() {
 
 #[tokio::test]
 async fn tool_call_output_for_a_plain_chat_request_fails_closed() {
-    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
     for (path, body) in [
         (
             "/api/chat",
@@ -1602,4 +1677,372 @@ async fn tool_call_output_for_a_plain_chat_request_fails_closed() {
             "{path}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling: release only verified, contract-compliant calls
+// ---------------------------------------------------------------------------
+
+fn scripted_with(
+    edit: impl FnOnce(&mut crate::router::tools::test_support::ScriptedToolWorker) + 'static,
+) -> impl FnOnce(&NodeIdentity) -> Arc<dyn phase_protocol::DynWorker> {
+    move |identity| {
+        let mut script =
+            crate::router::tools::test_support::ScriptedToolWorker::weather(identity.clone());
+        edit(&mut script);
+        Arc::new(script)
+    }
+}
+
+fn tool_chat_body(path: &str, stream: bool) -> serde_json::Value {
+    serde_json::json!({
+        "model": TOOL_MODEL,
+        "stream": stream,
+        "messages": [{"role": "user", "content": if path.starts_with("/v1") { "weather? (openai)" } else { "weather?" }}],
+        "tools": weather_tools_json(),
+    })
+}
+
+/// No tool call is visible anywhere in a (failed) response body.
+fn assert_no_released_tool_calls(response: &CollectedResponse) {
+    let text = String::from_utf8_lossy(&response.body);
+    assert!(!text.contains("\"tool_calls\":"), "{text}");
+    assert!(!text.contains("get_weather"), "{text}");
+}
+
+#[tokio::test]
+async fn local_tool_calls_require_a_verified_local_receipt() {
+    use crate::router::tools::test_support::ScriptedReceipt;
+    for (mode, expected) in [
+        (ScriptedReceipt::Missing, "no signed receipt"),
+        (ScriptedReceipt::ForeignSigner, "not signed by this node"),
+        (
+            ScriptedReceipt::Tampered,
+            "does not match the terminal result",
+        ),
+    ] {
+        for path in ["/api/chat", "/v1/chat/completions"] {
+            for stream in [false, true] {
+                let (app, _temp) = tool_test_app(
+                    scripted_with(move |script| script.receipt = mode),
+                    "llama.cpp",
+                )
+                .await;
+                let response = post_json(&app, path, tool_chat_body(path, stream)).await;
+                let text = String::from_utf8_lossy(&response.body).into_owned();
+                if stream {
+                    // Text may already have streamed; the tool calls must not.
+                    assert_eq!(response.status, StatusCode::OK, "{mode:?} {path}");
+                    assert!(
+                        !text.contains("\"tool_calls\":["),
+                        "{mode:?} {path}: {text}"
+                    );
+                    assert!(text.contains(expected), "{mode:?} {path}: {text}");
+                } else {
+                    assert_eq!(
+                        response.status,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "{mode:?} {path}: {text}"
+                    );
+                    assert!(text.contains(expected), "{mode:?} {path}: {text}");
+                    assert_no_released_tool_calls(&response);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_calls_violating_the_request_contract_are_never_released() {
+    use crate::router::tools::test_support::call;
+    type ScriptEdit = Box<dyn FnOnce(&mut crate::router::tools::test_support::ScriptedToolWorker)>;
+    let cases: Vec<(&str, ScriptEdit, serde_json::Value)> = vec![
+        (
+            "did not declare",
+            Box::new(|script| script.calls = vec![call("c1", "delete_everything", "{}")]),
+            serde_json::json!({}),
+        ),
+        (
+            "at least one tool call",
+            Box::new(|script| script.calls.clear()),
+            serde_json::json!({}),
+        ),
+        (
+            "unique",
+            Box::new(|script| {
+                script.calls = vec![
+                    call("c1", "get_weather", "{}"),
+                    call("c1", "get_time", "{}"),
+                ]
+            }),
+            serde_json::json!({}),
+        ),
+        (
+            "forbids tool calls",
+            Box::new(|_| {}),
+            serde_json::json!({"tool_choice": "none"}),
+        ),
+        (
+            "forced function",
+            Box::new(|_| {}),
+            serde_json::json!({"tool_choice": {"type": "function", "function": {"name": "get_time"}}}),
+        ),
+        (
+            "only valid with a tool_calls terminal",
+            Box::new(|script| script.completion = Completion::Stop),
+            serde_json::json!({}),
+        ),
+    ];
+    for (expected, edit, extra) in cases {
+        let (app, _temp) = tool_test_app(scripted_with(edit), "llama.cpp").await;
+        for path in ["/api/chat", "/v1/chat/completions"] {
+            let mut body = tool_chat_body(path, false);
+            for (key, value) in extra.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            let response = post_json(&app, path, body).await;
+            let text = String::from_utf8_lossy(&response.body).into_owned();
+            assert_eq!(
+                response.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}: {text}"
+            );
+            assert!(text.contains(expected), "{expected} {path}: {text}");
+            assert_no_released_tool_calls(&response);
+        }
+    }
+}
+
+#[tokio::test]
+async fn openai_parallel_tool_calls_false_is_signed_and_enforced() {
+    // Two calls under parallel_tool_calls=false violate the signed contract.
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
+    let mut body = tool_chat_body("/v1/chat/completions", false);
+    body["parallel_tool_calls"] = serde_json::json!(false);
+    let response = post_json(&app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(String::from_utf8_lossy(&response.body).contains("the request allows"));
+
+    // One call is fine.
+    let (app, _temp) = tool_test_app(
+        scripted_with(|script| script.calls.truncate(1)),
+        "llama.cpp",
+    )
+    .await;
+    let response = post_json(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
+    assert_eq!(
+        response.json()["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The switch is signed into the job only when tools are declared.
+    let parse = |value: serde_json::Value| {
+        let request: openai::OpenAiChatRequest = serde_json::from_value(value).unwrap();
+        openai::job_from_request(request).map(|(_, job, _)| job)
+    };
+    let job = parse(serde_json::json!({
+        "model": "m", "messages": [{"role": "user", "content": "hi"}],
+        "tools": weather_tools_json(), "parallel_tool_calls": false,
+    }))
+    .unwrap();
+    assert_eq!(job.parallel_tool_calls, Some(false));
+    let job = parse(serde_json::json!({
+        "model": "m", "messages": [{"role": "user", "content": "hi"}],
+        "parallel_tool_calls": false,
+    }))
+    .unwrap();
+    assert_eq!(job.parallel_tool_calls, None);
+    assert!(!job.uses_tools());
+}
+
+// ---------------------------------------------------------------------------
+// Open WebUI v0.12.3 request shapes
+// ---------------------------------------------------------------------------
+//
+// Reconstructed from the Open WebUI v0.12.3 source (not live captures):
+// `utils/payload.py` (`apply_model_params_to_body_ollama`: `think` forwarded
+// verbatim at the root; temperature/presence_penalty/frequency_penalty/
+// num_predict moved under `options`; `convert_messages_openai_to_ollama`:
+// tool calls as `{index, id, function: {name, arguments: <object>}}` with
+// `content: ""`), `routers/ollama.py` (`ChatMessage` passes `thinking` and
+// `tool_call_id` through) and `utils/misc.py` (`convert_output_to_messages`:
+// OpenAI assistant turns `{content: "", tool_calls: [{id, type, function:
+// {name, arguments: <string>}}]}` and tool turns `{role, tool_call_id,
+// content}` without `name`).
+
+fn open_webui_ollama_chat(think: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "model": TOOL_MODEL,
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "What's the weather and time in Austin?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "thinking": "The user wants weather; call the tool.",
+                "tool_calls": [
+                    {"index": 0, "id": "call_0123456789abcdef01234567", "function": {
+                        "name": "get_weather", "arguments": {"city": "Austin"}
+                    }},
+                    {"index": 1, "id": null, "function": {
+                        "name": "get_time", "arguments": {}
+                    }}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_0123456789abcdef01234567", "content": "{\"temp_f\": 71}"},
+            {"role": "user", "content": "And tomorrow?"}
+        ],
+        "stream": true,
+        "options": {
+            "temperature": 0.8,
+            "top_p": 0.9,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.25,
+            "num_predict": 256,
+            "seed": 42,
+            "stop": ["</answer>"]
+        },
+        "tools": weather_tools_json(),
+        "think": think,
+    })
+}
+
+fn open_webui_openai_chat() -> serde_json::Value {
+    serde_json::json!({
+        "model": TOOL_MODEL,
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "What's the weather in Austin?"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_0123456789abcdef01234567", "type": "function", "function": {
+                    "name": "get_weather", "arguments": "{\"city\": \"Austin\"}"
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "call_0123456789abcdef01234567", "content": "{\"temp_f\": 71}"},
+            {"role": "user", "content": "And the time?"}
+        ],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "tools": weather_tools_json(),
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 512,
+        "presence_penalty": 0.3,
+        "frequency_penalty": 0.1,
+        "seed": 7,
+        "stop": ["</answer>"]
+    })
+}
+
+#[test]
+fn open_webui_ollama_shape_parses_and_signs_without_losing_tool_history() {
+    for think in [
+        serde_json::Value::Null,
+        serde_json::json!(false),
+        serde_json::json!(true),
+        serde_json::json!("low"),
+    ] {
+        let body = open_webui_ollama_chat(think.clone());
+        let request: ChatRequest = serde_json::from_value(body).expect("Open WebUI shape decodes");
+        assert_eq!(validate_chat_request(&request), Ok(()), "{think}");
+        let translated = chat_tool_request_from_wire(
+            &request.messages,
+            request.tools.as_ref(),
+            request.tool_choice.as_ref(),
+        )
+        .unwrap();
+        let assistant = &translated.messages[2];
+        assert_eq!(assistant.tool_calls.len(), 2);
+        assert_eq!(
+            assistant.tool_calls[0].function.arguments_json,
+            r#"{"city":"Austin"}"#
+        );
+        assert_eq!(
+            assistant.tool_calls[1].id, "",
+            "null ids are allowed in history"
+        );
+        assert_eq!(assistant.tool_calls[1].function.arguments_json, "{}");
+        // `thinking` is not part of the conversation forwarded to the model.
+        assert!(!serde_json::to_string(assistant)
+            .unwrap()
+            .contains("call the tool"));
+        assert_eq!(
+            translated.messages[3].tool_call_id.as_deref(),
+            Some("call_0123456789abcdef01234567")
+        );
+        let (sampling, max_tokens) = parse_ollama_options(request.options.as_ref()).unwrap();
+        assert_eq!(max_tokens, 256);
+        assert_eq!(sampling.params["presence_penalty"], "0.5");
+        assert_eq!(sampling.params["frequency_penalty"], "0.25");
+    }
+    for bad_think in [serde_json::json!("extreme"), serde_json::json!(3)] {
+        let request: ChatRequest =
+            serde_json::from_value(open_webui_ollama_chat(bad_think)).unwrap();
+        assert!(validate_chat_request(&request).is_err());
+    }
+    for penalty in [-2.5, 2.01] {
+        let options = serde_json::json!({"presence_penalty": penalty});
+        assert!(parse_ollama_options(Some(&options)).is_err(), "{penalty}");
+    }
+}
+
+#[test]
+fn open_webui_openai_shape_parses_into_a_signed_tool_job() {
+    let request: openai::OpenAiChatRequest =
+        serde_json::from_value(open_webui_openai_chat()).expect("Open WebUI shape decodes");
+    let (model, job, include_usage) = openai::job_from_request(request).unwrap();
+    assert_eq!(model, TOOL_MODEL);
+    assert!(include_usage && job.stream && job.uses_tools());
+    assert_eq!(job.max_tokens, Some(512));
+    assert_eq!(job.sampling.params["presence_penalty"], "0.3");
+    assert_eq!(job.sampling.params["frequency_penalty"], "0.1");
+    assert_eq!(
+        job.messages[2].tool_calls[0].function.arguments_json,
+        r#"{"city": "Austin"}"#
+    );
+    assert_eq!(job.messages[3].role, PhaseChatRole::Tool);
+    assert!(job.messages[3].name.is_none());
+
+    for (key, value) in [("presence_penalty", 2.5), ("frequency_penalty", -3.0)] {
+        let mut body = open_webui_openai_chat();
+        body[key] = serde_json::json!(value);
+        let request: openai::OpenAiChatRequest = serde_json::from_value(body).unwrap();
+        assert!(openai::job_from_request(request).is_err(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn open_webui_requests_are_served_end_to_end_on_both_surfaces() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
+
+    let response = post_json(
+        &app,
+        "/api/chat",
+        open_webui_ollama_chat(serde_json::json!(false)),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let lines = response.lines();
+    let calls = lines
+        .iter()
+        .find_map(|line| line["message"]["tool_calls"].as_array())
+        .expect("tool calls released after verification");
+    assert_eq!(calls[0]["function"]["index"], 0);
+    assert_eq!(
+        calls[0]["function"]["arguments"],
+        serde_json::json!({"city": "Austin"})
+    );
+    assert_eq!(lines.last().unwrap()["done_reason"], "stop");
+
+    let response = post_json(&app, "/v1/chat/completions", open_webui_openai_chat()).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let events = response.sse();
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert!(events
+        .iter()
+        .any(|event| event["choices"][0]["finish_reason"] == "tool_calls"));
 }

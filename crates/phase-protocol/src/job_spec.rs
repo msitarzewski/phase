@@ -167,13 +167,19 @@ pub struct InferenceJobSpec {
     /// How the model must use [`Self::tools`]. Omitted from the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+
+    /// Whether one turn may contain several tool calls. `None` means the
+    /// OpenAI default (`true`); `Some(false)` limits a turn to one call. Signed
+    /// with the request so every executor enforces the same contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl InferenceJobSpec {
     /// Whether this request needs a tool-calling capable backend: it declares
-    /// tools or a tool choice, or its history carries tool-call turns
-    /// (assistant `tool_calls`, `role: "tool"` results, tool-call ids, or
-    /// message names).
+    /// tools, a tool choice or a parallel-call limit, or its history carries
+    /// tool-call turns (assistant `tool_calls`, `role: "tool"` results,
+    /// tool-call ids, or message names).
     ///
     /// A `v0.2.0` peer drops these fields on decode, which changes the signed
     /// canonical bytes, so it rejects such a manifest's signature instead of
@@ -181,6 +187,7 @@ impl InferenceJobSpec {
     pub fn uses_tools(&self) -> bool {
         !self.tools.is_empty()
             || self.tool_choice.is_some()
+            || self.parallel_tool_calls.is_some()
             || self.messages.iter().any(|message| {
                 message.role == ChatRole::Tool
                     || !message.tool_calls.is_empty()
@@ -485,6 +492,7 @@ mod tests {
             stream: true,
             tools: Vec::new(),
             tool_choice: None,
+            parallel_tool_calls: None,
         }
     }
 
@@ -550,6 +558,7 @@ mod tests {
         spec.tool_choice = Some(ToolChoice::Function {
             name: "get_weather".into(),
         });
+        spec.parallel_tool_calls = Some(false);
         let mut assistant = chat(ChatRole::Assistant, "");
         assistant.tool_calls = vec![weather_call()];
         let mut result = chat(ChatRole::Tool, r#"{"temp_f":71}"#);
@@ -567,10 +576,12 @@ mod tests {
             r#"{"city":"Austin"}"#
         );
         assert_eq!(json["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(json["parallel_tool_calls"], false);
 
         let back: InferenceJobSpec = serde_json::from_value(json).unwrap();
         assert_eq!(back.tools, spec.tools);
         assert_eq!(back.tool_choice, spec.tool_choice);
+        assert_eq!(back.parallel_tool_calls, Some(false));
         assert_eq!(back.messages[2].tool_calls, vec![weather_call()]);
         assert_eq!(back.messages[3].name.as_deref(), Some("get_weather"));
         assert!(back.uses_tools());
@@ -600,6 +611,10 @@ mod tests {
         let mut with_choice = plain_spec();
         with_choice.tool_choice = Some(ToolChoice::None);
         assert!(with_choice.uses_tools());
+
+        let mut serial = plain_spec();
+        serial.parallel_tool_calls = Some(false);
+        assert!(serial.uses_tools());
 
         let mut tool_role = plain_spec();
         tool_role.messages.push(chat(ChatRole::Tool, "42"));

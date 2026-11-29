@@ -1155,12 +1155,20 @@ impl Router {
             Err(_) => return Err(RouterError::Relay("live relay decision timed out".into())),
         }
 
+        // A remote executor's signed result must also honour the request's
+        // tool contract before it counts as a verified success.
+        let tool_policy = match &job.payload {
+            JobSpec::Inference(spec) => Some(tools::ToolCallPolicy::for_spec(spec)),
+            _ => None,
+        };
         let (handle, mut producer) = JobHandle::new(job_id);
         let stream: JobStream = Box::pin(stream! {
             let mut commitment = CommitmentAccumulator::new();
             let mut expected_output_sequence = 0_u64;
             let mut terminal: Option<(JobResult, Option<String>)> = None;
             let mut progress_frames = 0_u32;
+            let mut tool_calls = tools::ToolCallCollector::default();
+            let mut tool_call_error: Option<String> = None;
 
             while let Some(frame_result) = remote.next_frame().await {
                 let frame = match frame_result {
@@ -1233,6 +1241,11 @@ impl Router {
                                 }
                                 expected_output_sequence = expected_output_sequence.saturating_add(1);
                                 commitment.update(&chunk);
+                                if tool_policy.is_some() && tool_call_error.is_none() {
+                                    if let Err(error) = tool_calls.observe(&chunk) {
+                                        tool_call_error = Some(error);
+                                    }
+                                }
                                 yield JobEvent::Output(chunk);
                             }
                             JobEvent::Progress(progress) if !declared_terminal => {
@@ -1324,6 +1337,28 @@ impl Router {
                             &terminal_result,
                         ) {
                             Ok(receipt) => {
+                                let tool_outcome = match (&tool_policy, &tool_call_error) {
+                                    (_, Some(error)) => Err(error.clone()),
+                                    (Some(policy), None) => policy
+                                        .check_outcome(&receipt.result.completion, tool_calls.calls()),
+                                    (None, None) => Ok(()),
+                                };
+                                if let Err(reason) = tool_outcome {
+                                    warn!(peer = %peer_id, "live relay result violates the request's tool contract");
+                                    persist_runtime_outcome(
+                                        &evidence_runtime,
+                                        &evidence_context,
+                                        EvidenceOutcome::JobMismatch,
+                                        Some(receipt.result.output_commitment),
+                                    ).await;
+                                    yield failed_terminal_event(
+                                        manifest_hash,
+                                        receipt.result.output_commitment,
+                                        receipt.result.output_chunk_count,
+                                        format!("peer tool-call result violates the request: {reason}"),
+                                    );
+                                    return;
+                                }
                                 persist_runtime_outcome(
                                     &evidence_runtime,
                                     &evidence_context,
@@ -1477,6 +1512,21 @@ impl Router {
         // terminal, commitment, and chunk-count bindings must all pass.
         let receipt =
             require_verified_peer_batch_receipt(&receipt_bytes, &events, manifest_hash, peer_id)?;
+        if let JobSpec::Inference(spec) = &job.payload {
+            if let Err(reason) = batch_tool_outcome(spec, &events, &receipt.result.completion) {
+                self.record_remote_outcome(
+                    peer_id,
+                    &job,
+                    EVIDENCE_PROTOCOL_BATCH,
+                    EvidenceOutcome::JobMismatch,
+                    Some(receipt.result.output_commitment),
+                )
+                .await;
+                return Err(RouterError::Relay(format!(
+                    "peer tool-call result violates the request: {reason}"
+                )));
+            }
+        }
         self.record_remote_outcome(
             peer_id,
             &job,
@@ -1807,6 +1857,21 @@ async fn persist_runtime_outcome(
 
 fn observed_commitment(commitment: [u8; 32], chunk_count: u64) -> Option<[u8; 32]> {
     (chunk_count > 0).then_some(commitment)
+}
+
+/// Check a verified batch against the request's tool contract.
+fn batch_tool_outcome(
+    spec: &phase_protocol::InferenceJobSpec,
+    events: &[JobEvent],
+    completion: &Completion,
+) -> Result<(), String> {
+    let mut calls = tools::ToolCallCollector::default();
+    for event in events {
+        if let JobEvent::Output(chunk) = event {
+            calls.observe(chunk)?;
+        }
+    }
+    tools::ToolCallPolicy::for_spec(spec).check_outcome(completion, calls.calls())
 }
 
 fn completion_outcome(completion: &Completion) -> EvidenceOutcome {

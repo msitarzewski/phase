@@ -35,6 +35,7 @@
 //! | `FAKE_LLAMA_FAIL_HEALTH=1` | Always return 500 from `/health`. |
 //! | `FAKE_LLAMA_FAIL_HEALTH_FOR_MODEL=stem` | Return 500 from `/health` only when `--model` has this file stem. |
 //! | `FAKE_LLAMA_TOOL_MODE=invalid_json` | Emit a tool call whose arguments are not valid JSON. |
+//! | `FAKE_LLAMA_TOOL_MODE=prefix_names` | Stream growing full-name prefixes (`"get"` → `"get_weather"`), as llama.cpp b12651 does. |
 //!
 //! Like the real `llama-server` started with `LLAMA_API_KEY`, the fixture
 //! refuses to start without a key in its environment and answers every
@@ -432,6 +433,15 @@ async fn handle_chat_completions(
         } else {
             ["{\"city\":", "\"Austin\"}"]
         };
+        if cfg.tool_mode == "prefix_names" {
+            for prefix in ["get", "get_wea"] {
+                frames.push(chat_delta(
+                    serde_json::json!({"tool_calls": [{"index": 0, "id": "call_fixture_0", "type": "function",
+                        "function": {"name": prefix}}]}),
+                    None,
+                ));
+            }
+        }
         // Parallel calls, interleaved and fragmented; index 1 has no id.
         frames.push(chat_delta(
             serde_json::json!({"tool_calls": [{"index": 0, "id": "call_fixture_0", "type": "function",

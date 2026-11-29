@@ -183,6 +183,7 @@ fn make_manifest(model_id: &str, prompt: &str) -> SignedManifest<JobSpec> {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     });
     ManifestBuilder::new(job_spec)
         .sign_with(&id)
@@ -370,6 +371,7 @@ fn make_chat_manifest(model_id: &str) -> SignedManifest<JobSpec> {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     });
     ManifestBuilder::new(spec)
         .sign_with(&NodeIdentity::generate())
@@ -2288,6 +2290,7 @@ fn tool_manifest(
         stream: true,
         tools,
         tool_choice: None,
+        parallel_tool_calls: None,
     }))
     .sign_with(&NodeIdentity::generate())
     .unwrap()
@@ -2455,6 +2458,39 @@ async fn invalid_tool_call_arguments_fail_closed_through_llama_server() {
     run.receipt.verify().unwrap();
     assert_eq!(run.receipt.result.completion, Completion::Error);
     assert_eq!(run.receipt.result.output_chunk_count, 1);
+    assert_eq!(
+        (
+            run.receipt.result.output_commitment,
+            run.receipt.result.output_chunk_count
+        ),
+        run.replay
+    );
+}
+
+#[tokio::test]
+async fn progressive_tool_name_prefixes_from_llama_cpp_are_accepted() {
+    use phase_protocol::ChatRole;
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    let mut setup = setup("tool-calls-prefix");
+    setup
+        .config
+        .extra_env
+        .push(("FAKE_LLAMA_TOOL_MODE".into(), "prefix_names".into()));
+    let worker = LlamaCppWorker::new(NodeIdentity::generate(), setup.config);
+    let run = run_tool_job(
+        &worker,
+        tool_manifest(
+            &setup.model_id,
+            vec![tool_chat_message(ChatRole::User, "weather?")],
+        ),
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.completion, Completion::ToolCalls);
+    assert_eq!(run.calls[0].function.name, "get_weather");
+    assert_eq!(run.calls[0].function.arguments_json, r#"{"city":"Austin"}"#);
+    run.receipt.verify().unwrap();
     assert_eq!(
         (
             run.receipt.result.output_commitment,

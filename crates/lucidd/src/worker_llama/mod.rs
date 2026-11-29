@@ -90,6 +90,8 @@ use phase_protocol::{
     ToolFunctionCall, Worker, WorkerError, OUTPUT_CHUNK_KIND_TOOL_CALL,
 };
 use phase_receipt::ReceiptBuilder;
+
+use crate::router::tools::ToolCallPolicy;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -1282,7 +1284,10 @@ impl Worker for LlamaCppWorker {
                         producer,
                         identity,
                         idle_timeout,
-                        ChatCompletionsDecoder::new(&manifest_hash),
+                        ChatCompletionsDecoder::new(
+                            &manifest_hash,
+                            ToolCallPolicy::for_spec(&inference),
+                        ),
                     ))
                 } else {
                     Box::pin(run_inference(
@@ -1459,8 +1464,21 @@ fn llama_server_command(
     // from an empty environment and add back only a minimal, known PATH
     // plus any explicitly-configured `extra_env`.
     cmd.env_clear();
-    cmd.env("PATH", "/usr/bin:/bin:/usr/local/bin");
-    cmd.env("XDG_CACHE_HOME", std::env::temp_dir());
+    #[cfg(unix)]
+    {
+        cmd.env("PATH", "/usr/bin:/bin:/usr/local/bin");
+        cmd.env("XDG_CACHE_HOME", std::env::temp_dir());
+    }
+    // Winsock cannot initialise without `SystemRoot`, so a fully cleared
+    // environment would leave llama-server.exe unable to bind its port.
+    #[cfg(windows)]
+    for (key, value) in windows_child_env(
+        std::env::var_os("SystemRoot"),
+        std::env::var_os("TEMP"),
+        std::env::var_os("TMP"),
+    ) {
+        cmd.env(key, value);
+    }
     cmd.stdin(Stdio::null());
 
     cmd.arg("--model").arg(model);
@@ -1521,6 +1539,38 @@ fn llama_server_command(
     // mode we care about in practice.
     cmd.kill_on_drop(true);
     Ok(cmd)
+}
+
+/// The minimal environment a Windows `llama-server.exe` needs after
+/// `env_clear()`: `SystemRoot`/`WINDIR` (Winsock and system DLL lookup), the
+/// temp directories, and a `PATH` limited to the system directories.
+/// `SystemRoot` falls back to `C:\Windows` when unset or relative.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_child_env(
+    system_root: Option<std::ffi::OsString>,
+    temp: Option<std::ffi::OsString>,
+    tmp: Option<std::ffi::OsString>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let root = system_root
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute() || root.to_string_lossy().contains(":\\"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let root_text = root.to_string_lossy().trim_end_matches('\\').to_string();
+    let mut env = vec![
+        ("SystemRoot", std::ffi::OsString::from(&root_text)),
+        ("WINDIR", std::ffi::OsString::from(&root_text)),
+        (
+            "PATH",
+            std::ffi::OsString::from(format!("{root_text}\\System32;{root_text}")),
+        ),
+    ];
+    if let Some(temp) = temp {
+        env.push(("TEMP", temp));
+    }
+    if let Some(tmp) = tmp {
+        env.push(("TMP", tmp));
+    }
+    env
 }
 
 /// `/bin/sh` parent-death lifeline guard matching `shard_worker`'s pattern:
@@ -2286,7 +2336,7 @@ fn build_chat_completions_request(
         }
         body.insert(
             "parallel_tool_calls".to_string(),
-            serde_json::Value::Bool(true),
+            serde_json::Value::Bool(inference.parallel_tool_calls.unwrap_or(true)),
         );
     }
 
@@ -2384,7 +2434,15 @@ fn validated_sampling_params(
         }
         if !matches!(
             key.as_str(),
-            "temperature" | "top_p" | "top_k" | "min_p" | "repetition_penalty" | "seed" | "stop"
+            "temperature"
+                | "top_p"
+                | "top_k"
+                | "min_p"
+                | "repetition_penalty"
+                | "presence_penalty"
+                | "frequency_penalty"
+                | "seed"
+                | "stop"
         ) {
             // Do not reflect an attacker-controlled unknown key into API
             // errors or logs. Known keys below are fixed safe literals.
@@ -2398,6 +2456,10 @@ fn validated_sampling_params(
             "temperature" => validate_number_range(key, &value, 0.0, 2.0, true)?,
             "top_p" | "min_p" => validate_number_range(key, &value, 0.0, 1.0, true)?,
             "repetition_penalty" => validate_number_range(key, &value, 0.0, 2.0, false)?,
+            // OpenAI-range additive penalties, native to llama-server.
+            "presence_penalty" | "frequency_penalty" => {
+                validate_number_range(key, &value, -2.0, 2.0, true)?
+            }
             "top_k" => validate_unsigned_integer(key, &value, MAX_TOP_K)?,
             "seed" => validate_unsigned_integer(key, &value, MAX_SEED)?,
             "stop" => validate_stop_sequences(&value)?,
@@ -3287,6 +3349,9 @@ struct PendingToolCall {
 struct ChatCompletionsDecoder {
     /// Deterministic id prefix for calls the backend left unnamed.
     call_id_prefix: String,
+    /// The signed request's tool contract, checked before anything is
+    /// committed as a `ToolCalls` result.
+    policy: ToolCallPolicy,
     pending: std::collections::BTreeMap<usize, PendingToolCall>,
     argument_bytes: usize,
     finish_reason: Option<String>,
@@ -3294,13 +3359,14 @@ struct ChatCompletionsDecoder {
 }
 
 impl ChatCompletionsDecoder {
-    fn new(manifest_hash: &[u8; 32]) -> Self {
+    fn new(manifest_hash: &[u8; 32], policy: ToolCallPolicy) -> Self {
         let call_id_prefix = manifest_hash[..8]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         Self {
             call_id_prefix,
+            policy,
             pending: std::collections::BTreeMap::new(),
             argument_bytes: 0,
             finish_reason: None,
@@ -3345,14 +3411,18 @@ impl ChatCompletionsDecoder {
             return Ok(());
         };
         if let Some(name) = function.name.filter(|name| !name.is_empty()) {
-            if pending.name.is_empty() {
-                if name.len() > MAX_TOOL_NAME_BYTES {
-                    return Err(DecodeError::bound(format!(
-                        "tool call name exceeds {MAX_TOOL_NAME_BYTES} bytes"
-                    )));
-                }
+            // llama.cpp b12651 re-sends the *whole* name parsed so far on each
+            // delta, so it can grow ("get" -> "get_weather"). Accept a repeat
+            // or a longer prefix-extension; anything else is divergence. The
+            // final name is checked against the declared tools at finish.
+            if name.len() > MAX_TOOL_NAME_BYTES {
+                return Err(DecodeError::bound(format!(
+                    "tool call name exceeds {MAX_TOOL_NAME_BYTES} bytes"
+                )));
+            }
+            if name.starts_with(pending.name.as_str()) {
                 pending.name = name;
-            } else if pending.name != name {
+            } else {
                 return Err(DecodeError::protocol(
                     "llama-server changed a tool call name mid-stream",
                 ));
@@ -3450,7 +3520,32 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
             return Err("llama-server chat stream ended without data: [DONE]".to_string());
         }
         let finish_reason = self.finish_reason.unwrap_or_default();
-        let mut trailing_chunks = Vec::with_capacity(self.pending.len());
+        let completion = match finish_reason.as_str() {
+            "tool_calls" if self.pending.is_empty() => {
+                return Err("llama-server finished with tool_calls but emitted none".to_string());
+            }
+            "tool_calls" => Completion::ToolCalls,
+            "stop" if !self.pending.is_empty() => {
+                return Err(
+                    "llama-server emitted tool calls but finished without tool_calls".to_string(),
+                );
+            }
+            "stop" => Completion::Stop,
+            // A length cut can truncate a call mid-arguments: the buffered
+            // calls are unconfirmed, so none of them is committed.
+            "length" => Completion::Length,
+            _ => return Err("llama-server returned an unknown finish_reason".to_string()),
+        };
+        if completion != Completion::ToolCalls {
+            self.policy
+                .check_outcome(&completion, &[])
+                .map_err(|reason| format!("model result violates the request: {reason}"))?;
+            return Ok(FinishedStream {
+                trailing_chunks: Vec::new(),
+                completion,
+            });
+        }
+        let mut calls = Vec::with_capacity(self.pending.len());
         for (index, pending) in self.pending {
             let id = if pending.id.is_empty() {
                 format!("call_{}_{index}", self.call_id_prefix)
@@ -3472,19 +3567,21 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
             };
             crate::router::tools::validate_tool_call(&call)
                 .map_err(|reason| format!("model emitted an invalid tool call: {reason}"))?;
-            let data = serde_json::to_vec(&call)
-                .map_err(|_| "tool call could not be encoded".to_string())?;
-            trailing_chunks.push((OUTPUT_CHUNK_KIND_TOOL_CALL, Bytes::from(data)));
+            calls.push(call);
         }
-        let completion = if !trailing_chunks.is_empty() || finish_reason == "tool_calls" {
-            Completion::ToolCalls
-        } else {
-            match finish_reason.as_str() {
-                "stop" => Completion::Stop,
-                "length" => Completion::Length,
-                _ => return Err("llama-server returned an unknown finish_reason".to_string()),
-            }
-        };
+        // Names declared, ids unique, tool_choice and parallel limits — the
+        // same contract the requester re-checks before releasing calls.
+        self.policy
+            .check_outcome(&completion, &calls)
+            .map_err(|reason| format!("model emitted an invalid tool call: {reason}"))?;
+        let trailing_chunks = calls
+            .iter()
+            .map(|call| {
+                serde_json::to_vec(call)
+                    .map(|data| (OUTPUT_CHUNK_KIND_TOOL_CALL, Bytes::from(data)))
+                    .map_err(|_| "tool call could not be encoded".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(FinishedStream {
             trailing_chunks,
             completion,

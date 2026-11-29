@@ -90,6 +90,11 @@ pub struct ChatRequest {
     /// `"auto" | "none" | "required" | {"type":"function","function":{"name"}}`.
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    /// Ollama reasoning switch: `true`/`false` or an effort level. Open WebUI
+    /// forwards it verbatim. LUCID workers always render chat templates in
+    /// non-thinking mode, so it is validated and otherwise has no effect.
+    #[serde(default)]
+    pub think: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -110,6 +115,10 @@ pub struct WireMessage {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Reasoning text of an earlier assistant turn (Ollama/Open WebUI). It is
+    /// not part of the conversation the model sees, so it is not forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 /// A tool call in conversation history. Ollama clients send `arguments` as a
@@ -2901,6 +2910,12 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
     if request.format.is_some() {
         return Err("structured format is not supported");
     }
+    match &request.think {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(_)) => {}
+        Some(serde_json::Value::String(level))
+            if matches!(level.as_str(), "low" | "medium" | "high") => {}
+        Some(_) => return Err("think must be a boolean or one of low, medium, high"),
+    }
     let mut total_chars = 0usize;
     for message in &request.messages {
         if parse_role(&message.role).is_none() {
@@ -3065,42 +3080,136 @@ fn tool_choice_from_wire(choice: Option<&serde_json::Value>) -> Result<Option<To
     }
 }
 
+/// Everything a tool-calling HTTP turn must prove before any call is
+/// released to the client (who may execute it):
+///
+/// - the calls honour the signed request's tool contract
+///   ([`ToolCallPolicy`]: declared names, unique ids, `tool_choice`, parallel
+///   limit) and the terminal agrees with them;
+/// - for a local executor, a real signed receipt exists, is signed by this
+///   node, is bound to this manifest, equals the terminal result, and commits
+///   exactly the ordered chunks that were streamed.
+///
+/// Remote results are already bound to their receipt by the router, which
+/// applies the same tool contract before recording a verified success.
+struct ToolTurn {
+    policy: crate::router::tools::ToolCallPolicy,
+    calls: crate::router::tools::ToolCallCollector,
+    replay: phase_protocol::CommitmentAccumulator,
+    terminal_result: Option<phase_protocol::JobResult>,
+    manifest_hash: [u8; 32],
+    local_signer: [u8; 32],
+}
+
+impl ToolTurn {
+    fn new(spec: &InferenceJobSpec, manifest_hash: [u8; 32], local_signer: &NodeIdentity) -> Self {
+        Self {
+            policy: crate::router::tools::ToolCallPolicy::for_spec(spec),
+            calls: crate::router::tools::ToolCallCollector::default(),
+            replay: phase_protocol::CommitmentAccumulator::new(),
+            terminal_result: None,
+            manifest_hash,
+            local_signer: local_signer.verifying_key().to_bytes(),
+        }
+    }
+
+    fn calls(&self) -> &[ToolCall] {
+        self.calls.calls()
+    }
+
+    fn observe_final(&mut self, result: &phase_protocol::JobResult) {
+        if self.terminal_result.is_none() {
+            self.terminal_result = Some(result.clone());
+        }
+    }
+
+    /// Error text is fixed: it never echoes tool content (SEC-10).
+    fn verify(&self, terminal: &HttpTerminal, finished: &FinishedReceipt) -> Result<(), String> {
+        let completion = terminal
+            .completion
+            .as_ref()
+            .ok_or_else(|| "worker stream ended without a terminal event".to_string())?;
+        self.policy
+            .check_outcome(completion, self.calls())
+            .map_err(|reason| format!("tool-call result violates the request: {reason}"))?;
+        if finished.verification != ReceiptVerification::Local {
+            return Ok(());
+        }
+        let receipt = finished
+            .receipt
+            .as_ref()
+            .ok_or_else(|| "local tool-call result has no signed receipt".to_string())?;
+        receipt
+            .verify()
+            .map_err(|_| "local receipt signature is invalid".to_string())?;
+        if receipt.verifying_key().map(|key| key.to_bytes()) != Some(self.local_signer) {
+            return Err("local receipt was not signed by this node".to_string());
+        }
+        if receipt.result.job_spec_hash != self.manifest_hash
+            || receipt.job_id_bytes() != Some(self.manifest_hash)
+        {
+            return Err("local receipt is bound to a different job".to_string());
+        }
+        if self.terminal_result.as_ref() != Some(&receipt.result) {
+            return Err("local receipt does not match the terminal result".to_string());
+        }
+        if (
+            receipt.result.output_commitment,
+            receipt.result.output_chunk_count,
+        ) != self.replay.peek()
+        {
+            return Err("local receipt does not commit the streamed output".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// The [`ToolTurn`] for a signed manifest, when it is a tool-calling request.
+fn tool_turn_for(
+    manifest: &phase_protocol::SignedManifest<JobSpec>,
+    local_signer: &NodeIdentity,
+) -> Result<Option<ToolTurn>, String> {
+    let JobSpec::Inference(spec) = &manifest.payload else {
+        return Ok(None);
+    };
+    if !spec.uses_tools() {
+        return Ok(None);
+    }
+    let manifest_hash = manifest
+        .manifest_hash()
+        .map_err(|error| error.to_string())?;
+    Ok(Some(ToolTurn::new(spec, manifest_hash, local_signer)))
+}
+
 /// Validate one committed chat output chunk. `"token"` chunks are text;
-/// `"tool_call"` chunks are accepted only when the request declared tools,
-/// must decode to a bounded, valid [`ToolCall`], and must follow all text.
-/// Calls are collected (not exposed) so they can be released only after the
-/// terminal receipt verifies.
+/// `"tool_call"` chunks are accepted only for tool requests, must decode to a
+/// bounded, valid [`ToolCall`] (within the per-turn count and aggregate
+/// argument caps), and must follow all text. Calls are collected (not
+/// exposed) so they can be released only after [`ToolTurn::verify`].
 fn validated_chat_chunk<'a>(
     chunk: &'a OutputChunk,
     next_output_seq: &mut u64,
-    tool_calls: &mut Option<Vec<ToolCall>>,
+    tool_turn: &mut Option<ToolTurn>,
 ) -> Result<Option<&'a str>, String> {
+    if let Some(turn) = tool_turn.as_mut() {
+        turn.replay.update(chunk);
+    }
     if chunk.kind != OUTPUT_CHUNK_KIND_TOOL_CALL {
-        if tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) {
-            return Err("worker emitted text after a tool call".to_string());
+        if let Some(turn) = tool_turn.as_mut() {
+            turn.calls.observe(chunk)?;
         }
         return validated_text_chunk(chunk, next_output_seq).map(Some);
     }
-    let Some(calls) = tool_calls.as_mut() else {
+    let Some(turn) = tool_turn.as_mut() else {
         return Err("worker emitted a tool call for a request without tools".to_string());
     };
     if chunk.seq != *next_output_seq {
         return Err("worker emitted an out-of-sequence tool call chunk".to_string());
     }
-    if calls.len() >= crate::router::tools::MAX_TOOL_CALLS_PER_TURN {
-        return Err("worker emitted too many tool calls".to_string());
-    }
-    let call: ToolCall = serde_json::from_slice(&chunk.data)
-        .map_err(|_| "worker emitted a malformed tool call chunk".to_string())?;
-    crate::router::tools::validate_tool_call(&call)
-        .map_err(|_| "worker emitted an invalid tool call".to_string())?;
-    if call.id.is_empty() {
-        return Err("worker emitted a tool call without an id".to_string());
-    }
+    turn.calls.observe(chunk)?;
     *next_output_seq = next_output_seq
         .checked_add(1)
         .ok_or_else(|| "worker output sequence overflowed".to_string())?;
-    calls.push(call);
     Ok(None)
 }
 
@@ -3218,6 +3327,17 @@ fn parse_ollama_options(
 
         let protocol_key = match wire_key.as_str() {
             "temperature" | "top_p" | "top_k" | "min_p" | "seed" | "stop" => wire_key.as_str(),
+            "presence_penalty" | "frequency_penalty" => {
+                if !value
+                    .as_f64()
+                    .is_some_and(|penalty| (-2.0..=2.0).contains(&penalty))
+                {
+                    return Err(format!(
+                        "options.{wire_key} must be a number within -2.0..=2.0"
+                    ));
+                }
+                wire_key.as_str()
+            }
             "repeat_penalty" | "repetition_penalty" => "repetition_penalty",
             _ => return Err("request contains an unsupported generation option".to_string()),
         };
@@ -3315,6 +3435,7 @@ async fn handle_generate(
         stream: stream_mode,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     });
 
     // Sign with the AppState identity. Each call's `created_at` differs by
@@ -3550,6 +3671,8 @@ async fn handle_chat(
         stream: req.stream.unwrap_or(true),
         tools: tool_request.tools,
         tool_choice: tool_request.tool_choice,
+        // Ollama's chat API has no parallel-call switch.
+        parallel_tool_calls: None,
     };
     let uses_tools = job.uses_tools();
     if let Err(error) = crate::router::tools::validate_tool_request(&job) {
@@ -3609,6 +3732,13 @@ async fn handle_chat(
             return (StatusCode::INTERNAL_SERVER_ERROR, "manifest signing failed").into_response();
         }
     };
+    let mut tool_turn = match tool_turn_for(&manifest, &state.client_identity) {
+        Ok(turn) => turn,
+        Err(error) => {
+            tracing::error!(%error, "manifest hashing failed (/api/chat)");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "manifest hashing failed").into_response();
+        }
+    };
 
     let ((handle, mut job_stream, receipt_verification), spot_check) = match state
         .router
@@ -3641,11 +3771,10 @@ async fn handle_chat(
         let mut next_output_seq = 0u64;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
-        let mut tool_calls = uses_tools.then(Vec::new);
         while let Some(ev) = job_stream.next().await {
             match ev {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
-                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_calls) {
+                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_turn) {
                         Ok(Some(text)) => {
                             telemetry_guard.record_token();
                             acc.push_str(text);
@@ -3660,6 +3789,9 @@ async fn handle_chat(
                 JobEvent::Final { result, error } => {
                     prompt_tokens = result.metrics.prompt_tokens;
                     completion_tokens = result.metrics.completion_tokens;
+                    if let Some(turn) = tool_turn.as_mut() {
+                        turn.observe_final(&result);
+                    }
                     terminal.observe(result.completion, error);
                 }
                 JobEvent::Progress(_) => {}
@@ -3669,6 +3801,11 @@ async fn handle_chat(
         terminal.require_tool_calls_only_for_tool_requests(uses_tools);
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
+        if let Some(turn) = tool_turn.as_ref() {
+            if let Err(reason) = turn.verify(&terminal, &finished_receipt) {
+                terminal.observe_output_error(reason);
+            }
+        }
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
             telemetry_guard.fail("execution_error");
             return execution_failure_response(
@@ -3681,7 +3818,11 @@ async fn handle_chat(
 
         let total_duration = started_at.elapsed().as_nanos() as u64;
         let mut message = serde_json::json!({ "role": "assistant", "content": acc });
-        if let Some(calls) = tool_calls.as_deref().filter(|calls| !calls.is_empty()) {
+        if let Some(calls) = tool_turn
+            .as_ref()
+            .map(ToolTurn::calls)
+            .filter(|calls| !calls.is_empty())
+        {
             message["tool_calls"] = ollama_tool_calls_json(calls);
         }
         let body = serde_json::json!({
@@ -3732,12 +3873,11 @@ async fn handle_chat(
         let mut completion_tokens = 0u64;
         let mut terminal = HttpTerminal::default();
         let mut next_output_seq = 0u64;
-        let mut tool_calls = uses_tools.then(Vec::new);
 
         while let Some(ev) = job_stream.next().await {
             match ev {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
-                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_calls) {
+                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_turn) {
                         Ok(None) => {}
                         Ok(Some(text)) => {
                             telemetry_guard.record_token();
@@ -3769,6 +3909,9 @@ async fn handle_chat(
                 JobEvent::Final { result, error } => {
                     prompt_tokens = result.metrics.prompt_tokens;
                     completion_tokens = result.metrics.completion_tokens;
+                    if let Some(turn) = tool_turn.as_mut() {
+                        turn.observe_final(&result);
+                    }
                     terminal.observe(result.completion, error);
                 }
                 JobEvent::Progress(_) => {}
@@ -3778,6 +3921,11 @@ async fn handle_chat(
         terminal.require_tool_calls_only_for_tool_requests(uses_tools);
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
+        if let Some(turn) = tool_turn.as_ref() {
+            if let Err(reason) = turn.verify(&terminal, &finished_receipt) {
+                terminal.observe_output_error(reason);
+            }
+        }
         let total_duration = started_at.elapsed().as_nanos() as u64;
         if let Some(commitment) = finished_receipt.commitment.as_ref() {
             tracing::info!(
@@ -3790,7 +3938,7 @@ async fn handle_chat(
 
         // Tool calls are side-effect requests: release them only once the
         // stream terminated cleanly and its receipt verified.
-        if let Some(calls) = tool_calls.as_deref().filter(|calls| !calls.is_empty()) {
+        if let Some(calls) = tool_turn.as_ref().map(ToolTurn::calls).filter(|calls| !calls.is_empty()) {
             if execution_failure_reason(&terminal, finished_receipt.verification).is_none() {
                 let payload = serde_json::json!({
                     "model": &model_for_body,
@@ -4612,6 +4760,9 @@ fn validated_text_chunk<'a>(
 struct FinishedReceipt {
     verification: ReceiptVerification,
     commitment: Option<[u8; 32]>,
+    /// The receipt itself, kept so tool-calling turns can verify a local
+    /// receipt instead of trusting the `Local` route label.
+    receipt: Option<phase_protocol::SignedReceipt<phase_protocol::JobResult>>,
 }
 
 fn finalized_receipt_verification(
@@ -4636,6 +4787,7 @@ async fn finish_http_receipt(handle: JobHandle, initial: ReceiptVerification) ->
         commitment: receipt
             .as_ref()
             .map(|receipt| receipt.result.output_commitment),
+        receipt,
     }
 }
 
@@ -4655,7 +4807,12 @@ fn execution_failure_reason(
     verification: ReceiptVerification,
 ) -> Option<String> {
     if terminal.output_error.is_none() && terminal.error.is_some() {
-        tracing::warn!(error = ?terminal.error, "model execution terminal failed");
+        // SEC-10: worker/peer diagnostic text can quote prompts, tool
+        // arguments or tool results; log a fixed reason code only.
+        tracing::warn!(
+            reason = "worker_terminal_error",
+            "model execution terminal failed"
+        );
         return Some("model execution failed".to_string());
     }
     terminal

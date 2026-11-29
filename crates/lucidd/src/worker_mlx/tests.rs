@@ -39,6 +39,7 @@ fn inference(model_cid: &str) -> InferenceJobSpec {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     }
 }
 

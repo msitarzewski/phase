@@ -564,6 +564,7 @@ async fn execute_local_streams_events_through_router() {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     });
     let manifest = ManifestBuilder::new(spec).sign_with(&client).unwrap();
     let (_handle, mut stream, verification) = router.execute(&decision, manifest).await.unwrap();
@@ -643,6 +644,7 @@ fn inference_manifest(
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     });
     ManifestBuilder::new(spec)
         .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
@@ -678,6 +680,7 @@ fn deterministic_inference_manifest(
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     }))
     .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
     .sign_with(client)
@@ -1776,6 +1779,7 @@ async fn sec06_oversized_prompt_rejected_before_dispatch() {
         stream: true,
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
     });
     let manifest = ManifestBuilder::new(spec)
         .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
@@ -2301,6 +2305,7 @@ async fn v2_two_peer_router_streams_before_completion_and_verifies_receipt() {
             stream: true,
             tools: Vec::new(),
             tool_choice: None,
+            parallel_tool_calls: None,
         }))
         .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
         .sign_with(&client_identity)
@@ -2391,15 +2396,19 @@ fn tool_inference_spec(model_cid: &str) -> phase_protocol::InferenceJobSpec {
         sampling: SamplingParams::default(),
         max_tokens: Some(64),
         stream: true,
-        tools: vec![ToolDefinition {
-            r#type: "function".to_string(),
-            function: ToolFunctionDefinition {
-                name: "get_weather".to_string(),
-                description: Some("Current weather".to_string()),
-                parameters_json: Some(r#"{"type":"object"}"#.to_string()),
-            },
-        }],
+        tools: ["get_weather", "get_time"]
+            .into_iter()
+            .map(|name| ToolDefinition {
+                r#type: "function".to_string(),
+                function: ToolFunctionDefinition {
+                    name: name.to_string(),
+                    description: Some(format!("{name} tool")),
+                    parameters_json: Some(r#"{"type":"object"}"#.to_string()),
+                },
+            })
+            .collect(),
         tool_choice: None,
+        parallel_tool_calls: None,
     }
 }
 
@@ -2723,4 +2732,119 @@ async fn v2_remote_tool_call_streams_and_receipt_replays_tool_chunks() {
         replay.finalize(),
         "requester replay of the relayed tool-call chunks reproduces the signed commitment"
     );
+}
+
+/// Run one tool manifest against a scripted remote worker over a real
+/// two-peer libp2p v2 relay; return the requester's events and receipt.
+async fn v2_tool_relay(
+    script_for: impl FnOnce(NodeIdentity) -> tools::test_support::ScriptedToolWorker,
+) -> (Vec<JobEvent>, Result<SignedReceipt<JobResult>, WorkerError>) {
+    let client_identity = NodeIdentity::generate();
+    let worker_identity = NodeIdentity::generate();
+    let client_net = discovery_for(&client_identity);
+    let worker_net = discovery_for(&worker_identity);
+    let worker_peer = *worker_net.local_peer_id();
+    dial_loopback_fixture(&client_net, &worker_net).await;
+
+    let manifest = signed_tool_manifest(
+        &client_identity,
+        tool_inference_spec(&loaded_test_model_cid()),
+    );
+    let worker_policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    worker_net
+        .set_job_relay_stream_handler(Some(make_inbound_relay_stream_handler(
+            Arc::new(script_for(worker_identity)) as Arc<dyn DynWorker>,
+            registry_with_model("qwen3-mini").await,
+            worker_policy,
+        )))
+        .unwrap();
+    let router = Router::new(
+        None,
+        Arc::new(ModelRegistry::new(
+            client_identity.clone(),
+            Arc::new(MockDht::default()) as Arc<dyn DhtTransport>,
+        )),
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        client_identity,
+        client_net,
+    )
+    .with_remote_access(None, true);
+    let (handle, stream, _) = router
+        .execute_via_peer(worker_peer, manifest)
+        .await
+        .unwrap();
+    let events = futures::StreamExt::collect::<Vec<_>>(stream).await;
+    (events, handle.finish().await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_requester_rejects_signed_tool_calls_that_violate_the_request() {
+    // The peer's receipt is genuine and binds the stream, but it calls a
+    // function the request never declared: no verified success is recorded,
+    // no receipt is surfaced, and the terminal is an error.
+    let (events, receipt) = v2_tool_relay(|identity| {
+        let mut script = tools::test_support::ScriptedToolWorker::weather(identity);
+        script.calls = vec![tools::test_support::call(
+            "call_x",
+            "delete_everything",
+            "{}",
+        )];
+        script
+    })
+    .await;
+    let Some(JobEvent::Final { result, error }) = events.last() else {
+        panic!("missing terminal event");
+    };
+    assert_eq!(result.completion, Completion::Error);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("violates the request")),
+        "{error:?}"
+    );
+    assert!(
+        receipt.is_err(),
+        "a contract-violating receipt is never delivered"
+    );
+
+    // A `tool_calls` terminal with no calls is rejected the same way.
+    let (events, receipt) = v2_tool_relay(|identity| {
+        let mut script = tools::test_support::ScriptedToolWorker::weather(identity);
+        script.calls.clear();
+        script
+    })
+    .await;
+    assert!(matches!(
+        events.last(),
+        Some(JobEvent::Final { result, .. }) if result.completion == Completion::Error
+    ));
+    assert!(receipt.is_err());
+}
+
+#[test]
+fn batch_tool_outcome_applies_the_request_contract() {
+    let spec = tool_inference_spec(&loaded_test_model_cid());
+    let chunk = |seq: u64, call: &phase_protocol::ToolCall| {
+        JobEvent::Output(phase_protocol::OutputChunk {
+            kind: phase_protocol::OUTPUT_CHUNK_KIND_TOOL_CALL.to_string(),
+            data: serde_json::to_vec(call).unwrap().into(),
+            seq,
+        })
+    };
+    let good = tools::test_support::call("c1", "get_weather", "{}");
+    let rogue = tools::test_support::call("c2", "delete_everything", "{}");
+    assert!(batch_tool_outcome(&spec, &[chunk(0, &good)], &Completion::ToolCalls).is_ok());
+    assert!(batch_tool_outcome(&spec, &[chunk(0, &rogue)], &Completion::ToolCalls).is_err());
+    assert!(batch_tool_outcome(&spec, &[chunk(0, &good)], &Completion::Stop).is_err());
+    assert!(batch_tool_outcome(&spec, &[], &Completion::ToolCalls).is_err());
+    assert!(batch_tool_outcome(&spec, &[], &Completion::Stop).is_ok());
 }

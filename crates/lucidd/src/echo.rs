@@ -379,6 +379,7 @@ mod tests {
                 },
             }],
             tool_choice: None,
+            parallel_tool_calls: None,
         };
         let mut history_only = declared.clone();
         history_only.tools.clear();
