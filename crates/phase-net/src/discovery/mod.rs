@@ -27,7 +27,7 @@ use libp2p::{
     },
     mdns,
     multiaddr::Protocol,
-    relay, rendezvous,
+    ping, relay, rendezvous,
     request_response::{self, cbor, json, OutboundRequestId, ProtocolSupport, ResponseChannel},
     swarm::{
         behaviour::toggle::Toggle,
@@ -933,6 +933,7 @@ mod combined_behaviour {
         pub(super) relay_server: Toggle<relay::Behaviour>,
         pub(super) dcutr: Toggle<dcutr::Behaviour>,
         pub(super) identify: Toggle<identify::Behaviour>,
+        pub(super) ping: ping::Behaviour,
         pub(super) autonat_client: Toggle<autonat::v2::client::Behaviour>,
         pub(super) autonat_server: Toggle<autonat::v2::server::Behaviour>,
         pub(super) rendezvous_client: Toggle<rendezvous::client::Behaviour>,
@@ -1274,6 +1275,11 @@ impl Discovery {
                     relay_server,
                     dcutr,
                     identify,
+                    ping: ping::Behaviour::new(
+                        ping::Config::new()
+                            .with_interval(Duration::from_secs(15))
+                            .with_timeout(Duration::from_secs(15)),
+                    ),
                     autonat_client,
                     autonat_server,
                     rendezvous_client,
@@ -3394,6 +3400,37 @@ impl Driver {
         })
     }
 
+    /// Close redundant relayed circuits to `peer` once a direct or DCUtR
+    /// connection is up. Pinned `libp2p-stream` chooses among established
+    /// connections randomly, so leaving a relayed circuit open causes new
+    /// `/phase/shard-rpc/1.0.0` tunnels to silently ride the slow/capped relay
+    /// and ties up relay server circuit slots during roaming.
+    fn prune_relayed_connections(&mut self, peer: PeerId) {
+        if !self.has_direct_connection(&peer) {
+            return;
+        }
+        let relayed_ids: Vec<ConnectionId> = self
+            .connection_paths
+            .iter()
+            .filter_map(|(&cid, conn)| {
+                (conn.peer_id == peer && conn.path == ReachabilityPath::Relayed).then_some(cid)
+            })
+            .collect();
+        for cid in relayed_ids {
+            debug!(%peer, ?cid, "pruning redundant relayed connection in favor of direct path");
+            let _ = self.swarm.close_connection(cid);
+        }
+    }
+
+    fn expire_listen_address(&mut self, address: &Multiaddr) {
+        self.swarm.remove_external_address(address);
+        self.observed_addresses
+            .retain(|candidate| candidate != address);
+        if self.swarm.external_addresses().next().is_none() {
+            self.nat_reachability = NatReachability::Unknown;
+        }
+    }
+
     fn listen(&mut self, raw: String, reply: oneshot::Sender<Result<()>>) {
         let address = match raw.parse::<Multiaddr>() {
             Ok(address) => address,
@@ -3841,6 +3878,17 @@ impl Driver {
             SwarmEvent::Behaviour(CombinedBehaviourEvent::Identify(event)) => {
                 self.handle_identify_event(event);
             }
+            SwarmEvent::Behaviour(CombinedBehaviourEvent::Ping(event)) => {
+                if let Err(error) = event.result {
+                    debug!(
+                        peer = %event.peer,
+                        connection = ?event.connection,
+                        %error,
+                        "reachability: ping failed; closing unresponsive connection"
+                    );
+                    let _ = self.swarm.close_connection(event.connection);
+                }
+            }
             SwarmEvent::Behaviour(CombinedBehaviourEvent::AutonatClient(event)) => {
                 self.handle_autonat_client_event(event);
             }
@@ -3868,6 +3916,28 @@ impl Driver {
                     info!("Circuit-relay reservation exposed address: {}", address);
                 }
             }
+            SwarmEvent::ExpiredListenAddr { address, .. } => {
+                if address
+                    .iter()
+                    .any(|part| matches!(part, Protocol::P2pCircuit))
+                {
+                    warn!(%address, "circuit-relay reservation address expired");
+                }
+                self.expire_listen_address(&address);
+            }
+            SwarmEvent::ListenerClosed {
+                addresses, reason, ..
+            } => {
+                for address in &addresses {
+                    if address
+                        .iter()
+                        .any(|part| matches!(part, Protocol::P2pCircuit))
+                    {
+                        warn!(%address, ?reason, "circuit-relay listener closed; maintenance will re-reserve");
+                    }
+                    self.expire_listen_address(address);
+                }
+            }
             SwarmEvent::ConnectionEstablished {
                 peer_id,
                 connection_id,
@@ -3884,6 +3954,7 @@ impl Driver {
                 info!(%peer_id, ?path, "Connected to peer");
                 if !endpoint.is_relayed() {
                     self.finish_relay_listens(peer_id, None);
+                    self.prune_relayed_connections(peer_id);
                 }
             }
             SwarmEvent::OutgoingConnectionError {
@@ -3975,6 +4046,7 @@ impl Driver {
                     ?connection_id,
                     "reachability: DCUtR established a direct connection"
                 );
+                self.prune_relayed_connections(event.remote_peer_id);
             }
             Err(error) => {
                 debug!(

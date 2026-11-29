@@ -439,6 +439,9 @@ const RENDEZVOUS_TTL_SECONDS: u64 = 2 * 60 * 60;
 const RENDEZVOUS_DISCOVER_LIMIT: u64 = 64;
 const RENDEZVOUS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const REACHABILITY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const RELAY_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const RELAY_RESERVE_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15);
+const RELAY_RESERVE_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
 const REACHABILITY_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
@@ -728,39 +731,128 @@ fn acquire_identity_instance_lock(
     }
 }
 
+fn has_active_relay_circuit(addresses: &[Multiaddr], relay_peer: &PeerId) -> bool {
+    let expected = format!("/p2p/{relay_peer}/p2p-circuit");
+    addresses
+        .iter()
+        .any(|addr| addr.to_string().contains(&expected))
+}
+
+fn next_relay_backoff(failures: u32, relay_peer: &PeerId) -> std::time::Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    let base_secs = RELAY_RESERVE_MIN_BACKOFF
+        .as_secs()
+        .saturating_mul(1_u64 << shift)
+        .min(RELAY_RESERVE_MAX_BACKOFF.as_secs());
+    // Small deterministic per-peer jitter (0..=4s) avoids synchronized thundering herds.
+    let jitter_secs = u64::from(relay_peer.to_bytes().last().copied().unwrap_or(0) % 5);
+    std::time::Duration::from_secs(base_secs.saturating_add(jitter_secs))
+}
+
 fn start_reachability_maintenance(
     discovery: Arc<Discovery>,
-    rendezvous_nodes: Vec<PeerId>,
+    relay_targets: Vec<(PeerId, String)>,
     register_worker: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let now = tokio::time::Instant::now();
-        let mut registration_due = rendezvous_nodes
+        let mut registration_due = relay_targets
             .iter()
-            .copied()
-            .map(|peer| (peer, now))
+            .map(|(peer, _)| (*peer, now))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut retry_soon = true;
+        let mut discovery_due = relay_targets
+            .iter()
+            .map(|(peer, _)| (*peer, now))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut reserve_due = relay_targets
+            .iter()
+            .map(|(peer, _)| (*peer, now))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut reserve_failures = std::collections::HashMap::<PeerId, u32>::new();
+
         loop {
-            let mut has_relay_address = false;
-            match discovery.listen_addrs().await {
-                Ok(addresses) => {
-                    for address in addresses {
-                        if address.to_string().contains("/p2p-circuit") {
-                            has_relay_address = true;
-                            if let Err(error) = discovery.add_external_address(address).await {
-                                tracing::debug!(%error, "relay address is not yet externally advertisable");
-                            }
-                        }
-                    }
-                }
+            let mut listen_addrs = match discovery.listen_addrs().await {
+                Ok(addresses) => addresses,
                 Err(error) => {
                     tracing::warn!(%error, "could not inspect relay reservation addresses");
+                    Vec::new()
+                }
+            };
+
+            // Reconcile missing circuit-relay reservations (covers boot-time
+            // offline starts and Wi-Fi <-> Cellular ListenerClosed drops).
+            let now = tokio::time::Instant::now();
+            let mut restored_any = false;
+            for (relay_peer, reservation_addr) in &relay_targets {
+                if has_active_relay_circuit(&listen_addrs, relay_peer) {
+                    reserve_failures.remove(relay_peer);
+                    continue;
+                }
+                let due = reserve_due.get(relay_peer).copied().unwrap_or(now);
+                if now < due {
+                    continue;
+                }
+                match tokio::time::timeout(
+                    REACHABILITY_OPERATION_TIMEOUT,
+                    discovery.listen(reservation_addr),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        reserve_failures.remove(relay_peer);
+                        reserve_due.insert(*relay_peer, now + RELAY_RECONCILE_INTERVAL);
+                        // Force immediate rendezvous re-registration with the fresh circuit.
+                        registration_due.insert(*relay_peer, now);
+                        restored_any = true;
+                        tracing::info!(relay = %relay_peer, "circuit-relay reservation restored");
+                    }
+                    Ok(Err(error)) => {
+                        let count = reserve_failures
+                            .entry(*relay_peer)
+                            .and_modify(|c| *c = c.saturating_add(1))
+                            .or_insert(1);
+                        let backoff = next_relay_backoff(*count, relay_peer);
+                        reserve_due.insert(*relay_peer, now + backoff);
+                        tracing::warn!(
+                            relay = %relay_peer,
+                            retry_in_secs = backoff.as_secs(),
+                            %error,
+                            "circuit-relay re-reservation failed"
+                        );
+                    }
+                    Err(_) => {
+                        let count = reserve_failures
+                            .entry(*relay_peer)
+                            .and_modify(|c| *c = c.saturating_add(1))
+                            .or_insert(1);
+                        let backoff = next_relay_backoff(*count, relay_peer);
+                        reserve_due.insert(*relay_peer, now + backoff);
+                        tracing::warn!(
+                            relay = %relay_peer,
+                            retry_in_secs = backoff.as_secs(),
+                            "circuit-relay re-reservation timed out"
+                        );
+                    }
+                }
+            }
+            if restored_any {
+                if let Ok(refreshed) = discovery.listen_addrs().await {
+                    listen_addrs = refreshed;
+                }
+            }
+
+            let mut has_relay_address = false;
+            for address in &listen_addrs {
+                if address.to_string().contains("/p2p-circuit") {
+                    has_relay_address = true;
+                    if let Err(error) = discovery.add_external_address(address.clone()).await {
+                        tracing::debug!(%error, "relay address is not yet externally advertisable");
+                    }
                 }
             }
 
             let now = tokio::time::Instant::now();
-            for rendezvous_node in &rendezvous_nodes {
+            for (rendezvous_node, _) in &relay_targets {
                 let registration_is_due = registration_due
                     .get(rendezvous_node)
                     .is_none_or(|due| now >= *due);
@@ -787,13 +879,11 @@ fn start_reachability_maintenance(
                             );
                         }
                         Ok(Err(error)) => {
-                            retry_soon = true;
                             registration_due
                                 .insert(*rendezvous_node, now + REACHABILITY_RETRY_INTERVAL);
                             tracing::warn!(relay = %rendezvous_node, %error, "worker rendezvous registration failed");
                         }
                         Err(_) => {
-                            retry_soon = true;
                             registration_due
                                 .insert(*rendezvous_node, now + REACHABILITY_RETRY_INTERVAL);
                             tracing::warn!(relay = %rendezvous_node, "worker rendezvous registration timed out");
@@ -801,38 +891,43 @@ fn start_reachability_maintenance(
                     }
                 }
 
-                match tokio::time::timeout(
-                    REACHABILITY_OPERATION_TIMEOUT,
-                    discovery.discover_rendezvous(
-                        *rendezvous_node,
-                        Some(LUCID_RENDEZVOUS_NAMESPACE),
-                        RENDEZVOUS_DISCOVER_LIMIT,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(peers)) => tracing::debug!(
-                        relay = %rendezvous_node,
-                        peers = peers.len(),
-                        "bounded rendezvous discovery refreshed"
-                    ),
-                    Ok(Err(error)) => {
-                        retry_soon = true;
-                        tracing::warn!(relay = %rendezvous_node, %error, "rendezvous discovery failed");
-                    }
-                    Err(_) => {
-                        retry_soon = true;
-                        tracing::warn!(relay = %rendezvous_node, "rendezvous discovery timed out");
+                let discovery_is_due = discovery_due
+                    .get(rendezvous_node)
+                    .is_none_or(|due| now >= *due);
+                if discovery_is_due {
+                    match tokio::time::timeout(
+                        REACHABILITY_OPERATION_TIMEOUT,
+                        discovery.discover_rendezvous(
+                            *rendezvous_node,
+                            Some(LUCID_RENDEZVOUS_NAMESPACE),
+                            RENDEZVOUS_DISCOVER_LIMIT,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(peers)) => {
+                            discovery_due
+                                .insert(*rendezvous_node, now + RENDEZVOUS_REFRESH_INTERVAL);
+                            tracing::debug!(
+                                relay = %rendezvous_node,
+                                peers = peers.len(),
+                                "bounded rendezvous discovery refreshed"
+                            );
+                        }
+                        Ok(Err(error)) => {
+                            discovery_due
+                                .insert(*rendezvous_node, now + REACHABILITY_RETRY_INTERVAL);
+                            tracing::warn!(relay = %rendezvous_node, %error, "rendezvous discovery failed");
+                        }
+                        Err(_) => {
+                            discovery_due
+                                .insert(*rendezvous_node, now + REACHABILITY_RETRY_INTERVAL);
+                            tracing::warn!(relay = %rendezvous_node, "rendezvous discovery timed out");
+                        }
                     }
                 }
             }
-            tokio::time::sleep(if retry_soon {
-                REACHABILITY_RETRY_INTERVAL
-            } else {
-                RENDEZVOUS_REFRESH_INTERVAL
-            })
-            .await;
-            retry_soon = false;
+            tokio::time::sleep(RELAY_RECONCILE_INTERVAL).await;
         }
     })
 }
@@ -1212,6 +1307,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec![
             format!("/ip4/0.0.0.0/tcp/{}", cli.libp2p_port),
             format!("/ip6/::/tcp/{}", cli.libp2p_port),
+            format!("/ip4/0.0.0.0/udp/{}/quic-v1", cli.libp2p_port),
+            format!("/ip6/::/udp/{}/quic-v1", cli.libp2p_port),
         ]
     } else {
         cli.listen_addresses.clone()
@@ -1255,7 +1352,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             raw_candidates.extend(resolved_bootstrap_peers);
         }
         let mut seen = HashSet::new();
-        let mut rendezvous_nodes = Vec::new();
+        let mut relay_targets = Vec::new();
         for (index, raw) in raw_candidates.into_iter().enumerate() {
             let target = relay_reservation_target(&raw);
             let (relay_peer, reservation_addr) = match target {
@@ -1271,7 +1368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !seen.insert(relay_peer) {
                 continue;
             }
-            if rendezvous_nodes.len() >= MAX_RELAY_CLIENT_CANDIDATES {
+            if relay_targets.len() >= MAX_RELAY_CLIENT_CANDIDATES {
                 tracing::warn!(
                     cap = MAX_RELAY_CLIENT_CANDIDATES,
                     "relay candidate set truncated at the client cap"
@@ -1281,19 +1378,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match discovery.listen(&reservation_addr).await {
                 Ok(()) => {
                     tracing::info!(relay = %relay_peer, "circuit-relay reservation requested");
-                    rendezvous_nodes.push(relay_peer);
                 }
                 Err(error) => {
-                    tracing::warn!(relay = %relay_peer, %error, "circuit-relay reservation request failed");
+                    tracing::warn!(
+                        relay = %relay_peer,
+                        %error,
+                        "initial circuit-relay reservation request failed; maintenance will retry"
+                    );
                 }
             }
+            relay_targets.push((relay_peer, reservation_addr));
         }
-        if rendezvous_nodes.is_empty() {
+        if relay_targets.is_empty() {
             None
         } else {
             Some(start_reachability_maintenance(
                 discovery.clone(),
-                rendezvous_nodes,
+                relay_targets,
                 !no_local_worker,
             ))
         }
@@ -2907,5 +3008,27 @@ mod tests {
         let third = acquire_identity_instance_lock(&id_path)
             .expect("lock succeeds again after first holder drops");
         drop(third);
+    }
+
+    #[test]
+    fn relay_circuit_matching_and_backoff_stay_bounded() {
+        let relay_a = PeerId::random();
+        let relay_b = PeerId::random();
+        let circuit_a: Multiaddr = format!("/ip4/198.51.100.10/tcp/4001/p2p/{relay_a}/p2p-circuit")
+            .parse()
+            .unwrap();
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+
+        assert!(has_active_relay_circuit(&[direct.clone(), circuit_a.clone()], &relay_a));
+        assert!(!has_active_relay_circuit(&[direct, circuit_a], &relay_b));
+
+        let b1 = next_relay_backoff(1, &relay_a);
+        let b2 = next_relay_backoff(2, &relay_a);
+        let b3 = next_relay_backoff(3, &relay_a);
+        let b10 = next_relay_backoff(10, &relay_a);
+        assert!(b1 >= RELAY_RESERVE_MIN_BACKOFF);
+        assert!(b2 > b1);
+        assert!(b3 > b2);
+        assert!(b10 <= RELAY_RESERVE_MAX_BACKOFF + std::time::Duration::from_secs(4));
     }
 }

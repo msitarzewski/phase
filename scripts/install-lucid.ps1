@@ -12,6 +12,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    # Windows PowerShell 5.1 (.NET Framework 4.8) may default to older TLS protocols.
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+}
+
 $Target = "x86_64-pc-windows-msvc"
 
 function Invoke-LucidDownload {
@@ -21,6 +27,7 @@ function Invoke-LucidDownload {
     )
 
     Invoke-WebRequest `
+        -UseBasicParsing `
         -Uri $Uri `
         -OutFile $Destination `
         -Headers @{
@@ -97,14 +104,23 @@ if ($Repo -notmatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$") {
 if ([string]::IsNullOrWhiteSpace($Tag)) {
     throw "Tag cannot be empty"
 }
-if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
-        [System.Runtime.InteropServices.OSPlatform]::Windows
-    )) {
+$isWindowsHost = if ($PSVersionTable.PSEdition -eq "Desktop") {
+    $true
+}
+else {
+    [bool](Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue)
+}
+if (-not $isWindowsHost) {
     throw "This installer supports Windows only"
 }
-if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne
-        [System.Runtime.InteropServices.Architecture]::X64) {
-    throw "This installer supports Windows x86_64 only"
+$arch = if ($env:PROCESSOR_ARCHITEW6432) {
+    $env:PROCESSOR_ARCHITEW6432
+}
+else {
+    $env:PROCESSOR_ARCHITECTURE
+}
+if ($arch -ne "AMD64") {
+    throw "This installer supports Windows x86_64 only (detected: $arch)"
 }
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lucid-install-" + [guid]::NewGuid().ToString("N"))

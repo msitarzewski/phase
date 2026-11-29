@@ -946,11 +946,13 @@ pub const SHARD_RPC_SCHEMA_VERSION: u16 = 1;
 pub const SHARD_RPC_MAX_REASON_BYTES: usize = 1024;
 
 /// Silence bound: a tunnel with no bytes in either direction for this long
-/// is torn down. Long-lived tunnels are legitimately quiet between uses, so
-/// the bound is generous but always finite.
+/// is torn down. Long-lived shard-rpc tunnels are legitimately quiet between
+/// bursts (dead peers are evicted in ~15-30 s by libp2p ping), so the default
+/// stays at 2 hours — matching the prior protocol cap for backward
+/// compatibility with peers already running v0.2.0-rc builds.
 pub const SHARD_RPC_MIN_IDLE_TIMEOUT_MS: u64 = 1_000;
-pub const SHARD_RPC_MAX_IDLE_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1000;
-pub const SHARD_RPC_DEFAULT_IDLE_TIMEOUT_MS: u64 = 30 * 60 * 1000;
+pub const SHARD_RPC_MAX_IDLE_TIMEOUT_MS: u64 = 12 * 60 * 60 * 1000;
+pub const SHARD_RPC_DEFAULT_IDLE_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// Total lifetime bound of one tunnel session, regardless of activity.
 pub const SHARD_RPC_MIN_SESSION_MS: u64 = 1_000;
