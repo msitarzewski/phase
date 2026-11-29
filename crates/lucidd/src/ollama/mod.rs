@@ -41,7 +41,9 @@ use phase_manifest::ManifestBuilder;
 use phase_net::{PeerId, ReachabilityConnection, ReachabilityPath};
 use phase_protocol::{
     ChatMessage as PhaseChatMessage, ChatRole as PhaseChatRole, Completion, InferenceJobSpec,
-    JobEvent, JobHandle, JobSpec, OutputChunk, SamplingParams,
+    JobEvent, JobHandle, JobSpec, OutputChunk, SamplingParams, ToolCall, ToolChoice,
+    ToolDefinition, ToolFunctionCall, ToolFunctionDefinition, WorkerError,
+    OUTPUT_CHUNK_KIND_TOOL_CALL,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -81,18 +83,88 @@ pub struct ChatRequest {
     pub options: Option<serde_json::Value>,
     #[serde(default)]
     pub format: Option<serde_json::Value>,
+    /// Function tools (OpenAI/Ollama `{"type":"function","function":{...}}`
+    /// shape). `null` and `[]` both mean "no tools".
     #[serde(default)]
     pub tools: Option<serde_json::Value>,
+    /// `"auto" | "none" | "required" | {"type":"function","function":{"name"}}`.
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct WireMessage {
     pub role: String,
-    #[serde(default)]
+    /// Clients send `null` (or omit it) on assistant tool-call turns.
+    #[serde(default, deserialize_with = "nullable_string")]
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<WireToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Ollama's name for the function a `role: "tool"` result answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// A tool call in conversation history. Ollama clients send `arguments` as a
+/// JSON object; OpenAI clients send it as a JSON-encoded string. Both are
+/// accepted and normalized to the protocol's JSON object string.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WireToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+    pub function: WireToolCallFunction,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WireToolCallFunction {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+}
+
+/// A declared tool: `{"type":"function","function":{"name","description","parameters"}}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireTool {
+    #[serde(rename = "type")]
+    kind: String,
+    function: WireToolFunction,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireToolFunction {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    parameters: Option<serde_json::Value>,
+    /// OpenAI structured-output strictness. llama.cpp cannot guarantee it,
+    /// so only `false`/absent is accepted.
+    #[serde(default)]
+    strict: Option<bool>,
+}
+
+fn nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Serialize)]
@@ -549,7 +621,11 @@ impl TelemetryTracker {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = inner.active.iter().map(ActiveRequestRecord::snapshot).collect();
+        let active = inner
+            .active
+            .iter()
+            .map(ActiveRequestRecord::snapshot)
+            .collect();
         let recent = inner.recent.iter().cloned().collect();
         (active, recent)
     }
@@ -562,12 +638,7 @@ struct RequestTelemetryGuard {
 }
 
 impl RequestTelemetryGuard {
-    fn set_routed(
-        &self,
-        resolved_model: &str,
-        route: Option<&str>,
-        trust_label: Option<&str>,
-    ) {
+    fn set_routed(&self, resolved_model: &str, route: Option<&str>, trust_label: Option<&str>) {
         self.tracker
             .set_routed(self.id, resolved_model, route, trust_label);
     }
@@ -576,12 +647,7 @@ impl RequestTelemetryGuard {
         self.tracker.record_token(self.id);
     }
 
-    fn finish(
-        mut self,
-        done_reason: &str,
-        trust_label: Option<&str>,
-        final_tokens: Option<u64>,
-    ) {
+    fn finish(mut self, done_reason: &str, trust_label: Option<&str>, final_tokens: Option<u64>) {
         self.finished = true;
         let phase = if matches!(done_reason, "error" | "cancelled") {
             "error"
@@ -767,10 +833,17 @@ async fn route_job(
     state: &AppState,
     model: &str,
     local_only: bool,
+    requires_tools: bool,
 ) -> Result<(RouteDecision, String), Box<Response>> {
-    let (decision, cid) = state.router.route_with_cid(model, local_only).await;
+    let (decision, cid) = state
+        .router
+        .route_with_requirements(model, local_only, requires_tools)
+        .await;
     if let RouteVia::Refused { reason } = &decision.via {
         tracing::info!(model = %sanitize_for_log(model), "router refused HTTP model request");
+        if requires_tools && crate::router::tools::is_tool_backend_refusal(reason) {
+            return Err(Box::new(invalid_request_response(TOOL_BACKEND_UNSUPPORTED)));
+        }
         return Err(Box::new(refused_response(reason)));
     }
     let cid = cid.ok_or_else(|| Box::new(refused_response("model CID resolution failed")))?;
@@ -859,6 +932,12 @@ fn build_router(
         .route("/api/embed", post(handle_embed))
         .route("/api/embeddings", post(handle_embeddings))
         .route("/api/pull", post(handle_pull))
+        // OpenAI-compatible chat surface over the same signed pipeline.
+        .route(
+            "/v1/chat/completions",
+            post(openai::handle_chat_completions),
+        )
+        .route("/v1/models", get(openai::handle_models))
         .route("/api/lucid/status", get(handle_consumer_status))
         .route("/api/lucid/peers", get(handle_control_peers))
         .route("/api/lucid/telemetry", get(handle_control_telemetry))
@@ -1293,11 +1372,7 @@ async fn handle_control_telemetry(
         .collect();
 
     let resident_models: Vec<String> = match monitor.resident_models.as_ref() {
-        Some(provider) => provider()
-            .await
-            .into_iter()
-            .map(|m| m.name)
-            .collect(),
+        Some(provider) => provider().await.into_iter().map(|m| m.name).collect(),
         None => Vec::new(),
     };
 
@@ -2668,8 +2743,19 @@ fn show_response_from_caps(caps: &crate::registry::ModelCapabilities) -> ShowRes
     );
     ShowResponse {
         details: model_details_from_caps(caps),
-        capabilities: vec!["completion"],
+        capabilities: model_capabilities(caps),
         model_info,
+    }
+}
+
+/// Ollama `/api/show` capabilities. Clients such as Open WebUI only offer
+/// native function calling when `"tools"` is listed; only llama.cpp executes
+/// tool calls.
+fn model_capabilities(caps: &crate::registry::ModelCapabilities) -> Vec<&'static str> {
+    if crate::router::tools::backend_supports_tool_calling(&caps.backend) {
+        vec!["completion", "tools"]
+    } else {
+        vec!["completion"]
     }
 }
 
@@ -2731,11 +2817,7 @@ fn show_response_from_installed_and_caps(
                 .map(|caps| caps.quantization.clone())
                 .unwrap_or_else(|| "unknown".to_string()),
         },
-        capabilities: if caps.is_some() {
-            vec!["completion"]
-        } else {
-            Vec::new()
-        },
+        capabilities: caps.map(model_capabilities).unwrap_or_default(),
         model_info,
     }
 }
@@ -2819,12 +2901,6 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
     if request.format.is_some() {
         return Err("structured format is not supported");
     }
-    if request.tools.as_ref().is_some_and(|tools| {
-        !matches!(tools, serde_json::Value::Null)
-            && tools.as_array().is_none_or(|arr| !arr.is_empty())
-    }) {
-        return Err("tools are not supported");
-    }
     let mut total_chars = 0usize;
     for message in &request.messages {
         if parse_role(&message.role).is_none() {
@@ -2842,6 +2918,236 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// The tool-calling parts of a chat request, translated to the protocol.
+#[derive(Debug, Default)]
+struct WireToolRequest {
+    messages: Vec<PhaseChatMessage>,
+    tools: Vec<ToolDefinition>,
+    tool_choice: Option<ToolChoice>,
+}
+
+/// Translate chat messages, tools and tool choice into protocol types.
+/// Shared by Ollama `/api/chat` and OpenAI `/v1/chat/completions`. Error
+/// messages are fixed literals: they never echo tool names, schemas or
+/// arguments.
+fn chat_tool_request_from_wire(
+    messages: &[WireMessage],
+    tools: Option<&serde_json::Value>,
+    tool_choice: Option<&serde_json::Value>,
+) -> Result<WireToolRequest, String> {
+    let messages = messages
+        .iter()
+        .map(chat_message_from_wire)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(WireToolRequest {
+        messages,
+        tools: tools_from_wire(tools)?,
+        tool_choice: tool_choice_from_wire(tool_choice)?,
+    })
+}
+
+fn chat_message_from_wire(message: &WireMessage) -> Result<PhaseChatMessage, String> {
+    let role = parse_role(&message.role)
+        .ok_or_else(|| "chat message role must be system, user, assistant, or tool".to_string())?;
+    let name = match (&message.tool_name, &message.name) {
+        (Some(tool_name), Some(name)) if tool_name != name => {
+            return Err("message tool_name and name must agree".to_string())
+        }
+        (Some(name), _) | (None, Some(name)) => Some(name.clone()),
+        (None, None) => None,
+    };
+    Ok(PhaseChatMessage {
+        role,
+        content: message.content.clone(),
+        images: message.images.clone(),
+        tool_calls: message
+            .tool_calls
+            .iter()
+            .map(tool_call_from_wire)
+            .collect::<Result<Vec<_>, _>>()?,
+        tool_call_id: message.tool_call_id.clone(),
+        name,
+    })
+}
+
+fn tool_call_from_wire(call: &WireToolCall) -> Result<ToolCall, String> {
+    let arguments_json = match &call.function.arguments {
+        None | Some(serde_json::Value::Null) => "{}".to_string(),
+        Some(serde_json::Value::String(encoded)) if encoded.trim().is_empty() => "{}".to_string(),
+        Some(serde_json::Value::String(encoded)) => encoded.clone(),
+        Some(object @ serde_json::Value::Object(_)) => serde_json::to_string(object)
+            .map_err(|_| "tool call arguments could not be encoded".to_string())?,
+        Some(_) => {
+            return Err("tool call arguments must be a JSON object or JSON string".to_string())
+        }
+    };
+    Ok(ToolCall {
+        id: call.id.clone().unwrap_or_default(),
+        r#type: call.kind.clone().unwrap_or_else(|| "function".to_string()),
+        function: ToolFunctionCall {
+            name: call.function.name.clone(),
+            arguments_json,
+        },
+    })
+}
+
+fn tools_from_wire(tools: Option<&serde_json::Value>) -> Result<Vec<ToolDefinition>, String> {
+    let entries = match tools {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(_) => return Err("tools must be an array".to_string()),
+    };
+    if entries.len() > crate::router::tools::MAX_TOOLS_PER_REQUEST {
+        return Err(format!(
+            "tool count exceeds {} per request",
+            crate::router::tools::MAX_TOOLS_PER_REQUEST
+        ));
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let tool: WireTool = serde_json::from_value(entry.clone())
+                .map_err(|_| "each tool must be {\"type\":\"function\",\"function\":{\"name\",\"description\",\"parameters\"}}".to_string())?;
+            if tool.function.strict == Some(true) {
+                return Err("strict tool schemas are not supported".to_string());
+            }
+            let parameters_json = match tool.function.parameters {
+                None | Some(serde_json::Value::Null) => None,
+                // `serde_json` maps are ordered, so this is a canonical encoding.
+                Some(schema) => Some(
+                    serde_json::to_string(&schema)
+                        .map_err(|_| "tool parameter schema could not be encoded".to_string())?,
+                ),
+            };
+            Ok(ToolDefinition {
+                r#type: tool.kind,
+                function: ToolFunctionDefinition {
+                    name: tool.function.name,
+                    description: tool.function.description,
+                    parameters_json,
+                },
+            })
+        })
+        .collect()
+}
+
+fn tool_choice_from_wire(choice: Option<&serde_json::Value>) -> Result<Option<ToolChoice>, String> {
+    const INVALID: &str =
+        "tool_choice must be \"auto\", \"none\", \"required\", or {\"type\":\"function\",\"function\":{\"name\"}}";
+    let Some(choice) = choice else {
+        return Ok(None);
+    };
+    match choice {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(mode) => match mode.as_str() {
+            "auto" => Ok(Some(ToolChoice::Auto)),
+            "none" => Ok(Some(ToolChoice::None)),
+            "required" => Ok(Some(ToolChoice::Required)),
+            _ => Err(INVALID.to_string()),
+        },
+        serde_json::Value::Object(object) => {
+            let function_type = object.get("type").and_then(serde_json::Value::as_str);
+            let name = object
+                .get("function")
+                .and_then(serde_json::Value::as_object)
+                .filter(|function| function.len() == 1)
+                .and_then(|function| function.get("name"))
+                .and_then(serde_json::Value::as_str);
+            match (function_type, name, object.len()) {
+                (Some("function"), Some(name), 2) => Ok(Some(ToolChoice::Function {
+                    name: name.to_string(),
+                })),
+                _ => Err(INVALID.to_string()),
+            }
+        }
+        _ => Err(INVALID.to_string()),
+    }
+}
+
+/// Validate one committed chat output chunk. `"token"` chunks are text;
+/// `"tool_call"` chunks are accepted only when the request declared tools,
+/// must decode to a bounded, valid [`ToolCall`], and must follow all text.
+/// Calls are collected (not exposed) so they can be released only after the
+/// terminal receipt verifies.
+fn validated_chat_chunk<'a>(
+    chunk: &'a OutputChunk,
+    next_output_seq: &mut u64,
+    tool_calls: &mut Option<Vec<ToolCall>>,
+) -> Result<Option<&'a str>, String> {
+    if chunk.kind != OUTPUT_CHUNK_KIND_TOOL_CALL {
+        if tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) {
+            return Err("worker emitted text after a tool call".to_string());
+        }
+        return validated_text_chunk(chunk, next_output_seq).map(Some);
+    }
+    let Some(calls) = tool_calls.as_mut() else {
+        return Err("worker emitted a tool call for a request without tools".to_string());
+    };
+    if chunk.seq != *next_output_seq {
+        return Err("worker emitted an out-of-sequence tool call chunk".to_string());
+    }
+    if calls.len() >= crate::router::tools::MAX_TOOL_CALLS_PER_TURN {
+        return Err("worker emitted too many tool calls".to_string());
+    }
+    let call: ToolCall = serde_json::from_slice(&chunk.data)
+        .map_err(|_| "worker emitted a malformed tool call chunk".to_string())?;
+    crate::router::tools::validate_tool_call(&call)
+        .map_err(|_| "worker emitted an invalid tool call".to_string())?;
+    if call.id.is_empty() {
+        return Err("worker emitted a tool call without an id".to_string());
+    }
+    *next_output_seq = next_output_seq
+        .checked_add(1)
+        .ok_or_else(|| "worker output sequence overflowed".to_string())?;
+    calls.push(call);
+    Ok(None)
+}
+
+/// Ollama wire shape for emitted tool calls: `arguments` is a JSON *object*,
+/// and `function.index` lets Open WebUI accumulate calls by position.
+fn ollama_tool_calls_json(calls: &[ToolCall]) -> serde_json::Value {
+    serde_json::Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                serde_json::json!({
+                    "id": call.id,
+                    "function": {
+                        "index": index,
+                        "name": call.function.name,
+                        "arguments": tool_arguments_object(call),
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Arguments were validated as a JSON object when the chunk was accepted.
+fn tool_arguments_object(call: &ToolCall) -> serde_json::Value {
+    serde_json::from_str(&call.function.arguments_json)
+        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+}
+
+/// Router or worker refusals that are the client's fault for tool requests.
+fn tool_request_rejection(error: &RouterError) -> Option<Response> {
+    match error {
+        RouterError::Worker(WorkerError::BadManifest(reason)) => Some(invalid_request_response(
+            &format!("tool request rejected: {}", sanitize_for_log(reason)),
+        )),
+        RouterError::Refused { reason }
+            if crate::router::tools::is_tool_backend_refusal(reason) =>
+        {
+            Some(invalid_request_response(TOOL_BACKEND_UNSUPPORTED))
+        }
+        _ => None,
+    }
+}
+
+const TOOL_BACKEND_UNSUPPORTED: &str =
+    "tool calling requires a llama.cpp backend; no eligible executor for this model supports it";
 
 fn validate_generate_request(request: &GenerateRequest) -> Result<(), &'static str> {
     if request.system.is_some()
@@ -2970,7 +3276,7 @@ async fn handle_generate(
 
     // Route decision. Refusals short-circuit to 503 without ever
     // touching the worker.
-    let (decision, model_cid) = match route_job(&state, &model, local_only).await {
+    let (decision, model_cid) = match route_job(&state, &model, local_only, false).await {
         Ok(route) => route,
         Err(response) => {
             telemetry_guard.fail_unresolved("refused");
@@ -3007,6 +3313,8 @@ async fn handle_generate(
         sampling,
         max_tokens: Some(max_tokens),
         stream: stream_mode,
+        tools: Vec::new(),
+        tool_choice: None,
     });
 
     // Sign with the AppState identity. Each call's `created_at` differs by
@@ -3222,15 +3530,40 @@ async fn handle_chat(
     if let Err(error) = validate_chat_request(&req) {
         return invalid_request_response(error);
     }
+    // Translate and bound the tool-calling surface before routing, so a
+    // malformed tool request is a clean 400 that never reaches a worker.
+    let tool_request = match chat_tool_request_from_wire(
+        &req.messages,
+        req.tools.as_ref(),
+        req.tool_choice.as_ref(),
+    ) {
+        Ok(tool_request) => tool_request,
+        Err(error) => return invalid_request_response(&error),
+    };
+    let mut job = InferenceJobSpec {
+        model_cid: String::new(),
+        messages: tool_request.messages,
+        prompt: None,
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: None,
+        stream: req.stream.unwrap_or(true),
+        tools: tool_request.tools,
+        tool_choice: tool_request.tool_choice,
+    };
+    let uses_tools = job.uses_tools();
+    if let Err(error) = crate::router::tools::validate_tool_request(&job) {
+        return invalid_request_response(&error);
+    }
     let model = req.model.clone();
-    let stream_mode = req.stream.unwrap_or(true);
+    let stream_mode = job.stream;
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
 
     let local_only = parse_local_only(&headers);
 
     // Route decision (M5). Refusals short-circuit to 503 before we
     // build a manifest or touch a worker.
-    let (decision, model_cid) = match route_job(&state, &model, local_only).await {
+    let (decision, model_cid) = match route_job(&state, &model, local_only, uses_tools).await {
         Ok(route) => route,
         Err(response) => {
             telemetry_guard.fail_unresolved("refused");
@@ -3259,26 +3592,12 @@ async fn handle_chat(
         Err(error) => return invalid_request_response(&error),
     };
 
-    // Translate wire → JobSpec.
-    let messages: Vec<PhaseChatMessage> = req
-        .messages
-        .iter()
-        .map(|m| PhaseChatMessage {
-            role: parse_role(&m.role).expect("chat role validated before manifest construction"),
-            content: m.content.clone(),
-            images: m.images.clone(),
-        })
-        .collect();
-
-    let job_spec = JobSpec::Inference(InferenceJobSpec {
-        model_cid,
-        messages,
-        prompt: None,
-        resume_from: None,
-        sampling,
-        max_tokens: Some(max_tokens),
-        stream: stream_mode,
-    });
+    // Translate wire → JobSpec. Non-tool requests keep their v0.2.0 shape
+    // (all tool fields empty), so their canonical bytes are unchanged.
+    job.model_cid = model_cid;
+    job.sampling = sampling;
+    job.max_tokens = Some(max_tokens);
+    let job_spec = JobSpec::Inference(job);
 
     // Real signed manifest. M5 swapped the pseudo-manifest UUID for a
     // canonical Ed25519 signature over the job spec; `created_at` carries
@@ -3297,6 +3616,10 @@ async fn handle_chat(
         .await
     {
         Ok(t) => t,
+        Err(e) if uses_tools && tool_request_rejection(&e).is_some() => {
+            telemetry_guard.fail("refused");
+            return tool_request_rejection(&e).expect("checked by the match guard");
+        }
         Err(RouterError::Refused { reason }) => {
             telemetry_guard.fail("refused");
             return refused_response(&reason);
@@ -3318,14 +3641,16 @@ async fn handle_chat(
         let mut next_output_seq = 0u64;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
+        let mut tool_calls = uses_tools.then(Vec::new);
         while let Some(ev) = job_stream.next().await {
             match ev {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
-                    match validated_text_chunk(&chunk, &mut next_output_seq) {
-                        Ok(text) => {
+                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_calls) {
+                        Ok(Some(text)) => {
                             telemetry_guard.record_token();
                             acc.push_str(text);
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             tracing::error!(%job_id, seq = chunk.seq, "invalid chat output chunk");
                             terminal.observe_output_error(error);
@@ -3341,6 +3666,7 @@ async fn handle_chat(
                 _ => {}
             }
         }
+        terminal.require_tool_calls_only_for_tool_requests(uses_tools);
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
@@ -3354,10 +3680,14 @@ async fn handle_chat(
         }
 
         let total_duration = started_at.elapsed().as_nanos() as u64;
+        let mut message = serde_json::json!({ "role": "assistant", "content": acc });
+        if let Some(calls) = tool_calls.as_deref().filter(|calls| !calls.is_empty()) {
+            message["tool_calls"] = ollama_tool_calls_json(calls);
+        }
         let body = serde_json::json!({
             "model": model,
             "created_at": rfc3339_now(),
-            "message": { "role": "assistant", "content": acc },
+            "message": message,
             "done": true,
             "done_reason": terminal.done_reason(),
             "total_duration": total_duration,
@@ -3402,12 +3732,14 @@ async fn handle_chat(
         let mut completion_tokens = 0u64;
         let mut terminal = HttpTerminal::default();
         let mut next_output_seq = 0u64;
+        let mut tool_calls = uses_tools.then(Vec::new);
 
         while let Some(ev) = job_stream.next().await {
             match ev {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
-                    match validated_text_chunk(&chunk, &mut next_output_seq) {
-                        Ok(text) => {
+                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_calls) {
+                        Ok(None) => {}
+                        Ok(Some(text)) => {
                             telemetry_guard.record_token();
                             let payload = ChatChunkResponse {
                                 model: &model_for_body,
@@ -3443,6 +3775,7 @@ async fn handle_chat(
                 _ => {}
             }
         }
+        terminal.require_tool_calls_only_for_tool_requests(uses_tools);
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
         let total_duration = started_at.elapsed().as_nanos() as u64;
@@ -3453,6 +3786,27 @@ async fn handle_chat(
                 verification = ?finished_receipt.verification,
                 "terminal receipt resolved"
             );
+        }
+
+        // Tool calls are side-effect requests: release them only once the
+        // stream terminated cleanly and its receipt verified.
+        if let Some(calls) = tool_calls.as_deref().filter(|calls| !calls.is_empty()) {
+            if execution_failure_reason(&terminal, finished_receipt.verification).is_none() {
+                let payload = serde_json::json!({
+                    "model": &model_for_body,
+                    "created_at": rfc3339_now(),
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": ollama_tool_calls_json(calls),
+                    },
+                    "done": false,
+                });
+                if let Ok(mut bytes) = serde_json::to_vec(&payload) {
+                    bytes.push(b'\n');
+                    yield Ok(Frame::data(Bytes::from(bytes)));
+                }
+            }
         }
 
         let final_payload = ChatFinalResponse {
@@ -3621,7 +3975,7 @@ async fn run_embedding(
 
     // Route decision. Refusals short-circuit to 503 before we build a
     // manifest or touch a worker — identical to handle_chat.
-    let (decision, model_cid) = route_job(state, model, local_only).await?;
+    let (decision, model_cid) = route_job(state, model, local_only, false).await?;
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     tracing::info!(
@@ -4184,6 +4538,16 @@ impl HttpTerminal {
         }
     }
 
+    /// A `ToolCalls` terminal is meaningful only for a request that used
+    /// tools; anything else is a worker protocol violation.
+    fn require_tool_calls_only_for_tool_requests(&mut self, uses_tools: bool) {
+        if !uses_tools && matches!(self.completion, Some(Completion::ToolCalls)) {
+            self.observe_output_error(
+                "worker reported tool calls for a request without tools".to_string(),
+            );
+        }
+    }
+
     fn observe(&mut self, completion: Completion, error: Option<String>) {
         if self.completion.is_some() {
             self.completion = Some(Completion::Error);
@@ -4196,7 +4560,9 @@ impl HttpTerminal {
 
     fn done_reason(&self) -> &'static str {
         match self.completion.as_ref() {
-            Some(Completion::Stop) => "stop",
+            // Ollama has no tool-call finish reason; clients key off
+            // `message.tool_calls`.
+            Some(Completion::Stop) | Some(Completion::ToolCalls) => "stop",
             Some(Completion::Length) => "length",
             Some(Completion::Cancelled) => "cancelled",
             Some(Completion::Error) | None => "error",
@@ -4565,6 +4931,8 @@ fn hex32(b: &[u8; 32]) -> String {
     }
     s
 }
+
+mod openai;
 
 #[cfg(test)]
 mod tests;

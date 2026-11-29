@@ -831,11 +831,6 @@ async fn echo_mode_binary_serves_advertised_http_and_browser_contract() {
             json!({
                 "model": "echo", "stream": false,
                 "messages": [{"role": "user", "content": "x"}],
-                "tools": []
-            }),
-            json!({
-                "model": "echo", "stream": false,
-                "messages": [{"role": "user", "content": "x"}],
                 "options": {"future_backend_knob": true}
             }),
         ] {
@@ -845,7 +840,26 @@ async fn echo_mode_binary_serves_advertised_http_and_browser_contract() {
                 .send()
                 .await
                 .expect("hostile chat request");
-            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{hostile}");
+        }
+
+        // Open WebUI sends `"tools": []` (or `null`) on ordinary chats: that
+        // is a plain text request, not a tool request, so any backend serves it.
+        for tools in [json!([]), Value::Null] {
+            let plain = client
+                .post(daemon.url("/api/chat"))
+                .json(&json!({
+                    "model": "echo", "stream": false,
+                    "messages": [{"role": "user", "content": "abc"}],
+                    "tools": tools,
+                }))
+                .send()
+                .await
+                .expect("plain chat with empty tools");
+            assert_eq!(plain.status(), StatusCode::OK, "{tools}");
+            let body: Value = plain.json().await.expect("plain chat JSON");
+            assert_eq!(body["message"]["content"], "cba");
+            assert!(body["message"].get("tool_calls").is_none());
         }
 
         let ignored_generate_control = client
@@ -1294,4 +1308,120 @@ async fn permission_first_control_api_enforces_auth_consent_and_folder_sandbox()
     assert!(!cluster_disabled
         .headers()
         .contains_key("x-lucid-trust-label"));
+}
+
+#[tokio::test]
+async fn echo_mode_serves_openai_surface_and_refuses_tools_with_clean_400s() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let daemon = TestDaemon::spawn().await;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("build API client");
+
+        let models: Value = client
+            .get(daemon.url("/v1/models"))
+            .send()
+            .await
+            .expect("models request")
+            .error_for_status()
+            .expect("models success")
+            .json()
+            .await
+            .expect("models JSON");
+        assert_eq!(models["object"], "list");
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "echo:latest" && model["object"] == "model"),
+            "{models}"
+        );
+
+        // OpenAI defaults to a single non-streamed object.
+        let response = client
+            .post(daemon.url("/v1/chat/completions"))
+            .json(&json!({"model": "echo", "messages": [{"role": "user", "content": "abc"}]}))
+            .send()
+            .await
+            .expect("chat completion request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-lucid-trust-label"], "local");
+        assert!(response.headers().contains_key("x-phase-receipt"));
+        let body: Value = response.json().await.expect("chat completion JSON");
+        assert_eq!(body["object"], "chat.completion");
+        assert_eq!(body["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(body["choices"][0]["message"]["content"], "cba");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+
+        let response = client
+            .post(daemon.url("/v1/chat/completions"))
+            .json(&json!({
+                "model": "echo",
+                "stream": true,
+                "messages": [{"role": "user", "content": "abc"}],
+            }))
+            .send()
+            .await
+            .expect("streaming chat completion request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let text = response.text().await.expect("SSE body");
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        let events: Vec<Value> = text
+            .split("\n\n")
+            .filter_map(|event| event.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).expect("SSE JSON"))
+            .collect();
+        let content: String = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(content, "cba");
+        assert_eq!(
+            events.last().unwrap()["choices"][0]["finish_reason"],
+            "stop"
+        );
+
+        // Tool calling needs a llama.cpp executor: a clean client error on
+        // both surfaces, never a 5xx or a silently tool-less answer.
+        for path in ["/api/chat", "/v1/chat/completions"] {
+            let response = client
+                .post(daemon.url(path))
+                .json(&json!({
+                    "model": "echo",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "weather?"}],
+                    "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                }))
+                .send()
+                .await
+                .expect("tool request");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body: Value = response.json().await.expect("tool error JSON");
+            assert!(
+                body.to_string().contains("llama.cpp backend"),
+                "{path}: {body}"
+            );
+        }
+
+        // Unknown OpenAI fields are refused rather than silently ignored.
+        let response = client
+            .post(daemon.url("/v1/chat/completions"))
+            .json(&json!({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "abc"}],
+                "logit_bias": {"1": 5},
+            }))
+            .send()
+            .await
+            .expect("unknown field request");
+        assert!(response.status().is_client_error(), "{}", response.status());
+    })
+    .await
+    .expect("OpenAI surface checks finish in time");
 }

@@ -90,7 +90,26 @@ fn show_merges_verified_install_metadata_with_loaded_capabilities() {
     assert_eq!(shown["model_info"]["phase.context_length"], 32_768);
     assert_eq!(shown["details"]["format"], "gguf");
     assert_eq!(shown["details"]["quantization_level"], "Q4_K_M");
-    assert_eq!(shown["capabilities"], serde_json::json!(["completion"]));
+    // llama.cpp executes tool calls; clients (Open WebUI) key native
+    // function calling off this capability list.
+    assert_eq!(
+        shown["capabilities"],
+        serde_json::json!(["completion", "tools"])
+    );
+}
+
+#[test]
+fn show_advertises_tools_only_for_llama_cpp_backends() {
+    let cid = crate::registry::ModelCid([18u8; 32]);
+    for (backend, expected) in [
+        ("llama.cpp", serde_json::json!(["completion", "tools"])),
+        ("mlx", serde_json::json!(["completion"])),
+        ("echo", serde_json::json!(["completion"])),
+    ] {
+        let caps = crate::registry::ModelCapabilities::now("m", cid, "Q4", 4096, 1, backend);
+        let shown = serde_json::to_value(show_response_from_caps(&caps)).unwrap();
+        assert_eq!(shown["capabilities"], expected, "{backend}");
+    }
 }
 
 #[test]
@@ -137,7 +156,11 @@ fn dedupe_peer_connections_collapses_duplicate_peer_ids_keeping_best_path() {
     ];
 
     let deduped = dedupe_peer_connections(raw);
-    assert_eq!(deduped.len(), 3, "7 raw connections across 3 peers must collapse to 3");
+    assert_eq!(
+        deduped.len(),
+        3,
+        "7 raw connections across 3 peers must collapse to 3"
+    );
     let by_peer: std::collections::HashMap<_, _> =
         deduped.into_iter().map(|c| (c.peer_id, c.path)).collect();
     assert_eq!(by_peer.get(&peer_a), Some(&ReachabilityPath::Direct));
@@ -179,7 +202,10 @@ async fn loopback_host_guard_allows_docker_host_alias_only_on_ollama_routes() {
         .header(header::HOST, "host.docker.internal:11435")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
 
     // Control plane (`/api/lucid/*`) remains strictly loopback-only.
     let req = Request::builder()
@@ -747,11 +773,6 @@ fn request_validators_refuse_ignored_controls_and_unbounded_inputs() {
             serde_json::json!("json"),
             "structured format is not supported",
         ),
-        (
-            "tools",
-            serde_json::json!([{"type":"function"}]),
-            "tools are not supported",
-        ),
     ] {
         let mut value_object = serde_json::json!({"model":"m","messages":[]});
         value_object[field] = value;
@@ -906,4 +927,679 @@ fn telemetry_tracker_records_metadata_only_and_computes_slice_percentages() {
     let (helpers, local) = compute_slice_percentages(Some("10,10,80"), 2);
     assert_eq!(helpers, vec![Some(10.0), Some(10.0)]);
     assert_eq!(local, Some(80.0));
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling: wire translation
+// ---------------------------------------------------------------------------
+
+fn wire_messages(value: serde_json::Value) -> Vec<WireMessage> {
+    serde_json::from_value(value).expect("wire messages")
+}
+
+#[test]
+fn chat_tool_translation_accepts_ollama_and_openai_shapes() {
+    let messages = wire_messages(serde_json::json!([
+        {"role": "user", "content": "weather?"},
+        // Ollama: arguments as an object, null content.
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"function": {"index": 0, "name": "get_weather", "arguments": {"city": "Austin"}}}
+        ]},
+        {"role": "tool", "content": "{\"temp_f\":71}", "tool_name": "get_weather"},
+        // OpenAI: arguments as a JSON string, explicit id/type.
+        {"role": "assistant", "tool_calls": [
+            {"id": "call_t", "type": "function", "function": {"name": "get_time", "arguments": "{\"tz\":\"UTC\"}"}}
+        ]},
+        {"role": "tool", "content": "12:00", "tool_call_id": "call_t", "name": "get_time"},
+    ]));
+    let tools = serde_json::json!([
+        {"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }},
+        {"type": "function", "function": {"name": "get_time", "strict": false}},
+    ]);
+    let choice = serde_json::json!({"type": "function", "function": {"name": "get_time"}});
+    let request = chat_tool_request_from_wire(&messages, Some(&tools), Some(&choice)).unwrap();
+
+    assert_eq!(request.tools.len(), 2);
+    assert_eq!(
+        request.tools[0].function.parameters_json.as_deref(),
+        Some(r#"{"properties":{"city":{"type":"string"}},"type":"object"}"#),
+        "schemas are canonicalized (sorted keys, compact)"
+    );
+    assert_eq!(request.tools[1].function.parameters_json, None);
+    assert_eq!(
+        request.tool_choice,
+        Some(ToolChoice::Function {
+            name: "get_time".into()
+        })
+    );
+    assert_eq!(request.messages[1].content, "");
+    let history = &request.messages[1].tool_calls[0];
+    assert_eq!(history.id, "");
+    assert_eq!(history.r#type, "function");
+    assert_eq!(history.function.arguments_json, r#"{"city":"Austin"}"#);
+    assert_eq!(request.messages[2].name.as_deref(), Some("get_weather"));
+    assert_eq!(
+        request.messages[3].tool_calls[0].function.arguments_json,
+        r#"{"tz":"UTC"}"#
+    );
+    assert_eq!(request.messages[4].tool_call_id.as_deref(), Some("call_t"));
+
+    let mut spec = InferenceJobSpec {
+        model_cid: String::new(),
+        messages: request.messages,
+        prompt: None,
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: Some(8),
+        stream: true,
+        tools: request.tools,
+        tool_choice: request.tool_choice,
+    };
+    assert!(spec.uses_tools());
+    assert!(crate::router::tools::validate_tool_request(&spec).is_ok());
+    spec.tool_choice = Some(ToolChoice::Function {
+        name: "missing".into(),
+    });
+    assert!(crate::router::tools::validate_tool_request(&spec).is_err());
+}
+
+#[test]
+fn chat_tool_translation_treats_null_and_empty_tools_as_plain_chat() {
+    let messages = wire_messages(serde_json::json!([{"role": "user", "content": "hi"}]));
+    for tools in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!([])),
+    ] {
+        let request = chat_tool_request_from_wire(&messages, tools.as_ref(), None).unwrap();
+        assert!(request.tools.is_empty() && request.tool_choice.is_none());
+        let spec = InferenceJobSpec {
+            model_cid: String::new(),
+            messages: request.messages,
+            prompt: None,
+            resume_from: None,
+            sampling: SamplingParams::default(),
+            max_tokens: Some(8),
+            stream: true,
+            tools: request.tools,
+            tool_choice: None,
+        };
+        assert!(!spec.uses_tools());
+    }
+}
+
+#[test]
+fn chat_tool_translation_rejects_malformed_tool_inputs() {
+    let user = wire_messages(serde_json::json!([{"role": "user", "content": "hi"}]));
+    for tools in [
+        serde_json::json!({"type": "function"}),
+        serde_json::json!([{"type": "function"}]),
+        serde_json::json!([{"type": "function", "function": {"name": "a", "future": 1}}]),
+        serde_json::json!([{"type": "function", "function": {"name": "a", "strict": true}}]),
+    ] {
+        assert!(
+            chat_tool_request_from_wire(&user, Some(&tools), None).is_err(),
+            "{tools}"
+        );
+    }
+    for choice in [
+        serde_json::json!("sometimes"),
+        serde_json::json!(3),
+        serde_json::json!({"type": "function"}),
+        serde_json::json!({"type": "function", "function": {"name": "a", "x": 1}}),
+    ] {
+        assert!(
+            chat_tool_request_from_wire(&user, None, Some(&choice)).is_err(),
+            "{choice}"
+        );
+    }
+    let numeric_args = wire_messages(serde_json::json!([
+        {"role": "assistant", "tool_calls": [{"function": {"name": "a", "arguments": 7}}]}
+    ]));
+    assert!(chat_tool_request_from_wire(&numeric_args, None, None).is_err());
+    let disagreeing_names = wire_messages(serde_json::json!([
+        {"role": "tool", "content": "x", "tool_name": "a", "name": "b"}
+    ]));
+    assert!(chat_tool_request_from_wire(&disagreeing_names, None, None).is_err());
+    assert!(
+        serde_json::from_value::<Vec<WireMessage>>(serde_json::json!([
+            {"role": "assistant", "tool_calls": [{"function": {"name": "a"}, "future": 1}]}
+        ]))
+        .is_err()
+    );
+}
+
+#[test]
+fn chat_chunks_accept_tool_calls_only_for_tool_requests_and_after_text() {
+    let call = crate::router::tools::test_support::call("call_1", "get_weather", "{}");
+    let call_chunk = |seq| {
+        output_chunk(
+            seq,
+            OUTPUT_CHUNK_KIND_TOOL_CALL,
+            serde_json::to_vec(&call).unwrap(),
+        )
+    };
+
+    let mut seq = 0;
+    let mut calls = Some(Vec::new());
+    assert_eq!(
+        validated_chat_chunk(&output_chunk(0, "token", "hi"), &mut seq, &mut calls),
+        Ok(Some("hi"))
+    );
+    assert_eq!(
+        validated_chat_chunk(&call_chunk(1), &mut seq, &mut calls),
+        Ok(None)
+    );
+    assert_eq!(calls.as_deref(), Some(&[call.clone()][..]));
+    assert!(validated_chat_chunk(&output_chunk(2, "token", "late"), &mut seq, &mut calls).is_err());
+
+    let mut seq = 0;
+    assert!(validated_chat_chunk(&call_chunk(0), &mut seq, &mut None).is_err());
+    assert!(validated_chat_chunk(&call_chunk(1), &mut 0, &mut Some(Vec::new())).is_err());
+    for data in [
+        b"not json".to_vec(),
+        serde_json::to_vec(&crate::router::tools::test_support::call("", "a", "{}")).unwrap(),
+        serde_json::to_vec(&crate::router::tools::test_support::call("c", "a", "[1]")).unwrap(),
+    ] {
+        let chunk = output_chunk(0, OUTPUT_CHUNK_KIND_TOOL_CALL, data);
+        assert!(validated_chat_chunk(&chunk, &mut 0, &mut Some(Vec::new())).is_err());
+    }
+    let mut full = Some(vec![
+        call.clone();
+        crate::router::tools::MAX_TOOL_CALLS_PER_TURN
+    ]);
+    assert!(validated_chat_chunk(&call_chunk(0), &mut 0, &mut full).is_err());
+}
+
+#[test]
+fn ollama_tool_calls_render_object_arguments_with_function_index() {
+    let rendered = ollama_tool_calls_json(&[
+        crate::router::tools::test_support::call("call_a", "get_weather", r#"{"city":"Austin"}"#),
+        crate::router::tools::test_support::call("call_b", "get_time", "{}"),
+    ]);
+    assert_eq!(
+        rendered,
+        serde_json::json!([
+            {"id": "call_a", "function": {"index": 0, "name": "get_weather", "arguments": {"city": "Austin"}}},
+            {"id": "call_b", "function": {"index": 1, "name": "get_time", "arguments": {}}},
+        ])
+    );
+}
+
+#[test]
+fn tool_calls_terminal_maps_to_stop_done_reason_and_needs_a_tool_request() {
+    let mut terminal = HttpTerminal::default();
+    terminal.observe(Completion::ToolCalls, None);
+    assert_eq!(terminal.done_reason(), "stop");
+    terminal.require_tool_calls_only_for_tool_requests(true);
+    assert!(terminal.failure_reason().is_none());
+    terminal.require_tool_calls_only_for_tool_requests(false);
+    assert!(terminal.failure_reason().is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling: in-process HTTP end-to-end (Ollama + OpenAI surfaces)
+// ---------------------------------------------------------------------------
+
+const TOOL_MODEL: &str = "toolmodel";
+
+async fn tool_test_app(
+    worker: Arc<dyn phase_protocol::DynWorker>,
+    backend: &str,
+) -> (Router, tempfile::TempDir) {
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let transport: Arc<dyn crate::registry::DhtTransport> =
+        Arc::new(crate::router::tools::test_support::MemoryDht::default());
+    let registry = Arc::new(crate::registry::ModelRegistry::new(
+        identity.clone(),
+        transport.clone(),
+    ));
+    registry
+        .advertise_loaded(crate::registry::ModelCapabilities::now(
+            TOOL_MODEL,
+            crate::registry::ModelCid([42; 32]),
+            "Q4_K_M",
+            8192,
+            2,
+            backend,
+        ))
+        .await
+        .unwrap();
+    let discovery = Arc::new(
+        phase_net::Discovery::new(phase_net::DiscoveryConfig {
+            identity: Some(identity.clone()),
+            ..phase_net::DiscoveryConfig::default()
+        })
+        .unwrap(),
+    );
+    let policy = Arc::new(
+        crate::policy::PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        temp.path().join("control.token"),
+    )
+    .unwrap();
+    let state = AppState {
+        router: Arc::new(LucidRouter::new(
+            Some(worker),
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config: crate::node_config::NodeConfigStore::load_or_default(Some(
+            temp.path().join("node.toml"),
+        ))
+        .unwrap(),
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+    };
+    (router(state, false), temp)
+}
+
+fn scripted_tool_worker() -> Arc<dyn phase_protocol::DynWorker> {
+    Arc::new(
+        crate::router::tools::test_support::ScriptedToolWorker::weather(NodeIdentity::generate()),
+    )
+}
+
+struct CollectedResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    trailers: Option<HeaderMap>,
+}
+
+impl CollectedResponse {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).expect("JSON body")
+    }
+
+    fn lines(&self) -> Vec<serde_json::Value> {
+        self.body
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("NDJSON line"))
+            .collect()
+    }
+
+    /// SSE `data:` payloads; the `[DONE]` sentinel is returned as a string.
+    fn sse(&self) -> Vec<serde_json::Value> {
+        std::str::from_utf8(&self.body)
+            .unwrap()
+            .split("\n\n")
+            .filter(|event| !event.is_empty())
+            .map(|event| {
+                let data = event.strip_prefix("data: ").expect("SSE data event");
+                if data == "[DONE]" {
+                    serde_json::Value::String(data.to_string())
+                } else {
+                    serde_json::from_str(data).expect("SSE JSON")
+                }
+            })
+            .collect()
+    }
+}
+
+async fn post_json(app: &Router, path: &str, body: serde_json::Value) -> CollectedResponse {
+    use tower::ServiceExt as _;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut body = std::pin::pin!(response.into_body());
+    let mut data = Vec::new();
+    let mut trailers = None;
+    while let Some(frame) =
+        std::future::poll_fn(|cx| axum::body::HttpBody::poll_frame(body.as_mut(), cx)).await
+    {
+        let frame = frame.expect("body frame");
+        match frame.into_data() {
+            Ok(bytes) => data.extend_from_slice(&bytes),
+            Err(frame) => trailers = frame.into_trailers().ok(),
+        }
+    }
+    CollectedResponse {
+        status,
+        headers,
+        body: data,
+        trailers,
+    }
+}
+
+fn weather_tools_json() -> serde_json::Value {
+    serde_json::json!([
+        {"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Current weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }},
+        {"type": "function", "function": {"name": "get_time"}}
+    ])
+}
+
+#[tokio::test]
+async fn ollama_chat_returns_tool_calls_with_object_arguments_non_streaming() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let response = post_json(
+        &app,
+        "/api/chat",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "stream": false,
+            "messages": [{"role": "user", "content": "weather and time?"}],
+            "tools": weather_tools_json(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
+    let body = response.json();
+    assert_eq!(body["done"], true);
+    assert_eq!(body["done_reason"], "stop");
+    assert_eq!(body["message"]["content"], "Let me check.");
+    let calls = body["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "call_a");
+    assert_eq!(calls[0]["function"]["index"], 0);
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    assert_eq!(
+        calls[0]["function"]["arguments"],
+        serde_json::json!({"city": "Austin"})
+    );
+    assert_eq!(calls[1]["function"]["index"], 1);
+    assert_eq!(response.headers[HEADER_TRUST_LABEL], "local");
+    assert!(response.headers.contains_key("X-Phase-Receipt"));
+}
+
+#[tokio::test]
+async fn ollama_chat_streams_text_then_verified_tool_calls_then_done() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let response = post_json(
+        &app,
+        "/api/chat",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"function": {"name": "get_weather", "arguments": {"city": "Austin"}}}
+                ]},
+                {"role": "tool", "content": "{\"temp_f\":71}", "tool_name": "get_weather"},
+            ],
+            "tools": weather_tools_json(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let lines = response.lines();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[0]["message"]["content"], "Let me ");
+    assert_eq!(lines[1]["message"]["content"], "check.");
+    assert_eq!(lines[2]["done"], false);
+    let calls = lines[2]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["function"]["arguments"]["city"], "Austin");
+    assert_eq!(calls[1]["function"]["name"], "get_time");
+    assert_eq!(lines[3]["done"], true);
+    assert_eq!(lines[3]["done_reason"], "stop");
+    assert_eq!(lines[3][TERMINAL_TRUST_LABEL], "local");
+    assert!(lines[3].get("x_phase_commitment").is_some());
+    assert_eq!(
+        response.trailers.as_ref().unwrap()[HEADER_TRUST_LABEL],
+        "local"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_completions_returns_string_arguments_and_tool_calls_finish() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let response = post_json(
+        &app,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": [{"type": "text", "text": "weather?"}]}],
+            "tools": weather_tools_json(),
+            "tool_choice": "auto",
+            "temperature": 0.1,
+            "max_tokens": 64,
+            "user": "ignored",
+        }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
+    let body = response.json();
+    assert_eq!(body["object"], "chat.completion");
+    assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["content"], "Let me check.");
+    let calls = choice["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["id"], "call_a");
+    assert_eq!(calls[0]["function"]["arguments"], r#"{"city":"Austin"}"#);
+    assert_eq!(body["usage"]["prompt_tokens"], 7);
+    assert_eq!(response.headers[HEADER_TRUST_LABEL], "local");
+}
+
+#[tokio::test]
+async fn openai_chat_completions_streams_sse_with_tool_call_deltas_and_done() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let response = post_json(
+        &app,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": weather_tools_json(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers[header::CONTENT_TYPE], "text/event-stream");
+    let events = response.sse();
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert_eq!(events[0]["choices"][0]["delta"]["role"], "assistant");
+    let text: String = events
+        .iter()
+        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, "Let me check.");
+    let tool_event = events
+        .iter()
+        .find(|event| event["choices"][0]["delta"].get("tool_calls").is_some())
+        .expect("tool-call delta");
+    let calls = tool_event["choices"][0]["delta"]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["index"], 0);
+    assert_eq!(calls[1]["index"], 1);
+    assert_eq!(
+        calls[1]["function"]["arguments"],
+        r#"{"tz":"America/Chicago"}"#
+    );
+    let finish = events
+        .iter()
+        .find(|event| event["choices"][0]["finish_reason"].is_string())
+        .expect("finish chunk");
+    assert_eq!(finish["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(finish[TERMINAL_TRUST_LABEL], "local");
+    let usage = &events[events.len() - 2];
+    assert_eq!(usage["choices"], serde_json::json!([]));
+    assert_eq!(usage["usage"]["completion_tokens"], 2);
+    assert_eq!(
+        response.trailers.as_ref().unwrap()[HEADER_TRUST_LABEL],
+        "local"
+    );
+}
+
+#[tokio::test]
+async fn openai_models_lists_the_tags_catalog() {
+    use tower::ServiceExt as _;
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["object"], "list");
+    assert!(body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model["id"] == "toolmodel:latest" && model["object"] == "model"));
+}
+
+#[tokio::test]
+async fn tool_requests_fail_with_clean_400s() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    let too_many: Vec<_> = (0..=crate::router::tools::MAX_TOOLS_PER_REQUEST)
+        .map(|i| serde_json::json!({"type": "function", "function": {"name": format!("t{i}")}}))
+        .collect();
+    let user = serde_json::json!([{"role": "user", "content": "hi"}]);
+    for (path, body) in [
+        (
+            "/api/chat",
+            serde_json::json!({"model": TOOL_MODEL, "messages": user, "tools": too_many}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": TOOL_MODEL, "messages": user, "tools": too_many}),
+        ),
+        (
+            "/api/chat",
+            serde_json::json!({"model": TOOL_MODEL, "messages": user, "tools": weather_tools_json(), "tool_choice": {"type": "function", "function": {"name": "nope"}}}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": TOOL_MODEL, "messages": user, "tool_choice": "required"}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": TOOL_MODEL, "messages": user, "n": 2}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": TOOL_MODEL, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
+        ),
+    ] {
+        let response = post_json(&app, path, body.clone()).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{path} {body}");
+        let error = response.json();
+        if path.starts_with("/v1") {
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+        } else {
+            assert!(error["error"].is_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_requests_to_non_llama_backends_are_clean_400s() {
+    // Router-level: the only executor advertises a non-tool backend.
+    let (app, _temp) = tool_test_app(Arc::new(crate::echo::EchoWorker::new()), "echo").await;
+    for path in ["/api/chat", "/v1/chat/completions"] {
+        let response = post_json(
+            &app,
+            path,
+            serde_json::json!({
+                "model": TOOL_MODEL,
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": weather_tools_json(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(
+            response.json().to_string().contains("llama.cpp backend"),
+            "{path}: {:?}",
+            response.json()
+        );
+    }
+
+    // Worker-level: the advertisement claims llama.cpp but the worker
+    // refuses with `BadManifest` — still a client error, not a 500.
+    let (app, _temp) = tool_test_app(Arc::new(crate::echo::EchoWorker::new()), "llama.cpp").await;
+    for path in ["/api/chat", "/v1/chat/completions"] {
+        let response = post_json(
+            &app,
+            path,
+            serde_json::json!({
+                "model": TOOL_MODEL,
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": weather_tools_json(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(response
+            .json()
+            .to_string()
+            .contains("not supported by the echo backend"));
+    }
+}
+
+#[tokio::test]
+async fn tool_call_output_for_a_plain_chat_request_fails_closed() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker(), "llama.cpp").await;
+    for (path, body) in [
+        (
+            "/api/chat",
+            serde_json::json!({"model": TOOL_MODEL, "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": TOOL_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let response = post_json(&app, path, body).await;
+        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert!(
+            response.json().to_string().contains("without tools"),
+            "{path}"
+        );
+    }
 }

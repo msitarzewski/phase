@@ -456,6 +456,13 @@ impl Worker for MlxWorker {
             });
         };
 
+        // The MLX adapter has no tool-call parser. Dropping tool fields would
+        // execute a different job than the signed manifest describes.
+        if inference.uses_tools() {
+            return Err(WorkerError::BadManifest(
+                "tool calling is not supported by the MLX backend".into(),
+            ));
+        }
         if inference.model_cid != self.inner.config.model_cid.to_hex() {
             return Err(WorkerError::ArtifactUnavailable("model unavailable".into()));
         }

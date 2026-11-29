@@ -77,6 +77,12 @@ impl Worker for EchoWorker {
         // Dispatch-time validation: this worker serves inference (reversed
         // tokens) and embedding (deterministic fake vectors) jobs only.
         let stream: JobStream = match &job.payload {
+            // Echo reverses text; it cannot honour a tool contract.
+            JobSpec::Inference(spec) if spec.uses_tools() => {
+                return Err(WorkerError::BadManifest(
+                    "tool calling is not supported by the echo backend".to_string(),
+                ));
+            }
             JobSpec::Inference(spec) => Box::pin(echo_stream(
                 spec.clone(),
                 manifest_hash,
@@ -336,6 +342,62 @@ mod tests {
     /// per input (ordered by `seq`), each decoding to a `Vec<f32>` of the
     /// fixed dimension, a terminal `Final` whose `output_chunk_count` matches,
     /// and determinism (same input → identical vector).
+    #[tokio::test]
+    async fn tool_calling_requests_fail_closed() {
+        use phase_protocol::{
+            ChatMessage, InferenceJobSpec, SamplingParams, ToolDefinition, ToolFunctionDefinition,
+        };
+        let tool_result = ChatMessage {
+            role: ChatRole::Tool,
+            content: "{}".to_string(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_string()),
+            name: None,
+        };
+        let declared = InferenceJobSpec {
+            model_cid: "echo".to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            }],
+            prompt: None,
+            resume_from: None,
+            sampling: SamplingParams::default(),
+            max_tokens: Some(8),
+            stream: true,
+            tools: vec![ToolDefinition {
+                r#type: "function".to_string(),
+                function: ToolFunctionDefinition {
+                    name: "get_weather".to_string(),
+                    description: None,
+                    parameters_json: None,
+                },
+            }],
+            tool_choice: None,
+        };
+        let mut history_only = declared.clone();
+        history_only.tools.clear();
+        history_only.messages.push(tool_result);
+        for spec in [declared, history_only] {
+            let manifest = ManifestBuilder::new(JobSpec::Inference(spec))
+                .sign_with(&NodeIdentity::generate())
+                .unwrap();
+            let error = match EchoWorker::new().execute(manifest).await {
+                Ok(_) => panic!("echo must not run tool-calling requests"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(&error, WorkerError::BadManifest(message) if message.contains("tool calling")),
+                "{error:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn embedding_job_streams_vectors() {
         let client = NodeIdentity::generate();

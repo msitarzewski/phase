@@ -181,6 +181,8 @@ fn make_manifest(model_id: &str, prompt: &str) -> SignedManifest<JobSpec> {
         sampling: SamplingParams::default(),
         max_tokens: Some(32),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     });
     ManifestBuilder::new(job_spec)
         .sign_with(&id)
@@ -357,12 +359,17 @@ fn make_chat_manifest(model_id: &str) -> SignedManifest<JobSpec> {
             role: phase_protocol::ChatRole::User,
             content: "Hi.".into(),
             images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
         }],
         prompt: Some("must not replace the conversation".into()),
         resume_from: None,
         sampling: SamplingParams::default(),
         max_tokens: Some(32),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     });
     ManifestBuilder::new(spec)
         .sign_with(&NodeIdentity::generate())
@@ -2238,4 +2245,221 @@ async fn real_auto_managed_ggml_rpc_server_serves_layer_offload_only_while_clust
     assert!(wait_port_bindable(rpc_port, Duration::from_secs(2)).await);
     wait_resident(&sharded, Duration::from_secs(15), <[_]>::is_empty).await;
     managed.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling through a real worker + llama-server fixture
+// ---------------------------------------------------------------------------
+
+fn tool_chat_message(role: phase_protocol::ChatRole, content: &str) -> phase_protocol::ChatMessage {
+    phase_protocol::ChatMessage {
+        role,
+        content: content.into(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+    }
+}
+
+fn tool_manifest(
+    model_id: &str,
+    messages: Vec<phase_protocol::ChatMessage>,
+) -> SignedManifest<JobSpec> {
+    use phase_protocol::{ToolDefinition, ToolFunctionDefinition};
+    let tools = ["get_weather", "get_time"]
+        .into_iter()
+        .map(|name| ToolDefinition {
+            r#type: "function".into(),
+            function: ToolFunctionDefinition {
+                name: name.into(),
+                description: Some(format!("{name} tool")),
+                parameters_json: Some(r#"{"type":"object"}"#.into()),
+            },
+        })
+        .collect();
+    ManifestBuilder::new(JobSpec::Inference(InferenceJobSpec {
+        model_cid: model_id.into(),
+        messages,
+        prompt: None,
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: Some(64),
+        stream: true,
+        tools,
+        tool_choice: None,
+    }))
+    .sign_with(&NodeIdentity::generate())
+    .unwrap()
+}
+
+struct ToolRun {
+    texts: Vec<String>,
+    calls: Vec<phase_protocol::ToolCall>,
+    kinds: Vec<String>,
+    completion: Completion,
+    error: Option<String>,
+    replay: ([u8; 32], u64),
+    receipt: phase_protocol::SignedReceipt<phase_protocol::JobResult>,
+    manifest_hash: [u8; 32],
+}
+
+async fn run_tool_job(worker: &LlamaCppWorker, manifest: SignedManifest<JobSpec>) -> ToolRun {
+    let manifest_hash = manifest.manifest_hash().unwrap();
+    let (handle, mut stream) = worker.execute(manifest).await.expect("tool dispatch");
+    let mut acc = phase_protocol::CommitmentAccumulator::new();
+    let (mut texts, mut calls, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
+    let mut terminal = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            JobEvent::Output(chunk) => {
+                acc.update(&chunk);
+                if chunk.kind == phase_protocol::OUTPUT_CHUNK_KIND_TOOL_CALL {
+                    calls.push(serde_json::from_slice(&chunk.data).unwrap());
+                } else {
+                    texts.push(String::from_utf8(chunk.data.to_vec()).unwrap());
+                }
+                kinds.push(chunk.kind);
+            }
+            JobEvent::Final { result, error } => terminal = Some((result.completion, error)),
+            _ => {}
+        }
+    }
+    let (completion, error) = terminal.expect("terminal event");
+    ToolRun {
+        texts,
+        calls,
+        kinds,
+        completion,
+        error,
+        replay: acc.finalize(),
+        receipt: handle.finish().await.expect("signed receipt"),
+        manifest_hash,
+    }
+}
+
+#[tokio::test]
+async fn tool_calls_round_trip_through_llama_server_with_signed_receipts() {
+    use phase_protocol::ChatRole;
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    let setup = setup("tool-calls");
+    let worker = LlamaCppWorker::new(NodeIdentity::generate(), setup.config);
+
+    // Turn 1: the model streams text, then two parallel tool calls.
+    let first = run_tool_job(
+        &worker,
+        tool_manifest(
+            &setup.model_id,
+            vec![tool_chat_message(
+                ChatRole::User,
+                "weather and time in Austin?",
+            )],
+        ),
+    )
+    .await;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(first.completion, Completion::ToolCalls);
+    assert_eq!(first.texts, ["Checking."]);
+    assert_eq!(first.kinds, ["token", "tool_call", "tool_call"]);
+    assert_eq!(first.calls[0].id, "call_fixture_0");
+    assert_eq!(first.calls[0].function.name, "get_weather");
+    assert_eq!(
+        first.calls[0].function.arguments_json,
+        r#"{"city":"Austin"}"#
+    );
+    let prefix: String = first.manifest_hash[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(first.calls[1].id, format!("call_{prefix}_1"));
+    assert_eq!(first.calls[1].function.name, "get_time");
+    assert_eq!(first.calls[1].function.arguments_json, "{}");
+    first.receipt.verify().expect("tool-call receipt verifies");
+    assert_eq!(first.receipt.result.job_spec_hash, first.manifest_hash);
+    assert_eq!(first.receipt.result.completion, Completion::ToolCalls);
+    assert_eq!(
+        (
+            first.receipt.result.output_commitment,
+            first.receipt.result.output_chunk_count
+        ),
+        first.replay,
+        "the receipt commits the text and both tool calls"
+    );
+
+    // Turn 2: replay the calls plus a `role: "tool"` result; the model
+    // answers with text and a normal stop.
+    let mut assistant = tool_chat_message(ChatRole::Assistant, "Checking.");
+    assistant.tool_calls = first.calls.clone();
+    let mut result = tool_chat_message(ChatRole::Tool, r#"{"temp_f":71}"#);
+    result.tool_call_id = Some(first.calls[0].id.clone());
+    result.name = Some("get_weather".into());
+    let second = run_tool_job(
+        &worker,
+        tool_manifest(
+            &setup.model_id,
+            vec![
+                tool_chat_message(ChatRole::User, "weather and time in Austin?"),
+                assistant,
+                result,
+            ],
+        ),
+    )
+    .await;
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(second.completion, Completion::Stop);
+    assert!(second.calls.is_empty());
+    assert_eq!(second.texts.concat(), r#"tool said {"temp_f":71}"#);
+    second.receipt.verify().expect("follow-up receipt verifies");
+    assert_eq!(second.receipt.result.completion, Completion::Stop);
+    assert_eq!(
+        (
+            second.receipt.result.output_commitment,
+            second.receipt.result.output_chunk_count
+        ),
+        second.replay
+    );
+}
+
+#[tokio::test]
+async fn invalid_tool_call_arguments_fail_closed_through_llama_server() {
+    use phase_protocol::ChatRole;
+    #[cfg(target_os = "macos")]
+    let _fixture_guard = fixture_process_guard().await;
+    let mut setup = setup("tool-calls-invalid");
+    setup
+        .config
+        .extra_env
+        .push(("FAKE_LLAMA_TOOL_MODE".into(), "invalid_json".into()));
+    let worker = LlamaCppWorker::new(NodeIdentity::generate(), setup.config);
+    let run = run_tool_job(
+        &worker,
+        tool_manifest(
+            &setup.model_id,
+            vec![tool_chat_message(ChatRole::User, "weather?")],
+        ),
+    )
+    .await;
+    assert_eq!(run.completion, Completion::Error);
+    assert!(
+        run.error
+            .as_deref()
+            .is_some_and(|error| error.contains("invalid tool call")),
+        "{:?}",
+        run.error
+    );
+    assert!(
+        run.calls.is_empty(),
+        "no partial or invalid call is committed"
+    );
+    run.receipt.verify().unwrap();
+    assert_eq!(run.receipt.result.completion, Completion::Error);
+    assert_eq!(run.receipt.result.output_chunk_count, 1);
+    assert_eq!(
+        (
+            run.receipt.result.output_commitment,
+            run.receipt.result.output_chunk_count
+        ),
+        run.replay
+    );
 }

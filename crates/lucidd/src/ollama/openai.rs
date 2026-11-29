@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! OpenAI-compatible surface: `POST /v1/chat/completions` and `GET /v1/models`.
+//!
+//! Shares the Ollama surface's routing, signed-manifest, receipt-verification,
+//! trust-label and telemetry pipeline. Only the wire format differs:
+//!
+//! - `stream` defaults to `false` (OpenAI spec); streaming responses are SSE
+//!   (`data: {...}\n\n` … `data: [DONE]\n\n`) with the `X-Lucid-Trust-Label`
+//!   trailer.
+//! - `tool_calls[i].function.arguments` is a JSON *string*, and a tool-call
+//!   turn finishes with `finish_reason: "tool_calls"`.
+//! - Errors use the OpenAI `{"error":{"message","type",...}}` envelope;
+//!   worker `BadManifest` rejections are `400 Bad Request`.
+
+use super::*;
+
+/// The accepted OpenAI request subset. Unknown fields are refused rather than
+/// silently ignored, matching the Ollama surface's fail-closed contract.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OpenAiChatRequest {
+    model: String,
+    #[serde(default)]
+    messages: Vec<OpenAiMessage>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stream_options: Option<OpenAiStreamOptions>,
+    #[serde(default)]
+    max_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    max_completion_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    temperature: Option<serde_json::Value>,
+    #[serde(default)]
+    top_p: Option<serde_json::Value>,
+    #[serde(default)]
+    top_k: Option<serde_json::Value>,
+    #[serde(default)]
+    min_p: Option<serde_json::Value>,
+    #[serde(default)]
+    repeat_penalty: Option<serde_json::Value>,
+    #[serde(default)]
+    seed: Option<serde_json::Value>,
+    #[serde(default)]
+    stop: Option<serde_json::Value>,
+    #[serde(default)]
+    tools: Option<serde_json::Value>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    n: Option<u64>,
+    /// End-user identifier for the caller's own abuse monitoring; it has no
+    /// effect on generation and is not forwarded.
+    #[serde(default)]
+    #[allow(dead_code)]
+    user: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAiStreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAiMessage {
+    role: String,
+    /// A string, `null` (assistant tool-call turns), or an array of
+    /// `{"type":"text","text":...}` parts.
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+}
+
+fn openai_error(status: StatusCode, message: &str) -> Response {
+    let kind = if status.is_client_error() {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "error": {"message": message, "type": kind, "param": null, "code": null}
+        })),
+    )
+        .into_response()
+}
+
+fn bad_request(message: &str) -> Response {
+    openai_error(StatusCode::BAD_REQUEST, message)
+}
+
+/// Translate an OpenAI message into the shared wire message shape.
+fn wire_message(message: OpenAiMessage) -> Result<WireMessage, String> {
+    let role = match message.role.as_str() {
+        // OpenAI's newer name for system instructions.
+        "developer" => "system".to_string(),
+        _ => message.role,
+    };
+    let content = match message.content {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(text)) => text,
+        Some(serde_json::Value::Array(parts)) => {
+            let mut text = String::new();
+            for part in parts {
+                match (
+                    part.get("type").and_then(serde_json::Value::as_str),
+                    part.get("text").and_then(serde_json::Value::as_str),
+                ) {
+                    (Some("text"), Some(fragment))
+                        if part.as_object().is_some_and(|object| object.len() == 2) =>
+                    {
+                        text.push_str(fragment);
+                    }
+                    _ => {
+                        return Err(
+                            "only text content parts are supported by the configured LUCID workers"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+            text
+        }
+        Some(_) => return Err("message content must be a string, null, or text parts".to_string()),
+    };
+    Ok(WireMessage {
+        role,
+        content,
+        images: Vec::new(),
+        tool_calls: message.tool_calls.unwrap_or_default(),
+        tool_call_id: message.tool_call_id,
+        tool_name: None,
+        name: message.name,
+    })
+}
+
+/// Map OpenAI sampling fields onto the Ollama option names so both surfaces
+/// share one allowlist and range validation (`parse_ollama_options`).
+fn ollama_options(request: &OpenAiChatRequest) -> Result<Option<serde_json::Value>, String> {
+    if request.max_tokens.is_some() && request.max_completion_tokens.is_some() {
+        return Err("set only one of max_tokens and max_completion_tokens".to_string());
+    }
+    let mut options = serde_json::Map::new();
+    let mut put = |key: &str, value: &Option<serde_json::Value>| {
+        if let Some(value) = value.as_ref().filter(|value| !value.is_null()) {
+            options.insert(key.to_string(), value.clone());
+        }
+    };
+    put("num_predict", &request.max_tokens);
+    put("num_predict", &request.max_completion_tokens);
+    put("temperature", &request.temperature);
+    put("top_p", &request.top_p);
+    put("top_k", &request.top_k);
+    put("min_p", &request.min_p);
+    put("repeat_penalty", &request.repeat_penalty);
+    put("seed", &request.seed);
+    match &request.stop {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(stop)) => {
+            options.insert("stop".to_string(), serde_json::json!([stop]));
+        }
+        Some(stop) => {
+            options.insert("stop".to_string(), stop.clone());
+        }
+    }
+    Ok((!options.is_empty()).then_some(serde_json::Value::Object(options)))
+}
+
+/// Parse and bound an OpenAI chat request into an unrouted inference spec.
+fn job_from_request(
+    request: OpenAiChatRequest,
+) -> Result<(String, InferenceJobSpec, bool), String> {
+    if request.n.is_some_and(|n| n != 1) {
+        return Err("only n=1 is supported".to_string());
+    }
+    if request.parallel_tool_calls == Some(false) {
+        return Err("parallel_tool_calls=false is not supported".to_string());
+    }
+    let (sampling, max_tokens) = parse_ollama_options(ollama_options(&request)?.as_ref())?;
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .is_some_and(|options| options.include_usage);
+    let stream = request.stream.unwrap_or(false);
+    if request.stream_options.is_some() && !stream {
+        return Err("stream_options requires stream=true".to_string());
+    }
+
+    let messages = request
+        .messages
+        .into_iter()
+        .map(wire_message)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut total_chars = 0usize;
+    for message in &messages {
+        total_chars = total_chars.saturating_add(message.content.chars().count());
+        if total_chars > MAX_HTTP_INPUT_CHARS {
+            return Err("chat input exceeds the 262144-character limit".to_string());
+        }
+    }
+    let tool_request = chat_tool_request_from_wire(
+        &messages,
+        request.tools.as_ref(),
+        request.tool_choice.as_ref(),
+    )?;
+    if tool_request.messages.is_empty() {
+        return Err("messages must contain at least one message".to_string());
+    }
+    let job = InferenceJobSpec {
+        model_cid: String::new(),
+        messages: tool_request.messages,
+        prompt: None,
+        resume_from: None,
+        sampling,
+        max_tokens: Some(max_tokens),
+        stream,
+        tools: tool_request.tools,
+        tool_choice: tool_request.tool_choice,
+    };
+    crate::router::tools::validate_tool_request(&job)?;
+    Ok((request.model, job, include_usage))
+}
+
+/// OpenAI wire shape for emitted tool calls: `arguments` stays a JSON string.
+fn openai_tool_calls_json(calls: &[ToolCall], with_index: bool) -> serde_json::Value {
+    serde_json::Value::Array(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let mut entry = serde_json::json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments_json,
+                    },
+                });
+                if with_index {
+                    entry["index"] = serde_json::json!(index);
+                }
+                entry
+            })
+            .collect(),
+    )
+}
+
+fn openai_finish_reason(terminal: &HttpTerminal) -> &'static str {
+    match terminal.completion.as_ref() {
+        Some(Completion::ToolCalls) => "tool_calls",
+        Some(Completion::Length) => "length",
+        _ => "stop",
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+fn sse_event(value: &serde_json::Value) -> Option<Frame<Bytes>> {
+    let mut bytes = b"data: ".to_vec();
+    serde_json::to_writer(&mut bytes, value).ok()?;
+    bytes.extend_from_slice(b"\n\n");
+    Some(Frame::data(Bytes::from(bytes)))
+}
+
+/// `POST /v1/chat/completions`.
+pub(super) async fn handle_chat_completions(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+    Json(request): Json<OpenAiChatRequest>,
+) -> Response {
+    let (model, mut job, include_usage) = match job_from_request(request) {
+        Ok(parsed) => parsed,
+        Err(error) => return bad_request(&error),
+    };
+    let uses_tools = job.uses_tools();
+    let stream_mode = job.stream;
+    let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
+    let local_only = parse_local_only(&headers);
+
+    let (decision, cid) = state
+        .router
+        .route_with_requirements(&model, local_only, uses_tools)
+        .await;
+    if let RouteVia::Refused { reason } = &decision.via {
+        telemetry_guard.fail_unresolved("refused");
+        tracing::info!(model = %sanitize_for_log(&model), "router refused OpenAI model request");
+        if uses_tools && crate::router::tools::is_tool_backend_refusal(reason) {
+            return bad_request(TOOL_BACKEND_UNSUPPORTED);
+        }
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("router refused: {}", sanitize_for_log(reason)),
+        );
+    }
+    let Some(cid) = cid else {
+        telemetry_guard.fail_unresolved("refused");
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "router refused: model CID resolution failed",
+        );
+    };
+    let routed_via = public_routed_via(&decision);
+    let route_explanation = public_route_explanation(&decision.explanation);
+    telemetry_guard.set_routed(
+        &model,
+        routed_via.as_deref(),
+        match routed_via.as_deref() {
+            Some("local") => Some("local"),
+            Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
+            Some("peer") => Some("remote-pending"),
+            _ => None,
+        },
+    );
+    tracing::info!(
+        routed_via = routed_via.as_deref().unwrap_or("unknown"),
+        route_explanation = %route_explanation,
+        "HTTP OpenAI chat route selected"
+    );
+
+    job.model_cid = cid.to_hex();
+    let manifest = match http_manifest(JobSpec::Inference(job)).sign_with(&state.client_identity) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            tracing::error!(error = %error, "manifest signing failed (/v1/chat/completions)");
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "manifest signing failed");
+        }
+    };
+
+    let ((handle, mut job_stream, receipt_verification), spot_check) = match state
+        .router
+        .execute_with_spot_check(&decision, manifest)
+        .await
+    {
+        Ok(execution) => execution,
+        Err(RouterError::Worker(WorkerError::BadManifest(reason))) => {
+            telemetry_guard.fail("refused");
+            return bad_request(&format!("request rejected: {}", sanitize_for_log(&reason)));
+        }
+        Err(RouterError::Refused { reason }) => {
+            telemetry_guard.fail("refused");
+            if uses_tools && crate::router::tools::is_tool_backend_refusal(&reason) {
+                return bad_request(TOOL_BACKEND_UNSUPPORTED);
+            }
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("router refused: {}", sanitize_for_log(&reason)),
+            );
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "router dispatch failed");
+            telemetry_guard.fail("dispatch_error");
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                public_dispatch_error(&error),
+            );
+        }
+    };
+
+    let job_id = handle.job_id().clone();
+    let completion_id = format!("chatcmpl-{}", &hex32(&job_id.0)[..24]);
+    let created = unix_now_secs();
+
+    // ----- non-streaming: one chat.completion object -----------------------
+    if !stream_mode {
+        let mut content = String::new();
+        let mut terminal = HttpTerminal::default();
+        let mut next_output_seq = 0u64;
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut tool_calls = uses_tools.then(Vec::new);
+        while let Some(event) = job_stream.next().await {
+            match event {
+                JobEvent::Output(chunk) if terminal.output_error.is_none() => {
+                    match validated_chat_chunk(&chunk, &mut next_output_seq, &mut tool_calls) {
+                        Ok(Some(text)) => {
+                            telemetry_guard.record_token();
+                            content.push_str(text);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::error!(%job_id, seq = chunk.seq, "invalid chat output chunk");
+                            terminal.observe_output_error(error);
+                        }
+                    }
+                }
+                JobEvent::Final { result, error } => {
+                    prompt_tokens = result.metrics.prompt_tokens;
+                    completion_tokens = result.metrics.completion_tokens;
+                    terminal.observe(result.completion, error);
+                }
+                _ => {}
+            }
+        }
+        terminal.require_tool_calls_only_for_tool_requests(uses_tools);
+
+        let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
+        if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
+            telemetry_guard.fail("execution_error");
+            let status = if finished_receipt.verification == ReceiptVerification::Local {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            let mut response = openai_error(status, &reason);
+            apply_result_headers(
+                &mut response,
+                routed_via.as_deref(),
+                finished_receipt.verification,
+                Some(&route_explanation),
+            );
+            return response;
+        }
+
+        let calls = tool_calls.unwrap_or_default();
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": if content.is_empty() && !calls.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(content)
+            },
+        });
+        if !calls.is_empty() {
+            message["tool_calls"] = openai_tool_calls_json(&calls, false);
+        }
+        let body = serde_json::json!({
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": message,
+                "logprobs": null,
+                "finish_reason": openai_finish_reason(&terminal),
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            },
+        });
+        let mut response = (StatusCode::OK, Json(body)).into_response();
+        if let Some(commitment) = finished_receipt.commitment.as_ref() {
+            if let Ok(value) = receipt_header_value(commitment).parse() {
+                response.headers_mut().insert("X-Phase-Receipt", value);
+            }
+        }
+        apply_result_headers(
+            &mut response,
+            routed_via.as_deref(),
+            finished_receipt.verification,
+            Some(&route_explanation),
+        );
+        let label =
+            completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await;
+        if let Some(label) = label {
+            set_trust_label(&mut response, label);
+        }
+        telemetry_guard.finish(
+            terminal.done_reason(),
+            label.map(TrustLabel::as_str),
+            Some(completion_tokens),
+        );
+        return response;
+    }
+
+    // ----- streaming: chat.completion.chunk SSE events ----------------------
+    let routed_via_for_stream = routed_via.clone();
+    let chunk_base = serde_json::json!({
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+    });
+    let sse = stream! {
+        let chunk = |delta: serde_json::Value, finish_reason: serde_json::Value| {
+            let mut value = chunk_base.clone();
+            value["choices"] = serde_json::json!([{
+                "index": 0,
+                "delta": delta,
+                "logprobs": null,
+                "finish_reason": finish_reason,
+            }]);
+            value
+        };
+        if let Some(frame) = sse_event(&chunk(
+            serde_json::json!({"role": "assistant", "content": ""}),
+            serde_json::Value::Null,
+        )) {
+            yield Ok::<Frame<Bytes>, std::io::Error>(frame);
+        }
+
+        let mut terminal = HttpTerminal::default();
+        let mut next_output_seq = 0u64;
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut tool_calls = uses_tools.then(Vec::new);
+        while let Some(event) = job_stream.next().await {
+            match event {
+                JobEvent::Output(output) if terminal.output_error.is_none() => {
+                    match validated_chat_chunk(&output, &mut next_output_seq, &mut tool_calls) {
+                        Ok(Some(text)) => {
+                            telemetry_guard.record_token();
+                            if let Some(frame) = sse_event(&chunk(
+                                serde_json::json!({"content": text}),
+                                serde_json::Value::Null,
+                            )) {
+                                yield Ok(frame);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::error!(%job_id, seq = output.seq, "invalid chat output chunk");
+                            terminal.observe_output_error(error);
+                        }
+                    }
+                }
+                JobEvent::Final { result, error } => {
+                    prompt_tokens = result.metrics.prompt_tokens;
+                    completion_tokens = result.metrics.completion_tokens;
+                    terminal.observe(result.completion, error);
+                }
+                _ => {}
+            }
+        }
+        terminal.require_tool_calls_only_for_tool_requests(uses_tools);
+
+        let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
+        if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
+            telemetry_guard.finish(terminal.done_reason(), None, Some(completion_tokens));
+            let mut error = serde_json::json!({
+                "error": {"message": reason, "type": "server_error", "param": null, "code": null}
+            });
+            if let Some(verification) = finished_receipt.verification.header_value() {
+                error["x_lucid_receipt_verified"] = serde_json::json!(verification);
+            }
+            if let Some(frame) = sse_event(&error) {
+                yield Ok(frame);
+            }
+            yield Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n")));
+            return;
+        }
+
+        // Tool calls are released only after the receipt verified.
+        if let Some(calls) = tool_calls.as_deref().filter(|calls| !calls.is_empty()) {
+            if let Some(frame) = sse_event(&chunk(
+                serde_json::json!({"tool_calls": openai_tool_calls_json(calls, true)}),
+                serde_json::Value::Null,
+            )) {
+                yield Ok(frame);
+            }
+        }
+        let mut final_chunk = chunk(
+            serde_json::json!({}),
+            serde_json::json!(openai_finish_reason(&terminal)),
+        );
+        let label = stream_terminal_trust_label(
+            routed_via_for_stream.as_deref(),
+            &mut final_chunk,
+            &terminal,
+            &finished_receipt,
+            spot_check,
+        )
+        .await;
+        telemetry_guard.finish(
+            terminal.done_reason(),
+            label.map(TrustLabel::as_str),
+            Some(completion_tokens),
+        );
+        if let Some(frame) = sse_event(&final_chunk) {
+            yield Ok(frame);
+        }
+        if include_usage {
+            let mut usage = chunk_base.clone();
+            usage["choices"] = serde_json::json!([]);
+            usage["usage"] = serde_json::json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            });
+            if let Some(frame) = sse_event(&usage) {
+                yield Ok(frame);
+            }
+        }
+        yield Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n")));
+        if let Some(label) = label {
+            yield Ok(trust_label_trailer(label));
+        }
+    };
+
+    let mut response = inference_stream_response(
+        sse,
+        routed_via.as_deref(),
+        &route_explanation,
+        receipt_verification,
+    );
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+/// `GET /v1/models` — the same catalog as `/api/tags`, in OpenAI's shape.
+pub(super) async fn handle_models(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let Json(tags) = handle_tags(State(state)).await;
+    let data = tags
+        .models
+        .iter()
+        .map(|model| {
+            let created = chrono::DateTime::parse_from_rfc3339(&model.modified_at)
+                .map(|timestamp| timestamp.timestamp().max(0))
+                .unwrap_or(0);
+            serde_json::json!({
+                "id": model.name,
+                "object": "model",
+                "created": created,
+                "owned_by": "lucid",
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({"object": "list", "data": data}))
+}

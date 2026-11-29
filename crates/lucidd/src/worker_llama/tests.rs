@@ -23,6 +23,30 @@ fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<
 }
 
 async fn exercise_raw_sse(body: &'static [u8]) -> (Vec<JobEvent>, SignedReceipt<JobResult>) {
+    exercise_raw_sse_with(
+        body,
+        NATIVE_COMPLETION_ENDPOINT,
+        NativeCompletionDecoder::default(),
+    )
+    .await
+}
+
+/// Drive the shared transport loop against a raw backend body with the
+/// OpenAI chat decoder used for tool-calling jobs.
+async fn exercise_raw_chat_sse(body: &'static [u8]) -> (Vec<JobEvent>, SignedReceipt<JobResult>) {
+    exercise_raw_sse_with(
+        body,
+        CHAT_COMPLETIONS_ENDPOINT,
+        ChatCompletionsDecoder::new(&[0x61; 32]),
+    )
+    .await
+}
+
+async fn exercise_raw_sse_with<D: SseFrameDecoder>(
+    body: &'static [u8],
+    endpoint: &'static str,
+    decoder: D,
+) -> (Vec<JobEvent>, SignedReceipt<JobResult>) {
     use tokio::io::AsyncWriteExt as _;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -64,11 +88,13 @@ async fn exercise_raw_sse(body: &'static [u8]) -> (Vec<JobEvent>, SignedReceipt<
         CompletionRequest {
             body: serde_json::json!({"prompt": "test", "stream": true}),
             prompt_chars: 4,
+            endpoint,
         },
         manifest_hash,
         producer,
         NodeIdentity::generate(),
         Duration::from_secs(1),
+        decoder,
     )
     .collect::<Vec<_>>()
     .await;
@@ -92,6 +118,8 @@ fn inference_with_sampling(entries: &[(&str, &str)], max_tokens: Option<u32>) ->
         sampling,
         max_tokens,
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     }
 }
 
@@ -205,6 +233,9 @@ async fn execute_rejects_multimodal_images_before_model_load() {
         role: ChatRole::User,
         content: "describe this".to_string(),
         images: vec!["not-decoded-or-forwarded".to_string()],
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
     });
     let manifest = ManifestBuilder::new(JobSpec::Inference(spec))
         .sign_with(&NodeIdentity::generate())
@@ -721,6 +752,8 @@ fn render_prompt_empty_messages_uses_prompt() {
         sampling: Default::default(),
         max_tokens: None,
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     };
     assert_eq!(
         build_completion_request(&spec).unwrap().body["prompt"],
@@ -737,11 +770,17 @@ fn chat_request_waits_for_loaded_model_template() {
                 role: ChatRole::System,
                 content: "Be helpful.".to_string(),
                 images: vec![],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
             },
             ChatMessage {
                 role: ChatRole::User,
                 content: "Hi.".to_string(),
                 images: vec![],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
             },
         ],
         prompt: None,
@@ -749,6 +788,8 @@ fn chat_request_waits_for_loaded_model_template() {
         sampling: Default::default(),
         max_tokens: None,
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     };
     let request = build_completion_request(&spec).unwrap();
     assert_eq!(request.body["prompt"], "");
@@ -1284,4 +1325,553 @@ async fn resident_models_skip_failed_and_unhealthy_instances_and_sort_by_model_t
     );
     assert_eq!(worker.resident_models_handle().snapshot(), resident);
     assert!(ResidentModels::none().snapshot().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling (`/v1/chat/completions` path)
+// ---------------------------------------------------------------------------
+
+fn tool_message(role: ChatRole, content: &str) -> ChatMessage {
+    ChatMessage {
+        role,
+        content: content.to_string(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+    }
+}
+
+fn weather_tools() -> Vec<ToolDefinition> {
+    ["get_weather", "get_time"]
+        .into_iter()
+        .map(|name| ToolDefinition {
+            r#type: "function".to_string(),
+            function: phase_protocol::ToolFunctionDefinition {
+                name: name.to_string(),
+                description: Some(format!("{name} tool")),
+                parameters_json: (name == "get_weather").then(|| {
+                    r#"{"properties":{"city":{"type":"string"}},"type":"object"}"#.to_string()
+                }),
+            },
+        })
+        .collect()
+}
+
+fn tool_spec() -> InferenceJobSpec {
+    let mut spec = inference_with_sampling(&[("temperature", "0.2")], Some(77));
+    spec.prompt = None;
+    spec.messages = vec![tool_message(ChatRole::User, "weather?")];
+    spec.tools = weather_tools();
+    spec
+}
+
+#[test]
+fn chat_completions_request_maps_tools_history_and_server_owned_fields() {
+    let mut spec = tool_spec();
+    let mut assistant = tool_message(ChatRole::Assistant, "");
+    assistant.tool_calls = vec![ToolCall {
+        id: "call_1".into(),
+        r#type: "function".into(),
+        function: ToolFunctionCall {
+            name: "get_weather".into(),
+            arguments_json: r#"{"city":"Austin"}"#.into(),
+        },
+    }];
+    let mut result = tool_message(ChatRole::Tool, r#"{"temp_f":71}"#);
+    result.tool_call_id = Some("call_1".into());
+    result.name = Some("get_weather".into());
+    spec.messages.extend([assistant, result]);
+
+    let request = build_chat_completions_request(&spec).expect("valid tool request");
+    assert_eq!(request.endpoint, CHAT_COMPLETIONS_ENDPOINT);
+    let body = &request.body;
+    assert_eq!(body["temperature"], 0.2);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["cache_prompt"], false);
+    assert_eq!(body["max_tokens"], 77);
+    assert_eq!(
+        body["chat_template_kwargs"],
+        serde_json::json!({"enable_thinking": false})
+    );
+    assert_eq!(body["parallel_tool_calls"], true);
+    assert_eq!(body["tool_choice"], "auto");
+    assert!(body.get("prompt").is_none() && body.get("n_predict").is_none());
+
+    assert_eq!(body["tools"][0]["type"], "function");
+    assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
+    assert_eq!(
+        body["tools"][0]["function"]["parameters"]["properties"]["city"]["type"],
+        "string"
+    );
+    // A parameterless function is spelled out as an empty object schema.
+    assert_eq!(
+        body["tools"][1]["function"]["parameters"],
+        serde_json::json!({"type": "object", "properties": {}})
+    );
+
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1]["role"], "assistant");
+    // OpenAI wire format: history arguments stay a JSON string.
+    assert_eq!(
+        messages[1]["tool_calls"][0]["function"]["arguments"],
+        r#"{"city":"Austin"}"#
+    );
+    assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(messages[2]["tool_call_id"], "call_1");
+    assert_eq!(messages[2]["name"], "get_weather");
+    assert!(messages[0].get("tool_calls").is_none());
+}
+
+#[test]
+fn forced_and_disabled_tool_choices_map_to_portable_string_forms() {
+    let mut forced = tool_spec();
+    forced.tool_choice = Some(ToolChoice::Function {
+        name: "get_time".into(),
+    });
+    let body = build_chat_completions_request(&forced).unwrap().body;
+    assert_eq!(body["tool_choice"], "required");
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "a forced function narrows the tool list");
+    assert_eq!(tools[0]["function"]["name"], "get_time");
+
+    let mut none = tool_spec();
+    none.tool_choice = Some(ToolChoice::None);
+    assert_eq!(
+        build_chat_completions_request(&none).unwrap().body["tool_choice"],
+        "none"
+    );
+
+    let mut required = tool_spec();
+    required.tool_choice = Some(ToolChoice::Required);
+    let body = build_chat_completions_request(&required).unwrap().body;
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+
+    // History-only tool turns (no declared tools) send no tool fields.
+    let mut history = tool_spec();
+    history.tools.clear();
+    history.messages.push(tool_message(ChatRole::Tool, "42"));
+    let body = build_chat_completions_request(&history).unwrap().body;
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+}
+
+#[test]
+fn chat_completions_request_rejects_server_owned_keys_and_invalid_tools() {
+    for key in CHAT_COMPLETIONS_SERVER_OWNED {
+        let mut spec = tool_spec();
+        spec.sampling
+            .params
+            .insert(key.to_string(), "1".to_string());
+        let error = build_chat_completions_request(&spec).expect_err(key);
+        assert!(error.contains("server-owned"), "{key}: {error}");
+    }
+    // Native server-owned and unknown keys stay rejected on this path too.
+    for key in [
+        "n_predict",
+        "stream",
+        "cache_prompt",
+        "messages",
+        "logit_bias",
+    ] {
+        let mut spec = tool_spec();
+        spec.sampling
+            .params
+            .insert(key.to_string(), "1".to_string());
+        assert!(build_chat_completions_request(&spec).is_err(), "{key}");
+    }
+    let mut prompt = tool_spec();
+    prompt.prompt = Some("raw".into());
+    assert!(build_chat_completions_request(&prompt).is_err());
+    let mut empty = tool_spec();
+    empty.messages.clear();
+    assert!(build_chat_completions_request(&empty).is_err());
+    let mut bad_name = tool_spec();
+    bad_name.tools[0].function.name = "bad name".into();
+    assert!(build_chat_completions_request(&bad_name).is_err());
+}
+
+#[tokio::test]
+async fn execute_rejects_invalid_tool_requests_before_model_load() {
+    let mut spec = tool_spec();
+    spec.tool_choice = Some(ToolChoice::Function {
+        name: "undeclared".into(),
+    });
+    let manifest = ManifestBuilder::new(JobSpec::Inference(spec))
+        .sign_with(&NodeIdentity::generate())
+        .expect("sign manifest");
+    let worker = LlamaCppWorker::new(NodeIdentity::generate(), LlamaCppConfig::default());
+    let error = match worker.execute(manifest).await {
+        Ok(_) => panic!("invalid tool request must fail before model lookup"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, WorkerError::BadManifest(message) if message.contains("invalid tool request")),
+        "{error:?}"
+    );
+}
+
+fn decode_all(decoder: &mut ChatCompletionsDecoder, frames: &[&str]) -> Vec<DecodedFrame> {
+    frames
+        .iter()
+        .map(|frame| decoder.decode(frame.as_bytes()).expect(frame))
+        .collect()
+}
+
+#[test]
+fn chat_decoder_reassembles_parallel_tool_calls_in_index_order() {
+    let mut decoder = ChatCompletionsDecoder::new(&[0xab; 32]);
+    let decoded = decode_all(
+        &mut decoder,
+        &[
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"content":"Checking"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"type":"function","function":{"name":"get_time","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_w","type":"function","function":{"name":"get_weather","arguments":"{\"ci"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ty\":\"Austin\"}"}},{"index":1,"function":{"arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":9}}"#,
+            "[DONE]",
+        ],
+    );
+    let texts: Vec<_> = decoded
+        .iter()
+        .filter_map(|frame| frame.text.clone())
+        .collect();
+    assert_eq!(texts, ["Checking"]);
+    assert_eq!(decoded.iter().filter(|frame| frame.terminal).count(), 1);
+    assert!(decoded.last().unwrap().terminal);
+
+    let finished = decoder.finish().expect("clean tool-call terminal");
+    assert_eq!(finished.completion, Completion::ToolCalls);
+    let calls: Vec<ToolCall> = finished
+        .trailing_chunks
+        .iter()
+        .map(|(kind, data)| {
+            assert_eq!(*kind, OUTPUT_CHUNK_KIND_TOOL_CALL);
+            serde_json::from_slice(data).unwrap()
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].id, "call_w");
+    assert_eq!(calls[0].function.name, "get_weather");
+    assert_eq!(calls[0].function.arguments_json, r#"{"city":"Austin"}"#);
+    // Missing id → deterministic `call_<manifest_hash_prefix>_<index>`;
+    // empty arguments → `{}`.
+    assert_eq!(calls[1].id, "call_abababababababab_1");
+    assert_eq!(calls[1].function.name, "get_time");
+    assert_eq!(calls[1].function.arguments_json, "{}");
+}
+
+#[test]
+fn chat_decoder_maps_finish_reasons_and_rejects_unknown_ones() {
+    let finish = |reason: &str| {
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        decoder
+            .decode(
+                format!(
+                    r#"{{"choices":[{{"delta":{{"content":"hi"}},"finish_reason":"{reason}"}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        decoder.decode(b"[DONE]").unwrap();
+        decoder.finish()
+    };
+    assert_eq!(finish("stop").unwrap().completion, Completion::Stop);
+    assert_eq!(finish("length").unwrap().completion, Completion::Length);
+    let tool_calls = finish("tool_calls").unwrap();
+    assert_eq!(tool_calls.completion, Completion::ToolCalls);
+    assert!(tool_calls.trailing_chunks.is_empty());
+    assert!(finish("content_filter").is_err());
+}
+
+#[test]
+fn chat_decoder_fails_closed_on_protocol_violations() {
+    let protocol = |frames: &[&str]| {
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        for frame in &frames[..frames.len() - 1] {
+            decoder.decode(frame.as_bytes()).unwrap();
+        }
+        let error = decoder
+            .decode(frames.last().unwrap().as_bytes())
+            .expect_err(frames.last().unwrap());
+        assert!(error.poisons_backend, "{error:?}");
+    };
+    protocol(&["[DONE]"]); // terminal without finish_reason
+    protocol(&["not json"]);
+    protocol(&[r#"{"error":{"message":"boom"}}"#]);
+    protocol(&[r#"{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}"#]);
+    protocol(&[r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"x"}}]}}]}"#]); // no index
+    protocol(&[r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"code"}]}}]}"#]);
+    protocol(&[
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a"}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b"}]}}]}"#,
+    ]);
+    protocol(&[
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"a"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"b"}}]}}]}"#,
+    ]);
+    protocol(&[
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[{"delta":{"content":"late"}}]}"#,
+    ]);
+    protocol(&[
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "[DONE]",
+        r#"{"choices":[]}"#,
+    ]);
+
+    let decoder = ChatCompletionsDecoder::new(&[1; 32]);
+    assert!(decoder.validate_eof(b"").is_err(), "EOF before [DONE]");
+    assert!(decoder.finish().is_err());
+}
+
+#[test]
+fn chat_decoder_enforces_tool_call_output_bounds_without_poisoning() {
+    use crate::router::tools::{
+        MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_CALL_ARGS_BYTES, MAX_TOOL_CALL_ID_BYTES,
+        MAX_TOOL_NAME_BYTES,
+    };
+    let bound = |frame: String| {
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        let error = decoder.decode(frame.as_bytes()).expect_err(&frame);
+        assert!(!error.poisons_backend, "{error:?}");
+    };
+    bound(format!(
+        r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":{MAX_TOOL_CALLS_PER_TURN}}}]}}}}]}}"#
+    ));
+    bound(format!(
+        r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"{}"}}]}}}}]}}"#,
+        "i".repeat(MAX_TOOL_CALL_ID_BYTES + 1)
+    ));
+    bound(format!(
+        r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"function":{{"name":"{}"}}}}]}}}}]}}"#,
+        "n".repeat(MAX_TOOL_NAME_BYTES + 1)
+    ));
+    bound(format!(
+        r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"function":{{"arguments":"{}"}}}}]}}}}]}}"#,
+        "a".repeat(MAX_TOOL_CALL_ARGS_BYTES + 1)
+    ));
+
+    // Per-turn argument total: five near-cap calls exceed 128 KiB.
+    let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+    let near_cap = "a".repeat(MAX_TOOL_CALL_ARGS_BYTES - 8);
+    let results: Vec<_> = (0..5)
+        .map(|index| {
+            decoder.decode(
+                format!(
+                    r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":{index},"function":{{"arguments":"{near_cap}"}}}}]}}}}]}}"#
+                )
+                .as_bytes(),
+            )
+        })
+        .collect();
+    assert!(results[..4].iter().all(Result::is_ok));
+    assert!(matches!(&results[4], Err(error) if !error.poisons_backend));
+}
+
+#[test]
+fn chat_decoder_rejects_invalid_buffered_tool_calls_at_finish() {
+    for (arguments, name) in [
+        (r#"{\"city\": "#, "get_weather"), // truncated JSON
+        ("[1,2]", "get_weather"),          // not an object
+        ("{}", ""),                        // no function name
+        ("{}", "bad name"),                // invalid name charset
+    ] {
+        let mut decoder = ChatCompletionsDecoder::new(&[1; 32]);
+        decoder
+            .decode(
+                format!(
+                    r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c","function":{{"name":"{name}","arguments":"{arguments}"}}}}]}}}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        decoder
+            .decode(br#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#)
+            .unwrap();
+        decoder.decode(b"[DONE]").unwrap();
+        let error = decoder.finish().expect_err(arguments);
+        assert!(error.contains("invalid tool call"), "{error}");
+    }
+}
+
+fn replay(events: &[JobEvent]) -> ([u8; 32], u64) {
+    let mut acc = CommitmentAccumulator::new();
+    for event in events {
+        if let JobEvent::Output(chunk) = event {
+            acc.update(chunk);
+        }
+    }
+    acc.finalize()
+}
+
+#[tokio::test]
+async fn chat_sse_streams_text_then_commits_tool_calls_in_signed_receipt() {
+    let (events, receipt) = exercise_raw_chat_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Let me \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"check.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_t\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Austin\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ).as_bytes())
+    .await;
+
+    let outputs: Vec<&OutputChunk> = events
+        .iter()
+        .filter_map(|event| match event {
+            JobEvent::Output(chunk) => Some(chunk),
+            _ => None,
+        })
+        .collect();
+    let kinds: Vec<&str> = outputs.iter().map(|chunk| chunk.kind.as_str()).collect();
+    assert_eq!(kinds, ["token", "token", "tool_call", "tool_call"]);
+    assert_eq!(
+        outputs.iter().map(|chunk| chunk.seq).collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    let first: ToolCall = serde_json::from_slice(&outputs[2].data).unwrap();
+    let second: ToolCall = serde_json::from_slice(&outputs[3].data).unwrap();
+    assert_eq!(
+        (first.id.as_str(), first.function.name.as_str()),
+        ("call_w", "get_weather")
+    );
+    assert_eq!(
+        (second.id.as_str(), second.function.name.as_str()),
+        ("call_t", "get_time")
+    );
+
+    let Some(JobEvent::Final { result, error }) = events.last() else {
+        panic!("missing terminal event");
+    };
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(result.completion, Completion::ToolCalls);
+    receipt.verify().expect("signed tool-call receipt");
+    assert_eq!(receipt.result.completion, Completion::ToolCalls);
+    assert_eq!(
+        (
+            receipt.result.output_commitment,
+            receipt.result.output_chunk_count
+        ),
+        replay(&events)
+    );
+}
+
+#[tokio::test]
+async fn chat_sse_invalid_tool_arguments_fail_closed_over_committed_text() {
+    let (events, receipt) = exercise_raw_chat_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{oops\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ).as_bytes())
+    .await;
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        JobEvent::Output(chunk) if chunk.kind == OUTPUT_CHUNK_KIND_TOOL_CALL
+    )));
+    let Some(JobEvent::Final { result, error }) = events.last() else {
+        panic!("missing terminal event");
+    };
+    assert_eq!(result.completion, Completion::Error);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid tool call")),
+        "{error:?}"
+    );
+    receipt.verify().unwrap();
+    assert_eq!(
+        receipt.result.output_chunk_count, 1,
+        "only the committed text chunk"
+    );
+}
+
+#[tokio::test]
+async fn chat_sse_requires_done_sentinel() {
+    let (events, receipt) = exercise_raw_chat_sse(
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+    )
+    .await;
+    let Some(JobEvent::Final { result, error }) = events.last() else {
+        panic!("missing terminal event");
+    };
+    assert_eq!(result.completion, Completion::Error);
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains("[DONE]")),
+        "{error:?}"
+    );
+    assert_eq!(receipt.result.completion, Completion::Error);
+}
+
+#[tokio::test]
+async fn cancellation_while_tool_calls_buffer_emits_no_partial_call() {
+    use tokio::io::AsyncWriteExt as _;
+
+    const PART_ONE: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"ci\"}}]}}]}\n\n";
+    const PART_TWO: &[u8] = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ty\\\":1}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            PART_ONE.len() + PART_TWO.len()
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(PART_ONE).await.unwrap();
+        socket.flush().await.unwrap();
+        let _ = release_rx.await;
+        let _ = socket.write_all(PART_TWO).await;
+        let _ = socket.shutdown().await;
+    });
+
+    let manifest_hash = [0x62; 32];
+    let (handle, producer) = JobHandle::new(JobId(manifest_hash));
+    let mut stream = Box::pin(run_inference(
+        reqwest::Client::new(),
+        test_loaded_model(port, tokio::spawn(std::future::pending::<()>())),
+        CompletionRequest {
+            body: serde_json::json!({"stream": true}),
+            prompt_chars: 1,
+            endpoint: CHAT_COMPLETIONS_ENDPOINT,
+        },
+        manifest_hash,
+        producer,
+        NodeIdentity::generate(),
+        Duration::from_secs(5),
+        ChatCompletionsDecoder::new(&manifest_hash),
+    ));
+    let first = stream.next().await.expect("first text chunk");
+    assert!(matches!(&first, JobEvent::Output(chunk) if chunk.kind == "token"));
+    handle.cancel();
+    let _ = release_tx.send(());
+    let rest: Vec<JobEvent> = stream.collect().await;
+    assert!(
+        rest.iter()
+            .all(|event| !matches!(event, JobEvent::Output(_))),
+        "no chunk may be committed after cancellation"
+    );
+    let Some(JobEvent::Final { result, .. }) = rest.last() else {
+        panic!("missing terminal event");
+    };
+    assert_eq!(result.completion, Completion::Cancelled);
+    assert_eq!(result.output_chunk_count, 1);
+    let receipt = handle.finish().await.expect("cancelled receipt");
+    receipt.verify().unwrap();
+    server.abort();
 }

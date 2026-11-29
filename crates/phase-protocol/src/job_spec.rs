@@ -158,10 +158,104 @@ pub struct InferenceJobSpec {
     /// terminal response.
     #[serde(default = "default_true")]
     pub stream: bool,
+
+    /// Function tools the model may call. Omitted from the wire when empty so
+    /// non-tool specs keep their v0.2.0 canonical bytes (and manifest hashes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
+
+    /// How the model must use [`Self::tools`]. Omitted from the wire when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+}
+
+impl InferenceJobSpec {
+    /// Whether this request needs a tool-calling capable backend: it declares
+    /// tools or a tool choice, or its history carries tool-call turns
+    /// (assistant `tool_calls`, `role: "tool"` results, tool-call ids, or
+    /// message names).
+    ///
+    /// A `v0.2.0` peer drops these fields on decode, which changes the signed
+    /// canonical bytes, so it rejects such a manifest's signature instead of
+    /// silently running a different job.
+    pub fn uses_tools(&self) -> bool {
+        !self.tools.is_empty()
+            || self.tool_choice.is_some()
+            || self.messages.iter().any(|message| {
+                message.role == ChatRole::Tool
+                    || !message.tool_calls.is_empty()
+                    || message.tool_call_id.is_some()
+                    || message.name.is_some()
+            })
+    }
 }
 
 fn default_true() -> bool {
     true
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling
+// ---------------------------------------------------------------------------
+
+/// [`crate::OutputChunk::kind`] for one completed tool call. The chunk `data`
+/// is the JSON encoding of a [`ToolCall`]; [`crate::CommitmentAccumulator`]
+/// folds the kind into the chain, so a tool call can never be replayed as (or
+/// confused with) a `"token"` chunk carrying the same bytes.
+pub const OUTPUT_CHUNK_KIND_TOOL_CALL: &str = "tool_call";
+
+/// A tool the model may call. Only `type: "function"` is defined; workers and
+/// edges reject any other type rather than guessing its semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub function: ToolFunctionDefinition,
+}
+
+/// A callable function declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFunctionDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema for the arguments, as a canonical JSON string (same
+    /// encoding strategy as [`SamplingParams`]: no dynamic JSON values in the
+    /// protocol crate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters_json: Option<String>,
+}
+
+/// Tool-use policy for one request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// The model decides whether to call a tool.
+    Auto,
+    /// The model must not call a tool.
+    None,
+    /// The model must call at least one declared tool.
+    Required,
+    /// The model must call this declared function.
+    Function { name: String },
+}
+
+/// A tool call made by the assistant: either produced by a worker (one
+/// `"tool_call"` output chunk each) or replayed in conversation history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub function: ToolFunctionCall,
+}
+
+/// The function name and arguments of a [`ToolCall`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFunctionCall {
+    pub name: String,
+    /// Arguments as a JSON object string.
+    pub arguments_json: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +287,15 @@ pub struct ChatMessage {
     /// supports them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// Tool calls the assistant made in this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For `role: "tool"` results: the id of the call being answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Function name of a tool result (or an optional participant name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +431,9 @@ pub enum Completion {
     /// Worker-side error. The error message is in the receipt's signed
     /// envelope alongside this completion code.
     Error,
+    /// The model finished by calling tools. Each call is one committed
+    /// `"tool_call"` output chunk ([`OUTPUT_CHUNK_KIND_TOOL_CALL`]).
+    ToolCalls,
 }
 
 /// Best-effort metrics. Not load-bearing for verification.
@@ -343,4 +449,216 @@ pub struct JobMetrics {
     /// `model_revision`. Surfaces in observability, never affects signing.
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CommitmentAccumulator, OutputChunk};
+    use phase_identity::NodeIdentity;
+    use phase_manifest::{ManifestBuilder, SignedManifest};
+
+    fn chat(role: ChatRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: content.to_string(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn plain_spec() -> InferenceJobSpec {
+        let mut sampling = SamplingParams::default();
+        sampling.params.insert("temperature".into(), "0.7".into());
+        InferenceJobSpec {
+            model_cid: "ab".repeat(32),
+            messages: vec![
+                chat(ChatRole::System, "be brief"),
+                chat(ChatRole::User, "hi"),
+            ],
+            prompt: None,
+            resume_from: None,
+            sampling,
+            max_tokens: Some(64),
+            stream: true,
+            tools: Vec::new(),
+            tool_choice: None,
+        }
+    }
+
+    fn weather_tool() -> ToolDefinition {
+        ToolDefinition {
+            r#type: "function".into(),
+            function: ToolFunctionDefinition {
+                name: "get_weather".into(),
+                description: Some("Current weather".into()),
+                parameters_json: Some(
+                    r#"{"properties":{"city":{"type":"string"}},"type":"object"}"#.into(),
+                ),
+            },
+        }
+    }
+
+    fn weather_call() -> ToolCall {
+        ToolCall {
+            id: "call_1".into(),
+            r#type: "function".into(),
+            function: ToolFunctionCall {
+                name: "get_weather".into(),
+                arguments_json: r#"{"city":"Austin"}"#.into(),
+            },
+        }
+    }
+
+    /// Exact `serde_json` bytes a v0.2.0 node produced for this spec. Any
+    /// drift would change manifest hashes and break signed-request interop.
+    const V020_PLAIN_SPEC_JSON: &str = concat!(
+        r#"{"model_cid":"abababababababababababababababababababababababababababababababab","#,
+        r#""messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"#,
+        r#""prompt":null,"resume_from":null,"sampling":{"temperature":"0.7"},"#,
+        r#""max_tokens":64,"stream":true}"#
+    );
+
+    #[test]
+    fn non_tool_specs_keep_v020_wire_bytes() {
+        let json = serde_json::to_string(&plain_spec()).unwrap();
+        assert_eq!(json, V020_PLAIN_SPEC_JSON);
+        let message = serde_json::to_string(&chat(ChatRole::Assistant, "ok")).unwrap();
+        assert_eq!(message, r#"{"role":"assistant","content":"ok"}"#);
+    }
+
+    #[test]
+    fn v020_specs_decode_without_tool_fields() {
+        let spec: InferenceJobSpec = serde_json::from_str(V020_PLAIN_SPEC_JSON).unwrap();
+        assert!(spec.tools.is_empty());
+        assert!(spec.tool_choice.is_none());
+        assert!(spec
+            .messages
+            .iter()
+            .all(|m| m.tool_calls.is_empty() && m.tool_call_id.is_none() && m.name.is_none()));
+        assert!(!spec.uses_tools());
+        // Re-encoding a decoded v0.2.0 spec is byte-for-byte stable.
+        assert_eq!(serde_json::to_string(&spec).unwrap(), V020_PLAIN_SPEC_JSON);
+    }
+
+    #[test]
+    fn tool_fields_round_trip() {
+        let mut spec = plain_spec();
+        spec.tools = vec![weather_tool()];
+        spec.tool_choice = Some(ToolChoice::Function {
+            name: "get_weather".into(),
+        });
+        let mut assistant = chat(ChatRole::Assistant, "");
+        assistant.tool_calls = vec![weather_call()];
+        let mut result = chat(ChatRole::Tool, r#"{"temp_f":71}"#);
+        result.tool_call_id = Some("call_1".into());
+        result.name = Some("get_weather".into());
+        spec.messages.extend([assistant, result]);
+
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["tools"][0]["type"], "function");
+        assert_eq!(json["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(json["tool_choice"]["function"]["name"], "get_weather");
+        assert_eq!(json["messages"][2]["tool_calls"][0]["type"], "function");
+        assert_eq!(
+            json["messages"][2]["tool_calls"][0]["function"]["arguments_json"],
+            r#"{"city":"Austin"}"#
+        );
+        assert_eq!(json["messages"][3]["tool_call_id"], "call_1");
+
+        let back: InferenceJobSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back.tools, spec.tools);
+        assert_eq!(back.tool_choice, spec.tool_choice);
+        assert_eq!(back.messages[2].tool_calls, vec![weather_call()]);
+        assert_eq!(back.messages[3].name.as_deref(), Some("get_weather"));
+        assert!(back.uses_tools());
+
+        for (choice, wire) in [
+            (ToolChoice::Auto, r#""auto""#),
+            (ToolChoice::None, r#""none""#),
+            (ToolChoice::Required, r#""required""#),
+        ] {
+            assert_eq!(serde_json::to_string(&choice).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ToolChoice>(wire).unwrap(), choice);
+        }
+        assert_eq!(
+            serde_json::to_string(&Completion::ToolCalls).unwrap(),
+            r#""tool_calls""#
+        );
+    }
+
+    #[test]
+    fn uses_tools_detects_every_tool_signal() {
+        assert!(!plain_spec().uses_tools());
+
+        let mut with_tools = plain_spec();
+        with_tools.tools = vec![weather_tool()];
+        assert!(with_tools.uses_tools());
+
+        let mut with_choice = plain_spec();
+        with_choice.tool_choice = Some(ToolChoice::None);
+        assert!(with_choice.uses_tools());
+
+        let mut tool_role = plain_spec();
+        tool_role.messages.push(chat(ChatRole::Tool, "42"));
+        assert!(tool_role.uses_tools());
+
+        let mut history_call = plain_spec();
+        let mut assistant = chat(ChatRole::Assistant, "");
+        assistant.tool_calls = vec![weather_call()];
+        history_call.messages.push(assistant);
+        assert!(history_call.uses_tools());
+
+        let mut call_id = plain_spec();
+        call_id.messages[1].tool_call_id = Some("call_1".into());
+        assert!(call_id.uses_tools());
+
+        let mut named = plain_spec();
+        named.messages[1].name = Some("alice".into());
+        assert!(named.uses_tools());
+    }
+
+    #[test]
+    fn tool_call_chunks_are_domain_separated_from_tokens() {
+        let data = serde_json::to_vec(&weather_call()).unwrap();
+        let mut as_tool_call = CommitmentAccumulator::new();
+        as_tool_call.update(&OutputChunk {
+            kind: OUTPUT_CHUNK_KIND_TOOL_CALL.into(),
+            data: data.clone().into(),
+            seq: 0,
+        });
+        let mut as_token = CommitmentAccumulator::new();
+        as_token.update(&OutputChunk {
+            kind: "token".into(),
+            data: data.into(),
+            seq: 0,
+        });
+        assert_ne!(as_tool_call.finalize(), as_token.finalize());
+    }
+
+    #[test]
+    fn signed_tool_manifest_fails_verification_when_tool_fields_are_dropped() {
+        // A v0.2.0 peer deserializes `InferenceJobSpec` without the tool
+        // fields (unknown keys are ignored). Simulate that by stripping them
+        // from the wire JSON: the canonical bytes change, so the signature
+        // must no longer verify and the peer refuses rather than running a
+        // different job than the one signed.
+        let identity = NodeIdentity::generate();
+        let mut spec = plain_spec();
+        spec.tools = vec![weather_tool()];
+        spec.tool_choice = Some(ToolChoice::Auto);
+        let signed = ManifestBuilder::new(JobSpec::Inference(spec))
+            .sign_with(&identity)
+            .unwrap();
+        signed.verify().expect("signed tool manifest verifies");
+
+        let mut wire = serde_json::to_value(&signed).unwrap();
+        let payload = wire["payload"].as_object_mut().unwrap();
+        assert!(payload.remove("tools").is_some());
+        assert!(payload.remove("tool_choice").is_some());
+        let downgraded: SignedManifest<JobSpec> = serde_json::from_value(wire).unwrap();
+        assert!(downgraded.verify().is_err());
+    }
 }

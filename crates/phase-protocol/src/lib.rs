@@ -33,7 +33,9 @@ mod worker;
 pub use commitment::CommitmentAccumulator;
 pub use job_spec::{
     ChatMessage, ChatRole, Completion, ConversationToken, EmbeddingJobSpec, InferenceJobSpec,
-    JobMetrics, JobResult, JobSpec, JobSpecKind, PeerId, SamplingParams, WasmJobSpec,
+    JobMetrics, JobResult, JobSpec, JobSpecKind, PeerId, SamplingParams, ToolCall, ToolChoice,
+    ToolDefinition, ToolFunctionCall, ToolFunctionDefinition, WasmJobSpec,
+    OUTPUT_CHUNK_KIND_TOOL_CALL,
 };
 pub use worker::{
     should_resume_on_same_peer, DynWorker, JobEvent, JobHandle, JobHandleProducer, JobId,

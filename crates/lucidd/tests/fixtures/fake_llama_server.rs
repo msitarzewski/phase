@@ -15,6 +15,13 @@
 //! - Serves `GET /health` → `{"status":"ok"}` (or 503 for a configurable
 //!   warmup period).
 //! - Serves `POST /completion` returning SSE frames the worker can decode.
+//! - Serves `POST /v1/chat/completions` (the tool-calling path) with real
+//!   OpenAI streaming frames: `delta.content`, fragmented parallel
+//!   `delta.tool_calls`, `finish_reason`, and `data: [DONE]`. It returns 400
+//!   unless the worker sent its server-owned fields (`stream`, `cache_prompt`,
+//!   `max_tokens`, `chat_template_kwargs`) and never `prompt`/`n_predict`.
+//!   With `tools` declared it calls `get_weather` and `get_time`; after a
+//!   `role: "tool"` turn it answers with text that quotes the tool result.
 //!
 //! Behaviour knobs (env vars, picked up at fixture spawn time):
 //!
@@ -27,6 +34,7 @@
 //! | `FAKE_LLAMA_CRASH_AFTER_MS=N` | `std::process::exit(2)` after N ms. |
 //! | `FAKE_LLAMA_FAIL_HEALTH=1` | Always return 500 from `/health`. |
 //! | `FAKE_LLAMA_FAIL_HEALTH_FOR_MODEL=stem` | Return 500 from `/health` only when `--model` has this file stem. |
+//! | `FAKE_LLAMA_TOOL_MODE=invalid_json` | Emit a tool call whose arguments are not valid JSON. |
 //!
 //! Like the real `llama-server` started with `LLAMA_API_KEY`, the fixture
 //! refuses to start without a key in its environment and answers every
@@ -61,6 +69,7 @@ struct Config {
     fail_health: bool,
     boot_at: std::time::Instant,
     template_mode: String,
+    tool_mode: String,
     required_prompt: Option<String>,
     api_key: String,
 }
@@ -130,6 +139,7 @@ async fn run_server() -> ! {
                 .is_ok_and(|stem| !stem.is_empty() && stem == model_stem),
         boot_at: std::time::Instant::now(),
         template_mode: std::env::var("FAKE_LLAMA_TEMPLATE_MODE").unwrap_or_default(),
+        tool_mode: std::env::var("FAKE_LLAMA_TOOL_MODE").unwrap_or_default(),
         required_prompt: std::env::var("FAKE_LLAMA_REQUIRED_PROMPT").ok(),
         api_key,
     };
@@ -152,7 +162,7 @@ async fn run_server() -> ! {
         .route("/health", get(handle_health))
         .route("/completion", post(handle_completion))
         .route("/apply-template", post(handle_apply_template))
-        .route("/v1/chat/completions", post(handle_completion))
+        .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/embedding", post(handle_embedding))
         .route("/slots", get(handle_health))
         .layer(middleware::from_fn_with_state(cfg.clone(), require_api_key))
@@ -351,6 +361,111 @@ async fn handle_completion(
         frame.extend_from_slice(&serde_json::to_vec(&final_chunk).unwrap());
         frame.extend_from_slice(b"\n\n");
         yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+fn sse_frame(value: &serde_json::Value) -> Bytes {
+    let mut frame = b"data: ".to_vec();
+    frame.extend_from_slice(&serde_json::to_vec(value).unwrap());
+    frame.extend_from_slice(b"\n\n");
+    Bytes::from(frame)
+}
+
+fn chat_delta(delta: serde_json::Value, finish_reason: Option<&str>) -> Bytes {
+    sse_frame(&serde_json::json!({
+        "id": "chatcmpl-fixture",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }))
+}
+
+/// OpenAI-compatible streaming chat, as `llama-server --jinja` serves it.
+async fn handle_chat_completions(
+    State(cfg): State<Arc<Config>>,
+    Json(request): Json<serde_json::Value>,
+) -> Response {
+    // The worker owns these fields; refusing anything else proves the
+    // request builder inserted them (and never the native-path fields).
+    if request["stream"] != true
+        || request["cache_prompt"] != false
+        || !request["max_tokens"].is_u64()
+        || request["chat_template_kwargs"]["enable_thinking"] != false
+        || request.get("prompt").is_some()
+        || request.get("n_predict").is_some()
+        || !request["messages"].is_array()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let messages = request["messages"].as_array().cloned().unwrap_or_default();
+    let last = messages.last().cloned().unwrap_or_default();
+    let declares_tools = request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty());
+
+    let mut frames = vec![chat_delta(
+        serde_json::json!({"role": "assistant", "content": null}),
+        None,
+    )];
+    if last["role"] == "tool" {
+        // Follow-up turn: answer from the tool result the worker forwarded.
+        if last["tool_call_id"].as_str().is_none_or(str::is_empty) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let answer = format!("tool said {}", last["content"].as_str().unwrap_or_default());
+        for piece in answer.split_inclusive(' ') {
+            frames.push(chat_delta(serde_json::json!({"content": piece}), None));
+        }
+        frames.push(chat_delta(serde_json::json!({}), Some("stop")));
+    } else if declares_tools {
+        frames.push(chat_delta(
+            serde_json::json!({"content": "Checking."}),
+            None,
+        ));
+        let arguments = if cfg.tool_mode == "invalid_json" {
+            ["{\"city\":", "oops"]
+        } else {
+            ["{\"city\":", "\"Austin\"}"]
+        };
+        // Parallel calls, interleaved and fragmented; index 1 has no id.
+        frames.push(chat_delta(
+            serde_json::json!({"tool_calls": [{"index": 0, "id": "call_fixture_0", "type": "function",
+                "function": {"name": "get_weather", "arguments": arguments[0]}}]}),
+            None,
+        ));
+        frames.push(chat_delta(
+            serde_json::json!({"tool_calls": [{"index": 1, "type": "function",
+                "function": {"name": "get_time", "arguments": ""}}]}),
+            None,
+        ));
+        frames.push(chat_delta(
+            serde_json::json!({"tool_calls": [{"index": 0, "function": {"arguments": arguments[1]}}]}),
+            None,
+        ));
+        frames.push(chat_delta(serde_json::json!({}), Some("tool_calls")));
+    } else {
+        for token in &cfg.tokens {
+            frames.push(chat_delta(serde_json::json!({"content": token}), None));
+        }
+        frames.push(chat_delta(serde_json::json!({}), Some("stop")));
+    }
+    frames.push(sse_frame(&serde_json::json!({
+        "choices": [],
+        "usage": {"prompt_tokens": messages.len(), "completion_tokens": frames.len()},
+    })));
+    frames.push(Bytes::from_static(b"data: [DONE]\n\n"));
+
+    let delay = cfg.delay;
+    let stream = async_stream::stream! {
+        for frame in frames {
+            yield Ok::<Bytes, std::io::Error>(frame);
+            tokio::time::sleep(delay).await;
+        }
     };
     Response::builder()
         .status(StatusCode::OK)

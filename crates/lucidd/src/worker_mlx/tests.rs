@@ -37,6 +37,8 @@ fn inference(model_cid: &str) -> InferenceJobSpec {
         sampling: SamplingParams::default(),
         max_tokens: Some(8),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     }
 }
 
@@ -1223,4 +1225,41 @@ fn non_apple_platform_fails_configuration_before_spawn() {
         MlxWorker::new(NodeIdentity::generate(), config),
         Err(WorkerError::Other(message)) if message.contains("macOS on Apple Silicon")
     ));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+async fn tool_calling_requests_fail_closed_before_spawn() {
+    use phase_protocol::{ChatMessage, ChatRole, ToolDefinition, ToolFunctionDefinition};
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, bundle, config) = create_runtime_and_bundle(directory.path(), 0);
+    let worker = MlxWorker::new(NodeIdentity::generate(), config).unwrap();
+    let mut spec = inference(&worker.model_cid().to_hex());
+    spec.prompt = None;
+    spec.messages = vec![ChatMessage {
+        role: ChatRole::User,
+        content: "weather?".into(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+    }];
+    spec.tools = vec![ToolDefinition {
+        r#type: "function".into(),
+        function: ToolFunctionDefinition {
+            name: "get_weather".into(),
+            description: None,
+            parameters_json: None,
+        },
+    }];
+    let error = match worker.execute(signed_job(JobSpec::Inference(spec))).await {
+        Ok(_) => panic!("MLX must not run tool-calling requests"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, WorkerError::BadManifest(message) if message.contains("tool calling")),
+        "{error:?}"
+    );
+    set_mode(&runtime, 0o755);
+    thaw_for_cleanup(&bundle);
 }

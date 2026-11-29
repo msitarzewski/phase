@@ -553,12 +553,17 @@ async fn execute_local_streams_events_through_router() {
             role: ChatRole::User,
             content: "abc".to_string(),
             images: vec![],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
         }],
         prompt: None,
         resume_from: None,
         sampling: SamplingParams::default(),
         max_tokens: Some(512),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     });
     let manifest = ManifestBuilder::new(spec).sign_with(&client).unwrap();
     let (_handle, mut stream, verification) = router.execute(&decision, manifest).await.unwrap();
@@ -627,12 +632,17 @@ fn inference_manifest(
             role: ChatRole::User,
             content: "hi".to_string(),
             images: vec![],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
         }],
         prompt: None,
         resume_from: None,
         sampling: SamplingParams::default(),
         max_tokens: max_tokens.or(Some(512)),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     });
     ManifestBuilder::new(spec)
         .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
@@ -657,12 +667,17 @@ fn deterministic_inference_manifest(
             role: ChatRole::User,
             content: "deterministic".to_string(),
             images: vec![],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
         }],
         prompt: None,
         resume_from: None,
         sampling,
         max_tokens: Some(16),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     }))
     .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
     .sign_with(client)
@@ -1759,6 +1774,8 @@ async fn sec06_oversized_prompt_rejected_before_dispatch() {
         sampling: SamplingParams::default(),
         max_tokens: Some(512),
         stream: true,
+        tools: Vec::new(),
+        tool_choice: None,
     });
     let manifest = ManifestBuilder::new(spec)
         .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
@@ -2273,12 +2290,17 @@ async fn v2_two_peer_router_streams_before_completion_and_verifies_receipt() {
                 role: ChatRole::User,
                 content: "stream".to_string(),
                 images: vec![],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
             }],
             prompt: None,
             resume_from: None,
             sampling: SamplingParams::default(),
             max_tokens: Some(512),
             stream: true,
+            tools: Vec::new(),
+            tool_choice: None,
         }))
         .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
         .sign_with(&client_identity)
@@ -2343,4 +2365,362 @@ fn sec06_hex_decode_32_roundtrip_and_rejects_bad_input() {
     assert_eq!(hex_decode_32(&hex), Some(id.verifying_key().to_bytes()));
     assert_eq!(hex_decode_32("zz"), None); // wrong length
     assert_eq!(hex_decode_32(&"g".repeat(64)), None); // non-hex nibble
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling
+// ---------------------------------------------------------------------------
+
+fn tool_inference_spec(model_cid: &str) -> phase_protocol::InferenceJobSpec {
+    use phase_protocol::{
+        ChatMessage, ChatRole, InferenceJobSpec, SamplingParams, ToolDefinition,
+        ToolFunctionDefinition,
+    };
+    InferenceJobSpec {
+        model_cid: model_cid.to_string(),
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            content: "weather in Austin?".to_string(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }],
+        prompt: None,
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: Some(64),
+        stream: true,
+        tools: vec![ToolDefinition {
+            r#type: "function".to_string(),
+            function: ToolFunctionDefinition {
+                name: "get_weather".to_string(),
+                description: Some("Current weather".to_string()),
+                parameters_json: Some(r#"{"type":"object"}"#.to_string()),
+            },
+        }],
+        tool_choice: None,
+    }
+}
+
+fn signed_tool_manifest(
+    client: &NodeIdentity,
+    spec: phase_protocol::InferenceJobSpec,
+) -> SignedManifest<JobSpec> {
+    phase_manifest::ManifestBuilder::new(JobSpec::Inference(spec))
+        .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .sign_with(client)
+        .unwrap()
+}
+
+async fn registry_with_backend(model_id: &str, backend: &str) -> Arc<ModelRegistry> {
+    let registry = Arc::new(ModelRegistry::new(
+        NodeIdentity::generate(),
+        Arc::new(MockDht::default()) as Arc<dyn DhtTransport>,
+    ));
+    let mut caps = sample_caps(model_id, 1);
+    caps.backend = backend.to_string();
+    registry.advertise_loaded(caps).await.unwrap();
+    registry
+}
+
+#[tokio::test]
+async fn tool_routing_selects_only_llama_cpp_local_backends() {
+    let policy = || {
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        ))
+    };
+    let llama = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry_with_backend("qwen3-mini", "llama.cpp").await,
+        policy(),
+        NodeIdentity::generate(),
+        build_test_discovery(),
+    );
+    for local_only in [false, true] {
+        let (decision, cid) = llama
+            .route_with_requirements("qwen3-mini", local_only, true)
+            .await;
+        assert!(matches!(decision.via, RouteVia::Local), "{decision:?}");
+        assert_eq!(cid, Some(ModelCid([1; 32])));
+    }
+
+    let mlx = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry_with_backend("qwen3-mini", "mlx").await,
+        policy(),
+        NodeIdentity::generate(),
+        build_test_discovery(),
+    );
+    // Text-only requests are unaffected by the capability filter.
+    let (decision, _) = mlx
+        .route_with_requirements("qwen3-mini", false, false)
+        .await;
+    assert!(matches!(decision.via, RouteVia::Local));
+    for local_only in [false, true] {
+        let (decision, cid) = mlx
+            .route_with_requirements("qwen3-mini", local_only, true)
+            .await;
+        match &decision.via {
+            RouteVia::Refused { reason } => {
+                assert!(tools::is_tool_backend_refusal(reason), "{reason}");
+            }
+            other => panic!("expected tool-backend refusal, got {other:?}"),
+        }
+        assert!(cid.is_none());
+    }
+}
+
+#[tokio::test]
+async fn tool_routing_filters_remote_candidates_by_backend() {
+    let transport = Arc::new(MockDht::default());
+    let caps = sample_caps("qwen3-big", 9);
+    let cid = caps.model_cid;
+    let llama_peer = NodeIdentity::generate();
+    let mlx_peer = NodeIdentity::generate();
+    for (peer, backend) in [(&mlx_peer, "mlx"), (&llama_peer, "llama.cpp")] {
+        let mut advertised = sample_caps("qwen3-big", 9);
+        advertised.backend = backend.to_string();
+        let bytes = crate::registry::SignedModelAdvertisement::sign(advertised, peer)
+            .unwrap()
+            .encode()
+            .unwrap();
+        transport
+            .store
+            .lock()
+            .unwrap()
+            .entry(cid.dht_key())
+            .or_default()
+            .push(bytes);
+    }
+    // The consume-only registry learns name -> CID from its loaded set, which
+    // also publishes its own (MLX) advertisement into the shared DHT.
+    let identity = NodeIdentity::generate();
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone() as _));
+    let mut local_caps = caps;
+    local_caps.backend = "mlx".to_string();
+    registry.advertise_loaded(local_caps).await.unwrap();
+    let router = Router::new(
+        None,
+        registry,
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        identity,
+        build_test_discovery(),
+    )
+    .with_remote_access(None, true);
+
+    let (text, _) = router
+        .route_with_requirements("qwen3-big", false, false)
+        .await;
+    assert!(matches!(text.via, RouteVia::Peer { .. }), "{:?}", text.via);
+    assert_eq!(
+        1 + text.fallback_peers.len(),
+        3,
+        "text routing keeps every advertised backend"
+    );
+
+    let (tools_route, selected) = router
+        .route_with_requirements("qwen3-big", false, true)
+        .await;
+    assert!(
+        matches!(tools_route.via, RouteVia::Peer { peer_id } if peer_id == peer_id_of(&llama_peer)),
+        "{:?}",
+        tools_route.via
+    );
+    assert!(tools_route.fallback_peers.is_empty());
+    assert_eq!(selected, Some(cid));
+}
+
+#[test]
+fn tool_call_completions_count_as_verified_successful_work() {
+    assert_eq!(
+        completion_outcome(&Completion::ToolCalls),
+        EvidenceOutcome::VerifiedSuccessfulCompletion
+    );
+    assert_eq!(
+        completion_outcome(&Completion::Stop),
+        EvidenceOutcome::VerifiedSuccessfulCompletion
+    );
+}
+
+#[test]
+fn spot_checks_never_sample_tool_calling_requests() {
+    let client = NodeIdentity::generate();
+    let eligible = deterministic_inference_manifest(&client, &loaded_test_model_cid());
+    assert!(validate_redundant_job_eligibility(&eligible.payload).is_ok());
+
+    let JobSpec::Inference(mut spec) = eligible.payload else {
+        unreachable!("deterministic manifest is inference");
+    };
+    spec.tools = tool_inference_spec(&loaded_test_model_cid()).tools;
+    let error = validate_redundant_job_eligibility(&JobSpec::Inference(spec))
+        .expect_err("tool requests are excluded from spot checks");
+    assert!(error.to_string().contains("tool-calling"), "{error}");
+}
+
+#[tokio::test]
+async fn inbound_relay_enforces_tool_bounds_and_backend_before_dispatch() {
+    let client = NodeIdentity::generate();
+    let config = PolicyConfig {
+        allow_unauthenticated_jobs: true,
+        ..PolicyConfig::default()
+    };
+    let relay = |spy: SpyWorker, registry: Arc<ModelRegistry>| {
+        make_inbound_relay_handler(
+            Arc::new(spy) as Arc<dyn DynWorker>,
+            registry,
+            Arc::new(PolicyEngine::new_for_tests(
+                config.clone(),
+                PolicyState::default(),
+            )),
+        )
+    };
+
+    let mut too_many = tool_inference_spec(&loaded_test_model_cid());
+    too_many.tools = (0..=tools::MAX_TOOLS_PER_REQUEST)
+        .map(|i| {
+            let mut tool = too_many.tools[0].clone();
+            tool.function.name = format!("t{i}");
+            tool
+        })
+        .collect();
+    let mut bad_args = tool_inference_spec(&loaded_test_model_cid());
+    bad_args.messages.push(phase_protocol::ChatMessage {
+        role: phase_protocol::ChatRole::Assistant,
+        content: String::new(),
+        images: Vec::new(),
+        tool_calls: vec![tools::test_support::call("c1", "get_weather", "[1]")],
+        tool_call_id: None,
+        name: None,
+    });
+    let mut oversized = tool_inference_spec(&loaded_test_model_cid());
+    oversized.messages[0].content = "x".repeat(tools::MAX_COMBINED_INPUT_BYTES);
+
+    for (spec, expected) in [
+        (too_many, "tool count"),
+        (bad_args, "JSON object"),
+        (oversized, "tool request input exceeds"),
+    ] {
+        let spy = SpyWorker::new();
+        let handler = relay(spy.clone(), registry_with_model("qwen3-mini").await);
+        let bytes = serde_json::to_vec(&signed_tool_manifest(&client, spec)).unwrap();
+        match handler(PeerId::random(), bytes).await {
+            JobRelayResponse::Err { reason } => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("expected rejection containing {expected:?}, got {other:?}"),
+        }
+        assert_eq!(spy.call_count(), 0, "{expected}: must not reach the worker");
+    }
+
+    // A valid tool request for a model this peer serves on MLX is refused
+    // at admission instead of being dispatched to a backend that cannot
+    // honour it.
+    let spy = SpyWorker::new();
+    let handler = relay(
+        spy.clone(),
+        registry_with_backend("qwen3-mini", "mlx").await,
+    );
+    let bytes = serde_json::to_vec(&signed_tool_manifest(
+        &client,
+        tool_inference_spec(&loaded_test_model_cid()),
+    ))
+    .unwrap();
+    match handler(PeerId::random(), bytes).await {
+        JobRelayResponse::Err { reason } => assert!(reason.contains("tool calling"), "{reason}"),
+        other => panic!("expected backend refusal, got {other:?}"),
+    }
+    assert_eq!(spy.call_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_remote_tool_call_streams_and_receipt_replays_tool_chunks() {
+    let client_identity = NodeIdentity::generate();
+    let worker_identity = NodeIdentity::generate();
+    let client_net = discovery_for(&client_identity);
+    let worker_net = discovery_for(&worker_identity);
+    let worker_peer = *worker_net.local_peer_id();
+    dial_loopback_fixture(&client_net, &worker_net).await;
+
+    let manifest = signed_tool_manifest(
+        &client_identity,
+        tool_inference_spec(&loaded_test_model_cid()),
+    );
+    let worker_policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let script = tools::test_support::ScriptedToolWorker::weather(worker_identity.clone());
+    worker_net
+        .set_job_relay_stream_handler(Some(make_inbound_relay_stream_handler(
+            Arc::new(script.clone()) as Arc<dyn DynWorker>,
+            registry_with_model("qwen3-mini").await,
+            worker_policy,
+        )))
+        .unwrap();
+
+    let router = Router::new(
+        None,
+        Arc::new(ModelRegistry::new(
+            client_identity.clone(),
+            Arc::new(MockDht::default()) as Arc<dyn DhtTransport>,
+        )),
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        client_identity.clone(),
+        client_net,
+    )
+    .with_remote_access(None, true);
+    let (handle, mut stream, verification) = router
+        .execute_via_peer(worker_peer, manifest)
+        .await
+        .unwrap();
+    assert_eq!(verification, ReceiptVerification::Pending);
+
+    let mut replay = CommitmentAccumulator::new();
+    let mut kinds = Vec::new();
+    let mut emitted_calls = Vec::new();
+    let mut final_completion = None;
+    while let Some(event) = futures::StreamExt::next(&mut stream).await {
+        match event {
+            JobEvent::Output(chunk) => {
+                replay.update(&chunk);
+                if chunk.kind == phase_protocol::OUTPUT_CHUNK_KIND_TOOL_CALL {
+                    emitted_calls.push(
+                        serde_json::from_slice::<phase_protocol::ToolCall>(&chunk.data).unwrap(),
+                    );
+                }
+                kinds.push(chunk.kind);
+            }
+            JobEvent::Final { result, error } => {
+                assert!(error.is_none());
+                final_completion = Some(result.completion);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(kinds, ["token", "token", "tool_call", "tool_call"]);
+    assert_eq!(emitted_calls, script.calls);
+    assert_eq!(final_completion, Some(Completion::ToolCalls));
+
+    let receipt = handle.finish().await.expect("verified remote tool receipt");
+    receipt.verify().unwrap();
+    assert_eq!(receipt.worker_pubkey, worker_net.public_key_hex());
+    assert_eq!(receipt.result.completion, Completion::ToolCalls);
+    assert_eq!(
+        (
+            receipt.result.output_commitment,
+            receipt.result.output_chunk_count
+        ),
+        replay.finalize(),
+        "requester replay of the relayed tool-call chunks reproduces the signed commitment"
+    );
 }

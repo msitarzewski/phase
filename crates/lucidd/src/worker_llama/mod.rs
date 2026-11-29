@@ -58,6 +58,11 @@
 //! by the owned server through `/apply-template`, using the loaded GGUF
 //! metadata and `--jinja`, before the same native completion stream starts.
 //!
+//! Tool-calling jobs ([`InferenceJobSpec::uses_tools`]) are the exception:
+//! only `/v1/chat/completions` renders tool declarations and parses the
+//! model's tool-call syntax back into structured `delta.tool_calls`. Both
+//! endpoints share one transport loop; only the frame decoder differs.
+//!
 //! ## What this file deliberately does NOT do
 //!
 //! - Eviction policy beyond crash handling (LUCID M6 — model registry +
@@ -79,9 +84,10 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use phase_identity::NodeIdentity;
 use phase_protocol::{
-    CommitmentAccumulator, Completion, EmbeddingJobSpec, InferenceJobSpec, JobEvent, JobHandle,
-    JobHandleProducer, JobId, JobMetrics, JobResult, JobSpec, JobSpecKind, JobStream, OutputChunk,
-    SamplingParams, SignedManifest, Worker, WorkerError,
+    ChatRole, CommitmentAccumulator, Completion, EmbeddingJobSpec, InferenceJobSpec, JobEvent,
+    JobHandle, JobHandleProducer, JobId, JobMetrics, JobResult, JobSpec, JobSpecKind, JobStream,
+    OutputChunk, SamplingParams, SignedManifest, ToolCall, ToolChoice, ToolDefinition,
+    ToolFunctionCall, Worker, WorkerError, OUTPUT_CHUNK_KIND_TOOL_CALL,
 };
 use phase_receipt::ReceiptBuilder;
 use serde::Deserialize;
@@ -1004,9 +1010,9 @@ impl LlamaCppWorker {
                     );
                     Err(rpc_peers_not_attached())
                 }
-                HealthWaitError::Failed(e) => {
-                    Err(WorkerError::Other(format!("llama-server health check: {e}")))
-                }
+                HealthWaitError::Failed(e) => Err(WorkerError::Other(format!(
+                    "llama-server health check: {e}"
+                ))),
             };
         }
         let healthy_since = SystemTime::now();
@@ -1230,9 +1236,19 @@ impl Worker for LlamaCppWorker {
                 // Validate and freeze the exact backend request before model
                 // loading. Sampling fields cross a trust boundary here: they
                 // must not overwrite server-owned fields or rely on
-                // llama.cpp-specific permissive defaults.
-                let mut request = build_completion_request(&inference)
-                    .map_err(|e| WorkerError::BadManifest(format!("invalid sampling: {e}")))?;
+                // llama.cpp-specific permissive defaults. Tool-calling jobs
+                // take the OpenAI-compatible chat path (llama-server renders
+                // and parses tool calls via `--jinja`); every other job stays
+                // on the native template + `/completion` path unchanged.
+                let uses_tools = inference.uses_tools();
+                let mut request = if uses_tools {
+                    build_chat_completions_request(&inference).map_err(|e| {
+                        WorkerError::BadManifest(format!("invalid tool request: {e}"))
+                    })?
+                } else {
+                    build_completion_request(&inference)
+                        .map_err(|e| WorkerError::BadManifest(format!("invalid sampling: {e}")))?
+                };
                 self.require_rpc_offload_allowed()?;
 
                 // Load the model up front so dispatch-time errors are
@@ -1241,7 +1257,7 @@ impl Worker for LlamaCppWorker {
                 // this point the only failure mode is in-stream. The chat
                 // path always loads the non-embedding flavour.
                 let model = self.ensure_loaded(&inference.model_cid, false).await?;
-                if !inference.messages.is_empty() {
+                if !uses_tools && !inference.messages.is_empty() {
                     apply_chat_template(
                         &self.inner.client,
                         &model,
@@ -1257,15 +1273,29 @@ impl Worker for LlamaCppWorker {
                 let client = self.inner.client.clone();
                 let idle_timeout = self.inner.config.per_request_idle_timeout;
 
-                let stream: JobStream = Box::pin(run_inference(
-                    client,
-                    model,
-                    request,
-                    manifest_hash,
-                    producer,
-                    identity,
-                    idle_timeout,
-                ));
+                let stream: JobStream = if uses_tools {
+                    Box::pin(run_inference(
+                        client,
+                        model,
+                        request,
+                        manifest_hash,
+                        producer,
+                        identity,
+                        idle_timeout,
+                        ChatCompletionsDecoder::new(&manifest_hash),
+                    ))
+                } else {
+                    Box::pin(run_inference(
+                        client,
+                        model,
+                        request,
+                        manifest_hash,
+                        producer,
+                        identity,
+                        idle_timeout,
+                        NativeCompletionDecoder::default(),
+                    ))
+                };
                 Ok((handle, stream))
             }
             JobSpec::Embedding(spec) => {
@@ -2148,7 +2178,23 @@ fn sanitize_bounded_log_text(input: &[u8], max_chars: usize, truncated: bool) ->
 struct CompletionRequest {
     body: serde_json::Value,
     prompt_chars: u64,
+    /// `llama-server` path the body is posted to.
+    endpoint: &'static str,
 }
+
+const NATIVE_COMPLETION_ENDPOINT: &str = "/completion";
+const CHAT_COMPLETIONS_ENDPOINT: &str = "/v1/chat/completions";
+
+/// Body fields the tool path owns on `/v1/chat/completions`. They are
+/// inserted after client sampling keys, so a signed request can never
+/// override them.
+const CHAT_COMPLETIONS_SERVER_OWNED: [&str; 5] = [
+    "max_tokens",
+    "tools",
+    "tool_choice",
+    "chat_template_kwargs",
+    "parallel_tool_calls",
+];
 
 fn build_completion_request(inference: &InferenceJobSpec) -> Result<CompletionRequest, String> {
     let prompt = if inference.messages.is_empty() {
@@ -2177,7 +2223,151 @@ fn build_completion_request(inference: &InferenceJobSpec) -> Result<CompletionRe
     Ok(CompletionRequest {
         body: serde_json::Value::Object(body),
         prompt_chars,
+        endpoint: NATIVE_COMPLETION_ENDPOINT,
     })
+}
+
+/// Build the OpenAI-compatible `/v1/chat/completions` request for a
+/// tool-calling job. `llama-server --jinja` renders `tools` and the tool-call
+/// history through the model's own chat template and parses the model's
+/// tool-call syntax back into structured `delta.tool_calls`.
+///
+/// Same closed-boundary discipline as [`build_completion_request`]: the
+/// shared tool bounds and the sampling allowlist run first, and server-owned
+/// fields are inserted last.
+fn build_chat_completions_request(
+    inference: &InferenceJobSpec,
+) -> Result<CompletionRequest, String> {
+    crate::router::tools::validate_tool_request(inference)?;
+    if let Some(key) = CHAT_COMPLETIONS_SERVER_OWNED
+        .iter()
+        .find(|key| inference.sampling.params.contains_key(**key))
+    {
+        return Err(format!("sampling parameter '{key}' is server-owned"));
+    }
+    let mut body = validated_sampling_params(&inference.sampling)?;
+
+    let prompt_chars = inference
+        .messages
+        .iter()
+        .map(|message| message.content.chars().count() as u64)
+        .sum();
+    let messages = inference
+        .messages
+        .iter()
+        .map(openai_chat_message)
+        .collect::<Vec<_>>();
+    body.insert("messages".to_string(), serde_json::Value::Array(messages));
+
+    // A forced function is expressed as "required" over exactly that one
+    // tool: identical semantics, and portable across llama-server builds that
+    // only accept the string forms of `tool_choice`.
+    let (tools, tool_choice) = match &inference.tool_choice {
+        Some(ToolChoice::Function { name }) => (
+            inference
+                .tools
+                .iter()
+                .filter(|tool| tool.function.name == *name)
+                .collect::<Vec<_>>(),
+            Some("required"),
+        ),
+        Some(ToolChoice::Required) => (inference.tools.iter().collect(), Some("required")),
+        Some(ToolChoice::None) => (inference.tools.iter().collect(), Some("none")),
+        Some(ToolChoice::Auto) | None => (inference.tools.iter().collect(), Some("auto")),
+    };
+    if !tools.is_empty() {
+        let tools = tools
+            .into_iter()
+            .map(openai_tool_definition)
+            .collect::<Result<Vec<_>, _>>()?;
+        body.insert("tools".to_string(), serde_json::Value::Array(tools));
+        if let Some(choice) = tool_choice {
+            body.insert("tool_choice".to_string(), serde_json::json!(choice));
+        }
+        body.insert(
+            "parallel_tool_calls".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+
+    body.insert("stream".to_string(), serde_json::Value::Bool(true));
+    body.insert("cache_prompt".to_string(), serde_json::Value::Bool(false));
+    let n_predict = inference
+        .max_tokens
+        .unwrap_or(DEFAULT_N_PREDICT)
+        .clamp(1, MAX_N_PREDICT);
+    body.insert("max_tokens".to_string(), serde_json::json!(n_predict));
+    // No reasoning-channel parser on this path either (see
+    // `apply_chat_template`): ask for the template's non-thinking mode.
+    body.insert(
+        "chat_template_kwargs".to_string(),
+        serde_json::json!({"enable_thinking": false}),
+    );
+
+    Ok(CompletionRequest {
+        body: serde_json::Value::Object(body),
+        prompt_chars,
+        endpoint: CHAT_COMPLETIONS_ENDPOINT,
+    })
+}
+
+fn openai_chat_message(message: &phase_protocol::ChatMessage) -> serde_json::Value {
+    let role = match message.role {
+        ChatRole::System => "system",
+        ChatRole::User => "user",
+        ChatRole::Assistant => "assistant",
+        ChatRole::Tool => "tool",
+    };
+    let mut object = serde_json::Map::new();
+    object.insert("role".to_string(), serde_json::json!(role));
+    object.insert("content".to_string(), serde_json::json!(message.content));
+    if !message.tool_calls.is_empty() {
+        let calls = message
+            .tool_calls
+            .iter()
+            .map(|call| {
+                let mut entry = serde_json::Map::new();
+                if !call.id.is_empty() {
+                    entry.insert("id".to_string(), serde_json::json!(call.id));
+                }
+                entry.insert("type".to_string(), serde_json::json!(call.r#type));
+                entry.insert(
+                    "function".to_string(),
+                    serde_json::json!({
+                        "name": call.function.name,
+                        // OpenAI wire format: arguments travel as a JSON string.
+                        "arguments": call.function.arguments_json,
+                    }),
+                );
+                serde_json::Value::Object(entry)
+            })
+            .collect();
+        object.insert("tool_calls".to_string(), serde_json::Value::Array(calls));
+    }
+    if let Some(id) = &message.tool_call_id {
+        object.insert("tool_call_id".to_string(), serde_json::json!(id));
+    }
+    if let Some(name) = &message.name {
+        object.insert("name".to_string(), serde_json::json!(name));
+    }
+    serde_json::Value::Object(object)
+}
+
+fn openai_tool_definition(tool: &ToolDefinition) -> Result<serde_json::Value, String> {
+    let parameters = match &tool.function.parameters_json {
+        Some(schema) => serde_json::from_str::<serde_json::Value>(schema)
+            .map_err(|_| "tool parameter schema is not valid JSON".to_string())?,
+        // A parameterless function is an empty object schema; spelling it out
+        // keeps templates that dereference `parameters` from failing.
+        None => serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let mut function = serde_json::Map::new();
+    function.insert("name".to_string(), serde_json::json!(tool.function.name));
+    if let Some(description) = &tool.function.description {
+        function.insert("description".to_string(), serde_json::json!(description));
+    }
+    function.insert("parameters".to_string(), parameters);
+    Ok(serde_json::json!({"type": tool.r#type, "function": function}))
 }
 
 fn validated_sampling_params(
@@ -2281,7 +2471,12 @@ fn validate_stop_sequences(value: &serde_json::Value) -> Result<(), String> {
 /// Drive a single inference: render the prompt, fire `POST /completion`
 /// with `stream: true`, decode SSE frames into [`JobEvent::Output`], and
 /// produce a signed receipt at the end.
-fn run_inference(
+///
+/// The transport discipline (bounded frames, idle hang detection, fail-closed
+/// EOF, kill-on-violation) is shared by both endpoints; `decoder` interprets
+/// each `data:` payload for its endpoint.
+#[allow(clippy::too_many_arguments)]
+fn run_inference<D: SseFrameDecoder>(
     client: reqwest::Client,
     model: Arc<LoadedModel>,
     request: CompletionRequest,
@@ -2289,11 +2484,12 @@ fn run_inference(
     mut producer: JobHandleProducer,
     identity: NodeIdentity,
     idle_timeout: Duration,
+    mut decoder: D,
 ) -> impl futures::Stream<Item = JobEvent> + Send + 'static {
     stream! {
         let started_at = Instant::now();
-        let CompletionRequest { body, prompt_chars } = request;
-        let url = format!("http://127.0.0.1:{}/completion", model.port);
+        let CompletionRequest { body, prompt_chars, endpoint } = request;
+        let url = format!("http://127.0.0.1:{}{endpoint}", model.port);
 
         let response = client
             .post(&url)
@@ -2360,8 +2556,6 @@ fn run_inference(
         let mut seq: u64 = 0;
         let mut completion_tokens: u64 = 0;
         let mut cancelled = false;
-        let mut saw_terminal_stop = false;
-        let mut final_stop_type: Option<String> = None;
 
         'outer: loop {
             if producer.is_cancelled() {
@@ -2388,7 +2582,7 @@ fn run_inference(
                     return;
                 }
                 Ok(None) => {
-                    let reason = match validate_completion_eof(saw_terminal_stop, &buf) {
+                    let reason = match decoder.validate_eof(&buf) {
                         Ok(()) => break,
                         Err(reason) => reason,
                     };
@@ -2470,12 +2664,12 @@ fn run_inference(
                         }
                     };
                     if let Some(json_part) = strip_sse_data_prefix(&frame) {
-                        match decode_completion_frame(json_part) {
-                            Ok(f) => {
-                                if !f.content.is_empty() {
+                        match decoder.decode(json_part) {
+                            Ok(decoded) => {
+                                if let Some(text) = decoded.text {
                                     let chunk = OutputChunk {
                                         kind: "token".to_string(),
-                                        data: Bytes::copy_from_slice(f.content.as_bytes()),
+                                        data: Bytes::from(text.into_bytes()),
                                         seq,
                                     };
                                     acc.update(&chunk);
@@ -2483,16 +2677,18 @@ fn run_inference(
                                     completion_tokens += 1;
                                     yield JobEvent::Output(chunk);
                                 }
-                                if f.stop {
-                                    saw_terminal_stop = true;
-                                    if let Some(st) = f.stop_type {
-                                        final_stop_type = Some(st);
-                                    }
+                                if decoded.terminal {
                                     break 'outer;
                                 }
                             }
                             Err(e) => {
-                                model.shutdown();
+                                // A backend that breaks its wire contract is
+                                // not safe to reuse; a model that merely
+                                // exceeds an output bound is stopped by
+                                // dropping the response.
+                                if e.poisons_backend {
+                                    model.shutdown();
+                                }
                                 yield emit_final_error_with_output(
                                     &mut producer,
                                     &identity,
@@ -2500,7 +2696,7 @@ fn run_inference(
                                     prompt_chars,
                                     completion_tokens,
                                     started_at,
-                                    e,
+                                    e.message,
                                     acc.peek(),
                                 );
                                 return;
@@ -2516,26 +2712,42 @@ fn run_inference(
             *last = Instant::now();
         }
 
+        // On cancellation nothing buffered by the decoder (e.g. a partially
+        // streamed tool call) is emitted: the receipt covers exactly the
+        // chunks already committed.
         let completion = if cancelled {
             Completion::Cancelled
-        } else if !saw_terminal_stop {
-            // This is unreachable through the transport loop above, but keep
-            // the success receipt boundary fail-closed if that loop changes.
-            yield emit_final_error_with_output(
-                &mut producer,
-                &identity,
-                manifest_hash,
-                prompt_chars,
-                completion_tokens,
-                started_at,
-                "llama-server stream ended without explicit stop:true terminal frame".to_string(),
-                acc.peek(),
-            );
-            return;
         } else {
-            match final_stop_type.as_deref() {
-                Some("limit") | Some("length") => Completion::Length,
-                _ => Completion::Stop,
+            match decoder.finish() {
+                Ok(finished) => {
+                    for (kind, data) in finished.trailing_chunks {
+                        let chunk = OutputChunk {
+                            kind: kind.to_string(),
+                            data,
+                            seq,
+                        };
+                        acc.update(&chunk);
+                        seq += 1;
+                        yield JobEvent::Output(chunk);
+                    }
+                    finished.completion
+                }
+                Err(reason) => {
+                    // Keep the success receipt boundary fail-closed: a stream
+                    // without a valid terminal (or with invalid buffered tool
+                    // calls) is signed as an error over what was committed.
+                    yield emit_final_error_with_output(
+                        &mut producer,
+                        &identity,
+                        manifest_hash,
+                        prompt_chars,
+                        completion_tokens,
+                        started_at,
+                        reason,
+                        acc.peek(),
+                    );
+                    return;
+                }
             }
         };
         let (commitment, count) = acc.finalize();
@@ -2908,6 +3120,375 @@ fn validate_completion_eof(saw_terminal_stop: bool, buffered: &[u8]) -> Result<(
             "llama-server SSE stream ended with {} unterminated byte(s) and no stop:true terminal frame",
             buffered.len()
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE frame decoders
+// ---------------------------------------------------------------------------
+
+/// What one SSE `data:` payload contributed to the job stream.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DecodedFrame {
+    /// Text to emit immediately as a `"token"` chunk. Never `Some("")`.
+    text: Option<String>,
+    /// The backend's terminal frame: stop reading the transport.
+    terminal: bool,
+}
+
+/// A frame the decoder refused. Error text is fixed or numeric — never
+/// backend, prompt or tool-argument content (SEC-10).
+#[derive(Debug, PartialEq, Eq)]
+struct DecodeError {
+    message: String,
+    /// The backend broke its wire contract and must not be reused.
+    poisons_backend: bool,
+}
+
+impl DecodeError {
+    fn protocol(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            poisons_backend: true,
+        }
+    }
+
+    fn bound(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            poisons_backend: false,
+        }
+    }
+}
+
+/// How a cleanly terminated stream ends: chunks the decoder buffered (to be
+/// committed after the streamed text) and the terminal completion.
+#[derive(Debug)]
+struct FinishedStream {
+    trailing_chunks: Vec<(&'static str, Bytes)>,
+    completion: Completion,
+}
+
+/// Endpoint-specific interpretation of `llama-server` SSE `data:` payloads
+/// for the shared transport loop in [`run_inference`].
+trait SseFrameDecoder: Send + 'static {
+    fn decode(&mut self, data: &[u8]) -> Result<DecodedFrame, DecodeError>;
+    /// `Ok(())` when the transport may legitimately end here.
+    fn validate_eof(&self, buffered: &[u8]) -> Result<(), String>;
+    /// Called once after a clean (non-cancelled) end of stream.
+    fn finish(self) -> Result<FinishedStream, String>;
+}
+
+/// Native `POST /completion` frames: `{"content", "stop", "stop_type"}`.
+#[derive(Debug, Default)]
+struct NativeCompletionDecoder {
+    saw_terminal_stop: bool,
+    final_stop_type: Option<String>,
+}
+
+impl SseFrameDecoder for NativeCompletionDecoder {
+    fn decode(&mut self, data: &[u8]) -> Result<DecodedFrame, DecodeError> {
+        let frame = decode_completion_frame(data).map_err(DecodeError::protocol)?;
+        if frame.stop {
+            self.saw_terminal_stop = true;
+            if let Some(stop_type) = frame.stop_type {
+                self.final_stop_type = Some(stop_type);
+            }
+        }
+        Ok(DecodedFrame {
+            text: (!frame.content.is_empty()).then_some(frame.content),
+            terminal: frame.stop,
+        })
+    }
+
+    fn validate_eof(&self, buffered: &[u8]) -> Result<(), String> {
+        validate_completion_eof(self.saw_terminal_stop, buffered)
+    }
+
+    fn finish(self) -> Result<FinishedStream, String> {
+        if !self.saw_terminal_stop {
+            // Unreachable through the transport loop, which only ends cleanly
+            // after a terminal frame; kept fail-closed if that loop changes.
+            return Err(
+                "llama-server stream ended without explicit stop:true terminal frame".to_string(),
+            );
+        }
+        let completion = match self.final_stop_type.as_deref() {
+            Some("limit") | Some("length") => Completion::Length,
+            _ => Completion::Stop,
+        };
+        Ok(FinishedStream {
+            trailing_chunks: Vec::new(),
+            completion,
+        })
+    }
+}
+
+/// One OpenAI-style streamed chunk from `POST /v1/chat/completions`.
+/// Unknown fields (`usage`, `timings`, `model`, ...) are ignored.
+#[derive(Debug, Deserialize)]
+struct ChatCompletionChunk {
+    #[serde(default)]
+    choices: Vec<ChatCompletionChoice>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionChoice {
+    #[serde(default)]
+    delta: Option<ChatCompletionDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChatCompletionDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallDelta {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    function: Option<ToolFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+/// A tool call being reassembled from `delta.tool_calls` fragments.
+#[derive(Debug, Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// OpenAI streaming chat frames with `delta.content` text and
+/// `delta.tool_calls` fragments, terminated by `finish_reason` then
+/// `data: [DONE]`. Tool calls are buffered (bounded) and emitted only after a
+/// clean terminal, in ascending `index` order, so a cancelled or broken
+/// stream never commits a partial call.
+#[derive(Debug)]
+struct ChatCompletionsDecoder {
+    /// Deterministic id prefix for calls the backend left unnamed.
+    call_id_prefix: String,
+    pending: std::collections::BTreeMap<usize, PendingToolCall>,
+    argument_bytes: usize,
+    finish_reason: Option<String>,
+    saw_done: bool,
+}
+
+impl ChatCompletionsDecoder {
+    fn new(manifest_hash: &[u8; 32]) -> Self {
+        let call_id_prefix = manifest_hash[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self {
+            call_id_prefix,
+            pending: std::collections::BTreeMap::new(),
+            argument_bytes: 0,
+            finish_reason: None,
+            saw_done: false,
+        }
+    }
+
+    fn absorb_tool_call(&mut self, delta: ToolCallDelta) -> Result<(), DecodeError> {
+        use crate::router::tools::{
+            MAX_TOOL_CALLS_PER_TURN, MAX_TOOL_CALL_ARGS_BYTES, MAX_TOOL_CALL_ID_BYTES,
+            MAX_TOOL_NAME_BYTES, MAX_TOTAL_TOOL_CALL_ARGS_BYTES,
+        };
+        let index = delta
+            .index
+            .ok_or_else(|| DecodeError::protocol("llama-server tool call delta has no index"))?;
+        if index >= MAX_TOOL_CALLS_PER_TURN {
+            return Err(DecodeError::bound(format!(
+                "model emitted more than {MAX_TOOL_CALLS_PER_TURN} tool calls"
+            )));
+        }
+        if delta.kind.as_deref().is_some_and(|kind| kind != "function") {
+            return Err(DecodeError::protocol(
+                "llama-server emitted a non-function tool call",
+            ));
+        }
+        let pending = self.pending.entry(index).or_default();
+        if let Some(id) = delta.id.filter(|id| !id.is_empty()) {
+            if pending.id.is_empty() {
+                if id.len() > MAX_TOOL_CALL_ID_BYTES {
+                    return Err(DecodeError::bound(format!(
+                        "tool call id exceeds {MAX_TOOL_CALL_ID_BYTES} bytes"
+                    )));
+                }
+                pending.id = id;
+            } else if pending.id != id {
+                return Err(DecodeError::protocol(
+                    "llama-server changed a tool call id mid-stream",
+                ));
+            }
+        }
+        let Some(function) = delta.function else {
+            return Ok(());
+        };
+        if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+            if pending.name.is_empty() {
+                if name.len() > MAX_TOOL_NAME_BYTES {
+                    return Err(DecodeError::bound(format!(
+                        "tool call name exceeds {MAX_TOOL_NAME_BYTES} bytes"
+                    )));
+                }
+                pending.name = name;
+            } else if pending.name != name {
+                return Err(DecodeError::protocol(
+                    "llama-server changed a tool call name mid-stream",
+                ));
+            }
+        }
+        if let Some(fragment) = function.arguments {
+            if pending.arguments.len().saturating_add(fragment.len()) > MAX_TOOL_CALL_ARGS_BYTES {
+                return Err(DecodeError::bound(format!(
+                    "tool call arguments exceed {MAX_TOOL_CALL_ARGS_BYTES} bytes"
+                )));
+            }
+            self.argument_bytes = self.argument_bytes.saturating_add(fragment.len());
+            if self.argument_bytes > MAX_TOTAL_TOOL_CALL_ARGS_BYTES {
+                return Err(DecodeError::bound(format!(
+                    "tool call arguments exceed {MAX_TOTAL_TOOL_CALL_ARGS_BYTES} bytes per turn"
+                )));
+            }
+            pending.arguments.push_str(&fragment);
+        }
+        Ok(())
+    }
+}
+
+impl SseFrameDecoder for ChatCompletionsDecoder {
+    fn decode(&mut self, data: &[u8]) -> Result<DecodedFrame, DecodeError> {
+        if self.saw_done {
+            return Err(DecodeError::protocol("llama-server sent data after [DONE]"));
+        }
+        if data.trim_ascii() == b"[DONE]" {
+            if self.finish_reason.is_none() {
+                return Err(DecodeError::protocol(
+                    "llama-server chat stream reached [DONE] without a finish_reason",
+                ));
+            }
+            self.saw_done = true;
+            return Ok(DecodedFrame {
+                text: None,
+                terminal: true,
+            });
+        }
+        let chunk: ChatCompletionChunk = serde_json::from_slice(data).map_err(|_| {
+            DecodeError::protocol("malformed llama-server chat completion SSE frame")
+        })?;
+        if chunk.error.is_some() {
+            return Err(DecodeError::protocol(
+                "llama-server reported an error mid-stream",
+            ));
+        }
+        let mut choices = chunk.choices.into_iter();
+        let Some(choice) = choices.next() else {
+            // Usage/timings-only frames carry no choices.
+            return Ok(DecodedFrame::default());
+        };
+        if choices.next().is_some() {
+            return Err(DecodeError::protocol(
+                "llama-server returned more than one chat choice",
+            ));
+        }
+        let delta = choice.delta.unwrap_or_default();
+        let has_output = delta
+            .content
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty());
+        if self.finish_reason.is_some() && (has_output || choice.finish_reason.is_some()) {
+            return Err(DecodeError::protocol(
+                "llama-server emitted chat output after finish_reason",
+            ));
+        }
+        for call in delta.tool_calls.unwrap_or_default() {
+            self.absorb_tool_call(call)?;
+        }
+        if let Some(reason) = choice.finish_reason {
+            self.finish_reason = Some(reason);
+        }
+        Ok(DecodedFrame {
+            text: delta.content.filter(|text| !text.is_empty()),
+            terminal: false,
+        })
+    }
+
+    fn validate_eof(&self, _buffered: &[u8]) -> Result<(), String> {
+        if self.saw_done {
+            Ok(())
+        } else {
+            Err("llama-server chat stream ended without data: [DONE]".to_string())
+        }
+    }
+
+    fn finish(self) -> Result<FinishedStream, String> {
+        if !self.saw_done {
+            return Err("llama-server chat stream ended without data: [DONE]".to_string());
+        }
+        let finish_reason = self.finish_reason.unwrap_or_default();
+        let mut trailing_chunks = Vec::with_capacity(self.pending.len());
+        for (index, pending) in self.pending {
+            let id = if pending.id.is_empty() {
+                format!("call_{}_{index}", self.call_id_prefix)
+            } else {
+                pending.id
+            };
+            let arguments_json = if pending.arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                pending.arguments
+            };
+            let call = ToolCall {
+                id,
+                r#type: "function".to_string(),
+                function: ToolFunctionCall {
+                    name: pending.name,
+                    arguments_json,
+                },
+            };
+            crate::router::tools::validate_tool_call(&call)
+                .map_err(|reason| format!("model emitted an invalid tool call: {reason}"))?;
+            let data = serde_json::to_vec(&call)
+                .map_err(|_| "tool call could not be encoded".to_string())?;
+            trailing_chunks.push((OUTPUT_CHUNK_KIND_TOOL_CALL, Bytes::from(data)));
+        }
+        let completion = if !trailing_chunks.is_empty() || finish_reason == "tool_calls" {
+            Completion::ToolCalls
+        } else {
+            match finish_reason.as_str() {
+                "stop" => Completion::Stop,
+                "length" => Completion::Length,
+                _ => return Err("llama-server returned an unknown finish_reason".to_string()),
+            }
+        };
+        Ok(FinishedStream {
+            trailing_chunks,
+            completion,
+        })
     }
 }
 

@@ -60,6 +60,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore}
 use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use tracing::{debug, error, info, warn};
 
+pub(crate) mod tools;
+
 /// SEC-06: hard ceiling on the total prompt/message character length a relay
 /// peer may submit, enforced in the authz/policy gate *before* dispatch. A
 /// hostile peer can otherwise ship a multi-megabyte prompt to exhaust GPU
@@ -415,6 +417,21 @@ impl Router {
         model_id: &str,
         local_only: bool,
     ) -> (RouteDecision, Option<ModelCid>) {
+        self.route_with_requirements(model_id, local_only, false)
+            .await
+    }
+
+    /// [`Self::route_with_cid`] with capability requirements. With
+    /// `requires_tools`, only `llama.cpp`-backed local and remote candidates
+    /// are eligible. Remote candidates still running v0.2.0 cannot decode
+    /// the tool fields, so they reject the manifest signature and `execute`
+    /// fails over to the next candidate.
+    pub(crate) async fn route_with_requirements(
+        &self,
+        model_id: &str,
+        local_only: bool,
+        requires_tools: bool,
+    ) -> (RouteDecision, Option<ModelCid>) {
         let has_local_worker = self.local_worker.is_some();
         let local_models = self.registry.local_models_async().await;
         let requested_cid = ModelCid::from_hex(model_id).ok();
@@ -426,6 +443,8 @@ impl Router {
                 .and_then(|alias| find_local_model_by_alias(&local_models, alias)),
         };
         let local_has_model = local_model.is_some();
+        let local_model_for_job = local_model
+            .filter(|caps| !requires_tools || tools::backend_supports_tool_calling(&caps.backend));
         let policy_model_id = local_model
             .map(|caps| caps.model_id.as_str())
             .or(normalized_alias.as_deref())
@@ -454,6 +473,19 @@ impl Router {
                     model_id: model_id.to_string(),
                     fallback_peers: Vec::new(),
                     explanation: "local-only privacy policy refused non-local routing".to_string(),
+                },
+                None,
+            );
+        }
+        if local_only && local_model_for_job.is_none() {
+            return (
+                RouteDecision {
+                    via: RouteVia::Refused {
+                        reason: tools::tool_backend_refusal(model_id),
+                    },
+                    model_id: model_id.to_string(),
+                    fallback_peers: Vec::new(),
+                    explanation: "local-only request needs tool calling, which the local backend does not support".to_string(),
                 },
                 None,
             );
@@ -492,7 +524,7 @@ impl Router {
         }
 
         // 3. Local has the model — fast path (labelled honestly if RPC-offloaded).
-        if let Some(local_model) = local_model.filter(|_| has_local_worker) {
+        if let Some(local_model) = local_model_for_job.filter(|_| has_local_worker) {
             let (via, explanation) = if self.local_worker_uses_rpc_offload {
                 (
                     RouteVia::TrustedCircleSharded,
@@ -535,6 +567,15 @@ impl Router {
             })
             .collect();
         let filtered = advertised > peers.len();
+        let authorized = peers.len();
+        let peers: Vec<_> = peers
+            .into_iter()
+            .filter(|(_, caps)| {
+                !requires_tools || tools::backend_supports_tool_calling(&caps.backend)
+            })
+            .collect();
+        let tool_filtered =
+            authorized > peers.len() || (requires_tools && local_has_model && has_local_worker);
         let (peers, ranking_explanation) = self.rank_remote_candidates(peers).await;
         let mut iter = peers.into_iter();
         if let Some((peer_id, caps)) = iter.next() {
@@ -563,7 +604,9 @@ impl Router {
         (
             RouteDecision {
                 via: RouteVia::Refused {
-                    reason: if filtered {
+                    reason: if tool_filtered {
+                        tools::tool_backend_refusal(model_id)
+                    } else if filtered {
                         format!("no authorized peers serving model '{model_id}'")
                     } else {
                         format!("no peers serving model '{model_id}'")
@@ -1563,6 +1606,12 @@ fn unix_time_ms() -> u64 {
 
 fn validate_redundant_job_eligibility(job: &JobSpec) -> Result<(), RouterError> {
     match job {
+        // Tool calls are side-effect requests the client executes; sampling
+        // them twice has no agreed equivalence contract, and a duplicate
+        // dispatch would hand tool definitions to a second executor.
+        JobSpec::Inference(spec) if spec.uses_tools() => Err(RouterError::Relay(
+            "spot checks are disabled for tool-calling requests".to_string(),
+        )),
         JobSpec::Inference(spec)
             if spec.resume_from.is_none()
                 && matches!(spec.max_tokens, Some(1..=MAX_SPOT_CHECK_TOKENS))
@@ -1762,7 +1811,9 @@ fn observed_commitment(commitment: [u8; 32], chunk_count: u64) -> Option<[u8; 32
 
 fn completion_outcome(completion: &Completion) -> EvidenceOutcome {
     match completion {
-        Completion::Stop | Completion::Length => EvidenceOutcome::VerifiedSuccessfulCompletion,
+        Completion::Stop | Completion::Length | Completion::ToolCalls => {
+            EvidenceOutcome::VerifiedSuccessfulCompletion
+        }
         Completion::Cancelled => EvidenceOutcome::VerifiedCancellation,
         Completion::Error => EvidenceOutcome::VerifiedWorkerError,
         _ => EvidenceOutcome::VerifiedWorkerError,
@@ -2253,6 +2304,10 @@ async fn prepare_inbound_relay(
         }
     }
     let prompt_chars = match &job.payload {
+        // Tool requests: the shared fail-closed bounds, including the
+        // combined content + declarations + history byte cap, run before any
+        // model lookup, concurrency permit or replay-cache admission.
+        JobSpec::Inference(spec) if spec.uses_tools() => tools::validate_tool_request(spec)?,
         JobSpec::Inference(spec) => {
             spec.prompt.as_ref().map(|p| p.len()).unwrap_or(0)
                 + spec.messages.iter().map(|m| m.content.len()).sum::<usize>()
@@ -2277,6 +2332,11 @@ async fn prepare_inbound_relay(
         .iter()
         .find(|caps| caps.model_cid == requested_cid)
         .ok_or_else(|| format!("model CID '{model_cid}' not loaded on this peer"))?;
+    if matches!(&job.payload, JobSpec::Inference(spec) if spec.uses_tools())
+        && !tools::backend_supports_tool_calling(&local_model.backend)
+    {
+        return Err("tool calling is not supported by this peer's model backend".to_string());
+    }
     if let PolicyDecision::Pause { reason } = context.policy.should_serve(&local_model.model_id, 0)
     {
         return Err(pause_reason_string(&reason));
