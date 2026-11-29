@@ -56,8 +56,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use phase_net::{
-    Discovery, PeerId, ShardRpcOpen, ShardRpcSessionEnd, MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
-    SHARD_RPC_DEFAULT_IDLE_TIMEOUT_MS, SHARD_RPC_DEFAULT_SESSION_MS, SHARD_RPC_SCHEMA_VERSION,
+    Discovery, PeerId, ShardRpcOpen, ShardRpcSessionEnd, ShardRpcTrafficCounters,
+    MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER, SHARD_RPC_DEFAULT_IDLE_TIMEOUT_MS,
+    SHARD_RPC_DEFAULT_SESSION_MS, SHARD_RPC_SCHEMA_VERSION,
 };
 use ring::rand::SecureRandom;
 use tokio::io::AsyncReadExt;
@@ -167,6 +168,75 @@ fn invalid_input(message: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
 }
 
+/// Point-in-time live traffic snapshot for one helper peer's `/phase/shard-rpc/1.0.0`
+/// tunnel(s). Byte counters only — never inspects or exposes payload content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcPeerTrafficSnapshot {
+    pub peer_id: PeerId,
+    pub active_tunnels: usize,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct RpcPeerTrafficSlot {
+    peer_id: PeerId,
+    counters: ShardRpcTrafficCounters,
+    active_tunnels: Arc<AtomicUsize>,
+}
+
+/// Shared live traffic counters for every peer configured in [`RpcPeerOffload`].
+#[derive(Debug, Default)]
+pub struct RpcTrafficTracker {
+    slots: Vec<RpcPeerTrafficSlot>,
+}
+
+impl RpcTrafficTracker {
+    fn for_peers(peers: &[PeerId]) -> Self {
+        let slots = peers
+            .iter()
+            .copied()
+            .map(|peer_id| RpcPeerTrafficSlot {
+                peer_id,
+                counters: ShardRpcTrafficCounters::default(),
+                active_tunnels: Arc::new(AtomicUsize::new(0)),
+            })
+            .collect();
+        Self { slots }
+    }
+
+    fn slot_for(&self, peer: PeerId) -> Option<RpcPeerTrafficSlot> {
+        self.slots.iter().find(|s| s.peer_id == peer).cloned()
+    }
+
+    pub fn snapshot(&self) -> Vec<RpcPeerTrafficSnapshot> {
+        self.slots
+            .iter()
+            .map(|slot| RpcPeerTrafficSnapshot {
+                peer_id: slot.peer_id,
+                active_tunnels: slot.active_tunnels.load(Ordering::Relaxed),
+                tx_bytes: slot.counters.bytes_to_remote.load(Ordering::Relaxed),
+                rx_bytes: slot.counters.bytes_from_remote.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+}
+
+struct ActiveTunnelGuard(Arc<AtomicUsize>);
+
+impl ActiveTunnelGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveTunnelGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Enrolled-peer RPC layer offload for [`super::LlamaCppConfig`]: which peers
 /// each spawned `llama-server` offloads layers to, over which transport.
 #[derive(Clone)]
@@ -174,6 +244,7 @@ pub struct RpcPeerOffload {
     discovery: Arc<Discovery>,
     peers: Vec<PeerId>,
     tunnel: RpcPeerTunnelConfig,
+    traffic: Arc<RpcTrafficTracker>,
 }
 
 impl RpcPeerOffload {
@@ -204,15 +275,21 @@ impl RpcPeerOffload {
                 "RPC peer proxies need at least one connection slot per peer".to_string(),
             ));
         }
+        let traffic = Arc::new(RpcTrafficTracker::for_peers(&peers));
         Ok(Self {
             discovery,
             peers,
             tunnel,
+            traffic,
         })
     }
 
     pub fn peers(&self) -> &[PeerId] {
         &self.peers
+    }
+
+    pub fn traffic_tracker(&self) -> Arc<RpcTrafficTracker> {
+        self.traffic.clone()
     }
 
     /// Bind one `127.0.0.1:0` proxy per peer, in order, for one spawned
@@ -227,6 +304,7 @@ impl RpcPeerOffload {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let endpoint = listener.local_addr()?;
             let attached = Arc::new(std::sync::Mutex::new(Attachment::default()));
+            let traffic_slot = self.traffic.slot_for(peer);
             let accept_task = tokio::spawn(run_rpc_peer_proxy(
                 listener,
                 ProxyContext {
@@ -240,6 +318,7 @@ impl RpcPeerOffload {
                     spawn_generation: spawn_generation.clone(),
                     pending: Arc::new(Semaphore::new(MAX_PENDING_RPC_HANDSHAKES)),
                     tunnel_slots: Arc::new(Semaphore::new(self.tunnel.max_connections_per_peer)),
+                    traffic: traffic_slot,
                 },
             ));
             tracing::debug!(%peer, %endpoint, "bound trusted-circle RPC peer proxy");
@@ -412,6 +491,8 @@ struct ProxyContext {
     pending: Arc<Semaphore>,
     /// Established tunnels (past HELLO), capped per peer and model.
     tunnel_slots: Arc<Semaphore>,
+    /// Optional live TX/RX byte counters for Activity Monitor telemetry.
+    traffic: Option<RpcPeerTrafficSlot>,
 }
 
 async fn run_rpc_peer_proxy(listener: TcpListener, context: ProxyContext) {
@@ -525,12 +606,21 @@ async fn serve_rpc_peer_connection(
     // Counted before the HELLO is relayed, so `llama-server` cannot finish
     // attaching this device (and pass `/health`) before it shows here.
     let _attached = AttachedTunnel::new(&context.attached, generation);
+    let _active_traffic = context
+        .traffic
+        .as_ref()
+        .map(|slot| ActiveTunnelGuard::new(slot.active_tunnels.clone()));
+    let traffic_counters = context.traffic.as_ref().map(|slot| slot.counters.clone());
 
     // Replay the HELLO header we consumed, then splice the rest.
     let (reader, writer) = local.into_split();
     let local = tokio::io::join(std::io::Cursor::new(header).chain(reader), writer);
     let report = tunnel
-        .splice(local, Some(Box::pin(gate_closed(context.gate.clone()))))
+        .splice_with_counters(
+            local,
+            Some(Box::pin(gate_closed(context.gate.clone()))),
+            traffic_counters,
+        )
         .await;
     if report.end == ShardRpcSessionEnd::LocalClosed {
         tracing::debug!(%peer, ?report, "trusted-circle RPC tunnel closed by llama-server");

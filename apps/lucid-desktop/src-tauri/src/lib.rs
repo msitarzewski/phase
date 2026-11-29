@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::process::{Child, Command};
@@ -333,6 +333,56 @@ struct SettingsPatch {
     cluster_rpc_peers: Option<Vec<String>>,
     cluster_tensor_split: Option<Option<String>>,
     chat_app_url: Option<String>,
+}
+
+#[tauri::command]
+async fn get_telemetry(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    ctrl.api_get(&app, "/api/lucid/telemetry")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
+    if let Some(existing) = app.get_webview_window("monitor") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        "monitor",
+        WebviewUrl::App("index.html#monitor".into()),
+    )
+    .title("LUCID Activity Monitor")
+    .inner_size(450.0, 580.0)
+    .min_inner_size(380.0, 420.0)
+    .resizable(true)
+    .always_on_top(true)
+    .build()
+    .context("failed to open LUCID Activity Monitor window")?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_monitor_window(app: AppHandle) -> Result<(), String> {
+    show_or_create_monitor_window(&app).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_monitor_always_on_top(
+    app: AppHandle,
+    always_on_top: bool,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("monitor") {
+        window
+            .set_always_on_top(always_on_top)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -841,8 +891,10 @@ pub fn run() {
         .manage(controller)
         .setup(|app| {
             let open_item = MenuItem::with_id(app, "open", "Open LUCID", true, None::<&str>)?;
+            let monitor_item =
+                MenuItem::with_id(app, "monitor", "Activity Monitor", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit LUCID", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &monitor_item, &quit_item])?;
 
             let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("LUCID");
             if let Some(icon) = app.default_window_icon() {
@@ -854,6 +906,9 @@ pub fn run() {
                         let _ = window.show();
                         let _ = window.set_focus();
                     }
+                }
+                "monitor" => {
+                    let _ = show_or_create_monitor_window(app);
                 }
                 "quit" => {
                     app.exit(0);
@@ -880,6 +935,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,
+            get_telemetry,
+            open_monitor_window,
+            set_monitor_always_on_top,
             refresh_probe,
             set_provide_permission,
             pull_model,

@@ -1,0 +1,854 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import {
+    lucidApi,
+    type TelemetryHelper,
+    type TelemetryPayload,
+    type TelemetryRequest,
+  } from "./api";
+  import { formatBytes } from "./format";
+
+  const POLL_MS = 250;
+  const HISTORY_LEN = 60;
+
+  interface HelperSeries {
+    label: string;
+    slicePct: number | null;
+    path: string;
+    activeTunnels: number;
+    txRate: number;
+    rxRate: number;
+    txTotal: number;
+    rxTotal: number;
+    txHistory: number[];
+    rxHistory: number[];
+  }
+
+  let telemetry = $state<TelemetryPayload | null>(null);
+  let error = $state<string | null>(null);
+  let alwaysOnTop = $state(true);
+  let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
+  let helperSeries = $state<HelperSeries[]>([]);
+
+  let prevSampleMs: number | null = null;
+  let prevHelperBytes = new Map<string, { tx: number; rx: number }>();
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let inFlightPoll = false;
+
+  function formatRate(bytesPerSec: number): string {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
+    if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+    if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+
+  function formatMs(ms: number | null | undefined): string {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
+    if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
+    return `${Math.round(ms)}ms`;
+  }
+
+  function routeBadge(route: string | null | undefined, helperCount: number): string {
+    if (route === "trusted-circle-sharded") {
+      return helperCount > 0 ? `${helperCount + 1}-GPU Sharded` : "Sharded";
+    }
+    if (route === "peer") return "Remote Peer";
+    if (route === "local") return "Local GPU";
+    return "Routing";
+  }
+
+  function pathBadge(path: string): string {
+    switch (path) {
+      case "direct":
+        return "Direct LAN";
+      case "dcutr":
+        return "Direct (DCUtR)";
+      case "relayed":
+        return "Relayed";
+      default:
+        return "Offline";
+    }
+  }
+
+  function pushSample(arr: number[], value: number): number[] {
+    const next = arr.slice(1);
+    next.push(value);
+    return next;
+  }
+
+  async function pollOnce() {
+    if (inFlightPoll) return;
+    inFlightPoll = true;
+    try {
+      const data = await lucidApi.getTelemetry();
+      telemetry = data;
+      error = null;
+
+      const nowMs = data.timestamp_ms || Date.now();
+      const dtSec = prevSampleMs ? Math.max((nowMs - prevSampleMs) / 1000, 0.05) : POLL_MS / 1000;
+      prevSampleMs = nowMs;
+
+      // Aggregate live tok/s across active streaming requests.
+      const liveTokS = data.active_requests.reduce(
+        (sum, req) => sum + (req.phase === "streaming" ? req.tok_per_s : 0),
+        0,
+      );
+      tokHistory = pushSample(tokHistory, liveTokS);
+
+      // Update per-helper TX/RX throughput history (zero PeerIds / IPs).
+      const prevMap = new Map(helperSeries.map((h) => [h.label, h]));
+      helperSeries = data.cluster.helpers.map((helper: TelemetryHelper) => {
+        const prevBytes = prevHelperBytes.get(helper.label);
+        const txDelta = prevBytes ? Math.max(0, helper.tx_bytes - prevBytes.tx) : 0;
+        const rxDelta = prevBytes ? Math.max(0, helper.rx_bytes - prevBytes.rx) : 0;
+        prevHelperBytes.set(helper.label, { tx: helper.tx_bytes, rx: helper.rx_bytes });
+
+        const txRate = prevBytes ? txDelta / dtSec : 0;
+        const rxRate = prevBytes ? rxDelta / dtSec : 0;
+        const existing = prevMap.get(helper.label);
+        return {
+          label: helper.label,
+          slicePct: helper.slice_pct,
+          path: helper.path,
+          activeTunnels: helper.active_tunnels,
+          txRate,
+          rxRate,
+          txTotal: helper.tx_bytes,
+          rxTotal: helper.rx_bytes,
+          txHistory: pushSample(existing?.txHistory ?? Array(HISTORY_LEN).fill(0), txRate),
+          rxHistory: pushSample(existing?.rxHistory ?? Array(HISTORY_LEN).fill(0), rxRate),
+        };
+      });
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      inFlightPoll = false;
+    }
+  }
+
+  async function togglePin() {
+    const next = !alwaysOnTop;
+    try {
+      await lucidApi.setMonitorAlwaysOnTop(next);
+      alwaysOnTop = next;
+    } catch {
+      // Keep UI synced with actual state if rejected.
+    }
+  }
+
+  onMount(() => {
+    void pollOnce();
+    pollTimer = setInterval(() => {
+      void pollOnce();
+    }, POLL_MS);
+  });
+
+  onDestroy(() => {
+    if (pollTimer) clearInterval(pollTimer);
+  });
+
+  let activeReq = $derived<TelemetryRequest | null>(telemetry?.active_requests[0] ?? null);
+  let latestReq = $derived<TelemetryRequest | null>(
+    activeReq ?? telemetry?.recent_requests[0] ?? null,
+  );
+  let activeStageIndex = $derived.by(() => {
+    if (!latestReq) return -1;
+    switch (latestReq.phase) {
+      case "routing":
+        return 1;
+      case "loading":
+        return 2;
+      case "streaming":
+        return 3;
+      case "done":
+        return 4;
+      default:
+        return 0;
+    }
+  });
+  let currentTokS = $derived(tokHistory.at(-1) ?? 0);
+  let peakTokS = $derived(Math.max(1, ...tokHistory));
+  let totalHelperRate = $derived(
+    helperSeries.reduce((sum, h) => sum + h.txRate + h.rxRate, 0),
+  );
+  let helperCount = $derived(telemetry?.cluster.helpers.length ?? 0);
+  let localPct = $derived(telemetry?.cluster.local_slice_pct ?? 100);
+  let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
+
+  const STAGES = [
+    { key: "send", label: "Send" },
+    { key: "route", label: "Route" },
+    { key: "dist", label: "Distribute" },
+    { key: "stream", label: "Stream" },
+    { key: "done", label: "Verified" },
+  ];
+</script>
+
+<div class="hud">
+  <header class="hud-header">
+    <div class="title-group">
+      <span
+        class="pulse-dot"
+        class:busy={Boolean(activeReq)}
+        class:err={latestReq?.phase === "error"}
+      ></span>
+      <span class="hud-title">LUCID Activity Monitor</span>
+      <span class="privacy-tag" title="No prompts, replies, IPs, hostnames, or peer IDs are shown">
+        Metadata only
+      </span>
+    </div>
+    <button
+      class="pin-btn"
+      class:pinned={alwaysOnTop}
+      onclick={togglePin}
+      title={alwaysOnTop ? "Pinned above other windows" : "Allow other windows on top"}
+    >
+      {alwaysOnTop ? "Pinned" : "Float"}
+    </button>
+  </header>
+
+  {#if error}
+    <div class="hud-error">{error}</div>
+  {/if}
+
+  <!-- Live Round-Trip Stage Flow -->
+  <section class="panel">
+    <div class="panel-head">
+      <span class="panel-label">Round-Trip Flow</span>
+      {#if latestReq}
+        <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
+          {routeBadge(latestReq.route, helperCount)}
+        </span>
+      {:else}
+        <span class="pill idle">Idle · Waiting for chat</span>
+      {/if}
+    </div>
+
+    <div class="stage-strip" role="status" aria-label="Round trip progress">
+      {#each STAGES as stage, idx}
+        <div
+          class="stage"
+          class:reached={activeStageIndex >= idx}
+          class:current={Boolean(activeReq) && activeStageIndex === idx}
+        >
+          <span class="stage-dot"></span>
+          <span class="stage-name">{stage.label}</span>
+        </div>
+        {#if idx < STAGES.length - 1}
+          <div class="stage-link" class:lit={activeStageIndex > idx}></div>
+        {/if}
+      {/each}
+    </div>
+
+    {#if latestReq}
+      <div class="kpi-row">
+        <div class="kpi">
+          <span class="kpi-label">Model</span>
+          <span class="kpi-val mono truncate" title={latestReq.model}>{latestReq.model}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">TTFT</span>
+          <span class="kpi-val mono">{formatMs(latestReq.ttft_ms)}</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Speed</span>
+          <span class="kpi-val mono accent">
+            {latestReq.tok_per_s > 0 ? `${latestReq.tok_per_s.toFixed(1)} t/s` : "—"}
+          </span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Total</span>
+          <span class="kpi-val mono">{formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}</span>
+        </div>
+      </div>
+    {/if}
+  </section>
+
+  <!-- Activity Monitor Sparkline: Token Throughput -->
+  <section class="panel">
+    <div class="panel-head">
+      <span class="panel-label">Inference Throughput</span>
+      <span class="mono metric-right">
+        <strong class="accent">{currentTokS.toFixed(1)} tok/s</strong>
+        <span class="dim">· peak {peakTokS.toFixed(1)}</span>
+      </span>
+    </div>
+    <svg class="spark" viewBox={`0 0 ${HISTORY_LEN * 6} 46`} preserveAspectRatio="none">
+      <line x1="0" y1="23" x2={HISTORY_LEN * 6} y2="23" class="grid-line" />
+      {#each tokHistory as val, i}
+        {@const h = Math.max(val > 0 ? 2 : 0, (val / peakTokS) * 42)}
+        <rect
+          x={i * 6 + 1}
+          y={45 - h}
+          width="4"
+          height={h}
+          rx="1"
+          class="bar-tok"
+        />
+      {/each}
+    </svg>
+  </section>
+
+  <!-- GPU Slice Topology & Encrypted Tunnel I/O -->
+  <section class="panel">
+    <div class="panel-head">
+      <span class="panel-label">
+        GPU Distribution
+        {#if telemetry?.cluster.active_rpc_offload}
+          · {helperCount + 1} GPUs
+        {:else}
+          · Single GPU
+        {/if}
+      </span>
+      <span class="mono metric-right dim">
+        {totalHelperRate > 0 ? formatRate(totalHelperRate) : (telemetry?.cluster.tensor_split ?? "100% local")}
+      </span>
+    </div>
+
+    <!-- Proportional slice bar -->
+    <div class="slice-bar" aria-label="GPU layer distribution">
+      {#each helperSeries as helper, idx}
+        {@const w = helper.slicePct ?? (100 / (helperSeries.length + 1))}
+        <div
+          class="slice-seg"
+          class:helper-a={idx % 2 === 0}
+          class:helper-b={idx % 2 === 1}
+          style={`flex-grow: ${Math.max(w, 6)};`}
+          title={`${helper.label}: ${helper.slicePct !== null ? `${helper.slicePct}%` : "auto"} (${pathBadge(helper.path)})`}
+        >
+          <span>{helper.label}</span>
+          {#if helper.slicePct !== null}<span class="mono">{helper.slicePct}%</span>{/if}
+        </div>
+      {/each}
+      <div
+        class="slice-seg local"
+        style={`flex-grow: ${Math.max(localPct ?? 80, 12)};`}
+        title={`This Device (${localBackend}): ${localPct !== null ? `${localPct}%` : "auto"}`}
+      >
+        <span>This Device · {localBackend}</span>
+        {#if localPct !== null}<span class="mono">{localPct}%</span>{/if}
+      </div>
+    </div>
+
+    <!-- Per-helper Activity Monitor I/O graphs -->
+    {#if helperSeries.length > 0}
+      <div class="helper-grid">
+        {#each helperSeries as helper, idx}
+          {@const maxRate = Math.max(4096, ...helper.txHistory, ...helper.rxHistory)}
+          <div class="helper-card">
+            <div class="helper-top">
+              <div class="helper-id">
+                <span
+                  class="mini-dot"
+                  class:connected={helper.activeTunnels > 0}
+                  class:a={idx % 2 === 0}
+                  class:b={idx % 2 === 1}
+                ></span>
+                <strong>{helper.label}</strong>
+                <span class="dim">{pathBadge(helper.path)}</span>
+              </div>
+              <span class="mono helper-rates">
+                <span class="tx">↑ {formatRate(helper.txRate)}</span>
+                <span class="rx">↓ {formatRate(helper.rxRate)}</span>
+              </span>
+            </div>
+            <svg class="spark mini" viewBox={`0 0 ${HISTORY_LEN * 6} 28`} preserveAspectRatio="none">
+              {#each helper.txHistory as txv, i}
+                {@const rxv = helper.rxHistory[i] ?? 0}
+                {@const txH = Math.max(txv > 0 ? 1.5 : 0, (txv / maxRate) * 13)}
+                {@const rxH = Math.max(rxv > 0 ? 1.5 : 0, (rxv / maxRate) * 13)}
+                <rect x={i * 6 + 1} y={14 - txH} width="4" height={txH} rx="0.8" class="bar-tx" />
+                <rect x={i * 6 + 1} y={14} width="4" height={rxH} rx="0.8" class="bar-rx" />
+              {/each}
+              <line x1="0" y1="14" x2={HISTORY_LEN * 6} y2="14" class="grid-line" />
+            </svg>
+            <div class="helper-foot mono dim">
+              <span>Noise /shard-rpc</span>
+              <span>Session ↑{formatBytes(helper.txTotal, true)} ↓{formatBytes(helper.rxTotal, true)}</span>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <p class="dim empty-note">
+        Running on this device ({localBackend}). Enable GPU helpers in Cluster to monitor live
+        multi-device activation traffic.
+      </p>
+    {/if}
+  </section>
+
+  <!-- Recent Round-Trips (Metadata Only) -->
+  <section class="panel table-panel">
+    <div class="panel-head">
+      <span class="panel-label">Recent Round-Trips</span>
+      {#if telemetry && telemetry.cluster.resident_models.length > 0}
+        <span class="dim mono">Loaded: {telemetry.cluster.resident_models.join(", ")}</span>
+      {/if}
+    </div>
+
+    {#if !telemetry || (telemetry.active_requests.length === 0 && telemetry.recent_requests.length === 0)}
+      <p class="dim empty-note">
+        Send a message from LUCID Chat or Open WebUI to watch live dispatch, slice traffic, and
+        response timing here.
+      </p>
+    {:else}
+      <div class="rt-list">
+        {#each [...telemetry.active_requests, ...telemetry.recent_requests].slice(0, 8) as req (req.id)}
+          <div class="rt-row" class:live={req.total_ms === null}>
+            <span class="rt-model mono truncate" title={req.model}>{req.model}</span>
+            <span class="rt-route">{routeBadge(req.route, helperCount)}</span>
+            <span class="mono">{formatMs(req.ttft_ms)}</span>
+            <span class="mono accent">
+              {req.tok_per_s > 0 ? `${req.tok_per_s.toFixed(1)}` : "—"}
+            </span>
+            <span class="mono">{req.tokens}t</span>
+            <span class="mono">{formatMs(req.total_ms ?? req.elapsed_ms)}</span>
+            <span
+              class="rt-state"
+              class:ok={req.phase === "done"}
+              class:live={req.total_ms === null}
+              class:err={req.phase === "error"}
+            >
+              {#if req.total_ms === null}
+                {req.phase}
+              {:else if req.phase === "error"}
+                err
+              {:else if req.done_reason === "length"}
+                max
+              {:else}
+                ok
+              {/if}
+            </span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  :global(html, body) {
+    margin: 0;
+    padding: 0;
+    background: #111215;
+    color: #e6e8ec;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+  }
+
+  .hud {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    min-height: 100vh;
+    box-sizing: border-box;
+    background: #111215;
+    color: #e6e8ec;
+    font-size: 12px;
+  }
+
+  .hud-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .title-group {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: #34d399;
+    flex-shrink: 0;
+  }
+
+  .pulse-dot.busy {
+    background: #ff2d20;
+    box-shadow: 0 0 8px rgba(255, 45, 32, 0.85);
+  }
+
+  .pulse-dot.err {
+    background: #f59e0b;
+  }
+
+  .hud-title {
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .privacy-tag {
+    font-size: 10px;
+    color: #9ca3af;
+    background: #1d2026;
+    border: 1px solid #2b2f38;
+    padding: 2px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .pin-btn {
+    background: #1d2026;
+    color: #cbd5e1;
+    border: 1px solid #2d323c;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .pin-btn.pinned {
+    background: rgba(255, 45, 32, 0.16);
+    border-color: rgba(255, 45, 32, 0.5);
+    color: #ff6b63;
+  }
+
+  .hud-error {
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+    padding: 6px 8px;
+    border-radius: 8px;
+    font-size: 11px;
+  }
+
+  .panel {
+    background: #181a1f;
+    border: 1px solid #262932;
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .panel-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #9ca3af;
+  }
+
+  .pill {
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #232730;
+    color: #cbd5e1;
+    border: 1px solid #303542;
+  }
+
+  .pill.sharded {
+    background: rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.4);
+    color: #6ee7b7;
+  }
+
+  .pill.idle {
+    color: #8b93a2;
+  }
+
+  .stage-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 4px 2px;
+  }
+
+  .stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    color: #6b7280;
+    font-size: 10px;
+  }
+
+  .stage.reached {
+    color: #e5e7eb;
+  }
+
+  .stage-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    background: #2c303a;
+    border: 1px solid #3b404e;
+  }
+
+  .stage.reached .stage-dot {
+    background: #34d399;
+    border-color: #6ee7b7;
+  }
+
+  .stage.current .stage-dot {
+    background: #ff2d20;
+    border-color: #ff857d;
+    box-shadow: 0 0 8px rgba(255, 45, 32, 0.9);
+  }
+
+  .stage-link {
+    flex: 1;
+    height: 2px;
+    background: #2a2e38;
+    margin-bottom: 14px;
+    border-radius: 2px;
+  }
+
+  .stage-link.lit {
+    background: #34d399;
+  }
+
+  .kpi-row {
+    display: grid;
+    grid-template-columns: 1.5fr 0.8fr 0.9fr 0.8fr;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid #242832;
+  }
+
+  .kpi {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .kpi-label {
+    font-size: 10px;
+    color: #8b93a2;
+  }
+
+  .kpi-val {
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .spark {
+    width: 100%;
+    height: 46px;
+    background: #121418;
+    border: 1px solid #22252e;
+    border-radius: 6px;
+    display: block;
+  }
+
+  .spark.mini {
+    height: 28px;
+  }
+
+  .grid-line {
+    stroke: #232730;
+    stroke-width: 0.8;
+    stroke-dasharray: 2 2;
+  }
+
+  .bar-tok {
+    fill: #ff3b30;
+  }
+
+  .bar-tx {
+    fill: #38bdf8;
+  }
+
+  .bar-rx {
+    fill: #34d399;
+  }
+
+  .slice-bar {
+    display: flex;
+    gap: 3px;
+    height: 24px;
+  }
+
+  .slice-seg {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 0 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .slice-seg.helper-a {
+    background: rgba(56, 189, 248, 0.2);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #bae6fd;
+  }
+
+  .slice-seg.helper-b {
+    background: rgba(52, 211, 153, 0.2);
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    color: #a7f3d0;
+  }
+
+  .slice-seg.local {
+    background: rgba(255, 45, 32, 0.18);
+    border: 1px solid rgba(255, 45, 32, 0.45);
+    color: #fecaca;
+  }
+
+  .helper-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .helper-card {
+    background: #14161b;
+    border: 1px solid #232730;
+    border-radius: 7px;
+    padding: 7px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .helper-top,
+  .helper-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+  }
+
+  .helper-id {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mini-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #4b5563;
+  }
+
+  .mini-dot.connected.a {
+    background: #38bdf8;
+    box-shadow: 0 0 6px rgba(56, 189, 248, 0.8);
+  }
+
+  .mini-dot.connected.b {
+    background: #34d399;
+    box-shadow: 0 0 6px rgba(52, 211, 153, 0.8);
+  }
+
+  .helper-rates {
+    display: flex;
+    gap: 8px;
+    font-size: 10px;
+  }
+
+  .tx {
+    color: #7dd3fc;
+  }
+
+  .rx {
+    color: #6ee7b7;
+  }
+
+  .table-panel {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .rt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 145px;
+    overflow-y: auto;
+  }
+
+  .rt-row {
+    display: grid;
+    grid-template-columns: 1.4fr 1.1fr 0.65fr 0.6fr 0.5fr 0.65fr 0.45fr;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 6px;
+    border-radius: 6px;
+    background: #14161b;
+    border: 1px solid #21252e;
+    font-size: 10.5px;
+  }
+
+  .rt-row.live {
+    border-color: rgba(255, 45, 32, 0.5);
+    background: rgba(255, 45, 32, 0.08);
+  }
+
+  .rt-route {
+    color: #9ca3af;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .rt-state {
+    text-align: right;
+    text-transform: uppercase;
+    font-weight: 700;
+    font-size: 9.5px;
+    color: #9ca3af;
+  }
+
+  .rt-state.ok {
+    color: #34d399;
+  }
+
+  .rt-state.live {
+    color: #ff6b63;
+  }
+
+  .rt-state.err {
+    color: #f59e0b;
+  }
+
+  .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .accent {
+    color: #ff6b63;
+  }
+
+  .dim {
+    color: #8b93a2;
+  }
+
+  .truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .empty-note {
+    margin: 2px 0;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+</style>

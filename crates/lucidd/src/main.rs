@@ -1340,6 +1340,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Optional local worker.
     let mut local_worker_uses_rpc_offload = false;
+    let mut rpc_traffic_tracker: Option<
+        Arc<lucidd::worker_llama::rpc_peers::RpcTrafficTracker>,
+    > = None;
     // Live residency of the local worker's models, for `/api/ps`. Echo and
     // consume-only nodes hold no model processes, so theirs stays empty.
     let mut resident_models = lucidd::worker_llama::ResidentModels::none();
@@ -1575,11 +1578,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let rpc_peer_offload = if llama_rpc_peers.is_empty() {
                     None
                 } else {
-                    Some(lucidd::worker_llama::rpc_peers::RpcPeerOffload::new(
+                    let offload = lucidd::worker_llama::rpc_peers::RpcPeerOffload::new(
                         discovery.clone(),
                         llama_rpc_peers.clone(),
                         lucidd::worker_llama::rpc_peers::RpcPeerTunnelConfig::default(),
-                    )?)
+                    )?;
+                    rpc_traffic_tracker = Some(offload.traffic_tracker());
+                    Some(offload)
                 };
                 let uses_rpc = !cli.llama_rpc_servers.is_empty() || rpc_peer_offload.is_some();
                 let model_load_timeout = if uses_rpc {
@@ -1973,9 +1978,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect()
         })
     });
-    let app = state.router_with_resident_models_provider(
+    let app = state.router_with_monitor(
         addr.ip().to_canonical().is_loopback(),
         resident_models_provider,
+        rpc_traffic_tracker,
     );
 
     tracing::info!(

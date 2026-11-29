@@ -850,3 +850,51 @@ fn public_pull_progress_and_errors_hide_provider_and_backend_details() {
         assert!(!public.contains("192.0.2.10"));
     }
 }
+
+#[test]
+fn chat_validator_accepts_empty_tools_array_for_open_webui() {
+    let chat_empty_tools: ChatRequest = serde_json::from_value(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [],
+    }))
+    .unwrap();
+    assert!(validate_chat_request(&chat_empty_tools).is_ok());
+}
+
+#[test]
+fn telemetry_tracker_records_metadata_only_and_computes_slice_percentages() {
+    let tracker = Arc::new(TelemetryTracker::default());
+    let guard = tracker.begin("chat", "gemma-4-12b-it-qat-q4_0");
+    guard.set_routed(
+        Some("trusted-circle-sharded"),
+        Some("trusted-circle-sharded"),
+    );
+    guard.record_token();
+    guard.record_token();
+
+    let (active, recent) = tracker.snapshot();
+    assert_eq!(active.len(), 1);
+    assert!(recent.is_empty());
+    assert_eq!(active[0].phase, "streaming");
+    assert_eq!(active[0].tokens, 2);
+    assert!(active[0].ttft_ms.is_some());
+
+    guard.finish("stop", Some("trusted-circle-sharded"), Some(12));
+    let (active, recent) = tracker.snapshot();
+    assert!(active.is_empty());
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].phase, "done");
+    assert_eq!(recent[0].tokens, 12);
+    assert_eq!(recent[0].done_reason.as_deref(), Some("stop"));
+
+    // Privacy check: serialized snapshot contains zero prompt/reply/peer fields.
+    let serialized = serde_json::to_string(&recent).unwrap();
+    assert!(!serialized.contains("prompt"));
+    assert!(!serialized.contains("content"));
+    assert!(!serialized.contains("peer_id"));
+
+    let (helpers, local) = compute_slice_percentages(Some("10,10,80"), 2);
+    assert_eq!(helpers, vec![Some(10.0), Some(10.0)]);
+    assert_eq!(local, Some(80.0));
+}

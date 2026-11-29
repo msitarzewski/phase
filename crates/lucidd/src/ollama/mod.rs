@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_stream::stream;
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -312,8 +312,307 @@ impl AppState {
         loopback_bind: bool,
         resident_models_provider: ResidentModelsProvider,
     ) -> Router {
-        build_router(self, loopback_bind, Some(resident_models_provider))
+        build_router(self, loopback_bind, Some(resident_models_provider), None)
     }
+
+    /// Build the HTTP router with residency telemetry plus live encrypted
+    /// `/phase/shard-rpc/1.0.0` byte counters for `/api/lucid/telemetry`.
+    pub fn router_with_monitor(
+        self,
+        loopback_bind: bool,
+        resident_models_provider: ResidentModelsProvider,
+        rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
+    ) -> Router {
+        build_router(
+            self,
+            loopback_bind,
+            Some(resident_models_provider),
+            rpc_traffic,
+        )
+    }
+}
+
+/// Strictly metadata-only live telemetry state shared via Axum `Extension`.
+/// Never records prompt/response text, IP addresses, hostnames, paths, or
+/// PeerIds in exported snapshots.
+#[derive(Clone)]
+struct MonitorState {
+    telemetry: Arc<TelemetryTracker>,
+    rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
+    resident_models: Option<ResidentModelsProvider>,
+}
+
+const MAX_RECENT_TELEMETRY_REQUESTS: usize = 16;
+
+#[derive(Debug, Clone, Serialize)]
+struct RequestTelemetrySnapshot {
+    id: u64,
+    endpoint: &'static str,
+    model: String,
+    phase: &'static str,
+    route: Option<String>,
+    trust_label: Option<String>,
+    started_at_ms: u64,
+    elapsed_ms: u64,
+    ttft_ms: Option<u64>,
+    total_ms: Option<u64>,
+    tokens: u64,
+    tok_per_s: f64,
+    done_reason: Option<String>,
+}
+
+struct ActiveRequestRecord {
+    id: u64,
+    endpoint: &'static str,
+    model: String,
+    phase: &'static str,
+    route: Option<String>,
+    trust_label: Option<String>,
+    started_at_ms: u64,
+    started_instant: std::time::Instant,
+    first_token_instant: Option<std::time::Instant>,
+    ttft_ms: Option<u64>,
+    tokens: u64,
+}
+
+impl ActiveRequestRecord {
+    fn snapshot(&self) -> RequestTelemetrySnapshot {
+        let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
+        let tok_per_s = match self.first_token_instant {
+            Some(first) if self.tokens > 0 => {
+                let decode_secs = first.elapsed().as_secs_f64().max(0.001);
+                ((self.tokens as f64) / decode_secs * 10.0).round() / 10.0
+            }
+            _ => 0.0,
+        };
+        RequestTelemetrySnapshot {
+            id: self.id,
+            endpoint: self.endpoint,
+            model: self.model.clone(),
+            phase: self.phase,
+            route: self.route.clone(),
+            trust_label: self.trust_label.clone(),
+            started_at_ms: self.started_at_ms,
+            elapsed_ms,
+            ttft_ms: self.ttft_ms,
+            total_ms: None,
+            tokens: self.tokens,
+            tok_per_s,
+            done_reason: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TelemetryInner {
+    next_id: u64,
+    active: Vec<ActiveRequestRecord>,
+    recent: std::collections::VecDeque<RequestTelemetrySnapshot>,
+}
+
+/// Bounded, metadata-only in-memory tracker for round-trip Activity Monitor
+/// telemetry. Prompt text, reply text, peer identifiers, and network addresses
+/// are never passed into this struct.
+#[derive(Default)]
+struct TelemetryTracker {
+    inner: std::sync::Mutex<TelemetryInner>,
+}
+
+impl TelemetryTracker {
+    fn begin(self: &Arc<Self>, endpoint: &'static str, model: &str) -> RequestTelemetryGuard {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.next_id = inner.next_id.wrapping_add(1);
+        let id = inner.next_id;
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        inner.active.push(ActiveRequestRecord {
+            id,
+            endpoint,
+            model: sanitize_for_log(model),
+            phase: "routing",
+            route: None,
+            trust_label: None,
+            started_at_ms,
+            started_instant: std::time::Instant::now(),
+            first_token_instant: None,
+            ttft_ms: None,
+            tokens: 0,
+        });
+        RequestTelemetryGuard {
+            tracker: self.clone(),
+            id,
+            finished: false,
+        }
+    }
+
+    fn set_routed(&self, id: u64, route: Option<&str>, trust_label: Option<&str>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = inner.active.iter_mut().find(|r| r.id == id) {
+            rec.phase = "loading";
+            rec.route = route.map(ToString::to_string);
+            rec.trust_label = trust_label.map(ToString::to_string);
+        }
+    }
+
+    fn record_token(&self, id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rec) = inner.active.iter_mut().find(|r| r.id == id) {
+            let now = std::time::Instant::now();
+            if rec.ttft_ms.is_none() {
+                rec.ttft_ms = Some(now.duration_since(rec.started_instant).as_millis() as u64);
+                rec.first_token_instant = Some(now);
+            }
+            rec.phase = "streaming";
+            rec.tokens = rec.tokens.saturating_add(1);
+        }
+    }
+
+    fn complete(
+        &self,
+        id: u64,
+        phase: &'static str,
+        done_reason: Option<&str>,
+        trust_label: Option<&str>,
+        final_tokens: Option<u64>,
+    ) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pos) = inner.active.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let rec = inner.active.remove(pos);
+        let total_ms = rec.started_instant.elapsed().as_millis() as u64;
+        let tokens = final_tokens.filter(|&n| n > 0).unwrap_or(rec.tokens);
+        let tok_per_s = if tokens > 0 {
+            let secs = rec
+                .first_token_instant
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or_else(|| rec.started_instant.elapsed().as_secs_f64())
+                .max(0.001);
+            ((tokens as f64) / secs * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let snap = RequestTelemetrySnapshot {
+            id: rec.id,
+            endpoint: rec.endpoint,
+            model: rec.model,
+            phase,
+            route: rec.route,
+            trust_label: trust_label.map(ToString::to_string).or(rec.trust_label),
+            started_at_ms: rec.started_at_ms,
+            elapsed_ms: total_ms,
+            ttft_ms: rec.ttft_ms,
+            total_ms: Some(total_ms),
+            tokens,
+            tok_per_s,
+            done_reason: done_reason.map(ToString::to_string),
+        };
+        inner.recent.push_front(snap);
+        while inner.recent.len() > MAX_RECENT_TELEMETRY_REQUESTS {
+            inner.recent.pop_back();
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<RequestTelemetrySnapshot>, Vec<RequestTelemetrySnapshot>) {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = inner.active.iter().map(ActiveRequestRecord::snapshot).collect();
+        let recent = inner.recent.iter().cloned().collect();
+        (active, recent)
+    }
+}
+
+struct RequestTelemetryGuard {
+    tracker: Arc<TelemetryTracker>,
+    id: u64,
+    finished: bool,
+}
+
+impl RequestTelemetryGuard {
+    fn set_routed(&self, route: Option<&str>, trust_label: Option<&str>) {
+        self.tracker.set_routed(self.id, route, trust_label);
+    }
+
+    fn record_token(&self) {
+        self.tracker.record_token(self.id);
+    }
+
+    fn finish(
+        mut self,
+        done_reason: &str,
+        trust_label: Option<&str>,
+        final_tokens: Option<u64>,
+    ) {
+        self.finished = true;
+        let phase = if matches!(done_reason, "error" | "cancelled") {
+            "error"
+        } else {
+            "done"
+        };
+        self.tracker
+            .complete(self.id, phase, Some(done_reason), trust_label, final_tokens);
+    }
+
+    fn fail(mut self, reason: &str) {
+        self.finished = true;
+        self.tracker
+            .complete(self.id, "error", Some(reason), None, None);
+    }
+}
+
+impl Drop for RequestTelemetryGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tracker
+                .complete(self.id, "error", Some("cancelled"), None, None);
+        }
+    }
+}
+
+/// Parse an optional comma-separated `tensor_split` string (helpers in order,
+/// then local device) into rounded percentage shares. Returns `(helper_pcts, local_pct)`.
+fn compute_slice_percentages(
+    tensor_split: Option<&str>,
+    helper_count: usize,
+) -> (Vec<Option<f64>>, Option<f64>) {
+    if helper_count == 0 {
+        return (Vec::new(), Some(100.0));
+    }
+    let Some(raw) = tensor_split else {
+        return (vec![None; helper_count], None);
+    };
+    let weights: Vec<f64> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse::<f64>().ok())
+        .filter(|w| w.is_finite() && *w >= 0.0)
+        .collect();
+    let total: f64 = weights.iter().sum();
+    if weights.len() < helper_count + 1 || total <= 0.0 {
+        return (vec![None; helper_count], None);
+    }
+    let helper_pcts = weights[..helper_count]
+        .iter()
+        .map(|w| Some(((*w / total) * 1000.0).round() / 10.0))
+        .collect();
+    let local_sum: f64 = weights[helper_count..].iter().sum();
+    let local_pct = Some(((local_sum / total) * 1000.0).round() / 10.0);
+    (helper_pcts, local_pct)
 }
 
 /// HTTP header that flips this request to local-only mode. Honored on
@@ -503,14 +802,20 @@ async fn require_loopback_host(request: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState, loopback_bind: bool) -> Router {
-    build_router(state, loopback_bind, None)
+    build_router(state, loopback_bind, None, None)
 }
 
 fn build_router(
     state: AppState,
     loopback_bind: bool,
     resident_models_provider: Option<ResidentModelsProvider>,
+    rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
 ) -> Router {
+    let monitor = MonitorState {
+        telemetry: Arc::new(TelemetryTracker::default()),
+        rpc_traffic,
+        resident_models: resident_models_provider.clone(),
+    };
     let app = Router::new()
         .route("/api/chat", post(handle_chat))
         .route("/api/generate", post(handle_generate))
@@ -528,6 +833,7 @@ fn build_router(
         .route("/api/pull", post(handle_pull))
         .route("/api/lucid/status", get(handle_consumer_status))
         .route("/api/lucid/peers", get(handle_control_peers))
+        .route("/api/lucid/telemetry", get(handle_control_telemetry))
         .route("/api/lucid/probe", get(handle_control_probe))
         .route(
             "/api/lucid/probe/refresh",
@@ -576,6 +882,7 @@ fn build_router(
         .route("/", get(|| async { "lucidd ready: see /api/version" }))
         // Log unsupported routes while preserving an honest 404 contract.
         .fallback(unknown)
+        .layer(Extension(monitor))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(loopback_cors())
         .with_state(state);
@@ -890,6 +1197,102 @@ async fn handle_control_peers(State(state): State<AppState>, headers: HeaderMap)
             "active_path": active_path,
             "nat": nat,
             "peers": peers,
+        }),
+    )
+}
+
+/// Strictly non-traceable, metadata-only live telemetry for the floating
+/// Activity Monitor window. Never exposes prompt/reply text, IP addresses,
+/// hostnames, PeerIds, file paths, or commitment hashes.
+async fn handle_control_telemetry(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+
+    let (active_requests, recent_requests) = monitor.telemetry.snapshot();
+    let node_cfg = state.node_config.snapshot();
+    let probe = state.cached_probe.read().await.clone();
+    let local_backend = probe
+        .as_ref()
+        .map(|p| p.hardware.gpu_backend.clone())
+        .unwrap_or_else(|| "local".to_string());
+
+    let peer_paths: std::collections::HashMap<PeerId, String> = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        state.discovery.reachability_snapshot(),
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+    .map(|snap| {
+        dedupe_peer_connections(snap.connections)
+            .into_iter()
+            .map(|c| (c.peer_id, format!("{:?}", c.path).to_ascii_lowercase()))
+            .collect()
+    })
+    .unwrap_or_default();
+
+    let traffic_rows = monitor
+        .rpc_traffic
+        .as_ref()
+        .map(|t| t.snapshot())
+        .unwrap_or_default();
+    let helper_count = traffic_rows.len();
+    let (helper_pcts, local_slice_pct) =
+        compute_slice_percentages(node_cfg.cluster_tensor_split.as_deref(), helper_count);
+
+    let helpers: Vec<serde_json::Value> = traffic_rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let path = peer_paths
+                .get(&row.peer_id)
+                .cloned()
+                .unwrap_or_else(|| "offline".to_string());
+            serde_json::json!({
+                "label": format!("Helper {}", idx + 1),
+                "slice_pct": helper_pcts.get(idx).copied().flatten(),
+                "path": path,
+                "active_tunnels": row.active_tunnels,
+                "tx_bytes": row.tx_bytes,
+                "rx_bytes": row.rx_bytes,
+            })
+        })
+        .collect();
+
+    let resident_models: Vec<String> = match monitor.resident_models.as_ref() {
+        Some(provider) => provider()
+            .await
+            .into_iter()
+            .map(|m| m.name)
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    control_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "timestamp_ms": timestamp_ms,
+            "active_requests": active_requests,
+            "recent_requests": recent_requests,
+            "cluster": {
+                "cluster_enabled": node_cfg.cluster_enabled,
+                "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
+                "tensor_split": node_cfg.cluster_tensor_split,
+                "local_backend": local_backend,
+                "local_slice_pct": local_slice_pct,
+                "resident_models": resident_models,
+                "helpers": helpers,
+            }
         }),
     )
 }
@@ -2388,7 +2791,10 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
     if request.format.is_some() {
         return Err("structured format is not supported");
     }
-    if request.tools.is_some() {
+    if request.tools.as_ref().is_some_and(|tools| {
+        !matches!(tools, serde_json::Value::Null)
+            && tools.as_array().is_none_or(|arr| !arr.is_empty())
+    }) {
         return Err("tools are not supported");
     }
     let mut total_chars = 0usize;
@@ -2520,6 +2926,7 @@ pub struct GenerateRequest {
 /// `ollama run <model> "<prompt>"` (non-interactive) hits this path.
 async fn handle_generate(
     State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
     headers: HeaderMap,
     Json(req): Json<GenerateRequest>,
 ) -> Response {
@@ -2529,6 +2936,7 @@ async fn handle_generate(
     let model = req.model.clone();
     let stream_mode = req.stream.unwrap_or(true);
     let prompt = req.prompt.clone().unwrap_or_default();
+    let telemetry_guard = monitor.telemetry.begin("generate", &model);
 
     let local_only = parse_local_only(&headers);
 
@@ -2536,10 +2944,22 @@ async fn handle_generate(
     // touching the worker.
     let (decision, model_cid) = match route_job(&state, &model, local_only).await {
         Ok(route) => route,
-        Err(response) => return *response,
+        Err(response) => {
+            telemetry_guard.fail("refused");
+            return *response;
+        }
     };
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
+    telemetry_guard.set_routed(
+        routed_via.as_deref(),
+        match routed_via.as_deref() {
+            Some("local") => Some("local"),
+            Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
+            Some("peer") => Some("remote-pending"),
+            _ => None,
+        },
+    );
     tracing::info!(
         routed_via = routed_via.as_deref().unwrap_or("unknown"),
         route_explanation = %route_explanation,
@@ -2577,9 +2997,13 @@ async fn handle_generate(
         .await
     {
         Ok(t) => t,
-        Err(RouterError::Refused { reason }) => return refused_response(&reason),
+        Err(RouterError::Refused { reason }) => {
+            telemetry_guard.fail("refused");
+            return refused_response(&reason);
+        }
         Err(e) => {
             tracing::error!(error = %e, "router dispatch failed (/api/generate)");
+            telemetry_guard.fail("dispatch_error");
             return (StatusCode::INTERNAL_SERVER_ERROR, public_dispatch_error(&e)).into_response();
         }
     };
@@ -2597,7 +3021,10 @@ async fn handle_generate(
             match ev {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
                     match validated_text_chunk(&chunk, &mut next_output_seq) {
-                        Ok(text) => acc.push_str(text),
+                        Ok(text) => {
+                            telemetry_guard.record_token();
+                            acc.push_str(text);
+                        }
                         Err(error) => {
                             tracing::error!(%job_id, seq = chunk.seq, "invalid generate output chunk");
                             terminal.observe_output_error(error);
@@ -2615,6 +3042,7 @@ async fn handle_generate(
         }
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
+            telemetry_guard.fail("execution_error");
             return execution_failure_response(
                 reason,
                 routed_via.as_deref(),
@@ -2649,11 +3077,16 @@ async fn handle_generate(
             finished_receipt.verification,
             Some(&route_explanation),
         );
-        if let Some(label) =
-            completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await
-        {
+        let final_label =
+            completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await;
+        if let Some(label) = final_label {
             set_trust_label(&mut resp, label);
         }
+        telemetry_guard.finish(
+            terminal.done_reason(),
+            final_label.map(TrustLabel::as_str),
+            Some(completion_tokens),
+        );
         tracing::info!(%job_id, "non-streaming generate complete");
         return resp;
     }
@@ -2671,6 +3104,7 @@ async fn handle_generate(
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
                     match validated_text_chunk(&chunk, &mut next_output_seq) {
                         Ok(text) => {
+                            telemetry_guard.record_token();
                             let payload = serde_json::json!({
                                 "model": &model_for_body,
                                 "created_at": rfc3339_now(),
@@ -2729,6 +3163,11 @@ async fn handle_generate(
             spot_check,
         )
         .await;
+        telemetry_guard.finish(
+            terminal.done_reason(),
+            trust_label.map(TrustLabel::as_str),
+            Some(completion_tokens),
+        );
         if let Ok(mut bytes) = serde_json::to_vec(&final_value) {
             bytes.push(b'\n');
             yield Ok(Frame::data(Bytes::from(bytes)));
@@ -2747,6 +3186,7 @@ async fn handle_generate(
 
 async fn handle_chat(
     State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
     headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Response {
@@ -2755,6 +3195,7 @@ async fn handle_chat(
     }
     let model = req.model.clone();
     let stream_mode = req.stream.unwrap_or(true);
+    let telemetry_guard = monitor.telemetry.begin("chat", &model);
 
     let local_only = parse_local_only(&headers);
 
@@ -2762,10 +3203,22 @@ async fn handle_chat(
     // build a manifest or touch a worker.
     let (decision, model_cid) = match route_job(&state, &model, local_only).await {
         Ok(route) => route,
-        Err(response) => return *response,
+        Err(response) => {
+            telemetry_guard.fail("refused");
+            return *response;
+        }
     };
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
+    telemetry_guard.set_routed(
+        routed_via.as_deref(),
+        match routed_via.as_deref() {
+            Some("local") => Some("local"),
+            Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
+            Some("peer") => Some("remote-pending"),
+            _ => None,
+        },
+    );
     tracing::info!(
         routed_via = routed_via.as_deref().unwrap_or("unknown"),
         route_explanation = %route_explanation,
@@ -2814,9 +3267,13 @@ async fn handle_chat(
         .await
     {
         Ok(t) => t,
-        Err(RouterError::Refused { reason }) => return refused_response(&reason),
+        Err(RouterError::Refused { reason }) => {
+            telemetry_guard.fail("refused");
+            return refused_response(&reason);
+        }
         Err(e) => {
             tracing::error!(error = %e, "router dispatch failed");
+            telemetry_guard.fail("dispatch_error");
             return (StatusCode::INTERNAL_SERVER_ERROR, public_dispatch_error(&e)).into_response();
         }
     };
@@ -2835,7 +3292,10 @@ async fn handle_chat(
             match ev {
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
                     match validated_text_chunk(&chunk, &mut next_output_seq) {
-                        Ok(text) => acc.push_str(text),
+                        Ok(text) => {
+                            telemetry_guard.record_token();
+                            acc.push_str(text);
+                        }
                         Err(error) => {
                             tracing::error!(%job_id, seq = chunk.seq, "invalid chat output chunk");
                             terminal.observe_output_error(error);
@@ -2854,6 +3314,7 @@ async fn handle_chat(
 
         let finished_receipt = finish_http_receipt(handle, receipt_verification).await;
         if let Some(reason) = execution_failure_reason(&terminal, finished_receipt.verification) {
+            telemetry_guard.fail("execution_error");
             return execution_failure_response(
                 reason,
                 routed_via.as_deref(),
@@ -2889,11 +3350,16 @@ async fn handle_chat(
             finished_receipt.verification,
             Some(&route_explanation),
         );
-        if let Some(label) =
-            completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await
-        {
+        let final_label =
+            completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await;
+        if let Some(label) = final_label {
             set_trust_label(&mut resp, label);
         }
+        telemetry_guard.finish(
+            terminal.done_reason(),
+            final_label.map(TrustLabel::as_str),
+            Some(completion_tokens),
+        );
         tracing::info!(%job_id, "non-streaming chat complete");
         return resp;
     }
@@ -2912,6 +3378,7 @@ async fn handle_chat(
                 JobEvent::Output(chunk) if terminal.output_error.is_none() => {
                     match validated_text_chunk(&chunk, &mut next_output_seq) {
                         Ok(text) => {
+                            telemetry_guard.record_token();
                             let payload = ChatChunkResponse {
                                 model: &model_for_body,
                                 created_at: rfc3339_now(),
@@ -2980,6 +3447,11 @@ async fn handle_chat(
             spot_check,
         )
         .await;
+        telemetry_guard.finish(
+            terminal.done_reason(),
+            trust_label.map(TrustLabel::as_str),
+            Some(completion_tokens),
+        );
         if let Ok(mut bytes) = serde_json::to_vec(&final_value) {
             bytes.push(b'\n');
             yield Ok(Frame::data(Bytes::from(bytes)));

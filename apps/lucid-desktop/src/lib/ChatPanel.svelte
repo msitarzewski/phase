@@ -133,6 +133,24 @@
     messages = [];
     error = null;
   }
+
+  async function copyTranscript() {
+    const lines = [
+      `# LUCID Chat Transcript (${selectedModel || "unknown"})`,
+      "",
+      ...messages.flatMap((m) => {
+        const meta: string[] = [];
+        if (m.evidence?.routed_via) meta.push(`Route: ${m.evidence.routed_via}`);
+        if (m.evidence?.trust_label) meta.push(`Trust: ${m.evidence.trust_label}`);
+        const header =
+          m.role === "user"
+            ? "## You"
+            : `## Assistant${meta.length > 0 ? ` (${meta.join(" · ")})` : ""}`;
+        return [header, "", m.content || "_(no text)_", ""];
+      }),
+    ];
+    await onCopy(lines.join("\n"), "chat transcript");
+  }
 </script>
 
 <section class="chat-panel" aria-label="LUCID chat">
@@ -141,9 +159,14 @@
       <h2 id="lucid-chat-title">Chat</h2>
       <p class="subtitle">Conversation history stays in memory for this session only.</p>
     </div>
-    <button class="ghost" onclick={clearHistory} disabled={busy || messages.length === 0}>
-      Clear
-    </button>
+    <div style="display: flex; gap: 6px;">
+      <button class="ghost" onclick={copyTranscript} disabled={busy || messages.length === 0}>
+        Copy Transcript
+      </button>
+      <button class="ghost" onclick={clearHistory} disabled={busy || messages.length === 0}>
+        Clear
+      </button>
+    </div>
   </header>
 
   <div class="chat-controls">

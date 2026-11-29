@@ -21,8 +21,9 @@ pub use discovery::{
     JobRelayStreamHandler, NatReachability, ReachabilityConfig, ReachabilityConnection,
     ReachabilityPath, ReachabilityRole, ReachabilitySnapshot, RelayServerLimits, RendezvousPeer,
     RendezvousServerLimits, ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint,
-    ShardRpcRevocation, ShardRpcSessionEnd, ShardRpcSessionReport, ShardRpcTunnel,
-    ShardStageHandler, MAX_INBOUND_SHARD_RPC_SESSIONS, MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
+    ShardRpcRevocation, ShardRpcSessionEnd, ShardRpcSessionReport, ShardRpcTrafficCounters,
+    ShardRpcTunnel, ShardStageHandler, MAX_INBOUND_SHARD_RPC_SESSIONS,
+    MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
     MAX_OUTBOUND_SHARD_RPC_SESSIONS, MAX_PENDING_SHARD_RPC_HANDSHAKES,
     MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
 };

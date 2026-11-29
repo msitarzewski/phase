@@ -244,6 +244,9 @@ async fn stream_chat(
             "model": model,
             "messages": messages,
             "stream": true,
+            "options": {
+                "num_predict": 4096
+            },
         }))
         // Per-request override. Control API requests keep the shorter client timeout.
         .timeout(Duration::from_secs(5 * 60));

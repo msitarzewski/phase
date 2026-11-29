@@ -148,8 +148,52 @@ export interface ClusterStatusResponse {
   response_trust_label: TrustLabel | null;
 }
 
+export interface TelemetryRequest {
+  id: number;
+  endpoint: string;
+  model: string;
+  phase: "routing" | "loading" | "streaming" | "done" | "error" | string;
+  route: string | null;
+  trust_label: string | null;
+  started_at_ms: number;
+  elapsed_ms: number;
+  ttft_ms: number | null;
+  total_ms: number | null;
+  tokens: number;
+  tok_per_s: number;
+  done_reason: string | null;
+}
+
+export interface TelemetryHelper {
+  label: string;
+  slice_pct: number | null;
+  path: string;
+  active_tunnels: number;
+  tx_bytes: number;
+  rx_bytes: number;
+}
+
+export interface TelemetryPayload {
+  timestamp_ms: number;
+  active_requests: TelemetryRequest[];
+  recent_requests: TelemetryRequest[];
+  cluster: {
+    cluster_enabled: boolean;
+    active_rpc_offload: boolean;
+    tensor_split: string | null;
+    local_backend: string;
+    local_slice_pct: number | null;
+    resident_models: string[];
+    helpers: TelemetryHelper[];
+  };
+}
+
 export const lucidApi = {
   getOverview: () => invoke<OverviewPayload>("get_overview"),
+  getTelemetry: () => invoke<TelemetryPayload>("get_telemetry"),
+  openMonitorWindow: () => invoke<void>("open_monitor_window"),
+  setMonitorAlwaysOnTop: (alwaysOnTop: boolean) =>
+    invoke<void>("set_monitor_always_on_top", { alwaysOnTop }),
   refreshProbe: () => invoke<SystemProbe>("refresh_probe"),
   setProvidePermission: (
     modelName: string,

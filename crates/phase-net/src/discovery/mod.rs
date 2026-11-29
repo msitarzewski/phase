@@ -326,6 +326,15 @@ pub enum ShardRpcSessionEnd {
     Revoked,
 }
 
+/// Live cumulative byte counters updated in real time as a
+/// `/phase/shard-rpc/1.0.0` tunnel pumps encrypted frames. Strictly byte counts
+/// only — never inspects or records payload content.
+#[derive(Debug, Clone, Default)]
+pub struct ShardRpcTrafficCounters {
+    pub bytes_to_remote: Arc<std::sync::atomic::AtomicU64>,
+    pub bytes_from_remote: Arc<std::sync::atomic::AtomicU64>,
+}
+
 /// Outcome of one spliced tunnel session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardRpcSessionReport {
@@ -364,6 +373,17 @@ impl ShardRpcTunnel {
         local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
         revoked: Option<ShardRpcRevocation>,
     ) -> ShardRpcSessionReport {
+        self.splice_with_counters(local, revoked, None).await
+    }
+
+    /// Same as [`Self::splice`], while also updating caller-provided live
+    /// cumulative TX/RX byte counters on every chunk.
+    pub async fn splice_with_counters(
+        self,
+        local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
+        revoked: Option<ShardRpcRevocation>,
+        counters: Option<ShardRpcTrafficCounters>,
+    ) -> ShardRpcSessionReport {
         let Self {
             stream,
             idle_timeout,
@@ -371,7 +391,7 @@ impl ShardRpcTunnel {
             _permit,
             ..
         } = self;
-        splice_shard_rpc_session(stream, local, idle_timeout, max_session, revoked).await
+        splice_shard_rpc_session(stream, local, idle_timeout, max_session, revoked, counters).await
     }
 }
 
@@ -2831,6 +2851,7 @@ async fn serve_incoming_shard_rpc_stream(
         Duration::from_millis(open.idle_timeout_ms),
         Duration::from_millis(open.max_session_ms),
         Some(revocation),
+        None,
     )
     .await;
     drop(session_permit);
@@ -2884,6 +2905,7 @@ async fn pump_local_to_remote<R, W>(
     to: &mut W,
     activity: &SpliceActivity,
     moved: &std::sync::atomic::AtomicU64,
+    shared: Option<&std::sync::atomic::AtomicU64>,
 ) -> std::result::Result<(), PumpError>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -2903,6 +2925,9 @@ where
             .map_err(PumpError::Sink)?;
         to.flush().await.map_err(PumpError::Sink)?;
         moved.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(counter) = shared {
+            counter.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         activity.touch();
     }
 }
@@ -2912,6 +2937,7 @@ async fn pump_remote_to_local<R, W>(
     to: &mut W,
     activity: &SpliceActivity,
     moved: &std::sync::atomic::AtomicU64,
+    shared: Option<&std::sync::atomic::AtomicU64>,
 ) -> std::result::Result<(), PumpError>
 where
     R: AsyncRead + Unpin,
@@ -2933,6 +2959,9 @@ where
             .await
             .map_err(PumpError::Sink)?;
         moved.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(counter) = shared {
+            counter.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         activity.touch();
     }
 }
@@ -2950,6 +2979,7 @@ async fn splice_shard_rpc_session<L>(
     idle_timeout: Duration,
     max_session: Duration,
     revoked: Option<ShardRpcRevocation>,
+    counters: Option<ShardRpcTrafficCounters>,
 ) -> ShardRpcSessionReport
 where
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
@@ -2957,19 +2987,27 @@ where
     let activity = SpliceActivity::new();
     let to_remote = std::sync::atomic::AtomicU64::new(0);
     let from_remote = std::sync::atomic::AtomicU64::new(0);
+    let shared_to = counters.as_ref().map(|c| c.bytes_to_remote.as_ref());
+    let shared_from = counters.as_ref().map(|c| c.bytes_from_remote.as_ref());
     let (mut remote_reader, mut remote_writer) = AsyncReadExt::split(remote);
     let (mut local_reader, mut local_writer) = tokio::io::split(local);
     let session_deadline = tokio::time::Instant::now() + max_session;
     let mut revoked = revoked.unwrap_or_else(|| Box::pin(std::future::pending()));
 
     let (end, error) = {
-        let upstream =
-            pump_local_to_remote(&mut local_reader, &mut remote_writer, &activity, &to_remote);
+        let upstream = pump_local_to_remote(
+            &mut local_reader,
+            &mut remote_writer,
+            &activity,
+            &to_remote,
+            shared_to,
+        );
         let downstream = pump_remote_to_local(
             &mut remote_reader,
             &mut local_writer,
             &activity,
             &from_remote,
+            shared_from,
         );
         tokio::pin!(upstream, downstream);
         let mut upstream_done = false;

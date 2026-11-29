@@ -338,6 +338,14 @@
     }
   }
 
+  async function handleOpenMonitor() {
+    try {
+      await lucidApi.openMonitorWindow();
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   function handleOpenCluster() {
     showClusterModal = true;
     void loadClusterStatus();
@@ -476,6 +484,9 @@
     </div>
 
     <div class="actions">
+      <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
+        Monitor
+      </button>
       <button class="ghost" onclick={handleOpenCluster} disabled={!overview}>
         Cluster
       </button>
