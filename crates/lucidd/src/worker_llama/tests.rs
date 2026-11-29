@@ -2093,6 +2093,26 @@ async fn run_scripted_backend(
     hold_open: bool,
     timeouts: InferenceTimeouts,
 ) -> (Vec<JobEvent>, Arc<LoadedModel>, Duration) {
+    run_scripted_backend_with(
+        NATIVE_COMPLETION_ENDPOINT,
+        NativeCompletionDecoder::default(),
+        header_delay,
+        steps,
+        hold_open,
+        timeouts,
+    )
+    .await
+}
+
+/// [`run_scripted_backend`] for either endpoint's decoder.
+async fn run_scripted_backend_with<D: SseFrameDecoder>(
+    endpoint: &'static str,
+    decoder: D,
+    header_delay: Duration,
+    steps: Vec<(Duration, &'static [u8])>,
+    hold_open: bool,
+    timeouts: InferenceTimeouts,
+) -> (Vec<JobEvent>, Arc<LoadedModel>, Duration) {
     use tokio::io::AsyncWriteExt as _;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2138,13 +2158,13 @@ async fn run_scripted_backend(
         CompletionRequest {
             body: serde_json::json!({"prompt": "long prompt", "stream": true}),
             prompt_chars: 11,
-            endpoint: NATIVE_COMPLETION_ENDPOINT,
+            endpoint,
         },
         manifest_hash,
         producer,
         NodeIdentity::generate(),
         timeouts,
-        NativeCompletionDecoder::default(),
+        decoder,
     )
     .collect::<Vec<_>>()
     .await;
@@ -2271,4 +2291,218 @@ async fn a_stall_after_the_first_token_uses_the_idle_timeout() {
         "mid-stream hangs must not wait for the prefill budget ({elapsed:?})"
     );
     assert!(*model.kill.borrow());
+}
+
+// --- The watchdog deadline moves only on decoded generation progress -------
+
+const NATIVE_EMPTY_FRAME: &[u8] = b"data: {\"content\":\"\",\"stop\":false}\n\n";
+const SSE_COMMENT: &[u8] = b": keepalive\n\n";
+const CHAT_ROLE_ONLY: &[u8] =
+    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\n\n";
+const CHAT_EMPTY_CONTENT: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n";
+const CHAT_TEXT: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+const CHAT_STOP: &[u8] =
+    b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+fn chat_decoder() -> ChatCompletionsDecoder {
+    ChatCompletionsDecoder::new(&[0x63; 32], weather_policy())
+}
+
+fn repeated(step: Duration, bytes: &'static [u8], count: usize) -> Vec<(Duration, &'static [u8])> {
+    vec![(step, bytes); count]
+}
+
+#[test]
+fn only_generation_progress_counts_for_the_watchdog() {
+    let mut native = NativeCompletionDecoder::default();
+    assert!(
+        !native
+            .decode(br#"{"content":"","stop":false}"#)
+            .unwrap()
+            .progress
+    );
+    assert!(
+        native
+            .decode(br#"{"content":"A","stop":false}"#)
+            .unwrap()
+            .progress
+    );
+    assert!(
+        native
+            .decode(br#"{"content":"","stop":true}"#)
+            .unwrap()
+            .progress
+    );
+
+    let mut chat = chat_decoder();
+    for frame in [
+        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}"#,
+        r#"{"choices":[{"delta":{"content":""}}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0}}"#,
+    ] {
+        assert!(!chat.decode(frame.as_bytes()).unwrap().progress, "{frame}");
+    }
+    for frame in [
+        r#"{"choices":[{"delta":{"content":"x"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "[DONE]",
+    ] {
+        assert!(chat.decode(frame.as_bytes()).unwrap().progress, "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn native_empty_frames_do_not_end_the_prefill_budget() {
+    // An empty frame arrives during prefill; the first real token comes
+    // 3x the idle threshold later. Before the fix the empty frame switched
+    // the watchdog to the 200 ms idle timeout and killed the request.
+    let (events, model, _) = run_scripted_backend(
+        Duration::ZERO,
+        vec![
+            (Duration::ZERO, NATIVE_EMPTY_FRAME),
+            (Duration::from_millis(100), NATIVE_EMPTY_FRAME),
+            (Duration::from_millis(500), SCRIPTED_TOKEN_A),
+            (Duration::from_millis(20), SCRIPTED_TOKEN_B_STOP),
+        ],
+        false,
+        InferenceTimeouts {
+            first_token: Duration::from_secs(5),
+            idle: Duration::from_millis(200),
+        },
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::Stop, "{error:?}");
+    assert_eq!(result.output_chunk_count, 2);
+    assert!(!*model.kill.borrow());
+}
+
+#[tokio::test]
+async fn chat_role_only_and_empty_chunks_do_not_end_the_prefill_budget() {
+    let (events, model, _) = run_scripted_backend_with(
+        CHAT_COMPLETIONS_ENDPOINT,
+        chat_decoder(),
+        Duration::ZERO,
+        vec![
+            (Duration::ZERO, CHAT_ROLE_ONLY),
+            (Duration::from_millis(100), CHAT_EMPTY_CONTENT),
+            (Duration::from_millis(500), CHAT_TEXT),
+            (Duration::from_millis(20), CHAT_STOP),
+        ],
+        false,
+        InferenceTimeouts {
+            first_token: Duration::from_secs(5),
+            idle: Duration::from_millis(200),
+        },
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::Stop, "{error:?}");
+    assert_eq!(result.output_chunk_count, 1);
+    assert!(!*model.kill.borrow());
+}
+
+#[tokio::test]
+async fn comments_and_partial_bytes_never_extend_the_idle_deadline() {
+    // After the first token, a backend that only trickles SSE comments or
+    // the bytes of a frame that never completes must still be declared hung
+    // at the idle threshold, not kept alive by every byte.
+    let timeouts = InferenceTimeouts {
+        first_token: Duration::from_secs(30),
+        idle: Duration::from_millis(400),
+    };
+    let comment_trickle = [(Duration::ZERO, SCRIPTED_TOKEN_A)]
+        .into_iter()
+        .chain(repeated(Duration::from_millis(100), SSE_COMMENT, 40))
+        .collect::<Vec<_>>();
+    let partial_trickle = [
+        (Duration::ZERO, SCRIPTED_TOKEN_A),
+        (Duration::from_millis(50), b"data: {\"content\":\"" as &[u8]),
+    ]
+    .into_iter()
+    .chain(repeated(Duration::from_millis(100), b"x", 40))
+    .collect::<Vec<_>>();
+    for (name, steps) in [("comments", comment_trickle), ("partial", partial_trickle)] {
+        let (events, model, elapsed) =
+            run_scripted_backend(Duration::ZERO, steps, true, timeouts).await;
+        let (result, error) = final_of(&events);
+        assert_eq!(result.completion, Completion::Error, "{name}");
+        assert_eq!(result.output_chunk_count, 1, "{name}");
+        assert!(
+            error.unwrap_or_default().contains("hang detected"),
+            "{name}: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "{name}: the trickle (4 s) must not extend the 400 ms idle deadline ({elapsed:?})"
+        );
+        assert!(*model.kill.borrow(), "{name}");
+    }
+
+    // Same discipline on the chat endpoint.
+    let chat_trickle = [(Duration::ZERO, CHAT_TEXT)]
+        .into_iter()
+        .chain(repeated(Duration::from_millis(100), SSE_COMMENT, 40))
+        .collect::<Vec<_>>();
+    let (events, _, elapsed) = run_scripted_backend_with(
+        CHAT_COMPLETIONS_ENDPOINT,
+        chat_decoder(),
+        Duration::ZERO,
+        chat_trickle,
+        true,
+        timeouts,
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::Error);
+    assert!(
+        error.unwrap_or_default().contains("hang detected"),
+        "{error:?}"
+    );
+    assert!(elapsed < Duration::from_millis(2_500), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn streamed_tool_call_deltas_count_as_progress() {
+    // A tool call streamed over 1.2 s, well past the 500 ms prefill budget,
+    // with each delta inside the 300 ms idle threshold: it must complete.
+    const CALL_START: &[u8] = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\n";
+    const ARGS: [&[u8]; 4] = [
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"ci\"}}]}}]}\n\n",
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ty\\\":\"}}]}}]}\n\n",
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Aus\"}}]}}]}\n\n",
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"tin\\\"}\"}}]}}]}\n\n",
+    ];
+    const FINISH: &[u8] = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    let mut steps = vec![
+        (Duration::ZERO, CHAT_ROLE_ONLY),
+        (Duration::from_millis(100), CALL_START),
+    ];
+    steps.extend(
+        ARGS.into_iter()
+            .map(|args| (Duration::from_millis(250), args)),
+    );
+    steps.push((Duration::from_millis(100), FINISH));
+    let (events, model, elapsed) = run_scripted_backend_with(
+        CHAT_COMPLETIONS_ENDPOINT,
+        chat_decoder(),
+        Duration::ZERO,
+        steps,
+        false,
+        InferenceTimeouts {
+            first_token: Duration::from_millis(500),
+            idle: Duration::from_millis(300),
+        },
+    )
+    .await;
+    let (result, error) = final_of(&events);
+    assert_eq!(result.completion, Completion::ToolCalls, "{error:?}");
+    assert!(elapsed > Duration::from_millis(500), "{elapsed:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        JobEvent::Output(chunk) if chunk.kind == phase_protocol::OUTPUT_CHUNK_KIND_TOOL_CALL
+    )));
+    assert!(!*model.kill.borrow());
 }

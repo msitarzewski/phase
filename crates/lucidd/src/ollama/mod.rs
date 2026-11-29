@@ -63,11 +63,12 @@ use crate::router::{
 /// llama.cpp keeps an independent operator-owned ceiling.
 const DEFAULT_MAX_TOKENS: u32 = 512;
 const MAX_HTTP_MAX_TOKENS: u32 = 8192;
-/// Local HTTP input bound, sized for 128K–256K-token contexts on this
-/// node's own worker. Peer relays keep their own 256 KiB bound
-/// (`router::MAX_PROMPT_CHARS`, `JOB_RELAY_STREAM_MAX_OPEN_BYTES`); the
-/// router refuses a larger job for a peer before contacting one.
-const MAX_HTTP_INPUT_CHARS: usize = 1536 * 1024;
+/// Local HTTP input bound in bytes (UTF-8), sized for 128K–256K-token
+/// contexts on this node's own worker; tool requests share it. Peer relays
+/// keep their own 256 KiB bound (`router::MAX_PROMPT_CHARS`,
+/// `JOB_RELAY_STREAM_MAX_OPEN_BYTES`); the router refuses a larger job for a
+/// peer before contacting one.
+const MAX_HTTP_INPUT_BYTES: usize = crate::router::tools::MAX_LOCAL_COMBINED_INPUT_BYTES;
 const MAX_EMBED_INPUTS: usize = 128;
 const MAX_EMBED_DIMENSIONS: usize = 65_536;
 /// Request body bound: the input cap plus JSON escaping and message framing.
@@ -3122,7 +3123,7 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
             if matches!(level.as_str(), "low" | "medium" | "high") => {}
         Some(_) => return Err("think must be a boolean or one of low, medium, high"),
     }
-    let mut total_chars = 0usize;
+    let mut total_bytes = 0usize;
     for message in &request.messages {
         if parse_role(&message.role).is_none() {
             return Err("chat message role must be system, user, assistant, or tool");
@@ -3130,11 +3131,11 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
         if !message.images.is_empty() {
             return Err("image inputs are not supported by the configured LUCID workers");
         }
-        total_chars = total_chars
-            .checked_add(message.content.chars().count())
+        total_bytes = total_bytes
+            .checked_add(message.content.len())
             .ok_or("chat input is too large")?;
-        if total_chars > MAX_HTTP_INPUT_CHARS {
-            return Err("chat input exceeds the 1572864-character limit");
+        if total_bytes > MAX_HTTP_INPUT_BYTES {
+            return Err("chat input exceeds the 1572864-byte limit");
         }
     }
     Ok(())
@@ -3476,15 +3477,8 @@ fn validate_generate_request(request: &GenerateRequest) -> Result<(), &'static s
             "system, keep_alive, raw, suffix, images, and template controls are not supported",
         );
     }
-    if request
-        .prompt
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .count()
-        > MAX_HTTP_INPUT_CHARS
-    {
-        return Err("generate input exceeds the 1572864-character limit");
+    if request.prompt.as_deref().unwrap_or_default().len() > MAX_HTTP_INPUT_BYTES {
+        return Err("generate input exceeds the 1572864-byte limit");
     }
     Ok(())
 }
@@ -3493,13 +3487,13 @@ fn validate_embedding_input(input: &[String]) -> Result<(), &'static str> {
     if input.len() > MAX_EMBED_INPUTS {
         return Err("embedding input count exceeds 128");
     }
-    let mut total_chars = 0usize;
+    let mut total_bytes = 0usize;
     for item in input {
-        total_chars = total_chars
-            .checked_add(item.chars().count())
+        total_bytes = total_bytes
+            .checked_add(item.len())
             .ok_or("embedding input is too large")?;
-        if total_chars > MAX_HTTP_INPUT_CHARS {
-            return Err("embedding input exceeds the 1572864-character limit");
+        if total_bytes > MAX_HTTP_INPUT_BYTES {
+            return Err("embedding input exceeds the 1572864-byte limit");
         }
     }
     Ok(())
@@ -3903,7 +3897,11 @@ async fn handle_chat(
         parallel_tool_calls: None,
     };
     let uses_tools = job.uses_tools();
-    if let Err(error) = crate::router::tools::validate_tool_request(&job) {
+    // Local bound here; a job this large that routes to a peer is refused
+    // by the router before any relay.
+    if let Err(error) =
+        crate::router::tools::validate_tool_request_within(&job, MAX_HTTP_INPUT_BYTES)
+    {
         return invalid_request_response(&error);
     }
     let model = req.model.clone();
@@ -5279,13 +5277,17 @@ fn annotate_stream_terminal(
 }
 
 /// HTTP-submitted jobs get a short replay window so a captured signed request
-/// cannot be dispatched indefinitely. Five minutes fits comfortably inside
-/// the manifest verifier's remote-execution maximum.
+/// cannot be dispatched indefinitely. Ten minutes leaves room for a full
+/// slot-queue wait plus a long-context prefill before dispatch, and stays
+/// inside the manifest verifier's 15-minute remote-execution maximum.
+const HTTP_MANIFEST_TTL_MINUTES: i64 = 10;
+
 fn http_manifest<T>(payload: T) -> ManifestBuilder<T>
 where
     T: Serialize + serde::de::DeserializeOwned,
 {
-    ManifestBuilder::new(payload).expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+    ManifestBuilder::new(payload)
+        .expires_at(chrono::Utc::now() + chrono::Duration::minutes(HTTP_MANIFEST_TTL_MINUTES))
 }
 
 fn parse_role(s: &str) -> Option<PhaseChatRole> {

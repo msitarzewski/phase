@@ -15,10 +15,13 @@
 //! - `max_active_slots` caps concurrent executions across all callers.
 //! - Remote callers are additionally capped by the operator's current
 //!   `max_concurrent_remote_jobs`, read on every admission and every wakeup,
-//!   so a policy reload takes effect without restarting.
+//!   so a policy reload takes effect without restarting. A ceiling of `0`
+//!   closes remote admission entirely (local work is unaffected).
 //! - The waiting queue is bounded overall (`max_queue_depth`) and per caller
 //!   (`max_queued_per_peer`, `max_queued_local`): one peer can never fill
-//!   the queue and lock everyone else out.
+//!   the queue and lock everyone else out. Remote waiters together may hold
+//!   at most `max_queue_depth - max_queued_local` positions, so peers can
+//!   never fill the line ahead of this node's own requests.
 //! - A waiter gives up after `max_queue_wait` (callers clamp it to their job
 //!   deadline).
 //!
@@ -62,6 +65,8 @@ pub const DISPATCHED_PROGRESS_KIND: &str = "dispatched";
 pub const QUEUE_FULL_REASON: &str = "busy: queue full";
 /// Public failure reason when a queued job gave up waiting.
 pub const QUEUE_WAIT_TIMEOUT_REASON: &str = "busy: queue wait timed out";
+/// Public refusal reason while the remote ceiling is `0`.
+pub const REMOTE_CLOSED_REASON: &str = "busy: not accepting remote jobs";
 
 const QUEUED_MESSAGE_PREFIX: &str = "Waiting for an open slot (position ";
 const DISPATCHED_MESSAGE: &str = "Slot acquired; preparing the model";
@@ -136,6 +141,9 @@ pub enum QueueRejection {
     /// This caller already holds its share of queue positions.
     #[error("{QUEUE_FULL_REASON}")]
     CallerLimit,
+    /// The operator's remote ceiling is `0`: remote jobs are not accepted.
+    #[error("{REMOTE_CLOSED_REASON}")]
+    RemoteClosed,
 }
 
 /// Outcome of [`SlotQueue::admit`].
@@ -171,6 +179,8 @@ struct QueueState {
     next_waiter_id: u64,
     waiters: VecDeque<Waiter>,
     queued_by_caller: HashMap<QueueCaller, usize>,
+    /// Waiters from remote peers, bounded inside `max_queue_depth`.
+    queued_remote: usize,
 }
 
 struct Waiter {
@@ -206,6 +216,9 @@ impl QueueState {
     }
 
     fn release_queued(&mut self, caller: QueueCaller) {
+        if caller.is_remote() {
+            self.queued_remote = self.queued_remote.saturating_sub(1);
+        }
         if let Some(count) = self.queued_by_caller.get_mut(&caller) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -237,8 +250,8 @@ impl QueueState {
 
 impl SlotQueue {
     /// A queue whose remote ceiling is `remote_limit()`, consulted on every
-    /// admission and wakeup. Zero limits are treated as one, matching the
-    /// policy engine's `max_concurrent_remote_jobs.max(1)` semantics.
+    /// admission and wakeup. `0` admits no remote work at all, matching the
+    /// policy engine, which pauses remote serving at that ceiling.
     pub fn new(
         config: SlotQueueConfig,
         remote_limit: impl Fn() -> usize + Send + Sync + 'static,
@@ -292,19 +305,26 @@ impl SlotQueue {
         Some(self.permit(caller))
     }
 
-    /// Take a free slot, or join the queue. Fails only when the queue or the
-    /// caller's share of it is full.
+    /// Take a free slot, or join the queue. Fails when the queue or the
+    /// caller's share of it is full, or for a remote caller while the remote
+    /// ceiling is `0`.
     pub fn admit(self: &Arc<Self>, caller: QueueCaller) -> Result<Admission, QueueRejection> {
         let mut state = self.lock_state();
         // Earlier waiters that became eligible (for example after a policy
         // reload raised the remote ceiling) go first.
         self.promote_locked(&mut state);
         let remote_limit = self.remote_limit();
+        if caller.is_remote() && remote_limit == 0 {
+            // Never queue work that could not be promoted.
+            return Err(QueueRejection::RemoteClosed);
+        }
         if state.can_activate(caller, self.config.max_active_slots, remote_limit) {
             state.activate(caller);
             return Ok(Admission::Ready(self.permit(caller)));
         }
-        if state.waiters.len() >= self.config.max_queue_depth {
+        if state.waiters.len() >= self.config.max_queue_depth
+            || (caller.is_remote() && state.queued_remote >= self.max_queued_remote())
+        {
             return Err(QueueRejection::QueueFull);
         }
         let caller_cap = match caller {
@@ -330,6 +350,9 @@ impl SlotQueue {
             status: status_tx,
         });
         *state.queued_by_caller.entry(caller).or_default() += 1;
+        if caller.is_remote() {
+            state.queued_remote += 1;
+        }
         state.publish_positions();
         Ok(Admission::Queued(QueueTicket {
             queue: Arc::clone(self),
@@ -340,8 +363,27 @@ impl SlotQueue {
         }))
     }
 
+    /// Whether the remote ceiling still covers every remote job holding a
+    /// slot, including the caller's own. Checked again after a queue wait,
+    /// right before dispatch: a ceiling lowered while the job waited (or to
+    /// `0`) stops it before it reaches the worker. Running work is not
+    /// affected.
+    pub fn remote_dispatch_allowed(&self) -> bool {
+        let remote_limit = self.remote_limit();
+        let state = self.lock_state();
+        remote_limit > 0 && state.active_remote <= remote_limit
+    }
+
     fn remote_limit(&self) -> usize {
-        (self.remote_limit)().max(1)
+        (self.remote_limit)()
+    }
+
+    /// Queue positions remote peers may hold together; the rest of
+    /// `max_queue_depth` stays reserved for this node's own callers.
+    fn max_queued_remote(&self) -> usize {
+        self.config
+            .max_queue_depth
+            .saturating_sub(self.config.max_queued_local)
     }
 
     fn permit(self: &Arc<Self>, caller: QueueCaller) -> SlotPermit {
@@ -751,18 +793,98 @@ mod tests {
     fn total_queue_depth_is_bounded() {
         let queue = queue(SlotQueueConfig {
             max_queue_depth: 3,
+            max_queued_local: 8,
             ..SlotQueueConfig::default()
         });
         let _running = ready(queue.admit(QueueCaller::Local));
         let _waiters: Vec<_> = (0..3)
-            .map(|_| queued(queue.admit(QueueCaller::Peer(PeerId::random()))))
+            .map(|_| queued(queue.admit(QueueCaller::Local)))
             .collect();
         assert_eq!(
-            queue.admit(QueueCaller::Peer(PeerId::random())).err(),
+            queue.admit(QueueCaller::Local).err(),
             Some(QueueRejection::QueueFull)
         );
         assert_eq!(QueueRejection::QueueFull.to_string(), QUEUE_FULL_REASON);
         assert_eq!(queue.stats().queued, 3);
+    }
+
+    #[test]
+    fn remote_waiters_always_leave_room_for_local_callers() {
+        let queue = one_slot();
+        let _running = ready(queue.admit(QueueCaller::Local));
+        let remote_room = DEFAULT_MAX_QUEUE_DEPTH - DEFAULT_MAX_QUEUED_LOCAL;
+        // Many peers, each within its own share, fill only the remote room.
+        let _remote: Vec<_> = (0..remote_room / DEFAULT_MAX_QUEUED_PER_PEER)
+            .flat_map(|_| {
+                let peer = QueueCaller::Peer(PeerId::random());
+                (0..DEFAULT_MAX_QUEUED_PER_PEER).map(move |_| peer)
+            })
+            .map(|peer| queued(queue.admit(peer)))
+            .collect();
+        assert_eq!(queue.stats().queued, remote_room);
+        assert_eq!(
+            queue.admit(QueueCaller::Peer(PeerId::random())).err(),
+            Some(QueueRejection::QueueFull),
+            "peers cannot take the positions reserved for local callers"
+        );
+        let _local: Vec<_> = (0..DEFAULT_MAX_QUEUED_LOCAL)
+            .map(|_| queued(queue.admit(QueueCaller::Local)))
+            .collect();
+        assert_eq!(queue.stats().queued, DEFAULT_MAX_QUEUE_DEPTH);
+        assert_eq!(
+            queue.admit(QueueCaller::Local).err(),
+            Some(QueueRejection::QueueFull)
+        );
+        // Leaving frees remote room again.
+        drop(_remote);
+        assert_eq!(queue.lock_state().queued_remote, 0);
+        let _again = queued(queue.admit(QueueCaller::Peer(PeerId::random())));
+    }
+
+    #[test]
+    fn a_zero_remote_ceiling_refuses_peers_but_never_blocks_local_work() {
+        let limit = Arc::new(AtomicUsize::new(1));
+        let queue = SlotQueue::new(
+            SlotQueueConfig {
+                max_active_slots: 2,
+                ..SlotQueueConfig::default()
+            },
+            {
+                let limit = Arc::clone(&limit);
+                move || limit.load(Ordering::SeqCst)
+            },
+        );
+        let remote = ready(queue.admit(QueueCaller::Peer(PeerId::random())));
+        let waiting_remote = queued(queue.admit(QueueCaller::Peer(PeerId::random())));
+        assert!(queue.remote_dispatch_allowed());
+
+        limit.store(0, Ordering::SeqCst);
+        assert_eq!(
+            queue.admit(QueueCaller::Peer(PeerId::random())).err(),
+            Some(QueueRejection::RemoteClosed)
+        );
+        assert_eq!(
+            QueueRejection::RemoteClosed.to_string(),
+            REMOTE_CLOSED_REASON
+        );
+        assert!(queue
+            .try_acquire(QueueCaller::Peer(PeerId::random()))
+            .is_none());
+        assert!(!queue.remote_dispatch_allowed());
+        // Local work still gets the free slot.
+        let local = ready(queue.admit(QueueCaller::Local));
+        drop(local);
+
+        // A freed slot is not handed to the waiting peer while the ceiling is 0.
+        drop(remote);
+        assert_eq!(queue.stats().active_slots, 0);
+        assert_eq!(queue.stats().queued, 1);
+        assert!(queue.try_acquire(QueueCaller::Local).is_some());
+
+        limit.store(1, Ordering::SeqCst);
+        waiting_remote.refresh();
+        assert_eq!(queue.stats().queued, 0);
+        assert_eq!(queue.stats().active_slots, 1);
     }
 
     #[tokio::test]
@@ -873,6 +995,7 @@ mod tests {
         assert_eq!(stats.queued, 0, "{stats:?}");
         let state = queue.lock_state();
         assert_eq!(state.active_remote, 0);
+        assert_eq!(state.queued_remote, 0);
         assert!(state.queued_by_caller.is_empty());
     }
 

@@ -75,7 +75,9 @@ const MAX_PROMPT_CHARS: usize = 256 * 1024;
 const MAX_EMBEDDING_INPUTS: usize = 128;
 const MAX_EMBEDDING_ENTRY_CHARS: usize = 64 * 1024;
 const MAX_REMOTE_REPLAY_ENTRIES: usize = 65_536;
-const INBOUND_RELAY_JOB_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Serving-side whole-job bound for relayed work: queue wait (≤ 120 s),
+/// prefill (≤ 180 s) and decode must all fit. Matches [`RELAY_TIMEOUT`].
+const INBOUND_RELAY_JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 use crate::consumer::ConsumerControl;
 use crate::policy::{PauseReason, PolicyDecision, PolicyEngine};
@@ -86,9 +88,11 @@ use crate::reputation::{
 };
 
 /// How long the requesting side will wait for a relay response. CBOR is
-/// cheap; the real time is the serving peer's inference. Five minutes
-/// covers a long generation on a slow GPU before we give up.
-pub const RELAY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// cheap; the real time is the serving peer's inference. Ten minutes covers
+/// a full slot-queue wait (120 s), a long-context prefill (180 s) and a long
+/// generation on a slow GPU before we give up. Stays inside the 15-minute
+/// relay deadline and remote manifest TTL bounds.
+pub const RELAY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const EVIDENCE_PROTOCOL_LIVE: &str = "/phase/job-relay-stream/2.0.0";
 const EVIDENCE_PROTOCOL_BATCH: &str = "/phase/job-relay/1.0.0";
 const EVIDENCE_PROTOCOL_REDUNDANT: &str = "/phase/redundant-check/1.0.0";
@@ -1963,6 +1967,8 @@ fn classify_receipt_failure(reason: &str) -> EvidenceOutcome {
 fn live_failure_outcome(reason: &str, output_chunk_count: u64) -> EvidenceOutcome {
     if output_chunk_count == 0 && reason.starts_with("busy") {
         EvidenceOutcome::CapacityRefusal
+    } else if output_chunk_count == 0 && reason.starts_with(POLICY_REFUSAL_PREFIX) {
+        EvidenceOutcome::PolicyRefusal
     } else if output_chunk_count == 0 {
         EvidenceOutcome::PreOutputTransportFailure
     } else {
@@ -2533,7 +2539,7 @@ async fn prepare_inbound_relay<S>(
     expected_job_id: Option<[u8; 32]>,
     context: &InboundRelayContext,
     admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller) -> Result<S, String>,
-) -> Result<(S, SignedManifest<JobSpec>), String> {
+) -> Result<(S, SignedManifest<JobSpec>, String), String> {
     let job: SignedManifest<JobSpec> =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode SignedManifest: {e}"))?;
     job.verify_for_remote_execution()
@@ -2545,15 +2551,8 @@ async fn prepare_inbound_relay<S>(
         return Err("stream job_id does not match signed manifest hash".to_string());
     }
 
-    // Attribution and authorization are separate requirements. Except for
-    // the explicit insecure development escape hatch, a remote submitter
-    // must be operator-authorized AND use that same identity on libp2p.
+    authorize_inbound_submitter(context, &job, delivering_peer)?;
     let config = context.policy.config();
-    let authorized = context.policy.is_authorized_submitter(&job.signer_pubkey);
-    let peer_bound = signer_matches_peer(&job.signer_pubkey, delivering_peer);
-    if !authorized || (!config.allow_unauthenticated_jobs && !peer_bound) {
-        return Err("submitter not authorized or signer does not match delivering PeerId".into());
-    }
 
     if let JobSpec::Inference(spec) = &job.payload {
         let ceiling = config.max_tokens_ceiling.max(1);
@@ -2604,11 +2603,70 @@ async fn prepare_inbound_relay<S>(
         return Err(pause_reason_string(&reason));
     }
 
+    let model_id = local_model.model_id.clone();
     let slot = admit_slot(&context.slots, QueueCaller::Peer(delivering_peer))?;
     context.replay_cache.admit(&job, manifest_hash).await?;
 
-    Ok((slot, job))
+    Ok((slot, job, model_id))
 }
+
+/// Attribution and authorization are separate requirements. Except for the
+/// explicit insecure development escape hatch, a remote submitter must be
+/// operator-authorized AND use that same identity on libp2p.
+fn authorize_inbound_submitter(
+    context: &InboundRelayContext,
+    job: &SignedManifest<JobSpec>,
+    delivering_peer: PeerId,
+) -> Result<(), String> {
+    let config = context.policy.config();
+    let authorized = context.policy.is_authorized_submitter(&job.signer_pubkey);
+    let peer_bound = signer_matches_peer(&job.signer_pubkey, delivering_peer);
+    if !authorized || (!config.allow_unauthenticated_jobs && !peer_bound) {
+        return Err("submitter not authorized or signer does not match delivering PeerId".into());
+    }
+    Ok(())
+}
+
+/// Prefix for refusals decided by operator policy after a queue wait, so
+/// the requester records them as policy refusals, not transport faults.
+const POLICY_REFUSAL_PREFIX: &str = "policy: ";
+
+/// Re-run the admission checks that can change while a remote job waits in
+/// the slot queue: the manifest must not have expired, the submitter must
+/// still be authorized (revocation), serving must not be paused, and — once
+/// the job holds a slot — the remote ceiling must still cover it. Runs on
+/// every queue heartbeat and once more right before dispatch.
+fn recheck_queued_inbound(
+    context: &InboundRelayContext,
+    job: &SignedManifest<JobSpec>,
+    delivering_peer: PeerId,
+    model_id: &str,
+    holding_slot: bool,
+) -> Result<(), String> {
+    if job
+        .expires_at
+        .is_none_or(|expires_at| expires_at <= chrono::Utc::now())
+    {
+        return Err(QUEUED_MANIFEST_EXPIRED_REASON.to_string());
+    }
+    authorize_inbound_submitter(context, job, delivering_peer)
+        .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
+    if let PolicyDecision::Pause { reason } = context.policy.should_serve(model_id, 0) {
+        return Err(format!(
+            "{POLICY_REFUSAL_PREFIX}{}",
+            pause_reason_string(&reason)
+        ));
+    }
+    if holding_slot && !context.slots.remote_dispatch_allowed() {
+        return Err(queue::REMOTE_CLOSED_REASON.to_string());
+    }
+    Ok(())
+}
+
+/// A queued remote job reached its signed manifest's expiry.
+const QUEUED_MANIFEST_EXPIRED_REASON: &str = "busy: manifest expired while queued";
+/// A queued remote job reached the requester's whole-job deadline.
+const QUEUED_DEADLINE_REASON: &str = "busy: remote job deadline reached while queued";
 
 /// v1 batch admission: a free slot right now, or an immediate busy refusal.
 /// The batch protocol has no channel to report queue progress.
@@ -2702,7 +2760,7 @@ fn make_inbound_relay_stream_handler_with_context(
                 Ok(execution) => execution,
                 Err(_) => Err("remote job deadline reached before acceptance".to_string()),
             };
-            let (admission, job) = match execution {
+            let (admission, job, model_id) = match execution {
                 Ok(execution) => execution,
                 Err(reason) => {
                     let reason = bounded_reason(&reason);
@@ -2759,7 +2817,20 @@ fn make_inbound_relay_stream_handler_with_context(
                         return;
                     }
                     sequence = 1;
-                    let wait_deadline = ticket.wait_deadline(Some(deadline));
+                    // Give up at the first of: the queue's own wait limit,
+                    // the requester's whole-job deadline, and the signed
+                    // manifest's expiry.
+                    let expiry = job.expires_at.map(|expires_at| {
+                        TokioInstant::now()
+                            + (expires_at - chrono::Utc::now())
+                                .to_std()
+                                .unwrap_or_default()
+                    });
+                    let job_deadline = expiry.map_or(deadline, |expiry| expiry.min(deadline));
+                    let wait_deadline = ticket.wait_deadline(Some(job_deadline));
+                    let queue_limited = wait_deadline < job_deadline;
+                    let expiry_limited =
+                        !queue_limited && expiry.is_some_and(|expiry| expiry <= deadline);
                     let mut heartbeat = tokio::time::interval_at(
                         TokioInstant::now() + keepalive_every,
                         keepalive_every,
@@ -2798,14 +2869,35 @@ fn make_inbound_relay_stream_handler_with_context(
                                 }
                             },
                             _ = heartbeat.tick() => {
+                                // A waiter whose submitter was revoked, or
+                                // whose node paused, leaves the line now.
+                                if let Err(reason) = recheck_queued_inbound(
+                                    &context,
+                                    &job,
+                                    delivering_peer,
+                                    &model_id,
+                                    false,
+                                ) {
+                                    let _ = send_live_handler_frame_before(
+                                        &frames,
+                                        frame(sequence, JobRelayStreamFrameKind::Failed {
+                                            reason: bounded_reason(&reason),
+                                        }),
+                                        deadline,
+                                    )
+                                    .await;
+                                    return;
+                                }
                                 ticket.refresh();
                                 status = Some(ticket.status());
                             }
                             _ = tokio::time::sleep_until(wait_deadline) => {
-                                let reason = if wait_deadline >= deadline {
-                                    "remote job deadline reached while queued"
-                                } else {
+                                let reason = if queue_limited {
                                     QUEUE_WAIT_TIMEOUT_REASON
+                                } else if expiry_limited {
+                                    QUEUED_MANIFEST_EXPIRED_REASON
+                                } else {
+                                    QUEUED_DEADLINE_REASON
                                 };
                                 let _ = send_live_handler_frame_before(
                                     &frames,
@@ -2822,6 +2914,25 @@ fn make_inbound_relay_stream_handler_with_context(
                 }
             };
             if sequence > 0 {
+                // The job waited: everything that can change meanwhile is
+                // checked again before it reaches the worker. Returning
+                // drops the slot permit, which passes the slot on.
+                if let Err(reason) =
+                    recheck_queued_inbound(&context, &job, delivering_peer, &model_id, true)
+                {
+                    let _ = send_live_handler_frame_before(
+                        &frames,
+                        frame(
+                            sequence,
+                            JobRelayStreamFrameKind::Failed {
+                                reason: bounded_reason(&reason),
+                            },
+                        ),
+                        deadline,
+                    )
+                    .await;
+                    return;
+                }
                 // Tell the requester the wait is over before cold loading.
                 let Some(update) = progress_frame(sequence, queue::dispatched_progress()) else {
                     return;
@@ -3129,7 +3240,7 @@ fn make_inbound_relay_handler_with_context_and_timeout(
         Box::pin(async move {
             let deadline = TokioInstant::now() + job_timeout;
             let execution = timeout_at(deadline, async {
-                let (permit, job) =
+                let (permit, job, _model_id) =
                     prepare_inbound_relay(delivering_peer, bytes, None, &context, admit_batch_slot)
                         .await?;
                 let (handle, stream) = context

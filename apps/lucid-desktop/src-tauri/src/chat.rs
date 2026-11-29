@@ -20,6 +20,10 @@ const CHAT_CHUNK: &str = "lucid://chat-chunk";
 const CHAT_DONE: &str = "lucid://chat-done";
 const CHAT_ERROR: &str = "lucid://chat-error";
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Whole-reply bound. lucidd may queue a request for up to 120 s and allow a
+/// long-context prefill up to 180 s before the first token, so this leaves
+/// room for decode on top; it matches the daemon's 10-minute job budget.
+const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_ERROR_BYTES: usize = 4096;
 const INTERRUPTED: &str = "The reply was interrupted before it finished. Try again.";
 const INVALID_STREAM: &str = "The LUCID service returned an invalid chat stream.";
@@ -285,7 +289,7 @@ async fn stream_chat(
             },
         }))
         // Per-request override. Control API requests keep the shorter client timeout.
-        .timeout(Duration::from_secs(5 * 60));
+        .timeout(CHAT_REQUEST_TIMEOUT);
     if local_only {
         request = request.header("X-Lucid-Local-Only", "true");
     }

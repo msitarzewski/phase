@@ -28,8 +28,10 @@ fn http_manifest_is_short_lived_and_remote_valid() {
         .expires_at
         .expect("HTTP manifest has expiry")
         .signed_duration_since(manifest.created_at);
-    assert!(ttl > chrono::Duration::minutes(4));
-    assert!(ttl <= chrono::Duration::minutes(5));
+    assert!(ttl > chrono::Duration::minutes(9));
+    // `verify_for_remote_execution` above also bounds the TTL, so HTTP
+    // manifests stay relayable to peers.
+    assert!(ttl <= chrono::Duration::minutes(10));
 }
 
 #[test]
@@ -805,7 +807,7 @@ fn request_validators_refuse_ignored_controls_and_unbounded_inputs() {
     assert!(validate_generate_request(&generate).is_err());
 
     assert!(validate_embedding_input(&vec!["x".to_string(); MAX_EMBED_INPUTS + 1]).is_err());
-    assert!(validate_embedding_input(&["x".repeat(MAX_HTTP_INPUT_CHARS + 1)]).is_err());
+    assert!(validate_embedding_input(&["x".repeat(MAX_HTTP_INPUT_BYTES + 1)]).is_err());
 }
 
 #[test]
@@ -2516,39 +2518,50 @@ fn telemetry_tracks_queue_position_until_the_first_token() {
 
 #[test]
 fn local_http_accepts_long_contexts_up_to_one_and_a_half_mib() {
-    assert_eq!(MAX_HTTP_INPUT_CHARS, 1536 * 1024);
+    assert_eq!(MAX_HTTP_INPUT_BYTES, 1536 * 1024);
     assert_eq!(MAX_HTTP_BODY_BYTES, 4 * 1024 * 1024);
     let at_cap: ChatRequest = serde_json::from_value(serde_json::json!({
         "model": "m",
-        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_CHARS)}],
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_BYTES)}],
     }))
     .unwrap();
     assert_eq!(validate_chat_request(&at_cap), Ok(()));
     let over: ChatRequest = serde_json::from_value(serde_json::json!({
         "model": "m",
-        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_CHARS + 1)}],
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_BYTES + 1)}],
     }))
     .unwrap();
     assert_eq!(
         validate_chat_request(&over),
-        Err("chat input exceeds the 1572864-character limit")
+        Err("chat input exceeds the 1572864-byte limit")
     );
     let generate: GenerateRequest = serde_json::from_value(serde_json::json!({
-        "model": "m", "prompt": "x".repeat(MAX_HTTP_INPUT_CHARS + 1),
+        "model": "m", "prompt": "x".repeat(MAX_HTTP_INPUT_BYTES + 1),
     }))
     .unwrap();
     assert_eq!(
         validate_generate_request(&generate),
-        Err("generate input exceeds the 1572864-character limit")
+        Err("generate input exceeds the 1572864-byte limit")
+    );
+    // Measured in bytes: multi-byte text counts at its UTF-8 size, the same
+    // unit the tool validator and the relay bounds use.
+    let multibyte: ChatRequest = serde_json::from_value(serde_json::json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "é".repeat(MAX_HTTP_INPUT_BYTES / 2 + 1)}],
+    }))
+    .unwrap();
+    assert_eq!(
+        validate_chat_request(&multibyte),
+        Err("chat input exceeds the 1572864-byte limit")
     );
     let openai: openai::OpenAiChatRequest = serde_json::from_value(serde_json::json!({
         "model": "m",
-        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_CHARS + 1)}],
+        "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_BYTES + 1)}],
     }))
     .unwrap();
     assert_eq!(
         openai::job_from_request(openai).err().as_deref(),
-        Some("chat input exceeds the 1572864-character limit")
+        Some("chat input exceeds the 1572864-byte limit")
     );
 }
 
@@ -2616,4 +2629,76 @@ async fn long_input_for_a_network_peer_is_a_clean_400() {
     .await;
     assert_eq!(openai.status, StatusCode::BAD_REQUEST);
     assert_eq!(openai.json()["error"]["message"], REMOTE_INPUT_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn local_tool_requests_accept_long_contexts_beyond_the_relay_bound() {
+    let (app, _temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
+    // A coding-agent turn with tools well past the 256 KiB relay bound.
+    let history = "x".repeat(crate::router::tools::MAX_COMBINED_INPUT_BYTES * 2);
+    for (path, body) in [
+        (
+            "/api/chat",
+            serde_json::json!({
+                "model": TOOL_MODEL,
+                "stream": false,
+                "messages": [{"role": "user", "content": history}],
+                "tools": weather_tools_json(),
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": TOOL_MODEL,
+                "messages": [{"role": "user", "content": history}],
+                "tools": weather_tools_json(),
+            }),
+        ),
+    ] {
+        let response = post_json(&app, path, body).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{path}: {:?}",
+            response.json()
+        );
+    }
+    // The local bound still applies.
+    let too_long = post_json(
+        &app,
+        "/api/chat",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "stream": false,
+            "messages": [{"role": "user", "content": "x".repeat(MAX_HTTP_INPUT_BYTES)}],
+            "tools": weather_tools_json(),
+        }),
+    )
+    .await;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn long_tool_requests_bound_for_a_peer_are_a_clean_400() {
+    let foreign = NodeIdentity::generate();
+    let (app, _temp) = test_app_with(
+        |_| None,
+        "llama.cpp",
+        Some(&foreign),
+        |router| router.with_remote_access(None, true),
+    )
+    .await;
+    let response = post_json(
+        &app,
+        "/api/chat",
+        serde_json::json!({
+            "model": TOOL_MODEL,
+            "stream": false,
+            "messages": [{"role": "user", "content": "x".repeat(300 * 1024)}],
+            "tools": weather_tools_json(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert_eq!(response.json()["error"], REMOTE_INPUT_TOO_LARGE);
 }

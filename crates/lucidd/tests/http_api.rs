@@ -921,7 +921,7 @@ async fn echo_mode_binary_serves_advertised_http_and_browser_contract() {
             .post(daemon.url("/api/chat"))
             .json(&json!({
                 "model": "echo", "stream": false,
-                "messages": [{"role": "user", "content": "x".repeat(1024 * 1024 + 1)}]
+                "messages": [{"role": "user", "content": "x".repeat(4 * 1024 * 1024 + 1)}]
             }))
             .send()
             .await

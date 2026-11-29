@@ -218,11 +218,11 @@ pub(super) fn job_from_request(
         .into_iter()
         .map(wire_message)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut total_chars = 0usize;
+    let mut total_bytes = 0usize;
     for message in &messages {
-        total_chars = total_chars.saturating_add(message.content.chars().count());
-        if total_chars > MAX_HTTP_INPUT_CHARS {
-            return Err("chat input exceeds the 1572864-character limit".to_string());
+        total_bytes = total_bytes.saturating_add(message.content.len());
+        if total_bytes > MAX_HTTP_INPUT_BYTES {
+            return Err("chat input exceeds the 1572864-byte limit".to_string());
         }
     }
     let tool_request = chat_tool_request_from_wire(
@@ -250,7 +250,8 @@ pub(super) fn job_from_request(
         tools: tool_request.tools,
         tool_choice: tool_request.tool_choice,
     };
-    crate::router::tools::validate_tool_request(&job)?;
+    // Local bound; the router refuses a job this large for a peer.
+    crate::router::tools::validate_tool_request_within(&job, MAX_HTTP_INPUT_BYTES)?;
     Ok((request.model, job, include_usage))
 }
 

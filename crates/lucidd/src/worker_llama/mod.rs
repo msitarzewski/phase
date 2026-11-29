@@ -2303,7 +2303,12 @@ fn build_completion_request(inference: &InferenceJobSpec) -> Result<CompletionRe
 fn build_chat_completions_request(
     inference: &InferenceJobSpec,
 ) -> Result<CompletionRequest, String> {
-    crate::router::tools::validate_tool_request(inference)?;
+    // Local execution boundary: jobs from peers were already held to the
+    // 256 KiB relay bound when they were admitted.
+    crate::router::tools::validate_tool_request_within(
+        inference,
+        crate::router::tools::MAX_LOCAL_COMBINED_INPUT_BYTES,
+    )?;
     if let Some(key) = CHAT_COMPLETIONS_SERVER_OWNED
         .iter()
         .find(|key| inference.sampling.params.contains_key(**key))
@@ -2680,10 +2685,14 @@ fn run_inference<D: SseFrameDecoder>(
         let mut seq: u64 = 0;
         let mut completion_tokens: u64 = 0;
         let mut cancelled = false;
-        // Until the first `data:` frame the backend is prefilling the prompt;
-        // that wait is bounded by the first-token deadline, not the
-        // inter-token threshold.
-        let mut saw_data_frame = false;
+        // One absolute deadline bounds every wait. It starts as the prefill
+        // budget and moves to `now + idle_timeout` only when a decoded frame
+        // carries real generation progress (text, a tool-call delta, or the
+        // terminal frame). Raw bytes, SSE comments, partial frames and empty
+        // role-only/content-less frames never extend it, so a backend that
+        // trickles keepalive bytes cannot outlive the watchdog.
+        let mut progress_deadline = first_token_deadline;
+        let mut generating = false;
 
         'outer: loop {
             if producer.is_cancelled() {
@@ -2693,12 +2702,7 @@ fn run_inference<D: SseFrameDecoder>(
             // Bound the wait so a wedged llama-server doesn't keep us
             // here forever. The combination of `producer.is_cancelled()`
             // and this timeout is what makes hang detection cooperative.
-            let wait = if saw_data_frame {
-                idle_timeout
-            } else {
-                first_token_deadline.saturating_duration_since(tokio::time::Instant::now())
-            };
-            let next = timeout(wait, bytes.next()).await;
+            let next = tokio::time::timeout_at(progress_deadline, bytes.next()).await;
             let chunk = match next {
                 Ok(Some(Ok(c))) => c,
                 Ok(Some(Err(e))) => {
@@ -2739,7 +2743,7 @@ fn run_inference<D: SseFrameDecoder>(
                     // the next request cold-loads a fresh instance. This must
                     // happen BEFORE the terminal yield — consumers stop
                     // polling at `Final`, so code after it may never run.
-                    let reason = if saw_data_frame {
+                    let reason = if generating {
                         tracing::warn!(
                             port = model.port,
                             idle_timeout_ms = idle_timeout.as_millis() as u64,
@@ -2810,9 +2814,12 @@ fn run_inference<D: SseFrameDecoder>(
                         }
                     };
                     if let Some(json_part) = strip_sse_data_prefix(&frame) {
-                        saw_data_frame = true;
                         match decoder.decode(json_part) {
                             Ok(decoded) => {
+                                if decoded.progress {
+                                    generating = true;
+                                    progress_deadline = tokio::time::Instant::now() + idle_timeout;
+                                }
                                 if let Some(text) = decoded.text {
                                     let chunk = OutputChunk {
                                         kind: "token".to_string(),
@@ -3281,6 +3288,11 @@ struct DecodedFrame {
     text: Option<String>,
     /// The backend's terminal frame: stop reading the transport.
     terminal: bool,
+    /// The frame carried real generation progress: non-empty text, a
+    /// tool-call delta, or a stop/finish signal. Only progress moves the
+    /// hang watchdog's deadline; empty role-only or content-less frames
+    /// (which llama-server may send before prefill finishes) do not.
+    progress: bool,
 }
 
 /// A frame the decoder refused. Error text is fixed or numeric — never
@@ -3343,6 +3355,7 @@ impl SseFrameDecoder for NativeCompletionDecoder {
             }
         }
         Ok(DecodedFrame {
+            progress: !frame.content.is_empty() || frame.stop,
             text: (!frame.content.is_empty()).then_some(frame.content),
             terminal: frame.stop,
         })
@@ -3546,6 +3559,7 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
             return Ok(DecodedFrame {
                 text: None,
                 terminal: true,
+                progress: true,
             });
         }
         let chunk: ChatCompletionChunk = serde_json::from_slice(data).map_err(|_| {
@@ -3583,12 +3597,16 @@ impl SseFrameDecoder for ChatCompletionsDecoder {
         for call in delta.tool_calls.unwrap_or_default() {
             self.absorb_tool_call(call)?;
         }
+        // Tool-call deltas were accepted above, so they count as progress
+        // alongside text and the finish signal.
+        let progress = has_output || choice.finish_reason.is_some();
         if let Some(reason) = choice.finish_reason {
             self.finish_reason = Some(reason);
         }
         Ok(DecodedFrame {
             text: delta.content.filter(|text| !text.is_empty()),
             terminal: false,
+            progress,
         })
     }
 

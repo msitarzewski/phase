@@ -3497,6 +3497,25 @@ fn a_peer_queue_timeout_is_recorded_as_load_not_a_transport_fault() {
         live_failure_outcome("remote job deadline reached", 0),
         EvidenceOutcome::PreOutputTransportFailure
     );
+    // Policy decided after the wait (revocation, pause) is a refusal.
+    assert_eq!(
+        live_failure_outcome(
+            &format!("{POLICY_REFUSAL_PREFIX}operator paused (manual)"),
+            0
+        ),
+        EvidenceOutcome::PolicyRefusal
+    );
+    for reason in [
+        QUEUED_MANIFEST_EXPIRED_REASON,
+        QUEUED_DEADLINE_REASON,
+        queue::REMOTE_CLOSED_REASON,
+    ] {
+        assert_eq!(
+            live_failure_outcome(reason, 0),
+            EvidenceOutcome::CapacityRefusal,
+            "{reason}"
+        );
+    }
     // Once output flowed, a "busy" claim cannot excuse losing the stream.
     assert_eq!(
         live_failure_outcome(QUEUE_WAIT_TIMEOUT_REASON, 3),
@@ -3510,4 +3529,224 @@ fn a_peer_queue_timeout_is_recorded_as_load_not_a_transport_fault() {
         ),
         EvidenceOutcome::CapacityRefusal
     );
+}
+
+// --- Admission is re-checked after a queue wait --------------------------
+
+/// Drain a relay run to its last frame, which must be a pre-dispatch
+/// `Failed` whose reason satisfies `expected`.
+async fn expect_failed_before_dispatch(run: &mut LiveRelayRun, expected: impl Fn(&str) -> bool) {
+    let mut last = None;
+    while let Some(frame) = timeout(Duration::from_secs(60), run.frames.recv())
+        .await
+        .expect("relay frames in time")
+    {
+        if let Some(progress) = frame_progress(&frame) {
+            assert_ne!(
+                progress.kind,
+                queue::DISPATCHED_PROGRESS_KIND,
+                "the job must not be dispatched"
+            );
+        }
+        last = Some(frame);
+    }
+    match last.map(|frame| frame.kind) {
+        Some(JobRelayStreamFrameKind::Failed { reason }) => {
+            assert!(expected(&reason), "unexpected failure reason: {reason}")
+        }
+        other => panic!("expected a Failed frame, got {other:?}"),
+    }
+}
+
+/// One held job on the only slot plus one queued v2 job from `client`.
+async fn queued_behind_a_running_job(
+    worker: &HeldWorker,
+    policy: Arc<PolicyEngine>,
+    client: &NodeIdentity,
+    queued_manifest: &SignedManifest<JobSpec>,
+) -> (
+    InboundRelayHandlers,
+    Arc<SlotQueue>,
+    LiveRelayRun,
+    LiveRelayRun,
+) {
+    let queue = SlotQueue::with_policy(SlotQueueConfig::default(), policy.clone());
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        policy,
+        Arc::clone(&queue),
+    );
+    let running_manifest = inference_manifest(client, &loaded_test_model_cid(), Some(4));
+    let mut running = start_live_relay(
+        &handlers.stream,
+        peer_id_of(client),
+        &running_manifest,
+        30_000,
+    );
+    assert!(matches!(
+        next_frame(&mut running).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+    let mut queued = start_live_relay(
+        &handlers.stream,
+        peer_id_of(client),
+        queued_manifest,
+        30_000,
+    );
+    assert!(matches!(
+        next_frame(&mut queued).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+    assert!(frame_progress(&next_frame(&mut queued).await)
+        .and_then(|progress| queue::parse_queued_progress(&progress))
+        .is_some());
+    assert_eq!(queue.stats().queued, 1);
+    (handlers, queue, running, queued)
+}
+
+fn manifest_expiring_in(
+    client: &NodeIdentity,
+    expires_in: chrono::Duration,
+) -> SignedManifest<JobSpec> {
+    use phase_manifest::ManifestBuilder;
+    let JobSpec::Inference(spec) =
+        inference_manifest(client, &loaded_test_model_cid(), Some(4)).payload
+    else {
+        unreachable!("inference fixture");
+    };
+    ManifestBuilder::new(JobSpec::Inference(spec))
+        .expires_at(chrono::Utc::now() + expires_in)
+        .sign_with(client)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_submitter_revoked_while_queued_is_refused_before_dispatch() {
+    let worker = HeldWorker::new();
+    let client = NodeIdentity::generate();
+    let manifest = inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let (_handlers, queue, running, mut queued) =
+        queued_behind_a_running_job(&worker, policy.clone(), &client, &manifest).await;
+
+    policy
+        .update_config(|config| config.authorized_submitters.clear())
+        .unwrap();
+    // The running job keeps going; the slot it frees goes to the revoked
+    // waiter, which must stop before the worker sees it.
+    worker.release_one();
+    expect_failed_before_dispatch(&mut queued, |reason| {
+        reason.starts_with(POLICY_REFUSAL_PREFIX) && reason.contains("not authorized")
+    })
+    .await;
+    running.task.await.unwrap();
+    assert_eq!(
+        worker.calls(),
+        1,
+        "the revoked job never reached the worker"
+    );
+    assert_eq!(queue.stats().active_slots, 0);
+    assert_eq!(queue.stats().queued, 0);
+}
+
+#[tokio::test]
+async fn pausing_while_queued_prevents_dispatch() {
+    let worker = HeldWorker::new();
+    let client = NodeIdentity::generate();
+    let manifest = inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+    let policy = queue_test_policy();
+    let (_handlers, queue, running, mut queued) =
+        queued_behind_a_running_job(&worker, policy.clone(), &client, &manifest).await;
+
+    policy.set_manual_pause(true).await;
+    worker.release_one();
+    expect_failed_before_dispatch(&mut queued, |reason| {
+        reason == format!("{POLICY_REFUSAL_PREFIX}operator paused (manual)")
+    })
+    .await;
+    running.task.await.unwrap();
+    assert_eq!(worker.calls(), 1);
+    assert_eq!(queue.stats().active_slots, 0);
+}
+
+#[tokio::test]
+async fn a_manifest_that_expires_while_queued_is_aborted_cleanly() {
+    let worker = HeldWorker::new();
+    let client = NodeIdentity::generate();
+    let manifest = manifest_expiring_in(&client, chrono::Duration::milliseconds(1_500));
+    let (_handlers, queue, running, mut queued) =
+        queued_behind_a_running_job(&worker, queue_test_policy(), &client, &manifest).await;
+
+    // The wait ends at the manifest's expiry, long before the 120 s queue
+    // limit, and the job leaves the line without ever dispatching.
+    let started = std::time::Instant::now();
+    expect_failed_before_dispatch(&mut queued, |reason| {
+        reason == QUEUED_MANIFEST_EXPIRED_REASON
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(queue.stats().queued, 0);
+    assert_eq!(worker.calls(), 1);
+    worker.release_one();
+    running.task.await.unwrap();
+    assert_eq!(queue.stats().active_slots, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_remote_ceiling_stops_waiting_peers_without_blocking_local_work() {
+    let worker = HeldWorker::new();
+    let client = NodeIdentity::generate();
+    let policy = queue_test_policy();
+    let queue = SlotQueue::with_policy(SlotQueueConfig::default(), policy.clone());
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let handlers = make_inbound_relay_handlers_with_queue(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        policy.clone(),
+        Arc::clone(&queue),
+    );
+    let decision = router.route("qwen3-mini", false).await;
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    // A local chat holds the slot; a peer's job waits behind it.
+    let (_local_handle, mut local, _) = router.execute(&decision, manifest()).await.unwrap();
+    let mut waiting = start_live_relay(&handlers.stream, peer_id_of(&client), &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut waiting).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+
+    // The operator closes remote serving.
+    policy
+        .update_config(|config| config.max_concurrent_remote_jobs = 0)
+        .unwrap();
+    // New peer work is refused outright, before it can queue...
+    let mut refused = start_live_relay(&handlers.stream, peer_id_of(&client), &manifest(), 30_000);
+    assert!(matches!(
+        next_frame(&mut refused).await.kind,
+        JobRelayStreamFrameKind::Rejected { .. }
+    ));
+    // ...the waiting peer leaves at its next heartbeat without dispatching...
+    expect_failed_before_dispatch(&mut waiting, |reason| {
+        reason == format!("{POLICY_REFUSAL_PREFIX}concurrency limit reached")
+    })
+    .await;
+    // ...and local work keeps the node: the next local request runs as soon
+    // as the current one finishes, never behind a stuck peer.
+    worker.release_one();
+    let (result, _) = drain_to_final(&mut local).await;
+    assert_eq!(result.completion, Completion::Stop);
+    worker.release_one();
+    let (_handle, mut next_local, _) = router.execute(&decision, manifest()).await.unwrap();
+    let (result, _) = drain_to_final(&mut next_local).await;
+    assert_eq!(result.completion, Completion::Stop);
+    assert_eq!(worker.calls(), 2, "no peer job reached the worker");
+    assert_eq!(queue.stats().queued, 0);
 }

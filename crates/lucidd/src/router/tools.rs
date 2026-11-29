@@ -29,10 +29,15 @@ pub(crate) const MAX_TOOL_CALLS_PER_TURN: usize = 32;
 pub(crate) const MAX_TOOL_CALL_ID_BYTES: usize = 128;
 pub(crate) const MAX_TOOL_CALL_ARGS_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_TOTAL_TOOL_CALL_ARGS_BYTES: usize = 128 * 1024;
-/// Combined tool-request input: message content + tool declarations +
-/// history tool calls + ids + names. Same 256 KiB envelope as the text-only
-/// `MAX_HTTP_INPUT_CHARS` / `MAX_PROMPT_CHARS` limits, counted in bytes.
+/// Combined tool-request input (message content + tool declarations +
+/// history tool calls + ids + names) for jobs that cross a peer relay. Same
+/// 256 KiB envelope as the relay's `MAX_PROMPT_CHARS`, counted in bytes.
 pub(crate) const MAX_COMBINED_INPUT_BYTES: usize = 256 * 1024;
+/// The same combined bound for this node's own HTTP callers running on its
+/// local (or trusted-circle sharded) worker: 1.5 MiB, matching the local
+/// HTTP input cap, so coding agents with 128K–256K contexts and tools fit.
+/// A job this large that routes to a peer is refused before the relay.
+pub(crate) const MAX_LOCAL_COMBINED_INPUT_BYTES: usize = 1536 * 1024;
 
 const TOOL_TYPE_FUNCTION: &str = "function";
 
@@ -56,12 +61,23 @@ pub(crate) fn is_tool_backend_refusal(reason: &str) -> bool {
     reason.starts_with(TOOL_BACKEND_REFUSAL_PREFIX)
 }
 
-/// Validate a tool-calling request. Returns the combined input size in bytes.
+/// Validate a tool-calling request against the relay bound
+/// ([`MAX_COMBINED_INPUT_BYTES`]). Returns the combined input size in bytes.
 ///
 /// Requests for which [`InferenceJobSpec::uses_tools`] is false are not
 /// inspected (and report `0`): the existing text-only limits govern them
 /// unchanged.
 pub(crate) fn validate_tool_request(spec: &InferenceJobSpec) -> Result<usize, String> {
+    validate_tool_request_within(spec, MAX_COMBINED_INPUT_BYTES)
+}
+
+/// [`validate_tool_request`] with the caller's combined byte bound: the
+/// relay bound for peer jobs, [`MAX_LOCAL_COMBINED_INPUT_BYTES`] for local
+/// HTTP callers and the local worker.
+pub(crate) fn validate_tool_request_within(
+    spec: &InferenceJobSpec,
+    max_combined_bytes: usize,
+) -> Result<usize, String> {
     if !spec.uses_tools() {
         return Ok(0);
     }
@@ -72,32 +88,33 @@ pub(crate) fn validate_tool_request(spec: &InferenceJobSpec) -> Result<usize, St
         return Err("tool calling requires at least one chat message".to_string());
     }
 
-    let mut combined = validate_tool_definitions(&spec.tools)?;
+    let add = |total: usize, bytes: usize| add_combined(total, bytes, max_combined_bytes);
+    let mut combined = add(0, validate_tool_definitions(&spec.tools)?)?;
     validate_tool_choice(spec.tool_choice.as_ref(), &spec.tools)?;
     if spec.parallel_tool_calls.is_some() && spec.tools.is_empty() {
         return Err("parallel_tool_calls needs at least one declared tool".to_string());
     }
 
     for message in &spec.messages {
-        combined = add_bytes(combined, message.content.len())?;
+        combined = add(combined, message.content.len())?;
         if !message.tool_calls.is_empty() {
             if message.role != ChatRole::Assistant {
                 return Err("only assistant messages may carry tool_calls".to_string());
             }
-            combined = add_bytes(combined, validate_message_tool_calls(&message.tool_calls)?)?;
+            combined = add(combined, validate_message_tool_calls(&message.tool_calls)?)?;
         }
         if let Some(id) = &message.tool_call_id {
             if message.role != ChatRole::Tool {
                 return Err("only tool messages may carry tool_call_id".to_string());
             }
             validate_tool_call_id(id)?;
-            combined = add_bytes(combined, id.len())?;
+            combined = add(combined, id.len())?;
         }
         if let Some(name) = &message.name {
             validate_tool_name(name).map_err(|_| {
                 format!("message name must match [A-Za-z0-9_.-]{{1,{MAX_TOOL_NAME_BYTES}}}")
             })?;
-            combined = add_bytes(combined, name.len())?;
+            combined = add(combined, name.len())?;
         }
     }
     Ok(combined)
@@ -412,12 +429,17 @@ fn validate_message_tool_calls(calls: &[ToolCall]) -> Result<usize, String> {
 }
 
 fn add_bytes(total: usize, bytes: usize) -> Result<usize, String> {
-    let total = total
+    total
         .checked_add(bytes)
-        .ok_or_else(|| "tool request size overflowed".to_string())?;
-    if total > MAX_COMBINED_INPUT_BYTES {
+        .ok_or_else(|| "tool request size overflowed".to_string())
+}
+
+/// Add to the combined request size, enforcing the caller's bound.
+fn add_combined(total: usize, bytes: usize, max_combined_bytes: usize) -> Result<usize, String> {
+    let total = add_bytes(total, bytes)?;
+    if total > max_combined_bytes {
         return Err(format!(
-            "tool request input exceeds {MAX_COMBINED_INPUT_BYTES} bytes"
+            "tool request input exceeds {max_combined_bytes} bytes"
         ));
     }
     Ok(total)
@@ -824,6 +846,27 @@ mod tests {
         assert!(validate_tool_request(&request).is_err());
         request.messages[0].content = "x".repeat(MAX_COMBINED_INPUT_BYTES - 1024);
         assert!(validate_tool_request(&request).is_ok());
+    }
+
+    #[test]
+    fn local_callers_get_the_long_context_bound_and_relays_keep_256_kib() {
+        let mut request = spec(vec![tool("a")]);
+        // A 128K–256K-token coding-agent turn with tools: too big for a
+        // relay, fine for the local worker.
+        request.messages[0].content = "x".repeat(MAX_COMBINED_INPUT_BYTES * 4);
+        assert!(validate_tool_request(&request).is_err());
+        assert!(validate_tool_request_within(&request, MAX_LOCAL_COMBINED_INPUT_BYTES).is_ok());
+        request.messages[0].content = "x".repeat(MAX_LOCAL_COMBINED_INPUT_BYTES);
+        assert_eq!(
+            validate_tool_request_within(&request, MAX_LOCAL_COMBINED_INPUT_BYTES),
+            Err(format!(
+                "tool request input exceeds {MAX_LOCAL_COMBINED_INPUT_BYTES} bytes"
+            ))
+        );
+        // Bytes, not characters: multi-byte text counts at its encoded size.
+        request.messages[0].content = "é".repeat(MAX_COMBINED_INPUT_BYTES / 2);
+        assert!(validate_tool_request(&request).is_err());
+        assert!(validate_tool_request_within(&request, MAX_LOCAL_COMBINED_INPUT_BYTES).is_ok());
     }
 
     #[test]
