@@ -1531,6 +1531,10 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "onboarding_completed": node_cfg.onboarding_completed,
             "providing_enabled": node_cfg.providing_enabled,
             "cluster_enabled": node_cfg.cluster_enabled,
+            "device_name": node_cfg.device_name,
+            "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
+            "disk_budget_bytes": node_cfg.disk_budget_bytes,
+            "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
             "paused_reason": paused_reason,
             "policy": {
@@ -1691,8 +1695,13 @@ async fn handle_control_telemetry(
                 .get(&row.peer_id)
                 .cloned()
                 .unwrap_or_else(|| "offline".to_string());
+            let label = node_cfg
+                .peer_labels
+                .get(&row.peer_id.to_string())
+                .cloned()
+                .unwrap_or_else(|| format!("Helper {}", idx + 1));
             let mut helper = serde_json::json!({
-                "label": format!("Helper {}", idx + 1),
+                "label": label,
                 "slice_pct": helper_pcts.get(idx).copied().flatten(),
                 "path": path,
                 "active_tunnels": row.active_tunnels,
@@ -2234,6 +2243,18 @@ struct SettingsUpdateRequest {
     /// Replaces every per-model slice-count override (`model CID → N`).
     #[serde(default)]
     cluster_slice_overrides: Option<std::collections::BTreeMap<String, u32>>,
+    /// Explicit user consent to share local compute with authorized peers.
+    #[serde(default)]
+    providing_enabled: Option<bool>,
+    /// Friendly human-readable name for this device (`null` or empty resets to OS name).
+    #[serde(default, deserialize_with = "present_or_null")]
+    device_name: Option<Option<String>>,
+    /// Operator-chosen local disk budget (bytes) for storing AI models.
+    #[serde(default, deserialize_with = "present_or_null")]
+    disk_budget_bytes: Option<Option<u64>>,
+    /// Friendly device names for paired peers (`PeerId → label`; empty label removes).
+    #[serde(default)]
+    peer_labels: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// `Some(None)` for an explicit `null`, `Some(Some(v))` for a value; a
@@ -2309,6 +2330,30 @@ async fn handle_control_settings(
                 .map(|(cid, slices)| (cid.trim().to_ascii_lowercase(), slices))
                 .collect();
         }
+        if let Some(providing) = req.providing_enabled {
+            cfg.providing_enabled = providing;
+        }
+        if let Some(name_opt) = req.device_name.clone() {
+            cfg.device_name = name_opt
+                .as_deref()
+                .and_then(crate::node_config::sanitize_device_name);
+        }
+        if let Some(disk_budget) = req.disk_budget_bytes {
+            cfg.disk_budget_bytes = disk_budget;
+        }
+        if let Some(labels) = req.peer_labels.clone() {
+            for (peer_id, raw_label) in labels {
+                let peer_key = peer_id.trim().to_string();
+                if peer_key.is_empty() {
+                    continue;
+                }
+                if let Some(clean) = crate::node_config::sanitize_device_name(&raw_label) {
+                    cfg.peer_labels.insert(peer_key, clean);
+                } else {
+                    cfg.peer_labels.remove(&peer_key);
+                }
+            }
+        }
         Ok(())
     }) {
         Ok(cfg) => cfg,
@@ -2352,11 +2397,15 @@ async fn handle_control_settings(
         StatusCode::OK,
         serde_json::json!({
             "onboarding_completed": node_cfg.onboarding_completed,
+            "providing_enabled": node_cfg.providing_enabled,
             "serve_model_content": node_cfg.serve_model_content,
             "cluster_enabled": node_cfg.cluster_enabled,
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
             "cluster_tensor_split": node_cfg.cluster_tensor_split,
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
+            "disk_budget_bytes": node_cfg.disk_budget_bytes,
+            "device_name": node_cfg.device_name,
+            "peer_labels": node_cfg.peer_labels,
             "cluster_auto_split": matches!(
                 node_cfg.cluster_split_mode(),
                 crate::node_config::ClusterSplitMode::Auto
@@ -2455,6 +2504,24 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
         .hardware
         .gpu_vram_bytes
         .unwrap_or(probe.hardware.recommended_max_model_bytes);
+    let local_device_name = node_cfg
+        .device_name
+        .clone()
+        .unwrap_or_else(|| probe.hardware.device_name.clone());
+    let mut quorum_views = state
+        .router
+        .cluster_quorum()
+        .map(|quorum| quorum.snapshot())
+        .unwrap_or_default();
+    for view in &mut quorum_views {
+        for (idx, helper) in view.helpers.iter_mut().enumerate() {
+            if let Some(peer_id) = node_cfg.cluster_rpc_peers.get(idx) {
+                if let Some(custom) = node_cfg.peer_labels.get(peer_id) {
+                    helper.label = custom.clone();
+                }
+            }
+        }
+    }
 
     control_response(
         StatusCode::OK,
@@ -2463,16 +2530,14 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
             "cluster_tensor_split": node_cfg.cluster_tensor_split,
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
+            "disk_budget_bytes": node_cfg.disk_budget_bytes,
+            "peer_labels": node_cfg.peer_labels,
             "cluster_auto_split": matches!(
                 node_cfg.cluster_split_mode(),
                 crate::node_config::ClusterSplitMode::Auto
             ),
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
-            "quorum": state
-                .router
-                .cluster_quorum()
-                .map(|quorum| quorum.snapshot())
-                .unwrap_or_default(),
+            "quorum": quorum_views,
             "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
             "shard_stage_bridge_configured": state.shard_stage_bridge_port.is_some(),
             "trust_tier": "trusted-circle",
@@ -2481,6 +2546,7 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
             "local_node": {
                 "peer_id": state.discovery.local_peer_id().to_string(),
                 "verifying_key_hex": hex::encode(state.client_identity.peer_id_bytes()),
+                "device_name": local_device_name,
                 "available_memory_bytes": local_memory,
                 "backend": probe.hardware.gpu_backend,
                 "summary": probe.hardware.summary,

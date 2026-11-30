@@ -21,6 +21,7 @@
     statusPillText,
   } from "./lib/format";
   import ChatPanel from "./lib/ChatPanel.svelte";
+  import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
   let overview = $state<OverviewPayload | null>(null);
   let loading = $state(true);
@@ -51,6 +52,8 @@
   const MAX_HELPER_BUDGET_GB = 1024;
 
   let clusterSelectedPeers = $state<Record<string, boolean>>({});
+  let peerLabelsDraft = $state<Record<string, string>>({});
+  let showAdjustOnboarding = $state(false);
   let clusterSplitDraft = $state("");
   let clusterAutoSplit = $state(true);
   let clusterHelperBudgetPreset = $state<string>("auto");
@@ -86,7 +89,6 @@
 
   // Permission-first modal before enabling providing or installing runtime
   let pendingProvideModel = $state<ModelEntry | null>(null);
-  let onboardingSelected = $state<Record<string, boolean>>({});
   let chatUrlDraft = $state("http://localhost:3000");
   let pendingContextSize = $state<number | null>(null);
   let contextSizeError = $state<string | null>(null);
@@ -99,6 +101,7 @@
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlistenDeepLink: (() => void) | null = null;
+  let unlistenPopoverAction: (() => void) | null = null;
 
   function showToast(msg: string) {
     toast = msg;
@@ -179,11 +182,23 @@
         showJoinModal = true;
       }
     });
+
+    unlistenPopoverAction = await listen<string>("lucid-popover-action", (event) => {
+      const action = event.payload;
+      if (action === "chat") {
+        showChatModal = true;
+      } else if (action === "pair") {
+        showJoinModal = true;
+      } else if (action === "onboarding") {
+        showAdjustOnboarding = true;
+      }
+    });
   });
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
     if (unlistenDeepLink) unlistenDeepLink();
+    if (unlistenPopoverAction) unlistenPopoverAction();
   });
 
   let filteredModels = $derived.by(() => {
@@ -292,47 +307,30 @@
     }
   }
 
-  async function completeOnboarding(shareSelected: boolean) {
+  async function handleCompleteOnboarding(args: {
+    sharing_enabled: boolean;
+    memory_budget_bytes: number | null;
+    disk_budget_bytes: number | null;
+    device_name: string | null;
+    open_pairing?: boolean;
+  }) {
     try {
       busy = true;
       errorBanner = null;
-      const chosen = Object.entries(onboardingSelected)
-        .filter(([, v]) => v)
-        .map(([k]) => k);
-
-      if (shareSelected && chosen.length > 0) {
-        if (overview?.probe && overview.probe.runtime.status !== "ready") {
-          runtimeBusy = true;
-          const action =
-            overview.probe.runtime.status === "detected_unpinned"
-              ? "pin_detected"
-              : "download_pinned";
-          await lucidApi.setupRuntime(action, true);
-          runtimeBusy = false;
-        }
-        let needsRestart = false;
-        for (const name of chosen) {
-          const disc = overview?.probe?.discovered_models.find((m) => m.name === name);
-          const res = await lucidApi.setProvidePermission(
-            name,
-            true,
-            true,
-            true,
-            disc?.path ?? null
-          );
-          if (res.restart_required) needsRestart = true;
-        }
-        if (needsRestart) {
-          overview = await lucidApi.restartDaemon();
-        }
-      } else {
-        await lucidApi.updateSettings({ onboarding_completed: true });
+      overview = await lucidApi.completeOnboarding({
+        sharing_enabled: args.sharing_enabled,
+        memory_budget_bytes: args.memory_budget_bytes,
+        disk_budget_bytes: args.disk_budget_bytes,
+        device_name: args.device_name,
+      });
+      showAdjustOnboarding = false;
+      if (args.open_pairing) {
+        showJoinModal = true;
       }
-      await refresh();
       showToast(
-        shareSelected && chosen.length > 0
-          ? `Sharing ${chosen.length} model${chosen.length === 1 ? "" : "s"}`
-          : "LUCID is ready in private consume-only mode"
+        args.sharing_enabled
+          ? "LUCID is ready — running quietly in your menubar"
+          : "LUCID is ready in Client Mode"
       );
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
@@ -534,6 +532,10 @@
           selected[id] = true;
         }
         clusterSelectedPeers = selected;
+        peerLabelsDraft = {
+          ...(overview?.status.peer_labels ?? {}),
+          ...(response.status.peer_labels ?? {}),
+        };
         clusterSplitDraft = response.status.cluster_tensor_split ?? "";
         const budgetBytes = [
           response.status.cluster_helper_budget_bytes,
@@ -686,6 +688,7 @@
         cluster_enabled: peers.length > 0 ? true : (clusterStatus?.cluster_enabled ?? false),
         cluster_rpc_peers: peers,
         cluster_tensor_split: split,
+        peer_labels: peerLabelsDraft,
       });
       await refresh();
       if (showClusterModal) await loadClusterStatus();
@@ -1006,82 +1009,16 @@
   </div>
 </div>
 
-<!-- Permission-First Onboarding Modal (brand-new machine) -->
-{#if showOnboarding && overview?.probe}
-  <div class="backdrop">
-    <div class="modal wide">
-      <h2>Welcome to LUCID</h2>
-      <p class="subtitle">
-        We ran a quick, read-only check of this machine. Nothing is shared until you explicitly grant permission.
-      </p>
-
-      <div class="card compact">
-        <div><strong>Hardware:</strong> {overview.probe.hardware.summary}</div>
-        <div>
-          <strong>Existing inference:</strong>
-          {#if overview.probe.existing_inference.ollama_running}
-            Ollama running (v{overview.probe.existing_inference.ollama_version})
-          {:else if overview.probe.existing_inference.ollama_store_found}
-            Ollama local models detected
-          {:else if overview.probe.existing_inference.lmstudio_store_found}
-            LM Studio models detected
-          {:else}
-            None detected
-          {/if}
-        </div>
-        <div>
-          <strong>Inference engine:</strong>
-          {#if overview.probe.runtime.status === "ready"}
-            Verified llama-server ready
-          {:else if overview.probe.runtime.status === "detected_unpinned"}
-            Existing llama-server found (will pin SHA-256 on permission)
-          {:else}
-            Pinned llama-server will download on first share ({formatBytes(overview.probe.runtime.downloadable_size_bytes ?? 0)})
-          {/if}
-        </div>
-      </div>
-
-      {#if overview.probe.discovered_models.length > 0}
-        <div class="section-title">Choose any models you give permission to provide (optional):</div>
-        <div class="check-list">
-          {#each overview.probe.discovered_models as m (m.path)}
-            <label class="check-row">
-              <input
-                type="checkbox"
-                checked={Boolean(onboardingSelected[m.name])}
-                onchange={(e) => {
-                  onboardingSelected[m.name] = (e.currentTarget as HTMLInputElement).checked;
-                }}
-              />
-              <span class="check-name">{m.name}</span>
-              <span class="check-meta">
-                {formatBytes(m.size_bytes)} · {m.fits_hardware ? "Fits well" : "Tight fit"}
-              </span>
-            </label>
-          {/each}
-        </div>
-      {:else}
-        <p class="row-help">
-          No local `.gguf` models were found yet. You can start privately right now and join a network or add a model folder any time.
-        </p>
-      {/if}
-
-      <div class="modal-actions">
-        <button onclick={() => completeOnboarding(false)} disabled={busy}>
-          Start Privately (Don't Share)
-        </button>
-        {#if overview.probe.discovered_models.length > 0}
-          <button
-            class="primary"
-            onclick={() => completeOnboarding(true)}
-            disabled={busy || !Object.values(onboardingSelected).some(Boolean)}
-          >
-            {runtimeBusy ? "Verifying engine…" : "Grant Permission & Share Selected"}
-          </button>
-        {/if}
-      </div>
-    </div>
-  </div>
+<!-- Consumer-First 2-Question Onboarding / Memory & Disk Comfort Sheet -->
+{#if (showOnboarding || showAdjustOnboarding) && overview?.probe}
+  <OnboardingSheet
+    hardware={overview.probe.hardware}
+    status={overview.status}
+    {busy}
+    adjustMode={showAdjustOnboarding && overview.status.onboarding_completed}
+    onComplete={handleCompleteOnboarding}
+    onCancel={() => (showAdjustOnboarding = false)}
+  />
 {/if}
 
 <!-- Permission Confirmation Before Providing a Model -->
@@ -1451,7 +1388,7 @@
             <ul class="peer-list connection-list">
               {#each clusterHelperCandidates as peer (peer.peer_id)}
                 <li class="peer-row">
-                  <label class="toggle-row" style="gap: 8px; cursor: pointer;">
+                  <label class="toggle-row" style="gap: 8px; cursor: pointer; flex: 1;">
                     <input
                       type="checkbox"
                       checked={Boolean(clusterSelectedPeers[peer.peer_id])}
@@ -1463,7 +1400,20 @@
                       }}
                       disabled={busy}
                     />
-                    <span class="mono">{shortPeerId(peer.peer_id)}</span>
+                    <input
+                      type="text"
+                      class="device-label-input"
+                      placeholder={`Name device (${shortPeerId(peer.peer_id)})`}
+                      value={peerLabelsDraft[peer.peer_id] ?? ""}
+                      oninput={(e) => {
+                        peerLabelsDraft = {
+                          ...peerLabelsDraft,
+                          [peer.peer_id]: e.currentTarget.value,
+                        };
+                      }}
+                      disabled={busy}
+                      aria-label="Friendly device name"
+                    />
                   </label>
                   <span class="peer-badges">
                     <span class="chip sharing">Circle authorized</span>
@@ -1591,6 +1541,25 @@
               )}
           >
             {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
+          </button>
+        </div>
+      </div>
+
+      <div class="card compact">
+        <div class="toggle-row">
+          <div>
+            <div class="row-label">Memory &amp; Disk Comfort Limits</div>
+            <div class="row-help">
+              Adjust how much memory and disk space LUCID is allowed to use on this device.
+            </div>
+          </div>
+          <button
+            onclick={() => {
+              showSettingsModal = false;
+              showAdjustOnboarding = true;
+            }}
+          >
+            Adjust Sliders…
           </button>
         </div>
       </div>
@@ -2171,34 +2140,6 @@
     font-weight: 600;
   }
 
-  .check-list {
-    max-height: 210px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .check-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    border: 1px solid var(--border);
-    cursor: pointer;
-  }
-
-  .check-name {
-    font-weight: 500;
-    flex: 1;
-  }
-
-  .check-meta {
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
   .invite-box {
     background: var(--bg-subtle);
     padding: 10px 12px;
@@ -2399,5 +2340,16 @@
   .inline-field {
     display: flex;
     gap: 8px;
+  }
+  .device-label-input {
+    flex: 1;
+    min-width: 150px;
+    max-width: 240px;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.06);
+    color: inherit;
+    font-size: 12.5px;
   }
 </style>

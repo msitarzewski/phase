@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "popover",
+  "description": "Least-privilege capability for the LUCID menubar popover window: hide on Escape/action and invoke popover commands only (no dialog, no URL opener).",
+  "windows": ["popover"],
+  "permissions": [
+    "core:window:allow-hide",
+    "core:event:default"
+  ]
+}

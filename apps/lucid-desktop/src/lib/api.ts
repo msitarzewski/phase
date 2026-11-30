@@ -23,7 +23,11 @@ export interface DaemonStatus {
   chat_app_url: string;
   llama_ctx_size: number;
   llama_kv_cache_q8?: boolean;
+  cluster_enabled?: boolean;
   cluster_helper_budget_bytes?: number | null;
+  disk_budget_bytes?: number | null;
+  device_name?: string | null;
+  peer_labels?: Record<string, string>;
   cluster_auto_split?: boolean;
   onboarding_completed: boolean;
   providing_enabled: boolean;
@@ -44,6 +48,14 @@ export interface HardwareCapability {
   gpu_vram_bytes: number | null;
   recommended_max_model_bytes: number;
   summary: string;
+  device_name?: string;
+  free_disk_bytes?: number;
+  can_contribute?: boolean;
+  contribute_reason?: string | null;
+  recommended_memory_budget_bytes?: number;
+  max_memory_budget_bytes?: number;
+  recommended_disk_budget_bytes?: number;
+  max_disk_budget_bytes?: number;
 }
 
 export interface ExistingInferenceStatus {
@@ -126,8 +138,10 @@ export interface InviteResponse {
 }
 
 export interface ClusterNodeInfo {
+  device_name?: string | null;
   available_memory_bytes?: number | null;
   backend?: string | null;
+  summary?: string | null;
 }
 
 export interface ClusterQuorumHelper {
@@ -135,6 +149,7 @@ export interface ClusterQuorumHelper {
   slices: number;
   backend: string | null;
   status: "online" | "stale" | "refused" | "update_required" | string;
+  usable_bytes?: number;
 }
 
 export interface ClusterQuorumModel {
@@ -155,12 +170,21 @@ export interface ClusterStatus {
   cluster_rpc_peers?: string[] | null;
   cluster_tensor_split?: string | null;
   cluster_helper_budget_bytes?: number | null;
+  disk_budget_bytes?: number | null;
+  peer_labels?: Record<string, string>;
   cluster_auto_split?: boolean;
   quorum?: ClusterQuorumModel[];
   active_rpc_offload?: boolean | null;
   trust_label?: string | null;
   local_node?: ClusterNodeInfo | null;
   connected_peers?: PeerEntry[] | null;
+}
+
+export interface PopoverStatePayload {
+  status: DaemonStatus;
+  probe: SystemProbe | null;
+  cluster: ClusterStatus | null;
+  launch_at_login: boolean;
 }
 
 export type TrustLabel =
@@ -298,6 +322,7 @@ export const lucidApi = {
   removeModelFolder: (path: string) => invoke<OverviewPayload>("remove_model_folder", { path }),
   updateSettings: (settings: {
     onboarding_completed?: boolean;
+    providing_enabled?: boolean;
     manual_pause?: boolean;
     auto_pause_on_battery?: boolean;
     thermal_limit_c?: number | null;
@@ -305,11 +330,27 @@ export const lucidApi = {
     cluster_rpc_peers?: string[];
     cluster_tensor_split?: string | null;
     cluster_helper_budget_bytes?: number | null;
+    disk_budget_bytes?: number | null;
+    device_name?: string | null;
+    peer_labels?: Record<string, string>;
     cluster_auto_split?: boolean;
     chat_app_url?: string;
     llama_ctx_size?: number;
     llama_kv_cache_q8?: boolean;
   }) => invoke<DaemonStatus>("update_settings", { settings }),
+  getPopoverState: () => invoke<PopoverStatePayload>("get_popover_state"),
+  toggleSharing: (enabled: boolean) => invoke<DaemonStatus>("toggle_sharing", { enabled }),
+  completeOnboarding: (args: {
+    sharing_enabled: boolean;
+    memory_budget_bytes: number | null;
+    disk_budget_bytes: number | null;
+    device_name: string | null;
+  }) => invoke<OverviewPayload>("complete_onboarding", { args }),
+  popoverAction: (
+    action: "open_main" | "open_chat" | "open_monitor" | "open_pair" | "open_onboarding" | "quit"
+  ) => invoke<void>("popover_action", { action }),
+  getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
+  setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
   createInvite: (ttlSeconds = 1800) => invoke<InviteResponse>("create_invite", { ttlSeconds }),
   joinInvite: (invitation: string) => invoke<EnrollmentStatus>("join_invite", { invitation }),
   openChat: (modelId: string) => invoke<void>("open_chat", { modelId }),

@@ -40,6 +40,28 @@ pub const MAX_CLUSTER_SLICES: u32 = 16;
 pub const MAX_CLUSTER_HELPER_BUDGET_BYTES: u64 = 1 << 40;
 /// Smallest helper budget worth offering: one slice plus reserves.
 pub const MIN_CLUSTER_HELPER_BUDGET_BYTES: u64 = 1 << 30;
+/// Upper bound on an operator's local model disk budget (16 TiB).
+pub const MAX_DISK_BUDGET_BYTES: u64 = 16 * (1 << 40);
+/// Maximum length (in characters) of a friendly device name or peer label.
+pub const MAX_DEVICE_NAME_LEN: usize = 64;
+/// Maximum number of saved peer device labels in `node.toml`.
+pub const MAX_PEER_LABELS: usize = 64;
+
+/// Sanitize a human-friendly device name: collapse whitespace, reject control
+/// characters, and trim to `MAX_DEVICE_NAME_LEN`. Returns `None` if empty.
+pub fn sanitize_device_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned.chars().take(MAX_DEVICE_NAME_LEN).collect())
+}
 
 fn default_true() -> bool {
     true
@@ -122,6 +144,18 @@ pub struct NodeConfig {
     /// Optional custom relay/bootstrap multiaddrs (empty = use default
     /// `bootstrap.phasebased.net` DNS TXT discovery).
     pub bootstrap_peers: Vec<String>,
+    /// Friendly human-readable name for this device (e.g. `"M1 MacBook Pro"`).
+    /// When `None`, the hardware probe derives a default from the OS computer name.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Operator-chosen local disk budget (bytes) for storing AI models.
+    /// `None` means unset; `Some(0)` means zero local model storage (client/helper-only).
+    #[serde(default)]
+    pub disk_budget_bytes: Option<u64>,
+    /// Friendly human-readable names assigned to paired peers (`PeerId → label`)
+    /// so the UI displays `"M1 MacBook Pro"` instead of `"Helper 1"`.
+    #[serde(default)]
+    pub peer_labels: BTreeMap<String, String>,
 }
 
 impl Default for NodeConfig {
@@ -144,6 +178,9 @@ impl Default for NodeConfig {
             cluster_slice_overrides: BTreeMap::new(),
             cluster_auto_split: true,
             bootstrap_peers: Vec::new(),
+            device_name: None,
+            disk_budget_bytes: None,
+            peer_labels: BTreeMap::new(),
         }
     }
 }
@@ -399,6 +436,33 @@ fn validate_node_config(cfg: &NodeConfig) -> Result<()> {
             );
         }
     }
+    if let Some(name) = &cfg.device_name {
+        if name.trim().is_empty()
+            || name.chars().count() > MAX_DEVICE_NAME_LEN
+            || name.chars().any(char::is_control)
+        {
+            bail!("device_name must be 1..={MAX_DEVICE_NAME_LEN} printable characters");
+        }
+    }
+    if let Some(disk_budget) = cfg.disk_budget_bytes {
+        if disk_budget > MAX_DISK_BUDGET_BYTES {
+            bail!("disk_budget_bytes must be at most {MAX_DISK_BUDGET_BYTES}");
+        }
+    }
+    if cfg.peer_labels.len() > MAX_PEER_LABELS {
+        bail!("at most {MAX_PEER_LABELS} peer_labels may be configured");
+    }
+    for (peer_id, label) in &cfg.peer_labels {
+        if peer_id.trim().is_empty() || peer_id.len() > 128 {
+            bail!("peer_labels keys must be non-empty PeerIds");
+        }
+        if label.trim().is_empty()
+            || label.chars().count() > MAX_DEVICE_NAME_LEN
+            || label.chars().any(char::is_control)
+        {
+            bail!("peer_labels values must be 1..={MAX_DEVICE_NAME_LEN} printable characters");
+        }
+    }
     Ok(())
 }
 
@@ -593,5 +657,50 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let valid = validate_model_dir(dir.path()).unwrap();
         assert_eq!(valid, dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn device_name_disk_budget_and_peer_labels_roundtrip_and_validate() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+
+        store
+            .update(|cfg| {
+                cfg.device_name = sanitize_device_name("  M1   MacBook Pro \n");
+                cfg.disk_budget_bytes = Some(100 * (1 << 30));
+                cfg.peer_labels.insert(
+                    "12D3KooWExamplePeer".to_string(),
+                    "Ubuntu Desktop".to_string(),
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let reloaded = NodeConfigStore::load_or_default(Some(path))
+            .unwrap()
+            .snapshot();
+        assert_eq!(reloaded.device_name.as_deref(), Some("M1 MacBook Pro"));
+        assert_eq!(reloaded.disk_budget_bytes, Some(100 * (1 << 30)));
+        assert_eq!(
+            reloaded
+                .peer_labels
+                .get("12D3KooWExamplePeer")
+                .map(String::as_str),
+            Some("Ubuntu Desktop")
+        );
+
+        assert!(store
+            .update(|cfg| {
+                cfg.device_name = Some("bad\x07name".to_string());
+                Ok(())
+            })
+            .is_err());
+        assert!(store
+            .update(|cfg| {
+                cfg.disk_budget_bytes = Some(MAX_DISK_BUDGET_BYTES + 1);
+                Ok(())
+            })
+            .is_err());
     }
 }

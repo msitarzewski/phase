@@ -29,8 +29,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::process::{Child, Command};
@@ -468,6 +471,8 @@ struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     onboarding_completed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    providing_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     manual_pause: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_pause_on_battery: Option<bool>,
@@ -489,6 +494,20 @@ struct SettingsPatch {
         skip_serializing_if = "Option::is_none"
     )]
     cluster_helper_budget_bytes: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    disk_budget_bytes: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    device_name: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_labels: Option<std::collections::BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_auto_split: Option<bool>,
     #[serde(skip_serializing)]
@@ -522,7 +541,43 @@ async fn get_telemetry(
         .map_err(|e| e.to_string())
 }
 
+fn set_macos_dock_accessory(app: &AppHandle, accessory: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let policy = if accessory {
+            tauri::ActivationPolicy::Accessory
+        } else {
+            tauri::ActivationPolicy::Regular
+        };
+        let _ = app.set_activation_policy(policy);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, accessory);
+    }
+}
+
+fn hide_popover_window(app: &AppHandle) {
+    if let Some(popover) = app.get_webview_window("popover") {
+        let _ = popover.hide();
+    }
+}
+
+fn show_main_window(app: &AppHandle, action: Option<&str>) {
+    hide_popover_window(app);
+    set_macos_dock_accessory(app, false);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        if let Some(act) = action {
+            let _ = app.emit_to("main", "lucid-popover-action", act);
+        }
+    }
+}
+
 fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
+    hide_popover_window(app);
     if let Some(existing) = app.get_webview_window("monitor") {
         let _ = existing.show();
         let _ = existing.unminimize();
@@ -540,12 +595,472 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+fn toggle_popover_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>) -> Result<()> {
+    const POPOVER_W: f64 = 328.0;
+    const POPOVER_H: f64 = 468.0;
+
+    if let Some(existing) = app.get_webview_window("popover") {
+        if existing.is_visible().unwrap_or(false) {
+            let _ = existing.hide();
+            return Ok(());
+        }
+        position_popover_window(&existing, anchor, POPOVER_W, POPOVER_H);
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = app.emit_to("popover", "lucid-popover-opened", ());
+        return Ok(());
+    }
+
+    let builder =
+        WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html#popover".into()))
+            .title("LUCID")
+            .inner_size(POPOVER_W, POPOVER_H)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false);
+
+    let popover = builder
+        .build()
+        .context("failed to create LUCID menubar popover window")?;
+    let popover_for_blur = popover.clone();
+    popover.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            let _ = popover_for_blur.hide();
+        }
+    });
+    position_popover_window(&popover, anchor, POPOVER_W, POPOVER_H);
+    let _ = popover.show();
+    let _ = popover.set_focus();
+    let _ = app.emit_to("popover", "lucid-popover-opened", ());
+    Ok(())
+}
+
+fn position_popover_window(
+    window: &tauri::WebviewWindow,
+    anchor: Option<PhysicalPosition<f64>>,
+    logical_w: f64,
+    logical_h: f64,
+) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let phys_w = logical_w * scale;
+    let phys_h = logical_h * scale;
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let (mon_x, mon_y, mon_w, mon_h) = if let Some(mon) = monitor {
+        let pos = mon.position();
+        let size = mon.size();
+        (
+            pos.x as f64,
+            pos.y as f64,
+            size.width as f64,
+            size.height as f64,
+        )
+    } else {
+        (0.0, 0.0, 1440.0 * scale, 900.0 * scale)
+    };
+    let margin = 12.0 * scale;
+    let (raw_x, raw_y) = if let Some(pos) = anchor {
+        let x = pos.x - (phys_w / 2.0);
+        // On macOS tray is at the top; on Windows/Linux taskbar may be at the bottom.
+        let y = if pos.y > mon_y + (mon_h / 2.0) {
+            pos.y - phys_h - margin
+        } else {
+            pos.y + (8.0 * scale)
+        };
+        (x, y)
+    } else {
+        (mon_x + mon_w - phys_w - margin, mon_y + (34.0 * scale))
+    };
+    let clamped_x = raw_x.clamp(mon_x + margin, (mon_x + mon_w - phys_w - margin).max(mon_x));
+    let clamped_y = raw_y.clamp(mon_y + margin, (mon_y + mon_h - phys_h - margin).max(mon_y));
+    let _ = window.set_position(PhysicalPosition::new(clamped_x as i32, clamped_y as i32));
+}
+
+fn node_onboarding_completed(state_dir: &Path) -> bool {
+    let path = state_dir.join("node.toml");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    contents
+        .lines()
+        .map(str::trim)
+        .any(|line| line == "onboarding_completed = true")
+}
+
 pub(crate) fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     if window.label() == "main" {
         Ok(())
     } else {
         Err("This command is only permitted from the main LUCID window.".to_string())
     }
+}
+
+fn require_control_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if matches!(window.label(), "main" | "popover") {
+        Ok(())
+    } else {
+        Err("This command is only permitted from LUCID control windows.".to_string())
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn macos_launch_agent_plist(exe_path: &Path) -> String {
+    let escaped = xml_escape(&exe_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>net.phasebased.lucid</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{escaped}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("could not resolve home directory")?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join("net.phasebased.lucid.plist"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_path() -> Result<PathBuf> {
+    let cfg = dirs::config_dir().context("could not resolve config directory")?;
+    Ok(cfg.join("autostart").join("lucid.desktop"))
+}
+
+fn is_launch_at_login_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        launch_agent_path().is_ok_and(|p| p.is_file())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_autostart_path().is_ok_and(|p| p.is_file())
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new(r"C:\Windows\System32\reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "LUCID",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
+fn apply_launch_at_login(enabled: bool) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = launch_agent_path()?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let exe = std::env::current_exe().context("failed to resolve LUCID executable")?;
+            fs::write(&path, macos_launch_agent_plist(&exe))?;
+            Ok(true)
+        } else {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            Ok(false)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_autostart_path()?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let exe = std::env::current_exe().context("failed to resolve LUCID executable")?;
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName=LUCID\nExec={}\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            );
+            fs::write(&path, entry)?;
+            Ok(true)
+        } else {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            Ok(false)
+        }
+    }
+    #[cfg(windows)]
+    {
+        let reg = r"C:\Windows\System32\reg.exe";
+        if enabled {
+            let exe = std::env::current_exe().context("failed to resolve LUCID executable")?;
+            let status = std::process::Command::new(reg)
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "LUCID",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &format!("\"{}\"", exe.display()),
+                    "/f",
+                ])
+                .stdin(Stdio::null())
+                .status()?;
+            if !status.success() {
+                bail!("failed to register LUCID Launch at Login");
+            }
+            Ok(true)
+        } else {
+            let _ = std::process::Command::new(reg)
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "LUCID",
+                    "/f",
+                ])
+                .stdin(Stdio::null())
+                .status();
+            Ok(false)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn get_launch_at_login(window: tauri::WebviewWindow) -> Result<bool, String> {
+    require_control_window(&window)?;
+    Ok(is_launch_at_login_enabled())
+}
+
+#[tauri::command]
+async fn set_launch_at_login(window: tauri::WebviewWindow, enabled: bool) -> Result<bool, String> {
+    require_control_window(&window)?;
+    apply_launch_at_login(enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_popover_state(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    require_control_window(&window)?;
+    let (status_res, probe_res, cluster_res) = tokio::join!(
+        ctrl.api_get(&app, "/api/lucid/status"),
+        ctrl.api_get(&app, "/api/lucid/probe"),
+        ctrl.api_get(&app, "/api/lucid/cluster"),
+    );
+    Ok(serde_json::json!({
+        "status": status_res.map_err(|e| e.to_string())?,
+        "probe": probe_res.ok(),
+        "cluster": cluster_res.ok(),
+        "launch_at_login": is_launch_at_login_enabled(),
+    }))
+}
+
+#[tauri::command]
+async fn toggle_sharing(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    require_control_window(&window)?;
+    let _update = ctrl.settings_update.lock().await;
+    let response = ctrl
+        .api_post(
+            &app,
+            "/api/lucid/settings",
+            serde_json::json!({
+                "providing_enabled": enabled,
+                "cluster_enabled": enabled,
+                "manual_pause": !enabled,
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut needs_restart = settings_response_requires_restart(&response);
+    if enabled {
+        if let Ok(probe) = ctrl.api_get(&app, "/api/lucid/probe").await {
+            let rt_status = probe
+                .pointer("/runtime/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not_installed");
+            if rt_status != "ready" {
+                let mode = if rt_status == "detected_unpinned" {
+                    "pin_existing"
+                } else {
+                    "download_pinned"
+                };
+                if ctrl
+                    .api_post(
+                        &app,
+                        "/api/lucid/runtime/setup",
+                        serde_json::json!({ "mode": mode }),
+                        Duration::from_secs(300),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    needs_restart = true;
+                }
+            }
+        }
+    }
+    if needs_restart {
+        ctrl.stop_daemon().await;
+        let _ = ctrl.ensure_started(&app).await;
+    }
+    ctrl.api_get(&app, "/api/lucid/status")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct CompleteOnboardingArgs {
+    sharing_enabled: bool,
+    memory_budget_bytes: Option<u64>,
+    disk_budget_bytes: Option<u64>,
+    device_name: Option<String>,
+}
+
+#[tauri::command]
+async fn complete_onboarding(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    args: CompleteOnboardingArgs,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    if let Some(mem) = args.memory_budget_bytes {
+        if mem > 0 {
+            validate_helper_budget_bytes(mem).map_err(|e| e.to_string())?;
+        }
+    }
+    let _update = ctrl.settings_update.lock().await;
+    let mem_budget = if args.sharing_enabled {
+        args.memory_budget_bytes.filter(|b| *b > 0)
+    } else {
+        None
+    };
+    let disk_budget = if args.sharing_enabled {
+        args.disk_budget_bytes
+    } else {
+        Some(0)
+    };
+    let response = ctrl
+        .api_post(
+            &app,
+            "/api/lucid/settings",
+            serde_json::json!({
+                "onboarding_completed": true,
+                "providing_enabled": args.sharing_enabled,
+                "cluster_enabled": args.sharing_enabled,
+                "cluster_auto_split": true,
+                "cluster_helper_budget_bytes": mem_budget,
+                "disk_budget_bytes": disk_budget,
+                "device_name": args.device_name,
+                "manual_pause": !args.sharing_enabled,
+                "auto_pause_on_battery": true,
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut needs_restart = settings_response_requires_restart(&response);
+    if args.sharing_enabled {
+        if let Ok(probe) = ctrl.api_get(&app, "/api/lucid/probe").await {
+            let rt_status = probe
+                .pointer("/runtime/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not_installed");
+            if rt_status != "ready" {
+                let mode = if rt_status == "detected_unpinned" {
+                    "pin_existing"
+                } else {
+                    "download_pinned"
+                };
+                let _ = ctrl
+                    .api_post(
+                        &app,
+                        "/api/lucid/runtime/setup",
+                        serde_json::json!({ "mode": mode }),
+                        Duration::from_secs(300),
+                    )
+                    .await;
+                needs_restart = true;
+            }
+        }
+    }
+    if needs_restart {
+        ctrl.stop_daemon().await;
+    }
+    build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn popover_action(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    action: String,
+) -> Result<(), String> {
+    require_control_window(&window)?;
+    match action.as_str() {
+        "open_main" => show_main_window(&app, None),
+        "open_chat" => show_main_window(&app, Some("chat")),
+        "open_pair" => show_main_window(&app, Some("pair")),
+        "open_onboarding" => show_main_window(&app, Some("onboarding")),
+        "open_monitor" => {
+            show_or_create_monitor_window(&app).map_err(|e| e.to_string())?;
+        }
+        "quit" => app.exit(0),
+        other => return Err(format!("Unknown popover action: {other}")),
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2044,32 +2559,51 @@ pub fn run() {
     }
 
     let state_dir = resolve_state_dir().expect("failed to resolve LUCID state directory");
+    let start_in_menubar = node_onboarding_completed(&state_dir);
     let controller = Arc::new(AppController::new(state_dir).expect("failed to init LUCID state"));
     let ctrl_for_exit = controller.clone();
+    let ctrl_for_boot = controller.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         .manage(controller)
-        .setup(|app| {
+        .setup(move |app| {
             let open_item = MenuItem::with_id(app, "open", "Open LUCID", true, None::<&str>)?;
+            let chat_item = MenuItem::with_id(app, "chat", "Open Chat", true, None::<&str>)?;
             let monitor_item =
                 MenuItem::with_id(app, "monitor", "Activity Monitor", true, None::<&str>)?;
+            let adjust_item = MenuItem::with_id(
+                app,
+                "onboarding",
+                "Adjust Memory & Disk…",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit LUCID", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &monitor_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &chat_item,
+                    &monitor_item,
+                    &adjust_item,
+                    &quit_item,
+                ],
+            )?;
 
-            let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("LUCID");
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("LUCID");
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
             tray.on_menu_event(|app, event| match event.id.as_ref() {
-                "open" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
+                "open" => show_main_window(app, None),
+                "chat" => show_main_window(app, Some("chat")),
+                "onboarding" => show_main_window(app, Some("onboarding")),
                 "monitor" => {
                     let _ = show_or_create_monitor_window(app);
                 }
@@ -2078,18 +2612,54 @@ pub fn run() {
                 }
                 _ => {}
             })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } = event
+                {
+                    let _ = toggle_popover_window(tray.app_handle(), Some(position));
+                }
+            })
             .build(app)?;
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let win_for_close = main_win.clone();
+                let app_for_close = app.handle().clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = win_for_close.hide();
+                        set_macos_dock_accessory(&app_for_close, true);
+                    }
+                });
+
+                if start_in_menubar {
+                    let _ = main_win.hide();
+                    set_macos_dock_accessory(app.handle(), true);
+                } else {
+                    set_macos_dock_accessory(app.handle(), false);
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
+
+            // Ensure the sandboxed `lucidd` sidecar boots immediately even when
+            // starting quietly in the menubar (no main window visible yet).
+            let boot_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = ctrl_for_boot.ensure_started(&boot_handle).await;
+            });
 
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
                     let s = url.to_string();
                     if s.starts_with("lucid://join/") {
+                        show_main_window(&handle, None);
                         let _ = handle.emit_to("main", "lucid-invitation", s);
-                        if let Some(win) = handle.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
                     }
                 }
             });
@@ -2098,6 +2668,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,
+            get_popover_state,
+            toggle_sharing,
+            complete_onboarding,
+            popover_action,
+            get_launch_at_login,
+            set_launch_at_login,
             get_telemetry,
             open_monitor_window,
             set_monitor_always_on_top,
@@ -2494,5 +3070,34 @@ mod tests {
         assert_eq!(file, "LUCID-0.2.0-aarch64-apple-darwin.zip");
         assert_eq!(hash, h1);
         assert!(select_verified_sum_entry(&sums, "LUCID_", "_arm64.deb").is_err());
+    }
+
+    #[test]
+    fn macos_launch_agent_plist_escapes_path_and_sets_aqua_session() {
+        let plist = macos_launch_agent_plist(Path::new(
+            "/Applications/LUCID & Co.app/Contents/MacOS/lucid-desktop",
+        ));
+        assert!(plist.contains("net.phasebased.lucid"));
+        assert!(plist.contains("/Applications/LUCID &amp; Co.app/Contents/MacOS/lucid-desktop"));
+        assert!(plist.contains("<string>Aqua</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn node_onboarding_completed_reads_persisted_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!node_onboarding_completed(dir.path()));
+        fs::write(
+            dir.path().join("node.toml"),
+            "onboarding_completed = false\n",
+        )
+        .unwrap();
+        assert!(!node_onboarding_completed(dir.path()));
+        fs::write(
+            dir.path().join("node.toml"),
+            "schema = 1\nonboarding_completed = true\n",
+        )
+        .unwrap();
+        assert!(node_onboarding_completed(dir.path()));
     }
 }

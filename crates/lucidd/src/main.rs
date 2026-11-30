@@ -716,10 +716,27 @@ fn managed_shard_rpc_config(
     node_cfg: &lucidd::node_config::NodeConfig,
     trusted_owner: u32,
 ) -> Result<lucidd::shard_worker::ManagedRpcServerConfig, String> {
+    let default_rt = lucidd::runtime_manager::default_runtime_dir().ok();
+    managed_shard_rpc_config_with_runtime_dir(cli, node_cfg, trusted_owner, default_rt.as_deref())
+}
+
+fn managed_shard_rpc_config_with_runtime_dir(
+    cli: &Cli,
+    node_cfg: &lucidd::node_config::NodeConfig,
+    trusted_owner: u32,
+    runtime_dir: Option<&std::path::Path>,
+) -> Result<lucidd::shard_worker::ManagedRpcServerConfig, String> {
+    let discovered_pinned =
+        if cli.llama_server_binary.is_none() && node_cfg.llama_server_binary.is_none() {
+            runtime_dir.and_then(lucidd::runtime_manager::find_installed_pinned_llama_server_in)
+        } else {
+            None
+        };
     let llama_server = cli
         .llama_server_binary
         .as_ref()
         .or(node_cfg.llama_server_binary.as_ref())
+        .or(discovered_pinned.as_ref())
         .ok_or("no llama-server runtime is configured")?;
     let binary = lucidd::shard_worker::locate_pinned_ggml_rpc_server(llama_server, trusted_owner)
         .map_err(|error| format!("{error:#}"))?;
@@ -3020,8 +3037,11 @@ mod tests {
         };
 
         // No llama-server runtime configured anywhere: nothing to run.
+        let empty_rt = dir.path().join("empty-runtime");
         let cli = Cli::try_parse_from(["lucidd"]).expect("flags parse");
-        let reason = managed_shard_rpc_config(&cli, &node_cfg, owner).unwrap_err();
+        let reason =
+            managed_shard_rpc_config_with_runtime_dir(&cli, &node_cfg, owner, Some(&empty_rt))
+                .unwrap_err();
         assert!(reason.contains("no llama-server runtime"), "{reason}");
 
         // A ggml-rpc-server beside llama-server that is not the pinned build

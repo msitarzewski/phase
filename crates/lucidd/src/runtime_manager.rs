@@ -148,6 +148,31 @@ pub struct HardwareCapability {
     pub gpu_count: u32,
     pub recommended_max_model_bytes: u64,
     pub summary: String,
+    /// Human-friendly default name for this machine (OS computer name / hostname).
+    #[serde(default)]
+    pub device_name: String,
+    /// Available free space on the volume storing LUCID's local model artifacts.
+    #[serde(default)]
+    pub free_disk_bytes: u64,
+    /// Whether this machine has enough GPU / unified memory to meaningfully
+    /// host or shard AI models without degrading the user's experience.
+    #[serde(default)]
+    pub can_contribute: bool,
+    /// Plain-language explanation shown when `can_contribute` is `false`.
+    #[serde(default)]
+    pub contribute_reason: Option<String>,
+    /// Recommended memory budget (bytes) for the onboarding slider.
+    #[serde(default)]
+    pub recommended_memory_budget_bytes: u64,
+    /// Maximum safe memory budget (bytes) leaving OS headroom.
+    #[serde(default)]
+    pub max_memory_budget_bytes: u64,
+    /// Recommended disk budget (bytes) for storing local AI models.
+    #[serde(default)]
+    pub recommended_disk_budget_bytes: u64,
+    /// Maximum safe disk budget (bytes) leaving OS free-space headroom.
+    #[serde(default)]
+    pub max_disk_budget_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -652,7 +677,51 @@ fn inspect_runtime_status(
     }
 }
 
+/// Locate an already-installed pinned `b12651` `llama-server` executable inside
+/// LUCID's own private runtime directory so zero-CLI helper/cluster mode works
+/// automatically even before `llama_server_binary` is manually written to `node.toml`.
+pub fn find_installed_pinned_llama_server() -> Option<PathBuf> {
+    let rt_dir = default_runtime_dir().ok()?;
+    find_installed_pinned_llama_server_in(&rt_dir)
+}
+
+/// Locate an already-installed pinned `b12651` `llama-server` executable inside
+/// an explicit runtime directory.
+pub fn find_installed_pinned_llama_server_in(rt_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(rt_dir).ok()?;
+    let tag_prefix = format!("{PINNED_LLAMA_CPP_TAG}-");
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with(&tag_prefix))
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        if let Some(found) = find_file_named(&dir, exe_name, 3) {
+            if let Ok(canon) = found.canonicalize() {
+                if verify_executable_file(&canon).is_ok() {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn detect_existing_llama_server() -> Option<PathBuf> {
+    if let Some(pinned) = find_installed_pinned_llama_server() {
+        return Some(pinned);
+    }
     let mut candidates = Vec::new();
     if let Ok(rt_dir) = default_runtime_dir() {
         if let Some(found) = find_file_named(&rt_dir, "llama-server", 3) {
@@ -731,6 +800,121 @@ async fn probe_local_ollama_version() -> Option<String> {
         .map(str::to_owned)
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIN_UNIFIED_CONTRIBUTE_BYTES: u64 = 12 * GIB;
+const MIN_VRAM_CONTRIBUTE_BYTES: u64 = 6 * GIB;
+const MIN_OS_DISK_RESERVE_BYTES: u64 = 20 * GIB;
+const DEFAULT_RECOMMENDED_DISK_BYTES: u64 = 100 * GIB;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContributionProfile {
+    pub can_contribute: bool,
+    pub contribute_reason: Option<String>,
+    pub recommended_memory_budget_bytes: u64,
+    pub max_memory_budget_bytes: u64,
+    pub recommended_disk_budget_bytes: u64,
+    pub max_disk_budget_bytes: u64,
+}
+
+fn round_down_gib(bytes: u64) -> u64 {
+    (bytes / GIB) * GIB
+}
+
+/// Pure threshold evaluator deciding whether this machine can usefully host or
+/// shard AI models (vs. defaulting cleanly to Client Mode) and computing safe
+/// onboarding slider defaults & ceilings.
+pub fn evaluate_contribution_profile(
+    gpu_backend: &str,
+    total_memory_bytes: u64,
+    gpu_vram_bytes: Option<u64>,
+    free_disk_bytes: u64,
+) -> ContributionProfile {
+    let disk_reserve = MIN_OS_DISK_RESERVE_BYTES.max(free_disk_bytes / 10);
+    let max_disk_budget_bytes = round_down_gib(free_disk_bytes.saturating_sub(disk_reserve));
+
+    let (can_contribute, recommended_mem, max_mem) = match gpu_backend {
+        "metal" if total_memory_bytes >= MIN_UNIFIED_CONTRIBUTE_BYTES => {
+            let max_m = round_down_gib((total_memory_bytes as f64 * 0.75) as u64).max(GIB);
+            let rec_m = round_down_gib((total_memory_bytes as f64 * 0.50) as u64).clamp(GIB, max_m);
+            (true, rec_m, max_m)
+        }
+        "cuda" | "vulkan" | "rocm" => match gpu_vram_bytes {
+            Some(vram) if vram >= MIN_VRAM_CONTRIBUTE_BYTES => {
+                let max_m = round_down_gib((vram as f64 * 0.90) as u64).max(GIB);
+                let rec_m = round_down_gib((vram as f64 * 0.75) as u64).clamp(GIB, max_m);
+                (true, rec_m, max_m)
+            }
+            _ => (false, 0, 0),
+        },
+        _ => (false, 0, 0),
+    };
+
+    let contribute_reason = if can_contribute {
+        None
+    } else {
+        Some(
+            "This computer doesn't have enough graphics memory to host AI models smoothly — so LUCID won't slow it down by asking it to share."
+                .to_string(),
+        )
+    };
+
+    let recommended_disk_budget_bytes = if can_contribute {
+        max_disk_budget_bytes.min(DEFAULT_RECOMMENDED_DISK_BYTES)
+    } else {
+        0
+    };
+
+    ContributionProfile {
+        can_contribute,
+        contribute_reason,
+        recommended_memory_budget_bytes: recommended_mem,
+        max_memory_budget_bytes: max_mem,
+        recommended_disk_budget_bytes,
+        max_disk_budget_bytes,
+    }
+}
+
+fn detect_device_name_blocking(os: &str) -> String {
+    if os == "macos" {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .env_clear()
+            .args(["--get", "ComputerName"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Some(name) =
+                    crate::node_config::sanitize_device_name(&String::from_utf8_lossy(&out.stdout))
+                {
+                    return name;
+                }
+            }
+        }
+    }
+    if let Some(host) = System::host_name() {
+        let trimmed = host.strip_suffix(".local").unwrap_or(&host);
+        if let Some(clean) = crate::node_config::sanitize_device_name(trimmed) {
+            return clean;
+        }
+    }
+    "This Device".to_string()
+}
+
+fn detect_free_disk_bytes_blocking() -> u64 {
+    let target = dirs::data_local_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .list()
+        .iter()
+        .filter(|disk| target.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .or_else(|| disks.list().first())
+        .map(|disk| disk.available_space())
+        .unwrap_or(0)
+}
+
 fn probe_hardware_blocking() -> HardwareCapability {
     let mut sys = System::new();
     sys.refresh_memory();
@@ -743,6 +927,14 @@ fn probe_hardware_blocking() -> HardwareCapability {
     let available_memory_bytes = sys.available_memory();
 
     let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count) = detect_gpu_blocking(&os, &arch);
+    let device_name = detect_device_name_blocking(&os);
+    let free_disk_bytes = detect_free_disk_bytes_blocking();
+    let profile = evaluate_contribution_profile(
+        &gpu_backend,
+        total_memory_bytes,
+        gpu_vram_bytes,
+        free_disk_bytes,
+    );
 
     let recommended_max_model_bytes = match gpu_backend.as_str() {
         "metal" => (total_memory_bytes as f64 * 0.65) as u64,
@@ -781,10 +973,19 @@ fn probe_hardware_blocking() -> HardwareCapability {
         gpu_count,
         recommended_max_model_bytes,
         summary,
+        device_name,
+        free_disk_bytes,
+        can_contribute: profile.can_contribute,
+        contribute_reason: profile.contribute_reason,
+        recommended_memory_budget_bytes: profile.recommended_memory_budget_bytes,
+        max_memory_budget_bytes: profile.max_memory_budget_bytes,
+        recommended_disk_budget_bytes: profile.recommended_disk_budget_bytes,
+        max_disk_budget_bytes: profile.max_disk_budget_bytes,
     }
 }
 
 fn fallback_hardware() -> HardwareCapability {
+    let profile = evaluate_contribution_profile("cpu", 0, None, 0);
     HardwareCapability {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -797,6 +998,14 @@ fn fallback_hardware() -> HardwareCapability {
         gpu_count: 0,
         recommended_max_model_bytes: 0,
         summary: "Unknown hardware".to_string(),
+        device_name: "This Device".to_string(),
+        free_disk_bytes: 0,
+        can_contribute: profile.can_contribute,
+        contribute_reason: profile.contribute_reason,
+        recommended_memory_budget_bytes: profile.recommended_memory_budget_bytes,
+        max_memory_budget_bytes: profile.max_memory_budget_bytes,
+        recommended_disk_budget_bytes: profile.recommended_disk_budget_bytes,
+        max_disk_budget_bytes: profile.max_disk_budget_bytes,
     }
 }
 
@@ -854,6 +1063,43 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
                                 ("cpu", 0)
                             };
                             return (backend.to_string(), name, vram, devices);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if os == "windows" {
+        for smi in [
+            r"C:\Windows\System32\nvidia-smi.exe",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+        ] {
+            if !Path::new(smi).is_file() {
+                continue;
+            }
+            if let Ok(out) = std::process::Command::new(smi)
+                .env_clear()
+                .args([
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ])
+                .stdin(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let line = String::from_utf8_lossy(&out.stdout);
+                    let devices = line.lines().filter(|row| !row.trim().is_empty()).count();
+                    let devices = u32::try_from(devices).unwrap_or(u32::MAX);
+                    if let Some(first) = line.lines().next() {
+                        let mut parts = first.split(',').map(str::trim);
+                        let name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                        let vram = parts
+                            .next()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .map(|mib| mib.saturating_mul(1024 * 1024));
+                        if name.is_some() {
+                            return ("cuda".to_string(), name, vram, devices.max(1));
                         }
                     }
                 }
@@ -1300,5 +1546,38 @@ mod tests {
         assert!(rpc_runtimes_compatible(&unknown, &unknown));
         assert!(!rpc_runtimes_compatible(mac_metal, &unknown));
         assert!(!rpc_runtimes_compatible(&unknown, linux_cuda));
+    }
+
+    #[test]
+    fn evaluate_contribution_profile_classifies_capable_vs_client_only_hosts() {
+        // M1 Pro 32 GB unified + 1.2 TB free -> recommends 16 GB, max 24 GB, 100 GB disk
+        let m1 = evaluate_contribution_profile("metal", 32 * GIB, None, 1200 * GIB);
+        assert!(m1.can_contribute);
+        assert!(m1.contribute_reason.is_none());
+        assert_eq!(m1.recommended_memory_budget_bytes, 16 * GIB);
+        assert_eq!(m1.max_memory_budget_bytes, 24 * GIB);
+        assert_eq!(m1.recommended_disk_budget_bytes, 100 * GIB);
+        assert!(m1.max_disk_budget_bytes >= 1000 * GIB);
+
+        // RTX 5060 Ti 16 GB VRAM -> recommends 12 GB, max 14 GB
+        let cuda = evaluate_contribution_profile("cuda", 64 * GIB, Some(16 * GIB), 500 * GIB);
+        assert!(cuda.can_contribute);
+        assert_eq!(cuda.recommended_memory_budget_bytes, 12 * GIB);
+        assert_eq!(cuda.max_memory_budget_bytes, 14 * GIB);
+
+        // 2023 laptop with 2 GB VRAM -> honest Client Mode
+        let small_gpu = evaluate_contribution_profile("cuda", 16 * GIB, Some(2 * GIB), 500 * GIB);
+        assert!(!small_gpu.can_contribute);
+        assert!(small_gpu.contribute_reason.is_some());
+        assert_eq!(small_gpu.recommended_memory_budget_bytes, 0);
+        assert_eq!(small_gpu.recommended_disk_budget_bytes, 0);
+
+        // 8 GB Apple Silicon laptop -> honest Client Mode
+        let small_mac = evaluate_contribution_profile("metal", 8 * GIB, None, 256 * GIB);
+        assert!(!small_mac.can_contribute);
+
+        // CPU-only laptop -> honest Client Mode
+        let cpu = evaluate_contribution_profile("cpu", 32 * GIB, None, 500 * GIB);
+        assert!(!cpu.can_contribute);
     }
 }

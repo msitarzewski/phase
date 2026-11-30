@@ -282,6 +282,7 @@ What was accomplished
 
 ### Competitive research and next experiments
 
+- [Zero-Install Hash-Fragment Chat UI & `.onion` TailsOS Gateway — 2026-11-30](./research/2026-11-30-zero-install-fragment-chat-and-onion-gateway.md) — ~70-line RAM-only `#fragment` chat pattern for loopback `/chat` and zero-install Tor Browser `.onion` circle chat, plus CSP/hash-scrubbing hardening.
 - [CI security and test reliability refresh — 2026-11-09](./progress.md#ci-security-and-test-reliability-refresh-2026-11-09) — dependency security baseline, CI reporting permissions, relay timeout and macOS fixture fixes, and local qualification evidence.
 - [Competitive reassessment — 2026-11-07](./research/2026-06-21-ai-sovereignty-and-local-inference-ecosystem.md#competitive-reassessment--2026-11-07) — primary-source ecosystem map, OpenHydra/KwaaiNet overlap and limits on uniqueness claims; June notes retained as unvalidated history.
 - [Verification method comparison](./releases/lucid-v0.2/reputation-and-redundant-verification.md#method-comparison--2026-11-07) — TOPLOC, redundant replay, log-probability challenges, TEE assumptions and the method go/no-go experiment.

@@ -120,6 +120,8 @@ pub struct HelperQuorumView {
     pub slices: u32,
     pub backend: Option<String>,
     pub status: HelperStatus,
+    /// Usable memory (bytes) advertised by the helper's latest capacity offer.
+    pub usable_bytes: u64,
 }
 
 /// The `/api/lucid/cluster` `quorum[]` entry for one model.
@@ -739,6 +741,10 @@ fn model_view(
                     .as_ref()
                     .map(|offer| offer.offer().backend.clone()),
                 status,
+                usable_bytes: helper
+                    .offer
+                    .as_ref()
+                    .map_or(0, |offer| offer.usable_bytes()),
             }
         })
         .collect();
