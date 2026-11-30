@@ -91,7 +91,11 @@ impl OfferTransport for FakeTransport {
         };
         let (mut backend, mut devices) = ("cuda", 1);
         let (slices, serving, runtime) = match behavior {
-            Behavior::Offer { slices, serving } => (slices, serving, "ab".repeat(32)),
+            Behavior::Offer { slices, serving } => (
+                slices,
+                serving,
+                crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
+            ),
             Behavior::OtherRuntime { slices } => (slices, true, "cd".repeat(32)),
             Behavior::Hardware {
                 slices,
@@ -99,7 +103,11 @@ impl OfferTransport for FakeTransport {
                 devices: other_devices,
             } => {
                 (backend, devices) = (other_backend, other_devices);
-                (slices, true, "ab".repeat(32))
+                (
+                    slices,
+                    true,
+                    crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
+                )
             }
             Behavior::RateLimited => {
                 return Ok(CapacityOfferReply::Refused(
@@ -273,7 +281,7 @@ pub(crate) fn cluster_on(
             })
         }),
         node_config.clone(),
-        Some("ab".repeat(32)),
+        Some(crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[0].to_string()),
     );
     Cluster {
         handle,

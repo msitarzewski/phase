@@ -36,7 +36,7 @@ const MAX_PENDING_INVITES: usize = 8;
 const MAX_GRANTS: usize = 1024;
 const MAX_STORE_BYTES: usize = 1024 * 1024;
 const MAX_INVITE_TTL_SECS: u64 = 3600;
-const GRANT_TTL_SECS: u64 = 24 * 3600;
+const GRANT_TTL_SECS: u64 = 30 * 24 * 3600;
 // Must exceed phase-net's 10s DISCOVERY_OPERATION_TIMEOUT so WAN Kademlia
 // PutRecord/GetRecord calls across NATted or --outbound-only fleets flush
 // collected records rather than timing out prematurely.

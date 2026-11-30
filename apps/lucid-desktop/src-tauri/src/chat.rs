@@ -335,6 +335,10 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         OFFLINE_PEER
     } else if body.starts_with("Access is not authorized.") {
         "This device doesn’t have access to the model. Ask its owner for a valid invitation."
+    } else if status == StatusCode::INTERNAL_SERVER_ERROR
+        && body.starts_with("Local model execution failed.")
+    {
+        "Local model failed to start. If Cluster pooling is enabled, check Cluster settings or try again."
     } else {
         "LUCID couldn’t start this reply. Check the selected model and try again."
     }
@@ -706,6 +710,38 @@ mod tests {
             assert_eq!(err, expected);
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn chat_refusal_surfaces_cluster_hint_for_local_execution_failure() {
+        let body = b"Local model execution failed.";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let head = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut socket = reply_to(listener, head.as_bytes(), false).await;
+            socket.write_all(body).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = stream_chat(
+            &client,
+            port,
+            "gemma-4-12b-it-qat-q4_0".into(),
+            Vec::new(),
+            false,
+            |_, _, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Local model failed to start. If Cluster pooling is enabled, check Cluster settings or try again."
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

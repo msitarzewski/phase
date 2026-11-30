@@ -104,6 +104,33 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
     },
 ];
 
+/// Verified SHA-256 digests of the `ggml-rpc-server` executable inside
+/// [`PINNED_LLAMA_CPP_TAG`] (`b12651`) upstream archives across macOS, Linux,
+/// and Windows backends. Heterogeneous cross-OS Slice Quorum pools share the
+/// same `llama.cpp` RPC wire protocol while each OS/arch executes its own
+/// native binary.
+pub const PINNED_GGML_RPC_SERVER_SHA256S: &[&str] = &[
+    // macos-arm64-metal (llama-b12651-bin-macos-arm64.tar.gz)
+    "cc5945ecb7744b0e843acd44115d12729427d4b494820b79b519ebd3114ef8ce",
+    // linux-x86_64-cuda (llama-b12651-bin-ubuntu-cuda-12.8-x64.tar.gz)
+    "7f8f4a788f8c2fee8d2ead139d1a0d97e2336051dff0115f2847229da1dbb156",
+    // linux-x86_64-vulkan & linux-x86_64-cpu
+    "a8a238a73da848562e08256364fe983b143e343beab89585981af2d56c8c9dde",
+    // linux-aarch64-cpu (llama-b12651-bin-ubuntu-arm64.tar.gz)
+    "c7b2129989bce69a5f55589a86715bbedcc65b134cbf100535708e90ce159fc9",
+    // windows-x86_64 (llama-b12651-bin-win-*-x64.zip ggml-rpc-server.exe)
+    "b19e698dc6d084567e684b00a367ec7c34b6169dbeda8cf8001a79b3feacfbe7",
+];
+
+/// Returns true when two `ggml-rpc-server` binary digests represent the same
+/// wire-compatible `llama.cpp` runtime build: either an exact match (homogeneous
+/// OS/dev binaries) or two pinned [`PINNED_LLAMA_CPP_TAG`] platform binaries.
+pub fn rpc_runtimes_compatible(local_sha256: &str, helper_sha256: &str) -> bool {
+    local_sha256 == helper_sha256
+        || (PINNED_GGML_RPC_SERVER_SHA256S.contains(&local_sha256)
+            && PINNED_GGML_RPC_SERVER_SHA256S.contains(&helper_sha256))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareCapability {
     pub os: String,
@@ -1259,5 +1286,19 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "real-Q8_0");
         assert_eq!(found[0].quantization.as_deref(), Some("Q8_0"));
+    }
+
+    #[test]
+    fn rpc_runtimes_compatible_accepts_cross_os_pinned_b12651_and_rejects_unknown() {
+        let mac_metal = PINNED_GGML_RPC_SERVER_SHA256S[0];
+        let linux_cuda = PINNED_GGML_RPC_SERVER_SHA256S[1];
+        let win_x64 = PINNED_GGML_RPC_SERVER_SHA256S[4];
+        let unknown = "0".repeat(64);
+        assert!(rpc_runtimes_compatible(mac_metal, mac_metal));
+        assert!(rpc_runtimes_compatible(mac_metal, linux_cuda));
+        assert!(rpc_runtimes_compatible(mac_metal, win_x64));
+        assert!(rpc_runtimes_compatible(&unknown, &unknown));
+        assert!(!rpc_runtimes_compatible(mac_metal, &unknown));
+        assert!(!rpc_runtimes_compatible(&unknown, linux_cuda));
     }
 }

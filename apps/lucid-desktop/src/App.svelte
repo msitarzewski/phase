@@ -125,6 +125,11 @@
     }
   }
 
+  function formatVersionLabel(version: string): string {
+    const trimmed = version.trim();
+    return trimmed.startsWith("v") ? trimmed : `v${trimmed}`;
+  }
+
   async function handleCheckForUpdate(silent = false) {
     checkingUpdate = true;
     try {
@@ -133,7 +138,7 @@
       if (!silent) {
         updateNotice = res.update_available
           ? `New release available: ${res.latest_tag}`
-          : `You are up to date (v${res.current_version}).`;
+          : `You are up to date (${formatVersionLabel(res.current_version)}).`;
       }
     } catch (err) {
       if (!silent) {
@@ -631,6 +636,7 @@
     try {
       busy = true;
       clusterError = null;
+      showToast("Updating cluster mode and restarting local engine…");
       const status = await lucidApi.updateSettings(
         enabled
           ? { cluster_auto_split: true, cluster_tensor_split: null }
@@ -1653,7 +1659,7 @@
             <div class="row-label">Software Updates (SHA-256 Verified)</div>
             <div class="row-help">
               {#if updateCheck}
-                Current v{updateCheck.current_version} · Latest {updateCheck.latest_tag}
+                Current {formatVersionLabel(updateCheck.current_version)} · Latest {updateCheck.latest_tag}
                 {#if updateCheck.prerelease} (prerelease){/if}
               {:else}
                 Checks GitHub Releases and verifies SHA-256 + OS signature before installing

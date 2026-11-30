@@ -1148,7 +1148,9 @@ impl QuorumEngine {
                             self.runtime_sha256.as_deref(),
                             offer.offer().rpc_runtime_sha256.as_deref(),
                         ) {
-                            (Some(ours), Some(theirs)) => ours == theirs,
+                            (Some(ours), Some(theirs)) => {
+                                crate::runtime_manager::rpc_runtimes_compatible(ours, theirs)
+                            }
                             _ => true,
                         };
                         if runtime_matches {

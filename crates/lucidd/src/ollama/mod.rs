@@ -2271,7 +2271,10 @@ async fn handle_control_settings(
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
             "cluster_tensor_split": node_cfg.cluster_tensor_split,
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
-            "cluster_auto_split": node_cfg.cluster_auto_split,
+            "cluster_auto_split": matches!(
+                node_cfg.cluster_split_mode(),
+                crate::node_config::ClusterSplitMode::Auto
+            ),
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "restart_required": rpc_config_changed,
             "policy": {
@@ -2374,7 +2377,10 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
             "cluster_tensor_split": node_cfg.cluster_tensor_split,
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
-            "cluster_auto_split": node_cfg.cluster_auto_split,
+            "cluster_auto_split": matches!(
+                node_cfg.cluster_split_mode(),
+                crate::node_config::ClusterSplitMode::Auto
+            ),
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "quorum": state
                 .router

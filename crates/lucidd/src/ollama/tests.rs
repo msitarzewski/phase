@@ -3017,6 +3017,7 @@ async fn cluster_settings_round_trip_and_rebalance_needs_slice_planning() {
         .json();
     assert_eq!(status["quorum"], serde_json::json!([]));
     assert_eq!(status["cluster_slice_overrides"][&cid], 4);
+    assert_eq!(status["cluster_auto_split"], true);
 
     // Without slice planning there is nothing to rebalance.
     let path = "/api/lucid/cluster/rebalance";
