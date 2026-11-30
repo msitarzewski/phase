@@ -1021,6 +1021,8 @@ const MAX_GGUF_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_GGUF_ARRAY_ITEMS: u64 = 1_048_576;
 const MAX_GGUF_ALIGNMENT: u64 = 64 * 1024;
 const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
+/// ggml's `GGML_MAX_NAME`: tensor names must be shorter.
+const GGML_MAX_NAME_BYTES: usize = 64;
 
 /// Summary of a local GGUF header, retained for existing pipeline callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1065,7 +1067,9 @@ pub fn inspect_gguf_shard_spec(
 }
 
 pub(crate) fn inspect_gguf_embedding_only(path: &Path) -> Result<bool> {
-    Ok(read_gguf_header(path)?.1.embedding_only)
+    let (file, file_size_bytes) = open_gguf_file(path)?;
+    let (header, _) = read_gguf_metadata(&mut GgufHeaderReader::new(file, file_size_bytes, false))?;
+    Ok(header.embedding_only)
 }
 
 struct GgufHeader {
@@ -1081,35 +1085,78 @@ struct InspectedGguf {
     layer_weight_bytes: Vec<u64>,
     embedding_bytes: u64,
     output_bytes: u64,
+    alignment: u64,
+    /// Absolute file offset of the aligned tensor data section.
+    data_offset: u64,
+    /// Every tensor in tensor-table order.
+    tensors: Vec<GgufTensorExtent>,
+}
+
+/// One tensor's exact payload extent, as validated by the tensor table.
+struct GgufTensorExtent {
+    name: String,
+    /// `Some(n)` for a `blk.<n>.` tensor, `None` for a shared tensor.
+    layer: Option<u32>,
+    /// Offset relative to the tensor data section.
+    offset: u64,
+    bytes: u64,
 }
 
 /// Read exactly what the header parser asks for, with no prefetch into tensor
 /// data. Skips observe the same bounds as reads, including the real file size.
-struct GgufHeaderReader {
-    file: File,
+struct GgufHeaderReader<R> {
+    file: R,
+    file_size_bytes: u64,
     position: u64,
     limit: u64,
     remaining_array_items: u64,
+    /// When sealing: the SHA-256 of every byte consumed so far. Skips then
+    /// read instead of seeking, so the parsed header is exactly the hashed
+    /// file prefix and nothing is read twice.
+    digest: Option<Sha256>,
 }
 
-impl Read for GgufHeaderReader {
+impl<R: Read> Read for GgufHeaderReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let allowed = buf.len().min((self.limit - self.position) as usize);
         let read = self.file.read(&mut buf[..allowed])?;
         self.position += read as u64;
+        if let Some(digest) = &mut self.digest {
+            digest.update(&buf[..read]);
+        }
         Ok(read)
     }
 }
 
-impl GgufHeaderReader {
+impl<R: Read + Seek> GgufHeaderReader<R> {
+    fn new(file: R, file_size_bytes: u64, hashed: bool) -> Self {
+        Self {
+            file,
+            file_size_bytes,
+            position: 0,
+            limit: file_size_bytes.min(MAX_GGUF_HEADER_BYTES),
+            remaining_array_items: 2 * MAX_GGUF_ARRAY_ITEMS,
+            digest: hashed.then(Sha256::new),
+        }
+    }
+
     fn skip(&mut self, bytes: u64) -> Result<()> {
         let target = self
             .position
             .checked_add(bytes)
             .filter(|target| *target <= self.limit)
             .context("GGUF skip exceeds header or file bounds")?;
-        self.file.seek(SeekFrom::Start(target))?;
-        self.position = target;
+        if self.digest.is_none() {
+            self.file.seek(SeekFrom::Start(target))?;
+            self.position = target;
+            return Ok(());
+        }
+        let mut scratch = [0_u8; 8 * 1024];
+        while self.position < target {
+            let chunk = (target - self.position).min(scratch.len() as u64) as usize;
+            self.read_exact(&mut scratch[..chunk])
+                .context("unexpected EOF skipping GGUF metadata")?;
+        }
         Ok(())
     }
 
@@ -1127,17 +1174,12 @@ impl GgufHeaderReader {
 }
 
 fn read_gguf_shards(path: &Path) -> Result<InspectedGguf> {
-    let (mut reader, header, tensor_count) = read_gguf_header(path)?;
-    read_gguf_tensor_table(
-        &mut reader,
-        tensor_count,
-        header.metadata,
-        header.kv_cache,
-        header.alignment,
-    )
+    let (file, file_size_bytes) = open_gguf_file(path)?;
+    read_gguf_header(&mut GgufHeaderReader::new(file, file_size_bytes, false))
 }
 
-fn read_gguf_header(path: &Path) -> Result<(GgufHeaderReader, GgufHeader, u64)> {
+/// Open a regular, non-symlink GGUF file within the model size cap.
+fn open_gguf_file(path: &Path) -> Result<(File, u64)> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("cannot inspect GGUF file {}", path.display()))?;
     if !meta.is_file() {
@@ -1152,13 +1194,14 @@ fn read_gguf_header(path: &Path) -> Result<(GgufHeaderReader, GgufHeader, u64)> 
     if file_size_bytes > crate::registry::MAX_MODEL_SIZE_BYTES {
         bail!("GGUF file exceeds maximum model size");
     }
-    let mut reader = GgufHeaderReader {
-        file,
-        position: 0,
-        limit: file_size_bytes.min(MAX_GGUF_HEADER_BYTES),
-        remaining_array_items: 2 * MAX_GGUF_ARRAY_ITEMS,
-    };
+    Ok((file, file_size_bytes))
+}
 
+/// Parse only the GGUF header and KV metadata, leaving the reader at the start
+/// of the tensor table.
+fn read_gguf_metadata<R: Read + Seek>(
+    reader: &mut GgufHeaderReader<R>,
+) -> Result<(GgufHeader, u64)> {
     let mut magic = [0; 4];
     reader
         .read_exact(&mut magic)
@@ -1166,25 +1209,39 @@ fn read_gguf_header(path: &Path) -> Result<(GgufHeaderReader, GgufHeader, u64)> 
     if &magic != b"GGUF" {
         bail!("file is not a valid GGUF archive");
     }
-    let version = read_u32_le(&mut reader)?;
+    let version = read_u32_le(reader)?;
     if version != 2 && version != 3 {
         bail!("unsupported GGUF version {version} (expected 2 or 3)");
     }
-    let tensor_count = read_u64_le(&mut reader)?;
-    let kv_count = read_u64_le(&mut reader)?;
+    let tensor_count = read_u64_le(reader)?;
+    let kv_count = read_u64_le(reader)?;
     if tensor_count > MAX_GGUF_TENSORS || kv_count > MAX_GGUF_METADATA_KV {
         bail!("GGUF tensor or metadata count exceeds safety cap");
     }
 
-    let header = read_gguf_architecture(&mut reader, kv_count, file_size_bytes)?;
-    Ok((reader, header, tensor_count))
+    let file_size_bytes = reader.file_size_bytes;
+    let header = read_gguf_architecture(reader, kv_count, file_size_bytes)?;
+    Ok((header, tensor_count))
+}
+
+/// Parse the header and tensor table, leaving the reader just past the
+/// tensor table.
+fn read_gguf_header<R: Read + Seek>(reader: &mut GgufHeaderReader<R>) -> Result<InspectedGguf> {
+    let (header, tensor_count) = read_gguf_metadata(reader)?;
+    read_gguf_tensor_table(
+        reader,
+        tensor_count,
+        header.metadata,
+        header.kv_cache,
+        header.alignment,
+    )
 }
 
 /// Minimum positive and maximum values for a scalar or per-layer array.
 type DimensionRange = (u32, u32);
 
 fn read_gguf_architecture(
-    reader: &mut GgufHeaderReader,
+    reader: &mut GgufHeaderReader<impl Read + Seek>,
     kv_count: u64,
     file_size_bytes: u64,
 ) -> Result<GgufHeader> {
@@ -1209,12 +1266,14 @@ fn read_gguf_architecture(
                     bail!("multi-file GGUF cannot be sized from one shard");
                 }
             }
-            "general.alignment" => {
-                alignment = u64::from(read_gguf_dimension(reader, value_type)?);
+            // As in ggml's `gguf_init_from_reader`: a u32 power of two.
+            "general.alignment" if value_type == 4 => {
+                alignment = u64::from(read_u32_le(reader)?);
                 if !alignment.is_power_of_two() || alignment > MAX_GGUF_ALIGNMENT {
                     bail!("invalid GGUF tensor alignment");
                 }
             }
+            "general.alignment" => bail!("GGUF general.alignment must be a u32"),
             "tokenizer.chat_template" if value_type == 8 => {
                 let length = read_u64_le(reader)?;
                 if length > MAX_GGUF_STRING_BYTES {
@@ -1302,7 +1361,10 @@ fn read_gguf_architecture(
     })
 }
 
-fn read_gguf_dimension(reader: &mut GgufHeaderReader, value_type: u32) -> Result<u32> {
+fn read_gguf_dimension(
+    reader: &mut GgufHeaderReader<impl Read + Seek>,
+    value_type: u32,
+) -> Result<u32> {
     match value_type {
         2 => {
             let mut value = [0; 2];
@@ -1319,7 +1381,7 @@ fn read_gguf_dimension(reader: &mut GgufHeaderReader, value_type: u32) -> Result
 }
 
 fn read_gguf_dimension_range(
-    reader: &mut GgufHeaderReader,
+    reader: &mut GgufHeaderReader<impl Read + Seek>,
     value_type: u32,
 ) -> Result<DimensionRange> {
     if value_type != 9 {
@@ -1344,7 +1406,7 @@ fn read_gguf_dimension_range(
 }
 
 fn read_gguf_tensor_table(
-    reader: &mut GgufHeaderReader,
+    reader: &mut GgufHeaderReader<impl Read + Seek>,
     tensor_count: u64,
     metadata: GgufShardMetadata,
     kv_cache: Option<KvCacheGeometry>,
@@ -1353,13 +1415,16 @@ fn read_gguf_tensor_table(
     let mut layer_weight_bytes = vec![0_u64; metadata.block_count as usize];
     let mut embedding_bytes = 0_u64;
     let mut output_bytes = 0_u64;
-    let mut ranges = Vec::with_capacity(tensor_count as usize);
+    let mut tensors = Vec::with_capacity(tensor_count as usize);
     let mut names = HashSet::new();
     let mut measured = 0_u64;
-    for _ in 0..tensor_count {
+    // As in ggml's `gguf_init_from_reader`, every tensor starts exactly where
+    // the previous one's padded payload ends, in tensor-table order.
+    let mut expected_offset = 0_u64;
+    for index in 0..tensor_count {
         let name = read_gguf_string(reader, MAX_GGUF_KEY_BYTES)?;
         let dims = read_u32_le(reader)?;
-        if name.is_empty() || !(1..=4).contains(&dims) {
+        if name.is_empty() || name.len() >= GGML_MAX_NAME_BYTES || !(1..=4).contains(&dims) {
             bail!("invalid GGUF tensor name or dimensions");
         }
         let width = read_u64_le(reader)?;
@@ -1379,23 +1444,24 @@ fn read_gguf_tensor_table(
             .and_then(|size| size.checked_mul(rows))
             .context("GGUF tensor byte count overflow")?;
         let offset = read_u64_le(reader)?;
-        if offset % alignment != 0 {
-            bail!("unaligned GGUF tensor offset");
+        if offset != expected_offset {
+            bail!("GGUF tensor {index} has offset {offset}, expected {expected_offset}");
         }
-        ranges.push((
-            offset,
-            offset
-                .checked_add(bytes)
-                .context("GGUF tensor offset overflow")?,
-        ));
+        expected_offset = bytes
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .and_then(|padded| offset.checked_add(padded))
+            .context("GGUF tensor offset overflow")?;
 
-        let budget = if let Some(layer) = name.strip_prefix("blk.") {
-            let (index, _) = layer
+        let mut layer = None;
+        let budget = if let Some(rest) = name.strip_prefix("blk.") {
+            let (index, _) = rest
                 .split_once('.')
                 .context("invalid GGUF layer tensor name")?;
-            let index = index.parse::<usize>().context("invalid GGUF layer index")?;
+            let index = index.parse::<u32>().context("invalid GGUF layer index")?;
+            layer = Some(index);
             layer_weight_bytes
-                .get_mut(index)
+                .get_mut(index as usize)
                 .context("GGUF tensor layer index out of bounds")?
         } else if name == "token_embd" || name.starts_with("token_embd.") {
             &mut embedding_bytes
@@ -1410,23 +1476,28 @@ fn read_gguf_tensor_table(
         measured = measured
             .checked_add(bytes)
             .context("GGUF weight byte count overflow")?;
-        if !names.insert(name) {
+        if !names.insert(name.clone()) {
             bail!("duplicate GGUF tensor name");
         }
+        tensors.push(GgufTensorExtent {
+            name,
+            layer,
+            offset,
+            bytes,
+        });
     }
-    if !ranges.is_empty() {
-        let data_offset = reader.position.div_ceil(alignment) * alignment;
+    let data_offset = reader
+        .position
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .context("GGUF tensor data offset overflow")?;
+    if let Some(last) = tensors.last() {
         if data_offset > reader.limit {
             bail!("GGUF aligned tensor data exceeds header or file bounds");
         }
-        let payload_size = metadata.file_size_bytes - data_offset;
-        ranges.sort_unstable();
-        let mut previous_end = 0;
-        for (start, end) in ranges {
-            if start < previous_end || end > payload_size {
-                bail!("GGUF tensor overlaps another tensor or extends past the file");
-            }
-            previous_end = end;
+        // Offsets are contiguous, so the last tensor ends after every other.
+        if last.offset + last.bytes > metadata.file_size_bytes - data_offset {
+            bail!("GGUF tensor extends past the file");
         }
     }
 
@@ -1456,6 +1527,9 @@ fn read_gguf_tensor_table(
         layer_weight_bytes,
         embedding_bytes,
         output_bytes,
+        alignment,
+        data_offset,
+        tensors,
     })
 }
 
@@ -1565,7 +1639,11 @@ fn gguf_scalar_byte_size(value_type: u32) -> Option<u64> {
     }
 }
 
-fn skip_gguf_value(r: &mut GgufHeaderReader, value_type: u32, depth: u8) -> Result<()> {
+fn skip_gguf_value(
+    r: &mut GgufHeaderReader<impl Read + Seek>,
+    value_type: u32,
+    depth: u8,
+) -> Result<()> {
     if depth > 4 {
         bail!("GGUF nested array depth exceeded safety limit");
     }
@@ -1596,6 +1674,813 @@ fn skip_gguf_value(r: &mut GgufHeaderReader, value_type: u32, depth: u8) -> Resu
         }
         other => bail!("unsupported GGUF metadata value type {other}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Content-addressed layer fragments of an unmodified GGUF (virtual byte ranges)
+// ---------------------------------------------------------------------------
+//
+// A fragment is the ordered list of exact tensor byte ranges for one part of
+// the original file: its header (`[0, data_offset)`), its shared non-layer
+// tensors, or one transformer block. Nothing is repackaged. Every byte keeps
+// its original aligned offset, so any holder of the verified GGUF can serve
+// any fragment, and a fragment's SHA-256 is the digest of exactly those bytes
+// in that order. Alignment padding between tensors belongs to no fragment.
+// Design: `memory-bank/releases/lucid-v0.2/layer-fragment-sharding-rfc.md`.
+
+pub const FRAGMENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const FRAGMENT_MANIFEST_DOMAIN: &str = "phase/lucid-fragment-manifest/v1";
+const FRAGMENT_HASH_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// An absolute byte range `[offset, offset + len)` of the GGUF file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileByteRange {
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl FileByteRange {
+    pub fn end(&self) -> u64 {
+        self.offset.saturating_add(self.len)
+    }
+}
+
+/// One tensor's payload inside a fragment, at its absolute file offset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentTensor {
+    pub name: String,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum FragmentKind {
+    /// `[0, data_offset)`: magic, metadata and the complete tensor table.
+    Header,
+    /// Every tensor outside `blk.<n>.`: embeddings, output norm, LM head.
+    Shared,
+    /// Every `blk.<layer>.` tensor of one transformer block.
+    Block { layer: u32 },
+}
+
+/// One content-addressed fragment: the header, the shared tensors, or one
+/// transformer block of the original GGUF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerFragmentSpec {
+    pub kind: FragmentKind,
+    /// Ascending, non-adjacent absolute ranges. The fragment's content stream
+    /// is their concatenation in this order.
+    pub ranges: Vec<FileByteRange>,
+    /// Tensors in ascending offset order; empty for the header.
+    pub tensors: Vec<FragmentTensor>,
+    pub byte_len: u64,
+    /// Lowercase hex SHA-256 of the content stream. Only
+    /// [`seal_gguf_fragment_layout`] sets it, from a file matching the CID.
+    pub sha256_hex: Option<String>,
+}
+
+impl LayerFragmentSpec {
+    fn from_tensors(kind: FragmentKind, mut tensors: Vec<FragmentTensor>) -> Result<Self> {
+        tensors.sort_unstable_by_key(|tensor| tensor.offset);
+        let ranges = coalesce_ranges(tensors.iter().map(|tensor| FileByteRange {
+            offset: tensor.offset,
+            len: tensor.len,
+        }));
+        Ok(Self {
+            kind,
+            byte_len: range_bytes(&ranges)?,
+            ranges,
+            tensors,
+            sha256_hex: None,
+        })
+    }
+
+    /// The fragment's 32-byte content ID (for `/phase/blob/1.0.0`) once sealed.
+    pub fn content_id(&self) -> Option<[u8; 32]> {
+        hex::decode(self.sha256_hex.as_deref()?)
+            .ok()?
+            .try_into()
+            .ok()
+    }
+}
+
+/// Plan-independent fragment layout of one verified GGUF revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufFragmentLayout {
+    pub model_cid_hex: String,
+    pub architecture: String,
+    pub file_size_bytes: u64,
+    pub alignment: u64,
+    pub data_offset: u64,
+    pub header: LayerFragmentSpec,
+    pub shared: LayerFragmentSpec,
+    /// One fragment per transformer block, in layer order.
+    pub layers: Vec<LayerFragmentSpec>,
+}
+
+impl GgufFragmentLayout {
+    /// Header, shared tensors, then every block in layer order.
+    pub fn fragments(&self) -> impl Iterator<Item = &LayerFragmentSpec> {
+        std::iter::once(&self.header)
+            .chain(std::iter::once(&self.shared))
+            .chain(&self.layers)
+    }
+
+    fn fragments_mut(&mut self) -> impl Iterator<Item = &mut LayerFragmentSpec> {
+        std::iter::once(&mut self.header)
+            .chain(std::iter::once(&mut self.shared))
+            .chain(self.layers.iter_mut())
+    }
+
+    /// Every fragment carries a digest. That alone proves nothing: only a
+    /// [`SealedGgufFragmentLayout`] has digests computed from the file.
+    pub fn has_digests(&self) -> bool {
+        self.fragments()
+            .all(|fragment| fragment.sha256_hex.is_some())
+    }
+}
+
+/// A fragment layout whose digests [`seal_gguf_fragment_layout`] computed
+/// from a file whose whole SHA-256 is the model CID. Nothing else can build
+/// one, and it cannot be deserialized, so holding one proves the digests
+/// came from the verified bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedGgufFragmentLayout(GgufFragmentLayout);
+
+impl SealedGgufFragmentLayout {
+    pub fn layout(&self) -> &GgufFragmentLayout {
+        &self.0
+    }
+
+    /// Pair this verified layout with a ready slice plan of the same model.
+    pub fn manifest_for(&self, plan: &SliceQuorumPlan) -> Result<SealedFragmentManifest> {
+        build_fragment_manifest(&self.0, plan).map(SealedFragmentManifest)
+    }
+}
+
+/// A [`ModelFragmentManifest`] built from a [`SealedGgufFragmentLayout`];
+/// the only manifest [`sign_fragment_manifest`] accepts.
+///
+/// ```compile_fail
+/// # use lucidd::shard_plan::{ModelFragmentManifest, SealedFragmentManifest};
+/// # fn forge(claimed: ModelFragmentManifest) -> SealedFragmentManifest {
+/// SealedFragmentManifest(claimed) // private: digests cannot be asserted
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedFragmentManifest(ModelFragmentManifest);
+
+impl SealedFragmentManifest {
+    pub fn manifest(&self) -> &ModelFragmentManifest {
+        &self.0
+    }
+}
+
+/// Read the fragment layout from the header and tensor table only. Fragment
+/// digests stay unset; use [`seal_gguf_fragment_layout`] to compute them.
+pub fn inspect_gguf_fragment_layout(
+    path: &Path,
+    model_cid_hex: &str,
+) -> Result<GgufFragmentLayout> {
+    let model_cid_hex = normalized_digest_hex(model_cid_hex)?;
+    fragment_layout(read_gguf_shards(path)?, model_cid_hex)
+}
+
+/// Parse the layout and hash the file in one forward pass with no seeks.
+/// The header bytes the parser reads are the bytes hashed into the
+/// whole-file digest, which must equal `model_cid_hex`, so every fragment
+/// digest and extent is bound to the verified model revision.
+pub fn seal_gguf_fragment_layout(
+    path: &Path,
+    model_cid_hex: &str,
+) -> Result<SealedGgufFragmentLayout> {
+    let model_cid_hex = normalized_digest_hex(model_cid_hex)?;
+    let (file, file_size_bytes) = open_gguf_file(path)?;
+    seal_fragment_layout(
+        GgufHeaderReader::new(file, file_size_bytes, true),
+        model_cid_hex,
+    )
+}
+
+fn seal_fragment_layout<R: Read + Seek>(
+    mut reader: GgufHeaderReader<R>,
+    model_cid_hex: String,
+) -> Result<SealedGgufFragmentLayout> {
+    let inspected = read_gguf_header(&mut reader)?;
+    let mut layout = fragment_layout(inspected, model_cid_hex)?;
+    let prefix = reader
+        .digest
+        .take()
+        .context("sealing needs a hashing header reader")?;
+    let digests = hash_fragment_streams(&mut reader.file, &layout, reader.position, prefix)?;
+    for (fragment, digest) in layout.fragments_mut().zip(digests) {
+        fragment.sha256_hex = Some(hex::encode(digest));
+    }
+    Ok(SealedGgufFragmentLayout(layout))
+}
+
+fn fragment_layout(inspected: InspectedGguf, model_cid_hex: String) -> Result<GgufFragmentLayout> {
+    let InspectedGguf {
+        metadata,
+        alignment,
+        data_offset,
+        tensors,
+        ..
+    } = inspected;
+    if tensors.is_empty() {
+        bail!("GGUF has no tensors to fragment");
+    }
+    let mut shared = Vec::new();
+    let mut blocks: Vec<Vec<FragmentTensor>> =
+        (0..metadata.block_count).map(|_| Vec::new()).collect();
+    for tensor in tensors {
+        let fragment_tensor = FragmentTensor {
+            offset: data_offset
+                .checked_add(tensor.offset)
+                .context("GGUF tensor offset overflow")?,
+            name: tensor.name,
+            len: tensor.bytes,
+        };
+        match tensor.layer {
+            Some(layer) => blocks
+                .get_mut(layer as usize)
+                .context("GGUF tensor layer index out of bounds")?
+                .push(fragment_tensor),
+            None => shared.push(fragment_tensor),
+        }
+    }
+    if shared.is_empty() {
+        bail!("GGUF has no shared embedding or output tensors");
+    }
+    if let Some(layer) = blocks.iter().position(Vec::is_empty) {
+        bail!("GGUF layer {layer} has no tensors and cannot be fragmented");
+    }
+    let layers = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(layer, tensors)| {
+            LayerFragmentSpec::from_tensors(
+                FragmentKind::Block {
+                    layer: layer as u32,
+                },
+                tensors,
+            )
+        })
+        .collect::<Result<_>>()?;
+    Ok(GgufFragmentLayout {
+        model_cid_hex,
+        architecture: metadata.architecture,
+        file_size_bytes: metadata.file_size_bytes,
+        alignment,
+        data_offset,
+        header: header_fragment(data_offset),
+        shared: LayerFragmentSpec::from_tensors(FragmentKind::Shared, shared)?,
+        layers,
+    })
+}
+
+fn header_fragment(data_offset: u64) -> LayerFragmentSpec {
+    LayerFragmentSpec {
+        kind: FragmentKind::Header,
+        ranges: vec![FileByteRange {
+            offset: 0,
+            len: data_offset,
+        }],
+        tensors: Vec::new(),
+        byte_len: data_offset,
+        sha256_hex: None,
+    }
+}
+
+/// Continue one forward pass from `start`, where `prefix` already hashes
+/// bytes `[0, start)`: the whole-file SHA-256 must equal the layout's model
+/// CID, and each fragment hasher sees exactly its ranges. `start` never
+/// exceeds `data_offset`, so only the header fragment began before it.
+fn hash_fragment_streams(
+    reader: &mut impl Read,
+    layout: &GgufFragmentLayout,
+    start: u64,
+    prefix: Sha256,
+) -> Result<Vec<[u8; 32]>> {
+    if start > layout.data_offset {
+        bail!("GGUF header extends past its data section");
+    }
+    let mut segments: Vec<(u64, u64, usize)> = layout
+        .fragments()
+        .enumerate()
+        .flat_map(|(index, fragment)| {
+            fragment
+                .ranges
+                .iter()
+                .map(move |range| (range.offset, range.end(), index))
+        })
+        .collect();
+    segments.sort_unstable();
+    let mut hashers = vec![Sha256::new(); layout.layers.len() + 2];
+    let mut whole = prefix.clone();
+    hashers[0] = prefix;
+    let mut buffer = vec![0_u8; FRAGMENT_HASH_BUFFER_BYTES];
+    let mut position = start;
+    let mut next = 0;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let chunk = &buffer[..read];
+        whole.update(chunk);
+        let chunk_end = position + read as u64;
+        while let Some(&(start, end, index)) = segments.get(next) {
+            if start >= chunk_end {
+                break;
+            }
+            let (from, to) = (start.max(position), end.min(chunk_end));
+            if from < to {
+                hashers[index].update(&chunk[(from - position) as usize..(to - position) as usize]);
+            }
+            if end > chunk_end {
+                break;
+            }
+            next += 1;
+        }
+        position = chunk_end;
+        if position > layout.file_size_bytes {
+            bail!("GGUF file grew while it was hashed");
+        }
+    }
+    if position != layout.file_size_bytes || next != segments.len() {
+        bail!("GGUF file changed size while it was hashed");
+    }
+    if hex::encode(whole.finalize()) != layout.model_cid_hex {
+        bail!(
+            "GGUF file does not match model CID {}",
+            layout.model_cid_hex
+        );
+    }
+    Ok(hashers
+        .into_iter()
+        .map(|hasher| hasher.finalize().into())
+        .collect())
+}
+
+/// The block bytes of one discrete slice of a [`SliceQuorumPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceFragmentSpec {
+    pub slice_index: u32,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    /// Coalesced ranges of every block tensor in `layer_start..layer_end`.
+    pub ranges: Vec<FileByteRange>,
+    pub byte_len: u64,
+}
+
+/// What one plan participant must hold, paired by index with
+/// [`SliceQuorumPlan::assignments`]. Peer identities stay out of the
+/// manifest: the plan fingerprint commits to them without listing them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignmentFragments {
+    /// The coordinator, always last, also holds the header and shared tensors.
+    pub coordinator: bool,
+    pub slice_start: u32,
+    pub slice_end: u32,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    /// Bytes of every fragment this participant holds.
+    pub fragment_bytes: u64,
+}
+
+/// Content-addressed fragments of one verified GGUF, bound to one ready
+/// slice plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFragmentManifest {
+    pub schema_version: u32,
+    pub model_cid_hex: String,
+    pub architecture: String,
+    pub file_size_bytes: u64,
+    pub alignment: u64,
+    pub data_offset: u64,
+    pub total_layers: u32,
+    /// The planner's sizing target behind `required_slices`.
+    pub slice_target_bytes: u64,
+    pub required_slices: u32,
+    /// Bytes the plan reserves per slice (weights, KV cache and margin).
+    pub slice_bytes: u64,
+    /// The `SliceQuorumPlan::plan_fingerprint` this manifest pairs with.
+    pub plan_fingerprint_hex: String,
+    pub header: LayerFragmentSpec,
+    pub shared: LayerFragmentSpec,
+    pub layers: Vec<LayerFragmentSpec>,
+    pub slices: Vec<SliceFragmentSpec>,
+    /// Helpers in tensor-split order, then the coordinator.
+    pub assignments: Vec<AssignmentFragments>,
+}
+
+/// Pair a fragment layout with a ready slice plan of the same model.
+pub fn build_fragment_manifest(
+    layout: &GgufFragmentLayout,
+    plan: &SliceQuorumPlan,
+) -> Result<ModelFragmentManifest> {
+    // Bound every count that sizes an allocation or a loop before using it.
+    // `required_slices` is outside the plan fingerprint, so it is checked
+    // against the layout here rather than trusted.
+    if plan.state != QuorumState::Ready
+        || !(1..=MAX_SHARD_STAGES).contains(&plan.assignments.len())
+        || plan.plan_fingerprint != slice_fingerprint(plan)?
+    {
+        bail!("expected a ready, fingerprinted slice plan with 1..={MAX_SHARD_STAGES} devices");
+    }
+    if plan.model_cid != layout.model_cid_hex {
+        bail!("the slice plan is for a different model");
+    }
+    let total_layers = u32::try_from(layout.layers.len()).context("too many GGUF layers")?;
+    let slices = plan.required_slices;
+    if !(1..=total_layers.min(MAX_MODEL_SLICES)).contains(&slices)
+        || plan.assignments.last().map(|device| device.layer_end) != Some(total_layers)
+    {
+        bail!("the slice plan does not cover this model's layers");
+    }
+    let mut assignments = Vec::with_capacity(plan.assignments.len());
+    let mut slice_start = 0_u32;
+    for (index, device) in plan.assignments.iter().enumerate() {
+        let coordinator = device.peer_id.is_none();
+        let slice_end = slice_start
+            .checked_add(device.slices)
+            .filter(|end| *end <= slices)
+            .context("slice assignment exceeds the plan's slices")?;
+        if coordinator != (index + 1 == plan.assignments.len())
+            || device.slices == 0
+            || device.layer_start != layer_boundary(slice_start, total_layers, slices)
+            || device.layer_end != layer_boundary(slice_end, total_layers, slices)
+        {
+            bail!("slice assignment {index} does not match the plan's slice boundaries");
+        }
+        assignments.push(AssignmentFragments {
+            coordinator,
+            slice_start,
+            slice_end,
+            layer_start: device.layer_start,
+            layer_end: device.layer_end,
+            fragment_bytes: assignment_bytes(
+                &layout.layers,
+                [&layout.header, &layout.shared],
+                device.layer_start,
+                device.layer_end,
+                coordinator,
+            )?,
+        });
+        slice_start = slice_end;
+    }
+    let manifest = ModelFragmentManifest {
+        schema_version: FRAGMENT_MANIFEST_SCHEMA_VERSION,
+        model_cid_hex: layout.model_cid_hex.clone(),
+        architecture: layout.architecture.clone(),
+        file_size_bytes: layout.file_size_bytes,
+        alignment: layout.alignment,
+        data_offset: layout.data_offset,
+        total_layers,
+        slice_target_bytes: DEFAULT_SLICE_TARGET_BYTES,
+        required_slices: slices,
+        slice_bytes: plan.slice_bytes,
+        plan_fingerprint_hex: hex::encode(plan.plan_fingerprint),
+        header: layout.header.clone(),
+        shared: layout.shared.clone(),
+        layers: layout.layers.clone(),
+        slices: (0..slices)
+            .map(|index| slice_fragment(&layout.layers, index, slices))
+            .collect::<Result<_>>()?,
+        assignments,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn slice_fragment(
+    layers: &[LayerFragmentSpec],
+    slice_index: u32,
+    slices: u32,
+) -> Result<SliceFragmentSpec> {
+    let total_layers = layers.len() as u32;
+    let layer_start = layer_boundary(slice_index, total_layers, slices);
+    let layer_end = layer_boundary(slice_index + 1, total_layers, slices);
+    let mut ranges: Vec<_> = layers
+        .get(layer_start as usize..layer_end as usize)
+        .context("slice is outside the model's layers")?
+        .iter()
+        .flat_map(|fragment| fragment.ranges.iter().copied())
+        .collect();
+    ranges.sort_unstable_by_key(|range| range.offset);
+    let ranges = coalesce_ranges(ranges);
+    Ok(SliceFragmentSpec {
+        slice_index,
+        layer_start,
+        layer_end,
+        byte_len: range_bytes(&ranges)?,
+        ranges,
+    })
+}
+
+/// Bytes a participant holds: its blocks, plus the header and shared
+/// tensors (`fixed`) for the coordinator.
+fn assignment_bytes(
+    layers: &[LayerFragmentSpec],
+    fixed: [&LayerFragmentSpec; 2],
+    layer_start: u32,
+    layer_end: u32,
+    coordinator: bool,
+) -> Result<u64> {
+    let fixed: &[&LayerFragmentSpec] = if coordinator { &fixed } else { &[] };
+    layers
+        .get(layer_start as usize..layer_end as usize)
+        .context("assignment is outside the model's layers")?
+        .iter()
+        .chain(fixed.iter().copied())
+        .try_fold(0_u64, |total, fragment| {
+            total.checked_add(fragment.byte_len)
+        })
+        .context("assignment byte count overflow")
+}
+
+impl ModelFragmentManifest {
+    /// Header, shared tensors, then every block in layer order.
+    pub fn fragments(&self) -> impl Iterator<Item = &LayerFragmentSpec> {
+        std::iter::once(&self.header)
+            .chain(std::iter::once(&self.shared))
+            .chain(&self.layers)
+    }
+
+    /// Every fragment carries a digest; see [`SealedFragmentManifest`] for
+    /// digests that were computed from the file.
+    pub fn has_digests(&self) -> bool {
+        self.fragments()
+            .all(|fragment| fragment.sha256_hex.is_some())
+    }
+
+    /// Domain-separated SHA-256 of the canonical manifest encoding.
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        domain_digest(FRAGMENT_MANIFEST_DOMAIN, self)
+    }
+
+    /// The fragments assignment `index` must hold before its load.
+    pub fn assignment_fragments(&self, index: usize) -> Option<Vec<&LayerFragmentSpec>> {
+        let assignment = self.assignments.get(index)?;
+        let mut fragments = Vec::new();
+        if assignment.coordinator {
+            fragments.extend([&self.header, &self.shared]);
+        }
+        fragments.extend(
+            self.layers
+                .get(assignment.layer_start as usize..assignment.layer_end as usize)?,
+        );
+        Some(fragments)
+    }
+
+    /// Check every structural invariant a receiver relies on: bounded
+    /// counts, unique tensor names, exact tensor extents that tile the data
+    /// section as GGUF requires, canonical coalesced ranges, and slices and
+    /// assignments that cover every layer exactly once.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != FRAGMENT_MANIFEST_SCHEMA_VERSION {
+            bail!(
+                "unsupported fragment manifest schema {}",
+                self.schema_version
+            );
+        }
+        if normalized_digest_hex(&self.model_cid_hex)? != self.model_cid_hex
+            || normalized_digest_hex(&self.plan_fingerprint_hex)? != self.plan_fingerprint_hex
+        {
+            bail!("manifest digests must be lowercase hex");
+        }
+        if self.file_size_bytes > crate::registry::MAX_MODEL_SIZE_BYTES
+            || !self.alignment.is_power_of_two()
+            || self.alignment > MAX_GGUF_ALIGNMENT
+            || self.data_offset == 0
+            || !self.data_offset.is_multiple_of(self.alignment)
+            || self.data_offset > self.file_size_bytes
+        {
+            bail!("invalid GGUF geometry in fragment manifest");
+        }
+        let layers = self.total_layers;
+        if !(1..=MAX_GGUF_LAYERS).contains(&layers) || self.layers.len() != layers as usize {
+            bail!("fragment manifest must carry one fragment per layer");
+        }
+        let slices = self.required_slices;
+        if !(1..=layers.min(MAX_MODEL_SLICES)).contains(&slices)
+            || self.slices.len() != slices as usize
+        {
+            bail!("fragment manifest must carry one entry per plan slice");
+        }
+        if !(1..=MAX_SHARD_STAGES).contains(&self.assignments.len()) {
+            bail!("fragment manifest has an invalid assignment count");
+        }
+        let tensor_count: usize = self.fragments().map(|f| f.tensors.len()).sum();
+        if tensor_count as u64 > MAX_GGUF_TENSORS {
+            bail!("fragment manifest lists too many tensors");
+        }
+        let header = LayerFragmentSpec {
+            sha256_hex: self.header.sha256_hex.clone(),
+            ..header_fragment(self.data_offset)
+        };
+        if self.header != header {
+            bail!("header fragment must be exactly [0, data_offset)");
+        }
+        check_sha256_hex(&self.header)?;
+        self.check_tensor_fragment(&self.shared, FragmentKind::Shared)?;
+        for (layer, fragment) in self.layers.iter().enumerate() {
+            let kind = FragmentKind::Block {
+                layer: layer as u32,
+            };
+            self.check_tensor_fragment(fragment, kind)?;
+        }
+        // Names are unique, and in offset order the tensors tile the data
+        // section the way ggml requires of a tensor table: each starts where
+        // the previous padded payload ends. No byte is in two fragments.
+        let mut names = HashSet::with_capacity(tensor_count);
+        let mut extents = Vec::with_capacity(tensor_count);
+        for tensor in self.fragments().flat_map(|fragment| &fragment.tensors) {
+            if !names.insert(tensor.name.as_str()) {
+                bail!("fragment manifest lists a tensor name twice");
+            }
+            extents.push((tensor.offset, tensor.len));
+        }
+        extents.sort_unstable();
+        let mut expected_offset = self.data_offset;
+        for (offset, len) in extents {
+            if offset != expected_offset {
+                bail!("fragment tensors do not tile the GGUF data section");
+            }
+            expected_offset = len
+                .div_ceil(self.alignment)
+                .checked_mul(self.alignment)
+                .and_then(|padded| offset.checked_add(padded))
+                .context("fragment tensor offset overflow")?;
+        }
+
+        for (index, slice) in self.slices.iter().enumerate() {
+            if *slice != slice_fragment(&self.layers, index as u32, slices)? {
+                bail!("slice {index} does not match its layers");
+            }
+        }
+        let mut next_slice = 0;
+        for (index, assignment) in self.assignments.iter().enumerate() {
+            let last = index + 1 == self.assignments.len();
+            if assignment.coordinator != last
+                || assignment.slice_start != next_slice
+                || assignment.slice_end <= assignment.slice_start
+                || assignment.slice_end > slices
+                || assignment.layer_start != layer_boundary(assignment.slice_start, layers, slices)
+                || assignment.layer_end != layer_boundary(assignment.slice_end, layers, slices)
+                || assignment.fragment_bytes
+                    != assignment_bytes(
+                        &self.layers,
+                        [&self.header, &self.shared],
+                        assignment.layer_start,
+                        assignment.layer_end,
+                        assignment.coordinator,
+                    )?
+            {
+                bail!("assignment {index} does not match the plan's slices");
+            }
+            next_slice = assignment.slice_end;
+        }
+        if next_slice != slices {
+            bail!("assignments do not cover every slice");
+        }
+        Ok(())
+    }
+
+    /// A shared or block fragment lists real tensor extents of its kind, and
+    /// its ranges are exactly those extents, coalesced.
+    fn check_tensor_fragment(
+        &self,
+        fragment: &LayerFragmentSpec,
+        kind: FragmentKind,
+    ) -> Result<()> {
+        if fragment.kind != kind || fragment.tensors.is_empty() {
+            bail!("{kind:?} fragment is malformed");
+        }
+        let mut previous_end = self.data_offset;
+        for tensor in &fragment.tensors {
+            let end = tensor
+                .offset
+                .checked_add(tensor.len)
+                .filter(|end| *end <= self.file_size_bytes);
+            let layer = tensor
+                .name
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(index, _)| index.parse::<u32>().ok());
+            let right_kind = match kind {
+                FragmentKind::Block { layer: expected } => layer == Some(expected),
+                FragmentKind::Shared => !tensor.name.starts_with("blk."),
+                FragmentKind::Header => false,
+            };
+            if !right_kind
+                || tensor.name.is_empty()
+                || tensor.name.len() >= GGML_MAX_NAME_BYTES
+                || tensor.len == 0
+                || tensor.offset < previous_end
+                || !(tensor.offset - self.data_offset).is_multiple_of(self.alignment)
+            {
+                bail!("{kind:?} fragment has an invalid tensor extent");
+            }
+            previous_end = end.context("fragment tensor extends past the file")?;
+        }
+        let ranges = coalesce_ranges(fragment.tensors.iter().map(|tensor| FileByteRange {
+            offset: tensor.offset,
+            len: tensor.len,
+        }));
+        if fragment.ranges != ranges || fragment.byte_len != range_bytes(&ranges)? {
+            bail!("{kind:?} fragment ranges do not match its tensors");
+        }
+        check_sha256_hex(fragment)
+    }
+}
+
+fn check_sha256_hex(fragment: &LayerFragmentSpec) -> Result<()> {
+    match &fragment.sha256_hex {
+        Some(digest) if normalized_digest_hex(digest)? != *digest => {
+            bail!("fragment digests must be lowercase hex")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Coordinator-signed fragment manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedModelFragmentManifest {
+    pub manifest: ModelFragmentManifest,
+    pub signer_pubkey_hex: String,
+    pub signature_hex: String,
+}
+
+/// Sign a manifest built from a [`SealedGgufFragmentLayout`] with the
+/// coordinator's node identity. A hand-assembled [`ModelFragmentManifest`]
+/// cannot be signed, whatever digests it claims.
+pub fn sign_fragment_manifest(
+    signer: &NodeIdentity,
+    manifest: SealedFragmentManifest,
+) -> Result<SignedModelFragmentManifest> {
+    let SealedFragmentManifest(manifest) = manifest;
+    let signature = signer.signing_key().sign(&manifest.digest()?);
+    Ok(SignedModelFragmentManifest {
+        manifest,
+        signer_pubkey_hex: hex::encode(signer.peer_id_bytes()),
+        signature_hex: hex::encode(signature.to_bytes()),
+    })
+}
+
+/// Verify a manifest against the coordinator key the caller already trusts
+/// (the enrolled Tier-1 coordinator), never against the key it carries.
+pub fn verify_fragment_manifest(
+    signed: &SignedModelFragmentManifest,
+    trusted_signer_hex: &str,
+) -> Result<()> {
+    let key = parse_verifying_key_hex(trusted_signer_hex)?;
+    if !signed
+        .signer_pubkey_hex
+        .eq_ignore_ascii_case(trusted_signer_hex)
+    {
+        bail!("fragment manifest is not signed by the trusted coordinator");
+    }
+    let signature = parse_signature_hex(&signed.signature_hex)?;
+    key.verify(&signed.manifest.digest()?, &signature)
+        .map_err(|_| anyhow::anyhow!("fragment manifest signature verification failed"))?;
+    signed.manifest.validate()?;
+    if !signed.manifest.has_digests() {
+        bail!("fragment manifest carries fragments without digests");
+    }
+    Ok(())
+}
+
+/// Merge exactly adjacent ranges of an offset-sorted sequence.
+fn coalesce_ranges(sorted: impl IntoIterator<Item = FileByteRange>) -> Vec<FileByteRange> {
+    let mut merged: Vec<FileByteRange> = Vec::new();
+    for range in sorted {
+        match merged.last_mut() {
+            Some(last) if last.end() == range.offset => {
+                last.len = last.len.saturating_add(range.len);
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+fn range_bytes(ranges: &[FileByteRange]) -> Result<u64> {
+    ranges
+        .iter()
+        .try_fold(0_u64, |total, range| total.checked_add(range.len))
+        .context("fragment byte count overflow")
+}
+
+fn normalized_digest_hex(raw: &str) -> Result<String> {
+    if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("expected a 64-character hex SHA-256 digest");
+    }
+    Ok(raw.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -2237,5 +3122,758 @@ mod tests {
         invalid[8..16].copy_from_slice(&(MAX_GGUF_TENSORS + 1).to_le_bytes());
         std::fs::write(&path, invalid).unwrap();
         assert!(inspect().is_err(), "oversized tensor table");
+    }
+
+    /// Tensors in file order: (name, dims, GGML type, payload bytes, offset
+    /// relative to the data section). The order is deliberately not
+    /// canonical: shared tensors sit between blocks, and two block tensors
+    /// leave alignment padding (12 and 24 bytes) after them.
+    const FRAGMENT_FIXTURE: [(&str, &[u64], u32, u64, u64); 9] = [
+        ("token_embd.weight", &[32, 8], 1, 512, 0),
+        ("blk.0.attn_norm.weight", &[5], 0, 20, 512),
+        ("blk.0.attn_q.weight", &[32, 4], 2, 72, 544),
+        ("blk.1.attn_norm.weight", &[8], 0, 32, 640),
+        ("output.weight", &[32, 3], 1, 192, 672),
+        ("blk.1.attn_q.weight", &[32, 2], 1, 128, 864),
+        ("blk.2.ffn_down.weight", &[32, 4], 1, 256, 992),
+        ("output_norm.weight", &[32], 0, 128, 1248),
+        ("blk.2.attn_norm.weight", &[8], 0, 32, 1376),
+    ];
+    const FRAGMENT_PADDING_BYTE: u8 = 0xee;
+
+    /// A three-layer GGUF v3 file with distinct bytes in every tensor and
+    /// `0xee` in every alignment gap. Returns the bytes and the data offset.
+    fn fragment_fixture() -> (Vec<u8>, u64) {
+        let mut file = b"GGUF".to_vec();
+        file.extend_from_slice(&3_u32.to_le_bytes());
+        file.extend_from_slice(&(FRAGMENT_FIXTURE.len() as u64).to_le_bytes());
+        file.extend_from_slice(&3_u64.to_le_bytes());
+        write_gguf_string(&mut file, "general.architecture");
+        file.extend_from_slice(&8_u32.to_le_bytes());
+        write_gguf_string(&mut file, "llama");
+        write_gguf_u32(&mut file, "llama.block_count", 3);
+        write_gguf_u32(&mut file, "llama.embedding_length", 32);
+        let mut next = 0_u64;
+        for (name, dims, dtype, bytes, offset) in FRAGMENT_FIXTURE {
+            assert_eq!(
+                offset,
+                next.div_ceil(32) * 32,
+                "fixture offsets are aligned"
+            );
+            write_tensor_info(&mut file, name, dims, dtype, offset);
+            next = offset + bytes;
+        }
+        file.resize(file.len().div_ceil(32) * 32, 0);
+        let data_offset = file.len() as u64;
+        for (index, (_, _, _, bytes, offset)) in FRAGMENT_FIXTURE.into_iter().enumerate() {
+            file.resize((data_offset + offset) as usize, FRAGMENT_PADDING_BYTE);
+            file.extend((0..bytes).map(|byte| ((index as u64 * 37 + byte * 11) % 251) as u8));
+        }
+        (file, data_offset)
+    }
+
+    fn write_fragment_fixture(
+        dir: &tempfile::TempDir,
+    ) -> (std::path::PathBuf, Vec<u8>, u64, String) {
+        let (bytes, data_offset) = fragment_fixture();
+        let path = dir.path().join("fragments.gguf");
+        std::fs::write(&path, &bytes).unwrap();
+        let cid = hex::encode(Sha256::digest(&bytes));
+        (path, bytes, data_offset, cid)
+    }
+
+    /// A ready two-slice plan: `helper-a` holds layer 0 and the coordinator
+    /// holds layers 1 and 2 plus the shared tensors.
+    fn fragment_fixture_plan(path: &Path, cid: &str, helper: &str) -> SliceQuorumPlan {
+        let spec = inspect_gguf_shard_spec(path, cid.to_string(), "fixture".into()).unwrap();
+        assert_eq!(spec.layer_weight_bytes, [92, 160, 288]);
+        assert_eq!(
+            (spec.model.embedding_bytes, spec.model.lm_head_bytes),
+            (512, 320)
+        );
+        let layout = slice_layout(&spec, 0, false, Some(2)).unwrap();
+        assert_eq!(layout.slice_bytes, 493, "448 bytes of layers 1..3 plus 10%");
+        plan_slice_quorum(
+            &spec,
+            0,
+            false,
+            Some(2),
+            layout.coordinator_overhead_bytes + layout.slice_bytes,
+            "metal",
+            &[HelperSliceOffer {
+                peer_id: helper.to_string(),
+                usable_bytes: layout.slice_bytes,
+                backend: "cuda".into(),
+            }],
+        )
+        .unwrap()
+    }
+
+    fn range(offset: u64, len: u64) -> FileByteRange {
+        FileByteRange { offset, len }
+    }
+
+    #[test]
+    fn fragment_layout_covers_every_tensor_exactly_once_without_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, bytes, d, cid) = write_fragment_fixture(&dir);
+        let layout = inspect_gguf_fragment_layout(&path, &cid).unwrap();
+        assert_eq!(
+            (
+                layout.architecture.as_str(),
+                layout.alignment,
+                layout.data_offset
+            ),
+            ("llama", 32, d)
+        );
+        assert_eq!(layout.file_size_bytes, bytes.len() as u64);
+        assert!(!layout.has_digests());
+
+        // Golden extents: header is the exact file prefix, padding is in no
+        // fragment, and only exactly adjacent tensors coalesce.
+        assert_eq!(layout.header.ranges, [range(0, d)]);
+        assert!(layout.header.tensors.is_empty());
+        assert_eq!(
+            layout.shared.ranges,
+            [range(d, 512), range(d + 672, 192), range(d + 1248, 128)]
+        );
+        let ranges: Vec<_> = layout.layers.iter().map(|f| f.ranges.clone()).collect();
+        assert_eq!(
+            ranges,
+            [
+                vec![range(d + 512, 20), range(d + 544, 72)],
+                vec![range(d + 640, 32), range(d + 864, 128)],
+                vec![range(d + 992, 256), range(d + 1376, 32)],
+            ]
+        );
+        let lens: Vec<_> = layout.fragments().map(|f| f.byte_len).collect();
+        assert_eq!(lens, [d, 832, 92, 160, 288]);
+        for (layer, fragment) in layout.layers.iter().enumerate() {
+            assert_eq!(
+                fragment.kind,
+                FragmentKind::Block {
+                    layer: layer as u32
+                }
+            );
+            assert!(fragment
+                .tensors
+                .iter()
+                .all(|tensor| tensor.name.starts_with(&format!("blk.{layer}."))));
+        }
+
+        // Every tensor appears once, at its exact extent.
+        let mut listed: Vec<_> = layout
+            .fragments()
+            .flat_map(|f| f.tensors.iter())
+            .map(|t| (t.name.as_str(), t.offset - d, t.len))
+            .collect();
+        listed.sort_unstable_by_key(|(_, offset, _)| *offset);
+        let expected: Vec<_> = FRAGMENT_FIXTURE
+            .iter()
+            .map(|(name, _, _, len, offset)| (*name, *offset, *len))
+            .collect();
+        assert_eq!(listed, expected);
+
+        // No byte is in two fragments; the only uncovered bytes are padding.
+        let mut all: Vec<_> = layout
+            .fragments()
+            .flat_map(|f| f.ranges.iter().copied())
+            .collect();
+        all.sort_unstable_by_key(|r| r.offset);
+        assert_eq!(all.first().unwrap().offset, 0);
+        assert_eq!(all.last().unwrap().end(), bytes.len() as u64);
+        let gaps: Vec<_> = all
+            .windows(2)
+            .filter(|pair| pair[0].end() != pair[1].offset)
+            .map(|pair| {
+                assert!(pair[0].end() < pair[1].offset, "fragments overlap");
+                pair[0].end()..pair[1].offset
+            })
+            .collect();
+        assert_eq!(gaps, [d + 532..d + 544, d + 616..d + 640]);
+        for gap in gaps {
+            assert!(bytes[gap.start as usize..gap.end as usize]
+                .iter()
+                .all(|byte| *byte == FRAGMENT_PADDING_BYTE));
+        }
+
+        // A block without tensors cannot be fragmented.
+        let (mut missing, _) = fragment_fixture();
+        let at = missing
+            .windows(17)
+            .position(|w| w == b"llama.block_count")
+            .unwrap();
+        // The key is followed by its u32 type tag, then the value.
+        missing[at + 21..at + 25].copy_from_slice(&4_u32.to_le_bytes());
+        std::fs::write(&path, &missing).unwrap();
+        let error = inspect_gguf_fragment_layout(&path, &cid).unwrap_err();
+        assert!(error.to_string().contains("layer 3 has no tensors"));
+        assert!(inspect_gguf_fragment_layout(&path, "not-a-cid").is_err());
+    }
+
+    #[test]
+    fn manifest_pairs_one_to_one_with_a_ready_slice_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, d, cid) = write_fragment_fixture(&dir);
+        let plan = fragment_fixture_plan(&path, &cid, "helper-a");
+        assert_eq!(plan.state, QuorumState::Ready);
+        let layout = inspect_gguf_fragment_layout(&path, &cid).unwrap();
+        let manifest = build_fragment_manifest(&layout, &plan).unwrap();
+
+        assert_eq!(manifest.assignments.len(), plan.assignments.len());
+        for (fragments, device) in manifest.assignments.iter().zip(&plan.assignments) {
+            assert_eq!(fragments.coordinator, device.peer_id.is_none());
+            assert_eq!(
+                (fragments.layer_start, fragments.layer_end),
+                (device.layer_start, device.layer_end)
+            );
+            assert_eq!(fragments.slice_end - fragments.slice_start, device.slices);
+        }
+        assert_eq!(
+            manifest.assignments,
+            [
+                AssignmentFragments {
+                    coordinator: false,
+                    slice_start: 0,
+                    slice_end: 1,
+                    layer_start: 0,
+                    layer_end: 1,
+                    fragment_bytes: 92,
+                },
+                AssignmentFragments {
+                    coordinator: true,
+                    slice_start: 1,
+                    slice_end: 2,
+                    layer_start: 1,
+                    layer_end: 3,
+                    fragment_bytes: 448 + d + 832,
+                },
+            ]
+        );
+        assert_eq!(
+            manifest.slices,
+            [
+                SliceFragmentSpec {
+                    slice_index: 0,
+                    layer_start: 0,
+                    layer_end: 1,
+                    ranges: vec![range(d + 512, 20), range(d + 544, 72)],
+                    byte_len: 92,
+                },
+                // Layer 1's attn_q and layer 2's ffn_down are adjacent.
+                SliceFragmentSpec {
+                    slice_index: 1,
+                    layer_start: 1,
+                    layer_end: 3,
+                    ranges: vec![range(d + 640, 32), range(d + 864, 384), range(d + 1376, 32)],
+                    byte_len: 448,
+                },
+            ]
+        );
+        assert_eq!(
+            (
+                manifest.required_slices,
+                manifest.slice_bytes,
+                manifest.total_layers
+            ),
+            (2, 493, 3)
+        );
+        assert_eq!(manifest.slice_target_bytes, DEFAULT_SLICE_TARGET_BYTES);
+        assert_eq!(
+            manifest.plan_fingerprint_hex,
+            hex::encode(plan.plan_fingerprint)
+        );
+        let kinds = |index| {
+            manifest
+                .assignment_fragments(index)
+                .unwrap()
+                .iter()
+                .map(|f| f.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(0), [FragmentKind::Block { layer: 0 }]);
+        assert_eq!(
+            kinds(1),
+            [
+                FragmentKind::Header,
+                FragmentKind::Shared,
+                FragmentKind::Block { layer: 1 },
+                FragmentKind::Block { layer: 2 },
+            ]
+        );
+        assert!(manifest.assignment_fragments(2).is_none());
+        let json = serde_json::to_string(&manifest).unwrap();
+        assert!(!json.contains("helper-a"), "peer IDs stay out of manifests");
+
+        // Plans that do not pair with this layout are refused.
+        let mut waiting = plan.clone();
+        waiting.state = QuorumState::Waiting { missing_slices: 1 };
+        assert!(build_fragment_manifest(&layout, &waiting).is_err());
+        let mut stale = plan.clone();
+        stale.assignments[0].peer_id = Some("helper-b".into());
+        assert!(
+            build_fragment_manifest(&layout, &stale).is_err(),
+            "fingerprint"
+        );
+        let mut other_model = layout.clone();
+        other_model.model_cid_hex = "f".repeat(64);
+        assert!(build_fragment_manifest(&other_model, &plan).is_err());
+
+        // A receiver rejects any manifest that breaks an invariant.
+        manifest.validate().unwrap();
+        let broken = |edit: &dyn Fn(&mut ModelFragmentManifest)| {
+            let mut copy = manifest.clone();
+            edit(&mut copy);
+            copy.validate().is_err()
+        };
+        assert!(broken(&|m| m.slices[1].ranges[1].len -= 1));
+        assert!(broken(&|m| m.layers[0].tensors[1].offset = d + 640));
+        assert!(broken(
+            &|m| m.layers[0].tensors[1].name = "blk.1.attn_q.weight".into()
+        ));
+        assert!(broken(&|m| m.shared.ranges.reverse()));
+        assert!(broken(&|m| m.header.ranges[0].len -= 32));
+        assert!(broken(&|m| m.assignments[0].coordinator = true));
+        assert!(broken(&|m| m.assignments[1].fragment_bytes -= 1));
+        assert!(broken(&|m| m.assignments.truncate(1)));
+        assert!(broken(&|m| m.layers.truncate(2)));
+        assert!(broken(&|m| m.file_size_bytes = d + 1000));
+        assert!(broken(&|m| m.model_cid_hex.make_ascii_uppercase()));
+        // Each of these keeps every extent, range and total consistent, so only
+        // the named check can reject it.
+        let refusal = |edit: &dyn Fn(&mut ModelFragmentManifest)| {
+            let mut copy = manifest.clone();
+            edit(&mut copy);
+            copy.validate().unwrap_err().to_string()
+        };
+        let duplicate = refusal(&|m| m.layers[2].tensors[1].name = "blk.2.ffn_down.weight".into());
+        assert!(duplicate.contains("tensor name twice"), "{duplicate}");
+        let overlong = refusal(&|m| {
+            m.layers[2].tensors[1].name = format!("blk.2.{}", "x".repeat(GGML_MAX_NAME_BYTES - 6));
+        });
+        assert!(overlong.contains("invalid tensor extent"), "{overlong}");
+        // The last tensor moved one alignment unit later, inside a larger
+        // file: nothing overlaps, but the data section has a gap.
+        let gap = refusal(&|m| {
+            m.file_size_bytes += 64;
+            m.layers[2].tensors[1].offset += 32;
+            m.layers[2].ranges[1].offset += 32;
+            m.slices[1].ranges[2].offset += 32;
+        });
+        assert!(gap.contains("do not tile"), "{gap}");
+    }
+
+    #[test]
+    fn sealed_fragment_digests_match_sha256_of_the_exact_file_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, bytes, d, cid) = write_fragment_fixture(&dir);
+        let sealed = seal_gguf_fragment_layout(&path, &cid.to_ascii_uppercase()).unwrap();
+        let sealed = sealed.layout();
+        assert!(sealed.has_digests());
+        assert_eq!(sealed.model_cid_hex, cid);
+        for fragment in sealed.fragments() {
+            let mut hasher = Sha256::new();
+            for range in &fragment.ranges {
+                hasher.update(&bytes[range.offset as usize..range.end() as usize]);
+            }
+            let expected: [u8; 32] = hasher.finalize().into();
+            assert_eq!(fragment.sha256_hex, Some(hex::encode(expected)));
+            assert_eq!(fragment.content_id(), Some(expected));
+        }
+        let header: [u8; 32] = Sha256::digest(&bytes[..d as usize]).into();
+        assert_eq!(sealed.header.content_id(), Some(header));
+        // Hashing does not depend on how reads are chunked.
+        let unsealed = inspect_gguf_fragment_layout(&path, &cid).unwrap();
+        let hash = |reader: &mut dyn Read, start: u64, prefix: Sha256| {
+            hash_fragment_streams(&mut &mut *reader, &unsealed, start, prefix).unwrap()
+        };
+        let digests = hash(&mut std::io::Cursor::new(&bytes), 0, Sha256::new());
+        let mut trickle = TrickleReader(std::io::Cursor::new(&bytes));
+        assert_eq!(hash(&mut trickle, 0, Sha256::new()), digests);
+        // Resuming inside the header with its prefix already hashed, as
+        // sealing does after the parser, gives the same digests.
+        let parsed = 100;
+        let mut prefix = Sha256::new();
+        prefix.update(&bytes[..parsed]);
+        let mut rest = std::io::Cursor::new(&bytes[parsed..]);
+        assert_eq!(hash(&mut rest, parsed as u64, prefix), digests);
+        let mut resealed = unsealed.clone();
+        for (fragment, digest) in resealed.fragments_mut().zip(&digests) {
+            fragment.sha256_hex = Some(hex::encode(digest));
+        }
+        assert_eq!(resealed, *sealed);
+
+        // Metadata the parser skips is read and hashed, not sought past: this
+        // fixture's tokenizer array is skipped, yet its CID still matches.
+        let skipping = gguf_tensor_fixture(640);
+        let skipping_path = dir.path().join("skipping.gguf");
+        std::fs::write(&skipping_path, &skipping).unwrap();
+        let skipping_cid = hex::encode(Sha256::digest(&skipping));
+        let sealed_skipping = seal_gguf_fragment_layout(&skipping_path, &skipping_cid).unwrap();
+        let header_end = sealed_skipping.layout().data_offset as usize;
+        let header: [u8; 32] = Sha256::digest(&skipping[..header_end]).into();
+        assert_eq!(sealed_skipping.layout().header.content_id(), Some(header));
+
+        // A file that is not the CID's revision never yields digests.
+        let error = seal_gguf_fragment_layout(&path, &"0".repeat(64)).unwrap_err();
+        assert!(error.to_string().contains("does not match model CID"));
+        let mut tampered = bytes.clone();
+        tampered[(d + 1000) as usize] ^= 1;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(seal_gguf_fragment_layout(&path, &cid).is_err());
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(seal_gguf_fragment_layout(&path, &cid).is_err(), "truncated");
+    }
+
+    /// Returns at most seven bytes per read, so ranges straddle many chunks.
+    struct TrickleReader<R>(R);
+
+    impl<R: Read> Read for TrickleReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let len = buf.len().min(7);
+            self.0.read(&mut buf[..len])
+        }
+    }
+
+    #[test]
+    fn manifest_digest_is_deterministic_and_binds_every_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _, cid) = write_fragment_fixture(&dir);
+        let plan = fragment_fixture_plan(&path, &cid, "helper-a");
+        let build = || {
+            let sealed = seal_gguf_fragment_layout(&path, &cid).unwrap();
+            sealed.manifest_for(&plan).unwrap().manifest().clone()
+        };
+        let manifest = build();
+        let digest = manifest.digest().unwrap();
+        assert_eq!(build().digest().unwrap(), digest);
+        let decoded: ModelFragmentManifest =
+            serde_json::from_slice(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(decoded.digest().unwrap(), digest);
+        // Golden: a change to this value is a wire-format change and needs a
+        // new FRAGMENT_MANIFEST_SCHEMA_VERSION.
+        assert_eq!(
+            hex::encode(digest),
+            "06f898760e8c777f31d0d974e8775956a9f3f912cd23c22b1504ba07f89a8b78"
+        );
+
+        let other_helper = fragment_fixture_plan(&path, &cid, "helper-b");
+        let sealed = seal_gguf_fragment_layout(&path, &cid).unwrap();
+        let rebound = sealed.manifest_for(&other_helper).unwrap();
+        assert_ne!(
+            rebound.manifest().digest().unwrap(),
+            digest,
+            "bound to the plan"
+        );
+        let mut moved = manifest.clone();
+        moved.layers[2].ranges[1].offset += 1;
+        assert_ne!(moved.digest().unwrap(), digest);
+        let mut redigested = manifest.clone();
+        redigested.layers[1].sha256_hex = Some("0".repeat(64));
+        assert_ne!(redigested.digest().unwrap(), digest);
+    }
+
+    #[test]
+    fn signed_manifest_verifies_only_for_the_trusted_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _, cid) = write_fragment_fixture(&dir);
+        let plan = fragment_fixture_plan(&path, &cid, "helper-a");
+        let sealed = seal_gguf_fragment_layout(&path, &cid).unwrap();
+        let manifest = sealed.manifest_for(&plan).unwrap();
+        assert_eq!(
+            *manifest.manifest(),
+            build_fragment_manifest(sealed.layout(), &plan).unwrap()
+        );
+        let coordinator = NodeIdentity::generate();
+        let trusted = hex::encode(coordinator.peer_id_bytes());
+        let signed = sign_fragment_manifest(&coordinator, manifest.clone()).unwrap();
+        verify_fragment_manifest(&signed, &trusted).unwrap();
+        let decoded: SignedModelFragmentManifest =
+            serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+        verify_fragment_manifest(&decoded, &trusted).unwrap();
+
+        let intruder = NodeIdentity::generate();
+        let impostor = sign_fragment_manifest(&intruder, manifest.clone()).unwrap();
+        assert!(verify_fragment_manifest(&impostor, &trusted).is_err());
+        let mut relabeled = impostor.clone();
+        relabeled.signer_pubkey_hex.clone_from(&trusted);
+        assert!(verify_fragment_manifest(&relabeled, &trusted).is_err());
+        assert!(verify_fragment_manifest(&signed, &hex::encode(intruder.peer_id_bytes())).is_err());
+
+        let mut tampered = signed.clone();
+        tampered.manifest.layers[0].ranges[0].len += 1;
+        assert!(verify_fragment_manifest(&tampered, &trusted).is_err());
+        let mut swapped = signed.clone();
+        swapped.manifest.layers[2].sha256_hex = signed.manifest.layers[1].sha256_hex.clone();
+        assert!(verify_fragment_manifest(&swapped, &trusted).is_err());
+        // Signing takes only a `SealedFragmentManifest`, which nothing but
+        // a sealed layout builds (the type's `compile_fail` doctest).
+    }
+
+    /// Serves `before` until the first seek, then `after`: a file replaced
+    /// between parsing its header and rewinding to hash it.
+    struct ReplacedOnSeek {
+        before: std::io::Cursor<Vec<u8>>,
+        after: std::io::Cursor<Vec<u8>>,
+        replaced: bool,
+    }
+
+    impl Read for ReplacedOnSeek {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.replaced {
+                self.after.read(buf)
+            } else {
+                self.before.read(buf)
+            }
+        }
+    }
+
+    impl Seek for ReplacedOnSeek {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.replaced = true;
+            self.after.seek(position)
+        }
+    }
+
+    #[test]
+    fn sealing_hashes_the_header_it_parsed_without_rewinding() {
+        let (genuine, _) = fragment_fixture();
+        let size = genuine.len() as u64;
+        let cid = hex::encode(Sha256::digest(&genuine));
+        // A same-size forgery that moves each norm into the other layer.
+        let mut forged = genuine.clone();
+        for name in [b"blk.1.attn_norm.weight", b"blk.2.attn_norm.weight"] {
+            let at = genuine.windows(name.len()).position(|w| w == name).unwrap();
+            forged[at + 4] = if name[4] == b'1' { b'2' } else { b'1' };
+        }
+        let layout_of = |bytes: &[u8]| {
+            let mut reader =
+                GgufHeaderReader::new(std::io::Cursor::new(bytes.to_vec()), size, false);
+            fragment_layout(read_gguf_header(&mut reader).unwrap(), cid.clone()).unwrap()
+        };
+        assert_ne!(layout_of(&forged), layout_of(&genuine));
+
+        // Parsing the forgery and then rewinding onto the genuine bytes would
+        // pass the CID check with the forged extents. One forward pass hashes
+        // the forged header instead.
+        let mut swapped = ReplacedOnSeek {
+            before: std::io::Cursor::new(forged),
+            after: std::io::Cursor::new(genuine.clone()),
+            replaced: false,
+        };
+        let error =
+            seal_fragment_layout(GgufHeaderReader::new(&mut swapped, size, true), cid.clone())
+                .unwrap_err();
+        assert!(error.to_string().contains("does not match model CID"));
+        assert!(!swapped.replaced, "sealing never seeks");
+
+        let mut honest = ReplacedOnSeek {
+            before: std::io::Cursor::new(genuine.clone()),
+            after: std::io::Cursor::new(Vec::new()),
+            replaced: false,
+        };
+        let sealed =
+            seal_fragment_layout(GgufHeaderReader::new(&mut honest, size, true), cid.clone())
+                .unwrap();
+        assert!(!honest.replaced);
+        assert_eq!(sealed.layout().layers, {
+            let mut expected = layout_of(&genuine);
+            let mut plain = std::io::Cursor::new(&genuine);
+            let digests = hash_fragment_streams(&mut plain, &expected, 0, Sha256::new()).unwrap();
+            for (fragment, digest) in expected.fragments_mut().zip(digests) {
+                fragment.sha256_hex = Some(hex::encode(digest));
+            }
+            expected.layers
+        });
+    }
+
+    /// Two 64-byte F32 tensors with the given names and data offsets, and an
+    /// optional `general.alignment` entry (GGUF type tag, value bytes).
+    fn two_tensor_gguf(alignment: Option<(u32, &[u8])>, tensors: [(&str, u64); 2]) -> Vec<u8> {
+        let mut file = b"GGUF".to_vec();
+        file.extend_from_slice(&3_u32.to_le_bytes());
+        file.extend_from_slice(&2_u64.to_le_bytes());
+        file.extend_from_slice(&(2 + u64::from(alignment.is_some())).to_le_bytes());
+        write_gguf_string(&mut file, "general.architecture");
+        file.extend_from_slice(&8_u32.to_le_bytes());
+        write_gguf_string(&mut file, "llama");
+        write_gguf_u32(&mut file, "llama.block_count", 1);
+        if let Some((kind, value)) = alignment {
+            write_gguf_string(&mut file, "general.alignment");
+            file.extend_from_slice(&kind.to_le_bytes());
+            file.extend_from_slice(value);
+        }
+        for (name, offset) in tensors {
+            write_tensor_info(&mut file, name, &[16], 0, offset);
+        }
+        file.resize(file.len().div_ceil(64) * 64 + 256, 0x5a);
+        file
+    }
+
+    const TWO_TENSORS: [(&str, u64); 2] =
+        [("token_embd.weight", 0), ("blk.0.attn_norm.weight", 64)];
+
+    #[test]
+    fn gguf_alignment_tensor_order_and_names_follow_ggml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.gguf");
+        let inspect = |bytes: Vec<u8>| {
+            std::fs::write(&path, bytes).unwrap();
+            inspect_gguf_fragment_layout(&path, &"d".repeat(64))
+        };
+        assert_eq!(
+            inspect(two_tensor_gguf(None, TWO_TENSORS))
+                .unwrap()
+                .alignment,
+            32
+        );
+        for alignment in [32_u32, 64] {
+            let layout = inspect(two_tensor_gguf(
+                Some((4, &alignment.to_le_bytes())),
+                TWO_TENSORS,
+            ))
+            .unwrap();
+            assert_eq!(layout.alignment, u64::from(alignment));
+        }
+        // ggml accepts general.alignment only as a u32 power of two.
+        for (kind, value) in [
+            (10_u32, &32_u64.to_le_bytes()[..]),
+            (2, &32_u16.to_le_bytes()[..]),
+            (5, &32_i32.to_le_bytes()[..]),
+            (4, &48_u32.to_le_bytes()[..]),
+            (4, &0_u32.to_le_bytes()[..]),
+        ] {
+            assert!(
+                inspect(two_tensor_gguf(Some((kind, value)), TWO_TENSORS)).is_err(),
+                "alignment of type {kind}"
+            );
+        }
+
+        // Each tensor must start where the previous padded one ends, in
+        // table order: a reordered table or a gap fails even without overlap.
+        let reordered = [("token_embd.weight", 64), ("blk.0.attn_norm.weight", 0)];
+        let error = inspect(two_tensor_gguf(None, reordered)).unwrap_err();
+        assert!(error.to_string().contains("has offset 64, expected 0"));
+        let gap = [("token_embd.weight", 0), ("blk.0.attn_norm.weight", 128)];
+        let error = inspect(two_tensor_gguf(None, gap)).unwrap_err();
+        assert!(error.to_string().contains("has offset 128, expected 64"));
+        std::fs::write(&path, two_tensor_gguf(None, reordered)).unwrap();
+        assert!(inspect_gguf_shard_spec(&path, "d".repeat(64), "m".into()).is_err());
+
+        // Names are unique and shorter than GGML_MAX_NAME.
+        let duplicate = [
+            ("blk.0.attn_norm.weight", 0),
+            ("blk.0.attn_norm.weight", 64),
+        ];
+        let error = inspect(two_tensor_gguf(None, duplicate)).unwrap_err();
+        assert!(error.to_string().contains("duplicate GGUF tensor name"));
+        for (len, ok) in [
+            (GGML_MAX_NAME_BYTES - 1, true),
+            (GGML_MAX_NAME_BYTES, false),
+        ] {
+            let name = format!("blk.0.{}", "x".repeat(len - 6));
+            let tensors = [("token_embd.weight", 0), (name.as_str(), 64)];
+            assert_eq!(
+                inspect(two_tensor_gguf(None, tensors)).is_ok(),
+                ok,
+                "{len}-byte name"
+            );
+        }
+    }
+
+    /// Gate M3 smoke test on a real model:
+    /// `LUCID_FRAGMENT_GGUF=/path/model.gguf cargo test -p lucidd --lib
+    /// real_gguf -- --ignored --nocapture`. Also seals the file (one full
+    /// read) when `LUCID_FRAGMENT_SEAL=1`.
+    #[test]
+    #[ignore = "needs LUCID_FRAGMENT_GGUF pointing at a real GGUF"]
+    fn real_gguf_fragment_layout_tiles_its_data_section() {
+        let path = std::path::PathBuf::from(
+            std::env::var("LUCID_FRAGMENT_GGUF").expect("set LUCID_FRAGMENT_GGUF"),
+        );
+        let started = std::time::Instant::now();
+        let layout = inspect_gguf_fragment_layout(&path, &"0".repeat(64)).unwrap();
+        let mut extents: Vec<_> = layout
+            .fragments()
+            .flat_map(|fragment| &fragment.tensors)
+            .map(|tensor| (tensor.offset, tensor.len))
+            .collect();
+        extents.sort_unstable();
+        let mut expected = layout.data_offset;
+        for (offset, len) in &extents {
+            assert_eq!(*offset, expected);
+            expected = offset + len.div_ceil(layout.alignment) * layout.alignment;
+        }
+        let (last_offset, last_len) = extents.last().unwrap();
+        assert!(last_offset + last_len <= layout.file_size_bytes);
+        println!(
+            "{}: {} layers, {} tensors, header {} B, shared {} B, inspected in {:?}",
+            layout.architecture,
+            layout.layers.len(),
+            extents.len(),
+            layout.header.byte_len,
+            layout.shared.byte_len,
+            started.elapsed()
+        );
+        if std::env::var("LUCID_FRAGMENT_SEAL").as_deref() == Ok("1") {
+            let started = std::time::Instant::now();
+            let mut file = File::open(&path).unwrap();
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file, &mut hasher).unwrap();
+            let cid = hex::encode(hasher.finalize());
+            let sealed = seal_gguf_fragment_layout(&path, &cid).unwrap();
+            let mut unsealed = sealed.layout().clone();
+            for fragment in unsealed.fragments_mut() {
+                fragment.sha256_hex = None;
+            }
+            assert_eq!(unsealed.model_cid_hex, cid);
+            assert_eq!(
+                (unsealed.header, unsealed.shared, unsealed.layers),
+                (layout.header, layout.shared, layout.layers)
+            );
+            println!("sealed {cid} in {:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn manifest_construction_bounds_counts_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, _, cid) = write_fragment_fixture(&dir);
+        let plan = fragment_fixture_plan(&path, &cid, "helper-a");
+        let layout = inspect_gguf_fragment_layout(&path, &cid).unwrap();
+
+        // `required_slices` is outside the plan fingerprint. Three billion
+        // slices whose boundaries still land on the plan's layer ranges would
+        // otherwise size the per-slice vector.
+        let mut huge = plan.clone();
+        huge.required_slices = 3_000_000_000;
+        huge.assignments[0].slices = 1_000_000_000;
+        huge.assignments[1].slices = 2_000_000_000;
+        assert_eq!(slice_fingerprint(&huge).unwrap(), plan.plan_fingerprint);
+        assert_eq!(layer_boundary(1_000_000_000, 3, 3_000_000_000), 1);
+        let error = build_fragment_manifest(&layout, &huge).unwrap_err();
+        assert!(error.to_string().contains("does not cover"), "{error}");
+
+        let mut crowded = plan.clone();
+        crowded.assignments = std::iter::repeat_n(plan.assignments[0].clone(), MAX_SHARD_STAGES)
+            .chain(std::iter::once(plan.assignments[1].clone()))
+            .collect();
+        crowded.plan_fingerprint = slice_fingerprint(&crowded).unwrap();
+        let error = build_fragment_manifest(&layout, &crowded).unwrap_err();
+        assert!(error.to_string().contains("1..=16 devices"), "{error}");
+
+        // Received manifests are bounded the same way before any work.
+        let manifest = build_fragment_manifest(&layout, &plan).unwrap();
+        let mut oversized = manifest.clone();
+        oversized.required_slices = u32::MAX;
+        let error = oversized.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("one entry per plan slice"),
+            "{error}"
+        );
+        let mut many = manifest.clone();
+        many.assignments = vec![manifest.assignments[0].clone(); MAX_SHARD_STAGES + 1];
+        let error = many.validate().unwrap_err();
+        assert!(error.to_string().contains("assignment count"), "{error}");
     }
 }

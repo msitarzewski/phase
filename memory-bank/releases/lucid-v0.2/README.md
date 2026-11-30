@@ -293,6 +293,7 @@ The tracker must never mark a milestone complete based only on code existence.
 - [reputation-and-redundant-verification.md](./reputation-and-redundant-verification.md)
 - [shardworker.md](./shardworker.md)
 - [shardworker-adr.md](./shardworker-adr.md)
+- [layer-fragment-sharding-rfc.md](./layer-fragment-sharding-rfc.md) — draft RFC: content-addressed GGUF layer fragments for WAN slice quorums (F1 manifest planner prototype)
 - [mlx-backend.md](./mlx-backend.md)
 - [core-ai-feasibility-gate.md](./core-ai-feasibility-gate.md)
 - [release-qualification.md](./release-qualification.md)
