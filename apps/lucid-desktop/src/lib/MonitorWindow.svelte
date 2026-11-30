@@ -597,13 +597,15 @@
               {truncateLabel(
                 !node.isLocal && node.slices !== null
                   ? `${node.label} · ${formatSliceCount(node.slices)}`
-                  : node.label,
+                  : node.isLocal && node.slices !== null && node.width < 150
+                    ? "Local"
+                    : node.label,
                 !node.isLocal && node.slices !== null
                   ? node.width < 140
                     ? 18
                     : 24
                   : node.width < 140
-                    ? 13
+                    ? 10
                     : 20,
               )}
             </text>

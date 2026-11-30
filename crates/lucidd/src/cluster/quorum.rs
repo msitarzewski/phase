@@ -267,6 +267,9 @@ struct EngineState {
     models: BTreeMap<String, ModelEntry>,
     /// The coordinator's own measured capacity; `None` until probed.
     local: Option<HelperCapacity>,
+    /// Optional operator memory cap (from the Memory slider / `node.toml`)
+    /// applied to this machine both as helper and as coordinator.
+    local_budget: Option<u64>,
     /// Operator rebalances asked for, and the last one carried out.
     rebalance_requested: u64,
     rebalance_completed: u64,
@@ -399,6 +402,7 @@ impl QuorumHandle {
                     helpers,
                     models: BTreeMap::new(),
                     local: None,
+                    local_budget: None,
                     rebalance_requested: 0,
                     rebalance_completed: 0,
                     in_flight: HashMap::new(),
@@ -791,6 +795,7 @@ fn reevaluate(
         helpers,
         models,
         local,
+        local_budget,
         in_flight,
         ..
     } = state;
@@ -803,8 +808,8 @@ fn reevaluate(
             settings,
             helpers,
             local.as_ref(),
-            &entry.spec,
-            entry.override_slices,
+            *local_budget,
+            entry,
             now,
             now_ms,
         );
@@ -1061,7 +1066,9 @@ impl QuorumEngine {
             .buffer_unordered(MAX_CONCURRENT_OFFER_REQUESTS)
             .collect()
             .await;
-        let overrides = self.node_config.snapshot().cluster_slice_overrides;
+        let node_snapshot = self.node_config.snapshot();
+        let overrides = node_snapshot.cluster_slice_overrides;
+        let local_budget = node_snapshot.cluster_helper_budget_bytes;
         let models = self.models.sliceable_models().await;
         let local = (self.local)();
 
@@ -1079,6 +1086,7 @@ impl QuorumEngine {
             if local.is_some() {
                 state.local = local;
             }
+            state.local_budget = local_budget;
             let mut next_models = BTreeMap::new();
             for model in models {
                 let override_slices = overrides.get(&model.cid).copied();
@@ -1256,12 +1264,12 @@ fn plan_model(
     settings: &QuorumSettings,
     helpers: &[HelperRecord],
     local: Option<&HelperCapacity>,
-    spec: &Result<GgufModelShardSpec, String>,
-    override_slices: Option<u32>,
+    local_budget: Option<u64>,
+    entry: &ModelEntry,
     now: Instant,
     now_ms: u64,
 ) -> Result<SliceQuorumPlan, String> {
-    let spec = spec.as_ref().map_err(Clone::clone)?;
+    let spec = entry.spec.as_ref().map_err(Clone::clone)?;
     let local =
         local.ok_or_else(|| "this device's memory has not been measured yet".to_string())?;
     // A sliced plan gives this node exactly one `--tensor-split` weight, so
@@ -1283,8 +1291,8 @@ fn plan_model(
         spec,
         settings.ctx_size,
         settings.kv_cache_q8,
-        override_slices,
-        effective_helper_budget(None, local.safe_working_set_bytes),
+        entry.override_slices,
+        effective_helper_budget(local_budget, local.safe_working_set_bytes),
         &local.backend,
         &offers,
     )

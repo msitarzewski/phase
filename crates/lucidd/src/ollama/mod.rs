@@ -2373,6 +2373,17 @@ async fn handle_control_settings(
         || node_cfg.cluster_auto_split != prev_cfg.cluster_auto_split
         || node_cfg.cluster_enabled != prev_cfg.cluster_enabled;
 
+    if !rpc_config_changed
+        && (node_cfg.cluster_helper_budget_bytes != prev_cfg.cluster_helper_budget_bytes
+            || node_cfg.cluster_slice_overrides != prev_cfg.cluster_slice_overrides)
+    {
+        if let Some(quorum) = state.router.cluster_quorum().cloned() {
+            tokio::spawn(async move {
+                quorum.rebalance(std::time::Duration::from_secs(5)).await;
+            });
+        }
+    }
+
     let pol_cfg = match state.policy.update_config(|pol| {
         if let Some(pause) = req.manual_pause {
             pol.manual_pause = pause;

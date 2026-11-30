@@ -792,3 +792,45 @@ async fn views_and_telemetry_take_every_count_from_one_plan() {
         telemetry.required
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn operator_memory_budget_caps_coordinator_and_spills_slices_to_helpers() {
+    // Coordinator has plenty of physical memory (10 slices), helper has 8 slices.
+    let cluster = cluster(CID, 10, &[8]);
+    cluster.poll().await;
+    cluster.poll().await;
+
+    // With no operator cap, the 9-slice fixture model fits 100% locally.
+    let uncapped = ready_plan_of(&cluster);
+    assert_eq!(uncapped.plan.local_slices, uncapped.plan.required_slices);
+    assert!(uncapped.helpers.is_empty());
+
+    // Setting the operator's Memory slider to 3 slices (+ coordinator reserves)
+    // caps the coordinator to 3 local slices and automatically spills the
+    // remaining slices to Helper 1.
+    let three_slices_bytes =
+        cluster.layout.coordinator_overhead_bytes + cluster.layout.slice_bytes * 3;
+    cluster
+        .node_config
+        .update(|cfg| {
+            cfg.cluster_helper_budget_bytes = Some(three_slices_bytes);
+            Ok(())
+        })
+        .unwrap();
+    cluster.poll().await;
+
+    let capped = ready_plan_of(&cluster);
+    assert_eq!(capped.plan.local_slices, 3);
+    assert_eq!(capped.helpers.len(), 1);
+    assert_eq!(
+        capped.plan.local_slices
+            + capped
+                .plan
+                .assignments
+                .iter()
+                .filter(|d| d.peer_id.is_some())
+                .map(|d| d.slices)
+                .sum::<u32>(),
+        capped.plan.required_slices
+    );
+}

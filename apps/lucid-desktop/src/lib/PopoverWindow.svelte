@@ -8,6 +8,7 @@
 
   let popoverState = $state<PopoverStatePayload | null>(null);
   let busy = $state(false);
+  let pendingSharing = $state<boolean | null>(null);
   let error = $state<string | null>(null);
   let unlistenOpened: UnlistenFn | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -48,11 +49,13 @@
   }
 
   const sharingOn = $derived(
-    Boolean(
-      popoverState &&
-        (popoverState.status.providing_enabled || popoverState.status.cluster_enabled) &&
-        !popoverState.status.policy.manual_pause
-    )
+    pendingSharing !== null
+      ? pendingSharing
+      : Boolean(
+          popoverState &&
+            (popoverState.status.providing_enabled || popoverState.status.cluster_enabled) &&
+            !popoverState.status.policy.manual_pause
+        )
   );
 
   const canContribute = $derived(popoverState?.probe?.hardware.can_contribute ?? true);
@@ -149,13 +152,16 @@
 
   async function handleToggleSharing() {
     if (busy || !popoverState) return;
+    const target = !sharingOn;
     busy = true;
+    pendingSharing = target;
     try {
-      await lucidApi.toggleSharing(!sharingOn);
+      await lucidApi.toggleSharing(target);
       await refresh();
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     } finally {
+      pendingSharing = null;
       busy = false;
     }
   }
@@ -194,7 +200,9 @@
       <div>
         <div class="brand">LUCID</div>
         <div class="sub">
-          {#if !popoverState}
+          {#if pendingSharing !== null}
+            {pendingSharing ? "Enabling sharing…" : "Pausing sharing…"}
+          {:else if !popoverState}
             Starting…
           {:else if !canContribute}
             Client Mode · {popoverState.status.state === "connected" ? "Connected" : "Ready"}

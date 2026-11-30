@@ -891,12 +891,15 @@ async fn get_popover_state(
     require_control_window(&window)?;
     let (status_res, probe_res, cluster_res) = tokio::join!(
         ctrl.api_get(&app, "/api/lucid/status"),
-        ctrl.api_get(&app, "/api/lucid/probe"),
+        tokio::time::timeout(
+            Duration::from_millis(1500),
+            ctrl.api_get(&app, "/api/lucid/probe"),
+        ),
         ctrl.api_get(&app, "/api/lucid/cluster"),
     );
     Ok(serde_json::json!({
         "status": status_res.map_err(|e| e.to_string())?,
-        "probe": probe_res.ok(),
+        "probe": probe_res.ok().and_then(|res| res.ok()),
         "cluster": cluster_res.ok(),
         "launch_at_login": is_launch_at_login_enabled(),
     }))
