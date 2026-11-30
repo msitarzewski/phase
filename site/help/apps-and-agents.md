@@ -43,8 +43,10 @@ pin that model for the session. `--local-only` applies both to preflight and to
 inference requests. Arguments after `--` are passed to the agent. Use the
 launcher's own `--model` and `--endpoint` to change its routing. `--print-env`
 prints the generated settings as JSON without launching the agent. The
-launchers use temporary or process-only configuration. They start in plain
-chat when a model does not support tools.
+launchers use temporary or process-only provider configuration. Pi saves
+sessions in its usual project directory and honors `--session-dir` and
+`--no-session`. Both launchers start in plain chat when a model does not
+support tools.
 
 `lucidd claude` reports the compatibility gap. Claude Code needs an
 [Anthropic-compatible gateway](https://code.claude.com/docs/en/llm-gateway),
@@ -53,14 +55,14 @@ and LUCID currently provides Ollama and OpenAI inference APIs.
 ### Let LUCID pick a model
 
 Send `"model": "auto"` or `"model": "lucid"` to Ollama chat, generate, or show,
-or OpenAI chat completions. A real local model with that name wins. An exact
-match from an authorized provider in the verified network catalog also wins
-when peer routing is allowed. Otherwise LUCID starts with a warm on-device
-chat model, then checks other ready local models, trusted-circle slice plans,
-and authorized network providers. Within each group it prefers tool support,
-then a larger context window, then sorts by alias. LUCID returns the selected
-alias in `model` and `X-Lucid-Resolved-Model`. If no eligible model is ready,
-inference returns HTTP 503 with `Retry-After: 5`.
+or OpenAI chat completions. A real local model with that name wins.
+Otherwise LUCID starts with a warm on-device chat model, then checks other
+ready local models and trusted-circle slice plans. When no local route is ready
+and peer routing is allowed, LUCID checks authorized network providers. An
+exact remote match takes precedence within that fallback. Within each group,
+LUCID prefers tool support, then a larger context window, then sorts by alias.
+It returns the selected alias in `model` and `X-Lucid-Resolved-Model`. If no
+eligible model is ready, inference returns HTTP 503 with `Retry-After: 5`.
 
 ## 3. Pi (`1.6.1+`)
 

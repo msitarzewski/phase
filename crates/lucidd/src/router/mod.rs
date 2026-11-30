@@ -592,14 +592,7 @@ impl Router {
             return None;
         }
 
-        let authorized = self.authorized_issuers();
-        let mut offers = if local_only {
-            Vec::new()
-        } else {
-            self.chat_model_offers(&authorized).await
-        };
-
-        if virtual_alias && !offers.iter().any(|(_, caps)| matches_requested(caps)) {
+        if virtual_alias {
             let residents = self.resident_models.snapshot();
             let mut candidates: Vec<_> = local.iter().filter(|caps| eligible(caps)).collect();
             candidates.sort_by(|left, right| {
@@ -633,6 +626,8 @@ impl Router {
         if local_only {
             return None;
         }
+        let authorized = self.authorized_issuers();
+        let mut offers = self.chat_model_offers(&authorized).await;
         // Catalog refresh is bounded and only needed when the current
         // snapshot cannot satisfy the requested selection.
         let exact = offers.iter().any(|(_, caps)| matches_requested(caps));

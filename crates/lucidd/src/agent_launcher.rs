@@ -2,7 +2,11 @@
 
 //! Foreground coding-agent launchers using ephemeral, loopback-only configuration.
 
-use std::{ffi::OsString, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -185,6 +189,63 @@ fn validate_extra(agent: Agent, args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn pi_session_directory(
+    extra: &[OsString],
+    home: Option<&Path>,
+    cwd: &Path,
+    agent_dir: Option<OsString>,
+    session_dir: Option<OsString>,
+) -> Result<Option<PathBuf>> {
+    if extra.iter().take_while(|arg| *arg != "--").any(|arg| {
+        arg == "--no-session"
+            || arg == "--session-dir"
+            || arg
+                .to_str()
+                .is_some_and(|arg| arg.starts_with("--session-dir="))
+    }) {
+        return Ok(None);
+    }
+    if let Some(dir) = session_dir.filter(|dir| !dir.is_empty()) {
+        return Ok(Some(PathBuf::from(dir)));
+    }
+
+    let agent_dir = match agent_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            match dir.strip_prefix("~") {
+                Ok(path) => home
+                    .context("cannot resolve Pi's home directory")?
+                    .join(path),
+                Err(_) => dir,
+            }
+        }
+        None => home
+            .context("cannot resolve Pi's home directory")?
+            .join(".pi/agent"),
+    };
+    // Pi keeps each project's sessions under the agent directory. Passing
+    // only the session root would hide that project's existing transcripts.
+    let cwd = cwd.to_string_lossy();
+    let cwd = cwd.strip_prefix(['/', '\\']).unwrap_or(&cwd);
+    let project = cwd.replace(['/', '\\', ':'], "-");
+    Ok(Some(
+        agent_dir.join("sessions").join(format!("--{project}--")),
+    ))
+}
+
+fn pi_bundled_path(home: Option<&Path>, inherited: Option<&OsStr>) -> Result<Option<OsString>> {
+    let Some(bin) = home
+        .map(|home| home.join(".pi/agent/bin"))
+        .filter(|bin| bin.is_dir())
+    else {
+        return Ok(None);
+    };
+    let paths = std::iter::once(bin).chain(inherited.into_iter().flat_map(std::env::split_paths));
+    Ok(Some(
+        std::env::join_paths(paths).context("could not prepend Pi's bundled tools to PATH")?,
+    ))
+}
+
 fn launch_config(agent: Agent, base_url: &Url, model: &ReadyModel, local_only: bool) -> Value {
     let headers = if local_only {
         json!({ (HEADER_LOCAL_ONLY): "true" })
@@ -253,12 +314,28 @@ pub(super) async fn run(agent: Agent, args: LaunchArgs) -> Result<()> {
     let api = endpoint.join("v1")?;
     eprintln!("LUCID -> {api} · model {}", model.id);
     let config = launch_config(agent, &api, &model, args.local_only);
+    let (pi_sessions, pi_path) = if matches!(agent, Agent::Pi) {
+        let home = dirs::home_dir();
+        (
+            pi_session_directory(
+                &args.extra,
+                home.as_deref(),
+                &std::env::current_dir()?,
+                std::env::var_os("PI_CODING_AGENT_DIR"),
+                std::env::var_os("PI_CODING_AGENT_SESSION_DIR"),
+            )?,
+            pi_bundled_path(home.as_deref(), std::env::var_os("PATH").as_deref())?,
+        )
+    } else {
+        (None, None)
+    };
     if args.print_env {
         let plan = match agent {
             Agent::Pi => json!({
                 "agent": "pi",
                 "env": { "PI_CODING_AGENT_DIR": "<temporary directory>", "PI_OFFLINE": "1" },
-                "models.json": config
+                "models.json": config,
+                "session_dir": pi_sessions.as_ref().map(|path| path.to_string_lossy()),
             }),
             Agent::OpenCode => json!({
                 "agent": "opencode",
@@ -290,6 +367,12 @@ pub(super) async fn run(agent: Agent, args: LaunchArgs) -> Result<()> {
                 .env("PI_CODING_AGENT_DIR", dir.path())
                 .env("PI_OFFLINE", "1")
                 .args(["--provider", "lucid", "--model", &model.id]);
+            if let Some(sessions) = pi_sessions {
+                command.arg("--session-dir").arg(sessions);
+            }
+            if let Some(path) = pi_path {
+                command.env("PATH", path);
+            }
             if !model.tools {
                 command.arg("--no-tools");
             }
@@ -417,6 +500,66 @@ mod tests {
             launch_config(Agent::Pi, &base, &text_only, false)["providers"]["lucid"]["headers"]
                 .get(HEADER_LOCAL_ONLY)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn pi_keeps_sessions_in_the_original_agent_dir_and_project_folder() {
+        let home = Path::new("/users/example");
+        let cwd = Path::new("/work/project");
+        for (agent_dir, root) in [
+            (None, home.join(".pi/agent")),
+            (Some("/custom/agent".into()), PathBuf::from("/custom/agent")),
+            (Some("~/custom/agent".into()), home.join("custom/agent")),
+        ] {
+            assert_eq!(
+                pi_session_directory(&[], Some(home), cwd, agent_dir, None).unwrap(),
+                Some(root.join("sessions/--work-project--"))
+            );
+        }
+        assert_eq!(
+            pi_session_directory(&[], Some(home), cwd, None, Some("custom sessions".into()))
+                .unwrap(),
+            Some(PathBuf::from("custom sessions"))
+        );
+    }
+
+    #[test]
+    fn pi_preserves_session_options_before_the_agent_argument_separator() {
+        let home = Path::new("/users/example");
+        let cwd = Path::new("/work/project");
+        for args in [
+            vec!["--no-session".into()],
+            vec!["--session-dir".into(), "my sessions".into()],
+            vec!["--session-dir=my sessions".into()],
+        ] {
+            assert_eq!(
+                pi_session_directory(&args, Some(home), cwd, None, None).unwrap(),
+                None
+            );
+        }
+        let args = ["--".into(), "--no-session".into()];
+        assert!(pi_session_directory(&args, Some(home), cwd, None, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn pi_prepends_existing_bundled_tools_and_preserves_path_order() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".pi/agent/bin");
+        let inherited = [home.path().join("first"), home.path().join("second")];
+        let path = std::env::join_paths(&inherited).unwrap();
+        assert!(pi_bundled_path(Some(home.path()), Some(&path))
+            .unwrap()
+            .is_none());
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = pi_bundled_path(Some(home.path()), Some(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            [bin, inherited[0].clone(), inherited[1].clone()]
         );
     }
 

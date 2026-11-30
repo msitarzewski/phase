@@ -208,15 +208,15 @@ async fn enrollment_allows_its_issuer_to_serve_the_consumers_requests() {
     )
     .unwrap();
     let issuer_registry = ModelRegistry::new(issuer_identity, transport.clone());
-    let caps = sample_caps("enrolled-model", 4);
+    let caps = sample_caps("auto", 4);
     issuer_registry
         .advertise_loaded(caps.clone())
         .await
         .unwrap();
     let registry = Arc::new(ModelRegistry::new(consumer_identity.clone(), transport));
-    let router = Router::new(
+    let mut router = Router::new(
         None,
-        registry,
+        registry.clone(),
         policy,
         consumer_identity,
         build_test_discovery(),
@@ -248,10 +248,23 @@ async fn enrollment_allows_its_issuer_to_serve_the_consumers_requests() {
     let decision = router.route(&cid, false).await;
     assert!(matches!(decision.via, RouteVia::Peer { peer_id } if peer_id == issuer_peer));
     assert!(decision.fallback_peers.is_empty());
-    let ready = router.ready_chat_model("auto", false, false).await.unwrap();
-    assert_eq!(ready.caps.model_id, "enrolled-model");
-    assert!(matches!(ready.decision.via, RouteVia::Peer { peer_id } if peer_id == issuer_peer));
-    assert!(router.ready_chat_model("auto", true, false).await.is_none());
+    for alias in ["auto", "lucid"] {
+        let ready = router.ready_chat_model(alias, false, false).await.unwrap();
+        assert_eq!(ready.caps.model_id, "auto");
+        assert!(matches!(ready.decision.via, RouteVia::Peer { peer_id } if peer_id == issuer_peer));
+        assert!(router.ready_chat_model(alias, true, false).await.is_none());
+    }
+
+    registry
+        .advertise_loaded(sample_caps("on-device", 7))
+        .await
+        .unwrap();
+    router.local_worker = Some(Arc::new(EchoWorker::new()));
+    for alias in ["auto", "lucid"] {
+        let ready = router.ready_chat_model(alias, false, false).await.unwrap();
+        assert_eq!(ready.caps.model_id, "on-device");
+        assert!(matches!(ready.decision.via, RouteVia::Local));
+    }
 }
 
 #[tokio::test]
