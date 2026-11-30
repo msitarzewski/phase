@@ -322,17 +322,14 @@ pub(super) async fn handle_chat_completions(
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
     let local_only = parse_local_only(&headers);
 
-    let (decision, cid) = state
-        .router
-        .route_with_requirements(&model, local_only, uses_tools)
-        .await;
+    let (decision, cid, resolved) = select_chat_route(&state, &model, local_only, uses_tools).await;
     if let RouteVia::Refused { reason } = &decision.via {
         telemetry_guard.fail_unresolved("refused");
         tracing::info!(model = %sanitize_for_log(&model), "router refused OpenAI model request");
         if uses_tools && crate::router::tools::is_tool_backend_refusal(reason) {
             return bad_request(TOOL_BACKEND_UNSUPPORTED);
         }
-        if is_quorum_refusal(reason) {
+        if is_retryable_model_refusal(reason) {
             return busy_openai_error(&format!("router refused: {}", sanitize_for_log(reason)));
         }
         return openai_error(
@@ -347,10 +344,11 @@ pub(super) async fn handle_chat_completions(
             "router refused: model CID resolution failed",
         );
     };
+    let model = resolved.as_deref().unwrap_or(&model);
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
-        &model,
+        model,
         routed_via.as_deref(),
         match routed_via.as_deref() {
             Some("local") => Some("local"),
@@ -549,7 +547,7 @@ pub(super) async fn handle_chat_completions(
             label.map(TrustLabel::as_str),
             Some(completion_tokens),
         );
-        return response;
+        return with_resolved_model(response, resolved.as_deref());
     }
 
     // ----- streaming: chat.completion.chunk SSE events ----------------------
@@ -704,11 +702,48 @@ pub(super) async fn handle_chat_completions(
         HeaderValue::from_static("text/event-stream"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response
+    with_resolved_model(response, resolved.as_deref())
 }
 
-/// `GET /v1/models` — the same catalog as `/api/tags`, in OpenAI's shape.
-pub(super) async fn handle_models(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+pub(super) struct ModelListQuery {
+    model: Option<String>,
+}
+
+/// The ordinary catalog mirrors /api/tags. A model query preflights chat
+/// readiness through the same selector the inference endpoints use.
+pub(super) async fn handle_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ModelListQuery>,
+) -> Response {
+    if let Some(model) = query.model {
+        if crate::registry::normalize_model_alias(&model).is_err() {
+            return bad_request("invalid model name");
+        }
+        let local_only = parse_local_only(&headers);
+        let Some(ready) = state
+            .router
+            .ready_chat_model(&model, local_only, false)
+            .await
+        else {
+            return busy_openai_error(no_ready_chat_model(local_only));
+        };
+        let caps = ready.caps;
+        let data = serde_json::json!([{
+            "id": caps.model_id,
+            "object": "model",
+            "created": caps.advertised_at / 1_000,
+            "owned_by": "lucid",
+            "context_length": caps.context_length,
+            "max_output_tokens": MAX_HTTP_MAX_TOKENS.min(caps.context_length),
+            "tools": crate::router::tools::backend_supports_tool_calling(&caps.backend)
+        }]);
+        return with_resolved_model(
+            Json(serde_json::json!({"object": "list", "data": data})).into_response(),
+            Some(&caps.model_id),
+        );
+    }
     let Json(tags) = handle_tags(State(state)).await;
     let data = tags
         .models
@@ -725,5 +760,5 @@ pub(super) async fn handle_models(State(state): State<AppState>) -> Json<serde_j
             })
         })
         .collect::<Vec<_>>();
-    Json(serde_json::json!({"object": "list", "data": data}))
+    Json(serde_json::json!({"object": "list", "data": data})).into_response()
 }

@@ -74,8 +74,16 @@ enum NodeMode {
     Infrastructure,
 }
 
+mod agent_launcher;
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Start Pi against a ready LUCID model.
+    Pi(agent_launcher::LaunchArgs),
+    /// Start OpenCode against a ready LUCID model.
+    Opencode(agent_launcher::LaunchArgs),
+    /// Explain Claude Code's gateway requirements.
+    Claude(agent_launcher::LaunchArgs),
     /// Inspect this machine's hardware, existing inference tools (Ollama / LM
     /// Studio), and local GGUF models strictly read-only without changing state.
     Probe,
@@ -2092,6 +2100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_remote_access(Some(consumer.clone()), cli.allow_open_peers)
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
+    .with_resident_models(resident_models.clone())
     .with_evidence_runtime(evidence)
     .with_redundant_verification(redundant_config);
     let router = match &cluster_quorum {
@@ -2366,6 +2375,13 @@ async fn run_cli_subcommand(
     node_config_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
+        Command::Pi(args) => Ok(agent_launcher::run(agent_launcher::Agent::Pi, args).await?),
+        Command::Opencode(args) => {
+            Ok(agent_launcher::run(agent_launcher::Agent::OpenCode, args).await?)
+        }
+        Command::Claude(args) => {
+            Ok(agent_launcher::run(agent_launcher::Agent::Claude, args).await?)
+        }
         Command::Probe => {
             let store = lucidd::node_config::NodeConfigStore::load_or_default(node_config_path)?;
             let probe = lucidd::runtime_manager::probe_system(&store.snapshot()).await;

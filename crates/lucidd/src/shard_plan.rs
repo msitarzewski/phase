@@ -1064,6 +1064,17 @@ pub fn inspect_gguf_shard_spec(
     })
 }
 
+pub(crate) fn inspect_gguf_embedding_only(path: &Path) -> Result<bool> {
+    Ok(read_gguf_header(path)?.1.embedding_only)
+}
+
+struct GgufHeader {
+    metadata: GgufShardMetadata,
+    kv_cache: Option<KvCacheGeometry>,
+    alignment: u64,
+    embedding_only: bool,
+}
+
 struct InspectedGguf {
     metadata: GgufShardMetadata,
     kv_cache: Option<KvCacheGeometry>,
@@ -1116,6 +1127,17 @@ impl GgufHeaderReader {
 }
 
 fn read_gguf_shards(path: &Path) -> Result<InspectedGguf> {
+    let (mut reader, header, tensor_count) = read_gguf_header(path)?;
+    read_gguf_tensor_table(
+        &mut reader,
+        tensor_count,
+        header.metadata,
+        header.kv_cache,
+        header.alignment,
+    )
+}
+
+fn read_gguf_header(path: &Path) -> Result<(GgufHeaderReader, GgufHeader, u64)> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("cannot inspect GGUF file {}", path.display()))?;
     if !meta.is_file() {
@@ -1154,9 +1176,8 @@ fn read_gguf_shards(path: &Path) -> Result<InspectedGguf> {
         bail!("GGUF tensor or metadata count exceeds safety cap");
     }
 
-    let (metadata, kv_cache, alignment) =
-        read_gguf_architecture(&mut reader, kv_count, file_size_bytes)?;
-    read_gguf_tensor_table(&mut reader, tensor_count, metadata, kv_cache, alignment)
+    let header = read_gguf_architecture(&mut reader, kv_count, file_size_bytes)?;
+    Ok((reader, header, tensor_count))
 }
 
 /// Minimum positive and maximum values for a scalar or per-layer array.
@@ -1166,8 +1187,9 @@ fn read_gguf_architecture(
     reader: &mut GgufHeaderReader,
     kv_count: u64,
     file_size_bytes: u64,
-) -> Result<(GgufShardMetadata, Option<KvCacheGeometry>, u64)> {
+) -> Result<GgufHeader> {
     let mut architecture = None;
+    let mut has_chat_template = false;
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
     let mut numbers = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -1193,7 +1215,18 @@ fn read_gguf_architecture(
                     bail!("invalid GGUF tensor alignment");
                 }
             }
-            _ if key.ends_with(".block_count") || key.ends_with(".embedding_length") => {
+            "tokenizer.chat_template" if value_type == 8 => {
+                let length = read_u64_le(reader)?;
+                if length > MAX_GGUF_STRING_BYTES {
+                    bail!("GGUF chat template length {length} exceeds safety cap");
+                }
+                has_chat_template = length != 0;
+                reader.skip(length)?;
+            }
+            _ if key.ends_with(".block_count")
+                || key.ends_with(".embedding_length")
+                || key.ends_with(".pooling_type") =>
+            {
                 let number = read_gguf_dimension(reader, value_type)?;
                 numbers.insert(key, (number, number));
             }
@@ -1230,6 +1263,8 @@ fn read_gguf_architecture(
     let embedding_length = dimension("embedding_length")
         .map(|(_, width)| width)
         .filter(|width| *width > 0);
+    let embedding_only = architecture.contains("bert")
+        || (!has_chat_template && dimension("pooling_type").is_some_and(|(_, kind)| kind != 0));
     let heads = dimension("attention.head_count");
     // Absent KV head metadata defaults to full multi-head attention.
     let kv_heads = dimension("attention.head_count_kv").or(heads);
@@ -1254,8 +1289,8 @@ fn read_gguf_architecture(
         }
         _ => None,
     };
-    Ok((
-        GgufShardMetadata {
+    Ok(GgufHeader {
+        metadata: GgufShardMetadata {
             architecture,
             block_count,
             embedding_length,
@@ -1263,7 +1298,8 @@ fn read_gguf_architecture(
         },
         kv_cache,
         alignment,
-    ))
+        embedding_only,
+    })
 }
 
 fn read_gguf_dimension(reader: &mut GgufHeaderReader, value_type: u32) -> Result<u32> {
@@ -2085,6 +2121,38 @@ mod tests {
         write_gguf_string(buf, name);
         buf.extend_from_slice(&4_u32.to_le_bytes());
         buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn categorizes_embedding_headers_without_reading_tensor_data() {
+        for (architecture, pooling, chat_template, expected) in [
+            ("bert", 0, false, true),
+            ("qwen2", 1, false, true),
+            ("qwen2", 1, true, false),
+            ("qwen2", 0, false, false),
+        ] {
+            let mut header = b"GGUF".to_vec();
+            header.extend_from_slice(&3_u32.to_le_bytes());
+            header.extend_from_slice(&0_u64.to_le_bytes());
+            header.extend_from_slice(&(3 + u64::from(chat_template)).to_le_bytes());
+            write_gguf_string(&mut header, "general.architecture");
+            header.extend_from_slice(&8_u32.to_le_bytes());
+            write_gguf_string(&mut header, architecture);
+            write_gguf_u32(&mut header, &format!("{architecture}.block_count"), 4);
+            write_gguf_u32(
+                &mut header,
+                &format!("{architecture}.pooling_type"),
+                pooling,
+            );
+            if chat_template {
+                write_gguf_string(&mut header, "tokenizer.chat_template");
+                header.extend_from_slice(&8_u32.to_le_bytes());
+                write_gguf_string(&mut header, "{{ messages }}");
+            }
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(temp.path(), header).unwrap();
+            assert_eq!(inspect_gguf_embedding_only(temp.path()).unwrap(), expected);
+        }
     }
 
     fn write_tensor_info(buf: &mut Vec<u8>, name: &str, dims: &[u64], dtype: u32, offset: u64) {

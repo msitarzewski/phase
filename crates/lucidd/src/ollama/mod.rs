@@ -257,6 +257,8 @@ struct ShowRequest {
 
 #[derive(Debug, Serialize)]
 struct ShowResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     details: TagModelDetails,
     capabilities: Vec<&'static str>,
     model_info: std::collections::BTreeMap<String, serde_json::Value>,
@@ -872,6 +874,7 @@ fn loopback_cors() -> CorsLayer {
         ])
         .expose_headers([
             HeaderName::from_static("x-phase-worker"),
+            HeaderName::from_static(HEADER_RESOLVED_MODEL),
             HeaderName::from_static(HEADER_ROUTED_VIA),
             HeaderName::from_static(HEADER_ROUTE_EXPLANATION),
             HeaderName::from_static(HEADER_RECEIPT_VERIFIED),
@@ -902,7 +905,7 @@ fn refused_response(reason: &str) -> Response {
         format!("router refused: {reason}"),
     )
         .into_response();
-    if is_quorum_refusal(reason) {
+    if is_retryable_model_refusal(reason) {
         // The model comes back as soon as its helpers do.
         response.headers_mut().insert(
             header::RETRY_AFTER,
@@ -917,16 +920,94 @@ pub(crate) fn is_quorum_refusal(reason: &str) -> bool {
     reason.starts_with(crate::cluster::quorum::QUORUM_REFUSAL_PREFIX)
 }
 
+pub const HEADER_RESOLVED_MODEL: &str = "x-lucid-resolved-model";
+const NO_READY_CHAT_MODEL: &str = "No chat model is ready. Start or install a chat model, or wait for an authorized provider or slice quorum.";
+const NO_READY_LOCAL_CHAT_MODEL: &str =
+    "No on-device chat model is ready for a local-only request.";
+
+fn no_ready_chat_model(local_only: bool) -> &'static str {
+    if local_only {
+        NO_READY_LOCAL_CHAT_MODEL
+    } else {
+        NO_READY_CHAT_MODEL
+    }
+}
+
+fn is_retryable_model_refusal(reason: &str) -> bool {
+    is_quorum_refusal(reason) || matches!(reason, NO_READY_CHAT_MODEL | NO_READY_LOCAL_CHAT_MODEL)
+}
+
+fn with_resolved_model(mut response: Response, resolved: Option<&str>) -> Response {
+    if let Some(alias) =
+        resolved.and_then(|alias| crate::registry::normalize_model_alias(alias).ok())
+    {
+        if let Ok(value) = HeaderValue::from_str(&alias) {
+            response.headers_mut().insert(HEADER_RESOLVED_MODEL, value);
+        }
+    }
+    response
+}
+
+async fn select_chat_route(
+    state: &AppState,
+    model: &str,
+    local_only: bool,
+    requires_tools: bool,
+) -> (
+    RouteDecision,
+    Option<crate::registry::ModelCid>,
+    Option<String>,
+) {
+    if !crate::router::is_virtual_chat_alias(model) {
+        let (decision, cid) = state
+            .router
+            .route_with_requirements(model, local_only, requires_tools)
+            .await;
+        return (decision, cid, None);
+    }
+    if let Some(ready) = state
+        .router
+        .ready_chat_model(model, local_only, requires_tools)
+        .await
+    {
+        return (
+            ready.decision,
+            Some(ready.caps.model_cid),
+            Some(ready.caps.model_id),
+        );
+    }
+    let reason = no_ready_chat_model(local_only).to_owned();
+    (
+        RouteDecision {
+            local_only,
+            via: RouteVia::Refused {
+                reason: reason.clone(),
+            },
+            model_id: model.to_owned(),
+            fallback_peers: Vec::new(),
+            explanation: reason,
+        },
+        None,
+        None,
+    )
+}
+
 async fn route_job(
     state: &AppState,
     model: &str,
     local_only: bool,
     requires_tools: bool,
-) -> Result<(RouteDecision, String), Box<Response>> {
-    let (decision, cid) = state
-        .router
-        .route_with_requirements(model, local_only, requires_tools)
-        .await;
+    chat_model: bool,
+) -> Result<(RouteDecision, String, Option<String>), Box<Response>> {
+    let (decision, cid, resolved) = if chat_model {
+        select_chat_route(state, model, local_only, requires_tools).await
+    } else {
+        let (decision, cid) = state
+            .router
+            .route_with_requirements(model, local_only, requires_tools)
+            .await;
+        (decision, cid, None)
+    };
     if let RouteVia::Refused { reason } = &decision.via {
         tracing::info!(model = %sanitize_for_log(model), "router refused HTTP model request");
         if requires_tools && crate::router::tools::is_tool_backend_refusal(reason) {
@@ -935,7 +1016,7 @@ async fn route_job(
         return Err(Box::new(refused_response(reason)));
     }
     let cid = cid.ok_or_else(|| Box::new(refused_response("model CID resolution failed")))?;
-    Ok((decision, cid.to_hex()))
+    Ok((decision, cid.to_hex(), resolved))
 }
 
 fn is_loopback_authority(authority: &Authority) -> bool {
@@ -1350,10 +1431,15 @@ async fn unknown(req: axum::http::Request<Body>) -> impl IntoResponse {
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_version() -> Json<VersionResponse> {
-    Json(VersionResponse {
-        version: env!("CARGO_PKG_VERSION"),
-    })
+pub const HEADER_LUCID_SERVER: &str = "x-lucid-server";
+
+async fn handle_version() -> impl IntoResponse {
+    (
+        [(HEADER_LUCID_SERVER, HeaderValue::from_static("lucidd"))],
+        Json(VersionResponse {
+            version: env!("CARGO_PKG_VERSION"),
+        }),
+    )
 }
 
 fn authorize_control(state: &AppState, headers: &HeaderMap) -> Option<Response> {
@@ -2893,20 +2979,46 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
     Json(TagsResponse { models })
 }
 
-async fn handle_show(State(state): State<AppState>, Json(req): Json<ShowRequest>) -> Response {
+async fn handle_show(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ShowRequest>,
+) -> Response {
     let requested = req.model.or(req.name).unwrap_or_default();
-    if let Some(installed) = resolve_local_installed(&state, &requested).await {
+    let installed = resolve_local_installed(&state, &requested).await;
+    let virtual_alias = crate::router::is_virtual_chat_alias(&requested);
+    let local_only = parse_local_only(&headers);
+    if virtual_alias && (local_only || installed.is_none()) {
+        let Some(ready) = state
+            .router
+            .ready_chat_model(&requested, local_only, false)
+            .await
+        else {
+            return busy_response(no_ready_chat_model(local_only));
+        };
+        let caps = ready.caps;
+        let mut show = match resolve_local_installed(&state, &caps.model_cid.to_hex()).await {
+            Some(installed) => show_response_from_installed_and_caps(&installed, Some(&caps)),
+            None => show_response_from_caps(&caps),
+        };
+        show.model = Some(caps.model_id.clone());
+        return with_resolved_model(Json(show).into_response(), Some(&caps.model_id));
+    }
+    if let Some(installed) = installed {
         let loaded = state
             .registry
             .local_models_async()
             .await
             .into_iter()
             .find(|caps| caps.model_cid == installed.model_cid);
-        return Json(show_response_from_installed_and_caps(
-            &installed,
-            loaded.as_ref(),
-        ))
-        .into_response();
+        let mut show = show_response_from_installed_and_caps(&installed, loaded.as_ref());
+        if virtual_alias {
+            show.model = Some(installed.model_id.clone());
+        }
+        return with_resolved_model(
+            Json(show).into_response(),
+            virtual_alias.then_some(&installed.model_id),
+        );
     }
     let resolved = match resolve_local_model_caps(&state, &requested).await {
         Ok(Some(caps)) => caps,
@@ -3038,7 +3150,7 @@ fn model_details_from_caps(caps: &crate::registry::ModelCapabilities) -> TagMode
         .unwrap_or(&caps.model_id)
         .to_string();
     let format = match caps.backend.as_str() {
-        "llama.cpp" => Some("gguf".to_string()),
+        "llama.cpp" | crate::registry::LLAMA_CPP_EMBEDDING_BACKEND => Some("gguf".to_string()),
         "echo" => Some("phase-echo".to_string()),
         _ => None,
     };
@@ -3078,6 +3190,7 @@ fn show_response_from_caps(caps: &crate::registry::ModelCapabilities) -> ShowRes
         serde_json::Value::from(caps.valid_until),
     );
     ShowResponse {
+        model: None,
         details: model_details_from_caps(caps),
         capabilities: model_capabilities(caps),
         model_info,
@@ -3088,7 +3201,9 @@ fn show_response_from_caps(caps: &crate::registry::ModelCapabilities) -> ShowRes
 /// native function calling when `"tools"` is listed; only llama.cpp executes
 /// tool calls.
 fn model_capabilities(caps: &crate::registry::ModelCapabilities) -> Vec<&'static str> {
-    if crate::router::tools::backend_supports_tool_calling(&caps.backend) {
+    if !caps.supports_chat() {
+        vec!["embedding"]
+    } else if crate::router::tools::backend_supports_tool_calling(&caps.backend) {
         vec!["completion", "tools"]
     } else {
         vec!["completion"]
@@ -3145,6 +3260,7 @@ fn show_response_from_installed_and_caps(
         .unwrap_or(&model.model_id)
         .to_string();
     ShowResponse {
+        model: None,
         details: TagModelDetails {
             format: Some(model.format.clone()),
             family: family.clone(),
@@ -3717,17 +3833,19 @@ async fn handle_generate(
 
     // Route decision. Refusals short-circuit to 503 without ever
     // touching the worker.
-    let (decision, model_cid) = match route_job(&state, &model, local_only, false).await {
-        Ok(route) => route,
-        Err(response) => {
-            telemetry_guard.fail_unresolved("refused");
-            return *response;
-        }
-    };
+    let (decision, model_cid, resolved) =
+        match route_job(&state, &model, local_only, false, true).await {
+            Ok(route) => route,
+            Err(response) => {
+                telemetry_guard.fail_unresolved("refused");
+                return *response;
+            }
+        };
+    let model = resolved.as_deref().unwrap_or(&model);
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
-        &model,
+        model,
         routed_via.as_deref(),
         match routed_via.as_deref() {
             Some("local") => Some("local"),
@@ -3878,10 +3996,10 @@ async fn handle_generate(
             Some(completion_tokens),
         );
         tracing::info!(%job_id, "non-streaming generate complete");
-        return resp;
+        return with_resolved_model(resp, resolved.as_deref());
     }
 
-    let model_for_body = model.clone();
+    let model_for_body = model.to_owned();
     let routed_via_for_stream = routed_via.clone();
     let ndjson = stream! {
         let mut prompt_tokens = 0u64;
@@ -3977,11 +4095,14 @@ async fn handle_generate(
             }
         }
     };
-    inference_stream_response(
-        ndjson,
-        routed_via.as_deref(),
-        &route_explanation,
-        receipt_verification,
+    with_resolved_model(
+        inference_stream_response(
+            ndjson,
+            routed_via.as_deref(),
+            &route_explanation,
+            receipt_verification,
+        ),
+        resolved.as_deref(),
     )
 }
 
@@ -4033,17 +4154,19 @@ async fn handle_chat(
 
     // Route decision (M5). Refusals short-circuit to 503 before we
     // build a manifest or touch a worker.
-    let (decision, model_cid) = match route_job(&state, &model, local_only, uses_tools).await {
-        Ok(route) => route,
-        Err(response) => {
-            telemetry_guard.fail_unresolved("refused");
-            return *response;
-        }
-    };
+    let (decision, model_cid, resolved) =
+        match route_job(&state, &model, local_only, uses_tools, true).await {
+            Ok(route) => route,
+            Err(response) => {
+                telemetry_guard.fail_unresolved("refused");
+                return *response;
+            }
+        };
+    let model = resolved.as_deref().unwrap_or(&model);
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
-        &model,
+        model,
         routed_via.as_deref(),
         match routed_via.as_deref() {
             Some("local") => Some("local"),
@@ -4220,11 +4343,11 @@ async fn handle_chat(
             Some(completion_tokens),
         );
         tracing::info!(%job_id, "non-streaming chat complete");
-        return resp;
+        return with_resolved_model(resp, resolved.as_deref());
     }
 
     // ----- streaming path: NDJSON body driven by the JobStream -----------
-    let model_for_body = model.clone();
+    let model_for_body = model.to_owned();
     let routed_via_for_stream = routed_via.clone();
     let ndjson = stream! {
         let mut prompt_tokens = 0u64;
@@ -4362,11 +4485,14 @@ async fn handle_chat(
         }
     };
 
-    inference_stream_response(
-        ndjson,
-        routed_via.as_deref(),
-        &route_explanation,
-        receipt_verification,
+    with_resolved_model(
+        inference_stream_response(
+            ndjson,
+            routed_via.as_deref(),
+            &route_explanation,
+            receipt_verification,
+        ),
+        resolved.as_deref(),
     )
 }
 
@@ -4492,7 +4618,7 @@ async fn run_embedding(
 
     // Route decision. Refusals short-circuit to 503 before we build a
     // manifest or touch a worker — identical to handle_chat.
-    let (decision, model_cid) = route_job(state, model, local_only, false).await?;
+    let (decision, model_cid, _) = route_job(state, model, local_only, false, false).await?;
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     tracing::info!(

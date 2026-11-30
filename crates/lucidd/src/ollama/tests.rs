@@ -3076,3 +3076,122 @@ async fn a_quorum_lost_between_routing_and_dispatch_is_a_retryable_refusal() {
         assert!(body.contains("slice plan changed"), "{path}: {body}");
     }
 }
+
+#[tokio::test]
+async fn virtual_alias_reports_real_model_on_every_chat_surface() {
+    use serde_json::json;
+
+    let (app, _temp) = tool_test_app(
+        |identity| {
+            Arc::new(crate::echo::EchoWorker {
+                token_delay: Duration::ZERO,
+                identity: identity.clone(),
+            })
+        },
+        "llama.cpp",
+    )
+    .await;
+    for stream in [false, true] {
+        for (path, request) in [
+            (
+                "/api/chat",
+                json!({
+                    "model": "auto", "stream": stream,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+            ),
+            (
+                "/api/generate",
+                json!({"model": "lucid", "stream": stream, "prompt": "hello"}),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "lucid", "stream": stream,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+            ),
+        ] {
+            let response = post_json(&app, path, request).await;
+            assert_eq!(response.status, StatusCode::OK, "{path}");
+            assert_eq!(response.headers[HEADER_RESOLVED_MODEL], TOOL_MODEL);
+            let frames = match (stream, path) {
+                (false, _) => vec![response.json()],
+                (true, "/v1/chat/completions") => response
+                    .sse()
+                    .into_iter()
+                    .filter(|frame| frame != "[DONE]")
+                    .collect(),
+                (true, _) => response.lines(),
+            };
+            assert!(!frames.is_empty(), "{path}");
+            for frame in frames {
+                assert_eq!(frame["model"], TOOL_MODEL, "{path}");
+            }
+        }
+    }
+    let show = post_json(&app, "/api/show", json!({"model": "auto"})).await;
+    assert_eq!(show.status, StatusCode::OK);
+    assert_eq!(show.headers[HEADER_RESOLVED_MODEL], TOOL_MODEL);
+    assert_eq!(show.json()["model"], TOOL_MODEL);
+    assert_eq!(show.json()["capabilities"], json!(["completion", "tools"]));
+    let ready = send_with_bearer(&app, Method::GET, "/v1/models?model=lucid", None, None).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    assert_eq!(ready.headers[HEADER_RESOLVED_MODEL], TOOL_MODEL);
+    assert_eq!(ready.json()["data"][0]["id"], TOOL_MODEL);
+    assert_eq!(ready.json()["data"][0]["context_length"], 8192);
+}
+
+#[tokio::test]
+async fn virtual_alias_refuses_unavailable_or_privacy_ineligible_models() {
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    let (app, _temp) = test_app_with(
+        |_| Some(Arc::new(crate::echo::EchoWorker::new())),
+        "llama.cpp",
+        None,
+        |router| router.with_local_rpc_offload(true),
+    )
+    .await;
+    let (unserved, _unserved_temp) =
+        test_app_with(|_| None, "llama.cpp", None, |router| router).await;
+    for (path, body) in [
+        (
+            "/api/chat",
+            json!({"model": "auto", "messages": [{"role": "user", "content": "private"}]}),
+        ),
+        (
+            "/api/generate",
+            json!({"model": "auto", "prompt": "private"}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "lucid", "messages": [{"role": "user", "content": "private"}]}),
+        ),
+        ("/api/show", json!({"model": "lucid"})),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(HEADER_LOCAL_ONLY, "true")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+        assert!(response.headers().get(HEADER_RESOLVED_MODEL).is_none());
+        let no_model = post_json(&unserved, path, body).await;
+        assert_eq!(no_model.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(no_model.headers[header::RETRY_AFTER], "5");
+    }
+    let request = Request::builder()
+        .uri("/v1/models?model=auto")
+        .header(HEADER_LOCAL_ONLY, "true")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+}

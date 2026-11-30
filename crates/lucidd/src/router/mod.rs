@@ -36,6 +36,7 @@
 //!   its own admission control via `WorkerError::Capacity`. The router
 //!   surfaces that as a 503 to the client.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +87,7 @@ use crate::reputation::{
     compare_assessments, AssessmentClass, EvidenceContext, EvidenceOutcome, EvidenceRuntime,
     SpotCheckEvidence, SPOT_CHECK_METHOD,
 };
+use crate::worker_llama::{ResidentModelKind, ResidentModels};
 
 /// How long the requesting side will wait for a relay response. CBOR is
 /// cheap; the real time is the serving peer's inference. Ten minutes covers
@@ -354,6 +356,7 @@ pub struct Router {
     consumer: Option<Arc<ConsumerControl>>,
     allow_open_peers: bool,
     local_worker_uses_rpc_offload: bool,
+    resident_models: ResidentModels,
     redundant_config: RedundantVerificationConfig,
     redundant_gate: Arc<Semaphore>,
     /// Live count of active remote jobs dispatched to each peer, used to spread
@@ -365,6 +368,29 @@ pub struct Router {
     /// Slice-quorum plans, when this coordinator splits models across
     /// trusted-circle helpers automatically.
     cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
+}
+
+pub(crate) struct ReadyChatModel {
+    pub caps: ModelCapabilities,
+    pub decision: RouteDecision,
+}
+
+pub(crate) fn is_virtual_chat_alias(model: &str) -> bool {
+    normalize_model_alias(model)
+        .is_ok_and(|alias| matches!(without_latest(&alias), "auto" | "lucid"))
+}
+
+fn without_latest(alias: &str) -> &str {
+    alias.strip_suffix(":latest").unwrap_or(alias)
+}
+
+fn chat_model_rank(caps: &ModelCapabilities) -> (bool, Reverse<u32>, &str, [u8; 32]) {
+    (
+        !tools::backend_supports_tool_calling(&caps.backend),
+        Reverse(caps.context_length),
+        &caps.model_id,
+        caps.model_cid.0,
+    )
 }
 
 struct InFlightPeerGuard {
@@ -429,6 +455,7 @@ impl Router {
             consumer: None,
             allow_open_peers: false,
             local_worker_uses_rpc_offload: false,
+            resident_models: ResidentModels::none(),
             redundant_config: RedundantVerificationConfig::default(),
             redundant_gate: Arc::new(Semaphore::new(1)),
             in_flight_by_peer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -511,6 +538,200 @@ impl Router {
         self
     }
 
+    /// Share the worker's synchronous readiness snapshot with virtual alias selection.
+    pub fn with_resident_models(mut self, models: ResidentModels) -> Self {
+        self.resident_models = models;
+        self
+    }
+
+    /// Resolve a virtual chat alias or preflight an explicitly requested model.
+    /// This is a metadata decision only. Normal dispatch still enforces policy,
+    /// local-only, current quorum, queue admission and receipt verification.
+    pub(crate) async fn ready_chat_model(
+        &self,
+        requested: &str,
+        local_only: bool,
+        requires_tools: bool,
+    ) -> Option<ReadyChatModel> {
+        let requested = normalize_model_alias(requested).ok()?;
+        let virtual_alias = is_virtual_chat_alias(&requested);
+        let requested_cid = ModelCid::from_hex(&requested).ok();
+        let matches_requested = |caps: &ModelCapabilities| {
+            requested_cid == Some(caps.model_cid)
+                || without_latest(&caps.model_id) == without_latest(&requested)
+        };
+        let eligible = |caps: &ModelCapabilities| {
+            caps.supports_chat()
+                && (!requires_tools || tools::backend_supports_tool_calling(&caps.backend))
+                && matches!(
+                    self.policy.should_serve_self(&caps.model_id),
+                    PolicyDecision::Allow
+                )
+        };
+
+        let local = self.registry.local_models_async().await;
+        let installed = self.registry.local_installed_async().await;
+        let local_exact = if let Some(cid) = requested_cid {
+            local.iter().find(|caps| caps.model_cid == cid)
+        } else {
+            find_local_model_by_alias(&local, &requested)
+        };
+        if let Some(caps) = local_exact {
+            return if eligible(caps) {
+                self.ready_local_chat_model(caps, local_only, requires_tools)
+                    .await
+            } else {
+                None
+            };
+        }
+        if installed
+            .iter()
+            .any(|model| without_latest(&model.model_id) == without_latest(&requested))
+        {
+            // The exact installed alias owns its name even when it is offline.
+            return None;
+        }
+
+        let authorized = self.authorized_issuers();
+        let mut offers = if local_only {
+            Vec::new()
+        } else {
+            self.chat_model_offers(&authorized).await
+        };
+
+        if virtual_alias && !offers.iter().any(|(_, caps)| matches_requested(caps)) {
+            let residents = self.resident_models.snapshot();
+            let mut candidates: Vec<_> = local.iter().filter(|caps| eligible(caps)).collect();
+            candidates.sort_by(|left, right| {
+                let warm = |caps: &ModelCapabilities| {
+                    residents.iter().any(|model| {
+                        model.kind == ResidentModelKind::Generation
+                            && !model.trusted_circle_sharded
+                            && (model.model_id == caps.model_id
+                                || ModelCid::from_hex(&model.model_id).ok() == Some(caps.model_cid))
+                    })
+                };
+                (!warm(left), chat_model_rank(left)).cmp(&(!warm(right), chat_model_rank(right)))
+            });
+            let mut sharded = None;
+            for caps in candidates {
+                if let Some(ready) = self
+                    .ready_local_chat_model(caps, local_only, requires_tools)
+                    .await
+                {
+                    if matches!(ready.decision.via, RouteVia::Local) {
+                        return Some(ready);
+                    }
+                    sharded.get_or_insert(ready);
+                }
+            }
+            if sharded.is_some() {
+                return sharded;
+            }
+        }
+
+        if local_only {
+            return None;
+        }
+        // Catalog refresh is bounded and only needed when the current
+        // snapshot cannot satisfy the requested selection.
+        let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
+        if !offers.iter().any(|(_, caps)| {
+            eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
+        }) {
+            let _ = self.registry.discover_network_models().await;
+            offers = self.chat_model_offers(&authorized).await;
+        }
+
+        let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
+        offers.retain(|(_, caps)| (virtual_alias && !exact) || matches_requested(caps));
+        // A model alias used by two authorized publishers for different
+        // weights is ambiguous. CID requests can still select either one.
+        let mut alias_cids = HashMap::new();
+        let mut conflicts = HashSet::new();
+        for (_, caps) in &offers {
+            let alias = without_latest(&caps.model_id).to_owned();
+            if alias_cids
+                .insert(alias.clone(), caps.model_cid)
+                .is_some_and(|cid| cid != caps.model_cid)
+            {
+                conflicts.insert(alias);
+            }
+        }
+        offers.retain(|(_, caps)| {
+            eligible(caps) && !conflicts.contains(without_latest(&caps.model_id))
+        });
+        offers.sort_by(|(left_peer, left), (right_peer, right)| {
+            (chat_model_rank(left), left_peer).cmp(&(chat_model_rank(right), right_peer))
+        });
+        let (_, best) = offers.first()?;
+        let mut peers = offers
+            .iter()
+            .filter(|(_, caps)| caps.model_cid == best.model_cid && caps.model_id == best.model_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        // Keep one per peer, preserving deterministic registry order where
+        // evidence-based ranking has no preference.
+        peers.sort_by_key(|(peer, _)| *peer);
+        peers.dedup_by_key(|(peer, _)| *peer);
+        let (peers, explanation) = self.rank_remote_candidates(peers).await;
+        let mut peers = peers.into_iter();
+        let (peer_id, caps) = peers.next()?;
+        Some(ReadyChatModel {
+            decision: RouteDecision {
+                local_only,
+                model_id: caps.model_id.clone(),
+                via: RouteVia::Peer { peer_id },
+                fallback_peers: peers.map(|(peer, _)| peer).collect(),
+                explanation,
+            },
+            caps,
+        })
+    }
+
+    async fn ready_local_chat_model(
+        &self,
+        caps: &ModelCapabilities,
+        local_only: bool,
+        requires_tools: bool,
+    ) -> Option<ReadyChatModel> {
+        self.local_worker.as_ref()?;
+        let (mut decision, _) = self
+            .route_with_local_snapshot(
+                &caps.model_cid.to_hex(),
+                local_only,
+                requires_tools,
+                std::slice::from_ref(caps),
+            )
+            .await;
+        if !matches!(
+            decision.via,
+            RouteVia::Local | RouteVia::TrustedCircleSharded
+        ) {
+            return None;
+        }
+        decision.model_id.clone_from(&caps.model_id);
+        Some(ReadyChatModel {
+            decision,
+            caps: caps.clone(),
+        })
+    }
+
+    async fn chat_model_offers(
+        &self,
+        authorized: &HashSet<PeerId>,
+    ) -> Vec<(PeerId, ModelCapabilities)> {
+        self.registry
+            .cached_network_offers()
+            .await
+            .into_iter()
+            .filter(|(peer, _)| {
+                peer != self.phase_net.local_peer_id()
+                    && self.remote_peer_allowed(peer, authorized, false)
+            })
+            .collect()
+    }
+
     /// Choose where to serve `model_id`. Pure decision step — no side
     /// effects, no worker dispatch.
     pub async fn route(&self, model_id: &str, local_only: bool) -> RouteDecision {
@@ -537,15 +758,26 @@ impl Router {
         local_only: bool,
         requires_tools: bool,
     ) -> (RouteDecision, Option<ModelCid>) {
-        let has_local_worker = self.local_worker.is_some();
         let local_models = self.registry.local_models_async().await;
+        self.route_with_local_snapshot(model_id, local_only, requires_tools, &local_models)
+            .await
+    }
+
+    async fn route_with_local_snapshot(
+        &self,
+        model_id: &str,
+        local_only: bool,
+        requires_tools: bool,
+        local_models: &[ModelCapabilities],
+    ) -> (RouteDecision, Option<ModelCid>) {
+        let has_local_worker = self.local_worker.is_some();
         let requested_cid = ModelCid::from_hex(model_id).ok();
         let normalized_alias = normalize_model_alias(model_id).ok();
         let local_model = match requested_cid {
             Some(cid) => local_models.iter().find(|caps| caps.model_cid == cid),
             None => normalized_alias
                 .as_deref()
-                .and_then(|alias| find_local_model_by_alias(&local_models, alias)),
+                .and_then(|alias| find_local_model_by_alias(local_models, alias)),
         };
         let local_has_model = local_model.is_some();
         let local_model_for_job = local_model
