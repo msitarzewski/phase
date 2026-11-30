@@ -708,6 +708,7 @@ fn require_control_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -717,6 +718,7 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn macos_launch_agent_plist(exe_path: &Path) -> String {
     let escaped = xml_escape(&exe_path.to_string_lossy());
     format!(
