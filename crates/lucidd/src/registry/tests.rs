@@ -321,6 +321,25 @@ async fn catalog_publication_uses_real_installed_metadata_and_withdraws() {
     let snapshot = SignedCatalog::decode(snapshots.last().unwrap(), peer, unix_ms_now()).unwrap();
     assert_eq!(snapshot.models[0].size_bytes, Some(8192));
     assert_eq!(snapshot.models[0].format.as_deref(), Some("gguf"));
+    registry
+        .set_network_advertisement(&caps.model_cid, false)
+        .await
+        .unwrap();
+    registry.refresh_network_catalog().await;
+    let snapshots = transport.values_with_prefix(CATALOG_KEY_PREFIX);
+    let snapshot = SignedCatalog::decode(snapshots.last().unwrap(), peer, unix_ms_now()).unwrap();
+    assert!(
+        snapshot.models.is_empty(),
+        "a paused quorum must not keep publishing ready offers"
+    );
+    assert_eq!(registry.local_models_async().await.len(), 1);
+    registry
+        .set_network_advertisement(&caps.model_cid, true)
+        .await
+        .unwrap();
+    let snapshots = transport.values_with_prefix(CATALOG_KEY_PREFIX);
+    let snapshot = SignedCatalog::decode(snapshots.last().unwrap(), peer, unix_ms_now()).unwrap();
+    assert_eq!(snapshot.models.len(), 1);
     registry.withdraw(&caps.model_cid).await.unwrap();
     let snapshots = transport.values_with_prefix(CATALOG_KEY_PREFIX);
     assert!(

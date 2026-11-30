@@ -26,6 +26,44 @@ Open WebUI works directly with LUCID using **native tool calling**—you do **no
 
 Open WebUI `v0.12.3+` features—including native `tools` / `tool_choice`, `think` flags, conversation history `thinking` fields, and `presence_penalty` / `frequency_penalty`—are handled cleanly on both `/api/chat` and `/v1/chat/completions`.
 
+## Launch a coding agent from the terminal
+
+With LUCID Desktop or `lucidd` running, use:
+
+```bash
+lucidd pi --local-only
+lucidd opencode --model qwen3.8-27b-bench
+lucidd pi --endpoint http://127.0.0.1:11434 --print-env
+lucidd opencode -- run "Explain this repository"
+```
+
+Both launchers default to `--model auto` and look for LUCID Desktop on port `11435`
+before trying standalone `lucidd` on port `11434`. They preflight the model and
+pin that model for the session. `--local-only` applies both to preflight and to
+inference requests. Arguments after `--` are passed to the agent. Use the
+launcher's own `--model` and `--endpoint` to change its routing. `--print-env`
+prints the generated settings as JSON without launching the agent. The
+launchers use temporary or process-only provider configuration. Pi saves
+sessions in its usual project directory and honors `--session-dir` and
+`--no-session`. Both launchers start in plain chat when a model does not
+support tools.
+
+`lucidd claude` reports the compatibility gap. Claude Code needs an
+[Anthropic-compatible gateway](https://code.claude.com/docs/en/llm-gateway),
+and LUCID currently provides Ollama and OpenAI inference APIs.
+
+### Let LUCID pick a model
+
+Send `"model": "auto"` or `"model": "lucid"` to Ollama chat, generate, or show,
+or OpenAI chat completions. A real local model with that name wins.
+Otherwise LUCID starts with a warm on-device chat model, then checks other
+ready local models and trusted-circle slice plans. When no local route is ready
+and peer routing is allowed, LUCID checks authorized network providers. An
+exact remote match takes precedence within that fallback. Within each group,
+LUCID prefers tool support, then a larger context window, then sorts by alias.
+It returns the selected alias in `model` and `X-Lucid-Resolved-Model`. If no
+eligible model is ready, inference returns HTTP 503 with `Retry-After: 5`.
+
 ## 3. Pi (`1.6.1+`)
 
 Point **Pi** at LUCID's OpenAI-compatible `/v1` endpoint in `~/.pi/agent/models.json`. Replace `your-model-name` with any model shown in LUCID Desktop or `curl -s http://127.0.0.1:11435/v1/models`:
@@ -63,18 +101,18 @@ OpenCode can connect to LUCID through `~/.config/opencode/opencode.json` and aut
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "provider": {
+  "providers": {
     "lucid": {
-      "npm": "@ai-sdk/openai-compatible",
+      "package": "@opencode/ai/providers/openai-compatible",
       "name": "LUCID",
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:11435/v1",
         "apiKey": "lucid"
       },
       "models": {
         "your-model-name": {
           "name": "Your Model (LUCID)",
-          "tools": true,
+          "capabilities": { "tools": true, "input": ["text"] },
           "limit": {
             "context": 32768,
             "output": 8192

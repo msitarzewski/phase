@@ -72,8 +72,9 @@ dirs.workspace = true
 toml = "0.8"
 chrono.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true
+
+[dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros", "process", "signal", "test-util"] }
 axum = { workspace = true, features = ["macros"] }
 hyper = { workspace = true, features = ["server"] }

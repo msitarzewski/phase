@@ -16,6 +16,7 @@ use std::sync::Mutex as StdMutex;
 #[derive(Default)]
 struct MockDht {
     store: StdMutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
+    catalog_providers: Vec<PeerId>,
 }
 #[async_trait]
 impl DhtTransport for MockDht {
@@ -36,6 +37,15 @@ impl DhtTransport for MockDht {
             .get(&key)
             .cloned()
             .unwrap_or_default())
+    }
+    async fn start_providing_key(&self, _key: Vec<u8>) -> Result<()> {
+        if self.catalog_providers.is_empty() {
+            return Err(crate::registry::ProviderDiscoveryUnsupported.into());
+        }
+        Ok(())
+    }
+    async fn get_provider_peers(&self, _key: Vec<u8>) -> Result<Vec<PeerId>> {
+        Ok(self.catalog_providers.clone())
     }
 }
 
@@ -170,7 +180,10 @@ async fn enrollment_allows_its_issuer_to_serve_the_consumers_requests() {
     let consumer_identity = NodeIdentity::generate();
     let issuer_identity = NodeIdentity::generate();
     let issuer_peer = peer_id_of(&issuer_identity);
-    let transport = Arc::new(MockDht::default());
+    let transport = Arc::new(MockDht {
+        catalog_providers: vec![issuer_peer],
+        ..MockDht::default()
+    });
     let policy = Arc::new(PolicyEngine::new_for_tests(
         PolicyConfig::default(),
         PolicyState::default(),
@@ -195,15 +208,15 @@ async fn enrollment_allows_its_issuer_to_serve_the_consumers_requests() {
     )
     .unwrap();
     let issuer_registry = ModelRegistry::new(issuer_identity, transport.clone());
-    let caps = sample_caps("enrolled-model", 4);
+    let caps = sample_caps("auto", 4);
     issuer_registry
         .advertise_loaded(caps.clone())
         .await
         .unwrap();
     let registry = Arc::new(ModelRegistry::new(consumer_identity.clone(), transport));
-    let router = Router::new(
+    let mut router = Router::new(
         None,
-        registry,
+        registry.clone(),
         policy,
         consumer_identity,
         build_test_discovery(),
@@ -215,6 +228,10 @@ async fn enrollment_allows_its_issuer_to_serve_the_consumers_requests() {
         RouteVia::Refused { .. }
     ));
 
+    assert!(router
+        .ready_chat_model("auto", false, false)
+        .await
+        .is_none());
     let invitation = issuer.create_invitation(900).await.unwrap();
     let server = issuer.spawn_server();
     let status = consumer.enroll(&invitation.invitation).await.unwrap();
@@ -231,6 +248,23 @@ async fn enrollment_allows_its_issuer_to_serve_the_consumers_requests() {
     let decision = router.route(&cid, false).await;
     assert!(matches!(decision.via, RouteVia::Peer { peer_id } if peer_id == issuer_peer));
     assert!(decision.fallback_peers.is_empty());
+    for alias in ["auto", "lucid"] {
+        let ready = router.ready_chat_model(alias, false, false).await.unwrap();
+        assert_eq!(ready.caps.model_id, "auto");
+        assert!(matches!(ready.decision.via, RouteVia::Peer { peer_id } if peer_id == issuer_peer));
+        assert!(router.ready_chat_model(alias, true, false).await.is_none());
+    }
+
+    registry
+        .advertise_loaded(sample_caps("on-device", 7))
+        .await
+        .unwrap();
+    router.local_worker = Some(Arc::new(EchoWorker::new()));
+    for alias in ["auto", "lucid"] {
+        let ready = router.ready_chat_model(alias, false, false).await.unwrap();
+        assert_eq!(ready.caps.model_id, "on-device");
+        assert!(matches!(ready.decision.via, RouteVia::Local));
+    }
 }
 
 #[tokio::test]
@@ -3952,4 +3986,80 @@ async fn local_only_rides_every_local_dispatch_and_worker_refusals_stay_refusals
         router.execute(&to_peer, manifest()).await,
         Err(RouterError::Refused { .. })
     ));
+}
+
+#[tokio::test]
+async fn virtual_chat_prefers_warm_generation_then_tools_context_and_alias() {
+    let (mut router, registry) = make_router_with_local_model().await;
+    for (name, byte, context, backend) in [
+        ("z-large", 2, 65_536, "llama.cpp"),
+        ("a-large", 3, 65_536, "llama.cpp"),
+        ("no-tools", 4, 131_072, "mlx"),
+        (
+            "vectors",
+            5,
+            131_072,
+            crate::registry::LLAMA_CPP_EMBEDDING_BACKEND,
+        ),
+    ] {
+        registry
+            .advertise_loaded(ModelCapabilities::now(
+                name,
+                ModelCid([byte; 32]),
+                "Q4_K_M",
+                context,
+                1,
+                backend,
+            ))
+            .await
+            .unwrap();
+    }
+    let resident = |kind| {
+        ResidentModels::new(move || {
+            vec![crate::worker_llama::ResidentModelInfo {
+                model_id: loaded_test_model_cid(),
+                backend: "llama.cpp",
+                kind,
+                trusted_circle_sharded: false,
+                loaded_since: std::time::SystemTime::now(),
+            }]
+        })
+    };
+    router.resident_models = resident(ResidentModelKind::Embedding);
+    let ready = router
+        .ready_chat_model("LUCID:latest", true, false)
+        .await
+        .unwrap();
+    assert_eq!(ready.caps.model_id, "a-large");
+    router.resident_models = resident(ResidentModelKind::Generation);
+    let ready = router.ready_chat_model("auto", true, true).await.unwrap();
+    assert_eq!(ready.caps.model_id, "qwen3-mini");
+    assert!(ready.decision.local_only);
+
+    registry
+        .advertise_loaded(sample_caps("auto", 6))
+        .await
+        .unwrap();
+    let ready = router.ready_chat_model("auto", true, true).await.unwrap();
+    assert_eq!(ready.caps.model_id, "auto", "a real registered alias wins");
+}
+
+#[tokio::test]
+async fn virtual_chat_skips_waiting_quorum_and_local_only_skips_ready_rpc_plan() {
+    let (router, _) = make_router_with_local_model().await;
+    let cluster =
+        crate::cluster::quorum::test_support::cluster(&loaded_test_model_cid(), 3, &[4, 4]);
+    let router = router.with_cluster_quorum(cluster.handle.clone());
+    cluster.poll().await;
+    assert!(router
+        .ready_chat_model("auto", false, false)
+        .await
+        .is_none());
+    cluster.poll().await;
+    let ready = router
+        .ready_chat_model("lucid", false, false)
+        .await
+        .unwrap();
+    assert!(matches!(ready.decision.via, RouteVia::TrustedCircleSharded));
+    assert!(router.ready_chat_model("auto", true, false).await.is_none());
 }

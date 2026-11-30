@@ -728,7 +728,29 @@ pub struct ModelCapabilities {
     pub valid_until: u64,
 }
 
+pub(crate) const LLAMA_CPP_EMBEDDING_BACKEND: &str = "llama.cpp-embedding";
+
 impl ModelCapabilities {
+    /// Older advertisements have no task metadata. Recognize conventional
+    /// embedding and reranker names while honoring the signed mode on new nodes.
+    pub(crate) fn supports_chat(&self) -> bool {
+        self.backend != LLAMA_CPP_EMBEDDING_BACKEND
+            && !self.model_id.split(['-', '_', '.', ':']).any(|part| {
+                matches!(
+                    part,
+                    "embed"
+                        | "embedding"
+                        | "embeddings"
+                        | "rerank"
+                        | "reranker"
+                        | "bge"
+                        | "e5"
+                        | "minilm"
+                        | "mxbai"
+                )
+            })
+    }
+
     /// Build an advertisement with `advertised_at = now` and
     /// `valid_until = now + ADVERTISEMENT_TTL`. Callers can override
     /// either field before passing to `advertise_loaded`.
@@ -1149,6 +1171,7 @@ async fn publish_model_catalog(
     identity: &NodeIdentity,
     loaded: &RwLock<HashMap<ModelCid, ModelCapabilities>>,
     installed: &RwLock<HashMap<String, InstalledModel>>,
+    advertised: &Mutex<HashMap<ModelCid, tokio::task::JoinHandle<()>>>,
     publication: &Mutex<()>,
 ) -> Result<()> {
     let _publication = publication.lock().await;
@@ -1174,7 +1197,14 @@ async fn publish_model_catalog(
     let loaded = loaded.read().await;
     let installed = installed.read().await;
     let now = unix_ms_now();
-    let mut capabilities = loaded.values().cloned().collect::<Vec<_>>();
+    let mut capabilities = {
+        let advertised = advertised.lock().await;
+        loaded
+            .iter()
+            .filter(|(cid, _)| advertised.contains_key(cid))
+            .map(|(_, caps)| caps.clone())
+            .collect::<Vec<_>>()
+    };
     capabilities.sort_by_key(|caps| caps.model_cid.0);
     let models = capabilities
         .into_iter()
@@ -1337,6 +1367,7 @@ impl ModelRegistry {
             let identity = self.identity.clone();
             let loaded = self.loaded.clone();
             let installed = self.installed.clone();
+            let advertised = self.refresh_tasks.clone();
             let publication = self.catalog_publication.clone();
             *task = Some(tokio::spawn(async move {
                 loop {
@@ -1346,6 +1377,7 @@ impl ModelRegistry {
                         &identity,
                         &loaded,
                         &installed,
+                        &advertised,
                         &publication,
                     )
                     .await
@@ -1363,6 +1395,7 @@ impl ModelRegistry {
             &self.identity,
             &self.loaded,
             &self.installed,
+            &self.refresh_tasks,
             &self.catalog_publication,
         )
         .await
@@ -1412,6 +1445,21 @@ impl ModelRegistry {
             Err(error) if cache.models.is_empty() => Err(error),
             Err(_) => Ok(merge_catalog_models(&cache.models, unix_ms_now())),
         }
+    }
+
+    /// The current signed offers with each publisher's own capabilities.
+    /// Preserve per-peer metadata so a catalog summary cannot lend one
+    /// peer's capabilities to another.
+    pub(crate) async fn cached_network_offers(&self) -> Vec<(PeerId, ModelCapabilities)> {
+        let now = unix_ms_now();
+        self.network_catalog
+            .read()
+            .await
+            .models
+            .iter()
+            .filter(|entry| entry.expires_at > now && entry.model.caps.validate_at(now).is_ok())
+            .map(|entry| (entry.publisher, entry.model.caps.clone()))
+            .collect()
     }
 
     /// Return only still-valid entries from the last validated discovery.
@@ -1700,8 +1748,9 @@ impl ModelRegistry {
     /// requests to it. Used by slice-quorum clusters: a model is offered to
     /// the network only while all of its slices are online.
     ///
-    /// Pausing stops the refresh task; the last published record lapses on
-    /// its own within [`ADVERTISEMENT_TTL`]. Resuming republishes at once.
+    /// Pausing stops the refresh task and excludes the model from the next
+    /// catalog publication. Existing records lapse within [`ADVERTISEMENT_TTL`].
+    /// Resuming republishes at once.
     /// Unknown CIDs are ignored.
     pub async fn set_network_advertisement(
         &self,
@@ -1896,14 +1945,18 @@ impl ModelRegistry {
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
-        let (model_cid, size_bytes) = tokio::task::spawn_blocking(move || {
-            import_gguf_bytes(
+        let (model_cid, size_bytes, embedding_only) = tokio::task::spawn_blocking(move || {
+            let (cid, size) = import_gguf_bytes(
                 &artifact_store,
                 &source_root,
                 &source_path,
                 &verified_model_dir,
                 cache.as_deref(),
-            )
+            )?;
+            let path = verified_model_dir.join(format!("{}.gguf", cid.to_hex()));
+            let embedding_only =
+                crate::shard_plan::inspect_gguf_embedding_only(&path).unwrap_or(false);
+            Ok::<_, anyhow::Error>((cid, size, embedding_only))
         })
         .await
         .context("join verified GGUF import task")??;
@@ -1914,7 +1967,11 @@ impl ModelRegistry {
             size_bytes,
             context_length,
             max_concurrent,
-            backend,
+            if embedding_only && backend == "llama.cpp" {
+                LLAMA_CPP_EMBEDDING_BACKEND
+            } else {
+                backend
+            },
         )
         .await
     }
@@ -1937,14 +1994,18 @@ impl ModelRegistry {
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
-        let (model_cid, size_bytes) = tokio::task::spawn_blocking(move || {
-            import_gguf_file_bytes(
+        let (model_cid, size_bytes, embedding_only) = tokio::task::spawn_blocking(move || {
+            let (cid, size) = import_gguf_file_bytes(
                 &artifact_store,
                 &source_root,
                 &source_path,
                 &verified_model_dir,
                 cache.as_deref(),
-            )
+            )?;
+            let path = verified_model_dir.join(format!("{}.gguf", cid.to_hex()));
+            let embedding_only =
+                crate::shard_plan::inspect_gguf_embedding_only(&path).unwrap_or(false);
+            Ok::<_, anyhow::Error>((cid, size, embedding_only))
         })
         .await
         .context("join verified GGUF file import task")??;
@@ -1955,7 +2016,11 @@ impl ModelRegistry {
             size_bytes,
             context_length,
             max_concurrent,
-            backend,
+            if embedding_only && backend == "llama.cpp" {
+                LLAMA_CPP_EMBEDDING_BACKEND
+            } else {
+                backend
+            },
         )
         .await
     }
