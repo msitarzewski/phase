@@ -326,6 +326,11 @@ a.card:hover { text-decoration: none; border-color: var(--border-strong); backgr
   font-weight: 700;
   margin-bottom: 6px;
 }
+.card .glyph svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
 
 .steps {
   list-style: none;

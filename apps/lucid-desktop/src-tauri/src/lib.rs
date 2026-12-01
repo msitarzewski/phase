@@ -676,8 +676,9 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         builder = builder
-            .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
+            .title_bar_style(tauri::TitleBarStyle::Transparent)
+            .hidden_title(true)
+            .accept_first_mouse(true);
     }
     builder
         .build()
@@ -700,6 +701,7 @@ fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
             .inner_size(POPOVER_W, POPOVER_H)
             .resizable(false)
             .decorations(false)
+            .transparent(true)
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(false);

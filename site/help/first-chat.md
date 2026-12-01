@@ -40,7 +40,7 @@ Toggle between two live views at the top of the monitor window:
 
 ## Context window sizing and memory headroom
 
-By default, LUCID runs local `llama.cpp` models with an **`8K` context window** (`8,192` tokens)—fast and lightweight for everyday chat. For coding agents or long documents, open **Settings & Safety (⚙) → Context Window** and pick a larger preset:
+By default, LUCID runs local `llama.cpp` models with an **`8K` context window** (`8,192` tokens)—fast and lightweight for everyday chat. For coding agents or long documents, open **Settings & Safety → Context Window** and pick a larger preset:
 
 | Preset | Best For | Memory / Headroom Guidance |
 |---|---|---|

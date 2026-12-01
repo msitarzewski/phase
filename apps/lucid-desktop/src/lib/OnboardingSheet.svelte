@@ -578,11 +578,20 @@
     color: var(--onboard-text-secondary);
   }
 
+  .client-checks li {
+    position: relative;
+    padding-left: 16px;
+  }
+
   .client-checks li::before {
-    content: "✓ ";
-    color: var(--accent);
-    font-weight: 700;
-    margin-right: 6px;
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 7px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .sheet-footer {

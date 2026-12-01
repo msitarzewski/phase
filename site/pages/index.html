@@ -43,42 +43,42 @@ description: Run open-weight AI models on your own machines and share spare GPU 
   <p class="intro">Simple on the surface; every card below links straight into the setup guide or technical specification written from the source code.</p>
   <div class="grid">
     <a class="card" href="help/first-chat.html">
-      <span class="glyph" aria-hidden="true">💬</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z"/></svg></span>
       <h3>Built-in Chat, Queue &amp; Context</h3>
       <p>Token-by-token streaming chat (Stop, Copy, <strong>Local Only</strong> toggle, memory-only history), a fair FIFO <strong>Prompt Queue</strong> showing live wait position when sharing, and an <strong>8K–256K Context Window</strong> selector with opt-in <strong>Q8_0 KV Cache</strong>.</p>
     </a>
     <a class="card" href="help/apps-and-agents.html">
-      <span class="glyph" aria-hidden="true">🧰</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11.42 15.17 17.25 21A2.652 2.652 0 0 0 21 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 1 1-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 0 0 4.486-6.336l-3.276 3.277a3.004 3.004 0 0 1-2.25-2.25l3.276-3.276a4.5 4.5 0 0 0-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085"/></svg></span>
       <h3>Native Tool Calling &amp; Agents</h3>
       <p>Works out of the box with <strong>Open WebUI</strong> (including Docker <code>host.docker.internal</code>), <strong>Pi 1.6.1</strong>, and <strong>OpenCode 2.4.2</strong> on Ollama <code>/api/chat</code> and OpenAI <code>/v1/chat/completions</code>—releasing tool calls only after receipt verification.</p>
     </a>
     <a class="card" href="help/first-chat.html#watching-live-traffic-with-activity-monitor">
-      <span class="glyph" aria-hidden="true">📡</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 0 1 3 19.875v-6.75ZM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V8.625ZM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V4.125Z"/></svg></span>
       <h3>Activity Monitor (Metrics &amp; Flow)</h3>
       <p>Floating live HUD with a <strong>Metrics | Flow</strong> toggle displaying a real-time topology map (<code>Local Client → LUCID Coordinator → This Device + Helpers</code>), animated path badges, and queue depth—strictly metadata-only (zero prompts, replies, or PeerIds).</p>
     </a>
     <a class="card" href="help/first-chat.html#joining-a-trusted-circle">
-      <span class="glyph" aria-hidden="true">🔑</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z"/></svg></span>
       <h3>Default-Deny Private Circles</h3>
       <p>Create single-use <code>lucid://join/…</code> links or <code>.lucidinvite</code> files with configurable expiry (up to 1 hour). Enrolling devices exchange doubly signed DHT approvals; uninvited peers are rejected automatically.</p>
     </a>
     <a class="card" href="help/operator-policy.html">
-      <span class="glyph" aria-hidden="true">🛡</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z"/></svg></span>
       <h3>Share Your GPU Safely</h3>
       <p>Sharing is strictly opt-in. A hot-reloadable <code>policy.toml</code> automatically pauses remote jobs on battery power, over your temperature ceiling, outside your hours, or above concurrency caps—while your own prompts keep reserved queue slots.</p>
     </a>
     <a class="card" href="help/models-and-sharing.html">
-      <span class="glyph" aria-hidden="true">📦</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9"/></svg></span>
       <h3>Fast Restarts &amp; P2P Model Pull</h3>
       <p>Read-only discovery of Ollama and LM Studio GGUFs, signed hash caching so restarts never re-hash 27 GB models, and resumable <code>/phase/blob/1.0.0</code> P2P pulls with whole-file SHA-256 verification.</p>
     </a>
     <a class="card" href="help/trusted-circle-sharding.html">
-      <span class="glyph" aria-hidden="true">⚡</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z"/></svg></span>
       <h3>Pool GPUs (Discrete Slice Quorum)</h3>
       <p>Split large models automatically into ~3 GiB slices across trusted machines over Noise-encrypted <code>/phase/capacity-offer/1.0.0</code> and <code>/phase/shard-rpc/1.0.0</code> with quorum-gated availability, helper memory caps, idle repacking, and live slice badges.</p>
     </a>
     <a class="card" href="help/cloud-relay-and-privacy.html">
-      <span class="glyph" aria-hidden="true">🌐</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9.004 9.004 0 0 0 8.716-6.747M12 21a9.004 9.004 0 0 1-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 0 1 7.843 4.582M12 3a8.997 8.997 0 0 0-7.843 4.582m15.686 0A11.953 11.953 0 0 1 12 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0 1 21 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0 1 12 16.5a17.92 17.92 0 0 1-8.716-2.247m0 0A9.015 9.015 0 0 1 3 12c0-1.605.42-3.113 1.157-4.418"/></svg></span>
       <h3>Self-Healing Roaming &amp; Relays</h3>
       <p>Laptops and helpers roam smoothly across Wi-Fi, VPN, and cellular with QUIC + TCP listeners, 15-second ping keepalives, self-healing relays, automatic direct-path upgrade, LAN discovery, and Apache-2.0 Phase protocols.</p>
     </a>

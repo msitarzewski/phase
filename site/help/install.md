@@ -89,7 +89,7 @@ Useful installer flags in `scripts/install-lucid.sh`:
 
 LUCID checks GitHub Releases automatically when you open the app:
 
-1. When a newer release is published, an **Update** pill appears in the top bar (or open **Settings & Safety (⚙) → Software Updates** and click **Check Now** anytime).
+1. When a newer release is published, an **Update** pill appears in the top bar (or open **Settings & Safety → Software Updates** and click **Check Now** anytime).
 2. Click **Install `<tag>`** (macOS & Windows) or **Download `<tag>`** (Linux `.deb`).
 3. LUCID downloads and cryptographically verifies the release before touching your installation—on Windows, complete the verified setup wizard and reopen LUCID; on macOS, LUCID verifies and applies the update cleanly; on Linux, install the verified `.deb` downloaded for you.
 

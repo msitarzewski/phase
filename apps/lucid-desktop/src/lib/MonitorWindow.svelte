@@ -30,9 +30,6 @@
   let telemetry = $state<TelemetryPayload | null>(null);
   let error = $state<string | null>(null);
   let viewMode = $state<"metrics" | "flow">("flow");
-  const isMac =
-    typeof navigator !== "undefined" &&
-    /mac/i.test(navigator.userAgent || navigator.platform || "");
   let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
   let helperSeries = $state<HelperSeries[]>([]);
 
@@ -406,9 +403,9 @@
   ];
 </script>
 
-<div class="hud">
-  <header class="hud-header" class:macos-overlay={isMac} data-tauri-drag-region>
-    <div class="drag-spacer" data-tauri-drag-region></div>
+<div class="hud" data-tauri-drag-region="deep">
+  <header class="hud-header" data-tauri-drag-region="deep">
+    <div class="drag-spacer" data-tauri-drag-region="deep"></div>
     <div class="header-actions">
       {#if viewMode === "metrics"}
         <span class="privacy-tag" title="No prompts, replies, IPs, hostnames, or peer IDs are shown">
@@ -959,7 +956,7 @@
         response timing here.
       </p>
     {:else}
-      <div class="rt-list">
+      <div class="rt-list" data-tauri-drag-region="false">
         {#each [...telemetry.active_requests, ...telemetry.recent_requests].slice(0, 8) as req (req.id)}
           <div class="rt-row" class:live={req.total_ms === null}>
             <span class="rt-model mono truncate" title={req.model}>{req.model}</span>
@@ -1006,7 +1003,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 8px 12px 12px;
+    padding: 6px 12px 12px;
     min-height: 100vh;
     box-sizing: border-box;
     background: var(--hud-bg);
@@ -1022,10 +1019,6 @@
     min-height: 24px;
     user-select: none;
     -webkit-user-select: none;
-  }
-
-  .hud-header.macos-overlay {
-    padding-left: 66px;
   }
 
   .drag-spacer {

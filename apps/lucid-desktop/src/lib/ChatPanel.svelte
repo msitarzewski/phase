@@ -281,7 +281,10 @@
 
     {#if activeShardBanner}
       <span class="badge sharded" title="Distributed across your trusted circle over Noise /phase/shard-rpc">
-        ⚡ {activeShardBanner}
+        <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
+        </svg>
+        {activeShardBanner}
       </span>
     {/if}
   </div>
@@ -329,7 +332,12 @@
           {#if message.role === "assistant" && message.evidence}
             <div class="evidence" aria-label="Response provenance">
               {#if message.shardSummary}
-                <span class="badge sharded">⚡ {message.shardSummary}</span>
+                <span class="badge sharded">
+                  <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
+                  </svg>
+                  {message.shardSummary}
+                </span>
               {:else if message.evidence.routed_via}
                 <span class="badge">Route: {message.evidence.routed_via}</span>
               {/if}
@@ -537,9 +545,18 @@
   }
 
   .badge.sharded {
-    color: #38bdf8;
-    background: rgba(56, 189, 248, 0.14);
-    border: 1px solid rgba(56, 189, 248, 0.3);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--hud-tx-text);
+    background: rgba(14, 165, 233, 0.14);
+    border: 1px solid rgba(14, 165, 233, 0.32);
+  }
+
+  .badge-ico {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
   }
 
   .badge.unverified {

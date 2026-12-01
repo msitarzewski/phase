@@ -31,7 +31,7 @@ Every helper machine controls how much GPU or unified memory it offers to truste
 
 ### Fit more context per slice with Quantized KV Cache (`q8_0`)
 
-Large context windows (`32K–256K`) inflate each slice's KV-cache footprint and increase the number of slices needed. Turn on **Settings & Safety (⚙) → Quantized KV Cache (`q8_0`)** (off by default; CLI `--llama-kv-cache-q8`) to store `llama-server`'s KV cache in `q8_0` (`--cache-type-k q8_0 --cache-type-v q8_0`), cutting KV-cache RAM roughly in half so more context fits per slice. Desktop safely rolls back to your previous setting if the engine fails to restart.
+Large context windows (`32K–256K`) inflate each slice's KV-cache footprint and increase the number of slices needed. Turn on **Settings & Safety → Quantized KV Cache (`q8_0`)** (off by default; CLI `--llama-kv-cache-q8`) to store `llama-server`'s KV cache in `q8_0` (`--cache-type-k q8_0 --cache-type-v q8_0`), cutting KV-cache RAM roughly in half so more context fits per slice. Desktop safely rolls back to your previous setting if the engine fails to restart.
 
 ## Technical protocol & safety guarantees
 

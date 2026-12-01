@@ -22,21 +22,21 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
   <div class="grid">
     <div class="card">
-      <span class="glyph" aria-hidden="true"></span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg></span>
       <h3>macOS Apple Silicon <span class="pill ok">Desktop + CLI</span></h3>
       <p>Requires macOS 14+ on Apple Silicon (M1–M5). Download <code>LUCID_0.2.0_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> to Applications, or install both CLI and app via Terminal.</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app</code></div>
     </div>
 
     <div class="card">
-      <span class="glyph" aria-hidden="true">🐧</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6.75 7.5 3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z"/></svg></span>
       <h3>Linux x86_64 &amp; ARM64 <span class="pill ok">Desktop + CLI</span></h3>
       <p>Ubuntu/Debian Desktop <code>.deb</code> (needs <code>libwebkit2gtk-4.1-0</code> and <code>libgtk-3-0</code>) or baseline <code>x86-64</code> / <code>aarch64</code> CLI tarball (zero AVX2/BMI2 requirements; runs on 2012+ CPUs).</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash</code></div>
     </div>
 
     <div class="card">
-      <span class="glyph" aria-hidden="true">⊞</span>
+      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z"/></svg></span>
       <h3>Windows x86_64 <span class="pill ok">Desktop + CLI</span></h3>
       <p>Download the signed <code>LUCID-&lt;version&gt;-x86_64-pc-windows-msvc-setup.exe</code> for per-user setup without elevation. PowerShell supports <code>install-lucid.ps1 -Desktop</code> for the GUI or the default CLI install to <code>%LOCALAPPDATA%\LUCID\bin</code>.</p>
       <p><a href="help/install.html#windows-x86_64">Windows install and update instructions →</a></p>

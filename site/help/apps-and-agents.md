@@ -9,7 +9,7 @@ LUCID speaks both the **Ollama API** (`/api/*`) and the **OpenAI Chat Completion
 
 ## 1. Set your context window for coding agents
 
-Before wiring up a coding agent, open **LUCID Desktop → Settings & Safety (⚙) → Context Window** and switch from **8K (Default)** to **32K (Coding)**. LUCID restarts its local engine automatically so system prompts, file reads, and multi-step tool histories fit comfortably without truncation.
+Before wiring up a coding agent, open **LUCID Desktop → Settings & Safety → Context Window** and switch from **8K (Default)** to **32K (Coding)**. LUCID restarts its local engine automatically so system prompts, file reads, and multi-step tool histories fit comfortably without truncation.
 
 If you run `lucidd` from the command line, pass `--llama-ctx-size 32768`. See [Context window sizing and memory headroom](first-chat.md#context-window-sizing-and-memory-headroom) for `64K`–`256K` RAM/VRAM guidance.
 
