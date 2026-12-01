@@ -268,15 +268,28 @@ try {
     Write-Step "Signing $($resolvedPaths.Count) binary file(s) with Azure Artifact Signing"
     foreach ($bin in $resolvedPaths) {
         Write-Host "Signing $bin"
-        Invoke-Native $signTool @(
-            'sign', '/v',
-            '/fd', 'SHA256',
-            '/tr', $TimestampUrl,
-            '/td', 'SHA256',
-            '/dlib', $dlib,
-            '/dmdf', $metadataFile,
-            $bin
-        )
+        $maxAttempts = 3
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                Invoke-Native $signTool @(
+                    'sign', '/v',
+                    '/fd', 'SHA256',
+                    '/tr', $TimestampUrl,
+                    '/td', 'SHA256',
+                    '/dlib', $dlib,
+                    '/dmdf', $metadataFile,
+                    $bin
+                )
+                break
+            } catch {
+                if ($attempt -ge $maxAttempts) {
+                    throw
+                }
+                $delaySeconds = 5 * $attempt
+                Write-Warning "SignTool attempt $attempt/$maxAttempts failed (transient signing/timestamp error): $_. Retrying in ${delaySeconds}s..."
+                Start-Sleep -Seconds $delaySeconds
+            }
+        }
         Assert-SignedBinary -SignToolPath $signTool -BinaryPath $bin
     }
 } finally {

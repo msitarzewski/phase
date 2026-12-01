@@ -88,6 +88,19 @@
     return typeof total === "number" && total > 0 ? `${layers}/${total}L` : `${layers}L`;
   }
 
+  function flowPathBadge(path: string): string {
+    switch (path) {
+      case "direct":
+        return "LAN";
+      case "dcutr":
+        return "DCUtR";
+      case "relayed":
+        return "Relay";
+      default:
+        return "Offline";
+    }
+  }
+
   function pathBadge(path: string): string {
     switch (path) {
       case "direct":
@@ -229,6 +242,14 @@
   );
   let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
   let localActive = $derived(Boolean(activeReq && activeReq.route !== "peer"));
+  let localReady = $derived(
+    Boolean(
+      (localSlices ?? 0) > 0 ||
+        (telemetry?.cluster.resident_models.length ?? 0) > 0 ||
+        latestReq?.route === "local" ||
+        latestReq?.route === "trusted-circle-sharded",
+    ),
+  );
   let latestVerified = $derived(
     latestReq?.phase === "done" &&
       (latestReq.trust_label === "local" ||
@@ -285,7 +306,7 @@
     const items: Omit<FlowNode, "x" | "width">[] = [
       ...helperSeries.map((h) => {
         const backendLabel = formatBackendName(h.backend);
-        const pathLabel = pathBadge(h.path);
+        const pathLabel = flowPathBadge(h.path);
         const layersLabel = formatLayersShort(h.layers, totalLayers);
         return {
           key: h.label,
@@ -347,7 +368,18 @@
 
   function linkStrokeClass(node: FlowNode, dir: "tx" | "rx"): string {
     if (node.isLocal) {
-      return localActive ? "flow-link local-live" : "flow-link local-idle";
+      if (dir === "tx") {
+        return localActive
+          ? "flow-link local-live"
+          : localReady
+            ? "flow-link local-ready"
+            : "flow-link local-idle";
+      }
+      return localActive
+        ? "flow-link rx-live"
+        : localReady
+          ? "flow-link rx-ready"
+          : "flow-link local-idle";
     }
     if (node.path === "unknown" || node.path === "offline") {
       return "flow-link offline";
@@ -508,34 +540,35 @@
 
         <!-- Fan-out & Return Connectors from Router to Compute Nodes -->
         {#each flowNodes as node (node.key)}
-          {@const txOff = node.isLocal ? 0 : -6}
+          {@const txOff = -6}
           {@const rxOff = 6}
+          {@const nodeParticipating = node.isLocal
+            ? localActive || localReady
+            : (node.slices ?? 0) > 0 || node.activeTunnels > 0}
           <!-- Outbound link (Router -> GPU/Helper) -->
           <path
             d={`M ${210 + txOff} 170 C ${210 + txOff} 204, ${node.x + txOff} 198, ${node.x + txOff} 234`}
             class={linkStrokeClass(node, "tx")}
             marker-end={node.isLocal
-              ? localActive
+              ? nodeParticipating
                 ? "url(#arrow-send)"
                 : "url(#arrow-dim)"
-              : node.txRate > 0 || node.activeTunnels > 0
+              : node.txRate > 0 || nodeParticipating
                 ? "url(#arrow-tx)"
                 : "url(#arrow-dim)"}
           />
-          {#if !node.isLocal}
-            <!-- Inbound return link (Helper -> Router) -->
-            <path
-              d={`M ${node.x + rxOff} 234 C ${node.x + rxOff} 198, ${210 + rxOff} 204, ${210 + rxOff} 170`}
-              class={linkStrokeClass(node, "rx")}
-              marker-end={node.rxRate > 0 || node.activeTunnels > 0 ? "url(#arrow-rx)" : "url(#arrow-dim)"}
-            />
-          {/if}
+          <!-- Inbound return link (GPU/Helper -> Router) -->
+          <path
+            d={`M ${node.x + rxOff} 234 C ${node.x + rxOff} 198, ${210 + rxOff} 204, ${210 + rxOff} 170`}
+            class={linkStrokeClass(node, "rx")}
+            marker-end={node.rxRate > 0 || nodeParticipating ? "url(#arrow-rx)" : "url(#arrow-dim)"}
+          />
         {/each}
 
-        <!-- Protocol trunk badge -->
+        <!-- Protocol trunk badge positioned over remote helper links -->
         {#if helperCount > 0}
-          <rect x="148" y="191" width="124" height="17" rx="8.5" class="flow-proto-pill" />
-          <text x="210" y="203" text-anchor="middle" class="flow-proto-text">
+          <rect x="82" y="191" width="124" height="17" rx="8.5" class="flow-proto-pill" />
+          <text x="144" y="203" text-anchor="middle" class="flow-proto-text">
             Noise · /phase/shard-rpc
           </text>
         {/if}
@@ -654,7 +687,9 @@
               r="3.8"
               class="flow-led"
               class:led-live={node.isLocal ? localActive : node.txRate > 0 || node.rxRate > 0}
-              class:led-ok={!node.isLocal && node.activeTunnels > 0 && node.txRate === 0 && node.rxRate === 0}
+              class:led-ok={node.isLocal
+                ? !localActive && localReady
+                : node.activeTunnels > 0 && node.txRate === 0 && node.rxRate === 0}
               class:led-warn={!node.isLocal && node.path === "relayed"}
               class:led-off={!node.isLocal && node.activeTunnels === 0 && (node.path === "unknown" || node.path === "offline")}
             />
@@ -1315,6 +1350,11 @@
     stroke-width: 1.5;
   }
 
+  .flow-link.local-ready {
+    stroke: rgba(255, 107, 99, 0.72);
+    stroke-width: 1.7;
+  }
+
   .flow-link.tx-ready {
     stroke: rgba(56, 189, 248, 0.45);
     stroke-width: 1.6;
@@ -1714,7 +1754,7 @@
 
   .rt-row {
     display: grid;
-    grid-template-columns: 1.4fr 1.1fr 0.65fr 0.6fr 0.5fr 0.65fr 0.45fr;
+    grid-template-columns: 1.25fr 1.35fr 0.6fr 0.55fr 0.45fr 0.6fr 0.4fr;
     align-items: center;
     gap: 5px;
     padding: 5px 6px;

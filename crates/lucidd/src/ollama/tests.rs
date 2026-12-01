@@ -3318,3 +3318,92 @@ async fn tor_socks5_mode_reports_status_and_blocks_clearnet_downloads_and_provid
     let settings_resp = app.oneshot(settings_req).await.unwrap();
     assert_eq!(settings_resp.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_summary_query_skips_disk_model_scan_and_returns_immediately() {
+    use crate::registry::DhtTransport;
+    use crate::{ModelRegistry, PhaseNetDhtTransport, PolicyEngine};
+    use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let discovery = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let state = AppState {
+        router: Arc::new(LucidRouter::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let app = router(state, true);
+
+    let req = Request::builder()
+        .uri("/api/lucid/cluster?summary=1")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["models"], json!([]));
+    assert!(body["quorum"].is_array());
+    assert!(body["local_node"]["device_name"].is_string());
+}

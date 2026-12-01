@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_stream::stream;
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Extension, Request, State},
+    extract::{DefaultBodyLimit, Extension, Query, Request, State},
     http::{header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -2513,20 +2513,44 @@ async fn handle_control_cluster_rebalance(
         );
     };
     quorum.rebalance(CLUSTER_REBALANCE_WAIT).await;
-    handle_control_cluster(State(state), headers).await
+    handle_control_cluster(State(state), Query(ClusterQuery::default()), headers).await
 }
 
 /// Longest `POST /api/lucid/cluster/rebalance` waits for the replan.
 const CLUSTER_REBALANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct ClusterQuery {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+impl ClusterQuery {
+    fn is_summary(&self) -> bool {
+        matches!(
+            self.summary.as_deref().map(str::trim),
+            Some("1" | "true" | "yes")
+        )
+    }
+}
+
+async fn handle_control_cluster(
+    State(state): State<AppState>,
+    Query(query): Query<ClusterQuery>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
     }
+    let summary_only = query.is_summary();
     let node_cfg = state.node_config.snapshot();
-    let probe = current_or_fresh_probe(&state).await;
+    let probe = if summary_only {
+        state.cached_probe.read().await.clone()
+    } else {
+        Some(current_or_fresh_probe(&state).await)
+    };
     let snapshot = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(if summary_only { 250 } else { 1000 }),
         state.discovery.reachability_snapshot(),
     )
     .await
@@ -2537,37 +2561,56 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
         .map(|snap| control_peer_entries(&state, snap.connections))
         .unwrap_or_default();
 
-    let discovered_clone = probe.discovered_models.clone();
-    let inspectable_models: Vec<serde_json::Value> = tokio::task::spawn_blocking(move || {
-        discovered_clone
-            .into_iter()
-            .map(|m| {
-                let gguf =
-                    crate::shard_plan::inspect_gguf_shard_metadata(std::path::Path::new(&m.path))
-                        .ok();
-                serde_json::json!({
-                    "name": m.name,
-                    "path": m.path,
-                    "size_bytes": m.size_bytes,
-                    "source": m.source,
-                    "fits_local": m.fits_hardware,
-                    "architecture": gguf.as_ref().map(|g| g.architecture.clone()),
-                    "total_layers": gguf.as_ref().map(|g| g.block_count),
+    let inspectable_models: Vec<serde_json::Value> = if summary_only {
+        Vec::new()
+    } else if let Some(discovered_clone) = probe.as_ref().map(|p| p.discovered_models.clone()) {
+        tokio::task::spawn_blocking(move || {
+            discovered_clone
+                .into_iter()
+                .map(|m| {
+                    let gguf = crate::shard_plan::inspect_gguf_shard_metadata(
+                        std::path::Path::new(&m.path),
+                    )
+                    .ok();
+                    serde_json::json!({
+                        "name": m.name,
+                        "path": m.path,
+                        "size_bytes": m.size_bytes,
+                        "source": m.source,
+                        "fits_local": m.fits_hardware,
+                        "architecture": gguf.as_ref().map(|g| g.architecture.clone()),
+                        "total_layers": gguf.as_ref().map(|g| g.block_count),
+                    })
                 })
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default();
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let local_memory = probe
-        .hardware
-        .gpu_vram_bytes
-        .unwrap_or(probe.hardware.recommended_max_model_bytes);
+        .as_ref()
+        .map(|p| {
+            p.hardware
+                .gpu_vram_bytes
+                .unwrap_or(p.hardware.recommended_max_model_bytes)
+        })
+        .unwrap_or(0);
     let local_device_name = node_cfg
         .device_name
         .clone()
-        .unwrap_or_else(|| probe.hardware.device_name.clone());
+        .or_else(|| probe.as_ref().map(|p| p.hardware.device_name.clone()))
+        .unwrap_or_else(|| "This Device".to_string());
+    let local_backend = probe
+        .as_ref()
+        .map(|p| p.hardware.gpu_backend.clone())
+        .unwrap_or_else(|| "local".to_string());
+    let local_summary = probe
+        .as_ref()
+        .map(|p| p.hardware.summary.clone())
+        .unwrap_or_default();
     let mut quorum_views = state
         .router
         .cluster_quorum()
@@ -2608,8 +2651,8 @@ async fn handle_control_cluster(State(state): State<AppState>, headers: HeaderMa
                 "verifying_key_hex": hex::encode(state.client_identity.peer_id_bytes()),
                 "device_name": local_device_name,
                 "available_memory_bytes": local_memory,
-                "backend": probe.hardware.gpu_backend,
-                "summary": probe.hardware.summary,
+                "backend": local_backend,
+                "summary": local_summary,
             },
             "connected_peers": connected_peers,
             "models": inspectable_models,

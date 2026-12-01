@@ -611,22 +611,13 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-fn toggle_popover_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>) -> Result<()> {
-    const POPOVER_W: f64 = 328.0;
-    const POPOVER_H: f64 = 468.0;
+const POPOVER_W: f64 = 328.0;
+const POPOVER_H: f64 = 468.0;
 
+fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
     if let Some(existing) = app.get_webview_window("popover") {
-        if existing.is_visible().unwrap_or(false) {
-            let _ = existing.hide();
-            return Ok(());
-        }
-        position_popover_window(&existing, anchor, POPOVER_W, POPOVER_H);
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        let _ = app.emit_to("popover", "lucid-popover-opened", ());
-        return Ok(());
+        return Ok(existing);
     }
-
     let builder =
         WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html#popover".into()))
             .title("LUCID")
@@ -646,6 +637,15 @@ fn toggle_popover_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>)
             let _ = popover_for_blur.hide();
         }
     });
+    Ok(popover)
+}
+
+fn toggle_popover_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>) -> Result<()> {
+    let popover = ensure_popover_window(app)?;
+    if popover.is_visible().unwrap_or(false) {
+        let _ = popover.hide();
+        return Ok(());
+    }
     position_popover_window(&popover, anchor, POPOVER_W, POPOVER_H);
     let _ = popover.show();
     let _ = popover.set_focus();
@@ -906,17 +906,26 @@ async fn get_popover_state(
 ) -> Result<serde_json::Value, String> {
     require_control_window(&window)?;
     let (status_res, probe_res, cluster_res) = tokio::join!(
-        ctrl.api_get(&app, "/api/lucid/status"),
+        tokio::time::timeout(
+            Duration::from_millis(2500),
+            ctrl.api_get(&app, "/api/lucid/status"),
+        ),
         tokio::time::timeout(
             Duration::from_millis(1500),
             ctrl.api_get(&app, "/api/lucid/probe"),
         ),
-        ctrl.api_get(&app, "/api/lucid/cluster"),
+        tokio::time::timeout(
+            Duration::from_millis(1500),
+            ctrl.api_get(&app, "/api/lucid/cluster?summary=1"),
+        ),
     );
+    let status = status_res
+        .map_err(|_| "Timed out waiting for local LUCID status".to_string())?
+        .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
-        "status": status_res.map_err(|e| e.to_string())?,
+        "status": status,
         "probe": probe_res.ok().and_then(|res| res.ok()),
-        "cluster": cluster_res.ok(),
+        "cluster": cluster_res.ok().and_then(|res| res.ok()),
         "launch_at_login": is_launch_at_login_enabled(),
     }))
 }
@@ -2737,11 +2746,17 @@ pub fn run() {
                 }
             }
 
+            // Pre-warm the hidden menubar popover WebView so the very first click
+            // opens with live status and device state already painted (0 ms flash).
+            let _ = ensure_popover_window(app.handle());
+
             // Ensure the sandboxed `lucidd` sidecar boots immediately even when
             // starting quietly in the menubar (no main window visible yet).
             let boot_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let _ = ctrl_for_boot.ensure_started(&boot_handle).await;
+                if ctrl_for_boot.ensure_started(&boot_handle).await.is_ok() {
+                    let _ = boot_handle.emit_to("popover", "lucid-popover-opened", ());
+                }
             });
 
             let handle = app.handle().clone();

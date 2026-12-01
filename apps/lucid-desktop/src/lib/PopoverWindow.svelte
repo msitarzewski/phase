@@ -12,30 +12,68 @@
   let error = $state<string | null>(null);
   let unlistenOpened: UnlistenFn | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let inFlightRefresh = false;
 
   async function refresh() {
+    if (inFlightRefresh) return;
+    inFlightRefresh = true;
     try {
-      popoverState = await lucidApi.getPopoverState();
+      const next = await lucidApi.getPopoverState();
+      // Preserve last known probe/cluster snapshots if a transient poll timed out.
+      popoverState = popoverState
+        ? {
+            ...next,
+            probe: next.probe ?? popoverState.probe,
+            cluster: next.cluster ?? popoverState.cluster,
+          }
+        : next;
       error = null;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      if (popoverState) {
+        error = err instanceof Error ? err.message : String(err);
+      } else if (!retryTimer) {
+        // Cold boot: daemon may still be binding; retry quietly every second until ready.
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void refresh();
+        }, 1000);
+      }
+    } finally {
+      inFlightRefresh = false;
     }
   }
 
   onMount(async () => {
-    await refresh();
     unlistenOpened = await listen("lucid-popover-opened", () => {
       void refresh();
     });
+    await refresh();
+    let hiddenTicks = 0;
     pollTimer = setInterval(() => {
-      if (!document.hidden) void refresh();
-    }, 5000);
+      if (!document.hidden) {
+        hiddenTicks = 0;
+        void refresh();
+      } else {
+        // Keep state warm every ~15s even while hidden so opening is always instant.
+        hiddenTicks += 1;
+        if (hiddenTicks >= 4) {
+          hiddenTicks = 0;
+          void refresh();
+        }
+      }
+    }, 4000);
     window.addEventListener("keydown", handleKeydown);
   });
 
   onDestroy(() => {
     if (unlistenOpened) unlistenOpened();
     if (pollTimer) clearInterval(pollTimer);
+    if (retryTimer) clearTimeout(retryTimer);
     window.removeEventListener("keydown", handleKeydown);
   });
 
@@ -94,7 +132,9 @@
       status: "online",
     });
 
-    const firstQuorum = popoverState.cluster?.quorum?.[0];
+    const quorumList = popoverState.cluster?.quorum ?? [];
+    const firstQuorum =
+      quorumList.find((q) => q.helpers.some((h) => h.status === "online")) ?? quorumList[0];
     const peers = popoverState.cluster?.cluster_rpc_peers ?? [];
     const labels = popoverState.cluster?.peer_labels ?? popoverState.status.peer_labels ?? {};
     const helpers = firstQuorum?.helpers ?? [];
@@ -161,7 +201,10 @@
     busy = true;
     pendingSharing = target;
     try {
-      await lucidApi.toggleSharing(target);
+      const nextStatus = await lucidApi.toggleSharing(target);
+      if (popoverState && nextStatus) {
+        popoverState = { ...popoverState, status: nextStatus };
+      }
       await refresh();
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -222,7 +265,9 @@
       </div>
     </div>
 
-    {#if torActive}
+    {#if !popoverState}
+      <span class="sync-pill">Syncing…</span>
+    {:else if torActive}
       <span class="tor-pill">Tor Protected</span>
     {:else if canContribute}
       <label class="switch-row">
@@ -233,7 +278,7 @@
           aria-checked={sharingOn}
           class="switch"
           class:on={sharingOn}
-          disabled={busy || !popoverState}
+          disabled={busy}
           onclick={handleToggleSharing}
           aria-label="Toggle compute sharing"
         >
@@ -364,6 +409,17 @@
     color: #e9d5ff;
     background: rgba(147, 51, 234, 0.24);
     border: 1px solid rgba(192, 132, 252, 0.42);
+    border-radius: 999px;
+    padding: 3px 9px;
+    white-space: nowrap;
+  }
+
+  .sync-pill {
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(235, 235, 245, 0.62);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 999px;
     padding: 3px 9px;
     white-space: nowrap;
