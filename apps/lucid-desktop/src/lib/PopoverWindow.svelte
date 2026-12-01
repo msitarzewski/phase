@@ -368,7 +368,7 @@
   :global(body) {
     margin: 0;
     padding: 0;
-    background: #1b1c20;
+    background: var(--pop-bg);
     overflow: hidden;
     user-select: none;
     -webkit-user-select: none;
@@ -378,8 +378,8 @@
     height: 100vh;
     box-sizing: border-box;
     padding: 12px;
-    background: linear-gradient(180deg, #222328 0%, #191a1e 100%);
-    color: #f5f5f7;
+    background: var(--pop-shell-bg);
+    color: var(--pop-text);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -387,8 +387,8 @@
   }
 
   .pop-header {
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--pop-card-bg);
+    border: 1px solid var(--pop-card-border);
     border-radius: 12px;
     padding: 10px 12px;
     display: flex;
@@ -406,9 +406,9 @@
   .tor-pill {
     font-size: 11px;
     font-weight: 600;
-    color: #e9d5ff;
-    background: rgba(147, 51, 234, 0.24);
-    border: 1px solid rgba(192, 132, 252, 0.42);
+    color: var(--pop-tor-text);
+    background: var(--pop-tor-bg);
+    border: 1px solid var(--pop-tor-border);
     border-radius: 999px;
     padding: 3px 9px;
     white-space: nowrap;
@@ -417,9 +417,9 @@
   .sync-pill {
     font-size: 11px;
     font-weight: 500;
-    color: rgba(235, 235, 245, 0.62);
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--pop-muted);
+    background: var(--pop-pill-bg);
+    border: 1px solid var(--pop-pill-border);
     border-radius: 999px;
     padding: 3px 9px;
     white-space: nowrap;
@@ -429,7 +429,7 @@
     width: 9px;
     height: 9px;
     border-radius: 50%;
-    background: #636366;
+    background: #8e8e93;
     flex-shrink: 0;
   }
 
@@ -439,12 +439,12 @@
   }
 
   .dot.online {
-    background: #30d158;
-    box-shadow: 0 0 8px rgba(48, 209, 88, 0.6);
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(48, 209, 88, 0.45);
   }
 
   .dot.stale {
-    background: #ffd60a;
+    background: var(--amber);
   }
 
   .brand {
@@ -455,7 +455,7 @@
 
   .sub {
     font-size: 11.5px;
-    color: rgba(235, 235, 245, 0.62);
+    color: var(--pop-muted);
   }
 
   .switch-row {
@@ -466,7 +466,7 @@
 
   .switch-label {
     font-size: 12px;
-    color: rgba(235, 235, 245, 0.78);
+    color: var(--pop-pill-text);
   }
 
   .switch {
@@ -474,7 +474,7 @@
     height: 24px;
     border-radius: 999px;
     border: none;
-    background: rgba(120, 120, 128, 0.42);
+    background: var(--pop-switch-off);
     padding: 2px;
     position: relative;
     cursor: pointer;
@@ -491,7 +491,7 @@
     height: 20px;
     border-radius: 50%;
     background: #ffffff;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
     transform: translateX(0);
     transition: transform 0.16s ease;
   }
@@ -502,8 +502,8 @@
 
   .pop-error {
     font-size: 11.5px;
-    color: #ff9f0a;
-    background: rgba(255, 159, 10, 0.12);
+    color: var(--pop-err-text);
+    background: var(--pop-err-bg);
     border-radius: 8px;
     padding: 6px 10px;
   }
@@ -512,14 +512,14 @@
     font-size: 10.5px;
     font-weight: 600;
     letter-spacing: 0.08em;
-    color: rgba(235, 235, 245, 0.46);
+    color: var(--pop-subtle);
     padding: 0 4px;
     margin-bottom: -4px;
   }
 
   .device-list {
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--pop-card-bg);
+    border: 1px solid var(--pop-card-border);
     border-radius: 11px;
     padding: 4px 0;
     max-height: 128px;
@@ -535,7 +535,7 @@
   }
 
   .device-row.muted {
-    color: rgba(235, 235, 245, 0.5);
+    color: var(--pop-subtle);
   }
 
   .device-name {
@@ -548,7 +548,7 @@
 
   .device-meta {
     font-size: 11.5px;
-    color: rgba(235, 235, 245, 0.55);
+    color: var(--pop-muted);
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }
@@ -567,7 +567,7 @@
     width: 100%;
     background: transparent;
     border: none;
-    color: #f5f5f7;
+    color: var(--pop-text);
     padding: 7px 10px;
     border-radius: 8px;
     font-size: 13px;
@@ -576,7 +576,7 @@
   }
 
   .action-row:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--pop-hover);
   }
 
   .action-left {
@@ -594,13 +594,13 @@
 
   .kbd {
     font-size: 11.5px;
-    color: rgba(235, 235, 245, 0.45);
+    color: var(--pop-subtle);
   }
 
   .pill {
     font-size: 10.5px;
-    color: rgba(235, 235, 245, 0.72);
-    background: rgba(255, 255, 255, 0.1);
+    color: var(--pop-pill-text);
+    background: var(--pop-pill-bg);
     padding: 2px 8px;
     border-radius: 999px;
   }
@@ -609,7 +609,7 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid var(--pop-divider);
     padding-top: 8px;
     margin-top: auto;
   }
@@ -617,7 +617,7 @@
   .foot-btn {
     background: transparent;
     border: none;
-    color: rgba(235, 235, 245, 0.62);
+    color: var(--pop-muted);
     font-size: 12px;
     padding: 4px 6px;
     border-radius: 6px;
@@ -625,15 +625,15 @@
   }
 
   .foot-btn:hover:not(:disabled) {
-    color: #ffffff;
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--pop-text);
+    background: var(--pop-hover);
   }
 
   .foot-btn.checked {
-    color: rgba(235, 235, 245, 0.9);
+    color: var(--pop-text);
   }
 
   .foot-btn.quit:hover {
-    color: #ff6961;
+    color: var(--pop-quit-hover);
   }
 </style>

@@ -16,12 +16,217 @@
   --radius: 14px;
   --radius-sm: 9px;
   --shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+
+  /* Menubar Popover (Light) */
+  --pop-bg: #f2f2f7;
+  --pop-shell-bg: linear-gradient(180deg, #f8f8fa 0%, #efeff4 100%);
+  --pop-card-bg: rgba(255, 255, 255, 0.88);
+  --pop-card-border: rgba(60, 60, 67, 0.12);
+  --pop-text: #1d1d1f;
+  --pop-muted: rgba(60, 60, 67, 0.68);
+  --pop-subtle: rgba(60, 60, 67, 0.5);
+  --pop-hover: rgba(60, 60, 67, 0.08);
+  --pop-pill-bg: rgba(60, 60, 67, 0.08);
+  --pop-pill-border: rgba(60, 60, 67, 0.12);
+  --pop-pill-text: rgba(60, 60, 67, 0.78);
+  --pop-divider: rgba(60, 60, 67, 0.12);
+  --pop-switch-off: rgba(120, 120, 128, 0.32);
+  --pop-tor-bg: rgba(147, 51, 234, 0.12);
+  --pop-tor-border: rgba(147, 51, 234, 0.32);
+  --pop-tor-text: #6b21a8;
+  --pop-err-bg: rgba(217, 119, 6, 0.12);
+  --pop-err-text: #b45309;
+  --pop-quit-hover: #dc2626;
+
+  /* Activity Monitor HUD (Light) */
+  --hud-bg: #f3f4f6;
+  --hud-panel-bg: #ffffff;
+  --hud-panel-border: #e2e5ec;
+  --hud-canvas-bg: #f8f9fb;
+  --hud-canvas-border: #e2e5ec;
+  --hud-box-bg: #ffffff;
+  --hud-box-stroke: #cfd5e0;
+  --hud-hub-bg: #f8fafc;
+  --hud-hub-stroke: #b9c3d4;
+  --hud-row-bg: #f8f9fb;
+  --hud-row-border: #e5e7eb;
+  --hud-text: #1f2937;
+  --hud-text-strong: #111827;
+  --hud-text-muted: #4b5563;
+  --hud-text-dim: #6b7280;
+  --hud-pill-bg: #eef0f5;
+  --hud-pill-border: #d5dae4;
+  --hud-pill-text: #374151;
+  --hud-toggle-bg: #e5e7eb;
+  --hud-toggle-border: #d1d5db;
+  --hud-toggle-active-bg: #ffffff;
+  --hud-toggle-active-text: #111827;
+  --hud-link-idle: #cbd5e1;
+  --hud-link-offline: #cbd5e1;
+  --hud-grid-line: #e5e7eb;
+  --hud-dot-idle: #cbd5e1;
+  --hud-dot-border: #94a3b8;
+  --hud-tx-text: #0284c7;
+  --hud-rx-text: #059669;
+  --hud-warn-text: #b45309;
+  --hud-accent-text: #dc2626;
+  --hud-quorum-ready-bg: #ecfdf5;
+  --hud-quorum-ready-text: #047857;
+  --hud-quorum-wait-bg: #fffbeb;
+  --hud-quorum-wait-text: #b45309;
+  --hud-quorum-load-bg: #f0f9ff;
+  --hud-quorum-load-text: #0369a1;
+  --hud-slice-a-bg: rgba(2, 132, 199, 0.12);
+  --hud-slice-a-text: #0369a1;
+  --hud-slice-b-bg: rgba(5, 150, 105, 0.12);
+  --hud-slice-b-text: #047857;
+  --hud-slice-local-bg: rgba(220, 38, 38, 0.11);
+  --hud-slice-local-text: #b91c1c;
+  --hud-err-bg: rgba(220, 38, 38, 0.1);
+  --hud-err-border: rgba(220, 38, 38, 0.35);
+  --hud-err-text: #b91c1c;
+
+  /* Onboarding Sheet (Light) */
+  --onboard-backdrop: radial-gradient(circle at 25% 15%, rgba(224, 238, 255, 0.85), rgba(242, 242, 247, 0.95));
+  --onboard-sheet-bg: rgba(255, 255, 255, 0.94);
+  --onboard-sheet-border: rgba(60, 60, 67, 0.14);
+  --onboard-sheet-shadow: 0 24px 64px rgba(15, 23, 42, 0.16);
+  --onboard-card-bg: rgba(245, 245, 247, 0.9);
+  --onboard-card-border: rgba(60, 60, 67, 0.12);
+  --onboard-tor-bg: rgba(147, 51, 234, 0.08);
+  --onboard-tor-border: rgba(147, 51, 234, 0.28);
+  --onboard-tor-text: #6b21a8;
+  --onboard-pill-bg: rgba(60, 60, 67, 0.07);
+  --onboard-pill-border: rgba(60, 60, 67, 0.12);
+  --onboard-text: #1d1d1f;
+  --onboard-text-strong: #111827;
+  --onboard-text-secondary: #4b5563;
+  --onboard-text-muted: #6e6e73;
+  --onboard-track-bg: rgba(60, 60, 67, 0.16);
+  --onboard-divider: rgba(60, 60, 67, 0.12);
+  --onboard-client-badge-bg: rgba(0, 113, 227, 0.12);
+  --onboard-client-badge-border: rgba(0, 113, 227, 0.3);
+  --onboard-client-badge-text: #005bb5;
+
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #161618;
+  --bg-elevated: #222226;
+  --bg-sidebar: rgba(28, 28, 32, 0.95);
+  --bg-subtle: rgba(255, 255, 255, 0.08);
+  --bg-hover: rgba(255, 255, 255, 0.12);
+  --border: rgba(255, 255, 255, 0.12);
+  --text: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --green: #30d158;
+  --amber: #ff9f0a;
+  --red: #ff453a;
+  --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+
+  /* Menubar Popover (Dark) */
+  --pop-bg: #1b1c20;
+  --pop-shell-bg: linear-gradient(180deg, #222328 0%, #191a1e 100%);
+  --pop-card-bg: rgba(255, 255, 255, 0.05);
+  --pop-card-border: rgba(255, 255, 255, 0.08);
+  --pop-text: #f5f5f7;
+  --pop-muted: rgba(235, 235, 245, 0.62);
+  --pop-subtle: rgba(235, 235, 245, 0.46);
+  --pop-hover: rgba(255, 255, 255, 0.09);
+  --pop-pill-bg: rgba(255, 255, 255, 0.08);
+  --pop-pill-border: rgba(255, 255, 255, 0.1);
+  --pop-pill-text: rgba(235, 235, 245, 0.72);
+  --pop-divider: rgba(255, 255, 255, 0.08);
+  --pop-switch-off: rgba(120, 120, 128, 0.42);
+  --pop-tor-bg: rgba(147, 51, 234, 0.24);
+  --pop-tor-border: rgba(192, 132, 252, 0.42);
+  --pop-tor-text: #e9d5ff;
+  --pop-err-bg: rgba(255, 159, 10, 0.12);
+  --pop-err-text: #ff9f0a;
+  --pop-quit-hover: #ff6961;
+
+  /* Activity Monitor HUD (Dark) */
+  --hud-bg: #111215;
+  --hud-panel-bg: #181a1f;
+  --hud-panel-border: #262932;
+  --hud-canvas-bg: #121418;
+  --hud-canvas-border: #222630;
+  --hud-box-bg: #181b22;
+  --hud-box-stroke: #2c313d;
+  --hud-hub-bg: #1a1e26;
+  --hud-hub-stroke: #3b4254;
+  --hud-row-bg: #14161b;
+  --hud-row-border: #21252e;
+  --hud-text: #e6e8ec;
+  --hud-text-strong: #f3f4f6;
+  --hud-text-muted: #9ca3af;
+  --hud-text-dim: #8b93a2;
+  --hud-pill-bg: #232730;
+  --hud-pill-border: #303542;
+  --hud-pill-text: #cbd5e1;
+  --hud-toggle-bg: #14161b;
+  --hud-toggle-border: #2a2f3a;
+  --hud-toggle-active-bg: #262b36;
+  --hud-toggle-active-text: #f3f4f6;
+  --hud-link-idle: #2e3440;
+  --hud-link-offline: #374151;
+  --hud-grid-line: #232730;
+  --hud-dot-idle: #2c303a;
+  --hud-dot-border: #3b404e;
+  --hud-tx-text: #7dd3fc;
+  --hud-rx-text: #6ee7b7;
+  --hud-warn-text: #fbbf24;
+  --hud-accent-text: #ff6b63;
+  --hud-quorum-ready-bg: #102a22;
+  --hud-quorum-ready-text: #6ee7b7;
+  --hud-quorum-wait-bg: #2a2111;
+  --hud-quorum-wait-text: #fbbf24;
+  --hud-quorum-load-bg: #112233;
+  --hud-quorum-load-text: #7dd3fc;
+  --hud-slice-a-bg: rgba(56, 189, 248, 0.2);
+  --hud-slice-a-text: #bae6fd;
+  --hud-slice-b-bg: rgba(52, 211, 153, 0.2);
+  --hud-slice-b-text: #a7f3d0;
+  --hud-slice-local-bg: rgba(255, 45, 32, 0.18);
+  --hud-slice-local-text: #fecaca;
+  --hud-err-bg: rgba(239, 68, 68, 0.14);
+  --hud-err-border: rgba(239, 68, 68, 0.4);
+  --hud-err-text: #fca5a5;
+
+  /* Onboarding Sheet (Dark) */
+  --onboard-backdrop: radial-gradient(circle at 25% 15%, rgba(16, 46, 78, 0.78), rgba(10, 12, 16, 0.94));
+  --onboard-sheet-bg: rgba(28, 28, 32, 0.92);
+  --onboard-sheet-border: rgba(255, 255, 255, 0.11);
+  --onboard-sheet-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+  --onboard-card-bg: rgba(44, 44, 48, 0.62);
+  --onboard-card-border: rgba(255, 255, 255, 0.09);
+  --onboard-tor-bg: rgba(56, 36, 74, 0.42);
+  --onboard-tor-border: rgba(192, 132, 252, 0.34);
+  --onboard-tor-text: #e9d5ff;
+  --onboard-pill-bg: rgba(255, 255, 255, 0.06);
+  --onboard-pill-border: rgba(255, 255, 255, 0.09);
+  --onboard-text: #f5f5f7;
+  --onboard-text-strong: #ffffff;
+  --onboard-text-secondary: rgba(235, 235, 245, 0.8);
+  --onboard-text-muted: rgba(235, 235, 245, 0.58);
+  --onboard-track-bg: rgba(255, 255, 255, 0.16);
+  --onboard-divider: rgba(255, 255, 255, 0.08);
+  --onboard-client-badge-bg: rgba(10, 132, 255, 0.18);
+  --onboard-client-badge-border: rgba(10, 132, 255, 0.35);
+  --onboard-client-badge-text: #7cc4ff;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #161618;
     --bg-elevated: #222226;
     --bg-sidebar: rgba(28, 28, 32, 0.95);
@@ -36,6 +241,94 @@
     --amber: #ff9f0a;
     --red: #ff453a;
     --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+
+    --pop-bg: #1b1c20;
+    --pop-shell-bg: linear-gradient(180deg, #222328 0%, #191a1e 100%);
+    --pop-card-bg: rgba(255, 255, 255, 0.05);
+    --pop-card-border: rgba(255, 255, 255, 0.08);
+    --pop-text: #f5f5f7;
+    --pop-muted: rgba(235, 235, 245, 0.62);
+    --pop-subtle: rgba(235, 235, 245, 0.46);
+    --pop-hover: rgba(255, 255, 255, 0.09);
+    --pop-pill-bg: rgba(255, 255, 255, 0.08);
+    --pop-pill-border: rgba(255, 255, 255, 0.1);
+    --pop-pill-text: rgba(235, 235, 245, 0.72);
+    --pop-divider: rgba(255, 255, 255, 0.08);
+    --pop-switch-off: rgba(120, 120, 128, 0.42);
+    --pop-tor-bg: rgba(147, 51, 234, 0.24);
+    --pop-tor-border: rgba(192, 132, 252, 0.42);
+    --pop-tor-text: #e9d5ff;
+    --pop-err-bg: rgba(255, 159, 10, 0.12);
+    --pop-err-text: #ff9f0a;
+    --pop-quit-hover: #ff6961;
+
+    --hud-bg: #111215;
+    --hud-panel-bg: #181a1f;
+    --hud-panel-border: #262932;
+    --hud-canvas-bg: #121418;
+    --hud-canvas-border: #222630;
+    --hud-box-bg: #181b22;
+    --hud-box-stroke: #2c313d;
+    --hud-hub-bg: #1a1e26;
+    --hud-hub-stroke: #3b4254;
+    --hud-row-bg: #14161b;
+    --hud-row-border: #21252e;
+    --hud-text: #e6e8ec;
+    --hud-text-strong: #f3f4f6;
+    --hud-text-muted: #9ca3af;
+    --hud-text-dim: #8b93a2;
+    --hud-pill-bg: #232730;
+    --hud-pill-border: #303542;
+    --hud-pill-text: #cbd5e1;
+    --hud-toggle-bg: #14161b;
+    --hud-toggle-border: #2a2f3a;
+    --hud-toggle-active-bg: #262b36;
+    --hud-toggle-active-text: #f3f4f6;
+    --hud-link-idle: #2e3440;
+    --hud-link-offline: #374151;
+    --hud-grid-line: #232730;
+    --hud-dot-idle: #2c303a;
+    --hud-dot-border: #3b404e;
+    --hud-tx-text: #7dd3fc;
+    --hud-rx-text: #6ee7b7;
+    --hud-warn-text: #fbbf24;
+    --hud-accent-text: #ff6b63;
+    --hud-quorum-ready-bg: #102a22;
+    --hud-quorum-ready-text: #6ee7b7;
+    --hud-quorum-wait-bg: #2a2111;
+    --hud-quorum-wait-text: #fbbf24;
+    --hud-quorum-load-bg: #112233;
+    --hud-quorum-load-text: #7dd3fc;
+    --hud-slice-a-bg: rgba(56, 189, 248, 0.2);
+    --hud-slice-a-text: #bae6fd;
+    --hud-slice-b-bg: rgba(52, 211, 153, 0.2);
+    --hud-slice-b-text: #a7f3d0;
+    --hud-slice-local-bg: rgba(255, 45, 32, 0.18);
+    --hud-slice-local-text: #fecaca;
+    --hud-err-bg: rgba(239, 68, 68, 0.14);
+    --hud-err-border: rgba(239, 68, 68, 0.4);
+    --hud-err-text: #fca5a5;
+
+    --onboard-backdrop: radial-gradient(circle at 25% 15%, rgba(16, 46, 78, 0.78), rgba(10, 12, 16, 0.94));
+    --onboard-sheet-bg: rgba(28, 28, 32, 0.92);
+    --onboard-sheet-border: rgba(255, 255, 255, 0.11);
+    --onboard-sheet-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+    --onboard-card-bg: rgba(44, 44, 48, 0.62);
+    --onboard-card-border: rgba(255, 255, 255, 0.09);
+    --onboard-tor-bg: rgba(56, 36, 74, 0.42);
+    --onboard-tor-border: rgba(192, 132, 252, 0.34);
+    --onboard-tor-text: #e9d5ff;
+    --onboard-pill-bg: rgba(255, 255, 255, 0.06);
+    --onboard-pill-border: rgba(255, 255, 255, 0.09);
+    --onboard-text: #f5f5f7;
+    --onboard-text-strong: #ffffff;
+    --onboard-text-secondary: rgba(235, 235, 245, 0.8);
+    --onboard-text-muted: rgba(235, 235, 245, 0.58);
+    --onboard-track-bg: rgba(255, 255, 255, 0.16);
+    --onboard-divider: rgba(255, 255, 255, 0.08);
+    --onboard-client-badge-bg: rgba(10, 132, 255, 0.18);
+    --onboard-client-badge-border: rgba(10, 132, 255, 0.35);
+    --onboard-client-badge-text: #7cc4ff;
   }
 }
 

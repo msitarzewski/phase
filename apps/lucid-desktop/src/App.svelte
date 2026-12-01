@@ -3,6 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import {
+    applyDocumentTheme,
     lucidApi,
     type OverviewPayload,
     type ModelEntry,
@@ -11,6 +12,7 @@
     type ClusterStatusResponse,
     type PeerEntry,
     type DesktopUpdateCheck,
+    type ThemePreference,
   } from "./lib/api";
   import {
     connectionPathLabel,
@@ -93,6 +95,8 @@
   let pendingContextSize = $state<number | null>(null);
   let contextSizeError = $state<string | null>(null);
   let pendingKvCacheQ8 = $state<boolean | null>(null);
+  let themePref = $state<ThemePreference>("system");
+  let savingTheme = $state(false);
   let kvCacheQ8Error = $state<string | null>(null);
   let updateCheck = $state<DesktopUpdateCheck | null>(null);
   let checkingUpdate = $state(false);
@@ -168,6 +172,13 @@
   }
 
   onMount(async () => {
+    void lucidApi
+      .getTheme()
+      .then((t) => {
+        themePref = t;
+        applyDocumentTheme(t);
+      })
+      .catch(() => {});
     await refresh();
     if (!overview?.status.tor_socks5_active) {
       void handleCheckForUpdate(true);
@@ -485,6 +496,25 @@
       await lucidApi.openMonitorWindow();
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function handleThemeChange(next: ThemePreference) {
+    if (next === themePref || savingTheme) return;
+    const prev = themePref;
+    themePref = next;
+    applyDocumentTheme(next);
+    savingTheme = true;
+    try {
+      const saved = await lucidApi.setTheme(next);
+      themePref = saved;
+      applyDocumentTheme(saved);
+    } catch {
+      themePref = prev;
+      applyDocumentTheme(prev);
+      showToast("Could not update appearance preference.");
+    } finally {
+      savingTheme = false;
     }
   }
 
@@ -1555,6 +1585,30 @@
       <div class="card compact">
         <div class="toggle-row">
           <div>
+            <div class="row-label">Appearance</div>
+            <div class="row-help">Choose Light, Dark, or match your system appearance</div>
+          </div>
+          <div class="theme-segmented" role="radiogroup" aria-label="Appearance">
+            {#each (["system", "light", "dark"] as const) as option (option)}
+              <button
+                type="button"
+                class="theme-seg-btn"
+                class:active={themePref === option}
+                role="radio"
+                aria-checked={themePref === option}
+                disabled={savingTheme}
+                onclick={() => handleThemeChange(option)}
+              >
+                {option === "system" ? "System" : option === "light" ? "Light" : "Dark"}
+              </button>
+            {/each}
+          </div>
+        </div>
+      </div>
+
+      <div class="card compact">
+        <div class="toggle-row">
+          <div>
             <div class="row-label">Memory &amp; Disk Comfort Limits</div>
             <div class="row-help">
               Adjust how much memory and disk space LUCID is allowed to use on this device.
@@ -2359,14 +2413,46 @@
     display: flex;
     gap: 8px;
   }
+  .theme-segmented {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .theme-seg-btn {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .theme-seg-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .theme-seg-btn.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  }
+
   .device-label-input {
     flex: 1;
     min-width: 150px;
     max-width: 240px;
     padding: 5px 9px;
     border-radius: 7px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
     color: inherit;
     font-size: 12.5px;
   }

@@ -117,6 +117,25 @@ fn parse_trust_label(value: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    fn to_tauri_theme(self) -> Option<tauri::Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(tauri::Theme::Light),
+            Self::Dark => Some(tauri::Theme::Dark),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DesktopPrefs {
     api_port: u16,
@@ -128,6 +147,8 @@ struct DesktopPrefs {
     llama_ctx_size: u32,
     #[serde(default)]
     llama_kv_cache_q8: bool,
+    #[serde(default)]
+    theme: ThemePreference,
 }
 
 impl Default for DesktopPrefs {
@@ -137,6 +158,7 @@ impl Default for DesktopPrefs {
             chat_app_url: DEFAULT_CHAT_URL.to_string(),
             llama_ctx_size: default_llama_ctx_size(),
             llama_kv_cache_q8: false,
+            theme: ThemePreference::System,
         }
     }
 }
@@ -157,6 +179,7 @@ struct AppController {
     state_dir: PathBuf,
     daemon: Mutex<Option<ManagedDaemon>>,
     prefs: Mutex<DesktopPrefs>,
+    theme_cache: std::sync::RwLock<ThemePreference>,
     settings_update: Mutex<()>,
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
@@ -167,6 +190,7 @@ impl AppController {
     fn new(state_dir: PathBuf) -> Result<Self> {
         ensure_private_dir(&state_dir)?;
         let prefs = load_prefs(&state_dir);
+        let initial_theme = prefs.theme;
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -178,11 +202,27 @@ impl AppController {
             state_dir,
             daemon: Mutex::new(None),
             prefs: Mutex::new(prefs),
+            theme_cache: std::sync::RwLock::new(initial_theme),
             settings_update: Mutex::new(()),
             http,
             active_chat: Mutex::new(None),
             updating: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn current_theme(&self) -> ThemePreference {
+        *self
+            .theme_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_cached_theme(&self, theme: ThemePreference) {
+        let mut guard = self
+            .theme_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = theme;
     }
 
     async fn ensure_started(&self, app: &AppHandle) -> Result<(u16, String)> {
@@ -592,9 +632,30 @@ fn show_main_window(app: &AppHandle, action: Option<&str>) {
     }
 }
 
+fn current_app_theme(app: &AppHandle) -> ThemePreference {
+    app.try_state::<Arc<AppController>>()
+        .map(|ctrl| ctrl.current_theme())
+        .unwrap_or_default()
+}
+
+fn apply_theme_to_window(window: &tauri::WebviewWindow, theme: ThemePreference) {
+    let _ = window.set_theme(theme.to_tauri_theme());
+}
+
+fn apply_theme_to_all_windows(app: &AppHandle, theme: ThemePreference) {
+    for label in ["main", "popover", "monitor"] {
+        if let Some(window) = app.get_webview_window(label) {
+            apply_theme_to_window(&window, theme);
+        }
+    }
+    let _ = app.emit("lucid-theme-changed", theme);
+}
+
 fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     hide_popover_window(app);
+    let theme = current_app_theme(app);
     if let Some(existing) = app.get_webview_window("monitor") {
+        apply_theme_to_window(&existing, theme);
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -609,6 +670,9 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
             .minimizable(false)
             .maximizable(false)
             .always_on_top(true);
+    if let Some(native_theme) = theme.to_tauri_theme() {
+        builder = builder.theme(Some(native_theme));
+    }
     #[cfg(target_os = "macos")]
     {
         builder = builder
@@ -625,10 +689,12 @@ const POPOVER_W: f64 = 328.0;
 const POPOVER_H: f64 = 468.0;
 
 fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
+    let theme = current_app_theme(app);
     if let Some(existing) = app.get_webview_window("popover") {
+        apply_theme_to_window(&existing, theme);
         return Ok(existing);
     }
-    let builder =
+    let mut builder =
         WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html#popover".into()))
             .title("LUCID")
             .inner_size(POPOVER_W, POPOVER_H)
@@ -637,6 +703,9 @@ fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(false);
+    if let Some(native_theme) = theme.to_tauri_theme() {
+        builder = builder.theme(Some(native_theme));
+    }
 
     let popover = builder
         .build()
@@ -1137,6 +1206,30 @@ async fn set_monitor_always_on_top(app: AppHandle, always_on_top: bool) -> Resul
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn get_theme(ctrl: State<'_, Arc<AppController>>) -> ThemePreference {
+    ctrl.current_theme()
+}
+
+#[tauri::command]
+async fn set_theme(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    theme: ThemePreference,
+) -> Result<ThemePreference, String> {
+    require_main_window(&window)?;
+    let next = {
+        let mut guard = ctrl.prefs.lock().await;
+        guard.theme = theme;
+        guard.clone()
+    };
+    save_prefs(&ctrl.state_dir, &next).map_err(|e| e.to_string())?;
+    ctrl.set_cached_theme(theme);
+    apply_theme_to_all_windows(&app, theme);
+    Ok(theme)
 }
 
 #[tauri::command]
@@ -2729,6 +2822,7 @@ pub fn run() {
             .build(app)?;
 
             if let Some(main_win) = app.get_webview_window("main") {
+                apply_theme_to_window(&main_win, current_app_theme(app.handle()));
                 let win_for_close = main_win.clone();
                 let app_for_close = app.handle().clone();
                 main_win.on_window_event(move |event| match event {
@@ -2793,6 +2887,8 @@ pub fn run() {
             get_telemetry,
             open_monitor_window,
             set_monitor_always_on_top,
+            get_theme,
+            set_theme,
             refresh_probe,
             set_provide_permission,
             pull_model,
@@ -3269,5 +3365,28 @@ mod tests {
             }
         }
         assert!(visible_light > 500 && visible_light == visible_dark);
+    }
+
+    #[test]
+    fn desktop_prefs_theme_defaults_to_system_and_roundtrips() {
+        let legacy = serde_json::json!({
+            "api_port": 11435,
+            "chat_app_url": "http://127.0.0.1:3000"
+        });
+        let parsed: DesktopPrefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.theme, ThemePreference::System);
+        assert_eq!(parsed.theme.to_tauri_theme(), None);
+
+        for (raw, expected, native) in [
+            ("system", ThemePreference::System, None),
+            ("light", ThemePreference::Light, Some(tauri::Theme::Light)),
+            ("dark", ThemePreference::Dark, Some(tauri::Theme::Dark)),
+        ] {
+            let serialized = serde_json::to_string(&expected).unwrap();
+            assert_eq!(serialized, format!("\"{raw}\""));
+            let roundtrip: ThemePreference = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(roundtrip, expected);
+            assert_eq!(roundtrip.to_tauri_theme(), native);
+        }
     }
 }

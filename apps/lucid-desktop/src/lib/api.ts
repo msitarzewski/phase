@@ -271,6 +271,18 @@ export interface TelemetryPayload {
   } | null;
 }
 
+export type ThemePreference = "system" | "light" | "dark";
+
+export function applyDocumentTheme(theme: ThemePreference): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (theme === "light" || theme === "dark") {
+    root.dataset.theme = theme;
+  } else {
+    delete root.dataset.theme;
+  }
+}
+
 export interface DesktopUpdateCheck {
   current_version: string;
   latest_tag: string;
@@ -297,6 +309,8 @@ export const lucidApi = {
   openMonitorWindow: () => invoke<void>("open_monitor_window"),
   setMonitorAlwaysOnTop: (alwaysOnTop: boolean) =>
     invoke<void>("set_monitor_always_on_top", { alwaysOnTop }),
+  getTheme: () => invoke<ThemePreference>("get_theme"),
+  setTheme: (theme: ThemePreference) => invoke<ThemePreference>("set_theme", { theme }),
   checkForUpdate: () => invoke<DesktopUpdateCheck>("check_for_update"),
   installUpdate: (tag: string) => invoke<DesktopUpdateInstall>("install_update", { tag }),
   refreshProbe: () => invoke<SystemProbe>("refresh_probe"),

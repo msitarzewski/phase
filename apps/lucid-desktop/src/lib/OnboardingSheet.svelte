@@ -338,7 +338,7 @@
     position: fixed;
     inset: 0;
     z-index: 60;
-    background: radial-gradient(circle at 25% 15%, rgba(16, 46, 78, 0.78), rgba(10, 12, 16, 0.94));
+    background: var(--onboard-backdrop);
     backdrop-filter: blur(22px);
     -webkit-backdrop-filter: blur(22px);
     display: flex;
@@ -350,16 +350,16 @@
   .onboard-sheet {
     width: 100%;
     max-width: 540px;
-    background: rgba(28, 28, 32, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: var(--onboard-sheet-bg);
+    border: 1px solid var(--onboard-sheet-border);
     border-radius: 18px;
     padding: 28px 28px 22px;
-    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+    box-shadow: var(--onboard-sheet-shadow);
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 14px;
-    color: #f5f5f7;
+    color: var(--onboard-text);
   }
 
   .emblem {
@@ -386,7 +386,7 @@
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.14em;
-    color: rgba(235, 235, 245, 0.52);
+    color: var(--onboard-text-muted);
     margin-top: -4px;
   }
 
@@ -396,14 +396,14 @@
     font-weight: 650;
     letter-spacing: -0.025em;
     text-align: center;
-    color: #ffffff;
+    color: var(--onboard-text-strong);
   }
 
   .hw-pill {
     font-size: 12px;
-    color: rgba(235, 235, 245, 0.78);
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--onboard-text-secondary);
+    background: var(--onboard-pill-bg);
+    border: 1px solid var(--onboard-pill-border);
     border-radius: 999px;
     padding: 5px 14px;
     margin-bottom: 4px;
@@ -412,8 +412,8 @@
   .slider-card,
   .client-card {
     width: 100%;
-    background: rgba(44, 44, 48, 0.62);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--onboard-card-bg);
+    border: 1px solid var(--onboard-card-border);
     border-radius: 14px;
     padding: 16px 18px;
     display: flex;
@@ -422,14 +422,14 @@
   }
 
   .tor-card {
-    border-color: rgba(192, 132, 252, 0.34);
-    background: rgba(56, 36, 74, 0.42);
+    border-color: var(--onboard-tor-border);
+    background: var(--onboard-tor-bg);
   }
 
   .tor-badge {
-    color: #e9d5ff;
-    background: rgba(147, 51, 234, 0.28);
-    border-color: rgba(192, 132, 252, 0.45);
+    color: var(--onboard-tor-text);
+    background: var(--pop-tor-bg);
+    border-color: var(--pop-tor-border);
   }
 
   .card-top {
@@ -442,13 +442,13 @@
   .card-title {
     font-size: 15px;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--onboard-text-strong);
     margin-bottom: 2px;
   }
 
   .card-question {
     font-size: 13px;
-    color: rgba(235, 235, 245, 0.8);
+    color: var(--onboard-text-secondary);
   }
 
   .value-col {
@@ -462,14 +462,14 @@
   .value-big {
     font-size: 18px;
     font-weight: 650;
-    color: #0a84ff;
+    color: var(--accent);
     font-variant-numeric: tabular-nums;
   }
 
   .rec-tag {
     font-size: 10px;
-    color: rgba(235, 235, 245, 0.72);
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--onboard-text-secondary);
+    background: var(--onboard-pill-bg);
     padding: 2px 7px;
     border-radius: 999px;
   }
@@ -488,10 +488,10 @@
     border-radius: 999px;
     background: linear-gradient(
       to right,
-      #0a84ff 0%,
-      #0a84ff var(--pct, 50%),
-      rgba(255, 255, 255, 0.16) var(--pct, 50%),
-      rgba(255, 255, 255, 0.16) 100%
+      var(--accent) 0%,
+      var(--accent) var(--pct, 50%),
+      var(--onboard-track-bg) var(--pct, 50%),
+      var(--onboard-track-bg) 100%
     );
     outline: none;
     cursor: pointer;
@@ -504,7 +504,7 @@
     height: 20px;
     border-radius: 50%;
     background: #ffffff;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
     border: 0.5px solid rgba(0, 0, 0, 0.15);
     cursor: grab;
   }
@@ -513,25 +513,25 @@
     display: flex;
     justify-content: space-between;
     font-size: 11px;
-    color: rgba(235, 235, 245, 0.5);
+    color: var(--onboard-text-muted);
     font-variant-numeric: tabular-nums;
   }
 
   .ticks span.active {
-    color: #ffffff;
+    color: var(--onboard-text-strong);
     font-weight: 600;
   }
 
   .card-note {
     margin: 0;
     font-size: 12px;
-    color: rgba(235, 235, 245, 0.58);
+    color: var(--onboard-text-muted);
   }
 
   .client-sub {
     margin: -4px 0 4px;
     font-size: 14px;
-    color: rgba(235, 235, 245, 0.72);
+    color: var(--onboard-text-secondary);
     text-align: center;
     max-width: 420px;
   }
@@ -546,15 +546,15 @@
   .client-hw {
     font-size: 14px;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--onboard-text-strong);
   }
 
   .client-badge {
     font-size: 11px;
     font-weight: 600;
-    color: #7cc4ff;
-    background: rgba(10, 132, 255, 0.18);
-    border: 1px solid rgba(10, 132, 255, 0.35);
+    color: var(--onboard-client-badge-text);
+    background: var(--onboard-client-badge-bg);
+    border: 1px solid var(--onboard-client-badge-border);
     border-radius: 999px;
     padding: 3px 10px;
     flex-shrink: 0;
@@ -564,7 +564,7 @@
     margin: 0;
     font-size: 13.5px;
     line-height: 1.5;
-    color: rgba(235, 235, 245, 0.85);
+    color: var(--onboard-text-secondary);
   }
 
   .client-checks {
@@ -575,12 +575,12 @@
     flex-direction: column;
     gap: 6px;
     font-size: 13px;
-    color: rgba(235, 235, 245, 0.85);
+    color: var(--onboard-text-secondary);
   }
 
   .client-checks li::before {
     content: "✓ ";
-    color: #0a84ff;
+    color: var(--accent);
     font-weight: 700;
     margin-right: 6px;
   }
@@ -592,24 +592,24 @@
     align-items: center;
     margin-top: 6px;
     padding-top: 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid var(--onboard-divider);
   }
 
   .ghost-btn {
     background: transparent;
     border: none;
-    color: rgba(235, 235, 245, 0.62);
+    color: var(--onboard-text-muted);
     font-size: 13px;
     padding: 8px 4px;
     cursor: pointer;
   }
 
   .ghost-btn:hover:not(:disabled) {
-    color: #ffffff;
+    color: var(--onboard-text-strong);
   }
 
   .apple-primary {
-    background: #0a84ff;
+    background: var(--accent);
     color: #ffffff;
     border: none;
     border-radius: 9px;
@@ -621,7 +621,7 @@
   }
 
   .apple-primary:hover:not(:disabled) {
-    background: #2492ff;
+    background: var(--accent-hover);
   }
 
   .apple-primary:disabled,

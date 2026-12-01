@@ -1,10 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "monitor",
-  "description": "Least-privilege capability for the floating LUCID Activity Monitor window: telemetry read and pin toggle only (no dialog, no URL opener, no cross-window events).",
+  "description": "Least-privilege capability for the floating LUCID Activity Monitor window: telemetry read, drag, always-on-top, and theme change listener only (no dialog, no URL opener).",
   "windows": ["monitor"],
   "permissions": [
     "core:window:allow-set-always-on-top",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }
