@@ -202,16 +202,31 @@ pub enum RouteQuorum {
 }
 
 /// Aggregate, metadata-only telemetry for the Activity Monitor.
+/// Per-helper slice/layer/backend metadata carried inside [`QuorumTelemetry`]
+/// for `/api/lucid/telemetry` (matched by `PeerId` in the HTTP layer and never
+/// serialized with PeerIds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperTelemetryMeta {
+    pub slices: u32,
+    pub layers: Option<u32>,
+    pub backend: Option<String>,
+}
+
+/// Compact quorum snapshot for `/api/lucid/telemetry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QuorumTelemetry {
     pub required: u32,
     pub online: u32,
     pub state: PublicQuorumState,
     pub local_slices: u32,
+    pub total_layers: Option<u32>,
+    pub local_layers: Option<u32>,
     /// Slices per configured helper. Never serialized: the HTTP layer
     /// matches its own traffic rows by peer and shows only the count.
     #[serde(skip)]
     pub helper_slices: Vec<(PeerId, u32)>,
+    #[serde(skip)]
+    pub helper_meta: Vec<(PeerId, HelperTelemetryMeta)>,
 }
 
 impl QuorumTelemetry {
@@ -221,6 +236,22 @@ impl QuorumTelemetry {
             .iter()
             .find(|(helper, _)| helper == peer)
             .map(|(_, slices)| *slices)
+    }
+
+    /// Exact transformer layer count assigned to `peer` in the active plan.
+    pub fn layers_for(&self, peer: &PeerId) -> Option<u32> {
+        self.helper_meta
+            .iter()
+            .find(|(helper, _)| helper == peer)
+            .and_then(|(_, meta)| meta.layers)
+    }
+
+    /// GPU backend reported by `peer` (e.g. `"cuda"`, `"metal"`).
+    pub fn backend_for(&self, peer: &PeerId) -> Option<&str> {
+        self.helper_meta
+            .iter()
+            .find(|(helper, _)| helper == peer)
+            .and_then(|(_, meta)| meta.backend.as_deref())
     }
 }
 
@@ -512,16 +543,58 @@ impl QuorumHandle {
             .find(|view| resident.contains(&view.model_cid) || resident.contains(&view.model))
             .or_else(|| views.first())?;
         // Views list helpers in `state.helpers` order.
-        let peers: Vec<PeerId> = self.lock().helpers.iter().map(|h| h.peer).collect();
+        let state = self.lock();
+        let peers: Vec<PeerId> = state.helpers.iter().map(|h| h.peer).collect();
+        let entry = state.models.get(&view.model_cid);
+        let total_layers = entry
+            .and_then(|m| m.spec.as_ref().ok())
+            .map(|spec| spec.model.total_layers);
+        let plan = entry.and_then(|m| {
+            m.active
+                .as_ref()
+                .map(|active| &active.plan)
+                .or_else(|| m.candidate.as_ref().ok())
+        });
+        let local_layers = plan.and_then(|p| {
+            p.assignments
+                .iter()
+                .find(|a| a.peer_id.is_none())
+                .map(|a| a.layer_count)
+        });
+        let helper_meta = peers
+            .iter()
+            .zip(view.helpers.iter())
+            .map(|(peer, helper)| {
+                let peer_str = peer.to_string();
+                let layers = plan.and_then(|p| {
+                    p.assignments
+                        .iter()
+                        .find(|a| a.peer_id.as_deref() == Some(peer_str.as_str()))
+                        .map(|a| a.layer_count)
+                });
+                (
+                    *peer,
+                    HelperTelemetryMeta {
+                        slices: helper.slices,
+                        layers,
+                        backend: helper.backend.clone(),
+                    },
+                )
+            })
+            .collect();
+        let helper_slices = peers
+            .into_iter()
+            .zip(view.helpers.iter().map(|helper| helper.slices))
+            .collect();
         Some(QuorumTelemetry {
             required: view.required_slices,
             online: view.online_slices,
             state: view.state,
             local_slices: view.local_slices,
-            helper_slices: peers
-                .into_iter()
-                .zip(view.helpers.iter().map(|helper| helper.slices))
-                .collect(),
+            total_layers,
+            local_layers,
+            helper_slices,
+            helper_meta,
         })
     }
 

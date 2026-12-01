@@ -1706,23 +1706,43 @@ async fn handle_control_telemetry(
                 .get(&row.peer_id.to_string())
                 .cloned()
                 .unwrap_or_else(|| format!("Helper {}", idx + 1));
+            let slices = quorum
+                .as_ref()
+                .and_then(|quorum| quorum.slices_for(&row.peer_id));
+            let layers = quorum
+                .as_ref()
+                .and_then(|quorum| quorum.layers_for(&row.peer_id));
+            let backend = quorum
+                .as_ref()
+                .and_then(|quorum| quorum.backend_for(&row.peer_id))
+                .map(str::to_string);
+            let auto_pct = match (slices, quorum.as_ref().map(|q| q.required)) {
+                (Some(s), Some(req)) if req > 0 => Some(((s as f64 / req as f64) * 100.0).round()),
+                _ => None,
+            };
+            let slice_pct = helper_pcts.get(idx).copied().flatten().or(auto_pct);
             let mut helper = serde_json::json!({
                 "label": label,
-                "slice_pct": helper_pcts.get(idx).copied().flatten(),
+                "slice_pct": slice_pct,
+                "backend": backend,
+                "layers": layers,
                 "path": path,
                 "active_tunnels": row.active_tunnels,
                 "tx_bytes": row.tx_bytes,
                 "rx_bytes": row.rx_bytes,
             });
-            if let Some(slices) = quorum
-                .as_ref()
-                .and_then(|quorum| quorum.slices_for(&row.peer_id))
-            {
+            if let Some(slices) = slices {
                 helper["slices"] = serde_json::json!(slices);
             }
             helper
         })
         .collect();
+
+    let effective_local_slice_pct = local_slice_pct.or_else(|| {
+        quorum.as_ref().and_then(|q| {
+            (q.required > 0).then(|| ((q.local_slices as f64 / q.required as f64) * 100.0).round())
+        })
+    });
 
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1741,8 +1761,10 @@ async fn handle_control_telemetry(
                 "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
                 "tensor_split": node_cfg.cluster_tensor_split,
                 "local_backend": local_backend,
-                "local_slice_pct": local_slice_pct,
+                "local_slice_pct": effective_local_slice_pct,
                 "local_slices": quorum.as_ref().map(|quorum| quorum.local_slices),
+                "local_layers": quorum.as_ref().and_then(|quorum| quorum.local_layers),
+                "total_layers": quorum.as_ref().and_then(|quorum| quorum.total_layers),
                 "quorum": quorum.as_ref().map(|quorum| serde_json::json!({
                     "required": quorum.required,
                     "online": quorum.online,

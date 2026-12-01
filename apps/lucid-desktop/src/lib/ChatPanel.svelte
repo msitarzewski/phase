@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { lucidApi, type TelemetryPayload } from "./api";
   import { streamChatMessage, type ChatEvidence, type ChatRequestMessage } from "./chatClient";
 
   interface ChatMessage extends ChatRequestMessage {
     inHistory: boolean;
     evidence?: ChatEvidence | null;
+    shardSummary?: string | null;
     status?: "streaming" | "complete" | "stopped" | "interrupted";
     statusMessage?: string | null;
   }
@@ -28,6 +30,80 @@
   let followReply = true;
   let activeRequest: AbortController | undefined;
   let destroyed = false;
+  let telemetry = $state<TelemetryPayload | null>(null);
+
+  function formatGpuBackend(backend: string | null | undefined): string {
+    if (!backend) return "GPU";
+    switch (backend.toLowerCase()) {
+      case "metal":
+        return "Metal";
+      case "cuda":
+        return "CUDA";
+      case "vulkan":
+        return "Vulkan";
+      case "rocm":
+        return "ROCm";
+      case "cpu":
+        return "CPU";
+      default:
+        return backend.toUpperCase();
+    }
+  }
+
+  function buildShardSummary(data: TelemetryPayload | null): string | null {
+    if (!data || !data.cluster.cluster_enabled) return null;
+    const activeHelpers = data.cluster.helpers.filter(
+      (h) => (h.slices ?? 0) > 0 || h.active_tunnels > 0,
+    );
+    if (activeHelpers.length === 0) return null;
+    const localBackend = formatGpuBackend(data.cluster.local_backend);
+    const localPart =
+      typeof data.cluster.local_layers === "number" && data.cluster.local_layers > 0
+        ? `${localBackend} ${data.cluster.local_layers}L`
+        : typeof data.cluster.local_slices === "number" && data.cluster.local_slices > 0
+          ? `${localBackend} (${data.cluster.local_slices}s)`
+          : localBackend;
+    const helperParts = activeHelpers.map((h) => {
+      const b = h.backend ? ` ${formatGpuBackend(h.backend)}` : "";
+      if (typeof h.layers === "number" && h.layers > 0) {
+        return `${h.label}${b} ${h.layers}L`;
+      }
+      if (typeof h.slices === "number" && h.slices > 0) {
+        return `${h.label}${b} (${h.slices}s)`;
+      }
+      return `${h.label}${b}`;
+    });
+    const gpuCount = activeHelpers.length + 1;
+    return `${gpuCount}-GPU Sharded · ${[localPart, ...helperParts].join(" + ")}`;
+  }
+
+  async function refreshTelemetry() {
+    try {
+      const next = await lucidApi.getTelemetry();
+      if (!destroyed) telemetry = next;
+    } catch {
+      // Telemetry is advisory metadata; never block chat.
+    }
+  }
+
+  const activeShardBanner = $derived.by(() => {
+    if (localOnly || !telemetry) return null;
+    const summary = buildShardSummary(telemetry);
+    if (!summary) return null;
+    const resident = telemetry.cluster.resident_models;
+    if (
+      resident.length > 0 &&
+      selectedModel &&
+      !resident.some((r) => r === selectedModel || selectedModel.startsWith(`${r}:`) || r.startsWith(`${selectedModel}:`))
+    ) {
+      return null;
+    }
+    return summary;
+  });
+
+  onMount(() => {
+    void refreshTelemetry();
+  });
 
   onDestroy(() => {
     destroyed = true;
@@ -110,6 +186,15 @@
       if (destroyed) return;
       assistant.status = reply.cancelled ? "stopped" : "complete";
       assistant.evidence = reply.evidence;
+      const isSharded =
+        reply.evidence?.routed_via === "trusted-circle-sharded" ||
+        reply.evidence?.trust_label === "trusted-circle-sharded";
+      if (isSharded) {
+        await refreshTelemetry();
+        if (!destroyed) {
+          assistant.shardSummary = buildShardSummary(telemetry);
+        }
+      }
       if (!reply.cancelled) {
         messages[turn]!.inHistory = true;
         assistant.inHistory = true;
@@ -193,6 +278,12 @@
       <input type="checkbox" bind:checked={localOnly} disabled={busy} />
       <span>Local Only</span>
     </label>
+
+    {#if activeShardBanner}
+      <span class="badge sharded" title="Distributed across your trusted circle over Noise /phase/shard-rpc">
+        ⚡ {activeShardBanner}
+      </span>
+    {/if}
   </div>
 
   {#if error}
@@ -237,7 +328,9 @@
           {/if}
           {#if message.role === "assistant" && message.evidence}
             <div class="evidence" aria-label="Response provenance">
-              {#if message.evidence.routed_via}
+              {#if message.shardSummary}
+                <span class="badge sharded">⚡ {message.shardSummary}</span>
+              {:else if message.evidence.routed_via}
                 <span class="badge">Route: {message.evidence.routed_via}</span>
               {/if}
               {#if message.evidence.trust_label}
@@ -441,6 +534,12 @@
   .badge.verified {
     color: var(--green);
     background: rgba(40, 167, 69, 0.16);
+  }
+
+  .badge.sharded {
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.3);
   }
 
   .badge.unverified {

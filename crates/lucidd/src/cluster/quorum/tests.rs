@@ -492,6 +492,18 @@ async fn loading_is_reported_and_the_public_view_carries_no_peer_ids() {
                 .sum::<u32>(),
         telemetry.required
     );
+    let total_layers = telemetry.total_layers.expect("total_layers present");
+    let local_layers = telemetry.local_layers.expect("local_layers present");
+    let helper_layers: u32 = cluster
+        .helpers
+        .iter()
+        .filter_map(|peer| telemetry.layers_for(peer))
+        .sum();
+    assert_eq!(local_layers + helper_layers, total_layers);
+    assert!(cluster
+        .helpers
+        .iter()
+        .all(|peer| telemetry.backend_for(peer).is_some()));
 }
 
 #[tokio::test(start_paused = true)]
@@ -791,6 +803,18 @@ async fn views_and_telemetry_take_every_count_from_one_plan() {
                 .sum::<u32>(),
         telemetry.required
     );
+    let total_layers = telemetry.total_layers.expect("total_layers present");
+    let local_layers = telemetry.local_layers.expect("local_layers present");
+    let helper_layers: u32 = cluster
+        .helpers
+        .iter()
+        .filter_map(|peer| telemetry.layers_for(peer))
+        .sum();
+    assert_eq!(local_layers + helper_layers, total_layers);
+    assert!(cluster
+        .helpers
+        .iter()
+        .all(|peer| telemetry.backend_for(peer).is_some()));
 }
 
 #[tokio::test(start_paused = true)]

@@ -235,6 +235,8 @@ export interface TelemetryHelper {
   label: string;
   slice_pct: number | null;
   slices?: number | null;
+  backend?: string | null;
+  layers?: number | null;
   path: string;
   active_tunnels: number;
   tx_bytes: number;
@@ -252,6 +254,8 @@ export interface TelemetryPayload {
     local_backend: string;
     local_slice_pct: number | null;
     local_slices?: number | null;
+    local_layers?: number | null;
+    total_layers?: number | null;
     quorum?: TelemetryQuorum | null;
     resident_models: string[];
     helpers: TelemetryHelper[];

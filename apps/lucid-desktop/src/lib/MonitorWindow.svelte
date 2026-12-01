@@ -15,6 +15,8 @@
     label: string;
     slicePct: number | null;
     slices: number | null;
+    backend: string | null;
+    layers: number | null;
     path: string;
     activeTunnels: number;
     txRate: number;
@@ -61,6 +63,29 @@
     if (route === "peer") return "Remote Peer";
     if (route === "local") return "Local GPU";
     return "Routing";
+  }
+
+  function formatBackendName(backend: string | null | undefined): string | null {
+    if (!backend) return null;
+    switch (backend.toLowerCase()) {
+      case "metal":
+        return "Metal";
+      case "cuda":
+        return "CUDA";
+      case "vulkan":
+        return "Vulkan";
+      case "rocm":
+        return "ROCm";
+      case "cpu":
+        return "CPU";
+      default:
+        return backend.toUpperCase();
+    }
+  }
+
+  function formatLayersShort(layers: number | null | undefined, total: number | null | undefined): string | null {
+    if (typeof layers !== "number" || layers <= 0) return null;
+    return typeof total === "number" && total > 0 ? `${layers}/${total}L` : `${layers}L`;
   }
 
   function pathBadge(path: string): string {
@@ -116,6 +141,8 @@
           label: helper.label,
           slicePct: helper.slice_pct,
           slices: sliceCount(helper.slices),
+          backend: helper.backend ?? null,
+          layers: typeof helper.layers === "number" && helper.layers >= 0 ? helper.layers : null,
           path: helper.path,
           activeTunnels: helper.active_tunnels,
           txRate,
@@ -180,7 +207,15 @@
     helperSeries.reduce((sum, h) => sum + h.txRate + h.rxRate, 0),
   );
   let helperCount = $derived(telemetry?.cluster.helpers.length ?? 0);
+  let activeHelperCount = $derived.by(() => {
+    const participating = helperSeries.filter(
+      (h) => (h.slices ?? 0) > 0 || h.activeTunnels > 0,
+    ).length;
+    return participating > 0 ? participating : helperCount;
+  });
   let localPct = $derived<number | null>(telemetry?.cluster.local_slice_pct ?? null);
+  let totalLayers = $derived<number | null>(telemetry?.cluster.total_layers ?? null);
+  let localLayers = $derived<number | null>(telemetry?.cluster.local_layers ?? null);
   let localSlices = $derived.by(() => {
     if (helperSeries.some((helper) => helper.slices === null)) return null;
     return (
@@ -233,6 +268,8 @@
     isLocal: boolean;
     slicePct: number | null;
     slices: number | null;
+    backend: string | null;
+    layers: number | null;
     path: string;
     pathText: string;
     activeTunnels: number;
@@ -246,28 +283,43 @@
 
   let flowNodes = $derived.by<FlowNode[]>(() => {
     const items: Omit<FlowNode, "x" | "width">[] = [
-      ...helperSeries.map((h) => ({
-        key: h.label,
-        label: h.label,
-        isLocal: false,
-        slicePct: h.slicePct,
-        slices: localSlices === null ? null : h.slices,
-        path: h.path,
-        pathText: pathBadge(h.path),
-        activeTunnels: h.activeTunnels,
-        txRate: h.txRate,
-        rxRate: h.rxRate,
-        txTotal: h.txTotal,
-        rxTotal: h.rxTotal,
-      })),
+      ...helperSeries.map((h) => {
+        const backendLabel = formatBackendName(h.backend);
+        const pathLabel = pathBadge(h.path);
+        const layersLabel = formatLayersShort(h.layers, totalLayers);
+        return {
+          key: h.label,
+          label: h.label,
+          isLocal: false,
+          slicePct: h.slicePct,
+          slices: localSlices === null ? null : h.slices,
+          backend: h.backend,
+          layers: h.layers,
+          path: h.path,
+          pathText: [backendLabel, layersLabel, pathLabel].filter(Boolean).join(" · "),
+          activeTunnels: h.activeTunnels,
+          txRate: h.txRate,
+          rxRate: h.rxRate,
+          txTotal: h.txTotal,
+          rxTotal: h.rxTotal,
+        };
+      }),
       {
         key: "local",
         label: localSlices !== null ? "This Device" : `This Device · ${localBackend}`,
         isLocal: true,
         slicePct: localPct,
         slices: localSlices,
+        backend: localBackend,
+        layers: localLayers,
         path: "local",
-        pathText: localSlices !== null ? `Local GPU · ${localBackend}` : "Local GPU",
+        pathText: [
+          formatBackendName(localBackend) ?? localBackend,
+          formatLayersShort(localLayers, totalLayers),
+          localPct !== null ? `${Math.round(localPct)}%` : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
         activeTunnels: activeReq ? 1 : 0,
         txRate: 0,
         rxRate: 0,
@@ -300,13 +352,25 @@
     if (node.path === "unknown" || node.path === "offline") {
       return "flow-link offline";
     }
+    const participating = (node.slices ?? 0) > 0 || node.activeTunnels > 0;
+    const shardedActive = Boolean(activeReq && participating);
     if (node.path === "relayed") {
-      return dir === "tx" && node.txRate > 0 ? "flow-link relayed-live" : "flow-link relayed";
+      return (dir === "tx" && node.txRate > 0) || shardedActive
+        ? "flow-link relayed-live"
+        : "flow-link relayed";
     }
     if (dir === "tx") {
-      return node.txRate > 0 ? "flow-link tx-live" : node.activeTunnels > 0 ? "flow-link tx-ready" : "flow-link idle";
+      return node.txRate > 0 || shardedActive
+        ? "flow-link tx-live"
+        : participating
+          ? "flow-link tx-ready"
+          : "flow-link idle";
     }
-    return node.rxRate > 0 ? "flow-link rx-live" : node.activeTunnels > 0 ? "flow-link rx-ready" : "flow-link idle";
+    return node.rxRate > 0 || shardedActive
+      ? "flow-link rx-live"
+      : participating
+        ? "flow-link rx-ready"
+        : "flow-link idle";
   }
 
   const STAGES = [
@@ -376,7 +440,7 @@
         <span class="panel-label">Status Topology Flowchart</span>
         {#if latestReq}
           <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
-            {routeBadge(latestReq.route, helperCount)}
+            {routeBadge(latestReq.route, activeHelperCount)}
           </span>
         {:else}
           <span class="pill idle">Idle · Ready</span>
@@ -570,7 +634,8 @@
         <!-- Bottom Compute Nodes: Helpers + Local GPU -->
         {#each flowNodes as node, idx (node.key)}
           {@const left = node.x - node.width / 2}
-          <g class="flow-node">
+          {@const idleHelper = !node.isLocal && node.slices === 0 && node.activeTunnels === 0}
+          <g class="flow-node" class:idle-helper-node={idleHelper}>
             <rect
               x={left}
               y="236"
@@ -618,7 +683,9 @@
                 {node.slicePct}%
               </text>
             {/if}
-            <text x={left + 10} y="274" class="flow-node-sub">{node.pathText}</text>
+            <text x={left + 10} y="274" class="flow-node-sub">
+              {truncateLabel(node.pathText, node.width < 140 ? 22 : 30)}
+            </text>
             {#if node.isLocal}
               <text x={left + 10} y="292" class="flow-node-mono">
                 {currentTokS > 0 ? `${currentTokS.toFixed(1)} tok/s` : "Ready"}
@@ -656,7 +723,7 @@
       <span class="panel-label">Round-Trip Flow</span>
       {#if latestReq}
         <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
-          {routeBadge(latestReq.route, helperCount)}
+          {routeBadge(latestReq.route, activeHelperCount)}
         </span>
       {:else}
         <span class="pill idle">Idle · Waiting for chat</span>
@@ -822,7 +889,12 @@
                     ? `${helper.label} · ${formatSliceCount(helper.slices)}`
                     : helper.label}
                 </strong>
-                {#if helper.slices === null && helper.slicePct !== null}
+                {#if formatBackendName(helper.backend)}
+                  <span class="mono dim">{formatBackendName(helper.backend)}</span>
+                {/if}
+                {#if formatLayersShort(helper.layers, totalLayers)}
+                  <span class="mono dim">{formatLayersShort(helper.layers, totalLayers)}</span>
+                {:else if helper.slices === null && helper.slicePct !== null}
                   <span class="mono dim">{helper.slicePct}%</span>
                 {/if}
                 <span class="dim">{pathBadge(helper.path)}</span>
@@ -877,7 +949,7 @@
         {#each [...telemetry.active_requests, ...telemetry.recent_requests].slice(0, 8) as req (req.id)}
           <div class="rt-row" class:live={req.total_ms === null}>
             <span class="rt-model mono truncate" title={req.model}>{req.model}</span>
-            <span class="rt-route">{routeBadge(req.route, helperCount)}</span>
+            <span class="rt-route">{routeBadge(req.route, activeHelperCount)}</span>
             <span class="mono">{formatMs(req.ttft_ms)}</span>
             <span class="mono accent">
               {req.tok_per_s > 0 ? `${req.tok_per_s.toFixed(1)}` : "—"}
@@ -1186,6 +1258,10 @@
   .flow-node-sub {
     fill: #8b93a2;
     font-size: 9px;
+  }
+
+  .idle-helper-node {
+    opacity: 0.48;
   }
 
   .flow-edge-label {
