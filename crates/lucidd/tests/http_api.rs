@@ -171,6 +171,7 @@ async fn ps_reports_the_current_worker_snapshot_over_http() {
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
     };
     let loaded = Arc::new(AtomicBool::new(true));
     let resident_models_provider: ResidentModelsProvider = {

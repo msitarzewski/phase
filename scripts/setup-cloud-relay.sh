@@ -22,6 +22,7 @@ TAG="${PHASE_RELEASE_TAG:-v0.2.0-rc4}"
 PUBLIC_IP=""
 RELAY_PORT=4001
 SKIP_FIREWALL=0
+ENABLE_ONION=0
 PREFIX="${HOME}/.local"
 SERVICE_USER="lucid"
 
@@ -39,6 +40,7 @@ Options:
   --port PORT           Relay TCP port: 4001 (default) or 443
   --prefix DIR          Install prefix for bin/lucidd (non-root mode, default: ~/.local)
   --no-firewall         Skip adding the relay TCP rule to ufw
+  --enable-onion        Also expose the relay as a Tor v3 .onion hidden service (requires root + tor)
   -h, --help            Show this help
 EOF
 }
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
         --port) RELAY_PORT="$2"; shift 2 ;;
         --prefix) PREFIX="$2"; shift 2 ;;
         --no-firewall) SKIP_FIREWALL=1; shift ;;
+        --enable-onion) ENABLE_ONION=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -72,6 +75,17 @@ fi
 if [[ "$RELAY_PORT" -eq 443 && "$(id -u)" -ne 0 ]]; then
     echo "ERROR: --port 443 requires root setup so systemd can grant only CAP_NET_BIND_SERVICE to the unprivileged User=lucid process." >&2
     exit 1
+fi
+
+if [[ "$ENABLE_ONION" -eq 1 ]]; then
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo "ERROR: --enable-onion requires root setup to configure Tor's HiddenServiceDir." >&2
+        exit 1
+    fi
+    if ! command -v tor >/dev/null 2>&1; then
+        echo "ERROR: --enable-onion requires the 'tor' package. Install it (e.g. 'apt update && apt install -y tor') and re-run." >&2
+        exit 1
+    fi
 fi
 
 is_public_ipv4() {
@@ -264,6 +278,34 @@ echo ""
 "${STATUS_CMD[@]}" | head -n 12 || true
 echo ""
 
+ONION_HOST=""
+if [[ "$ENABLE_ONION" -eq 1 ]]; then
+    echo "==> Configuring Tor v3 HiddenService for LUCID relay on 127.0.0.1:${RELAY_PORT}..."
+    install -d -m 0755 /etc/tor/torrc.d
+    if [[ -f /etc/tor/torrc ]] && ! grep -Eq '^[[:space:]]*%include[[:space:]]+/etc/tor/torrc\.d/\*\.conf' /etc/tor/torrc; then
+        printf '\n%%include /etc/tor/torrc.d/*.conf\n' >> /etc/tor/torrc
+    fi
+    cat > /etc/tor/torrc.d/lucidd-relay.conf <<EOF
+# Managed by setup-cloud-relay.sh (--enable-onion)
+HiddenServiceDir /var/lib/tor/lucidd-relay/
+HiddenServiceVersion 3
+HiddenServicePort ${RELAY_PORT} 127.0.0.1:${RELAY_PORT}
+EOF
+    chmod 0644 /etc/tor/torrc.d/lucidd-relay.conf
+    systemctl enable --now tor >/dev/null 2>&1 || true
+    systemctl reload-or-restart tor
+    for _ in $(seq 1 15); do
+        if [[ -s /var/lib/tor/lucidd-relay/hostname ]]; then
+            ONION_HOST="$(tr -d '[:space:]' < /var/lib/tor/lucidd-relay/hostname)"
+            break
+        fi
+        sleep 1
+    done
+    if [[ -z "$ONION_HOST" ]]; then
+        echo "WARNING: Tor did not generate /var/lib/tor/lucidd-relay/hostname within 15s. Check 'journalctl -u tor'." >&2
+    fi
+fi
+
 if [[ -n "$PEER_ID" ]]; then
     MULTIADDR="/ip4/${PUBLIC_IP}/tcp/${RELAY_PORT}/p2p/${PEER_ID}"
     echo "================================================================"
@@ -271,6 +313,13 @@ if [[ -n "$PEER_ID" ]]; then
     echo ""
     echo "Relay multiaddr:"
     echo "  ${MULTIADDR}"
+    if [[ -n "$ONION_HOST" ]]; then
+        ONION_ID="${ONION_HOST%.onion}"
+        ONION_MULTIADDR="/onion3/${ONION_ID}:${RELAY_PORT}/p2p/${PEER_ID}"
+        echo ""
+        echo "Tor v3 onion multiaddr (exit-node-free, use with --tor-socks5 127.0.0.1:9050):"
+        echo "  ${ONION_MULTIADDR}"
+    fi
     echo ""
     echo "Add this single DNS TXT record for zero-config auto-discovery:"
     echo "  Host:  bootstrap.phasebased.net"

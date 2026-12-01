@@ -1321,6 +1321,7 @@ async fn test_app_with(
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
     };
     (router(state, false), temp)
 }
@@ -3195,4 +3196,125 @@ async fn virtual_alias_refuses_unavailable_or_privacy_ineligible_models() {
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tor_socks5_mode_reports_status_and_blocks_clearnet_downloads_and_providing() {
+    use crate::registry::DhtTransport;
+    use crate::{ModelRegistry, PhaseNetDhtTransport, PolicyEngine};
+    use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig, TorSocks5Config};
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let tor_cfg = TorSocks5Config::new("127.0.0.1:9050".parse().unwrap());
+    let discovery = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                tor_socks5: Some(tor_cfg),
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let state = AppState {
+        router: Arc::new(LucidRouter::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: Some("127.0.0.1:9050".to_string()),
+    };
+    let app = router(state, true);
+
+    // 1. /api/lucid/status exposes Tor SOCKS5 active + proxy and forces providing/cluster false.
+    let status_req = Request::builder()
+        .uri("/api/lucid/status")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = app.clone().oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(status_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let status_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(status_json["tor_socks5_active"], json!(true));
+    assert_eq!(status_json["tor_socks5_proxy"], json!("127.0.0.1:9050"));
+    assert_eq!(status_json["providing_enabled"], json!(false));
+    assert_eq!(status_json["cluster_enabled"], json!(false));
+
+    // 2. Clearnet runtime download is refused fail-closed with 403 Forbidden.
+    let dl_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/lucid/runtime/setup")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"action": "download_pinned", "confirm_permission": true}).to_string(),
+        ))
+        .unwrap();
+    let dl_resp = app.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Enabling providing or cluster sharing is refused fail-closed with 409 Conflict.
+    let settings_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/lucid/settings")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"providing_enabled": true, "cluster_enabled": true}).to_string(),
+        ))
+        .unwrap();
+    let settings_resp = app.oneshot(settings_req).await.unwrap();
+    assert_eq!(settings_resp.status(), StatusCode::CONFLICT);
 }

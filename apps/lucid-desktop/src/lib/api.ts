@@ -32,6 +32,8 @@ export interface DaemonStatus {
   onboarding_completed: boolean;
   providing_enabled: boolean;
   providing_models: string[];
+  tor_socks5_active?: boolean;
+  tor_socks5_proxy?: string | null;
   paused_reason: string | null;
   enrollment: EnrollmentStatus | null;
   policy: PolicySummary;

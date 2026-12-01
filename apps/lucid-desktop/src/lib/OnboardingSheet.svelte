@@ -21,7 +21,10 @@
 
   let { hardware, status, busy, adjustMode = false, onComplete, onCancel }: Props = $props();
 
-  const canContribute = $derived(hardware.can_contribute ?? hardware.gpu_backend !== "cpu");
+  const torActive = $derived(Boolean(status.tor_socks5_active));
+  const canContribute = $derived(
+    !torActive && (hardware.can_contribute ?? hardware.gpu_backend !== "cpu")
+  );
   const isDiscreteGpu = $derived(
     hardware.gpu_backend !== "metal" &&
       hardware.gpu_backend !== "cpu" &&
@@ -259,6 +262,40 @@
           {busy ? "Setting up…" : adjustMode ? "Save Changes" : "Continue"}
         </button>
       </div>
+    {:else if torActive}
+      <div class="eyebrow">LUCID · TOR SOCKS5</div>
+      <h1>Private Join-Only Mode.</h1>
+      <p class="client-sub">
+        All peer connections route strictly through Tor ({status.tor_socks5_proxy ?? "127.0.0.1:9050"}).
+      </p>
+
+      <section class="client-card tor-card">
+        <div class="client-top">
+          <div class="client-hw">{hardwarePill}</div>
+          <span class="client-badge tor-badge">Tor SOCKS5 · Protected</span>
+        </div>
+        <p class="client-explain">
+          Direct TCP/QUIC sockets, mDNS, clearnet DNS bootstrap, local model hosting, and automatic update checks are disabled to protect your anonymity.
+        </p>
+        <ul class="client-checks">
+          <li>Fail-closed Tor SOCKS5 + native v3 .onion transport</li>
+          <li>Zero clearnet DNS leaks or local network probing</li>
+          <li>RAM-only local chat session with zero local disk hosting</li>
+        </ul>
+      </section>
+
+      <div class="sheet-footer">
+        {#if adjustMode && onCancel}
+          <button class="ghost-btn" onclick={onCancel} disabled={busy}>Close</button>
+        {:else}
+          <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy}>
+            Skip for Now
+          </button>
+        {/if}
+        <button class="apple-primary" onclick={() => submitClientOnly(true)} disabled={busy}>
+          {busy ? "Starting…" : "Connect Over Tor"}
+        </button>
+      </div>
     {:else}
       <h1>Ready to use LUCID.</h1>
       <p class="client-sub">
@@ -382,6 +419,17 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .tor-card {
+    border-color: rgba(192, 132, 252, 0.34);
+    background: rgba(56, 36, 74, 0.42);
+  }
+
+  .tor-badge {
+    color: #e9d5ff;
+    background: rgba(147, 51, 234, 0.28);
+    border-color: rgba(192, 132, 252, 0.45);
   }
 
   .card-top {

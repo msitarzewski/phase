@@ -58,7 +58,8 @@
         )
   );
 
-  const canContribute = $derived(popoverState?.probe?.hardware.can_contribute ?? true);
+  const torActive = $derived(Boolean(popoverState?.status.tor_socks5_active));
+  const canContribute = $derived(!torActive && (popoverState?.probe?.hardware.can_contribute ?? true));
 
   interface DeviceRow {
     name: string;
@@ -85,7 +86,11 @@
     const localGb = Math.round(localBytes / GIB);
     rows.push({
       name: localName,
-      detail: canContribute && localGb > 0 ? `${localGb} GB · ${localBackend}` : "Client Mode",
+      detail: torActive
+        ? "Tor Client Mode"
+        : canContribute && localGb > 0
+          ? `${localGb} GB · ${localBackend}`
+          : "Client Mode",
       status: "online",
     });
 
@@ -204,6 +209,8 @@
             {pendingSharing ? "Enabling sharing…" : "Pausing sharing…"}
           {:else if !popoverState}
             Starting…
+          {:else if torActive}
+            Tor SOCKS5 · {popoverState.status.state === "connected" ? "Protected" : "Ready"}
           {:else if !canContribute}
             Client Mode · {popoverState.status.state === "connected" ? "Connected" : "Ready"}
           {:else if totalPoolGb > 0}
@@ -215,7 +222,9 @@
       </div>
     </div>
 
-    {#if canContribute}
+    {#if torActive}
+      <span class="tor-pill">Tor Protected</span>
+    {:else if canContribute}
       <label class="switch-row">
         <span class="switch-label">Sharing</span>
         <button
@@ -279,12 +288,14 @@
       <span class="pill">Invite</span>
     </button>
 
-    <button class="action-row" onclick={() => runAction("open_onboarding")}>
-      <span class="action-left">
-        <span class="ico">🎚</span>
-        <span>Adjust Memory &amp; Disk…</span>
-      </span>
-    </button>
+    {#if !torActive}
+      <button class="action-row" onclick={() => runAction("open_onboarding")}>
+        <span class="action-left">
+          <span class="ico">🎚</span>
+          <span>Adjust Memory &amp; Disk…</span>
+        </span>
+      </button>
+    {/if}
 
     <button class="action-row" onclick={() => runAction("open_main")}>
       <span class="action-left">
@@ -345,6 +356,17 @@
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .tor-pill {
+    font-size: 11px;
+    font-weight: 600;
+    color: #e9d5ff;
+    background: rgba(147, 51, 234, 0.24);
+    border: 1px solid rgba(192, 132, 252, 0.42);
+    border-radius: 999px;
+    padding: 3px 9px;
+    white-space: nowrap;
   }
 
   .dot {

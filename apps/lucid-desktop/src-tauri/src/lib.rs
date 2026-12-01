@@ -264,6 +264,12 @@ impl AppController {
         cmd.arg("--exit-on-stdin-eof");
         cmd.args(llama_spawn_args(&prefs));
 
+        // Optional fail-closed Tor SOCKS5 Join-Only mode (validated strictly).
+        if let Some(tor_proxy) = configured_tor_socks5_proxy()? {
+            cmd.arg("--tor-socks5").arg(tor_proxy.to_string());
+            cmd.arg("--mode").arg("consume-only");
+        }
+
         // Optional isolated acceptance relay list (validated strictly).
         if let Ok(raw_relays) = std::env::var("LUCID_RELAY_PEERS") {
             let relays = parse_relay_override(&raw_relays)?;
@@ -913,6 +919,16 @@ async fn toggle_sharing(
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
     require_control_window(&window)?;
+    if enabled
+        && configured_tor_socks5_proxy()
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err(
+            "Compute sharing is disabled while LUCID_TOR_SOCKS5 Join-Only mode is active."
+                .to_string(),
+        );
+    }
     let _update = ctrl.settings_update.lock().await;
     let response = ctrl
         .api_post(
@@ -980,6 +996,16 @@ async fn complete_onboarding(
     args: CompleteOnboardingArgs,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
+    if args.sharing_enabled
+        && configured_tor_socks5_proxy()
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err(
+            "Compute sharing is disabled while LUCID_TOR_SOCKS5 Join-Only mode is active."
+                .to_string(),
+        );
+    }
     if let Some(mem) = args.memory_budget_bytes {
         if mem > 0 {
             validate_helper_budget_bytes(mem).map_err(|e| e.to_string())?;
@@ -1691,6 +1717,11 @@ async fn check_for_update(window: tauri::WebviewWindow) -> Result<DesktopUpdateC
 }
 
 async fn check_for_update_inner() -> Result<DesktopUpdateCheck> {
+    if configured_tor_socks5_proxy()?.is_some() {
+        bail!(
+            "Automatic update checks use clearnet GitHub HTTPS and are disabled while LUCID_TOR_SOCKS5 is active."
+        );
+    }
     let (prefix, suffix, can_auto_install) = desktop_update_asset_pattern()?;
     let client = build_desktop_update_client(Duration::from_secs(15))?;
     let resp = client
@@ -2466,6 +2497,33 @@ fn build_chat_launch_url(base: &str, model_id: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
+fn parse_tor_socks5_env(raw: Option<&str>) -> Result<Option<std::net::SocketAddr>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let addr: std::net::SocketAddr = trimmed.parse().with_context(|| {
+        format!(
+            "LUCID_TOR_SOCKS5 must be a loopback HOST:PORT socket address (e.g. 127.0.0.1:9050), got {trimmed:?}"
+        )
+    })?;
+    if addr.port() == 0 {
+        bail!("LUCID_TOR_SOCKS5 port must be non-zero");
+    }
+    if !addr.ip().is_loopback() {
+        bail!("LUCID_TOR_SOCKS5 must point to a loopback address (127.0.0.1 or ::1), got {addr}");
+    }
+    Ok(Some(addr))
+}
+
+fn configured_tor_socks5_proxy() -> Result<Option<std::net::SocketAddr>> {
+    let raw = std::env::var("LUCID_TOR_SOCKS5").ok();
+    parse_tor_socks5_env(raw.as_deref())
+}
+
 fn parse_relay_override(raw: &str) -> Result<Vec<String>> {
     let list: Vec<String> =
         serde_json::from_str(raw).context("LUCID_RELAY_PEERS must be a JSON string array")?;
@@ -3104,5 +3162,31 @@ mod tests {
         )
         .unwrap();
         assert!(node_onboarding_completed(dir.path()));
+    }
+
+    #[test]
+    fn tor_socks5_env_parsing_requires_loopback_and_nonzero_port() {
+        assert_eq!(parse_tor_socks5_env(None).unwrap(), None);
+        assert_eq!(parse_tor_socks5_env(Some("   ")).unwrap(), None);
+        assert_eq!(
+            parse_tor_socks5_env(Some("127.0.0.1:9050"))
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:9050"
+        );
+        assert_eq!(
+            parse_tor_socks5_env(Some("[::1]:9150"))
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            "[::1]:9150"
+        );
+        assert!(parse_tor_socks5_env(Some("192.168.1.5:9050")).is_err());
+        assert!(parse_tor_socks5_env(Some("127.0.0.1:0")).is_err());
+        assert!(parse_tor_socks5_env(Some("not-an-addr")).is_err());
+
+        let onion_relays = r#"["/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001/p2p/12D3KooWTest"]"#;
+        assert_eq!(parse_relay_override(onion_relays).unwrap().len(), 1);
     }
 }

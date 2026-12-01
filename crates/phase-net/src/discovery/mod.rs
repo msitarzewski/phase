@@ -15,6 +15,12 @@
 //! receive the response without the caller having to interleave it with
 //! swarm polling.
 
+pub mod tor_socks5;
+pub use tor_socks5::{
+    is_allowed_tor_multiaddr, parse_tor_dial_target, Socks5Target, Socks5TorTransport,
+    TorAddressError, TorSocks5Config,
+};
+
 use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
@@ -952,6 +958,12 @@ pub struct ReachabilityConfig {
     /// listeners. Reserved relay circuits remain available over outbound
     /// control connections; this mode never exposes infrastructure services.
     pub outbound_only: bool,
+    /// Optional fail-closed Tor SOCKS5 transport configuration. When set,
+    /// direct TCP and QUIC transports are NOT registered on the swarm at all,
+    /// `outbound_only` is required, mDNS/DCUtR/AutoNAT are disabled, and
+    /// private/LAN/QUIC peer addresses are blocked at both address ingestion
+    /// and transport dial.
+    pub tor_socks5: Option<TorSocks5Config>,
     pub relay_client: bool,
     pub dcutr: bool,
     pub identify: bool,
@@ -967,6 +979,7 @@ impl Default for ReachabilityConfig {
         Self {
             role: ReachabilityRole::Peer,
             outbound_only: false,
+            tor_socks5: None,
             relay_client: true,
             dcutr: true,
             identify: true,
@@ -985,6 +998,17 @@ impl ReachabilityConfig {
             return Err(anyhow!(
                 "outbound-only peers cannot run infrastructure services"
             ));
+        }
+        if let Some(tor) = &self.tor_socks5 {
+            tor.validate()?;
+            if !self.outbound_only {
+                return Err(anyhow!("tor_socks5 requires outbound_only = true"));
+            }
+            if self.role == ReachabilityRole::Infrastructure {
+                return Err(anyhow!(
+                    "tor_socks5 peers cannot run infrastructure services"
+                ));
+            }
         }
         if self.role == ReachabilityRole::Peer
             && (self.relay_server.is_some()
@@ -1036,6 +1060,7 @@ pub struct ReachabilityConnection {
 pub struct ReachabilitySnapshot {
     pub role: ReachabilityRole,
     pub outbound_only: bool,
+    pub tor_socks5_active: bool,
     pub active_path: ReachabilityPath,
     pub nat: NatReachability,
     pub listen_addresses: Vec<Multiaddr>,
@@ -1308,135 +1333,164 @@ impl Discovery {
             k
         };
 
-        // Build swarm with tokio executor.
-        let mut swarm = SwarmBuilder::with_existing_identity(keypair)
-            .with_tokio()
-            .with_tcp(
-                libp2p::tcp::Config::default(),
-                libp2p::noise::Config::new,
-                libp2p::yamux::Config::default,
-            )?
-            .with_quic()
-            .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
-            .with_behaviour(|key, relay_client| {
-                // Create mDNS behaviour for local network discovery.
-                let mdns_behaviour = if reachability.outbound_only {
-                    None
-                } else {
-                    Some(mdns::tokio::Behaviour::new(
-                        mdns::Config::default(),
-                        key.public().to_peer_id(),
-                    )?)
-                };
+        let build_behaviour = |key: &Keypair,
+                               relay_client: relay::client::Behaviour|
+         -> std::result::Result<
+            CombinedBehaviour,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            // Create mDNS behaviour for local network discovery.
+            let mdns_behaviour = if reachability.outbound_only || reachability.tor_socks5.is_some()
+            {
+                None
+            } else {
+                Some(mdns::tokio::Behaviour::new(
+                    mdns::Config::default(),
+                    key.public().to_peer_id(),
+                )?)
+            };
 
-                // JSON-coded request/response for JobOffer. SEC-06: cap both
-                // directions — a JobOffer is a small fixed-shape struct, so an
-                // oversized frame is always abuse. The size maxima live on the
-                // codec; `with_codec` installs the configured one.
-                let offer_codec = json::codec::Codec::<JobOffer, JobResponse>::default()
-                    .set_request_size_maximum(OFFER_MAX_BYTES as u64)
-                    .set_response_size_maximum(OFFER_MAX_BYTES as u64);
-                let job_offer = json::Behaviour::<JobOffer, JobResponse>::with_codec(
-                    offer_codec,
-                    [(
-                        StreamProtocol::new(JOB_OFFER_PROTOCOL),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                );
+            // JSON-coded request/response for JobOffer. SEC-06: cap both
+            // directions — a JobOffer is a small fixed-shape struct, so an
+            // oversized frame is always abuse. The size maxima live on the
+            // codec; `with_codec` installs the configured one.
+            let offer_codec = json::codec::Codec::<JobOffer, JobResponse>::default()
+                .set_request_size_maximum(OFFER_MAX_BYTES as u64)
+                .set_response_size_maximum(OFFER_MAX_BYTES as u64);
+            let job_offer = json::Behaviour::<JobOffer, JobResponse>::with_codec(
+                offer_codec,
+                [(
+                    StreamProtocol::new(JOB_OFFER_PROTOCOL),
+                    ProtocolSupport::Full,
+                )],
+                request_response::Config::default(),
+            );
 
-                // CBOR-coded request/response for the LUCID M5 job relay.
-                // The default per-request timeout is generous enough for a
-                // batch-shaped inference response (we set a wall-clock cap
-                // on the requesting side anyway). SEC-06: cap request and
-                // response sizes so an oversized frame is rejected at the
-                // codec (`io.take(max)`) before it is ever buffered/parsed.
-                let relay_codec =
-                    cbor::codec::Codec::<JobRelayRequest, JobRelayResponse>::default()
-                        .set_request_size_maximum(RELAY_MAX_REQUEST_BYTES as u64)
-                        .set_response_size_maximum(RELAY_MAX_RESPONSE_BYTES as u64);
-                let job_relay = cbor::Behaviour::<JobRelayRequest, JobRelayResponse>::with_codec(
-                    relay_codec,
-                    [(
-                        StreamProtocol::new(JOB_RELAY_PROTOCOL),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default()
-                        .with_request_timeout(Duration::from_secs(5 * 60)),
-                );
-                let job_relay_stream = libp2p_stream::Behaviour::new();
+            // CBOR-coded request/response for the LUCID M5 job relay.
+            // The default per-request timeout is generous enough for a
+            // batch-shaped inference response (we set a wall-clock cap
+            // on the requesting side anyway). SEC-06: cap request and
+            // response sizes so an oversized frame is rejected at the
+            // codec (`io.take(max)`) before it is ever buffered/parsed.
+            let relay_codec = cbor::codec::Codec::<JobRelayRequest, JobRelayResponse>::default()
+                .set_request_size_maximum(RELAY_MAX_REQUEST_BYTES as u64)
+                .set_response_size_maximum(RELAY_MAX_RESPONSE_BYTES as u64);
+            let job_relay = cbor::Behaviour::<JobRelayRequest, JobRelayResponse>::with_codec(
+                relay_codec,
+                [(
+                    StreamProtocol::new(JOB_RELAY_PROTOCOL),
+                    ProtocolSupport::Full,
+                )],
+                request_response::Config::default()
+                    .with_request_timeout(Duration::from_secs(5 * 60)),
+            );
+            let job_relay_stream = libp2p_stream::Behaviour::new();
 
-                let relay_client = reachability.relay_client.then_some(relay_client).into();
-                let relay_server = reachability
-                    .relay_server
-                    .as_ref()
-                    .map(|limits| relay::Behaviour::new(local_peer_id, limits.to_libp2p_config()))
-                    .into();
-                let dcutr = (reachability.dcutr && !reachability.outbound_only)
-                    .then(|| dcutr::Behaviour::new(local_peer_id))
-                    .into();
-                let identify = reachability
-                    .identify
-                    .then(|| {
-                        identify::Behaviour::new(
-                            identify::Config::new_with_signed_peer_record(
-                                IDENTIFY_PROTOCOL.to_string(),
-                                key,
-                            )
-                            .with_agent_version(format!("phase-net/{}", env!("CARGO_PKG_VERSION")))
-                            .with_push_listen_addr_updates(true),
+            let tor_active = reachability.tor_socks5.is_some();
+            let relay_client = reachability.relay_client.then_some(relay_client).into();
+            let relay_server = reachability
+                .relay_server
+                .as_ref()
+                .map(|limits| relay::Behaviour::new(local_peer_id, limits.to_libp2p_config()))
+                .into();
+            let dcutr = (reachability.dcutr && !reachability.outbound_only && !tor_active)
+                .then(|| dcutr::Behaviour::new(local_peer_id))
+                .into();
+            let identify = reachability
+                .identify
+                .then(|| {
+                    identify::Behaviour::new(
+                        identify::Config::new_with_signed_peer_record(
+                            IDENTIFY_PROTOCOL.to_string(),
+                            key,
                         )
-                    })
-                    .into();
-                let autonat_client = (reachability.autonat_client && !reachability.outbound_only)
+                        .with_agent_version(format!("phase-net/{}", env!("CARGO_PKG_VERSION")))
+                        .with_push_listen_addr_updates(!tor_active),
+                    )
+                })
+                .into();
+            let autonat_client =
+                (reachability.autonat_client && !reachability.outbound_only && !tor_active)
                     .then(autonat::v2::client::Behaviour::default)
                     .into();
-                let autonat_server = reachability
-                    .autonat_server
-                    .then(autonat::v2::server::Behaviour::default)
-                    .into();
-                let rendezvous_client = reachability
-                    .rendezvous_client
-                    .then(|| rendezvous::client::Behaviour::new(key.clone()))
-                    .into();
-                let rendezvous_server = reachability
-                    .rendezvous_server
-                    .as_ref()
-                    .map(|limits| rendezvous::server::Behaviour::new(limits.to_libp2p_config()))
-                    .into();
+            let autonat_server = reachability
+                .autonat_server
+                .then(autonat::v2::server::Behaviour::default)
+                .into();
+            let rendezvous_client = reachability
+                .rendezvous_client
+                .then(|| rendezvous::client::Behaviour::new(key.clone()))
+                .into();
+            let rendezvous_server = reachability
+                .rendezvous_server
+                .as_ref()
+                .map(|limits| rendezvous::server::Behaviour::new(limits.to_libp2p_config()))
+                .into();
 
-                Ok(CombinedBehaviour {
-                    connection_limits: connection_limits::Behaviour::new(
-                        connection_limits::ConnectionLimits::default()
-                            .with_max_pending_incoming(Some(32))
-                            .with_max_pending_outgoing(Some(32))
-                            .with_max_established_incoming(Some(128))
-                            .with_max_established_outgoing(Some(128))
-                            .with_max_established_per_peer(Some(4))
-                            .with_max_established(Some(256)),
-                    ),
-                    kademlia: kad_behaviour,
-                    mdns: mdns_behaviour.into(),
-                    relay_client,
-                    relay_server,
-                    dcutr,
-                    identify,
-                    ping: ping::Behaviour::new(
-                        ping::Config::new()
-                            .with_interval(Duration::from_secs(15))
-                            .with_timeout(Duration::from_secs(15)),
-                    ),
-                    autonat_client,
-                    autonat_server,
-                    rendezvous_client,
-                    rendezvous_server,
-                    job_offer,
-                    job_relay,
-                    job_relay_stream,
-                })
-            })?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
-            .build();
+            Ok(CombinedBehaviour {
+                connection_limits: connection_limits::Behaviour::new(
+                    connection_limits::ConnectionLimits::default()
+                        .with_max_pending_incoming(Some(32))
+                        .with_max_pending_outgoing(Some(32))
+                        .with_max_established_incoming(Some(128))
+                        .with_max_established_outgoing(Some(128))
+                        .with_max_established_per_peer(Some(4))
+                        .with_max_established(Some(256)),
+                ),
+                kademlia: kad_behaviour,
+                mdns: mdns_behaviour.into(),
+                relay_client,
+                relay_server,
+                dcutr,
+                identify,
+                ping: ping::Behaviour::new(
+                    ping::Config::new()
+                        .with_interval(Duration::from_secs(15))
+                        .with_timeout(Duration::from_secs(15)),
+                ),
+                autonat_client,
+                autonat_server,
+                rendezvous_client,
+                rendezvous_server,
+                job_offer,
+                job_relay,
+                job_relay_stream,
+            })
+        };
+
+        // Build swarm with tokio executor. When `tor_socks5` is configured,
+        // direct TCP and QUIC transports are NOT registered at all — every
+        // dial physically goes through the configured local SOCKS5 proxy or
+        // fails closed.
+        let mut swarm = if let Some(tor_cfg) = reachability.tor_socks5.clone() {
+            use libp2p::core::Transport as _;
+            let noise = libp2p::noise::Config::new(&keypair)?;
+            SwarmBuilder::with_existing_identity(keypair)
+                .with_tokio()
+                .with_other_transport(|key| {
+                    let base = Socks5TorTransport::new(tor_cfg, key.public().to_peer_id());
+                    base.upgrade(libp2p::core::upgrade::Version::V1Lazy)
+                        .authenticate(noise)
+                        .multiplex(libp2p::yamux::Config::default())
+                })?
+                .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
+                .with_behaviour(build_behaviour)?
+                .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+                .build()
+        } else {
+            SwarmBuilder::with_existing_identity(keypair)
+                .with_tokio()
+                .with_tcp(
+                    libp2p::tcp::Config::default(),
+                    libp2p::noise::Config::new,
+                    libp2p::yamux::Config::default,
+                )?
+                .with_quic()
+                .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
+                .with_behaviour(build_behaviour)?
+                .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+                .build()
+        };
 
         // Register the v2 stream protocol exactly once on the same swarm.
         // The handler itself is replaceable at runtime through the shared
@@ -1539,6 +1593,18 @@ impl Discovery {
                     };
                     match peer_id_opt {
                         Some(peer_id) => {
+                            if let Some(tor) = &reachability.tor_socks5 {
+                                if !is_allowed_tor_multiaddr(
+                                    &addr,
+                                    tor.allow_private_targets_for_tests,
+                                ) {
+                                    warn!(
+                                        "Skipping non-Tor-safe bootstrap multiaddr in Tor mode: {}",
+                                        addr
+                                    );
+                                    continue;
+                                }
+                            }
                             if is_kademlia_routable_addr(&addr, true) {
                                 if !is_kademlia_routable_addr(&addr, false) {
                                     local_addresses.bootstrap.insert((peer_id, addr.clone()));
@@ -3756,7 +3822,9 @@ impl Driver {
     }
 
     fn add_kademlia_address(&mut self, peer: PeerId, address: &Multiaddr) {
-        if is_kademlia_routable_addr(address, self.allow_local_kademlia_addresses()) {
+        if self.permits_peer_address(address)
+            && is_kademlia_routable_addr(address, self.allow_local_kademlia_addresses())
+        {
             self.swarm
                 .behaviour_mut()
                 .kademlia
@@ -4007,7 +4075,11 @@ impl Driver {
             #[cfg(test)]
             Command::InspectDriver(inspect) => inspect(self),
             Command::AddExternalAddress { address, reply } => {
-                let result = if is_observable_address(&address) {
+                let result = if self.reachability.tor_socks5.is_some() {
+                    Err(anyhow!(
+                        "tor_socks5 peers cannot advertise external addresses"
+                    ))
+                } else if is_observable_address(&address) {
                     self.swarm.add_external_address(address);
                     Ok(())
                 } else {
@@ -4090,6 +4162,13 @@ impl Driver {
                 let res = (|| -> Result<()> {
                     let multiaddr: Multiaddr =
                         addr.parse().context("Failed to parse peer address")?;
+                    if self.reachability.tor_socks5.is_some()
+                        && !self.permits_peer_address(&multiaddr)
+                    {
+                        return Err(anyhow!(
+                            "peer address is blocked in Tor SOCKS5 mode (private/LAN/QUIC not permitted): {multiaddr}"
+                        ));
+                    }
                     self.swarm.dial(multiaddr.clone())?;
                     info!("Dialing peer at: {}", multiaddr);
                     Ok(())
@@ -4424,7 +4503,7 @@ impl Driver {
                 }
             }
             SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
-                if is_observable_address(&address) {
+                if self.permits_peer_address(&address) {
                     self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
                 }
@@ -4487,7 +4566,7 @@ impl Driver {
             identify::Event::Received { peer_id, info, .. } => {
                 self.track_observed_address(info.observed_addr);
                 for address in info.listen_addrs {
-                    if !is_observable_address(&address) {
+                    if !self.permits_peer_address(&address) {
                         continue;
                     }
                     self.add_kademlia_address(peer_id, &address);
@@ -4570,7 +4649,7 @@ impl Driver {
                             .record
                             .addresses()
                             .iter()
-                            .filter(|address| is_observable_address(address))
+                            .filter(|address| self.permits_peer_address(address))
                             .cloned()
                             .collect();
                         for address in &addresses {
@@ -4616,8 +4695,18 @@ impl Driver {
         }
     }
 
+    fn permits_peer_address(&self, address: &Multiaddr) -> bool {
+        if !is_observable_address(address) {
+            return false;
+        }
+        if let Some(tor) = &self.reachability.tor_socks5 {
+            return is_allowed_tor_multiaddr(address, tor.allow_private_targets_for_tests);
+        }
+        true
+    }
+
     fn track_observed_address(&mut self, address: Multiaddr) {
-        if !is_observable_address(&address) || self.observed_addresses.contains(&address) {
+        if !self.permits_peer_address(&address) || self.observed_addresses.contains(&address) {
             return;
         }
         if self.observed_addresses.len() == MAX_TRACKED_REACHABILITY_ADDRESSES {
@@ -4652,6 +4741,7 @@ impl Driver {
         ReachabilitySnapshot {
             role: self.reachability.role,
             outbound_only: self.reachability.outbound_only,
+            tor_socks5_active: self.reachability.tor_socks5.is_some(),
             active_path,
             nat: self.nat_reachability,
             listen_addresses,
@@ -5106,6 +5196,13 @@ fn is_observable_address(address: &Multiaddr) -> bool {
                 }
                 has_host = true;
             }
+            Protocol::Onion3(onion) => {
+                if onion.port() == 0 {
+                    return false;
+                }
+                has_host = true;
+                has_tcp = true;
+            }
             Protocol::Tcp(port) => {
                 if port == 0 {
                     return false;
@@ -5214,6 +5311,7 @@ fn is_kademlia_routable_addr(address: &Multiaddr, allow_local_addrs: bool) -> bo
                 }
             }
         }
+        Some(Protocol::Onion3(onion)) => onion.port() != 0,
         _ => false,
     }
 }

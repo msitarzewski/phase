@@ -1,125 +1,106 @@
-# TailsOS and Tor: direct LUCID relay connections
+# TailsOS and Tor: fail-closed native `--tor-socks5` and v3 `.onion` relays
 
-This guide is for a LUCID **consumer** that must use outbound TCP through Tor,
-including systems where a browser cannot reach the local LUCID API. It uses an
-explicit relay address and PeerID instead of DNS TXT bootstrap.
+This guide covers running LUCID as a **Join-Only consumer** over Tor on **TailsOS**, **Linux**, or **macOS**, and optionally exposing a dedicated LUCID Cloud Relay and static website as **v3 `.onion` hidden services**.
 
-> **Important transport boundary:** `lucidd` does **not** yet implement a built-in
-> SOCKS5/Tor transport. The command below relies on **TailsOS's host firewall**
-> transparently proxying the logged-in `amnesia` user's outgoing Internet TCP
-> traffic through Tor (while dropping UDP/QUIC).
-> - Running this exact command on **macOS or ordinary Linux** connects **directly**
->   without Tor and exposes your real IP address (and under `torsocks`, learned
->   QUIC/UDP peer addresses can bypass Tor).
-> - On TailsOS, traffic to **local-network private addresses** (such as RFC 1918
->   LAN ranges) is not forced through Tor by Tails' transparent proxy, and `lucidd`
->   currently records peer-reported addresses—so if a serving GPU sits on the same
->   local network, `lucidd` may dial it directly over LAN outside Tor.
-> - Tails' transparent TCP proxy also shares one Tor circuit per destination
->   `(IP, port)`; distinct per-identity circuits require explicit SOCKS5
->   `IsolateSOCKSAuth` support (tracked in our post-v0.2 `--tor-socks5` plan).
+## Fail-closed transport guarantees
 
-## What this protects
+When `--tor-socks5 <HOST:PORT>` (or `LUCID_TOR_SOCKS5=<HOST:PORT>`) is set, LUCID enforces a **hard, fail-closed Tor transport boundary** inside `phase-net`, `lucidd`, and `lucid-desktop`:
 
-When Tor carries the consumer's outbound connection, the relay and reachable
-serving devices do not see the consumer's ordinary network location. TailsOS
-remains amnesic: an ordinary reboot does not retain the consumer's LUCID
-identity, chat history, or downloaded state unless an operator deliberately
-persists it.
+- **Zero clearnet socket fallback:** Direct TCP and QUIC/UDP transports are **not registered on the libp2p swarm at all**. Every peer connection physically traverses the configured loopback SOCKS5 proxy (`127.0.0.1:9050` for system Tor / TailsOS, `127.0.0.1:9150` for Tor Browser) or fails closed.
+- **Native v3 `.onion` support (`/onion3/<56-char>:<port>`):** `/onion3/...` and `/dns*` multiaddrs are forwarded verbatim via SOCKS5 `ATYP = 0x03` (domain name), preventing local DNS leaks and eliminating Tor exit nodes when dialing an onion relay.
+- **Per-destination circuit isolation (`IsolateSOCKSAuth`):** Each `(identity, target)` sends distinct RFC 1929 SOCKS5 credentials so Tor assigns isolated circuits instead of multiplexing unrelated peers onto one circuit.
+- **Zero LAN / RFC 1918 bypass:** Private IPv4/IPv6, loopback, link-local, CGNAT, multicast, `.local`/`.localhost`, and QUIC/UDP peer addresses are rejected both at peer-address ingestion (Identify / Rendezvous / Kademlia) and inside `dial()`. This closes the TailsOS LAN firewall exemption.
+- **Join-Only & clearnet kill-switch:** mDNS, AutoNAT, DCUtR, direct listeners, clearnet DNS TXT bootstrap (`bootstrap.phasebased.net`), local worker/cluster/content serving, runtime binary downloads (`/api/lucid/runtime/setup`), `lucidd update`, and desktop GitHub update checks are all disabled.
 
-This is **not prompt confidentiality from the serving GPU**. The serving peer
-must receive and process the prompt, and the local operator of that GPU can
-observe process memory, model inputs, outputs, or logs. Tor also does not hide
-content from the selected serving device, prove correct model execution, or
-protect a consumer who deliberately discloses identifying information in a
-prompt. Use an operator-approved, trusted serving circle for sensitive work.
+## What this protects (and what it does not)
 
-## Consumer workflow
+When Tor carries the consumer's outbound connection, neither the relay nor reachable serving devices see the consumer's ordinary IP address or network location. On TailsOS, an ordinary reboot discards all unpersisted state.
 
-Use the relay's literal public IPv4 address, TCP port, and pinned PeerID:
+This is **not prompt confidentiality from the serving GPU**. The serving peer must receive and process the prompt, and the operator of that GPU can observe process memory, inputs, outputs, or logs. Tor also does not hide content from the selected serving device or protect a user who includes identifying information in a prompt. Use an explicitly enrolled, trusted serving circle for sensitive work.
+
+## Consumer workflow (CLI)
+
+Connect to a Tor v3 `.onion` relay (exit-node-free, recommended) or a literal public IPv4 TCP relay over Tor:
 
 ```bash
 lucidd \
-  --mode consume-only \
-  --outbound-only \
-  --no-default-bootstrap \
-  --bootstrap-peer /ip4/<RELAY_IP>/tcp/<PORT>/p2p/<RELAY_PEER_ID> \
-  --relay-peer /ip4/<RELAY_IP>/tcp/<PORT>/p2p/<RELAY_PEER_ID>
+  --tor-socks5 127.0.0.1:9050 \
+  --bootstrap-peer /onion3/<56-CHAR-ONION-ID>:4001/p2p/<RELAY_PEER_ID> \
+  --relay-peer /onion3/<56-CHAR-ONION-ID>:4001/p2p/<RELAY_PEER_ID>
 ```
 
-`--mode consume-only` disables a local worker. `--outbound-only` disables direct
-inbound listeners, local multicast discovery, and hole punching. The identical
-explicit `--bootstrap-peer` and `--relay-peer` values pin both startup bootstrap
-and circuit relay to the operator-approved relay identity.
-
-Do not add a `--bootstrap-dns` option in this workflow. `--no-default-bootstrap`
-prevents the built-in TXT bootstrap. TXT resolution needs DNS, and Tor's
-support for network-name resolution is commonly limited to A/AAAA records rather
-than TXT queries. A literal `/ip4/...` multiaddr also avoids the additional
-name-resolution trust decision.
-
-Use only the TCP multiaddr above. Do not substitute `/quic-v1`, and do not rely
-on UDP, mDNS, or LAN multicast: those paths are not the explicit outbound-only
-Tor path and can fail or escape the intended transport boundary.
-
-## Relay port 443
-
-An operator of a dedicated Linux relay host can opt in to TCP 443:
+Or using a public IPv4 TCP relay (goes through a Tor exit node):
 
 ```bash
-sudo ./scripts/setup-cloud-relay.sh \
-  --ip 203.0.113.10 \
-  --port 443
+lucidd \
+  --tor-socks5 127.0.0.1:9050 \
+  --bootstrap-peer /ip4/<RELAY_IP>/tcp/443/p2p/<RELAY_PEER_ID> \
+  --relay-peer /ip4/<RELAY_IP>/tcp/443/p2p/<RELAY_PEER_ID>
 ```
 
-This example uses an RFC 5737 documentation address; replace it with the
-operator's actual public IPv4 address at deployment time. Port 443 is useful
-for Tor exits and restrictive firewalls that allow only familiar outbound
-ports. Do not use it on a host where another service already owns 443.
+Notes:
+- `--tor-socks5` accepts **only** a loopback proxy address (`127.0.0.1` or `[::1]`).
+- `--tor-socks5` automatically forces `--mode consume-only`, `--outbound-only`, and `--no-default-bootstrap`.
+- Passing `--mode worker`, `--mode infrastructure`, `--worker`, `--listen-address`, `--external-address`, `--bootstrap-dns`, `--dns-fallback`, `--serve-model-content`, or any LAN/loopback/QUIC multiaddr causes `lucidd` to exit immediately before opening any socket.
 
-Root is used only during installation. The resulting system service still runs
-as `User=lucid`; systemd grants only `CAP_NET_BIND_SERVICE` for the low-port bind.
-The default remains unprivileged TCP 4001, and `--port 443` is rejected in
-rootless setup mode.
+## Consumer workflow (LUCID Desktop on TailsOS / Linux / macOS)
 
-## Authorization and routing
+Launch the desktop app in fail-closed Tor Join-Only mode via environment variables:
 
-The direct relay connection does **not** authorize every advertising peer. LUCID
-consumer routing is default-deny: model requests route only to explicitly
-enrolled or pinned operator-approved circle devices. Keep enrollment limited to
-the devices the consumer is meant to trust, and verify each relay/serving PeerID
-out of band before adding it.
+```bash
+LUCID_TOR_SOCKS5=127.0.0.1:9050 \
+LUCID_RELAY_PEERS='["/onion3/<56-CHAR-ONION-ID>:4001/p2p/<RELAY_PEER_ID>"]' \
+lucid-desktop
+```
 
-The built-in desktop chat records message history only in memory. It does not
-use local storage or write chat history to disk. Closing the chat application or
-rebooting a TailsOS session discards that in-memory history. Separately, lucidd
-may maintain operational configuration, identity, logs, or downloaded model
-state; the TailsOS persistence choice for those files determines what survives.
+In this mode:
+- The menubar popover, main window header, and onboarding sheet display a purple **`Tor SOCKS5 · Protected`** indicator.
+- Onboarding opens directly in **Private Join-Only Mode** (zero local GPU/disk hosting prompts, even on high-memory machines).
+- Automatic GitHub update checks and one-click runtime downloads are hard-disabled in both the Rust backend and UI.
+- Built-in desktop chat keeps conversation history strictly in RAM (never written to `localStorage` or disk).
 
-## Ephemeral identity versus repeatable identity
+## Running an exit-node-free v3 `.onion` Cloud Relay
 
-Choose deliberately between these operational modes:
+Operators of a dedicated Linux relay host can expose both the standard public TCP relay and an exit-node-free Tor v3 `.onion` endpoint in one command:
 
-- **Ephemeral each boot:** keep lucidd's state on the amnesic volume and do not
-  persist its identity/configuration. This reduces cross-boot linkability, but
-  the consumer gets a fresh PeerID and must repeat enrollment and setup.
-- **Tails Dotfiles persistence:** persist only the required lucidd state through
-  Tails Dotfiles. The same identity is convenient and remains recognizable to
-  enrolled peers across boots, but it creates durable cross-boot linkability
-  and leaves persisted state on the configured removable volume.
+```bash
+sudo apt update && sudo apt install -y tor
+sudo ./scripts/setup-cloud-relay.sh \
+  --ip 203.0.113.10 \
+  --enable-onion
+```
 
-Do not store relay secrets, invitation credentials, or prompt transcripts in
-Dotfiles. Re-enroll intentionally after a fresh identity, and remove persisted
-state when the linkability tradeoff is no longer acceptable.
+This example uses an RFC 5737 documentation IPv4 address; replace it with the host's static public IPv4. The script installs a drop-in `/etc/tor/torrc.d/lucidd-relay.conf` forwarding port `4001` (or `443` with `--port 443`) to `127.0.0.1:<PORT>` and prints the ready-to-share `/onion3/<56-CHAR-ONION-ID>:<PORT>/p2p/<RELAY_PEER_ID>` multiaddr.
 
-## Troubleshooting checklist
+Root is used only during setup. `lucidd` runs unprivileged under `User=lucid` with systemd sandboxing (`NoNewPrivileges`, `ProtectSystem=strict`, `MemoryDenyWriteExecute`).
 
-1. Confirm the relay's PeerID and the chosen TCP port through an operator-owned
-   channel; never infer or guess a PeerID.
-2. Confirm `<PORT>` in both multiaddrs matches the relay listener.
-3. Keep the consumer command on `--outbound-only` and retain
-   `--no-default-bootstrap`.
-4. Confirm no `/dns4/...`, TXT lookup, `/quic-v1`, mDNS, or UDP dependency was
-   substituted into the pinned multiaddrs.
-5. Treat relay reachability, enrollment, and serving-GPU authorization as three
-   separate checks. A reachable relay does not make an arbitrary peer trusted.
+## First-class `.onion` website (`phasebased.net` + `Onion-Location`)
+
+The static site in [`site/`](../site/) contains zero third-party fonts, trackers, or external scripts, so it serves cleanly over Tor Browser at Safest security level without CDN intermediaries:
+
+1. Expose the local static web server as a Tor v3 hidden service (`/etc/tor/torrc.d/phasebased-site.conf`):
+
+   ```text
+   HiddenServiceDir /var/lib/tor/phasebased-site/
+   HiddenServiceVersion 3
+   HiddenServicePort 80 127.0.0.1:8080
+   ```
+
+2. Add the standard `Onion-Location` header on the clearnet HTTPS virtual host (e.g., in Caddy) so Tor Browser displays the purple **`.onion available`** button automatically:
+
+   ```caddyfile
+   header Onion-Location "http://<56-CHAR-SITE-ONION-ID>.onion{uri}"
+   ```
+
+## Authorization and identity tradeoffs
+
+- **Default-deny routing:** Connecting to a relay does **not** authorize arbitrary peers. Requests route only to explicitly enrolled or pinned circle devices. Verify every relay and serving PeerID out of band.
+- **Ephemeral identity (default on TailsOS):** Keep `lucidd`'s state on the amnesic volume for minimal cross-boot linkability. Each boot generates a fresh PeerID that must re-enroll with your trusted circle.
+- **Repeatable identity (Tails Dotfiles):** Persisting `identity.key` and enrollment grants keeps your PeerID stable across boots, at the cost of durable cross-boot linkability on the removable volume. Never store prompt transcripts or invitation secrets in persistent storage.
+
+## Verification checklist
+
+1. Confirm `GET /api/lucid/status` reports `"tor_socks5_active": true` and `"tor_socks5_proxy": "127.0.0.1:9050"`.
+2. Verify Tor is listening on the configured loopback port (`ss -tlnp | grep 9050` or `127.0.0.1:9150` for Tor Browser).
+3. Confirm both `--bootstrap-peer` and `--relay-peer` use the operator-verified `/onion3/.../p2p/<PEER_ID>` (or public TCP `/ip4/.../tcp/<PORT>/p2p/<PEER_ID>`).
+4. Remember that relay reachability, circle enrollment, and serving-GPU authorization are three independent checks.

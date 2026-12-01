@@ -2549,3 +2549,210 @@ fn capacity_offer_frames_validate_schema_and_bounds() {
     );
     assert!(CapacityOfferResponseFrame::refused("").validate().is_ok());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tor_socks5_swarm_connects_over_onion3_through_proxy_and_fails_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let _loopback_test = acquire_loopback_test_gate().await;
+
+    // 1. Spin up a real phase-net server listening on loopback TCP.
+    let server = Discovery::new(DiscoveryConfig::default()).expect("server discovery");
+    server.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    let (handler, seen_requests) =
+        recording_capacity_offer_handler(|payload| CapacityOfferReply::Offer(payload.to_vec()));
+    server.set_capacity_offer_handler(Some(handler)).unwrap();
+    let server_peer = *server.local_peer_id();
+    let server_addr = loopback_dial_addr(&server).await;
+    let server_port = server_addr
+        .iter()
+        .find_map(|p| match p {
+            Protocol::Tcp(port) => Some(port),
+            _ => None,
+        })
+        .expect("server TCP port");
+
+    // 2. Spin up an in-process forwarding SOCKS5 proxy supporting RFC 1928 +
+    // RFC 1929 (IsolateSOCKSAuth) that maps `.onion` CONNECT targets to the
+    // local server TCP port, recording every target & credential seen.
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    type ObservedSocksTarget = (String, u16, String, String);
+    let proxy_connections = Arc::new(AtomicUsize::new(0));
+    let observed_targets: Arc<Mutex<Vec<ObservedSocksTarget>>> = Arc::new(Mutex::new(Vec::new()));
+    let proxy_conns_bg = Arc::clone(&proxy_connections);
+    let observed_bg = Arc::clone(&observed_targets);
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy_listener.accept().await {
+            let proxy_conns_bg = Arc::clone(&proxy_conns_bg);
+            let observed_bg = Arc::clone(&observed_bg);
+            tokio::spawn(async move {
+                proxy_conns_bg.fetch_add(1, Ordering::SeqCst);
+                let mut hdr = [0u8; 2];
+                if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if client.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                // Require RFC 1929 Username/Password (IsolateSOCKSAuth).
+                if !methods.contains(&0x02) {
+                    let _ = client.write_all(&[0x05, 0xff]).await;
+                    return;
+                }
+                if client.write_all(&[0x05, 0x02]).await.is_err() {
+                    return;
+                }
+                let mut auth_hdr = [0u8; 2];
+                if client.read_exact(&mut auth_hdr).await.is_err() || auth_hdr[0] != 0x01 {
+                    return;
+                }
+                let mut user = vec![0u8; auth_hdr[1] as usize];
+                if client.read_exact(&mut user).await.is_err() {
+                    return;
+                }
+                let mut plen = [0u8; 1];
+                if client.read_exact(&mut plen).await.is_err() {
+                    return;
+                }
+                let mut pass = vec![0u8; plen[0] as usize];
+                if client.read_exact(&mut pass).await.is_err() {
+                    return;
+                }
+                if client.write_all(&[0x01, 0x00]).await.is_err() {
+                    return;
+                }
+
+                // Read CONNECT request (ATYP = 0x03 domain for `.onion`).
+                let mut req = [0u8; 4];
+                if client.read_exact(&mut req).await.is_err()
+                    || req[0] != 0x05
+                    || req[1] != 0x01
+                    || req[3] != 0x03
+                {
+                    let _ = client
+                        .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                }
+                let mut dlen = [0u8; 1];
+                if client.read_exact(&mut dlen).await.is_err() {
+                    return;
+                }
+                let mut domain = vec![0u8; dlen[0] as usize];
+                if client.read_exact(&mut domain).await.is_err() {
+                    return;
+                }
+                let mut port_bytes = [0u8; 2];
+                if client.read_exact(&mut port_bytes).await.is_err() {
+                    return;
+                }
+                let port = u16::from_be_bytes(port_bytes);
+                let host = String::from_utf8_lossy(&domain).to_string();
+                observed_bg.lock().unwrap().push((
+                    host.clone(),
+                    port,
+                    String::from_utf8_lossy(&user).to_string(),
+                    String::from_utf8_lossy(&pass).to_string(),
+                ));
+
+                if !host.ends_with(".onion") {
+                    let _ = client
+                        .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                }
+                let Ok(mut upstream) =
+                    tokio::net::TcpStream::connect(("127.0.0.1", server_port)).await
+                else {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                };
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    // 3. Spin up a production fail-closed Tor SOCKS5 Discovery client
+    //    (zero private-target test exemptions!).
+    let tor_reachability = ReachabilityConfig {
+        outbound_only: true,
+        tor_socks5: Some(TorSocks5Config::new(proxy_addr)),
+        ..ReachabilityConfig::default()
+    };
+    let client = Discovery::new_with_reachability(DiscoveryConfig::default(), tor_reachability)
+        .expect("tor socks5 discovery");
+
+    let snap = client.reachability_snapshot().await.unwrap();
+    assert!(snap.tor_socks5_active);
+    assert!(snap.outbound_only);
+
+    // Fail-closed assertions: no listen, no external addr, no LAN/loopback, no QUIC.
+    assert!(client.listen("/ip4/127.0.0.1/tcp/0").await.is_err());
+    assert!(client
+        .add_external_address("/ip4/198.51.100.1/tcp/4001".parse().unwrap())
+        .await
+        .is_err());
+    assert!(client
+        .dial_peer(&format!(
+            "/ip4/127.0.0.1/tcp/{server_port}/p2p/{server_peer}"
+        ))
+        .await
+        .is_err());
+    assert!(client
+        .dial_peer("/ip4/192.168.1.50/tcp/4001")
+        .await
+        .is_err());
+    assert!(client
+        .dial_peer("/ip4/1.1.1.1/udp/4001/quic-v1")
+        .await
+        .is_err());
+    assert_eq!(
+        proxy_connections.load(Ordering::SeqCst),
+        0,
+        "blocked targets must fail before opening a SOCKS5 connection"
+    );
+
+    // 4. Dial the server via a real v3 `/onion3/<56-char>:<port>/p2p/<peer>`
+    //    multiaddr and run a full Noise+Yamux Phase protocol RPC round-trip!
+    let onion_id = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd";
+    let onion_addr = format!("/onion3/{onion_id}:{server_port}/p2p/{server_peer}");
+    client.dial_peer(&onion_addr).await.unwrap();
+    wait_for_peer_path(&client, server_peer, &[ReachabilityPath::Direct]).await;
+
+    let reply = client
+        .request_capacity_offer(server_peer, b"tor-onion-hello".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        CapacityOfferReply::Offer(b"tor-onion-hello".to_vec())
+    );
+    assert_eq!(seen_requests.lock().unwrap().len(), 1);
+    assert!(proxy_connections.load(Ordering::SeqCst) >= 1);
+
+    let targets = observed_targets.lock().unwrap().clone();
+    assert!(
+        targets.iter().any(|(host, port, user, pass)| {
+            host == &format!("{onion_id}.onion")
+                && *port == server_port
+                && user.starts_with("phase-")
+                && !pass.is_empty()
+        }),
+        "expected SOCKS5 proxy to observe .onion domain + IsolateSOCKSAuth, got {targets:?}"
+    );
+
+    proxy_task.abort();
+}

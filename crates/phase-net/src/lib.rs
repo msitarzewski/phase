@@ -17,16 +17,18 @@ pub mod peer;
 pub mod protocol;
 
 pub use discovery::{
-    BlobStream, BlobStreamHandler, CapacityOfferHandler, CapacityOfferReply, Discovery,
-    DiscoveryConfig, JobRelayHandler, JobRelayLiveStream, JobRelayStreamHandler, NatReachability,
-    ReachabilityConfig, ReachabilityConnection, ReachabilityPath, ReachabilityRole,
-    ReachabilitySnapshot, RelayServerLimits, RendezvousPeer, RendezvousServerLimits,
-    ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint, ShardRpcRevocation,
-    ShardRpcSessionEnd, ShardRpcSessionReport, ShardRpcTrafficCounters, ShardRpcTunnel,
-    ShardStageHandler, CAPACITY_OFFER_MIN_INTERVAL, CAPACITY_OFFER_RATE_LIMITED_REASON,
-    MAX_INBOUND_SHARD_RPC_SESSIONS, MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
-    MAX_OUTBOUND_CAPACITY_OFFERS, MAX_OUTBOUND_SHARD_RPC_SESSIONS,
-    MAX_PENDING_SHARD_RPC_HANDSHAKES, MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+    is_allowed_tor_multiaddr, parse_tor_dial_target, BlobStream, BlobStreamHandler,
+    CapacityOfferHandler, CapacityOfferReply, Discovery, DiscoveryConfig, JobRelayHandler,
+    JobRelayLiveStream, JobRelayStreamHandler, NatReachability, ReachabilityConfig,
+    ReachabilityConnection, ReachabilityPath, ReachabilityRole, ReachabilitySnapshot,
+    RelayServerLimits, RendezvousPeer, RendezvousServerLimits, ShardRpcAdmission, ShardRpcHandler,
+    ShardRpcLocalEndpoint, ShardRpcRevocation, ShardRpcSessionEnd, ShardRpcSessionReport,
+    ShardRpcTrafficCounters, ShardRpcTunnel, ShardStageHandler, Socks5Target, Socks5TorTransport,
+    TorAddressError, TorSocks5Config, CAPACITY_OFFER_MIN_INTERVAL,
+    CAPACITY_OFFER_RATE_LIMITED_REASON, MAX_INBOUND_SHARD_RPC_SESSIONS,
+    MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER, MAX_OUTBOUND_CAPACITY_OFFERS,
+    MAX_OUTBOUND_SHARD_RPC_SESSIONS, MAX_PENDING_SHARD_RPC_HANDSHAKES,
+    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
 };
 pub use peer::{BandwidthBucket, LatencyBucket, PeerCapabilities, PeerInfo};
 pub use protocol::{

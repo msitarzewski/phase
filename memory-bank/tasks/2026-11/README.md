@@ -2,6 +2,13 @@
 
 ## Tasks Completed
 
+### 2026-11-30: Fail-Closed Native `--tor-socks5`, v3 `.onion` Routing, & TailsOS Join-Only Mode
+- Built zero-`unsafe`, zero-external-crate `Socks5TorTransport` in `crates/phase-net/src/discovery/tor_socks5.rs` (RFC 1928 + RFC 1929 `IsolateSOCKSAuth`, `/onion3/<56-char>:<port>` Base32 `ATYP = 0x03`, private/LAN/QUIC rejection) and replaced direct TCP/QUIC transports on the `libp2p::Swarm` when configured.
+- Wired fail-closed `--tor-socks5` / `LUCID_TOR_SOCKS5` into `lucidd` (`ConsumeOnly` + `outbound_only`, clearnet DNS/updater/runtime-download kill-switches, `tor_socks5_active` status fields) and `apps/lucid-desktop` (purple `Tor SOCKS5 · Protected` badges, Private Join-Only onboarding, disabled clearnet update checks).
+- Added opt-in `--enable-onion` to `scripts/setup-cloud-relay.sh` and updated `docs/tails-and-tor-guide.md`.
+- Verification: `phase-net` 67/67, `lucidd` 531 lib + 27 bin, `lucid-desktop` 31/31 + `svelte-check` 0/0, `cargo clippy --all-targets -- -D warnings` clean.
+- See: [261130_tor-socks5-onion-tails.md](./261130_tor-socks5-onion-tails.md).
+
 ### 2026-11-26 → 2026-11-27: Physical 5-Node Fleet Qualification (`v0.2.0-rc8`), WAN MLX (`71.3 tok/s`), & Real Sliced 2-Mac LLM Inference (`21.3 tok/s`)
 - Deployed `v0.2.0-rc8` (`3eec1de`) + catalog resilience (`a1849f0`) + loopback RPC slicing (`b97f93e`) across all 5 physical fleet nodes (**Cloud Relay**, **Ubuntu Desktop**, **Ubuntu Laptop**, **Mac M1 Max**, **Mac M5 Max**) with **`120/120` (100%) verified Ed25519 receipts** across Runs #1–#12.
 - Verified `10.18 GB` P2P pull + `172 MiB` interrupt & exact-offset resume, uninvited DCUtR peer default-deny, 2012 Ivy Bridge baseline `x86-64` fix (`0 SIGILL`), `2,194×` startup catalog restore speedup (`20.19s → 9.2 ms`), `ring` SHA-256 (`7.8×` faster), `model_peers_cache` (`123×` WAN MLX TTFT speedup: `10,458 → 85 ms`), WAN DHT enrollment `QUERY_DEADLINE` fix (`5s → 15s`), `98.0 tok/s` simultaneous 2-Mac burst (Cellular+ProtonVPN M5 Max MLX `71.3 tok/s` + Home M1 Max Metal `28.8 tok/s`), and **first real sliced 2-Mac LLM inference** (`6.98 GB` `gemma-4-12B` across `135.6 GiB` pooled Metal 4: `5.7 → 16.4 → 21.3 tok/s` across Cellular+VPN → 10G+VPN → Direct LAN).

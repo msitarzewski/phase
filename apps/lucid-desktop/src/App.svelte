@@ -169,7 +169,9 @@
 
   onMount(async () => {
     await refresh();
-    void handleCheckForUpdate(true);
+    if (!overview?.status.tor_socks5_active) {
+      void handleCheckForUpdate(true);
+    }
     pollTimer = setInterval(() => {
       if (document.hidden) return;
       void refresh(true);
@@ -754,6 +756,11 @@
           Offline
         {/if}
       </span>
+      {#if overview?.status.tor_socks5_active}
+        <span class="pill tor-pill" title={`Fail-closed Tor SOCKS5 via ${overview.status.tor_socks5_proxy ?? "127.0.0.1:9050"}`}>
+          Tor SOCKS5 · Protected
+        </span>
+      {/if}
     </div>
 
     <div class="actions">
@@ -1627,7 +1634,9 @@
           <div>
             <div class="row-label">Software Updates (SHA-256 Verified)</div>
             <div class="row-help">
-              {#if updateCheck}
+              {#if overview.status.tor_socks5_active}
+                Disabled in Tor SOCKS5 mode to prevent clearnet GitHub requests
+              {:else if updateCheck}
                 Current {formatVersionLabel(updateCheck.current_version)} · Latest {updateCheck.latest_tag}
                 {#if updateCheck.prerelease} (prerelease){/if}
               {:else}
@@ -1635,28 +1644,30 @@
               {/if}
             </div>
           </div>
-          <div class="actions">
-            <button
-              class="ghost"
-              onclick={() => handleCheckForUpdate(false)}
-              disabled={checkingUpdate || installingUpdate}
-            >
-              {checkingUpdate ? "Checking…" : "Check Now"}
-            </button>
-            {#if updateCheck?.update_available && updateCheck.asset_name}
+          {#if !overview.status.tor_socks5_active}
+            <div class="actions">
               <button
-                class="primary"
-                onclick={handleInstallUpdate}
-                disabled={installingUpdate}
+                class="ghost"
+                onclick={() => handleCheckForUpdate(false)}
+                disabled={checkingUpdate || installingUpdate}
               >
-                {installingUpdate
-                  ? "Verifying…"
-                  : updateCheck.can_auto_install
-                    ? `Install ${updateCheck.latest_tag}`
-                    : `Download ${updateCheck.latest_tag}`}
+                {checkingUpdate ? "Checking…" : "Check Now"}
               </button>
-            {/if}
-          </div>
+              {#if updateCheck?.update_available && updateCheck.asset_name}
+                <button
+                  class="primary"
+                  onclick={handleInstallUpdate}
+                  disabled={installingUpdate}
+                >
+                  {installingUpdate
+                    ? "Verifying…"
+                    : updateCheck.can_auto_install
+                      ? `Install ${updateCheck.latest_tag}`
+                      : `Download ${updateCheck.latest_tag}`}
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
         {#if updateNotice}
           <div class="row-help mono">{updateNotice}</div>
@@ -1731,6 +1742,13 @@
     padding: 3px 9px;
     border-radius: 999px;
     background: var(--bg-subtle);
+  }
+
+  .tor-pill {
+    color: #e9d5ff;
+    background: rgba(147, 51, 234, 0.24);
+    border: 1px solid rgba(192, 132, 252, 0.42);
+    font-weight: 600;
   }
 
   .actions {

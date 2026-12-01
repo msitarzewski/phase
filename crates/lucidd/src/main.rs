@@ -41,8 +41,8 @@ use lucidd::{
 use phase_artifact_server::ArtifactStore;
 use phase_identity::{default_identity_path, NodeIdentity};
 use phase_net::{
-    Discovery, DiscoveryConfig, Multiaddr, PeerId, ReachabilityConfig, ReachabilityRole,
-    RelayServerLimits,
+    is_allowed_tor_multiaddr, Discovery, DiscoveryConfig, Multiaddr, PeerId, ReachabilityConfig,
+    ReachabilityRole, RelayServerLimits, TorSocks5Config,
 };
 use phase_protocol::DynWorker;
 
@@ -396,6 +396,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     outbound_only: bool,
 
+    /// Route all libp2p peer traffic strictly through a local Tor SOCKS5 proxy
+    /// (e.g. `127.0.0.1:9050` or `127.0.0.1:9150`). Fail-closed Join-Only mode:
+    /// removes direct TCP/QUIC transports, disables mDNS/AutoNAT/DCUtR, skips
+    /// clearnet DNS bootstrap, refuses local worker/cluster serving, and blocks
+    /// clearnet runtime downloads and self-updates.
+    #[arg(long = "tor-socks5", value_name = "HOST:PORT")]
+    tor_socks5: Option<String>,
+
     /// Multiaddrs of bootstrap peers to dial on startup. Repeatable.
     /// Format: `/ip4/x.x.x.x/tcp/<port>/p2p/<peer-id>` or
     /// `/dns4/host/tcp/<port>/p2p/<peer-id>`. Without bootstraps, a node
@@ -679,6 +687,79 @@ fn relay_reservation_target(raw: &str) -> Result<(PeerId, String), String> {
     Ok((peer_id, format!("{candidate}/p2p-circuit")))
 }
 
+/// Validate fail-closed `--tor-socks5` / `LUCID_TOR_SOCKS5` CLI invariants
+/// before any identity, DNS, libp2p, or HTTP resource is initialized.
+fn validate_tor_socks5_cli(
+    cli: &Cli,
+    env_tor_socks5: Option<&str>,
+) -> Result<Option<TorSocks5Config>, String> {
+    let raw = cli.tor_socks5.as_deref().or(env_tor_socks5);
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let proxy_addr: SocketAddr = trimmed.parse().map_err(|err| {
+        format!(
+            "--tor-socks5 must be a loopback HOST:PORT socket address (e.g. 127.0.0.1:9050), got {trimmed:?}: {err}"
+        )
+    })?;
+    let cfg = TorSocks5Config::new(proxy_addr);
+    cfg.validate().map_err(|err| err.to_string())?;
+
+    if matches!(cli.mode, NodeMode::Infrastructure | NodeMode::Worker) {
+        return Err(
+            "--tor-socks5 enforces Join-Only (consume-only) mode and cannot be combined with --mode worker or --mode infrastructure"
+                .to_string(),
+        );
+    }
+    if cli.worker.is_some() {
+        return Err(
+            "--tor-socks5 enforces Join-Only (consume-only) mode and cannot be combined with --worker"
+                .to_string(),
+        );
+    }
+    if cli.serve_model_content {
+        return Err("--tor-socks5 cannot be combined with --serve-model-content".to_string());
+    }
+    if !cli.listen_addresses.is_empty() {
+        return Err("--tor-socks5 cannot be combined with --listen-address".to_string());
+    }
+    if !cli.external_addresses.is_empty() {
+        return Err("--tor-socks5 cannot be combined with --external-address".to_string());
+    }
+    if !cli.bootstrap_dns.is_empty() || cli.dns_fallback {
+        return Err(
+            "--tor-socks5 prohibits clearnet DNS bootstrap (--bootstrap-dns / --dns-fallback); pass explicit --bootstrap-peer or --relay-peer multiaddrs (e.g. /onion3/...)"
+                .to_string(),
+        );
+    }
+    if cli.shard_rpc_bridge_port.is_some() || cli.shard_stage_bridge_port.is_some() {
+        return Err(
+            "--tor-socks5 cannot serve inbound shard bridges (--shard-rpc-bridge-port / --shard-stage-bridge-port)"
+                .to_string(),
+        );
+    }
+    for (flag, list) in [
+        ("--bootstrap-peer", &cli.bootstrap_peers),
+        ("--relay-peer", &cli.relay_peers),
+    ] {
+        for raw_addr in list {
+            let parsed: Multiaddr = raw_addr
+                .parse()
+                .map_err(|err| format!("invalid {flag} multiaddr {raw_addr:?}: {err}"))?;
+            if !is_allowed_tor_multiaddr(&parsed, false) {
+                return Err(format!(
+                    "{flag} {raw_addr:?} is blocked in --tor-socks5 mode (private/LAN/loopback/QUIC addresses are forbidden)"
+                ));
+            }
+        }
+    }
+    Ok(Some(cfg))
+}
+
 /// Child environment that binaries of a `llama.cpp` runtime directory need
 /// beyond the cleared default: a Linux CUDA build loads the CUDA 12 runtime
 /// libraries from the host's install, found next to `libggml-cuda.so`.
@@ -826,6 +907,7 @@ fn start_reachability_maintenance(
     discovery: Arc<Discovery>,
     relay_targets: Vec<(PeerId, String)>,
     register_worker: bool,
+    reserve_circuits: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let now = tokio::time::Instant::now();
@@ -854,57 +936,61 @@ fn start_reachability_maintenance(
 
             // Reconcile missing circuit-relay reservations (covers boot-time
             // offline starts and Wi-Fi <-> Cellular ListenerClosed drops).
+            // Tor Join-Only clients skip inbound circuit reservations and use
+            // relays purely outbound for rendezvous discovery and dialing.
             let now = tokio::time::Instant::now();
             let mut restored_any = false;
-            for (relay_peer, reservation_addr) in &relay_targets {
-                if has_active_relay_circuit(&listen_addrs, relay_peer) {
-                    reserve_failures.remove(relay_peer);
-                    continue;
-                }
-                let due = reserve_due.get(relay_peer).copied().unwrap_or(now);
-                if now < due {
-                    continue;
-                }
-                match tokio::time::timeout(
-                    REACHABILITY_OPERATION_TIMEOUT,
-                    discovery.listen(reservation_addr),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {
+            if reserve_circuits {
+                for (relay_peer, reservation_addr) in &relay_targets {
+                    if has_active_relay_circuit(&listen_addrs, relay_peer) {
                         reserve_failures.remove(relay_peer);
-                        reserve_due.insert(*relay_peer, now + RELAY_RECONCILE_INTERVAL);
-                        // Force immediate rendezvous re-registration with the fresh circuit.
-                        registration_due.insert(*relay_peer, now);
-                        restored_any = true;
-                        tracing::info!(relay = %relay_peer, "circuit-relay reservation restored");
+                        continue;
                     }
-                    Ok(Err(error)) => {
-                        let count = reserve_failures
-                            .entry(*relay_peer)
-                            .and_modify(|c| *c = c.saturating_add(1))
-                            .or_insert(1);
-                        let backoff = next_relay_backoff(*count, relay_peer);
-                        reserve_due.insert(*relay_peer, now + backoff);
-                        tracing::warn!(
-                            relay = %relay_peer,
-                            retry_in_secs = backoff.as_secs(),
-                            %error,
-                            "circuit-relay re-reservation failed"
-                        );
+                    let due = reserve_due.get(relay_peer).copied().unwrap_or(now);
+                    if now < due {
+                        continue;
                     }
-                    Err(_) => {
-                        let count = reserve_failures
-                            .entry(*relay_peer)
-                            .and_modify(|c| *c = c.saturating_add(1))
-                            .or_insert(1);
-                        let backoff = next_relay_backoff(*count, relay_peer);
-                        reserve_due.insert(*relay_peer, now + backoff);
-                        tracing::warn!(
-                            relay = %relay_peer,
-                            retry_in_secs = backoff.as_secs(),
-                            "circuit-relay re-reservation timed out"
-                        );
+                    match tokio::time::timeout(
+                        REACHABILITY_OPERATION_TIMEOUT,
+                        discovery.listen(reservation_addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            reserve_failures.remove(relay_peer);
+                            reserve_due.insert(*relay_peer, now + RELAY_RECONCILE_INTERVAL);
+                            // Force immediate rendezvous re-registration with the fresh circuit.
+                            registration_due.insert(*relay_peer, now);
+                            restored_any = true;
+                            tracing::info!(relay = %relay_peer, "circuit-relay reservation restored");
+                        }
+                        Ok(Err(error)) => {
+                            let count = reserve_failures
+                                .entry(*relay_peer)
+                                .and_modify(|c| *c = c.saturating_add(1))
+                                .or_insert(1);
+                            let backoff = next_relay_backoff(*count, relay_peer);
+                            reserve_due.insert(*relay_peer, now + backoff);
+                            tracing::warn!(
+                                relay = %relay_peer,
+                                retry_in_secs = backoff.as_secs(),
+                                %error,
+                                "circuit-relay re-reservation failed"
+                            );
+                        }
+                        Err(_) => {
+                            let count = reserve_failures
+                                .entry(*relay_peer)
+                                .and_modify(|c| *c = c.saturating_add(1))
+                                .or_insert(1);
+                            let backoff = next_relay_backoff(*count, relay_peer);
+                            reserve_due.insert(*relay_peer, now + backoff);
+                            tracing::warn!(
+                                relay = %relay_peer,
+                                retry_in_secs = backoff.as_secs(),
+                                "circuit-relay re-reservation timed out"
+                            );
+                        }
                     }
                 }
             }
@@ -915,11 +1001,13 @@ fn start_reachability_maintenance(
             }
 
             let mut has_relay_address = false;
-            for address in &listen_addrs {
-                if address.to_string().contains("/p2p-circuit") {
-                    has_relay_address = true;
-                    if let Err(error) = discovery.add_external_address(address.clone()).await {
-                        tracing::debug!(%error, "relay address is not yet externally advertisable");
+            if reserve_circuits {
+                for address in &listen_addrs {
+                    if address.to_string().contains("/p2p-circuit") {
+                        has_relay_address = true;
+                        if let Err(error) = discovery.add_external_address(address.clone()).await {
+                            tracing::debug!(%error, "relay address is not yet externally advertisable");
+                        }
                     }
                 }
             }
@@ -1130,7 +1218,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
 
+    let env_tor_socks5 = std::env::var("LUCID_TOR_SOCKS5").ok();
     if let Some(subcommand) = cli.command {
+        if matches!(subcommand, Command::Update { .. })
+            && cli
+                .tor_socks5
+                .as_deref()
+                .or(env_tor_socks5.as_deref())
+                .is_some_and(|raw| !raw.trim().is_empty())
+        {
+            return Err(
+                "lucidd update uses clearnet GitHub HTTPS and is disabled when --tor-socks5 / LUCID_TOR_SOCKS5 is active"
+                    .into(),
+            );
+        }
         return run_cli_subcommand(
             subcommand,
             cli.identity_path,
@@ -1138,6 +1239,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cli.node_config,
         )
         .await;
+    }
+
+    let tor_socks5_cfg = validate_tor_socks5_cli(&cli, env_tor_socks5.as_deref())?;
+    let tor_socks5_active = tor_socks5_cfg.is_some();
+    let effective_outbound_only = cli.outbound_only || tor_socks5_active;
+    if let Some(tor) = &tor_socks5_cfg {
+        tracing::info!(
+            proxy = %tor.proxy_addr,
+            "fail-closed Tor SOCKS5 Join-Only mode active (direct TCP/QUIC, mDNS, clearnet DNS, local worker, and clearnet downloads disabled)"
+        );
     }
 
     let node_config_store =
@@ -1225,22 +1336,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let effective_mode = match cli.mode {
-        NodeMode::Auto => {
-            if cli.no_local_worker {
-                NodeMode::ConsumeOnly
-            } else if cli.worker.is_some()
-                || (node_cfg.providing_enabled
-                    && node_llama_binary_ready
-                    && (!node_cfg.model_dirs.is_empty()
-                        || !node_cfg.approved_model_sources.is_empty()))
-            {
-                NodeMode::Worker
-            } else {
-                NodeMode::ConsumeOnly
+    let effective_mode = if tor_socks5_active {
+        NodeMode::ConsumeOnly
+    } else {
+        match cli.mode {
+            NodeMode::Auto => {
+                if cli.no_local_worker {
+                    NodeMode::ConsumeOnly
+                } else if cli.worker.is_some()
+                    || (node_cfg.providing_enabled
+                        && node_llama_binary_ready
+                        && (!node_cfg.model_dirs.is_empty()
+                            || !node_cfg.approved_model_sources.is_empty()))
+                {
+                    NodeMode::Worker
+                } else {
+                    NodeMode::ConsumeOnly
+                }
             }
+            other => other,
         }
-        other => other,
     };
 
     let no_local_worker = cli.no_local_worker || effective_mode != NodeMode::Worker;
@@ -1317,26 +1432,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Merge explicit --bootstrap-peer args with DNS-resolved ones from
-    // --bootstrap-dns. DNS failures (timeout, NXDOMAIN) are non-fatal
-    // because mDNS may still discover peers locally and the operator
-    // may have explicit --bootstrap-peer args that work.
+    // --bootstrap-dns. In --tor-socks5 mode, clearnet DNS bootstrap is skipped
+    // completely (zero DNS leaks) and only explicit bootstrap/relay peers apply.
     let mut bootstrap_peers = cli.bootstrap_peers.clone();
-    let mut bootstrap_domains = cli.bootstrap_dns.clone();
-    if !cli.no_default_bootstrap
-        && !bootstrap_domains
-            .iter()
-            .any(|domain| domain == DEFAULT_BOOTSTRAP_DOMAIN)
-    {
-        bootstrap_domains.push(DEFAULT_BOOTSTRAP_DOMAIN.to_string());
-    }
-    let dns_peers = resolve_dns_bootstrap_peers(&bootstrap_domains, cli.dns_fallback).await;
-    if !dns_peers.is_empty() {
-        tracing::info!(
-            total = dns_peers.len(),
-            domains = bootstrap_domains.len(),
-            "merged DNS-resolved bootstrap peers"
-        );
-        bootstrap_peers.extend(dns_peers);
+    if !tor_socks5_active {
+        let mut bootstrap_domains = cli.bootstrap_dns.clone();
+        if !cli.no_default_bootstrap
+            && !bootstrap_domains
+                .iter()
+                .any(|domain| domain == DEFAULT_BOOTSTRAP_DOMAIN)
+        {
+            bootstrap_domains.push(DEFAULT_BOOTSTRAP_DOMAIN.to_string());
+        }
+        let dns_peers = resolve_dns_bootstrap_peers(&bootstrap_domains, cli.dns_fallback).await;
+        if !dns_peers.is_empty() {
+            tracing::info!(
+                total = dns_peers.len(),
+                domains = bootstrap_domains.len(),
+                "merged DNS-resolved bootstrap peers"
+            );
+            bootstrap_peers.extend(dns_peers);
+        }
     }
     let resolved_bootstrap_peers = bootstrap_peers.clone();
 
@@ -1362,7 +1478,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         ReachabilityConfig {
-            outbound_only: cli.outbound_only,
+            outbound_only: effective_outbound_only,
+            tor_socks5: tor_socks5_cfg.clone(),
             ..ReachabilityConfig::default()
         }
     };
@@ -1387,7 +1504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.listen_addresses.clone()
     };
     let mut direct_listening = false;
-    if !cli.outbound_only {
+    if !effective_outbound_only {
         for address in direct_addresses {
             match discovery.listen(&address).await {
                 Ok(()) => direct_listening = true,
@@ -1448,16 +1565,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 break;
             }
-            match discovery.listen(&reservation_addr).await {
-                Ok(()) => {
-                    tracing::info!(relay = %relay_peer, "circuit-relay reservation requested");
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        relay = %relay_peer,
-                        %error,
-                        "initial circuit-relay reservation request failed; maintenance will retry"
-                    );
+            if !tor_socks5_active {
+                match discovery.listen(&reservation_addr).await {
+                    Ok(()) => {
+                        tracing::info!(relay = %relay_peer, "circuit-relay reservation requested");
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            relay = %relay_peer,
+                            %error,
+                            "initial circuit-relay reservation request failed; maintenance will retry"
+                        );
+                    }
                 }
             }
             relay_targets.push((relay_peer, reservation_addr));
@@ -1469,6 +1588,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 discovery.clone(),
                 relay_targets,
                 !no_local_worker,
+                !tor_socks5_active,
             ))
         }
     } else {
@@ -1997,7 +2117,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // itself, on demand, only while `cluster_enabled` is on.
     // SHA-256 of the pinned RPC server lucidd manages, for capacity offers.
     let mut managed_rpc_sha256: Option<String> = None;
-    let managed_shard_rpc = if let Some(bridge_port) = cli.shard_rpc_bridge_port {
+    let managed_shard_rpc = if tor_socks5_active {
+        None
+    } else if let Some(bridge_port) = cli.shard_rpc_bridge_port {
         let shard_rpc_handler = lucidd::shard_worker::make_opt_in_inbound_shard_rpc_handler(
             policy.clone(),
             node_config_store.clone(),
@@ -2134,7 +2256,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // authenticates this libp2p peer. Inbound peers bind the manifest signer
     // to the delivering PeerId; an ephemeral client key makes normal
     // peer-to-peer requests fail the default authorization policy.
-    let serve_model_content = cli.serve_model_content || node_cfg.serve_model_content;
+    let serve_model_content =
+        !tor_socks5_active && (cli.serve_model_content || node_cfg.serve_model_content);
     let client_identity = node_identity.clone();
     let content_plane = match content_storage.as_ref() {
         Some((verified_model_dir, artifact_store)) => Some(Arc::new(ContentPlane::new(
@@ -2263,6 +2386,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: cli.shard_stage_bridge_port,
+        tor_socks5_proxy: tor_socks5_cfg
+            .as_ref()
+            .map(|cfg| cfg.proxy_addr.to_string()),
     };
     let resident_models_for_ps = resident_models.clone();
     let registry_for_ps = registry.clone();
@@ -3323,5 +3449,107 @@ mod tests {
         assert!(b2 > b1);
         assert!(b3 > b2);
         assert!(b10 <= RELAY_RESERVE_MAX_BACKOFF + std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn tor_socks5_cli_validation_is_fail_closed() {
+        let peer = PeerId::random();
+        let onion = format!(
+            "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001/p2p/{peer}"
+        );
+
+        // Valid loopback proxy + v3 onion bootstrap peer passes.
+        let valid = Cli::try_parse_from([
+            "lucidd",
+            "--tor-socks5",
+            "127.0.0.1:9050",
+            "--bootstrap-peer",
+            &onion,
+        ])
+        .unwrap();
+        let cfg = validate_tor_socks5_cli(&valid, None).unwrap().unwrap();
+        assert_eq!(cfg.proxy_addr.to_string(), "127.0.0.1:9050");
+        assert!(cfg.isolate_socks_auth);
+
+        // Env fallback also activates Tor mode cleanly.
+        let env_cli = Cli::try_parse_from(["lucidd", "--bootstrap-peer", &onion]).unwrap();
+        let env_cfg = validate_tor_socks5_cli(&env_cli, Some("127.0.0.1:9150"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(env_cfg.proxy_addr.to_string(), "127.0.0.1:9150");
+
+        // Empty env value disables Tor mode cleanly.
+        let empty = Cli::try_parse_from(["lucidd", "--tor-socks5", ""]).unwrap();
+        assert!(validate_tor_socks5_cli(&empty, None).unwrap().is_none());
+
+        // Non-loopback proxy rejected.
+        let non_loopback =
+            Cli::try_parse_from(["lucidd", "--tor-socks5", "192.168.1.10:9050"]).unwrap();
+        assert!(validate_tor_socks5_cli(&non_loopback, None).is_err());
+
+        // Worker / infrastructure / listen / DNS / content-serving rejected.
+        for bad_args in [
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--mode",
+                "worker",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--mode",
+                "infrastructure",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--worker",
+                "echo",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--listen-address",
+                "/ip4/127.0.0.1/tcp/4001",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--bootstrap-dns",
+                "bootstrap.phasebased.net",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--serve-model-content",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--bootstrap-peer",
+                "/ip4/192.168.1.5/tcp/4001",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--relay-peer",
+                "/ip4/1.1.1.1/udp/4001/quic-v1",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(&bad_args).unwrap();
+            assert!(
+                validate_tor_socks5_cli(&cli, None).is_err(),
+                "expected failure for {bad_args:?}"
+            );
+        }
     }
 }

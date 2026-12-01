@@ -398,6 +398,9 @@ pub struct AppState {
     /// bridge (`--shard-stage-bridge-port`). Used only when `cluster_enabled` is
     /// explicitly enabled in `node.toml`.
     pub shard_stage_bridge_port: Option<u16>,
+    /// Local Tor SOCKS5 proxy (`127.0.0.1:9050`) when fail-closed `--tor-socks5`
+    /// Join-Only mode is active. Blocks clearnet downloads and local providing.
+    pub tor_socks5_proxy: Option<String>,
 }
 
 impl AppState {
@@ -1519,6 +1522,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
         None
     };
 
+    let tor_socks5_active = state.tor_socks5_proxy.is_some();
     control_response(
         StatusCode::OK,
         serde_json::json!({
@@ -1529,8 +1533,10 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "model_count": cids.len(),
             "enrollment": state.consumer.enrollment_status(),
             "onboarding_completed": node_cfg.onboarding_completed,
-            "providing_enabled": node_cfg.providing_enabled,
-            "cluster_enabled": node_cfg.cluster_enabled,
+            "providing_enabled": if tor_socks5_active { false } else { node_cfg.providing_enabled },
+            "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
+            "tor_socks5_active": tor_socks5_active,
+            "tor_socks5_proxy": state.tor_socks5_proxy,
             "device_name": node_cfg.device_name,
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
@@ -1965,6 +1971,15 @@ async fn handle_control_provide(
         );
     }
 
+    if state.tor_socks5_proxy.is_some() && req.enable {
+        return control_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "Providing local models is disabled while --tor-socks5 Join-Only mode is active."
+            }),
+        );
+    }
+
     let probe = current_or_fresh_probe(&state).await;
     // Match the approved model to a real read-only discovered file when present
     // (covers Ollama blobs, LM Studio nested dirs, and user-added folders).
@@ -2274,6 +2289,18 @@ async fn handle_control_settings(
 ) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
+    }
+    if state.tor_socks5_proxy.is_some()
+        && (req.providing_enabled == Some(true)
+            || req.cluster_enabled == Some(true)
+            || req.serve_model_content == Some(true))
+    {
+        return control_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "Providing, cluster sharing, and model-content serving are disabled while --tor-socks5 Join-Only mode is active."
+            }),
+        );
     }
     if let Some(Some(t)) = req.thermal_limit_c {
         if !(40.0..=105.0).contains(&t) {
@@ -2852,6 +2879,14 @@ async fn handle_control_runtime_setup(
         return control_response(
             StatusCode::PRECONDITION_REQUIRED,
             serde_json::json!({"error": "Explicit user permission (confirm_permission: true) is required before installing or pinning an inference runtime."}),
+        );
+    }
+    if state.tor_socks5_proxy.is_some() && req.action == "download_pinned" {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "Runtime downloads use clearnet HTTPS and are disabled while --tor-socks5 is active."
+            }),
         );
     }
 
