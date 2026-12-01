@@ -818,6 +818,18 @@ impl ContentPlane {
                     continue;
                 }
             }
+            let blob_path = self
+                .verified_model_dir
+                .join(format!("{}.gguf", entry.cid.to_hex()));
+            if let Some(reason) = crate::shard_plan::gguf_llama_cpp_incompatibility(&blob_path) {
+                tracing::warn!(
+                    alias = %entry.alias,
+                    cid = %entry.cid.to_hex(),
+                    %reason,
+                    "skipping llama.cpp-incompatible GGUF during catalog restore"
+                );
+                continue;
+            }
             let installed = self
                 .registry
                 .register_verified_gguf_blob(

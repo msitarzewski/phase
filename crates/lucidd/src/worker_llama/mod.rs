@@ -1937,6 +1937,10 @@ kill "$watcher" 2>/dev/null
 exit "$status"
 "#;
 
+const MAX_RECENT_STDERR_LINES: usize = 16;
+
+type StderrRing = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
 /// Owned `llama-server` child paired with its Unix lifeline pipe write end.
 /// Holding `lifeline` separately from `Child` is essential because Tokio's
 /// `Child::wait()` drops `Child::stdin` before waiting; keeping it here keeps
@@ -1945,6 +1949,7 @@ exit "$status"
 struct ManagedLlamaChild {
     child: Child,
     lifeline: Option<tokio::process::ChildStdin>,
+    recent_stderr: StderrRing,
 }
 
 impl ManagedLlamaChild {
@@ -1953,11 +1958,21 @@ impl ManagedLlamaChild {
         Self {
             child,
             lifeline: None,
+            recent_stderr: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
     fn drain_pipes(&mut self) {
-        drain_child_pipes(&mut self.child);
+        drain_child_pipes(&mut self.child, Arc::clone(&self.recent_stderr));
+    }
+
+    fn recent_stderr_lines(&self) -> Vec<String> {
+        self.recent_stderr
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -2023,7 +2038,11 @@ fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
         wrapped.kill_on_drop(true);
         let mut child = wrapped.spawn()?;
         let lifeline = child.stdin.take();
-        Ok(ManagedLlamaChild { child, lifeline })
+        Ok(ManagedLlamaChild {
+            child,
+            lifeline,
+            recent_stderr: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        })
     }
     #[cfg(not(unix))]
     {
@@ -2031,6 +2050,7 @@ fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
         Ok(ManagedLlamaChild {
             child,
             lifeline: None,
+            recent_stderr: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         })
     }
 }
@@ -2084,9 +2104,12 @@ async fn wait_for_health_loop(
             .try_wait()
             .map_err(|error| format!("check child liveness: {error}"))?
         {
-            return Err(format!(
-                "llama-server exited before health check completed ({status})"
-            ));
+            return Err(format_child_early_exit(
+                "llama-server exited before health check completed",
+                status,
+                child,
+            )
+            .await);
         }
         match client
             .get(&url)
@@ -2108,9 +2131,12 @@ async fn wait_for_health_loop(
                     .try_wait()
                     .map_err(|error| format!("check child liveness: {error}"))?
                 {
-                    return Err(format!(
-                        "llama-server exited while health endpoint responded ({status})"
-                    ));
+                    return Err(format_child_early_exit(
+                        "llama-server exited while health endpoint responded",
+                        status,
+                        child,
+                    )
+                    .await);
                 }
                 return Ok(());
             }
@@ -2455,15 +2481,51 @@ enum ChildExit {
     HealthDead,
 }
 
+async fn format_child_early_exit(
+    headline: &str,
+    status: std::process::ExitStatus,
+    child: &ManagedLlamaChild,
+) -> String {
+    // Allow the async stderr drain task a brief beat to flush the final lines
+    // written just before the process exited.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let lines = child.recent_stderr_lines();
+    if lines.is_empty() {
+        return format!("{headline} ({status})");
+    }
+    tracing::warn!(
+        target: "lucidd::llama_server",
+        %status,
+        stderr_tail = %lines.join(" | "),
+        "{headline}"
+    );
+    let highlight = lines
+        .iter()
+        .rev()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error") || lower.contains("failed") || lower.contains("key not found")
+        })
+        .or_else(|| lines.last())
+        .map(String::as_str)
+        .unwrap_or("");
+    if highlight.is_empty() {
+        format!("{headline} ({status})")
+    } else {
+        format!("{headline} ({status}): {highlight}")
+    }
+}
+
 /// Drain a child's stdout/stderr in the background so a chatty subprocess
 /// can't block on a full pipe. Logs lines at TRACE so they're visible
-/// under `RUST_LOG=lucidd::worker_llama=trace` without polluting INFO.
-fn drain_child_pipes(child: &mut Child) {
+/// under `RUST_LOG=lucidd::worker_llama=trace` without polluting INFO, while
+/// keeping a small bounded ring of recent stderr lines for startup diagnostics.
+fn drain_child_pipes(child: &mut Child, recent_stderr: StderrRing) {
     if let Some(stdout) = child.stdout.take() {
-        tokio::spawn(drain_child_reader(stdout, "stdout"));
+        tokio::spawn(drain_child_reader(stdout, "stdout", None));
     }
     if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(drain_child_reader(stderr, "stderr"));
+        tokio::spawn(drain_child_reader(stderr, "stderr", Some(recent_stderr)));
     }
 }
 
@@ -2477,8 +2539,11 @@ fn drain_child_io(child: &mut Option<ManagedLlamaChild>) {
 /// grows its internal `String` until a newline and therefore lets a malformed
 /// subprocess allocate unbounded memory. This loop keeps at most one bounded
 /// line and discards overflow until the next newline.
-async fn drain_child_reader<R>(mut reader: R, child_stream: &'static str)
-where
+async fn drain_child_reader<R>(
+    mut reader: R,
+    child_stream: &'static str,
+    recent_stderr: Option<StderrRing>,
+) where
     R: AsyncRead + Unpin,
 {
     let mut read_buf = [0u8; CHILD_LOG_READ_BUFFER_BYTES];
@@ -2489,7 +2554,7 @@ where
         let read = match reader.read(&mut read_buf).await {
             Ok(0) => {
                 if !line.is_empty() || truncated {
-                    log_child_line(child_stream, &line, truncated);
+                    log_child_line(child_stream, &line, truncated, recent_stderr.as_ref());
                 }
                 return;
             }
@@ -2507,7 +2572,7 @@ where
 
         for byte in &read_buf[..read] {
             if *byte == b'\n' {
-                log_child_line(child_stream, &line, truncated);
+                log_child_line(child_stream, &line, truncated, recent_stderr.as_ref());
                 line.clear();
                 truncated = false;
             } else if line.len() < MAX_CHILD_LOG_LINE_BYTES {
@@ -2519,8 +2584,23 @@ where
     }
 }
 
-fn log_child_line(child_stream: &'static str, line: &[u8], truncated: bool) {
+fn log_child_line(
+    child_stream: &'static str,
+    line: &[u8],
+    truncated: bool,
+    recent_stderr: Option<&StderrRing>,
+) {
     let sanitized = sanitize_bounded_log_text(line, MAX_CHILD_LOG_TEXT_CHARS, truncated);
+    if let Some(ring) = recent_stderr {
+        let trimmed = sanitized.trim();
+        if !trimmed.is_empty() {
+            let mut guard = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= MAX_RECENT_STDERR_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(trimmed.to_owned());
+        }
+    }
     tracing::trace!(
         target: "lucidd::llama_server",
         stream = child_stream,

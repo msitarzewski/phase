@@ -744,19 +744,54 @@ pub(super) async fn handle_models(
             Some(&caps.model_id),
         );
     }
+    let local_only = parse_local_only(&headers);
+    let local_models = state.registry.local_models_async().await;
+    let network_models = if local_only {
+        Vec::new()
+    } else {
+        state.registry.cached_network_models().await
+    };
+    let mut caps_by_digest: std::collections::HashMap<String, (u32, bool)> =
+        std::collections::HashMap::with_capacity(local_models.len() + network_models.len());
+    for entry in &network_models {
+        caps_by_digest.insert(
+            format!("sha256:{}", entry.caps.model_cid.to_hex()),
+            (
+                entry.caps.context_length.max(1),
+                crate::router::tools::backend_supports_tool_calling(&entry.caps.backend),
+            ),
+        );
+    }
+    for caps in &local_models {
+        caps_by_digest.insert(
+            format!("sha256:{}", caps.model_cid.to_hex()),
+            (
+                caps.context_length.max(1),
+                crate::router::tools::backend_supports_tool_calling(&caps.backend),
+            ),
+        );
+    }
     let Json(tags) = handle_tags(State(state)).await;
     let data = tags
         .models
         .iter()
+        .filter(|model| !local_only || model.x_lucid_access.is_none())
         .map(|model| {
             let created = chrono::DateTime::parse_from_rfc3339(&model.modified_at)
                 .map(|timestamp| timestamp.timestamp().max(0))
                 .unwrap_or(0);
+            let (context_length, tools) = caps_by_digest
+                .get(&model.digest)
+                .copied()
+                .unwrap_or((8192, true));
             serde_json::json!({
                 "id": model.name,
                 "object": "model",
                 "created": created,
                 "owned_by": "lucid",
+                "context_length": context_length,
+                "max_output_tokens": MAX_HTTP_MAX_TOKENS.min(context_length),
+                "tools": tools,
             })
         })
         .collect::<Vec<_>>();

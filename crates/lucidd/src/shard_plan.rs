@@ -1023,6 +1023,7 @@ const MAX_GGUF_ALIGNMENT: u64 = 64 * 1024;
 const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
 /// ggml's `GGML_MAX_NAME`: tensor names must be shorter.
 const GGML_MAX_NAME_BYTES: usize = 64;
+const LLAMA_CPP_INCOMPATIBLE_PREFIX: &str = "llama.cpp incompatible GGUF:";
 
 /// Summary of a local GGUF header, retained for existing pipeline callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1037,6 +1038,22 @@ pub struct GgufShardMetadata {
 /// reading any tensor payloads.
 pub fn inspect_gguf_shard_metadata(path: &Path) -> Result<GgufShardMetadata> {
     Ok(read_gguf_shards(path)?.metadata)
+}
+
+/// Return a diagnostic reason when a GGUF header uses a metadata layout that
+/// `llama.cpp` cannot load (such as Ollama's native `qwen3vl` blobs missing
+/// `qwen3vl.rope.dimension_sections`). Non-GGUF or unreadable files return
+/// `None` so callers that only guard against known incompatible GGUFs do not
+/// reject unrelated fixtures.
+pub fn gguf_llama_cpp_incompatibility(path: &Path) -> Option<String> {
+    let (file, file_size_bytes) = open_gguf_file(path).ok()?;
+    match read_gguf_metadata(&mut GgufHeaderReader::new(file, file_size_bytes, false)) {
+        Ok(_) => None,
+        Err(error) => {
+            let msg = error.to_string();
+            msg.contains(LLAMA_CPP_INCOMPATIBLE_PREFIX).then_some(msg)
+        }
+    }
 }
 
 /// Derive the slice model for an already verified local GGUF file. The
@@ -1312,6 +1329,15 @@ fn read_gguf_architecture(
             block_keys.next().is_none().then(|| first.to_string())
         })
         .context("GGUF header missing model architecture")?;
+    // Ollama's native Go/GGML engine builds qwen3vl/qwen3vlmoe blobs without
+    // `<arch>.rope.dimension_sections`, which llama.cpp requires at model load.
+    if matches!(architecture.as_str(), "qwen3vl" | "qwen3vlmoe")
+        && !seen.contains(&format!("{architecture}.rope.dimension_sections"))
+    {
+        bail!(
+            "{LLAMA_CPP_INCOMPATIBLE_PREFIX} architecture '{architecture}' is missing '{architecture}.rope.dimension_sections'"
+        );
+    }
     let dimension = |suffix| numbers.get(&format!("{architecture}.{suffix}")).copied();
     let block_count = dimension("block_count")
         .map(|(_, count)| count)
@@ -3875,5 +3901,54 @@ mod tests {
         many.assignments = vec![manifest.assignments[0].clone(); MAX_SHARD_STAGES + 1];
         let error = many.validate().unwrap_err();
         assert!(error.to_string().contains("assignment count"), "{error}");
+    }
+
+    #[test]
+    fn rejects_qwen3vl_gguf_without_rope_dimension_sections() {
+        fn build_qwen3vl_gguf(include_rope_sections: bool) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3_u32.to_le_bytes());
+            bytes.extend_from_slice(&0_u64.to_le_bytes()); // tensor_count
+            let kv_count: u64 = if include_rope_sections { 3 } else { 2 };
+            bytes.extend_from_slice(&kv_count.to_le_bytes());
+            let push_str = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            push_str(&mut bytes, "general.architecture");
+            bytes.extend_from_slice(&8_u32.to_le_bytes());
+            push_str(&mut bytes, "qwen3vl");
+
+            push_str(&mut bytes, "qwen3vl.block_count");
+            bytes.extend_from_slice(&4_u32.to_le_bytes());
+            bytes.extend_from_slice(&36_u32.to_le_bytes());
+
+            if include_rope_sections {
+                push_str(&mut bytes, "qwen3vl.rope.dimension_sections");
+                bytes.extend_from_slice(&9_u32.to_le_bytes()); // array
+                bytes.extend_from_slice(&5_u32.to_le_bytes()); // i32
+                bytes.extend_from_slice(&3_u64.to_le_bytes());
+                for section in [24_i32, 20, 20] {
+                    bytes.extend_from_slice(&section.to_le_bytes());
+                }
+            }
+            bytes
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("ollama-qwen3vl.gguf");
+        std::fs::write(&bad_path, build_qwen3vl_gguf(false)).unwrap();
+        let reason = gguf_llama_cpp_incompatibility(&bad_path)
+            .expect("qwen3vl without rope.dimension_sections must be flagged");
+        assert!(
+            reason.contains("qwen3vl.rope.dimension_sections"),
+            "{reason}"
+        );
+        assert!(inspect_gguf_shard_metadata(&bad_path).is_err());
+
+        let good_path = dir.path().join("llamacpp-qwen3vl.gguf");
+        std::fs::write(&good_path, build_qwen3vl_gguf(true)).unwrap();
+        assert_eq!(gguf_llama_cpp_incompatibility(&good_path), None);
     }
 }

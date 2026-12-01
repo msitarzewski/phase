@@ -67,7 +67,7 @@ struct ModelList {
     data: Vec<ReadyModel>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ReadyModel {
     id: String,
     context_length: u32,
@@ -166,6 +166,59 @@ async fn preflight(client: &Client, base: &Url, args: &LaunchArgs) -> Result<Rea
     Ok(model)
 }
 
+fn is_valid_ready_model(model: &ReadyModel) -> bool {
+    !model.id.trim().is_empty()
+        && model.context_length > 0
+        && model.max_output_tokens > 0
+        && model.max_output_tokens <= model.context_length
+}
+
+fn canonical_model_key(id: &str) -> String {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.strip_suffix(":latest").unwrap_or(&lower).to_owned()
+}
+
+fn merge_catalog(selected: &ReadyModel, fetched: Vec<ReadyModel>) -> Vec<ReadyModel> {
+    let mut merged = Vec::with_capacity(fetched.len() + 1);
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(canonical_model_key(&selected.id));
+    merged.push(selected.clone());
+    for entry in fetched {
+        if !is_valid_ready_model(&entry) {
+            continue;
+        }
+        if seen.insert(canonical_model_key(&entry.id)) {
+            merged.push(entry);
+        }
+    }
+    merged
+}
+
+async fn fetch_catalog(
+    client: &Client,
+    base: &Url,
+    local_only: bool,
+    selected: &ReadyModel,
+) -> Vec<ReadyModel> {
+    let Ok(url) = base.join("v1/models") else {
+        return vec![selected.clone()];
+    };
+    let mut request = client.get(url);
+    if local_only {
+        request = request.header(HEADER_LOCAL_ONLY, "true");
+    }
+    let Ok(response) = request.send().await else {
+        return vec![selected.clone()];
+    };
+    if !response.status().is_success() {
+        return vec![selected.clone()];
+    }
+    let Ok(list) = response.json::<ModelList>().await else {
+        return vec![selected.clone()];
+    };
+    merge_catalog(selected, list.data)
+}
+
 // Pin provider and endpoint to this launch. Other arguments retain their
 // original OsString boundaries, including spaces and non-UTF-8 paths.
 fn validate_extra(agent: Agent, args: &[OsString]) -> Result<()> {
@@ -246,31 +299,61 @@ fn pi_bundled_path(home: Option<&Path>, inherited: Option<&OsStr>) -> Result<Opt
     ))
 }
 
-fn launch_config(agent: Agent, base_url: &Url, model: &ReadyModel, local_only: bool) -> Value {
+fn launch_config(
+    agent: Agent,
+    base_url: &Url,
+    model: &ReadyModel,
+    catalog: &[ReadyModel],
+    local_only: bool,
+) -> Value {
     let headers = if local_only {
         json!({ (HEADER_LOCAL_ONLY): "true" })
     } else {
         json!({})
     };
+    let models = if catalog.is_empty() {
+        std::slice::from_ref(model)
+    } else {
+        catalog
+    };
     match agent {
-        Agent::Pi => json!({
-            "providers": { "lucid": {
-                "name": "LUCID",
-                "baseUrl": base_url.as_str(),
-                "api": "openai-completions",
-                "apiKey": "lucid",
-                "headers": headers,
-                "models": [{
-                    "id": model.id,
-                    "name": model.id,
-                    "input": ["text"],
-                    "contextWindow": model.context_length,
-                    "maxTokens": model.max_output_tokens,
-                    "reasoning": false
-                }]
-            }}
-        }),
+        Agent::Pi => {
+            let entries: Vec<Value> = models
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "id": entry.id,
+                        "name": entry.id,
+                        "input": ["text"],
+                        "contextWindow": entry.context_length,
+                        "maxTokens": entry.max_output_tokens,
+                        "reasoning": false
+                    })
+                })
+                .collect();
+            json!({
+                "providers": { "lucid": {
+                    "name": "LUCID",
+                    "baseUrl": base_url.as_str(),
+                    "api": "openai-completions",
+                    "apiKey": "lucid",
+                    "headers": headers,
+                    "models": entries
+                }}
+            })
+        }
         Agent::OpenCode => {
+            let mut model_map = serde_json::Map::with_capacity(models.len());
+            for entry in models {
+                model_map.insert(
+                    entry.id.clone(),
+                    json!({
+                        "name": entry.id,
+                        "limit": { "context": entry.context_length, "output": entry.max_output_tokens },
+                        "capabilities": { "tools": entry.tools, "input": ["text"] }
+                    }),
+                );
+            }
             let mut config = json!({
                 "model": format!("lucid/{}", model.id),
                 "enabled_providers": ["lucid"],
@@ -279,11 +362,7 @@ fn launch_config(agent: Agent, base_url: &Url, model: &ReadyModel, local_only: b
                     "package": "@opencode/ai/providers/openai-compatible",
                     "settings": { "baseURL": base_url.as_str(), "apiKey": "lucid" },
                     "headers": headers,
-                    "models": { (model.id.clone()): {
-                        "name": model.id,
-                        "limit": { "context": model.context_length, "output": model.max_output_tokens },
-                        "capabilities": { "tools": model.tools, "input": ["text"] }
-                    }}
+                    "models": Value::Object(model_map)
                 }}
             });
             // OpenCode 2.4.2 still includes tool schemas with tools=false.
@@ -311,9 +390,18 @@ pub(super) async fn run(agent: Agent, args: LaunchArgs) -> Result<()> {
         .build()?;
     let endpoint = detect_endpoint(&client, args.endpoint.as_deref()).await?;
     let model = preflight(&client, &endpoint, &args).await?;
+    let catalog = fetch_catalog(&client, &endpoint, args.local_only, &model).await;
     let api = endpoint.join("v1")?;
-    eprintln!("LUCID -> {api} · model {}", model.id);
-    let config = launch_config(agent, &api, &model, args.local_only);
+    if catalog.len() > 1 {
+        eprintln!(
+            "LUCID -> {api} · model {} ({} models available)",
+            model.id,
+            catalog.len()
+        );
+    } else {
+        eprintln!("LUCID -> {api} · model {}", model.id);
+    }
+    let config = launch_config(agent, &api, &model, &catalog, args.local_only);
     let (pi_sessions, pi_path) = if matches!(agent, Agent::Pi) {
         let home = dirs::home_dir();
         (
@@ -473,12 +561,36 @@ mod tests {
             max_output_tokens: 8192,
             tools: true,
         };
-        let pi = launch_config(Agent::Pi, &base, &model, true);
+        let second = ReadyModel {
+            id: "deepseek-v4-flash:0731".to_owned(),
+            context_length: 65_536,
+            max_output_tokens: 8192,
+            tools: true,
+        };
+        let catalog = merge_catalog(
+            &model,
+            vec![
+                ReadyModel {
+                    id: "code".to_owned(),
+                    context_length: 32_768,
+                    max_output_tokens: 8192,
+                    tools: true,
+                },
+                second.clone(),
+            ],
+        );
+        assert_eq!(
+            catalog.len(),
+            2,
+            "duplicate :latest alias must be deduplicated"
+        );
+        let pi = launch_config(Agent::Pi, &base, &model, &catalog, true);
         let pi = &pi["providers"]["lucid"];
         assert_eq!(pi["headers"][HEADER_LOCAL_ONLY], "true");
         assert_eq!(pi["baseUrl"], base.as_str());
         assert_eq!(pi["models"][0]["contextWindow"], 32_768);
-        let open = launch_config(Agent::OpenCode, &base, &model, true);
+        assert_eq!(pi["models"][1]["id"], "deepseek-v4-flash:0731");
+        let open = launch_config(Agent::OpenCode, &base, &model, &catalog, true);
         assert_eq!(open["model"], "lucid/code:latest");
         assert_eq!(open["enabled_providers"], json!(["lucid"]));
         let provider = &open["providers"]["lucid"];
@@ -489,18 +601,32 @@ mod tests {
             provider["models"]["code:latest"]["capabilities"]["tools"],
             true
         );
+        assert_eq!(
+            provider["models"]["deepseek-v4-flash:0731"]["limit"]["context"],
+            65_536
+        );
         assert!(open.get("permissions").is_none());
         let text_only = ReadyModel {
             tools: false,
             ..model
         };
-        let open = launch_config(Agent::OpenCode, &base, &text_only, false);
-        assert_eq!(open["permissions"][0]["effect"], "deny");
-        assert!(
-            launch_config(Agent::Pi, &base, &text_only, false)["providers"]["lucid"]["headers"]
-                .get(HEADER_LOCAL_ONLY)
-                .is_none()
+        let open = launch_config(
+            Agent::OpenCode,
+            &base,
+            &text_only,
+            std::slice::from_ref(&text_only),
+            false,
         );
+        assert_eq!(open["permissions"][0]["effect"], "deny");
+        assert!(launch_config(
+            Agent::Pi,
+            &base,
+            &text_only,
+            std::slice::from_ref(&text_only),
+            false
+        )["providers"]["lucid"]["headers"]
+            .get(HEADER_LOCAL_ONLY)
+            .is_none());
     }
 
     #[test]

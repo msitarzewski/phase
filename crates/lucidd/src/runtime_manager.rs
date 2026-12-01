@@ -1255,6 +1255,14 @@ fn scan_ollama_manifests_recursive(
         if !has_gguf_magic(&blob_path) {
             continue;
         }
+        if let Some(reason) = crate::shard_plan::gguf_llama_cpp_incompatibility(&blob_path) {
+            tracing::debug!(
+                path = %blob_path.display(),
+                %reason,
+                "skipping llama.cpp-incompatible Ollama GGUF blob"
+            );
+            continue;
+        }
         let rel = path.strip_prefix(root).ok();
         let name = rel
             .map(ollama_manifest_rel_to_name)
