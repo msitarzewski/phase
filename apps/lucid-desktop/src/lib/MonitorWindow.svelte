@@ -30,7 +30,10 @@
   let telemetry = $state<TelemetryPayload | null>(null);
   let error = $state<string | null>(null);
   let alwaysOnTop = $state(true);
-  let viewMode = $state<"metrics" | "flow">("metrics");
+  let viewMode = $state<"metrics" | "flow">("flow");
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.userAgent || navigator.platform || "");
   let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
   let helperSeries = $state<HelperSeries[]>([]);
 
@@ -415,30 +418,20 @@
 </script>
 
 <div class="hud">
-  <header class="hud-header">
-    <div class="title-group">
+  <header class="hud-header" class:macos-overlay={isMac} data-tauri-drag-region>
+    <div class="title-group" data-tauri-drag-region>
       <span
         class="pulse-dot"
         class:busy={Boolean(activeReq)}
         class:err={latestReq?.phase === "error"}
       ></span>
-      <span class="hud-title">LUCID Activity Monitor</span>
+      <span class="hud-title" data-tauri-drag-region>{isMac ? "Activity Monitor" : "LUCID Activity Monitor"}</span>
       <span class="privacy-tag" title="No prompts, replies, IPs, hostnames, or peer IDs are shown">
         Metadata only
       </span>
     </div>
     <div class="header-actions">
       <div class="view-toggle" role="tablist" aria-label="Activity Monitor view">
-        <button
-          class="toggle-btn"
-          class:active={viewMode === "metrics"}
-          onclick={() => (viewMode = "metrics")}
-          role="tab"
-          aria-selected={viewMode === "metrics"}
-          title="Live throughput charts and helper metrics"
-        >
-          Metrics
-        </button>
         <button
           class="toggle-btn"
           class:active={viewMode === "flow"}
@@ -449,14 +442,26 @@
         >
           Flow
         </button>
+        <button
+          class="toggle-btn"
+          class:active={viewMode === "metrics"}
+          onclick={() => (viewMode = "metrics")}
+          role="tab"
+          aria-selected={viewMode === "metrics"}
+          title="Live throughput charts and helper metrics"
+        >
+          Metrics
+        </button>
       </div>
       <button
         class="pin-btn"
         class:pinned={alwaysOnTop}
         onclick={togglePin}
-        title={alwaysOnTop ? "Pinned above other windows" : "Allow other windows on top"}
+        title={alwaysOnTop
+          ? "Floating above other windows — click to use normal window stacking"
+          : "Normal window stacking — click to float above other windows"}
       >
-        {alwaysOnTop ? "Pinned" : "Float"}
+        On Top
       </button>
     </div>
   </header>
@@ -1040,6 +1045,13 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .hud-header.macos-overlay {
+    padding-left: 66px;
+    min-height: 24px;
   }
 
   .title-group {

@@ -600,12 +600,22 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
         let _ = existing.set_focus();
         return Ok(());
     }
-    WebviewWindowBuilder::new(app, "monitor", WebviewUrl::App("index.html#monitor".into()))
-        .title("LUCID Activity Monitor")
-        .inner_size(450.0, 580.0)
-        .min_inner_size(380.0, 420.0)
-        .resizable(true)
-        .always_on_top(true)
+    let mut builder =
+        WebviewWindowBuilder::new(app, "monitor", WebviewUrl::App("index.html#monitor".into()))
+            .title("LUCID Activity Monitor")
+            .inner_size(456.0, 560.0)
+            .min_inner_size(390.0, 420.0)
+            .resizable(true)
+            .minimizable(false)
+            .maximizable(false)
+            .always_on_top(true);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    builder
         .build()
         .context("failed to open LUCID Activity Monitor window")?;
     Ok(())
