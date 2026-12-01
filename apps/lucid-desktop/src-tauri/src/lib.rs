@@ -547,6 +547,16 @@ async fn get_telemetry(
         .map_err(|e| e.to_string())
 }
 
+const TRAY_ICON_ID: &str = "lucid-tray";
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn tray_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
+    match theme {
+        tauri::Theme::Light => tauri::include_image!("icons/tray-template.png"),
+        _ => tauri::include_image!("icons/tray-white.png"),
+    }
+}
+
 fn set_macos_dock_accessory(app: &AppHandle, accessory: bool) {
     #[cfg(target_os = "macos")]
     {
@@ -2656,12 +2666,23 @@ pub fn run() {
                 ],
             )?;
 
-            let mut tray = TrayIconBuilder::new()
+            let mut tray = TrayIconBuilder::with_id(TRAY_ICON_ID)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .tooltip("LUCID");
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
+            #[cfg(target_os = "macos")]
+            {
+                tray = tray
+                    .icon(tauri::include_image!("icons/tray-template.png"))
+                    .icon_as_template(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let initial_theme = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.theme().ok())
+                    .unwrap_or(tauri::Theme::Dark);
+                tray = tray.icon(tray_icon_for_theme(initial_theme));
             }
             tray.on_menu_event(|app, event| match event.id.as_ref() {
                 "open" => show_main_window(app, None),
@@ -2691,12 +2712,19 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_for_close = main_win.clone();
                 let app_for_close = app.handle().clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = win_for_close.hide();
                         set_macos_dock_accessory(&app_for_close, true);
                     }
+                    #[cfg(not(target_os = "macos"))]
+                    WindowEvent::ThemeChanged(theme) => {
+                        if let Some(tray) = app_for_close.tray_by_id(TRAY_ICON_ID) {
+                            let _ = tray.set_icon(Some(tray_icon_for_theme(*theme)));
+                        }
+                    }
+                    _ => {}
                 });
 
                 if start_in_menubar {
@@ -3188,5 +3216,33 @@ mod tests {
 
         let onion_relays = r#"["/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:4001/p2p/12D3KooWTest"]"#;
         assert_eq!(parse_relay_override(onion_relays).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tray_icons_are_monochrome_and_theme_matched() {
+        let light = tray_icon_for_theme(tauri::Theme::Light);
+        let dark = tray_icon_for_theme(tauri::Theme::Dark);
+        assert_eq!((light.width(), light.height()), (64, 64));
+        assert_eq!((dark.width(), dark.height()), (64, 64));
+
+        let mut visible_light = 0usize;
+        for px in light.rgba().as_chunks::<4>().0 {
+            if px[3] > 0 {
+                visible_light += 1;
+                assert_eq!(&px[..3], &[0, 0, 0], "template icon must be pure black RGB");
+            }
+        }
+        let mut visible_dark = 0usize;
+        for px in dark.rgba().as_chunks::<4>().0 {
+            if px[3] > 0 {
+                visible_dark += 1;
+                assert_eq!(
+                    &px[..3],
+                    &[255, 255, 255],
+                    "dark-mode tray icon must be pure white RGB"
+                );
+            }
+        }
+        assert!(visible_light > 500 && visible_light == visible_dark);
     }
 }
