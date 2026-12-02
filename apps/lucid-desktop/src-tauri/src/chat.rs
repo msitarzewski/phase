@@ -20,10 +20,9 @@ const CHAT_CHUNK: &str = "lucid://chat-chunk";
 const CHAT_DONE: &str = "lucid://chat-done";
 const CHAT_ERROR: &str = "lucid://chat-error";
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-/// Whole-reply bound. lucidd may queue a request for up to 120 s and allow a
-/// long-context prefill up to 180 s before the first token, so this leaves
-/// room for decode on top; it matches the daemon's 10-minute job budget.
-const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Whole-reply bound. Cold-loading an 80+ GB sharded model across helpers can
+/// take up to 15 min on the first uncached transfer, plus queue wait and decode.
+const CHAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_ERROR_BYTES: usize = 4096;
 const INTERRUPTED: &str = "The reply was interrupted before it finished. Try again.";
 const INVALID_STREAM: &str = "The LUCID service returned an invalid chat stream.";
@@ -319,6 +318,8 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
     let body = String::from_utf8_lossy(&body);
     if status == StatusCode::SERVICE_UNAVAILABLE && body.starts_with(ROUTER_BUSY_PREFIX) {
         ROUTER_BUSY
+    } else if status == StatusCode::SERVICE_UNAVAILABLE && body.contains("cluster quorum not met") {
+        "Not enough cluster GPU memory is online for this model yet. Check Cluster or raise your memory allocation."
     } else if local_only
         && status == StatusCode::SERVICE_UNAVAILABLE
         && (body.starts_with("router refused: local-only requested")
@@ -335,6 +336,18 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         OFFLINE_PEER
     } else if body.starts_with("Access is not authorized.") {
         "This device doesn’t have access to the model. Ask its owner for a valid invitation."
+    } else if status == StatusCode::INTERNAL_SERVER_ERROR
+        && body.starts_with("Cluster helper GPU ran out of memory")
+    {
+        "A cluster helper GPU ran out of memory while loading this model. Close other GPU apps on that helper or lower its share budget."
+    } else if status == StatusCode::INTERNAL_SERVER_ERROR
+        && body.starts_with("Local GPU ran out of memory")
+    {
+        "This GPU ran out of memory while loading this model. Lower context size, enable q8_0 KV cache, or free GPU memory."
+    } else if status == StatusCode::INTERNAL_SERVER_ERROR
+        && body.starts_with("Model timed out while loading")
+    {
+        "Model timed out while loading across the cluster. Try again — weights already cached on helpers will load faster."
     } else if status == StatusCode::INTERNAL_SERVER_ERROR
         && body.starts_with("Local model execution failed.")
     {

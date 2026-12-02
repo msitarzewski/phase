@@ -611,6 +611,7 @@ fn probed_capacity(
         Some(lucidd::cluster::offer::HelperCapacity {
             backend: hardware.gpu_backend.clone(),
             safe_working_set_bytes: hardware.recommended_max_model_bytes,
+            max_budget_bytes: hardware.max_memory_budget_bytes,
             devices: u8::try_from(hardware.gpu_count).unwrap_or(u8::MAX),
         })
     })
@@ -1920,7 +1921,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let uses_rpc = !cli.llama_rpc_servers.is_empty() || rpc_peer_offload.is_some();
                 let model_load_timeout = if uses_rpc {
-                    std::time::Duration::from_secs(300)
+                    // First-time cold streaming of multi-10-GB models over LAN/Wi-Fi
+                    // can exceed 5 min before `ggml-rpc-server -c` caches tensors on disk.
+                    std::time::Duration::from_secs(900)
                 } else {
                     LlamaCppConfig::default().model_load_timeout
                 };
@@ -1942,14 +1945,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && cli.llama_rpc_peers.is_empty()
                     && cli.llama_tensor_split.is_none()
                 {
-                    cluster_quorum = Some(lucidd::cluster::quorum::QuorumHandle::new(
+                    let quorum_handle = lucidd::cluster::quorum::QuorumHandle::new(
                         lucidd::cluster::quorum::QuorumSettings {
                             local_peer: *discovery.local_peer_id(),
                             helpers: llama_rpc_peers.clone(),
                             ctx_size: cli.llama_ctx_size as u32,
                             kv_cache_q8: cli.llama_kv_cache_q8,
                         },
-                    ));
+                    );
+                    quorum_handle.set_spread_mode(startup_cfg.cluster_spread_mode);
+                    quorum_handle.set_pause_on_relayed(startup_cfg.cluster_pause_on_relayed);
+                    cluster_quorum = Some(quorum_handle);
                 }
                 let config = LlamaCppConfig {
                     server_binary_path,
@@ -1978,6 +1984,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let worker = Arc::new(LlamaCppWorker::new(worker_identity, config));
                 // Retire loaded models whose slice plan changes.
                 let _cluster_plan_watcher = worker.watch_cluster_plans();
+                // Unload idle models to release local and helper GPU memory.
+                let _idle_model_watcher = worker.watch_idle_models();
                 resident_models = worker.resident_models_handle();
                 local_worker_uses_rpc_offload = worker.uses_rpc_layer_offload();
                 if local_worker_uses_rpc_offload {

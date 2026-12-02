@@ -3052,6 +3052,7 @@ mod capacity_offer_tests {
         HelperCapacity {
             backend: "metal".to_string(),
             safe_working_set_bytes: 21 << 30,
+            max_budget_bytes: 0,
             devices: 1,
         }
     }

@@ -8,7 +8,9 @@
     type OverviewPayload,
     type ModelEntry,
     type InviteResponse,
+    type ClusterPoolSummary,
     type ClusterQuorumModel,
+    type ClusterSpreadMode,
     type ClusterStatusResponse,
     type PeerEntry,
     type DesktopUpdateCheck,
@@ -33,13 +35,14 @@
   let toast = $state<string | null>(null);
 
   let search = $state("");
-  let filter = $state<"all" | "local" | "sharing">("all");
+  let filter = $state<"all" | "local" | "sharing" | "fits_pool">("all");
   let selectedId = $state<string | null>(null);
   let showDetails = $state(false);
 
   // Modals / Sheets
   let showJoinModal = $state(false);
   let joinInput = $state("");
+  let joinError = $state<string | null>(null);
   let showInviteModal = $state(false);
   let activeInvite = $state<InviteResponse | null>(null);
   let showPeersModal = $state(false);
@@ -58,12 +61,33 @@
   let showAdjustOnboarding = $state(false);
   let clusterSplitDraft = $state("");
   let clusterAutoSplit = $state(true);
+  let clusterSpreadMode = $state<ClusterSpreadMode>("local_first");
+  let clusterPauseOnRelayed = $state<boolean>(true);
+  let savingClusterPolicy = $state(false);
   let clusterHelperBudgetPreset = $state<string>("auto");
   let clusterHelperBudgetCustomGb = $state<string>("");
   let savingHelperBudget = $state(false);
   let rebalancing = $state(false);
   let clusterStatus = $derived(clusterResponse?.status ?? null);
   let clusterQuorum = $derived(clusterStatus?.quorum ?? clusterResponse?.quorum ?? []);
+  let gpuPool = $derived.by<ClusterPoolSummary | null>(() => {
+    if (!overview) return null;
+    if (overview.pool) return overview.pool;
+    const localUsable =
+      overview.status.cluster_helper_budget_bytes ??
+      overview.probe?.hardware.recommended_max_model_bytes ??
+      0;
+    if (localUsable <= 0 && !overview.probe) return null;
+    return {
+      cluster_enabled: Boolean(overview.status.cluster_enabled),
+      spread_mode: overview.status.cluster_spread_mode ?? "local_first",
+      pause_on_relayed: overview.status.cluster_pause_on_relayed ?? true,
+      local_usable_bytes: localUsable,
+      local_backend: overview.probe?.hardware.gpu_backend ?? "cpu",
+      total_pool_bytes: localUsable,
+      online_helpers: [],
+    };
+  });
   let clusterHelperCandidates = $derived.by(() => {
     const map = new Map<string, PeerEntry>();
     for (const peer of clusterStatus?.connected_peers ?? []) {
@@ -85,7 +109,11 @@
   let chatInitialModel = $state<string | null>(null);
   let chatModels = $derived(
     (overview?.models ?? [])
-      .filter((m) => m.can_request || m.available_locally)
+      .filter(
+        (m) =>
+          m.pool_mode !== "needs_memory" &&
+          (m.can_request || m.available_locally || (m.on_device && modelFitsInPool(m))),
+      )
       .map((m) => m.name),
   );
 
@@ -214,12 +242,214 @@
     if (unlistenPopoverAction) unlistenPopoverAction();
   });
 
+  function handleGlobalKeydown(event: KeyboardEvent) {
+    if (event.key !== "Escape") return;
+    if (pendingProvideModel && !busy) {
+      event.preventDefault();
+      pendingProvideModel = null;
+    } else if (showChatModal) {
+      event.preventDefault();
+      showChatModal = false;
+    } else if (showSettingsModal) {
+      event.preventDefault();
+      showSettingsModal = false;
+    } else if (showClusterModal) {
+      event.preventDefault();
+      handleCloseCluster();
+    } else if (showPeersModal) {
+      event.preventDefault();
+      showPeersModal = false;
+    } else if (showInviteModal) {
+      event.preventDefault();
+      showInviteModal = false;
+    } else if (showJoinModal) {
+      event.preventDefault();
+      showJoinModal = false;
+      joinError = null;
+    } else if (showAdjustOnboarding) {
+      event.preventDefault();
+      showAdjustOnboarding = false;
+    }
+  }
+
+  interface PoolFitBadge {
+    label: string;
+    tone: "local" | "sharded" | "needs_memory";
+  }
+
+  function formatPoolMemory(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 GB";
+    const gb = bytes / GIB_BYTES;
+    if (gb >= 10) return `${Math.round(gb)} GB`;
+    if (gb >= 1) return `${Math.round(gb * 10) / 10} GB`;
+    return formatBytes(bytes);
+  }
+
+  function formatBackendShort(backend?: string | null): string {
+    if (!backend) return "";
+    switch (backend.toLowerCase()) {
+      case "metal":
+        return "Metal";
+      case "cuda":
+        return "CUDA";
+      case "vulkan":
+        return "Vulkan";
+      case "rocm":
+        return "ROCm";
+      case "cpu":
+        return "CPU";
+      default:
+        return backend.toUpperCase();
+    }
+  }
+
+  function modelFitsInPool(model: ModelEntry): boolean {
+    if (typeof model.fits_pool === "boolean") return model.fits_pool;
+    if (model.pool_mode === "local" || model.pool_mode === "sharded") return true;
+    if (model.pool_mode === "needs_memory") return false;
+    return Boolean(model.fits_local ?? model.fits_hardware);
+  }
+
+  function modelPoolBadge(model: ModelEntry): PoolFitBadge | null {
+    if (model.pool_mode === "sharded") {
+      const hasSlices =
+        typeof model.online_slices === "number" &&
+        typeof model.required_slices === "number" &&
+        model.required_slices > 0;
+      return {
+        label: hasSlices
+          ? `Ready · Sharded (${model.online_slices}/${model.required_slices})`
+          : "Ready · Sharded",
+        tone: "sharded",
+      };
+    }
+    if (model.pool_mode === "local") {
+      return { label: "Ready · Local", tone: "local" };
+    }
+    if (model.pool_mode === "needs_memory") {
+      const shortfall = model.shortfall_bytes ?? 0;
+      const hasSlices =
+        typeof model.online_slices === "number" &&
+        typeof model.required_slices === "number" &&
+        model.required_slices > 0;
+      const sliceSuffix = hasSlices ? ` (${model.online_slices}/${model.required_slices})` : "";
+      return {
+        label:
+          shortfall > 0
+            ? `Needs +${formatPoolMemory(shortfall)}${sliceSuffix}`
+            : `Needs memory${sliceSuffix}`,
+        tone: "needs_memory",
+      };
+    }
+    if (model.fits_pool === true && model.fits_local === false) {
+      return { label: "Ready · Sharded", tone: "sharded" };
+    }
+    if (model.fits_local === true || model.fits_hardware) {
+      return { label: "Ready · Local", tone: "local" };
+    }
+    if (model.size_bytes > 0 && model.fits_pool === false) {
+      return { label: "Needs memory", tone: "needs_memory" };
+    }
+    return null;
+  }
+
+  function poolPathIndicator(
+    pool: ClusterPoolSummary,
+    activePath?: string | null,
+  ): { label: string; tone: "lan" | "direct" | "relayed" | "paused" | "local" } {
+    const helpers = pool.online_helpers ?? [];
+    if (
+      helpers.some(
+        (h) =>
+          h.state === "paused_relayed" ||
+          h.state === "paused_on_relay" ||
+          (pool.pause_on_relayed && h.path === "relayed"),
+      )
+    ) {
+      return { label: "Paused on Relay", tone: "paused" };
+    }
+    if (helpers.some((h) => h.path === "relayed")) {
+      return { label: "Relayed", tone: "relayed" };
+    }
+    if (helpers.some((h) => h.path === "dcutr")) {
+      return { label: "Direct", tone: "direct" };
+    }
+    if (helpers.some((h) => h.path === "direct" || h.path === "lan")) {
+      return { label: "LAN", tone: "lan" };
+    }
+    if (activePath === "relayed") {
+      return pool.pause_on_relayed && pool.cluster_enabled
+        ? { label: "Paused on Relay", tone: "paused" }
+        : { label: "Relayed", tone: "relayed" };
+    }
+    if (activePath === "dcutr") {
+      return { label: "Direct", tone: "direct" };
+    }
+    if (activePath === "direct") {
+      return { label: "LAN", tone: "lan" };
+    }
+    return { label: "Local", tone: "local" };
+  }
+
+  interface PoolBarSegment {
+    key: string;
+    label: string;
+    bytes: number;
+    backend: string;
+    paused: boolean;
+    variant: "local" | "helper-a" | "helper-b" | "helper-c";
+  }
+
+  function buildPoolSegments(pool: ClusterPoolSummary): PoolBarSegment[] {
+    const segments: PoolBarSegment[] = [];
+    if (pool.local_usable_bytes > 0) {
+      segments.push({
+        key: "local",
+        label: "This Device",
+        bytes: pool.local_usable_bytes,
+        backend: formatBackendShort(pool.local_backend),
+        paused: false,
+        variant: "local",
+      });
+    }
+    const labels = overview?.status.peer_labels ?? {};
+    const variants: Array<"helper-a" | "helper-b" | "helper-c"> = [
+      "helper-a",
+      "helper-b",
+      "helper-c",
+    ];
+    (pool.online_helpers ?? []).forEach((h, idx) => {
+      const paused =
+        h.state === "paused_relayed" ||
+        h.state === "paused_on_relay" ||
+        (pool.pause_on_relayed && h.path === "relayed");
+      if (h.usable_bytes <= 0 && !paused) return;
+      segments.push({
+        key: h.peer_id || `${h.label}-${idx}`,
+        label: (h.peer_id && labels[h.peer_id]) || h.label || `Helper ${idx + 1}`,
+        bytes: h.usable_bytes,
+        backend: formatBackendShort(h.backend),
+        paused,
+        variant: variants[idx % variants.length],
+      });
+    });
+    return segments;
+  }
+
+  function poolBreakdownText(segments: PoolBarSegment[]): string {
+    if (segments.length === 0) return "No GPU capacity reported";
+    return segments
+      .map((seg) => `${seg.label} ${formatPoolMemory(seg.bytes)}${seg.paused ? " (paused)" : ""}`)
+      .join(" + ");
+  }
+
   let filteredModels = $derived.by(() => {
     const list = overview?.models ?? [];
     const q = search.trim().toLowerCase();
     return list.filter((m) => {
       if (filter === "local" && !m.on_device) return false;
       if (filter === "sharing" && !m.providing) return false;
+      if (filter === "fits_pool" && !modelFitsInPool(m)) return false;
       if (q && !m.name.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -370,14 +600,15 @@
     if (!joinInput.trim()) return;
     try {
       busy = true;
-      errorBanner = null;
+      joinError = null;
       await lucidApi.joinInvite(joinInput.trim());
       joinInput = "";
+      joinError = null;
       showJoinModal = false;
       showToast("Join request sent — waiting for approval");
       await refresh();
     } catch (err) {
-      errorBanner = err instanceof Error ? err.message : String(err);
+      joinError = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
     }
@@ -595,6 +826,18 @@
           typeof rawAutoSplit === "boolean"
             ? rawAutoSplit
             : !(response.status.cluster_tensor_split && response.status.cluster_tensor_split.trim().length > 0);
+        const rawSpreadMode =
+          response.status.cluster_spread_mode ??
+          response.cluster_spread_mode ??
+          overview?.pool?.spread_mode ??
+          overview?.status.cluster_spread_mode;
+        clusterSpreadMode = rawSpreadMode === "spread" ? "spread" : "local_first";
+        const rawPauseOnRelayed =
+          response.status.cluster_pause_on_relayed ??
+          response.cluster_pause_on_relayed ??
+          overview?.pool?.pause_on_relayed ??
+          overview?.status.cluster_pause_on_relayed;
+        clusterPauseOnRelayed = typeof rawPauseOnRelayed === "boolean" ? rawPauseOnRelayed : true;
       }
     } catch {
       if (!preserveDrafts && request === clusterRequest) {
@@ -686,6 +929,60 @@
       }
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleSpreadModeChange(mode: ClusterSpreadMode) {
+    if (mode === clusterSpreadMode || savingClusterPolicy || busy) return;
+    const prev = clusterSpreadMode;
+    clusterSpreadMode = mode;
+    savingClusterPolicy = true;
+    clusterError = null;
+    try {
+      const status = await lucidApi.updateSettings({ cluster_spread_mode: mode });
+      if (overview) overview = { ...overview, status };
+      await refresh(true);
+      if (showClusterModal) await loadClusterStatus();
+      showToast(
+        mode === "spread"
+          ? "Slice distribution set to Spread Across GPUs"
+          : "Slice distribution set to Local First",
+      );
+    } catch (err) {
+      clusterSpreadMode = prev;
+      if (showClusterModal) {
+        clusterError =
+          err instanceof Error ? err.message : "Could not update slice distribution mode.";
+      }
+    } finally {
+      savingClusterPolicy = false;
+    }
+  }
+
+  async function handleTogglePauseOnRelayed(enabled: boolean) {
+    if (savingClusterPolicy || busy) return;
+    const prev = clusterPauseOnRelayed;
+    clusterPauseOnRelayed = enabled;
+    savingClusterPolicy = true;
+    clusterError = null;
+    try {
+      const status = await lucidApi.updateSettings({ cluster_pause_on_relayed: enabled });
+      if (overview) overview = { ...overview, status };
+      await refresh(true);
+      if (showClusterModal) await loadClusterStatus();
+      showToast(
+        enabled
+          ? "GPU slicing will pause on cellular & relayed links"
+          : "GPU slicing allowed over relayed links",
+      );
+    } catch (err) {
+      clusterPauseOnRelayed = prev;
+      if (showClusterModal) {
+        clusterError =
+          err instanceof Error ? err.message : "Could not update relayed-link guard setting.";
+      }
+    } finally {
+      savingClusterPolicy = false;
     }
   }
 
@@ -836,17 +1133,125 @@
     <div class="toast">{toast}</div>
   {/if}
 
+  {#if gpuPool}
+    {@const poolSegs = buildPoolSegments(gpuPool)}
+    {@const pathInfo = poolPathIndicator(gpuPool, overview?.status.active_path)}
+    {@const poolTotal = gpuPool.total_pool_bytes > 0 ? gpuPool.total_pool_bytes : gpuPool.local_usable_bytes}
+    <section class="pool-strip" aria-label="Available GPU Pool">
+      <div class="pool-card">
+        <div class="pool-top">
+          <div class="pool-summary">
+            <span class="pool-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 0 0 2.25-2.25V6.75a2.25 2.25 0 0 0-2.25-2.25H6.75A2.25 2.25 0 0 0 4.5 6.75v10.5a2.25 2.25 0 0 0 2.25 2.25Zm.75-12h9v9h-9v-9Z" />
+              </svg>
+            </span>
+            <div class="pool-title-group">
+              <div class="pool-headline">
+                <span class="pool-label">Available GPU Pool:</span>
+                <strong class="pool-total">{formatPoolMemory(poolTotal)}</strong>
+                <span class="pool-breakdown">· {poolBreakdownText(poolSegs)}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="pool-actions">
+            <span
+              class="pool-path-pill"
+              class:lan={pathInfo.tone === "lan"}
+              class:direct={pathInfo.tone === "direct"}
+              class:relayed={pathInfo.tone === "relayed"}
+              class:paused={pathInfo.tone === "paused"}
+              title={pathInfo.tone === "paused"
+                ? "GPU slicing paused on relayed or cellular link — local models remain available"
+                : `Active cluster path: ${pathInfo.label}`}
+            >
+              <span class="pool-path-dot"></span>
+              {pathInfo.label}
+            </span>
+            {#if !overview?.status.tor_socks5_active}
+              <button
+                class="pool-action-btn"
+                onclick={() => (showAdjustOnboarding = true)}
+                disabled={!overview}
+                title="Adjust memory and disk allocation for this device"
+              >
+                <svg class="pool-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75" />
+                </svg>
+                <span>Allocation</span>
+              </button>
+            {/if}
+            <button
+              class="pool-action-btn"
+              onclick={handleOpenCluster}
+              disabled={!overview}
+              title="Configure Trusted-Circle GPU cluster, slice distribution, and relay guard"
+            >
+              <svg class="pool-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6.429 9.75 2.25 12l4.179 2.25m0-4.5 5.571 3 5.571-3m-11.142 0L2.25 7.5 12 2.25l9.75 5.25-4.179 2.25m0 0L21.75 12l-4.179 2.25m0 0 4.179 2.25L12 21.75 2.25 16.5l4.179-2.25m11.142 0-5.571 3-5.571-3" />
+              </svg>
+              <span>Cluster</span>
+            </button>
+          </div>
+        </div>
+
+        {#if poolSegs.length > 0}
+          <div class="pool-bar" role="img" aria-label={`GPU pool allocation: ${poolBreakdownText(poolSegs)}`}>
+            {#each poolSegs as seg (seg.key)}
+              <div
+                class="pool-seg {seg.variant}"
+                class:paused={seg.paused}
+                style={`flex-grow: ${Math.max(seg.bytes, 1)};`}
+                title={`${seg.label}: ${formatPoolMemory(seg.bytes)}${seg.backend ? ` · ${seg.backend}` : ""}${seg.paused ? " · Paused on Relay" : ""}`}
+              >
+                <span class="pool-seg-text">
+                  {seg.label} · {formatPoolMemory(seg.bytes)}
+                </span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    </section>
+  {/if}
+
   <div class="workspace">
     <aside class="sidebar">
       <div class="sidebar-controls">
         <input type="search" placeholder="Find a model…" bind:value={search} />
-        <div class="segmented">
-          <button class:active={filter === "all"} onclick={() => (filter = "all")}>All</button>
-          <button class:active={filter === "local"} onclick={() => (filter = "local")}>
-            On Device
+        <div class="segmented" role="tablist" aria-label="Filter models">
+          <button
+            class:active={filter === "all"}
+            onclick={() => (filter = "all")}
+            role="tab"
+            aria-selected={filter === "all"}
+          >
+            All
           </button>
-          <button class:active={filter === "sharing"} onclick={() => (filter = "sharing")}>
+          <button
+            class:active={filter === "local"}
+            onclick={() => (filter = "local")}
+            role="tab"
+            aria-selected={filter === "local"}
+          >
+            Local
+          </button>
+          <button
+            class:active={filter === "sharing"}
+            onclick={() => (filter = "sharing")}
+            role="tab"
+            aria-selected={filter === "sharing"}
+          >
             Sharing
+          </button>
+          <button
+            class:active={filter === "fits_pool"}
+            onclick={() => (filter = "fits_pool")}
+            role="tab"
+            aria-selected={filter === "fits_pool"}
+          >
+            Fits in pool
           </button>
         </div>
       </div>
@@ -854,13 +1259,18 @@
       <div class="model-list">
         {#if filteredModels.length === 0}
           <div class="empty-list">
-            <p class="empty-title">No models here yet</p>
+            <p class="empty-title">No models match</p>
             <p class="empty-sub">
-              Add a local model folder or join a network invite to see available models.
+              {#if filter === "fits_pool"}
+                No models currently fit in your available GPU pool. Connect a trusted helper or adjust allocation.
+              {:else}
+                Add a local model folder or join a network invite to see available models.
+              {/if}
             </p>
           </div>
         {:else}
           {#each filteredModels as model (model.id)}
+            {@const fitBadge = modelPoolBadge(model)}
             <button
               class="model-row"
               class:selected={selectedId === model.id}
@@ -874,7 +1284,7 @@
                 {#if model.providing && model.available_locally}
                   <span class="chip sharing">Providing</span>
                 {:else if model.needs_restart}
-                  <span class="chip">Restart to load</span>
+                  <span class="chip">Restart</span>
                 {:else if model.peer_count > 0}
                   <span class="chip">{model.peer_count} {model.peer_count === 1 ? "peer" : "peers"}</span>
                 {/if}
@@ -885,6 +1295,18 @@
                   <span>· {formatBytes(model.size_bytes)}</span>
                 {/if}
               </div>
+              {#if fitBadge}
+                <div class="row-fit">
+                  <span
+                    class="fit-chip"
+                    class:local={fitBadge.tone === "local"}
+                    class:sharded={fitBadge.tone === "sharded"}
+                    class:needs-memory={fitBadge.tone === "needs_memory"}
+                  >
+                    {fitBadge.label}
+                  </span>
+                </div>
+              {/if}
             </button>
           {/each}
         {/if}
@@ -899,10 +1321,28 @@
 
     <main class="detail">
       {#if selectedModel}
+        {@const selectedFitBadge = modelPoolBadge(selectedModel)}
+        {@const selectedCanRun =
+          selectedModel.pool_mode !== "needs_memory" &&
+          (selectedModel.can_request ||
+            selectedModel.available_locally ||
+            (selectedModel.on_device && modelFitsInPool(selectedModel) && !selectedModel.needs_restart))}
         <div class="detail-inner">
           <div class="detail-header">
             <div>
-              <h1>{selectedModel.name}</h1>
+              <div class="detail-title-row">
+                <h1>{selectedModel.name}</h1>
+                {#if selectedFitBadge}
+                  <span
+                    class="badge fit-badge"
+                    class:on={selectedFitBadge.tone === "local"}
+                    class:sharded={selectedFitBadge.tone === "sharded"}
+                    class:warn={selectedFitBadge.tone === "needs_memory"}
+                  >
+                    {selectedFitBadge.label}
+                  </span>
+                {/if}
+              </div>
               <p class="subtitle">
                 {sourceLabel(selectedModel.source)}
                 {#if selectedModel.size_bytes > 0}
@@ -927,11 +1367,18 @@
                   <span class="mono">{overview?.status.api_address ?? "http://127.0.0.1:11435"}</span>
                 </div>
               </div>
-              <span class="badge" class:on={selectedModel.available_locally || selectedModel.can_request}>
-                {#if selectedModel.available_locally || selectedModel.can_request}
-                  Ready
-                {:else if selectedModel.needs_restart}
+              <span
+                class="badge"
+                class:on={selectedCanRun && selectedFitBadge?.tone !== "sharded"}
+                class:sharded={selectedCanRun && selectedFitBadge?.tone === "sharded"}
+                class:warn={!selectedCanRun && selectedFitBadge?.tone === "needs_memory"}
+              >
+                {#if selectedModel.needs_restart}
                   Restart to load
+                {:else if selectedCanRun}
+                  {selectedFitBadge ? selectedFitBadge.label : "Ready"}
+                {:else if selectedFitBadge?.tone === "needs_memory"}
+                  {selectedFitBadge.label}
                 {:else}
                   Join or enable
                 {/if}
@@ -947,10 +1394,14 @@
                   {#if selectedModel.needs_restart}
                     Approved to provide — restart the LUCID service to start the local inference worker
                   {:else if selectedModel.providing}
-                    Sharing with your authorized network · auto-pauses on battery & high heat
+                    Sharing with your authorized network · auto-pauses on battery &amp; high heat
                   {:else if !selectedModel.on_device}
                     Only models stored on this device can be provided right now
-                  {:else if !selectedModel.fits_hardware}
+                  {:else if selectedModel.pool_mode === "sharded" || (selectedModel.fits_pool === true && selectedModel.fits_local === false)}
+                    Fits in your cluster GPU pool — runs sharded across trusted devices
+                  {:else if selectedModel.pool_mode === "needs_memory" && (selectedModel.shortfall_bytes ?? 0) > 0}
+                    Needs +{formatPoolMemory(selectedModel.shortfall_bytes ?? 0)} more GPU pool memory to run smoothly
+                  {:else if !selectedModel.fits_hardware && !modelFitsInPool(selectedModel)}
                     Larger than recommended memory for this machine
                   {:else}
                     Off by default — LUCID always asks permission before sharing your hardware
@@ -968,7 +1419,7 @@
           </section>
 
           <div class="cta-row">
-            {#if selectedModel.can_request || selectedModel.available_locally}
+            {#if selectedCanRun}
               <button
                 class="primary"
                 onclick={() => {
@@ -1061,11 +1512,31 @@
   />
 {/if}
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
+{#snippet modalCloseBtn(onClose: () => void, disabled = false)}
+  <button
+    type="button"
+    class="ghost modal-close-btn"
+    onclick={onClose}
+    {disabled}
+    aria-label="Close"
+    title="Close (Esc)"
+  >
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M5 5l10 10M15 5 5 15" />
+    </svg>
+  </button>
+{/snippet}
+
 <!-- Permission Confirmation Before Providing a Model -->
 {#if pendingProvideModel}
   <div class="backdrop">
-    <div class="modal">
-      <h2>Permission to provide {pendingProvideModel.name}?</h2>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="provide-confirm-title">
+      <div class="modal-head">
+        <h2 id="provide-confirm-title">Permission to provide {pendingProvideModel.name}?</h2>
+        {@render modalCloseBtn(() => (pendingProvideModel = null), busy)}
+      </div>
       <p class="subtitle">
         Only people you explicitly invite will be able to send inference requests to this machine. LUCID automatically pauses when on battery or above 75 °C.
       </p>
@@ -1097,19 +1568,36 @@
 <!-- Join Invite Modal -->
 {#if showJoinModal}
   <div class="backdrop">
-    <div class="modal">
-      <h2>Join a Network</h2>
-      <p class="subtitle">
-        Paste a <span class="mono">lucid://join/…</span> invitation link from someone you trust. Your private key never leaves this device.
-      </p>
-      <input
-        type="password"
-        placeholder="Paste lucid://join/… invitation"
-        bind:value={joinInput}
-        onkeydown={(e) => e.key === "Enter" && handleJoinInvite()}
-      />
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="join-modal-title">
+      <div class="modal-head">
+        <h2 id="join-modal-title">Join a Network</h2>
+        {@render modalCloseBtn(() => {
+          showJoinModal = false;
+          joinError = null;
+        })}
+      </div>
+      <div class="modal-body">
+        <p class="subtitle">
+          Paste a <span class="mono">lucid://join/…</span> invitation link from someone you trust. Your private key never leaves this device.
+        </p>
+        <input
+          type="password"
+          placeholder="Paste lucid://join/… invitation"
+          bind:value={joinInput}
+          oninput={() => (joinError = null)}
+          onkeydown={(e) => e.key === "Enter" && handleJoinInvite()}
+        />
+        {#if joinError}
+          <div class="modal-error" role="alert">{joinError}</div>
+        {/if}
+      </div>
       <div class="modal-actions">
-        <button onclick={() => (showJoinModal = false)}>Cancel</button>
+        <button
+          onclick={() => {
+            showJoinModal = false;
+            joinError = null;
+          }}
+        >Cancel</button>
         <button class="primary" onclick={handleJoinInvite} disabled={busy || !joinInput.trim()}>
           Join Network
         </button>
@@ -1121,8 +1609,11 @@
 <!-- Share Invite Modal -->
 {#if showInviteModal && activeInvite}
   <div class="backdrop">
-    <div class="modal">
-      <h2>Share Network Invite</h2>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
+      <div class="modal-head">
+        <h2 id="invite-modal-title">Share Network Invite</h2>
+        {@render modalCloseBtn(() => (showInviteModal = false))}
+      </div>
       <p class="subtitle">
         Send this one-time link to a device you trust. Clicking it opens LUCID directly. Valid for 30 minutes.
       </p>
@@ -1143,31 +1634,73 @@
 {#snippet connectionList(peers: PeerEntry[] | null | undefined)}
   {#if !peers}
     <p class="row-help">Connection details unavailable.</p>
-  {:else if peers.length === 0}
-    <p class="row-help">No connected peers reported.</p>
   {:else}
-    {@const orderedPeers = [...peers].sort(
-      (a, b) => Number(b.authorized === true) - Number(a.authorized === true),
-    )}
-    <ul class="peer-list connection-list">
-      {#each orderedPeers as peer (peer.peer_id)}
-        <li class="peer-row">
-          <span class="mono">{shortPeerId(peer.peer_id)}</span>
-          <span class="peer-badges">
-            <span class="chip" class:sharing={peer.authorized === true}>
-              {#if peer.authorized === true}
-                Circle authorized
-              {:else if peer.authorized === false}
-                Other connection
-              {:else}
-                Authorization unknown
-              {/if}
-            </span>
-            <span class="chip">{connectionPathLabel(peer.path)}</span>
-          </span>
-        </li>
-      {/each}
-    </ul>
+    {@const trustedPeers = peers.filter((p) => p.authorized === true)}
+    {@const meshPeers = peers.filter((p) => p.authorized !== true)}
+    {@const labels = overview?.status.peer_labels ?? {}}
+    <div class="peer-group">
+      <div class="peer-group-head">
+        <span class="peer-group-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z" />
+          </svg>
+        </span>
+        <h4 class="row-label">Your Trusted Circle ({trustedPeers.length})</h4>
+      </div>
+      {#if trustedPeers.length === 0}
+        <p class="row-help">
+          No trusted circle devices connected yet. Use Share Invite or Join Invite to pair your devices.
+        </p>
+      {:else}
+        <ul class="peer-list connection-list">
+          {#each trustedPeers as peer (peer.peer_id)}
+            <li class="peer-row trusted-row">
+              <div class="peer-identity">
+                {#if labels[peer.peer_id]}
+                  <span class="peer-friendly">{labels[peer.peer_id]}</span>
+                  <span class="mono peer-id-sub">{shortPeerId(peer.peer_id)}</span>
+                {:else}
+                  <span class="mono">{shortPeerId(peer.peer_id)}</span>
+                {/if}
+              </div>
+              <span class="peer-badges">
+                <span class="chip sharing">Circle authorized</span>
+                <span class="chip">{connectionPathLabel(peer.path)}</span>
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+
+    <details class="mesh-disclosure">
+      <summary class="mesh-summary">
+        <svg class="mesh-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m7.5 5 5 5-5 5" />
+        </svg>
+        <span>Relay &amp; mesh connections ({meshPeers.length})</span>
+      </summary>
+      <p class="row-help mesh-note">
+        Bootstrap relay and DHT transport peers only — they cannot access your GPU, prompts, or models.
+      </p>
+      {#if meshPeers.length > 0}
+        <ul class="peer-list connection-list">
+          {#each meshPeers as peer (peer.peer_id)}
+            <li class="peer-row">
+              <span class="mono">{shortPeerId(peer.peer_id)}</span>
+              <span class="peer-badges">
+                <span class="chip">
+                  {peer.authorized === false ? "Transport only" : "Unverified"}
+                </span>
+                <span class="chip">{connectionPathLabel(peer.path)}</span>
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="row-help">No relay or mesh connections active.</p>
+      {/if}
+    </details>
   {/if}
 {/snippet}
 
@@ -1175,16 +1708,17 @@
 {#if showPeersModal && overview}
   <div class="backdrop">
     <div class="modal peers-modal" role="dialog" aria-modal="true" aria-labelledby="peers-title">
-      <h2 id="peers-title">Peers</h2>
+      <div class="modal-head">
+        <h2 id="peers-title">Peers</h2>
+        {@render modalCloseBtn(() => (showPeersModal = false))}
+      </div>
       <section class="card compact">
         <h3 class="row-label">Network enrollment</h3>
-        <p class="row-help">{deviceEnrollment}.</p>
+        <p class="row-help">
+          {deviceEnrollment}. Active path · {connectionPathLabel(overview.status.active_path)}.
+        </p>
       </section>
       <section class="connection-section">
-        <h3 class="row-label">
-          Network connections{#if overview.peers} ({overview.peers.length}){/if}
-        </h3>
-        <p class="row-help">Active network path · {connectionPathLabel(overview.status.active_path)}</p>
         {@render connectionList(overview.peers)}
       </section>
       <div class="modal-actions">
@@ -1198,7 +1732,10 @@
 {#if showClusterModal}
   <div class="backdrop">
     <div class="modal wide cluster-modal" role="dialog" aria-modal="true" aria-labelledby="cluster-title">
-      <h2 id="cluster-title">Trusted-Circle Cluster</h2>
+      <div class="modal-head">
+        <h2 id="cluster-title">Trusted-Circle Cluster</h2>
+        {@render modalCloseBtn(handleCloseCluster)}
+      </div>
       <p class="subtitle">
         Tier 1 shares model activations with enrolled circle devices so they can run a model together.
         Everyone operating those devices must be fully trusted with the activations. Per llama.cpp's
@@ -1367,6 +1904,68 @@
 
           <div class="divider compact-divider"></div>
 
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Slice Distribution</div>
+              <p class="row-help">
+                {#if clusterSpreadMode === "spread"}
+                  Spreads active model slices across this device and online circle GPUs.
+                {:else}
+                  Runs models on this GPU when they fit locally, and shards larger models across helpers.
+                {/if}
+              </p>
+            </div>
+            <div class="theme-segmented" role="radiogroup" aria-label="Slice Distribution">
+              <button
+                type="button"
+                class="theme-seg-btn"
+                class:active={clusterSpreadMode === "local_first"}
+                role="radio"
+                aria-checked={clusterSpreadMode === "local_first"}
+                disabled={savingClusterPolicy || busy}
+                onclick={() => handleSpreadModeChange("local_first")}
+              >
+                Local First
+              </button>
+              <button
+                type="button"
+                class="theme-seg-btn"
+                class:active={clusterSpreadMode === "spread"}
+                role="radio"
+                aria-checked={clusterSpreadMode === "spread"}
+                disabled={savingClusterPolicy || busy}
+                onclick={() => handleSpreadModeChange("spread")}
+              >
+                Spread Across GPUs
+              </button>
+            </div>
+          </div>
+
+          <div class="divider compact-divider"></div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Pause GPU slicing on cellular / relayed links</div>
+              <p class="row-help">
+                Automatically falls back to local models when roaming off LAN or direct paths to avoid slow relay transfers.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={clusterPauseOnRelayed}
+              aria-label="Pause GPU slicing on cellular or relayed links"
+              class="hig-switch"
+              class:on={clusterPauseOnRelayed}
+              disabled={savingClusterPolicy || busy}
+              onclick={() => handleTogglePauseOnRelayed(!clusterPauseOnRelayed)}
+            >
+              <span class="hig-switch-knob"></span>
+            </button>
+          </div>
+
+          <div class="divider compact-divider"></div>
+
           <div class="toggle-row helper-budget-row">
             <div>
               <label class="row-label" for="helper-budget-select">Share up to X GB as helper</label>
@@ -1494,23 +2093,38 @@
           <h3 class="row-label" id="cluster-memory-title">Available memory</h3>
           <dl class="cluster-memory">
             <div>
-              <dt>This device · reported capacity</dt>
+              <dt>This device · usable capacity</dt>
               <dd>
-                {clusterMemory === "—" ? "Unavailable" : clusterMemory}
-                {#if clusterMemory !== "—" && clusterStatus.local_node?.backend}
-                  <span class="chip">{clusterStatus.local_node.backend}</span>
+                {#if gpuPool && gpuPool.local_usable_bytes > 0}
+                  {formatPoolMemory(gpuPool.local_usable_bytes)}
+                {:else}
+                  {clusterMemory === "—" ? "Unavailable" : clusterMemory}
+                {/if}
+                {#if gpuPool?.local_backend || clusterStatus.local_node?.backend}
+                  <span class="chip">{formatBackendShort(gpuPool?.local_backend ?? clusterStatus.local_node?.backend)}</span>
                 {/if}
               </dd>
             </div>
             <div>
               <dt>Pool across eligible devices</dt>
-              <dd>Unavailable</dd>
+              <dd>
+                {#if gpuPool && gpuPool.total_pool_bytes > 0}
+                  {formatPoolMemory(gpuPool.total_pool_bytes)}
+                  <span class="chip sharing">
+                    {gpuPool.online_helpers.length + 1} {gpuPool.online_helpers.length === 0 ? "device" : "devices"}
+                  </span>
+                {:else}
+                  Unavailable
+                {/if}
+              </dd>
             </div>
           </dl>
-          <p class="row-help" id="cluster-preview-unavailable">
-            Pooled memory and layer split preview need per-device capacity, which this daemon
-            does not report.
-          </p>
+          {#if !gpuPool || gpuPool.total_pool_bytes <= 0}
+            <p class="row-help" id="cluster-preview-unavailable">
+              Pooled memory and layer split preview need per-device capacity, which this daemon
+              does not report.
+            </p>
+          {/if}
         </section>
 
         <section class="connection-section">
@@ -1520,9 +2134,7 @@
       {/if}
 
       <div class="modal-actions">
-        {#if clusterStatus}
-          <button disabled aria-describedby="cluster-preview-unavailable">Preview Layer Split</button>
-        {:else if !clusterLoading}
+        {#if !clusterStatus && !clusterLoading}
           <button onclick={() => loadClusterStatus()}>Retry</button>
         {/if}
         <button class="primary" onclick={handleCloseCluster}>Done</button>
@@ -1535,7 +2147,13 @@
 {#if showChatModal}
   <div class="backdrop">
     <div class="modal wide chat-modal" role="dialog" aria-modal="true" aria-labelledby="lucid-chat-title">
-      <ChatPanel models={chatModels} initialModel={chatInitialModel} onCopy={copyText} />
+      <ChatPanel
+        models={chatModels}
+        initialModel={chatInitialModel}
+        onCopy={copyText}
+        onClose={() => (showChatModal = false)}
+        bare
+      />
       <div class="modal-actions">
         <button onclick={() => (showChatModal = false)}>Close</button>
       </div>
@@ -1546,8 +2164,11 @@
 <!-- Settings & Safety Modal -->
 {#if showSettingsModal && overview}
   <div class="backdrop">
-    <div class="modal wide">
-      <h2>Settings & Safety</h2>
+    <div class="modal wide settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-head">
+        <h2 id="settings-title">Settings &amp; Safety</h2>
+        {@render modalCloseBtn(() => (showSettingsModal = false))}
+      </div>
 
       <div class="card compact">
         <div class="toggle-row">
@@ -1828,6 +2449,17 @@
     border-bottom: 1px solid rgba(220, 38, 38, 0.25);
   }
 
+  .modal-error {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    line-height: 1.4;
+    background: rgba(220, 38, 38, 0.12);
+    color: var(--red);
+    border: 1px solid rgba(220, 38, 38, 0.28);
+  }
+
   .toast {
     position: fixed;
     bottom: 20px;
@@ -1866,8 +2498,8 @@
   }
 
   .segmented {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    display: flex;
+    align-items: center;
     background: var(--bg-subtle);
     padding: 3px;
     border-radius: var(--radius-sm);
@@ -1875,11 +2507,13 @@
   }
 
   .segmented button {
+    flex: 1 1 auto;
     border: none;
     background: transparent;
     padding: 5px 6px;
-    font-size: 12px;
+    font-size: 11.5px;
     border-radius: 7px;
+    white-space: nowrap;
   }
 
   .segmented button.active {
@@ -2123,10 +2757,12 @@
   .modal {
     width: 100%;
     max-width: 460px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: 16px;
-    padding: 22px 24px;
+    padding: 0 24px;
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.25);
     display: flex;
     flex-direction: column;
@@ -2137,14 +2773,66 @@
     max-width: 560px;
   }
 
+  .modal-head {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0 -24px;
+    padding: 18px 20px 12px 24px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .modal-head h2 {
+    margin: 0;
+    font-size: 18px;
+    line-height: 1.25;
+  }
+
+  .modal-close-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .modal-close-btn:hover:not(:disabled) {
+    color: var(--text);
+  }
+
+  .modal-close-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+
   .chat-modal {
-    height: min(680px, 100%);
+    height: min(680px, calc(100vh - 40px));
     min-height: 0;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .chat-modal > .modal-actions {
+    margin: 0;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-elevated);
   }
 
   .cluster-modal,
-  .peers-modal {
-    max-height: 100%;
+  .peers-modal,
+  .settings-modal {
+    max-height: calc(100vh - 40px);
     overflow-y: auto;
   }
 
@@ -2204,10 +2892,16 @@
   }
 
   .modal-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 3;
     display: flex;
     justify-content: flex-end;
     gap: 10px;
-    margin-top: 4px;
+    margin: auto -24px 0;
+    padding: 12px 24px 18px;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border);
   }
 
   .section-title {
@@ -2471,5 +3165,405 @@
     background: var(--bg-elevated);
     color: inherit;
     font-size: 12.5px;
+  }
+
+  /* Live GPU Pool Bar */
+  .pool-strip {
+    padding: 10px 18px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .pool-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    box-shadow: var(--shadow);
+  }
+
+  .pool-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .pool-summary {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .pool-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: var(--bg-subtle);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .pool-icon svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+
+  .pool-title-group {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .pool-headline {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+
+  .pool-label {
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .pool-total {
+    color: var(--text);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pool-breakdown {
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pool-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .pool-path-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .pool-path-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .pool-path-pill.lan,
+  .pool-path-pill.direct {
+    background: rgba(40, 167, 69, 0.14);
+    border-color: rgba(40, 167, 69, 0.3);
+    color: var(--green);
+  }
+
+  .pool-path-pill.lan .pool-path-dot,
+  .pool-path-pill.direct .pool-path-dot {
+    background: var(--green);
+  }
+
+  .pool-path-pill.relayed,
+  .pool-path-pill.paused {
+    background: rgba(217, 119, 6, 0.14);
+    border-color: rgba(217, 119, 6, 0.34);
+    color: var(--amber);
+  }
+
+  .pool-path-pill.relayed .pool-path-dot,
+  .pool-path-pill.paused .pool-path-dot {
+    background: var(--amber);
+  }
+
+  .pool-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border-radius: 7px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+
+  .pool-action-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .pool-btn-icon {
+    width: 13px;
+    height: 13px;
+    display: block;
+    color: var(--text-secondary);
+  }
+
+  .pool-bar {
+    display: flex;
+    gap: 3px;
+    height: 22px;
+    width: 100%;
+  }
+
+  .pool-seg {
+    min-width: 36px;
+    border-radius: 6px;
+    padding: 0 8px;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    border: 1px solid transparent;
+  }
+
+  .pool-seg-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pool-seg.local {
+    background: rgba(0, 113, 227, 0.14);
+    border-color: rgba(0, 113, 227, 0.32);
+    color: var(--accent);
+  }
+
+  .pool-seg.helper-a {
+    background: rgba(40, 167, 69, 0.14);
+    border-color: rgba(40, 167, 69, 0.32);
+    color: var(--green);
+  }
+
+  .pool-seg.helper-b {
+    background: rgba(14, 165, 233, 0.14);
+    border-color: rgba(14, 165, 233, 0.34);
+    color: var(--pool-b-text);
+  }
+
+  .pool-seg.helper-c {
+    background: rgba(139, 92, 246, 0.14);
+    border-color: rgba(139, 92, 246, 0.34);
+    color: var(--pool-c-text);
+  }
+
+  .pool-seg.paused {
+    background: rgba(217, 119, 6, 0.12);
+    border-color: rgba(217, 119, 6, 0.42);
+    border-style: dashed;
+    color: var(--amber);
+    opacity: 0.85;
+  }
+
+  /* Model Fit Badges */
+  .row-fit {
+    display: flex;
+    align-items: center;
+    margin-top: 2px;
+  }
+
+  .fit-chip {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fit-chip.local {
+    background: rgba(40, 167, 69, 0.14);
+    color: var(--green);
+  }
+
+  .fit-chip.sharded {
+    background: rgba(0, 113, 227, 0.14);
+    color: var(--accent);
+  }
+
+  .fit-chip.needs-memory {
+    background: rgba(217, 119, 6, 0.15);
+    color: var(--amber);
+  }
+
+  .detail-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .badge.sharded {
+    background: rgba(0, 113, 227, 0.15);
+    color: var(--accent);
+  }
+
+  .badge.warn {
+    background: rgba(217, 119, 6, 0.15);
+    color: var(--amber);
+  }
+
+  /* Apple HIG Switch */
+  .hig-switch {
+    width: 40px;
+    height: 24px;
+    border-radius: 999px;
+    border: none;
+    background: var(--pop-switch-off, rgba(120, 120, 128, 0.34));
+    padding: 2px;
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 150ms ease;
+  }
+
+  .hig-switch:hover:not(:disabled) {
+    background: var(--pop-switch-off, rgba(120, 120, 128, 0.42));
+  }
+
+  .hig-switch.on,
+  .hig-switch.on:hover:not(:disabled) {
+    background: var(--green);
+  }
+
+  .hig-switch-knob {
+    display: block;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+    transform: translateX(0);
+    transition: transform 150ms ease;
+  }
+
+  .hig-switch.on .hig-switch-knob {
+    transform: translateX(16px);
+  }
+
+  /* Peers Modal Cleanup */
+  .peer-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .peer-group-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .peer-group-head h4 {
+    margin: 0;
+    font-size: 13px;
+  }
+
+  .peer-group-icon {
+    width: 16px;
+    height: 16px;
+    color: var(--green);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .peer-group-icon svg {
+    width: 16px;
+    height: 16px;
+    display: block;
+  }
+
+  .trusted-row {
+    border: 1px solid rgba(40, 167, 69, 0.22);
+  }
+
+  .peer-identity {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .peer-friendly {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .peer-id-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .mesh-disclosure {
+    margin-top: 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: var(--bg-subtle);
+  }
+
+  .mesh-summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    list-style: none;
+    user-select: none;
+  }
+
+  .mesh-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .mesh-chevron {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    transition: transform 140ms ease;
+  }
+
+  .mesh-disclosure[open] .mesh-chevron {
+    transform: rotate(90deg);
+  }
+
+  .mesh-note {
+    margin: 6px 0 8px !important;
+    font-size: 12px;
   }
 </style>

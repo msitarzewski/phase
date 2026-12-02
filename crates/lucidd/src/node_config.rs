@@ -78,6 +78,17 @@ pub enum ClusterSplitMode {
     Default,
 }
 
+/// How slice-quorum planning distributes slices across Local + online helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClusterSpreadMode {
+    /// Fill local GPU memory first and spill only overflow slices to helpers.
+    #[default]
+    LocalFirst,
+    /// Distribute slices proportionally across local + online helpers by usable capacity.
+    Spread,
+}
+
 /// A local model file explicitly approved by the user for serving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedModelSource {
@@ -141,6 +152,15 @@ pub struct NodeConfig {
     /// Ignored while a manual `cluster_tensor_split` is set.
     #[serde(default = "default_true")]
     pub cluster_auto_split: bool,
+    /// Coordinator side: slice placement policy across Local + online helpers
+    /// (`local_first` packs local GPU first; `spread` distributes proportionally).
+    #[serde(default)]
+    pub cluster_spread_mode: ClusterSpreadMode,
+    /// Coordinator side: automatically exclude helpers whose live transport
+    /// path is `"relayed"` (e.g. cellular roaming) so sharding falls back to
+    /// local-only without burning metered data.
+    #[serde(default)]
+    pub cluster_pause_on_relayed: bool,
     /// Optional custom relay/bootstrap multiaddrs (empty = use default
     /// `bootstrap.phasebased.net` DNS TXT discovery).
     pub bootstrap_peers: Vec<String>,
@@ -177,6 +197,8 @@ impl Default for NodeConfig {
             cluster_helper_budget_bytes: None,
             cluster_slice_overrides: BTreeMap::new(),
             cluster_auto_split: true,
+            cluster_spread_mode: ClusterSpreadMode::LocalFirst,
+            cluster_pause_on_relayed: false,
             bootstrap_peers: Vec::new(),
             device_name: None,
             disk_budget_bytes: None,
@@ -576,6 +598,8 @@ mod tests {
         assert!(cfg.cluster_slice_overrides.is_empty());
         assert!(cfg.cluster_auto_split, "automatic splitting defaults on");
         assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Auto);
+        assert_eq!(cfg.cluster_spread_mode, ClusterSpreadMode::LocalFirst);
+        assert!(!cfg.cluster_pause_on_relayed);
     }
 
     #[test]

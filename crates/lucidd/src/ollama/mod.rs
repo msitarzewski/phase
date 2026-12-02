@@ -1275,7 +1275,23 @@ fn public_dispatch_error(error: &RouterError) -> &'static str {
             "Access is not authorized. Join with a valid network invitation."
         }
         RouterError::Relay(_) => "Network model request failed. Check your connection or retry.",
-        RouterError::Worker(_) => "Local model execution failed.",
+        RouterError::Worker(detail) => {
+            let lower = detail.to_string().to_ascii_lowercase();
+            if lower.contains("rpc")
+                && (lower.contains("allocate") || lower.contains("out of memory"))
+            {
+                "Cluster helper GPU ran out of memory while loading this model. Close other GPU workloads on your helper or lower its share budget."
+            } else if lower.contains("failed to allocate")
+                || lower.contains("unable to allocate")
+                || lower.contains("out of memory")
+            {
+                "Local GPU ran out of memory while loading this model. Lower context size, enable q8_0 KV cache, or free GPU memory."
+            } else if lower.contains("did not become healthy in time") {
+                "Model timed out while loading across the cluster. Try again — weights already cached on helpers will load much faster."
+            } else {
+                "Local model execution failed."
+            }
+        }
         RouterError::Refused { .. } => "Request refused by operator policy.",
         RouterError::NoLocalWorker => "No eligible model worker is available.",
         RouterError::RequestTooLarge { .. } => REMOTE_INPUT_TOO_LARGE,
@@ -1539,6 +1555,8 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "tor_socks5_proxy": state.tor_socks5_proxy,
             "device_name": node_cfg.device_name,
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
+            "cluster_spread_mode": node_cfg.cluster_spread_mode,
+            "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
@@ -1812,6 +1830,115 @@ async fn handle_control_probe_refresh(
     control_response(StatusCode::OK, serde_json::json!(probe))
 }
 
+struct ModelPoolFit {
+    fits_local: bool,
+    fits_pool: bool,
+    fits_hardware: bool,
+    pool_mode: &'static str,
+    required_slices: Option<u32>,
+    online_slices: Option<u32>,
+    shortfall_bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_model_pool_fit(
+    size_bytes: u64,
+    on_device: bool,
+    fallback_fits_local: bool,
+    quorum_view: Option<&crate::cluster::quorum::ModelQuorumView>,
+    local_usable_bytes: u64,
+    total_pool_bytes: u64,
+    spread_mode: crate::node_config::ClusterSpreadMode,
+    has_counted_helpers: bool,
+) -> ModelPoolFit {
+    let required_slices = quorum_view
+        .filter(|qv| qv.required_slices > 0)
+        .map(|qv| qv.required_slices);
+    let online_slices = quorum_view
+        .filter(|qv| qv.required_slices > 0)
+        .map(|qv| qv.online_slices);
+    let quorum_ready = quorum_view.is_some_and(|qv| {
+        matches!(
+            qv.state,
+            crate::cluster::quorum::PublicQuorumState::Ready
+                | crate::cluster::quorum::PublicQuorumState::Loading
+        )
+    });
+    let quorum_uses_helpers =
+        quorum_view.is_some_and(|qv| qv.helpers.iter().any(|helper| helper.slices > 0));
+
+    // When quorum is actively planning this model, quorum is the single source
+    // of truth for readiness and memory shortfall (it accounts for exact layer
+    // weights, KV cache at the active context window, and coordinator overhead).
+    // For discovered GGUFs not yet tracked by quorum, include a conservative
+    // 25% + 2 GiB runtime/KV overhead so an 81 GiB file is never promised as
+    // ready inside an 82 GiB pool.
+    let estimated_runtime_bytes = if size_bytes > 0 {
+        size_bytes
+            .saturating_add(size_bytes / 4)
+            .saturating_add(2 * 1024 * 1024 * 1024)
+    } else {
+        0
+    };
+
+    let (fits_local, fits_pool) = if !on_device {
+        (true, true)
+    } else if let Some(qv) = quorum_view.filter(|qv| qv.required_slices > 0) {
+        let local_fit = qv.local_slices >= qv.required_slices;
+        (local_fit, quorum_ready)
+    } else if estimated_runtime_bytes == 0 {
+        (fallback_fits_local, fallback_fits_local || quorum_ready)
+    } else {
+        let local_fit = if local_usable_bytes == 0 {
+            fallback_fits_local
+        } else {
+            estimated_runtime_bytes <= local_usable_bytes
+        };
+        let pool_fit = if total_pool_bytes == 0 {
+            local_fit
+        } else {
+            estimated_runtime_bytes <= total_pool_bytes
+        };
+        (local_fit, pool_fit)
+    };
+
+    let fits_hardware = fits_local || fits_pool;
+    let pool_mode = if !fits_hardware {
+        "needs_memory"
+    } else if quorum_uses_helpers
+        || (!fits_local && fits_pool)
+        || (on_device
+            && quorum_view.is_none()
+            && spread_mode == crate::node_config::ClusterSpreadMode::Spread
+            && has_counted_helpers
+            && size_bytes > crate::shard_plan::DEFAULT_SLICE_TARGET_BYTES)
+    {
+        "sharded"
+    } else {
+        "local"
+    };
+
+    let shortfall_bytes = if fits_hardware {
+        0
+    } else if let Some(qv) = quorum_view.filter(|qv| qv.required_slices > qv.online_slices) {
+        u64::from(qv.required_slices - qv.online_slices).saturating_mul(qv.slice_bytes)
+    } else if estimated_runtime_bytes > 0 {
+        estimated_runtime_bytes.saturating_sub(total_pool_bytes.max(local_usable_bytes))
+    } else {
+        0
+    };
+
+    ModelPoolFit {
+        fits_local,
+        fits_pool,
+        fits_hardware,
+        pool_mode,
+        required_slices,
+        online_slices,
+        shortfall_bytes,
+    }
+}
+
 async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
@@ -1832,6 +1959,54 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         .filter_map(|key| crate::registry::peer_id_from_ed25519_pubkey(key).ok())
         .collect();
 
+    let probe_local_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
+        node_cfg.cluster_helper_budget_bytes,
+        probe.hardware.recommended_max_model_bytes,
+        probe.hardware.max_memory_budget_bytes,
+    );
+    let (pool_summary, quorum_views_map) = match state.router.cluster_quorum() {
+        Some(quorum) => {
+            let mut summary = quorum.pool_summary();
+            for helper in &mut summary.online_helpers {
+                if let Some(custom) = node_cfg.peer_labels.get(&helper.peer_id) {
+                    helper.label = custom.clone();
+                }
+            }
+            if summary.local_usable_bytes == 0 && probe_local_bytes > 0 {
+                let helper_bytes = summary
+                    .total_pool_bytes
+                    .saturating_sub(summary.local_usable_bytes);
+                summary.local_usable_bytes = probe_local_bytes;
+                summary.total_pool_bytes = probe_local_bytes.saturating_add(helper_bytes);
+            }
+            if summary.local_backend == "local" && !probe.hardware.gpu_backend.is_empty() {
+                summary.local_backend = probe.hardware.gpu_backend.clone();
+            }
+            let views: std::collections::HashMap<String, crate::cluster::quorum::ModelQuorumView> =
+                quorum
+                    .snapshot()
+                    .into_iter()
+                    .map(|view| (view.model_cid.to_ascii_lowercase(), view))
+                    .collect();
+            (summary, views)
+        }
+        None => (
+            crate::cluster::quorum::PoolSummary {
+                local_usable_bytes: probe_local_bytes,
+                local_backend: probe.hardware.gpu_backend.clone(),
+                total_pool_bytes: probe_local_bytes,
+                spread_mode: node_cfg.cluster_spread_mode,
+                pause_on_relayed: node_cfg.cluster_pause_on_relayed,
+                online_helpers: Vec::new(),
+            },
+            std::collections::HashMap::new(),
+        ),
+    };
+    let has_counted_helpers = pool_summary
+        .online_helpers
+        .iter()
+        .any(|helper| helper.state == crate::cluster::quorum::PoolHelperState::Counted);
+
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
 
@@ -1847,6 +2022,18 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             .find(|r| r.caps.model_cid == m.model_cid)
             .map(|r| r.providers.len())
             .unwrap_or(0);
+        let fallback_fits_local = probe.hardware.recommended_max_model_bytes == 0
+            || m.size_bytes <= probe.hardware.recommended_max_model_bytes;
+        let fit = evaluate_model_pool_fit(
+            m.size_bytes,
+            true,
+            fallback_fits_local,
+            quorum_views_map.get(&cid_hex.to_ascii_lowercase()),
+            pool_summary.local_usable_bytes,
+            pool_summary.total_pool_bytes,
+            pool_summary.spread_mode,
+            has_counted_helpers,
+        );
         seen_names.insert(m.model_id.to_ascii_lowercase());
         entries.push(serde_json::json!({
             "id": m.model_id,
@@ -1860,7 +2047,13 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "available_locally": true,
             "providing": providing,
             "can_request": true,
-            "fits_hardware": probe.hardware.recommended_max_model_bytes == 0 || m.size_bytes <= probe.hardware.recommended_max_model_bytes,
+            "fits_local": fit.fits_local,
+            "fits_pool": fit.fits_pool,
+            "fits_hardware": fit.fits_hardware,
+            "pool_mode": fit.pool_mode,
+            "required_slices": fit.required_slices,
+            "online_slices": fit.online_slices,
+            "shortfall_bytes": fit.shortfall_bytes,
             "local_path": serde_json::Value::Null,
         }));
     }
@@ -1875,6 +2068,16 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
                 .approved_provide_models
                 .iter()
                 .any(|a| a == &caps.model_id || a == &cid_hex);
+        let fit = evaluate_model_pool_fit(
+            0,
+            true,
+            true,
+            quorum_views_map.get(&cid_hex.to_ascii_lowercase()),
+            pool_summary.local_usable_bytes,
+            pool_summary.total_pool_bytes,
+            pool_summary.spread_mode,
+            has_counted_helpers,
+        );
         seen_names.insert(caps.model_id.to_ascii_lowercase());
         entries.push(serde_json::json!({
             "id": caps.model_id,
@@ -1888,7 +2091,13 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "available_locally": true,
             "providing": providing,
             "can_request": true,
-            "fits_hardware": true,
+            "fits_local": fit.fits_local,
+            "fits_pool": fit.fits_pool,
+            "fits_hardware": fit.fits_hardware,
+            "pool_mode": fit.pool_mode,
+            "required_slices": fit.required_slices,
+            "online_slices": fit.online_slices,
+            "shortfall_bytes": fit.shortfall_bytes,
             "local_path": serde_json::Value::Null,
         }));
     }
@@ -1906,6 +2115,16 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         // verified/loaded in an active local worker, so never advertise them as
         // immediately ready on `:11435`.
         let needs_restart = providing && state.model_dir.is_none();
+        let fit = evaluate_model_pool_fit(
+            disc.size_bytes,
+            true,
+            disc.fits_hardware,
+            None,
+            pool_summary.local_usable_bytes,
+            pool_summary.total_pool_bytes,
+            pool_summary.spread_mode,
+            has_counted_helpers,
+        );
         entries.push(serde_json::json!({
             "id": disc.name,
             "name": disc.name,
@@ -1919,7 +2138,13 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "providing": providing,
             "can_request": false,
             "needs_restart": needs_restart,
-            "fits_hardware": disc.fits_hardware,
+            "fits_local": fit.fits_local,
+            "fits_pool": fit.fits_pool,
+            "fits_hardware": fit.fits_hardware,
+            "pool_mode": fit.pool_mode,
+            "required_slices": fit.required_slices,
+            "online_slices": fit.online_slices,
+            "shortfall_bytes": fit.shortfall_bytes,
             "local_path": disc.path,
         }));
     }
@@ -1929,11 +2154,22 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         if !seen_names.insert(name.to_ascii_lowercase()) {
             continue;
         }
+        let cid_hex = net.caps.model_cid.to_hex();
         let can_request = net.providers.iter().any(|p| authorized_issuers.contains(p));
+        let fit = evaluate_model_pool_fit(
+            0,
+            false,
+            true,
+            quorum_views_map.get(&cid_hex.to_ascii_lowercase()),
+            pool_summary.local_usable_bytes,
+            pool_summary.total_pool_bytes,
+            pool_summary.spread_mode,
+            has_counted_helpers,
+        );
         entries.push(serde_json::json!({
             "id": name,
             "name": net.caps.model_id,
-            "cid": net.caps.model_cid.to_hex(),
+            "cid": cid_hex,
             "source": "network",
             "size_bytes": 0,
             "quantization": net.caps.quantization,
@@ -1942,7 +2178,13 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "available_locally": can_request,
             "providing": false,
             "can_request": can_request,
-            "fits_hardware": true,
+            "fits_local": fit.fits_local,
+            "fits_pool": fit.fits_pool,
+            "fits_hardware": fit.fits_hardware,
+            "pool_mode": fit.pool_mode,
+            "required_slices": fit.required_slices,
+            "online_slices": fit.online_slices,
+            "shortfall_bytes": fit.shortfall_bytes,
             "local_path": serde_json::Value::Null,
         }));
     }
@@ -1954,6 +2196,15 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "model_dirs": node_cfg.model_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "providing_enabled": node_cfg.providing_enabled,
             "onboarding_completed": node_cfg.onboarding_completed,
+            "pool": {
+                "cluster_enabled": node_cfg.cluster_enabled,
+                "spread_mode": pool_summary.spread_mode,
+                "pause_on_relayed": pool_summary.pause_on_relayed,
+                "local_usable_bytes": pool_summary.local_usable_bytes,
+                "local_backend": pool_summary.local_backend,
+                "total_pool_bytes": pool_summary.total_pool_bytes,
+                "online_helpers": pool_summary.online_helpers,
+            },
         }),
     )
 }
@@ -2277,6 +2528,12 @@ struct SettingsUpdateRequest {
     cluster_helper_budget_bytes: Option<Option<u64>>,
     #[serde(default)]
     cluster_auto_split: Option<bool>,
+    /// Slice distribution mode across local + online helpers (`"local_first"` | `"spread"`).
+    #[serde(default)]
+    cluster_spread_mode: Option<crate::node_config::ClusterSpreadMode>,
+    /// Pause sharding onto helpers whose live transport path is `"relayed"`.
+    #[serde(default)]
+    cluster_pause_on_relayed: Option<bool>,
     /// Replaces every per-model slice-count override (`model CID → N`).
     #[serde(default)]
     cluster_slice_overrides: Option<std::collections::BTreeMap<String, u32>>,
@@ -2370,6 +2627,12 @@ async fn handle_control_settings(
         if let Some(auto_split) = req.cluster_auto_split {
             cfg.set_cluster_auto_split(auto_split);
         }
+        if let Some(spread_mode) = req.cluster_spread_mode {
+            cfg.cluster_spread_mode = spread_mode;
+        }
+        if let Some(pause_on_relayed) = req.cluster_pause_on_relayed {
+            cfg.cluster_pause_on_relayed = pause_on_relayed;
+        }
         if let Some(budget) = req.cluster_helper_budget_bytes {
             cfg.cluster_helper_budget_bytes = budget.filter(|bytes| *bytes > 0);
         }
@@ -2422,6 +2685,15 @@ async fn handle_control_settings(
         || node_cfg.cluster_auto_split != prev_cfg.cluster_auto_split
         || node_cfg.cluster_enabled != prev_cfg.cluster_enabled;
 
+    if let Some(quorum) = state.router.cluster_quorum() {
+        if node_cfg.cluster_spread_mode != prev_cfg.cluster_spread_mode {
+            quorum.set_spread_mode(node_cfg.cluster_spread_mode);
+        }
+        if node_cfg.cluster_pause_on_relayed != prev_cfg.cluster_pause_on_relayed {
+            quorum.set_pause_on_relayed(node_cfg.cluster_pause_on_relayed);
+        }
+    }
+
     if !rpc_config_changed
         && (node_cfg.cluster_helper_budget_bytes != prev_cfg.cluster_helper_budget_bytes
             || node_cfg.cluster_slice_overrides != prev_cfg.cluster_slice_overrides)
@@ -2470,6 +2742,8 @@ async fn handle_control_settings(
                 node_cfg.cluster_split_mode(),
                 crate::node_config::ClusterSplitMode::Auto
             ),
+            "cluster_spread_mode": node_cfg.cluster_spread_mode,
+            "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "restart_required": rpc_config_changed,
             "policy": {
@@ -2639,6 +2913,8 @@ async fn handle_control_cluster(
                 node_cfg.cluster_split_mode(),
                 crate::node_config::ClusterSplitMode::Auto
             ),
+            "cluster_spread_mode": node_cfg.cluster_spread_mode,
+            "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "quorum": quorum_views,
             "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),

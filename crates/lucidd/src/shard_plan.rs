@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -326,6 +326,7 @@ fn slice_fingerprint(plan: &SliceQuorumPlan) -> Result<[u8; 32]> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn plan_slice_quorum(
     spec: &impl SliceModelSpec,
     ctx_size: u32,
@@ -334,6 +335,7 @@ pub fn plan_slice_quorum(
     local_usable_bytes: u64,
     local_backend: &str,
     helpers: &[HelperSliceOffer],
+    spread_mode: crate::node_config::ClusterSpreadMode,
 ) -> Result<SliceQuorumPlan> {
     let model = spec.shard_spec();
     if model.model_cid_hex.len() != 64
@@ -344,8 +346,9 @@ pub fn plan_slice_quorum(
     let layout = slice_layout(spec, ctx_size, kv_cache_q8, override_slices)?;
     let n = layout.required_slices;
     let capacity = |bytes: u64| (bytes / layout.slice_bytes).min(u64::from(n)) as u32;
-    let local_slices =
-        capacity(local_usable_bytes.saturating_sub(layout.coordinator_overhead_bytes));
+    let local_effective_bytes =
+        local_usable_bytes.saturating_sub(layout.coordinator_overhead_bytes);
+    let local_slices = capacity(local_effective_bytes);
 
     let mut seen = HashSet::new();
     let mut eligible = Vec::new();
@@ -415,21 +418,120 @@ pub fn plan_slice_quorum(
             plan.tensor_split_weights.push(layer_count);
             Ok(())
         };
-        let mut remaining = n - local_slices;
-        for (available, helper) in eligible {
-            if remaining == 0 {
-                break;
+        if spread_mode == crate::node_config::ClusterSpreadMode::Spread
+            && !eligible.is_empty()
+            && n > 1
+        {
+            let participating_helpers = eligible.len().min((n - 1) as usize);
+            let count = participating_helpers + 1;
+            let mut caps: Vec<u32> = Vec::with_capacity(count);
+            let mut weights: Vec<u64> = Vec::with_capacity(count);
+            for (avail, helper) in &eligible[..participating_helpers] {
+                caps.push(*avail);
+                weights.push(helper.usable_bytes.max(1));
             }
-            let slices = remaining.min(available);
-            assign(Some(helper.peer_id.clone()), slices, &helper.backend, 0)?;
-            remaining -= slices;
+            caps.push(local_slices);
+            weights.push(local_effective_bytes.max(1));
+
+            // Guarantee Local gets at least 1 slice (for the output head) and
+            // every participating online helper gets at least 1 slice.
+            let mut assigned = vec![1_u32; count];
+            let mut remaining = n - (count as u32);
+            while remaining > 0 {
+                let mut active: Vec<usize> =
+                    (0..count).filter(|&i| assigned[i] < caps[i]).collect();
+                if active.is_empty() {
+                    break;
+                }
+                let (active_budget, weight_sum) = loop {
+                    let weight_sum: u128 = active.iter().map(|&i| u128::from(weights[i])).sum();
+                    let active_assigned: u32 = active.iter().map(|&i| assigned[i]).sum();
+                    let active_budget = active_assigned + remaining;
+                    let before = active.len();
+                    active.retain(|&i| {
+                        u128::from(assigned[i]) * weight_sum
+                            < u128::from(active_budget) * u128::from(weights[i])
+                    });
+                    if active.len() == before || active.is_empty() {
+                        break (active_budget, weight_sum);
+                    }
+                };
+                if active.is_empty() || weight_sum == 0 {
+                    break;
+                }
+                let mut granted_any = false;
+                for &i in &active {
+                    let ideal_floor =
+                        ((u128::from(active_budget) * u128::from(weights[i])) / weight_sum) as u32;
+                    if ideal_floor > assigned[i] {
+                        let headroom = caps[i] - assigned[i];
+                        let add = (ideal_floor - assigned[i]).min(headroom).min(remaining);
+                        if add > 0 {
+                            assigned[i] += add;
+                            remaining -= add;
+                            granted_any = true;
+                        }
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+                if !granted_any {
+                    active.sort_unstable_by(|&a, &b| {
+                        let rem_a =
+                            (u128::from(active_budget) * u128::from(weights[a])) % weight_sum;
+                        let rem_b =
+                            (u128::from(active_budget) * u128::from(weights[b])) % weight_sum;
+                        rem_b
+                            .cmp(&rem_a)
+                            .then_with(|| weights[b].cmp(&weights[a]))
+                            .then_with(|| a.cmp(&b))
+                    });
+                    for i in active {
+                        if remaining == 0 {
+                            break;
+                        }
+                        if assigned[i] < caps[i] {
+                            assigned[i] += 1;
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+
+            for (idx, (_, helper)) in eligible[..participating_helpers].iter().enumerate() {
+                assign(
+                    Some(helper.peer_id.clone()),
+                    assigned[idx],
+                    &helper.backend,
+                    0,
+                )?;
+            }
+            let assigned_local = assigned[participating_helpers];
+            plan.local_slices = assigned_local;
+            assign(
+                None,
+                assigned_local,
+                local_backend,
+                layout.coordinator_overhead_bytes,
+            )?;
+        } else {
+            let mut remaining = n - local_slices;
+            for (available, helper) in eligible {
+                if remaining == 0 {
+                    break;
+                }
+                let slices = remaining.min(available);
+                assign(Some(helper.peer_id.clone()), slices, &helper.backend, 0)?;
+                remaining -= slices;
+            }
+            assign(
+                None,
+                local_slices,
+                local_backend,
+                layout.coordinator_overhead_bytes,
+            )?;
         }
-        assign(
-            None,
-            local_slices,
-            local_backend,
-            layout.coordinator_overhead_bytes,
-        )?;
         if next_slice != n
             || plan.tensor_split_weights.contains(&0)
             || plan.tensor_split_weights.iter().sum::<u32>() != layout.total_layers
@@ -1163,7 +1265,11 @@ impl<R: Read + Seek> GgufHeaderReader<R> {
             .checked_add(bytes)
             .filter(|target| *target <= self.limit)
             .context("GGUF skip exceeds header or file bounds")?;
-        if self.digest.is_none() {
+        // Small skips (e.g. hundreds of thousands of short tokenizer strings)
+        // stay inside `BufReader`'s RAM buffer via `read_exact` instead of
+        // issuing `lseek` + buffer-discard `read` syscalls per token.
+        const DIRECT_SEEK_THRESHOLD_BYTES: u64 = 16 * 1024;
+        if self.digest.is_none() && bytes > DIRECT_SEEK_THRESHOLD_BYTES {
             self.file.seek(SeekFrom::Start(target))?;
             self.position = target;
             return Ok(());
@@ -1195,8 +1301,10 @@ fn read_gguf_shards(path: &Path) -> Result<InspectedGguf> {
     read_gguf_header(&mut GgufHeaderReader::new(file, file_size_bytes, false))
 }
 
-/// Open a regular, non-symlink GGUF file within the model size cap.
-fn open_gguf_file(path: &Path) -> Result<(File, u64)> {
+/// Open a regular, non-symlink GGUF file within the model size cap, wrapped in
+/// a 256 KiB `BufReader` so metadata arrays (256K+ tokenizer tokens/merges)
+/// parse in milliseconds instead of issuing per-token `read`/`lseek` syscalls.
+fn open_gguf_file(path: &Path) -> Result<(BufReader<File>, u64)> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("cannot inspect GGUF file {}", path.display()))?;
     if !meta.is_file() {
@@ -1211,7 +1319,7 @@ fn open_gguf_file(path: &Path) -> Result<(File, u64)> {
     if file_size_bytes > crate::registry::MAX_MODEL_SIZE_BYTES {
         bail!("GGUF file exceeds maximum model size");
     }
-    Ok((file, file_size_bytes))
+    Ok((BufReader::with_capacity(256 * 1024, file), file_size_bytes))
 }
 
 /// Parse only the GGUF header and KV metadata, leaving the reader at the start
@@ -2767,6 +2875,7 @@ mod tests {
             local_bytes(1, layout),
             "metal",
             &helpers,
+            crate::node_config::ClusterSpreadMode::LocalFirst,
         )
         .unwrap();
         assert_eq!(plan.state, QuorumState::Ready);
@@ -2852,6 +2961,7 @@ mod tests {
                 local_bytes(6, layout),
                 "metal",
                 helpers,
+                crate::node_config::ClusterSpreadMode::LocalFirst,
             )
             .unwrap()
         };
@@ -2895,6 +3005,7 @@ mod tests {
                 local_bytes(6, layout),
                 "metal",
                 helpers,
+                crate::node_config::ClusterSpreadMode::LocalFirst,
             )
             .unwrap()
         };
@@ -2915,6 +3026,165 @@ mod tests {
     }
 
     #[test]
+    fn spread_mode_distributes_slices_proportionally_and_falls_back_to_local_when_alone() {
+        use crate::node_config::ClusterSpreadMode;
+
+        let model = slice_model(40, 200 * MIB);
+        let layout = slice_layout(&model, 8_192, false, Some(10)).unwrap();
+        let helpers = vec![offer("helper-a", 6, layout), offer("helper-b", 6, layout)];
+
+        // LocalFirst keeps everything local when local can hold all 10 slices.
+        let local_first = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(10),
+            local_bytes(12, layout),
+            "metal",
+            &helpers,
+            ClusterSpreadMode::LocalFirst,
+        )
+        .unwrap();
+        assert_eq!(local_first.state, QuorumState::Ready);
+        assert_eq!(local_first.assignments.len(), 1);
+        assert_eq!(local_first.local_slices, 10);
+
+        // Spread distributes proportionally across Local (12) + helper-a (6) + helper-b (6)
+        // => 50% local (5 slices), 25% helper-a (3 or 2), 25% helper-b (2 or 3).
+        let spread = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(10),
+            local_bytes(12, layout),
+            "metal",
+            &helpers,
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(spread.state, QuorumState::Ready);
+        assert_eq!(spread.assignments.len(), 3);
+        assert_eq!(spread.assignments.last().unwrap().peer_id, None);
+        assert_eq!(spread.local_slices, 5);
+        assert_eq!(spread.assignments[2].slices, 5);
+        assert_eq!(
+            spread.assignments[0].slices + spread.assignments[1].slices,
+            5
+        );
+        assert!(spread.assignments[0].slices >= 2 && spread.assignments[1].slices >= 2);
+        assert_eq!(spread.tensor_split_weights.iter().sum::<u32>(), 40);
+        assert_ne!(spread.plan_fingerprint, local_first.plan_fingerprint);
+
+        // Input order independence in Spread mode.
+        let mut reversed = helpers.clone();
+        reversed.reverse();
+        let spread_rev = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(10),
+            local_bytes(12, layout),
+            "metal",
+            &reversed,
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(spread, spread_rev);
+
+        // Extreme asymmetry: huge local (40 slices) + tiny helper (1 slice) still gives
+        // helper 1 slice and keeps local >= 1 (9 slices).
+        let tiny_helper = vec![offer("tiny", 1, layout)];
+        let asym = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(10),
+            local_bytes(40, layout),
+            "metal",
+            &tiny_helper,
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(asym.assignments.len(), 2);
+        assert_eq!(asym.assignments[0].slices, 1);
+        assert_eq!(asym.assignments[1].slices, 9);
+        assert_eq!(asym.local_slices, 9);
+
+        // Reverse extreme asymmetry: tiny local (1 slice) + huge helper (40 slices)
+        // guarantees local keeps at least 1 slice for the output head.
+        let huge_helper = vec![offer("huge", 40, layout)];
+        let rev_asym = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(10),
+            local_bytes(1, layout),
+            "metal",
+            &huge_helper,
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(rev_asym.assignments.len(), 2);
+        assert_eq!(rev_asym.assignments[0].slices, 9);
+        assert_eq!(rev_asym.assignments[1].slices, 1);
+        assert_eq!(rev_asym.local_slices, 1);
+
+        // More helpers than slices: local gets 1, top (n - 1) helpers get 1 each.
+        let two_slice_layout = slice_layout(&model, 8_192, false, Some(2)).unwrap();
+        let many_helpers = vec![
+            offer("h1", 2, two_slice_layout),
+            offer("h2", 2, two_slice_layout),
+            offer("h3", 2, two_slice_layout),
+        ];
+        let tight = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(2),
+            local_bytes(2, two_slice_layout),
+            "metal",
+            &many_helpers,
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(tight.assignments.len(), 2);
+        assert_eq!(tight.assignments[0].peer_id.as_deref(), Some("h1"));
+        assert_eq!(tight.assignments[0].slices, 1);
+        assert_eq!(tight.assignments[1].peer_id, None);
+        assert_eq!(tight.assignments[1].slices, 1);
+
+        // Smooth local-only fallback when no helpers are online or required_slices == 1.
+        let alone = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(10),
+            local_bytes(10, layout),
+            "metal",
+            &[],
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(alone.assignments.len(), 1);
+        assert_eq!(alone.local_slices, 10);
+
+        let one_slice = slice_layout(&model, 8_192, false, Some(1)).unwrap();
+        let single = plan_slice_quorum(
+            &model,
+            8_192,
+            false,
+            Some(1),
+            local_bytes(1, one_slice),
+            "metal",
+            &[offer("h1", 1, one_slice)],
+            ClusterSpreadMode::Spread,
+        )
+        .unwrap();
+        assert_eq!(single.assignments.len(), 1);
+        assert_eq!(single.local_slices, 1);
+    }
+
+    #[test]
     fn fingerprint_is_sensitive_to_order_range_context_and_cache_format() {
         let model = slice_model(20, 200 * MIB);
         let plan = |ctx: u32, q8, a, b| {
@@ -2927,6 +3197,7 @@ mod tests {
                 local_bytes(2, layout),
                 "metal",
                 &[offer("a", a, layout), offer("b", b, layout)],
+                crate::node_config::ClusterSpreadMode::LocalFirst,
             )
             .unwrap()
         };
@@ -2958,6 +3229,7 @@ mod tests {
             local_bytes(0, layout),
             "metal",
             &helpers,
+            crate::node_config::ClusterSpreadMode::LocalFirst,
         )
         .unwrap();
         assert!(matches!(blocked.state, QuorumState::Blocked { .. }));
@@ -2971,6 +3243,7 @@ mod tests {
             local_bytes(4, layout),
             "metal",
             &helpers,
+            crate::node_config::ClusterSpreadMode::LocalFirst,
         )
         .unwrap();
         assert_eq!(local_only.tensor_split_arg().as_deref(), Some("4"));
@@ -2982,7 +3255,8 @@ mod tests {
             Some(4),
             local_bytes(1, layout),
             "metal",
-            &[helpers[0].clone(), helpers[0].clone()]
+            &[helpers[0].clone(), helpers[0].clone()],
+            crate::node_config::ClusterSpreadMode::LocalFirst,
         )
         .is_err());
         assert!(slice_layout(&model.model, 8_192, false, None).is_err());
@@ -3004,6 +3278,7 @@ mod tests {
             local_bytes(2, layout),
             "metal",
             std::slice::from_ref(&helper),
+            crate::node_config::ClusterSpreadMode::LocalFirst,
         )
         .unwrap();
         let coordinator = NodeIdentity::generate();
@@ -3231,6 +3506,7 @@ mod tests {
                 usable_bytes: layout.slice_bytes,
                 backend: "cuda".into(),
             }],
+            crate::node_config::ClusterSpreadMode::LocalFirst,
         )
         .unwrap()
     }

@@ -61,6 +61,7 @@ pub(crate) struct FakeTransport {
     pub coordinator: PeerId,
     pub slice_bytes: u64,
     pub helpers: Mutex<HashMap<PeerId, FakeHelper>>,
+    pub paths: Mutex<HashMap<PeerId, String>>,
     pub requests: Mutex<Vec<PeerId>>,
 }
 
@@ -72,6 +73,10 @@ impl FakeTransport {
             .get_mut(&peer)
             .expect("known fake helper")
             .behavior = behavior;
+    }
+
+    pub(crate) fn set_path(&self, peer: PeerId, path: &str) {
+        self.paths.lock().unwrap().insert(peer, path.to_string());
     }
 }
 
@@ -133,6 +138,7 @@ impl OfferTransport for FakeTransport {
                 capacity: &HelperCapacity {
                     backend: backend.to_string(),
                     safe_working_set_bytes: u64::MAX / 2,
+                    max_budget_bytes: u64::MAX / 2,
                     devices,
                 },
                 operator_budget: Some(usable),
@@ -142,6 +148,10 @@ impl OfferTransport for FakeTransport {
             },
         )?;
         Ok(CapacityOfferReply::Offer(offer.encode()?))
+    }
+
+    async fn peer_transport_paths(&self) -> Option<HashMap<PeerId, String>> {
+        Some(self.paths.lock().unwrap().clone())
     }
 }
 
@@ -242,10 +252,15 @@ pub(crate) fn cluster_on(
             },
         );
     }
+    let paths: HashMap<PeerId, String> = helpers
+        .iter()
+        .map(|peer| (*peer, "direct".to_string()))
+        .collect();
     let transport = Arc::new(FakeTransport {
         coordinator: peer_id_of(&coordinator),
         slice_bytes: layout.slice_bytes,
         helpers: Mutex::new(fakes),
+        paths: Mutex::new(paths),
         requests: Mutex::new(Vec::new()),
     });
     let models = Arc::new(FakeModels {
@@ -277,6 +292,7 @@ pub(crate) fn cluster_on(
             Some(HelperCapacity {
                 backend: local_backend.to_string(),
                 safe_working_set_bytes: local_safe.load(Ordering::SeqCst),
+                max_budget_bytes: 0,
                 devices: local_devices,
             })
         }),

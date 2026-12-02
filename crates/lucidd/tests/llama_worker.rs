@@ -2755,6 +2755,7 @@ mod slice_plan_fixture {
                 Some(HelperCapacity {
                     backend: "metal".to_string(),
                     safe_working_set_bytes: measured.load(Ordering::SeqCst),
+                    max_budget_bytes: 0,
                     devices: 1,
                 })
             }),

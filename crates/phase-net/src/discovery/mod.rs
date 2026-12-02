@@ -137,7 +137,7 @@ const SHARD_RPC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// delay propagating a remote teardown to the local endpoint.
 const SHARD_RPC_HALF_CLOSE_LINGER: Duration = Duration::from_secs(2);
 const SHARD_RPC_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-const SHARD_RPC_SPLICE_BUFFER_BYTES: usize = 64 * 1024;
+const SHARD_RPC_SPLICE_BUFFER_BYTES: usize = 256 * 1024;
 const SHARD_RPC_OPEN_WIRE_MAX_BYTES: usize = 256;
 const SHARD_RPC_DECISION_WIRE_MAX_BYTES: usize = SHARD_RPC_MAX_REASON_BYTES + 256;
 const MAX_BLOB_BYTES_PER_PEER_PER_SECOND: usize = 16 * 1024 * 1024;
@@ -1481,7 +1481,7 @@ impl Discovery {
             SwarmBuilder::with_existing_identity(keypair)
                 .with_tokio()
                 .with_tcp(
-                    libp2p::tcp::Config::default(),
+                    libp2p::tcp::Config::default().nodelay(true),
                     libp2p::noise::Config::new,
                     libp2p::yamux::Config::default,
                 )?

@@ -46,7 +46,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use phase_net::{
-    CapacityOfferReply, Discovery, PeerId, CAPACITY_OFFER_MIN_INTERVAL,
+    CapacityOfferReply, Discovery, PeerId, ReachabilityPath, CAPACITY_OFFER_MIN_INTERVAL,
     CAPACITY_OFFER_RATE_LIMITED_REASON,
 };
 use serde::Serialize;
@@ -54,10 +54,9 @@ use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 use super::offer::{
-    effective_helper_budget, verify_capacity_offer, CapacityOfferRequest, HelperCapacity,
-    VerifiedCapacityOffer,
+    verify_capacity_offer, CapacityOfferRequest, HelperCapacity, VerifiedCapacityOffer,
 };
-use crate::node_config::NodeConfigStore;
+use crate::node_config::{ClusterSpreadMode, NodeConfigStore};
 use crate::shard_plan::{
     inspect_gguf_shard_spec, plan_slice_quorum, GgufModelShardSpec, HelperSliceOffer, QuorumState,
     SliceQuorumPlan,
@@ -137,6 +136,43 @@ pub struct ModelQuorumView {
     pub slice_bytes: u64,
     pub local_slices: u32,
     pub helpers: Vec<HelperQuorumView>,
+}
+
+/// Participation state of a helper in [`PoolSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolHelperState {
+    /// Counted toward slice quorums and included in `total_pool_bytes`.
+    Counted,
+    /// Answered with a valid serving offer and warming up to quorum stability.
+    Warming,
+    /// Not answering reliably, expired, excluded, refused, or not serving.
+    Stale,
+    /// Excluded automatically because its transport path is `"relayed"` while
+    /// `pause_on_relayed` is active.
+    PausedRelayed,
+}
+
+/// One helper entry in [`PoolSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolHelperSummary {
+    pub label: String,
+    pub peer_id: String,
+    pub usable_bytes: u64,
+    pub backend: Option<String>,
+    pub path: String,
+    pub state: PoolHelperState,
+}
+
+/// Live cluster memory pool snapshot returned by [`QuorumHandle::pool_summary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolSummary {
+    pub local_usable_bytes: u64,
+    pub local_backend: String,
+    pub total_pool_bytes: u64,
+    pub spread_mode: ClusterSpreadMode,
+    pub pause_on_relayed: bool,
+    pub online_helpers: Vec<PoolHelperSummary>,
 }
 
 /// The ready plan a model is (or will be) loaded with.
@@ -301,6 +337,13 @@ struct EngineState {
     /// Optional operator memory cap (from the Memory slider / `node.toml`)
     /// applied to this machine both as helper and as coordinator.
     local_budget: Option<u64>,
+    /// Live slice distribution mode (`local_first` or `spread`).
+    spread_mode: ClusterSpreadMode,
+    /// When true, helpers currently reachable only via `"relayed"` paths are
+    /// excluded so roaming onto cellular falls back cleanly to local-only.
+    pause_on_relayed: bool,
+    /// Operator-assigned friendly names per helper PeerId.
+    peer_labels: BTreeMap<String, String>,
     /// Operator rebalances asked for, and the last one carried out.
     rebalance_requested: u64,
     rebalance_completed: u64,
@@ -315,6 +358,8 @@ struct HelperRecord {
     counted: bool,
     offer: Option<VerifiedCapacityOffer>,
     status: HelperStatus,
+    /// Latest observed live transport path (`"direct"`, `"dcutr"`, `"relayed"`, `"unknown"`).
+    path: Option<String>,
     excluded_until: Option<Instant>,
     last_polled: Option<Instant>,
 }
@@ -328,6 +373,7 @@ impl HelperRecord {
             counted: false,
             offer: None,
             status: HelperStatus::Stale,
+            path: None,
             excluded_until: None,
             last_polled: None,
         }
@@ -341,9 +387,31 @@ impl HelperRecord {
         self.counted && !self.excluded(now)
     }
 
+    fn is_paused_relayed(&self, pause_on_relayed: bool) -> bool {
+        pause_on_relayed && self.path.as_deref() == Some("relayed")
+    }
+
+    fn is_warming(&self, now: Instant, now_ms: u64) -> bool {
+        !self.counted
+            && self.consecutive_ok > 0
+            && !self.excluded(now)
+            && self
+                .offer
+                .as_ref()
+                .is_some_and(|offer| offer.offer().serving && now_ms <= offer.expires_at_ms())
+    }
+
     /// The offer this helper is planned with: it counts, is not excluded,
-    /// and its offer has not expired.
-    fn live_offer(&self, now: Instant, now_ms: u64) -> Option<&VerifiedCapacityOffer> {
+    /// is not paused due to a relayed path, and its offer has not expired.
+    fn live_offer(
+        &self,
+        now: Instant,
+        now_ms: u64,
+        pause_on_relayed: bool,
+    ) -> Option<&VerifiedCapacityOffer> {
+        if self.is_paused_relayed(pause_on_relayed) {
+            return None;
+        }
         self.offer
             .as_ref()
             .filter(|offer| self.usable(now) && now_ms <= offer.expires_at_ms())
@@ -434,6 +502,9 @@ impl QuorumHandle {
                     models: BTreeMap::new(),
                     local: None,
                     local_budget: None,
+                    spread_mode: ClusterSpreadMode::LocalFirst,
+                    pause_on_relayed: false,
+                    peer_labels: BTreeMap::new(),
                     rebalance_requested: 0,
                     rebalance_completed: 0,
                     in_flight: HashMap::new(),
@@ -484,9 +555,18 @@ impl QuorumHandle {
                 ))
             }
             Some(entry) => match &entry.active {
-                // Re-checked at use: an offer may have expired, or a budget
-                // shrunk, since the last evaluation.
-                Some(active) if active_plan_holds(&state.helpers, active, now, now_ms) => {
+                // Re-checked at use: an offer may have expired, a helper may
+                // have switched to a relayed path, or a budget shrunk since
+                // the last evaluation.
+                Some(active)
+                    if active_plan_holds(
+                        &state.helpers,
+                        active,
+                        now,
+                        now_ms,
+                        state.pause_on_relayed,
+                    ) =>
+                {
                     SpawnPlan::Ready(active.clone())
                 }
                 Some(_) => SpawnPlan::NotReady(format!(
@@ -531,6 +611,138 @@ impl QuorumHandle {
             .iter()
             .map(|(cid, entry)| model_view(&self.shared.settings, &state, cid, entry, now, now_ms))
             .collect()
+    }
+
+    /// Current live slice spread mode.
+    pub fn spread_mode(&self) -> ClusterSpreadMode {
+        self.lock().spread_mode
+    }
+
+    /// Current live relayed/cellular roaming guard state.
+    pub fn pause_on_relayed(&self) -> bool {
+        self.lock().pause_on_relayed
+    }
+
+    /// Update the live slice spread mode without restarting the daemon,
+    /// immediately re-evaluating every model's slice plan.
+    pub fn set_spread_mode(&self, mode: ClusterSpreadMode) {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let changed = {
+            let mut state = self.lock();
+            if state.spread_mode == mode {
+                false
+            } else {
+                state.spread_mode = mode;
+                let settings = self.shared.settings.clone();
+                reevaluate(&settings, &mut state, now, now_ms, true);
+                true
+            }
+        };
+        if changed {
+            self.publish();
+            self.shared.rebalance.notify_one();
+        }
+    }
+
+    /// Update the live relayed/cellular roaming guard without restarting the
+    /// daemon, immediately re-evaluating every model's slice plan.
+    pub fn set_pause_on_relayed(&self, pause: bool) {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let changed = {
+            let mut state = self.lock();
+            if state.pause_on_relayed == pause {
+                false
+            } else {
+                state.pause_on_relayed = pause;
+                let settings = self.shared.settings.clone();
+                reevaluate(&settings, &mut state, now, now_ms, true);
+                true
+            }
+        };
+        if changed {
+            self.publish();
+            self.shared.rebalance.notify_one();
+        }
+    }
+
+    /// Live memory pool summary across the coordinator and configured helpers.
+    pub fn pool_summary(&self) -> PoolSummary {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let state = self.lock();
+        let local_usable_bytes = state
+            .local
+            .as_ref()
+            .map(|cap| cap.effective_budget(state.local_budget))
+            .unwrap_or(0);
+        let local_backend = state
+            .local
+            .as_ref()
+            .map(|cap| cap.backend.clone())
+            .unwrap_or_else(|| "local".to_string());
+        let can_slice = state.local.as_ref().is_none_or(HelperCapacity::single_gpu);
+        let mut total_pool_bytes = local_usable_bytes;
+        let online_helpers = state
+            .helpers
+            .iter()
+            .enumerate()
+            .map(|(index, helper)| {
+                let peer_id = helper.peer.to_string();
+                let label = state
+                    .peer_labels
+                    .get(&peer_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Helper {}", index + 1));
+                let backend = helper
+                    .offer
+                    .as_ref()
+                    .map(|offer| offer.offer().backend.clone());
+                let usable_bytes = helper
+                    .offer
+                    .as_ref()
+                    .map_or(0, |offer| offer.usable_bytes());
+                let path = helper.path.clone().unwrap_or_else(|| {
+                    if helper.offer.is_some() {
+                        "unknown".to_string()
+                    } else {
+                        "offline".to_string()
+                    }
+                });
+                let helper_state = if helper.is_paused_relayed(state.pause_on_relayed) {
+                    PoolHelperState::PausedRelayed
+                } else if helper
+                    .live_offer(now, now_ms, state.pause_on_relayed)
+                    .is_some()
+                {
+                    if can_slice {
+                        total_pool_bytes = total_pool_bytes.saturating_add(usable_bytes);
+                    }
+                    PoolHelperState::Counted
+                } else if helper.is_warming(now, now_ms) {
+                    PoolHelperState::Warming
+                } else {
+                    PoolHelperState::Stale
+                };
+                PoolHelperSummary {
+                    label,
+                    peer_id,
+                    usable_bytes,
+                    backend,
+                    path,
+                    state: helper_state,
+                }
+            })
+            .collect();
+        PoolSummary {
+            local_usable_bytes,
+            local_backend,
+            total_pool_bytes,
+            spread_mode: state.spread_mode,
+            pause_on_relayed: state.pause_on_relayed,
+            online_helpers,
+        }
     }
 
     /// Metadata-only telemetry for one model: the one currently loaded when
@@ -717,13 +929,14 @@ impl QuorumHandle {
     }
 }
 
-/// Whether every helper of `active` still counts, with an unexpired offer
-/// that covers the bytes the plan assigned to it.
+/// Whether every helper of `active` still counts, is not paused due to a
+/// relayed transport path, and has an unexpired offer covering its bytes.
 fn active_plan_holds(
     helpers: &[HelperRecord],
     active: &ActiveSlicePlan,
     now: Instant,
     now_ms: u64,
+    pause_on_relayed: bool,
 ) -> bool {
     let assigned: Vec<_> = active
         .plan
@@ -736,7 +949,7 @@ fn active_plan_holds(
             helpers
                 .iter()
                 .find(|helper| helper.peer == *peer)
-                .and_then(|helper| helper.live_offer(now, now_ms))
+                .and_then(|helper| helper.live_offer(now, now_ms, pause_on_relayed))
                 .is_some_and(|offer| offer.usable_bytes() >= device.estimated_bytes)
         })
 }
@@ -791,7 +1004,7 @@ fn model_view(
         .enumerate()
         .map(|(index, helper)| {
             let peer = helper.peer.to_string();
-            let live = helper.live_offer(now, now_ms);
+            let live = helper.live_offer(now, now_ms, state.pause_on_relayed);
             let slices = match snapshot {
                 // A plan with assignments: what this helper holds in it.
                 Some(plan) if !plan.assignments.is_empty() => plan
@@ -869,9 +1082,17 @@ fn reevaluate(
         models,
         local,
         local_budget,
+        spread_mode,
+        pause_on_relayed,
         in_flight,
         ..
     } = state;
+    let spread_mode = *spread_mode;
+    let pause_on_relayed = *pause_on_relayed;
+    let local_usable = local
+        .as_ref()
+        .map(|cap| cap.effective_budget(*local_budget))
+        .unwrap_or(0);
     let mut changes = Vec::new();
     for (cid, entry) in models.iter_mut() {
         if entry.retry_after.is_some_and(|until| now >= until) {
@@ -882,6 +1103,8 @@ fn reevaluate(
             helpers,
             local.as_ref(),
             *local_budget,
+            spread_mode,
+            pause_on_relayed,
             entry,
             now,
             now_ms,
@@ -890,12 +1113,19 @@ fn reevaluate(
             (_, Err(_)) => None,
             (None, Ok(plan)) => ready_plan(cid, plan),
             (Some(active), Ok(plan)) => {
-                // Every helper still counts, its offer is live, and it still
-                // offers at least the bytes the plan gave it.
-                let helpers_ok = active_plan_holds(helpers, active, now, now_ms);
+                // Every helper still counts, its offer is live (and not paused
+                // on a relayed path), and it still offers at least the bytes
+                // the plan gave it.
+                let helpers_ok = active_plan_holds(helpers, active, now, now_ms, pause_on_relayed);
+                let local_fits_active = active
+                    .plan
+                    .assignments
+                    .iter()
+                    .find(|device| device.peer_id.is_none())
+                    .is_none_or(|device| local_usable >= device.estimated_bytes);
                 let reshaped = active.plan.required_slices != plan.required_slices
                     || active.plan.slice_bytes != plan.slice_bytes
-                    || active.plan.local_slices > plan.local_slices;
+                    || !local_fits_active;
                 // Never idle while a generation is still streaming.
                 let idle = !in_flight.contains_key(cid)
                     && now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
@@ -948,7 +1178,16 @@ pub struct SliceableModel {
     pub spec: Result<GgufModelShardSpec, String>,
 }
 
-/// Where capacity offers come from.
+fn reachability_path_priority(path: ReachabilityPath) -> u8 {
+    match path {
+        ReachabilityPath::Direct => 3,
+        ReachabilityPath::Dcutr => 2,
+        ReachabilityPath::Relayed => 1,
+        ReachabilityPath::Unknown => 0,
+    }
+}
+
+/// Where capacity offers and live transport paths come from.
 #[async_trait]
 pub trait OfferTransport: Send + Sync {
     async fn request_offer(
@@ -956,6 +1195,12 @@ pub trait OfferTransport: Send + Sync {
         peer: PeerId,
         request: Vec<u8>,
     ) -> anyhow::Result<CapacityOfferReply>;
+
+    /// Best live transport path per connected peer (`"direct"`, `"dcutr"`,
+    /// `"relayed"`, `"unknown"`), or `None` if unavailable.
+    async fn peer_transport_paths(&self) -> Option<HashMap<PeerId, String>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -966,6 +1211,29 @@ impl OfferTransport for Discovery {
         request: Vec<u8>,
     ) -> anyhow::Result<CapacityOfferReply> {
         self.request_capacity_offer(peer, request).await
+    }
+
+    async fn peer_transport_paths(&self) -> Option<HashMap<PeerId, String>> {
+        let snap = tokio::time::timeout(Duration::from_millis(500), self.reachability_snapshot())
+            .await
+            .ok()?
+            .ok()?;
+        let mut best: HashMap<PeerId, ReachabilityPath> = HashMap::new();
+        for conn in snap.connections {
+            best.entry(conn.peer_id)
+                .and_modify(|existing| {
+                    if reachability_path_priority(conn.path) > reachability_path_priority(*existing)
+                    {
+                        *existing = conn.path;
+                    }
+                })
+                .or_insert(conn.path);
+        }
+        Some(
+            best.into_iter()
+                .map(|(peer, path)| (peer, format!("{path:?}").to_ascii_lowercase()))
+                .collect(),
+        )
     }
 }
 
@@ -1062,6 +1330,13 @@ impl QuorumEngine {
         node_config: Arc<NodeConfigStore>,
         runtime_sha256: Option<String>,
     ) -> Self {
+        {
+            let cfg = node_config.snapshot();
+            let mut state = handle.lock();
+            state.spread_mode = cfg.cluster_spread_mode;
+            state.pause_on_relayed = cfg.cluster_pause_on_relayed;
+            state.peer_labels = cfg.peer_labels;
+        }
         Self {
             handle,
             transport,
@@ -1139,15 +1414,22 @@ impl QuorumEngine {
             .buffer_unordered(MAX_CONCURRENT_OFFER_REQUESTS)
             .collect()
             .await;
+        let peer_paths = self.transport.peer_transport_paths().await;
         let node_snapshot = self.node_config.snapshot();
         let overrides = node_snapshot.cluster_slice_overrides;
         let local_budget = node_snapshot.cluster_helper_budget_bytes;
+        let peer_labels = node_snapshot.peer_labels;
         let models = self.models.sliceable_models().await;
         let local = (self.local)();
 
         let (changes, withheld) = {
             let mut state = self.handle.lock();
             let polled_at = Instant::now();
+            if let Some(paths) = peer_paths {
+                for helper in state.helpers.iter_mut() {
+                    helper.path = paths.get(&helper.peer).cloned();
+                }
+            }
             for (peer, outcome) in outcomes {
                 if let Some(helper) = state.helpers.iter_mut().find(|h| h.peer == peer) {
                     helper.last_polled = Some(polled_at);
@@ -1160,6 +1442,7 @@ impl QuorumEngine {
                 state.local = local;
             }
             state.local_budget = local_budget;
+            state.peer_labels = peer_labels;
             let mut next_models = BTreeMap::new();
             for model in models {
                 let override_slices = overrides.get(&model.cid).copied();
@@ -1333,11 +1616,14 @@ fn single_gpu_offer(offer: &VerifiedCapacityOffer) -> bool {
     offer.offer().devices == 1 && !offer.offer().backend.eq_ignore_ascii_case("cpu")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_model(
     settings: &QuorumSettings,
     helpers: &[HelperRecord],
     local: Option<&HelperCapacity>,
     local_budget: Option<u64>,
+    spread_mode: ClusterSpreadMode,
+    pause_on_relayed: bool,
     entry: &ModelEntry,
     now: Instant,
     now_ms: u64,
@@ -1352,7 +1638,7 @@ fn plan_model(
         .iter()
         .filter(|_| can_slice)
         .filter_map(|helper| {
-            let offer = helper.live_offer(now, now_ms)?;
+            let offer = helper.live_offer(now, now_ms, pause_on_relayed)?;
             Some(HelperSliceOffer {
                 peer_id: helper.peer.to_string(),
                 usable_bytes: offer.usable_bytes(),
@@ -1365,9 +1651,10 @@ fn plan_model(
         settings.ctx_size,
         settings.kv_cache_q8,
         entry.override_slices,
-        effective_helper_budget(local_budget, local.safe_working_set_bytes),
+        local.effective_budget(local_budget),
         &local.backend,
         &offers,
+        spread_mode,
     )
     .map_err(|error| error.to_string())?;
     if !can_slice && matches!(plan.state, QuorumState::Waiting { .. }) {

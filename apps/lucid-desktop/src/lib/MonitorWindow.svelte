@@ -405,35 +405,35 @@
 
 <div class="hud" data-tauri-drag-region="deep">
   <header class="hud-header" data-tauri-drag-region="deep">
-    <div class="drag-spacer" data-tauri-drag-region="deep"></div>
-    <div class="header-actions">
+    <div class="header-lead" data-tauri-drag-region="deep"></div>
+    <div class="view-toggle" role="tablist" aria-label="Activity Monitor view" data-tauri-drag-region="false">
+      <button
+        class="toggle-btn"
+        class:active={viewMode === "flow"}
+        onclick={() => (viewMode = "flow")}
+        role="tab"
+        aria-selected={viewMode === "flow"}
+        title="Live topology flowchart with connectors and links"
+      >
+        Flow
+      </button>
+      <button
+        class="toggle-btn"
+        class:active={viewMode === "metrics"}
+        onclick={() => (viewMode = "metrics")}
+        role="tab"
+        aria-selected={viewMode === "metrics"}
+        title="Live throughput charts and helper metrics"
+      >
+        Metrics
+      </button>
+    </div>
+    <div class="header-trail" data-tauri-drag-region="deep">
       {#if viewMode === "metrics"}
         <span class="privacy-tag" title="No prompts, replies, IPs, hostnames, or peer IDs are shown">
           Metadata only
         </span>
       {/if}
-      <div class="view-toggle" role="tablist" aria-label="Activity Monitor view">
-        <button
-          class="toggle-btn"
-          class:active={viewMode === "flow"}
-          onclick={() => (viewMode = "flow")}
-          role="tab"
-          aria-selected={viewMode === "flow"}
-          title="Live topology flowchart with connectors and links"
-        >
-          Flow
-        </button>
-        <button
-          class="toggle-btn"
-          class:active={viewMode === "metrics"}
-          onclick={() => (viewMode = "metrics")}
-          role="tab"
-          aria-selected={viewMode === "metrics"}
-          title="Live throughput charts and helper metrics"
-        >
-          Metrics
-        </button>
-      </div>
     </div>
   </header>
 
@@ -1002,8 +1002,8 @@
   .hud {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 6px 12px 12px;
+    gap: 8px;
+    padding: 4px 12px 12px;
     min-height: 100vh;
     box-sizing: border-box;
     background: var(--hud-bg);
@@ -1012,44 +1012,49 @@
   }
 
   .hud-header {
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    min-height: 24px;
+    min-height: 28px;
+    padding: 0 2px;
     user-select: none;
     -webkit-user-select: none;
   }
 
-  .drag-spacer {
-    flex: 1;
+  .header-lead {
+    min-width: 68px;
+    min-height: 24px;
     align-self: stretch;
+  }
+
+  .header-trail {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 68px;
     min-height: 24px;
   }
 
   .privacy-tag {
     font-size: 10px;
+    font-weight: 500;
     color: var(--hud-text-muted);
     background: var(--hud-pill-bg);
     border: 1px solid var(--hud-pill-border);
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
     white-space: nowrap;
   }
 
-  .header-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
   .view-toggle {
+    justify-self: center;
     display: inline-flex;
+    align-items: center;
     background: var(--hud-toggle-bg);
     border: 1px solid var(--hud-toggle-border);
-    border-radius: 6px;
-    padding: 1px;
+    border-radius: 7px;
+    padding: 2px;
     gap: 2px;
   }
 
@@ -1057,17 +1062,24 @@
     background: transparent;
     border: none;
     color: var(--hud-text-muted);
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 2px 7px;
-    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 13px;
+    border-radius: 5.5px;
     cursor: pointer;
+    line-height: 1.25;
+    transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .toggle-btn:hover:not(.active) {
+    color: var(--hud-text);
   }
 
   .toggle-btn.active {
     background: var(--hud-toggle-active-bg);
     color: var(--hud-toggle-active-text);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--hud-toggle-border);
   }
 
   .flow-panel {

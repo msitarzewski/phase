@@ -15,9 +15,11 @@
     models: string[];
     initialModel?: string | null;
     onCopy: (text: string, label: string) => Promise<void>;
+    onClose?: () => void;
+    bare?: boolean;
   }
 
-  let { models, initialModel = null, onCopy }: Props = $props();
+  let { models, initialModel = null, onCopy, onClose, bare = false }: Props = $props();
   let selectedModel = $state("");
   let initializedModel = $state(false);
   let messages = $state<ChatMessage[]>([]);
@@ -52,6 +54,8 @@
 
   function buildShardSummary(data: TelemetryPayload | null): string | null {
     if (!data || !data.cluster.cluster_enabled) return null;
+    const quorum = data.quorum ?? data.cluster.quorum ?? null;
+    if (quorum && quorum.state === "waiting") return null;
     const activeHelpers = data.cluster.helpers.filter(
       (h) => (h.slices ?? 0) > 0 || h.active_tunnels > 0,
     );
@@ -244,19 +248,26 @@
   }
 </script>
 
-<section class="chat-panel" aria-label="LUCID chat">
+<section class="chat-panel" class:bare={bare} aria-label="LUCID chat">
   <header class="chat-header">
     <div>
       <h2 id="lucid-chat-title">Chat</h2>
       <p class="subtitle">Conversation history stays in memory for this session only.</p>
     </div>
-    <div style="display: flex; gap: 6px;">
+    <div class="chat-header-actions">
       <button class="ghost" onclick={copyTranscript} disabled={busy || messages.length === 0}>
         Copy Transcript
       </button>
       <button class="ghost" onclick={clearHistory} disabled={busy || messages.length === 0}>
         Clear
       </button>
+      {#if onClose}
+        <button class="ghost chat-close-btn" onclick={onClose} aria-label="Close">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 5l10 10M15 5 5 15" />
+          </svg>
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -390,6 +401,13 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     box-shadow: var(--shadow);
+  }
+
+  .chat-panel.bare {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
   }
 
   .chat-header,
@@ -542,6 +560,34 @@
   .badge.verified {
     color: var(--green);
     background: rgba(40, 167, 69, 0.16);
+  }
+
+  .chat-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .chat-close-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+
+  .chat-close-btn:hover {
+    color: var(--text);
+  }
+
+  .chat-close-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
   }
 
   .badge.sharded {

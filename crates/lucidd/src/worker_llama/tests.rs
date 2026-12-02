@@ -2684,6 +2684,63 @@ async fn slice_planned_loads_follow_the_active_plan_and_retire_stale_instances()
     assert!(worker.inner.loaded_models.contains_key(&embedding));
 }
 
+#[tokio::test]
+async fn idle_model_watcher_unloads_only_unused_models_after_timeout() {
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            idle_unload_timeout: Some(Duration::from_millis(60)),
+            ..LlamaCppConfig::default()
+        },
+    );
+    let (idle_model, idle_stopped) = fake_instance(None, 1, false);
+    let (busy_model, busy_stopped) = fake_instance(None, 2, true);
+    // Simulate supervisor reaping immediately when killed.
+    drop(idle_stopped);
+    drop(busy_stopped);
+
+    worker
+        .inner
+        .loaded_models
+        .insert("idle-model".to_string(), idle_model);
+    worker
+        .inner
+        .loaded_models
+        .insert("busy-model".to_string(), busy_model.clone());
+
+    let watcher = worker.watch_idle_models().expect("idle watcher enabled");
+
+    // Wait for idle_model to be unloaded while busy_model still has an active handle.
+    for _ in 0..40 {
+        if !worker.inner.loaded_models.contains_key("idle-model") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !worker.inner.loaded_models.contains_key("idle-model"),
+        "unused model must unload after idle timeout"
+    );
+    assert!(
+        worker.inner.loaded_models.contains_key("busy-model"),
+        "model with active in-flight reference must not unload"
+    );
+
+    // Once the active reference finishes, busy_model unloads too.
+    drop(busy_model);
+    for _ in 0..40 {
+        if !worker.inner.loaded_models.contains_key("busy-model") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        !worker.inner.loaded_models.contains_key("busy-model"),
+        "model must unload once its active job finishes and timeout elapses"
+    );
+    watcher.abort();
+}
+
 /// A fake instance with the given plan, instance id and offload flag whose
 /// child "stops" when `stopped` is sent `true` (or dropped).
 fn fake_instance(

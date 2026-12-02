@@ -410,10 +410,13 @@
   .popover-shell {
     height: 100vh;
     box-sizing: border-box;
-    padding: 12px;
+    padding: 13px;
     border-radius: 14px;
     border: 1px solid var(--pop-shell-border);
     background: var(--pop-shell-bg);
+    box-shadow: var(--pop-shell-ring), var(--pop-shell-shadow);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
     color: var(--pop-text);
     overflow: hidden;
     display: flex;
@@ -426,7 +429,7 @@
     background: var(--pop-card-bg);
     border: 1px solid var(--pop-card-border);
     border-radius: 12px;
-    padding: 10px 12px;
+    padding: 11px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -556,8 +559,8 @@
   .device-list {
     background: var(--pop-card-bg);
     border: 1px solid var(--pop-card-border);
-    border-radius: 11px;
-    padding: 4px 0;
+    border-radius: 12px;
+    padding: 2px 0;
     max-height: 128px;
     overflow-y: auto;
   }
@@ -566,8 +569,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 10px;
+    padding: 7px 12px;
     font-size: 12.5px;
+  }
+
+  .device-row + .device-row {
+    border-top: 1px solid var(--pop-row-divider);
   }
 
   .device-row.muted {
@@ -605,10 +612,11 @@
     border: none;
     color: var(--pop-text);
     padding: 7px 10px;
-    border-radius: 8px;
+    border-radius: 9px;
     font-size: 13px;
     cursor: pointer;
     text-align: left;
+    transition: background 110ms ease;
   }
 
   .action-row:hover {

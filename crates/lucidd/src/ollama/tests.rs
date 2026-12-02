@@ -3407,3 +3407,175 @@ async fn cluster_summary_query_skips_disk_model_scan_and_returns_immediately() {
     assert!(body["quorum"].is_array());
     assert!(body["local_node"]["device_name"].is_string());
 }
+
+#[tokio::test]
+async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fits_pool() {
+    use crate::cluster::quorum::test_support::cluster;
+
+    let cid = crate::registry::ModelCid([42; 32]).to_hex();
+    // Coordinator holds 3 slices (~10 GiB), helpers hold 4 + 4 slices (~26 GiB).
+    // Fixture model needs ~9 slices, so it does NOT fit locally, DOES fit in pool.
+    let cluster = cluster(&cid, 3, &[4, 4]);
+    let quorum = cluster.handle.clone();
+    let (app, temp) = test_app_with(
+        |identity| {
+            Some(Arc::new(crate::echo::EchoWorker {
+                token_delay: Duration::from_millis(0),
+                identity: identity.clone(),
+            }) as Arc<dyn phase_protocol::DynWorker>)
+        },
+        "llama.cpp",
+        None,
+        move |router| router.with_cluster_quorum(quorum),
+    )
+    .await;
+    let token_text = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let token = Some(token_text.as_str());
+
+    // 1. After 1 poll, helpers are warming -> model needs_memory (doesn't fit local or pool yet).
+    cluster.poll().await;
+    let models_warming = send_with_bearer(&app, Method::GET, "/api/lucid/models", token, None)
+        .await
+        .json();
+    assert_eq!(models_warming["pool"]["spread_mode"], "local_first");
+    assert_eq!(models_warming["pool"]["pause_on_relayed"], false);
+    assert_eq!(
+        models_warming["pool"]["online_helpers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        models_warming["pool"]["online_helpers"][0]["state"],
+        "warming"
+    );
+    let warming_entry = models_warming["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["cid"] == cid)
+        .expect("tool model present in /api/lucid/models");
+    assert_eq!(warming_entry["fits_local"], false);
+    assert_eq!(warming_entry["fits_pool"], false);
+    assert_eq!(warming_entry["fits_hardware"], false);
+    assert_eq!(warming_entry["pool_mode"], "needs_memory");
+    assert_eq!(
+        warming_entry["required_slices"],
+        cluster.layout.required_slices
+    );
+    assert_eq!(warming_entry["online_slices"], 3);
+    assert!(warming_entry["shortfall_bytes"].as_u64().unwrap() > 0);
+
+    // 2. After 2nd poll, helpers are counted -> model fits_pool == true, pool_mode == "sharded".
+    cluster.poll().await;
+    let models_ready = send_with_bearer(&app, Method::GET, "/api/lucid/models", token, None)
+        .await
+        .json();
+    let pool = &models_ready["pool"];
+    assert_eq!(pool["online_helpers"][0]["state"], "counted");
+    assert_eq!(pool["online_helpers"][1]["state"], "counted");
+    assert!(
+        pool["total_pool_bytes"].as_u64().unwrap() > pool["local_usable_bytes"].as_u64().unwrap()
+    );
+    let ready_entry = models_ready["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["cid"] == cid)
+        .unwrap();
+    assert_eq!(ready_entry["fits_local"], false);
+    assert_eq!(ready_entry["fits_pool"], true);
+    assert_eq!(ready_entry["fits_hardware"], true);
+    assert_eq!(ready_entry["pool_mode"], "sharded");
+    assert_eq!(ready_entry["online_slices"], cluster.layout.required_slices);
+    assert_eq!(ready_entry["shortfall_bytes"], 0);
+
+    // 3. POST /api/lucid/settings updates spread_mode & pause_on_relayed live (zero restart).
+    cluster.transport.set_path(cluster.helpers[0], "relayed");
+    cluster.poll().await;
+    let updated = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        token,
+        Some(serde_json::json!({
+            "cluster_spread_mode": "spread",
+            "cluster_pause_on_relayed": true,
+        })),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    let updated = updated.json();
+    assert_eq!(updated["cluster_spread_mode"], "spread");
+    assert_eq!(updated["cluster_pause_on_relayed"], true);
+    assert_eq!(updated["restart_required"], false);
+
+    // Both GET /api/lucid/status and GET /api/lucid/cluster expose the updated fields.
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", token, None)
+        .await
+        .json();
+    assert_eq!(status["cluster_spread_mode"], "spread");
+    assert_eq!(status["cluster_pause_on_relayed"], true);
+
+    let cluster_resp = send_with_bearer(&app, Method::GET, "/api/lucid/cluster", token, None)
+        .await
+        .json();
+    assert_eq!(cluster_resp["cluster_spread_mode"], "spread");
+    assert_eq!(cluster_resp["cluster_pause_on_relayed"], true);
+
+    // Relayed helper is now marked "paused_relayed" in /api/lucid/models pool summary!
+    let models_paused = send_with_bearer(&app, Method::GET, "/api/lucid/models", token, None)
+        .await
+        .json();
+    assert_eq!(models_paused["pool"]["spread_mode"], "spread");
+    assert_eq!(models_paused["pool"]["pause_on_relayed"], true);
+    assert_eq!(
+        models_paused["pool"]["online_helpers"][0]["state"],
+        "paused_relayed"
+    );
+    assert_eq!(
+        models_paused["pool"]["online_helpers"][1]["state"],
+        "counted"
+    );
+    let paused_entry = models_paused["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["cid"] == cid)
+        .unwrap();
+    assert_eq!(paused_entry["fits_pool"], false);
+    assert_eq!(paused_entry["pool_mode"], "needs_memory");
+}
+
+#[tokio::test]
+async fn models_endpoint_falls_back_to_local_probe_when_quorum_is_inactive() {
+    let (app, temp) = tool_test_app(scripted_tool_worker, "llama.cpp").await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let resp = send_with_bearer(
+        &app,
+        Method::GET,
+        "/api/lucid/models",
+        Some(token.as_str()),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    let body = resp.json();
+    assert_eq!(body["pool"]["cluster_enabled"], false);
+    assert_eq!(body["pool"]["spread_mode"], "local_first");
+    assert_eq!(body["pool"]["pause_on_relayed"], false);
+    assert_eq!(
+        body["pool"]["local_usable_bytes"],
+        body["pool"]["total_pool_bytes"]
+    );
+    assert_eq!(body["pool"]["online_helpers"], serde_json::json!([]));
+    let entry = &body["models"][0];
+    assert_eq!(entry["fits_local"], true);
+    assert_eq!(entry["fits_pool"], true);
+    assert_eq!(entry["fits_hardware"], true);
+    assert_eq!(entry["pool_mode"], "local");
+    assert!(entry["required_slices"].is_null());
+    assert!(entry["online_slices"].is_null());
+    assert_eq!(entry["shortfall_bytes"], 0);
+}

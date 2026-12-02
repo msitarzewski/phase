@@ -858,3 +858,110 @@ async fn operator_memory_budget_caps_coordinator_and_spills_slices_to_helpers() 
         capped.plan.required_slices
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn live_spread_mode_switch_replans_immediately_without_restart() {
+    // Both coordinator and helper can hold the full 9-slice fixture model.
+    let cluster = cluster(CID, 10, &[10]);
+    cluster.poll().await;
+    // After 1st poll: helper is warming, not yet counted in total_pool_bytes.
+    let warming = cluster.handle.pool_summary();
+    assert_eq!(warming.spread_mode, ClusterSpreadMode::LocalFirst);
+    assert_eq!(warming.online_helpers.len(), 1);
+    assert_eq!(warming.online_helpers[0].state, PoolHelperState::Warming);
+    assert_eq!(warming.total_pool_bytes, warming.local_usable_bytes);
+
+    cluster.poll().await;
+    let counted = cluster.handle.pool_summary();
+    assert_eq!(counted.online_helpers[0].state, PoolHelperState::Counted);
+    assert!(counted.total_pool_bytes > counted.local_usable_bytes);
+
+    // LocalFirst keeps all slices on local.
+    let local_plan = ready_plan_of(&cluster);
+    assert!(!local_plan.uses_helpers());
+    assert_eq!(
+        local_plan.plan.local_slices,
+        local_plan.plan.required_slices
+    );
+
+    // Flipping to Spread live immediately replans across Local + Helper without polling again.
+    cluster.handle.set_spread_mode(ClusterSpreadMode::Spread);
+    let spread_plan = ready_plan_of(&cluster);
+    assert!(spread_plan.uses_helpers());
+    assert_eq!(spread_plan.helpers.len(), 1);
+    assert!(spread_plan.plan.local_slices >= 1);
+    assert!(spread_plan.plan.local_slices < spread_plan.plan.required_slices);
+    assert_eq!(
+        cluster.handle.pool_summary().spread_mode,
+        ClusterSpreadMode::Spread
+    );
+
+    // Flipping back to LocalFirst restores local-only immediately.
+    cluster
+        .handle
+        .set_spread_mode(ClusterSpreadMode::LocalFirst);
+    let back_local = ready_plan_of(&cluster);
+    assert!(!back_local.uses_helpers());
+    assert_eq!(
+        back_local.plan.local_slices,
+        back_local.plan.required_slices
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_on_relayed_excludes_relayed_helpers_and_falls_back_cleanly() {
+    // Coordinator has 10 slices (fits model locally), helper has 8 slices.
+    let cluster = cluster(CID, 10, &[8]);
+    let helper = cluster.helpers[0];
+    cluster.poll().await;
+    cluster.poll().await;
+
+    // Enable Spread mode so the helper is actively participating over "direct".
+    cluster.handle.set_spread_mode(ClusterSpreadMode::Spread);
+    assert!(ready_plan_of(&cluster).uses_helpers());
+
+    // Roam onto cellular: transport path becomes "relayed".
+    cluster.transport.set_path(helper, "relayed");
+    cluster.poll().await;
+    // Guard is still off (default), so the helper still participates.
+    assert!(ready_plan_of(&cluster).uses_helpers());
+    assert_eq!(
+        cluster.handle.pool_summary().online_helpers[0].state,
+        PoolHelperState::Counted
+    );
+
+    // Enable pause_on_relayed live: helper is immediately paused_relayed,
+    // total_pool_bytes drops to local_usable_bytes, and model falls back to local-only!
+    cluster.handle.set_pause_on_relayed(true);
+    let summary = cluster.handle.pool_summary();
+    assert!(summary.pause_on_relayed);
+    assert_eq!(summary.online_helpers[0].path, "relayed");
+    assert_eq!(
+        summary.online_helpers[0].state,
+        PoolHelperState::PausedRelayed
+    );
+    assert_eq!(summary.total_pool_bytes, summary.local_usable_bytes);
+    let fallback = ready_plan_of(&cluster);
+    assert!(
+        !fallback.uses_helpers(),
+        "must fall back to local-only when relayed helper is paused"
+    );
+
+    // If local memory is too small to fit the model alone, the model waits
+    // rather than using the relayed helper.
+    cluster.set_local_slices(3);
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.spawn_plan(CID),
+        SpawnPlan::NotReady(_)
+    ));
+
+    // Returning to direct Wi-Fi restores the helper immediately on next poll.
+    cluster.transport.set_path(helper, "direct");
+    cluster.poll().await;
+    let restored = cluster.handle.pool_summary();
+    assert_eq!(restored.online_helpers[0].path, "direct");
+    assert_eq!(restored.online_helpers[0].state, PoolHelperState::Counted);
+    assert!(restored.total_pool_bytes > restored.local_usable_bytes);
+    assert!(ready_plan_of(&cluster).uses_helpers());
+}

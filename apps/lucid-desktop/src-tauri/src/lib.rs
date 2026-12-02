@@ -63,6 +63,13 @@ fn validate_helper_budget_bytes(bytes: u64) -> Result<()> {
     Ok(())
 }
 
+fn validate_cluster_spread_mode(mode: &str) -> Result<()> {
+    match mode {
+        "local_first" | "spread" => Ok(()),
+        _ => bail!("Invalid cluster spread mode {mode:?}. Choose \"local_first\" or \"spread\"."),
+    }
+}
+
 fn deserialize_optional_nullable<'de, D, T>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<T>>, D::Error>
@@ -556,6 +563,10 @@ struct SettingsPatch {
     peer_labels: Option<std::collections::BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_auto_split: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster_spread_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster_pause_on_relayed: Option<bool>,
     #[serde(skip_serializing)]
     chat_app_url: Option<String>,
     #[serde(skip_serializing)]
@@ -568,6 +579,9 @@ impl SettingsPatch {
     fn daemon_payload(&self) -> Result<Option<serde_json::Value>> {
         if let Some(Some(bytes)) = self.cluster_helper_budget_bytes {
             validate_helper_budget_bytes(bytes)?;
+        }
+        if let Some(mode) = self.cluster_spread_mode.as_deref() {
+            validate_cluster_spread_mode(mode)?;
         }
         let payload = serde_json::to_value(self)?;
         Ok(payload
@@ -1285,6 +1299,7 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         "probe": probe_res.ok(),
         "models": models_json.get("models").cloned().unwrap_or_else(|| serde_json::json!([])),
         "model_dirs": models_json.get("model_dirs").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "pool": models_json.get("pool").cloned(),
         "peers": peers_json.get("peers").and_then(serde_json::Value::as_array),
     }))
 }
@@ -3021,6 +3036,43 @@ mod tests {
         assert!(parse(json!({"cluster_helper_budget_bytes": 0}))
             .daemon_payload()
             .is_err());
+    }
+
+    #[test]
+    fn settings_patch_validates_and_forwards_cluster_spread_and_relay_guard() {
+        use serde_json::json;
+
+        let parse = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
+
+        let local_first = json!({
+            "cluster_spread_mode": "local_first",
+            "cluster_pause_on_relayed": true
+        });
+        assert_eq!(
+            parse(local_first.clone()).daemon_payload().unwrap(),
+            Some(local_first)
+        );
+
+        let spread = json!({
+            "cluster_spread_mode": "spread",
+            "cluster_pause_on_relayed": false
+        });
+        assert_eq!(
+            parse(spread.clone()).daemon_payload().unwrap(),
+            Some(spread)
+        );
+
+        let relay_only = json!({"cluster_pause_on_relayed": true});
+        assert_eq!(
+            parse(relay_only.clone()).daemon_payload().unwrap(),
+            Some(relay_only)
+        );
+
+        for invalid in ["", "auto", "SPREAD", "local-first", "round_robin"] {
+            assert!(parse(json!({"cluster_spread_mode": invalid}))
+                .daemon_payload()
+                .is_err());
+        }
     }
 
     #[test]

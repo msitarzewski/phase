@@ -209,8 +209,14 @@ impl VerifiedCapacityOffer {
 pub struct HelperCapacity {
     /// Hardware backend label from the probe.
     pub backend: String,
-    /// The probe's safe working set (`recommended_max_model_bytes`).
+    /// The probe's conservative safe working set (`recommended_max_model_bytes`,
+    /// e.g. 65% unified RAM on Metal or 80% VRAM on CUDA). Used as the `Auto`
+    /// budget baseline (less [`HELPER_HEADROOM_BYTES`]).
     pub safe_working_set_bytes: u64,
+    /// Upper ceiling an explicit operator Allocation / Helper Budget may reach
+    /// (`max_memory_budget_bytes`, e.g. 75% unified RAM on Metal or 90% VRAM
+    /// on CUDA). When `0`, falls back to `safe_working_set_bytes - HEADROOM`.
+    pub max_budget_bytes: u64,
     /// GPU devices the probe found (`0` without a GPU). A helper's RPC
     /// server serves every device it sees; slice planning requires exactly
     /// one GPU per participant.
@@ -223,16 +229,41 @@ impl HelperCapacity {
     pub fn single_gpu(&self) -> bool {
         self.devices == 1 && !self.backend.eq_ignore_ascii_case("cpu")
     }
+
+    /// Usable bytes for this node given an optional explicit operator budget.
+    /// `Auto` (`None`) uses the conservative `safe_working_set_bytes - 1 GiB`
+    /// baseline; an explicit budget may raise up to `max_budget_bytes` (the
+    /// Allocation slider ceiling) without exceeding hardware safety bounds.
+    pub fn effective_budget(&self, operator_budget: Option<u64>) -> u64 {
+        effective_helper_budget_with_ceiling(
+            operator_budget,
+            self.safe_working_set_bytes,
+            self.max_budget_bytes,
+        )
+    }
 }
 
-/// The most memory a helper offers: the operator's budget when set, never
-/// more than the measured safe working set less [`HELPER_HEADROOM_BYTES`],
-/// and never more than 1 TiB. The single source of truth for what a helper
-/// signs.
+/// The most memory a helper offers when no separate explicit ceiling is given:
+/// the operator's budget when set, never more than `safe_working_set_bytes`
+/// less [`HELPER_HEADROOM_BYTES`], and never more than 1 TiB.
 pub fn effective_helper_budget(operator_budget: Option<u64>, safe_working_set_bytes: u64) -> u64 {
-    let measured = safe_working_set_bytes.saturating_sub(HELPER_HEADROOM_BYTES);
+    effective_helper_budget_with_ceiling(operator_budget, safe_working_set_bytes, 0)
+}
+
+/// Single source of truth for local/helper memory budgets:
+/// - `Auto` (`None`): conservative `safe_working_set_bytes - HELPER_HEADROOM_BYTES`.
+/// - Explicit (`Some(budget)`): honored up to `max_budget_bytes.max(auto_budget)`.
+///
+/// Both are always bounded by [`MAX_OFFER_USABLE_BYTES`] (1 TiB).
+pub fn effective_helper_budget_with_ceiling(
+    operator_budget: Option<u64>,
+    safe_working_set_bytes: u64,
+    max_budget_bytes: u64,
+) -> u64 {
+    let auto_budget = safe_working_set_bytes.saturating_sub(HELPER_HEADROOM_BYTES);
+    let explicit_ceiling = max_budget_bytes.max(auto_budget);
     operator_budget
-        .map_or(measured, |budget| budget.min(measured))
+        .map_or(auto_budget, |budget| budget.min(explicit_ceiling))
         .min(MAX_OFFER_USABLE_BYTES)
 }
 
@@ -261,10 +292,7 @@ pub fn build_capacity_offer(
         issued_at_ms: context.now_ms,
         expires_at_ms: context.now_ms.saturating_add(CAPACITY_OFFER_TTL_MS),
         backend: context.capacity.backend.to_ascii_lowercase(),
-        usable_bytes: effective_helper_budget(
-            context.operator_budget,
-            context.capacity.safe_working_set_bytes,
-        ),
+        usable_bytes: context.capacity.effective_budget(context.operator_budget),
         // Devices behind the RPC server (a CPU-only server still serves one).
         devices: context.capacity.devices.clamp(1, MAX_OFFER_DEVICES),
         serving: context.serving,
@@ -414,6 +442,7 @@ mod tests {
         HelperCapacity {
             backend: "cuda".to_string(),
             safe_working_set_bytes: 13 << 30,
+            max_budget_bytes: 0,
             devices: 1,
         }
     }
@@ -700,5 +729,21 @@ mod tests {
             effective_helper_budget(None, u64::MAX),
             MAX_OFFER_USABLE_BYTES
         );
+    }
+
+    #[test]
+    fn explicit_budget_honors_max_memory_ceiling_while_auto_stays_conservative() {
+        // 128 GiB Metal host: Auto = 65% (83 GiB) - 1 GiB = 82 GiB;
+        // explicit slider may go up to 75% (96 GiB).
+        let cap = HelperCapacity {
+            backend: "metal".to_string(),
+            safe_working_set_bytes: 83 << 30,
+            max_budget_bytes: 96 << 30,
+            devices: 1,
+        };
+        assert_eq!(cap.effective_budget(None), 82 << 30);
+        assert_eq!(cap.effective_budget(Some(70 << 30)), 70 << 30);
+        assert_eq!(cap.effective_budget(Some(90 << 30)), 90 << 30);
+        assert_eq!(cap.effective_budget(Some(120 << 30)), 96 << 30);
     }
 }

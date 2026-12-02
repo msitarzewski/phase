@@ -216,6 +216,12 @@ pub struct LlamaCppConfig {
     /// is raised to it.
     pub first_token_timeout: Duration,
 
+    /// Unload warm `llama-server` subprocesses that have had no active
+    /// requests for this long, freeing both local GPU memory and remote
+    /// `ggml-rpc-server` slice buffers on cluster helpers. `None` disables
+    /// idle unloading. Default: 10 minutes.
+    pub idle_unload_timeout: Option<Duration>,
+
     /// Extra environment variables to set on the `llama-server` child.
     /// Production callers typically leave this empty; the test fixture
     /// uses it to configure the in-tree `fake-llama-server` per-spawn
@@ -381,6 +387,7 @@ impl Default for LlamaCppConfig {
             model_load_timeout: Duration::from_secs(60),
             per_request_idle_timeout: Duration::from_secs(30),
             first_token_timeout: Duration::from_secs(180),
+            idle_unload_timeout: Some(Duration::from_secs(10 * 60)),
             extra_env: Vec::new(),
             rpc_servers: Vec::new(),
             rpc_peer_offload: None,
@@ -686,6 +693,51 @@ fn retire_instance(inner: &Inner, key: &str, instance: u64) -> bool {
     true
 }
 
+/// Unload loaded models that have no active requests (`Arc::strong_count == 1`)
+/// and have been idle for at least `timeout`. Reaping the subprocess closes its
+/// loopback `--rpc` proxies too, immediately releasing Metal/CUDA buffers on
+/// cluster helpers.
+async fn retire_idle_models(inner: &Inner, timeout: Duration) {
+    let now = Instant::now();
+    let candidates: Vec<(String, u64)> = inner
+        .loaded_models
+        .iter()
+        .filter(|entry| {
+            let model = entry.value();
+            Arc::strong_count(model) == 1
+                && model
+                    .last_used
+                    .try_lock()
+                    .is_ok_and(|used| now.saturating_duration_since(*used) >= timeout)
+        })
+        .map(|entry| (entry.key().clone(), entry.value().instance))
+        .collect();
+    for (key, instance) in candidates {
+        let Some((_, model)) = inner.loaded_models.remove_if(&key, |_, model| {
+            model.instance == instance
+                && Arc::strong_count(model) == 1
+                && model
+                    .last_used
+                    .try_lock()
+                    .is_ok_and(|used| now.saturating_duration_since(*used) >= timeout)
+        }) else {
+            continue;
+        };
+        tracing::info!(
+            model = %key,
+            idle_secs = timeout.as_secs(),
+            "unloading idle llama-server model to free local and helper GPU memory"
+        );
+        model.shutdown();
+        if !model.wait_stopped(SUPERVISOR_STOP_TIMEOUT).await {
+            tracing::warn!(
+                model = %key,
+                "idle llama-server supervisor did not stop in time"
+            );
+        }
+    }
+}
+
 /// Holds `guard` until `stream` finishes or is dropped.
 fn stream_holding_generation(stream: JobStream, guard: Option<GenerationGuard>) -> JobStream {
     let Some(guard) = guard else {
@@ -951,6 +1003,33 @@ impl LlamaCppWorker {
         }))
     }
 
+    /// Periodically unload idle `llama-server` instances once they have had no
+    /// active requests for `idle_unload_timeout`, releasing both local GPU
+    /// memory and remote helper RPC buffers. Returns `None` if idle unloading
+    /// is disabled (`None` or zero duration). Holds the worker weakly.
+    pub fn watch_idle_models(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let timeout = self
+            .inner
+            .config
+            .idle_unload_timeout
+            .filter(|d| !d.is_zero())?;
+        let inner = Arc::downgrade(&self.inner);
+        let poll = (timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(30));
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(poll);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick at t=0.
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                retire_idle_models(&inner, timeout).await;
+            }
+        }))
+    }
+
     /// [`ResidentModels`] source for this worker that does not keep it alive.
     pub fn resident_models_handle(&self) -> ResidentModels {
         let inner = Arc::downgrade(&self.inner);
@@ -1087,7 +1166,10 @@ impl LlamaCppWorker {
         // model load (which can hold `load_gate` for up to `model_load_timeout`).
         if let Some(existing) = self.inner.loaded_models.get(&load_key) {
             if !existing.is_failed() && existing.plan_fingerprint == wanted_plan {
-                return Ok(existing.clone());
+                let model = existing.clone();
+                drop(existing);
+                *model.last_used.lock().await = Instant::now();
+                return Ok(model);
             }
         }
 
@@ -1100,7 +1182,10 @@ impl LlamaCppWorker {
 
         let stale = match self.inner.loaded_models.get(&load_key) {
             Some(existing) if !existing.is_failed() && existing.plan_fingerprint == wanted_plan => {
-                return Ok(existing.clone())
+                let model = existing.clone();
+                drop(existing);
+                *model.last_used.lock().await = Instant::now();
+                return Ok(model);
             }
             // Dead, or spawned with a slice plan that is no longer active.
             Some(existing) => Some(existing.clone()),
@@ -2504,7 +2589,17 @@ async fn format_child_early_exit(
         .rev()
         .find(|line| {
             let lower = line.to_ascii_lowercase();
-            lower.contains("error") || lower.contains("failed") || lower.contains("key not found")
+            lower.contains("failed to allocate")
+                || lower.contains("unable to allocate")
+                || lower.contains("out of memory")
+                || lower.contains("key not found")
+                || lower.contains("unknown model architecture")
+        })
+        .or_else(|| {
+            lines.iter().rev().find(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("error") || lower.contains("failed")
+            })
         })
         .or_else(|| lines.last())
         .map(String::as_str)
