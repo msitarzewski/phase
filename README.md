@@ -7,9 +7,9 @@
 
 **Website & Full Documentation:** [msitarzewski.github.io/phase](https://msitarzewski.github.io/phase/) · **[Download & Releases](https://github.com/msitarzewski/phase/releases)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)** · **[Open WebUI, Pi & OpenCode](site/help/apps-and-agents.md)** · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)**
 
-![First live 81 GB DeepSeek-V4-Flash chat streaming into Open WebUI across 3 heterogeneous GPUs (Apple Silicon Metal + Linux NVIDIA RTX 5060 Ti CUDA + Apple M1 Max Metal) over zero-SSH Noise-encrypted /phase/shard-rpc/1.0.0](site/static/deepseek-3gpu-openwebui.jpg)
+![Live 81 GB DeepSeek-V4-Flash chat and Activity Monitor topology flowchart across 3 heterogeneous GPUs (Apple Silicon Metal 34L + Linux NVIDIA CUDA 3L + Apple Silicon Metal 6L) over zero-SSH Noise-encrypted /phase/shard-rpc/1.0.0](site/static/deepseek-3gpu-live.jpg)
 
-*Live 81 GB `deepseek-v4-flash:0731` streaming into Open WebUI across 3 heterogeneous GPUs (`Mac M5 Max Metal 34L` + `Linux RTX 5060 Ti CUDA 3L` + `Mac M1 Max Metal 6L` = `27/27` slices, `121.5 GiB` pool) over zero-SSH Noise-encrypted `/phase/shard-rpc/1.0.0` (`94.5 MiB/s` wired CUDA weight transfer, `2.33 s` warm TTFT, `8.2 tok/s` warm decode).*
+*Live 81 GB `deepseek-v4-flash:0731` running across 3 heterogeneous GPUs (`Local Metal 34L` + `Helper 1 CUDA 3L` + `Helper 2 Metal 6L` = `27/27` slices, `121.5 GiB` pool) in LUCID Desktop Chat + Activity Monitor over zero-SSH Noise-encrypted `/phase/shard-rpc/1.0.0` (`94.5 MiB/s` wired CUDA weight transfer, `2.31 s` warm TTFT, `8.2–8.6 tok/s` verified decode).*
 
 ---
 
