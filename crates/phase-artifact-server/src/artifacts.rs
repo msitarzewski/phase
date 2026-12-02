@@ -427,7 +427,12 @@ impl ArtifactStore {
         self.ensure_store_owned_staging_file(staged_path)?;
 
         let verification = (|| -> Result<BlobFileIdentity> {
-            let mut file = fs::File::open(staged_path)
+            // Windows' FlushFileBuffers (behind `sync_all`) needs a handle with
+            // write access; a read-only handle fails with "Access is denied".
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(cfg!(windows))
+                .open(staged_path)
                 .with_context(|| format!("open staged blob {:?}", staged_path))?;
             let (actual_id, actual_size) = Self::hash_reader(&mut file)?;
             Self::verify_blob_identity(expected_id, expected_size, &actual_id, actual_size)?;
@@ -695,14 +700,18 @@ impl ArtifactStore {
                             "staged blob changed between verification and atomic publication"
                         );
                     }
+                    // Windows can only sync through a writable handle, and a
+                    // read-only file cannot be opened for writing, so there the
+                    // sync happens before the blob is made read-only.
+                    #[cfg(windows)]
+                    Self::sync_published_blob(&final_path)?;
                     let mut permissions = published_metadata.permissions();
                     permissions.set_readonly(true);
                     fs::set_permissions(&final_path, permissions).with_context(|| {
                         format!("make published blob read-only {:?}", final_path)
                     })?;
-                    fs::File::open(&final_path)
-                        .and_then(|file| file.sync_all())
-                        .with_context(|| format!("sync published blob {:?}", final_path))?;
+                    #[cfg(not(windows))]
+                    Self::sync_published_blob(&final_path)?;
                     Self::sync_directory(final_parent)
                 })();
                 if let Err(error) = post_publish {
@@ -751,6 +760,17 @@ impl ArtifactStore {
                 warn!(path = ?path, error = %error, "failed to remove blob staging file");
             }
         }
+    }
+
+    /// Flush a published blob to disk. Windows' FlushFileBuffers needs a handle
+    /// with write access, so the blob is opened writable there.
+    fn sync_published_blob(path: &Path) -> Result<()> {
+        OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("sync published blob {:?}", path))
     }
 
     #[cfg(unix)]

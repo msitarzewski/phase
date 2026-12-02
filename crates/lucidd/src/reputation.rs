@@ -661,6 +661,9 @@ impl EvidenceStore {
             .enumerate()
             .map(|(index, record)| (record.event_id, index))
             .collect();
+        // Directory fsync is Unix-only; Windows refuses to open a directory
+        // this way ("Access is denied"). Same rule as content/ and registry/.
+        #[cfg(unix)]
         if let Some(parent) = nonempty_parent(&self.path) {
             File::open(parent)
                 .and_then(|directory| directory.sync_all())
