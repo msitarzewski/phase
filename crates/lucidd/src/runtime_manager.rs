@@ -15,7 +15,7 @@
 //!   validation (rejecting `..`, leading `/`, and symlink escapes), and unpack
 //!   strictly inside a `0700` private runtime directory.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -102,7 +102,32 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         sha256: "b4a8d17e16a1b42f6a1395dc5cd6967ec0d98005eb3be85b7eb893b082306ed4",
         size_bytes: 18_813_487,
     },
+    // Windows Vulkan covers AMD Radeon (discrete and APU, e.g. Strix Halo),
+    // Intel Arc and NVIDIA GPUs through the GPU vendor's own Vulkan driver.
+    // Its `ggml-rpc-server.exe` hashes to the Windows digest already listed
+    // in `PINNED_GGML_RPC_SERVER_SHA256S`.
+    PinnedLlamaAsset {
+        tag: PINNED_LLAMA_CPP_TAG,
+        platform_id: "windows-x86_64-vulkan",
+        backend: "vulkan",
+        filename: "llama-b12651-bin-win-vulkan-x64.zip",
+        sha256: "e58fa9a137d8046c69334005ad6fb3e904ddc7e56f2a61ad1b844335826ef3f4",
+        size_bytes: 38_939_211,
+    },
 ];
+
+/// File name of `llama-server` on this platform (`llama-server.exe` on Windows).
+pub fn llama_server_exe_name() -> String {
+    format!("llama-server{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// True when a pinned archive is a `.zip` (Windows) rather than a `.tar.gz`.
+fn is_zip_archive(filename: &str) -> bool {
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
 
 /// Verified SHA-256 digests of the `ggml-rpc-server` executable inside
 /// [`PINNED_LLAMA_CPP_TAG`] (`b12651`) upstream archives across macOS, Linux,
@@ -226,6 +251,7 @@ pub fn select_pinned_asset(os: &str, arch: &str, gpu_backend: &str) -> Option<Pi
         ("linux", "x86_64", "vulkan") => "linux-x86_64-vulkan",
         ("linux", "x86_64", _) => "linux-x86_64-cpu",
         ("linux", "aarch64", _) => "linux-aarch64-cpu",
+        ("windows", "x86_64", "vulkan") => "windows-x86_64-vulkan",
         _ => return None,
     };
     PINNED_LLAMA_ASSETS
@@ -410,8 +436,13 @@ pub async fn download_and_install_pinned_runtime(
         }
     }
 
+    let archive_ext = if is_zip_archive(asset.filename) {
+        "zip"
+    } else {
+        "tar.gz"
+    };
     let tmp_archive = root.join(format!(
-        ".download-{}.tar.gz",
+        ".download-{}.{archive_ext}",
         uuid::Uuid::new_v4().simple()
     ));
     let mut file = {
@@ -462,7 +493,7 @@ pub async fn download_and_install_pinned_runtime(
 
     let dest_dir = root.join(format!("{}-{}", asset.tag, asset.platform_id));
     let extract_res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String)> {
-        let res = extract_verified_tar_gz(&tmp_archive, &dest_dir);
+        let res = extract_verified_runtime_archive(&tmp_archive, &dest_dir);
         let _ = fs::remove_file(&tmp_archive);
         let binary = res?;
         verify_executable_file(&binary)?;
@@ -486,20 +517,49 @@ fn hide_windows_console(cmd: &mut std::process::Command) -> &mut std::process::C
     cmd
 }
 
-/// Validate every entry in a `.tar.gz` before unpacking (rejecting `..`,
-/// leading `/`, or non-regular/non-dir/non-internal entries), unpack into a
-/// private staging directory, atomically move into `dest_dir`, and locate
-/// `llama-server`.
-fn extract_verified_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
+/// Clear the environment of a helper process (`tar`, `llama-server --version`)
+/// and give it only a fixed system `PATH`. On Windows the child also keeps
+/// `SystemRoot`/`WINDIR`, which Winsock and the C runtime need to start.
+fn apply_minimal_tool_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.env_clear();
+    #[cfg(windows)]
+    {
+        let root = windows_system_root();
+        let root_text = root.to_string_lossy().trim_end_matches('\\').to_string();
+        cmd.env("SystemRoot", &root_text)
+            .env("WINDIR", &root_text)
+            .env("PATH", format!("{root_text}\\System32;{root_text}"));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.env("PATH", "/usr/bin:/bin");
+    }
+    cmd
+}
+
+/// Validate every entry in a `.tar.gz` (or, on Windows, `.zip`) before
+/// unpacking (rejecting `..`, leading `/`, or non-regular/non-dir/non-internal
+/// entries), unpack into a private staging directory, atomically move into
+/// `dest_dir`, and locate `llama-server`.
+fn extract_verified_runtime_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
     let tar_bin = find_system_tar()?;
+    let is_zip = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_zip_archive);
+    // Windows `tar.exe` (bsdtar) reads `.zip`; it must not be told `-z`.
+    let (list_flag, extract_flag) = if is_zip {
+        ("-tf", "-xf")
+    } else {
+        ("-tzf", "-xzf")
+    };
 
     // 1. Inspect archive table of contents BEFORE extracting a single byte.
     let mut list_cmd = std::process::Command::new(&tar_bin);
     hide_windows_console(&mut list_cmd);
+    apply_minimal_tool_env(&mut list_cmd);
     let list_out = list_cmd
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .arg("-tzf")
+        .arg(list_flag)
         .arg(archive)
         .stdin(Stdio::null())
         .output()
@@ -530,10 +590,9 @@ fn extract_verified_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
 
     let mut extract_cmd = std::process::Command::new(&tar_bin);
     hide_windows_console(&mut extract_cmd);
+    apply_minimal_tool_env(&mut extract_cmd);
     let extract_status = extract_cmd
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .arg("-xzf")
+        .arg(extract_flag)
         .arg(archive)
         .arg("-C")
         .arg(&stage)
@@ -563,7 +622,7 @@ fn extract_verified_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("failed to finalize runtime dir {}", dest_dir.display()))?;
 
     // 5. Locate `llama-server` executable inside `dest_dir`.
-    let binary = find_file_named(dest_dir, "llama-server", 4)
+    let binary = find_file_named(dest_dir, &llama_server_exe_name(), 4)
         .ok_or_else(|| anyhow!("extracted archive did not contain llama-server"))?;
     #[cfg(unix)]
     {
@@ -612,13 +671,25 @@ fn ensure_no_escaping_symlinks(root: &Path, current: &Path) -> Result<()> {
 }
 
 fn find_system_tar() -> Result<PathBuf> {
-    for candidate in ["/usr/bin/tar", "/bin/tar"] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return Ok(p.to_path_buf());
+    #[cfg(windows)]
+    {
+        // Windows 10 1803+ and Windows 11 ship bsdtar, which also reads `.zip`.
+        let sys_tar = windows_system_root().join("System32").join("tar.exe");
+        if sys_tar.is_file() {
+            return Ok(sys_tar);
         }
+        bail!("system tar.exe not found at {}", sys_tar.display())
     }
-    bail!("system tar binary not found at /usr/bin/tar or /bin/tar")
+    #[cfg(not(windows))]
+    {
+        for candidate in ["/usr/bin/tar", "/bin/tar"] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return Ok(p.to_path_buf());
+            }
+        }
+        bail!("system tar binary not found at /usr/bin/tar or /bin/tar")
+    }
 }
 
 fn find_file_named(dir: &Path, name: &str, max_depth: usize) -> Option<PathBuf> {
@@ -705,11 +776,7 @@ pub fn find_installed_pinned_llama_server() -> Option<PathBuf> {
 pub fn find_installed_pinned_llama_server_in(rt_dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(rt_dir).ok()?;
     let tag_prefix = format!("{PINNED_LLAMA_CPP_TAG}-");
-    let exe_name = if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
+    let exe_name = llama_server_exe_name();
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -722,7 +789,7 @@ pub fn find_installed_pinned_llama_server_in(rt_dir: &Path) -> Option<PathBuf> {
         .collect();
     dirs.sort();
     for dir in dirs {
-        if let Some(found) = find_file_named(&dir, exe_name, 3) {
+        if let Some(found) = find_file_named(&dir, &exe_name, 3) {
             if let Ok(canon) = found.canonicalize() {
                 if verify_executable_file(&canon).is_ok() {
                     return Some(canon);
@@ -739,7 +806,7 @@ fn detect_existing_llama_server() -> Option<PathBuf> {
     }
     let mut candidates = Vec::new();
     if let Ok(rt_dir) = default_runtime_dir() {
-        if let Some(found) = find_file_named(&rt_dir, "llama-server", 3) {
+        if let Some(found) = find_file_named(&rt_dir, &llama_server_exe_name(), 3) {
             candidates.push(found);
         }
     }
@@ -779,9 +846,8 @@ fn verify_executable_file(path: &Path) -> Result<()> {
 fn verify_llama_server_version(path: &Path) -> Result<()> {
     let mut cmd = std::process::Command::new(path);
     hide_windows_console(&mut cmd);
+    apply_minimal_tool_env(&mut cmd);
     let output = cmd
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
         .arg("--version")
         .stdin(Stdio::null())
         .output()
@@ -1126,9 +1192,159 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
                 }
             }
         }
+
+        // No NVIDIA driver tooling: AMD Radeon (including Strix Halo and other
+        // APUs), Intel Arc, or NVIDIA without nvidia-smi. Use Vulkan when the
+        // GPU driver installed the Vulkan loader, so `llama-server` gets the
+        // GPU instead of silently falling back to CPU.
+        if has_windows_vulkan_runtime() {
+            if let Some(adapters) = query_windows_display_adapters() {
+                if let Some((name, vram, devices)) = summarize_windows_display_adapters(&adapters) {
+                    return ("vulkan".to_string(), Some(name), vram, devices);
+                }
+            }
+        }
     }
 
     ("cpu".to_string(), None, None, 0)
+}
+
+/// Registry class key holding one subkey per installed display adapter.
+const WINDOWS_DISPLAY_CLASS_KEY: &str =
+    r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// Windows directory, from `SystemRoot` when it is an absolute path.
+fn windows_system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// True when a GPU driver installed the Vulkan loader (`vulkan-1.dll`).
+fn has_windows_vulkan_runtime() -> bool {
+    windows_system_root()
+        .join("System32")
+        .join("vulkan-1.dll")
+        .is_file()
+}
+
+/// One display adapter read from the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsDisplayAdapter {
+    name: String,
+    dedicated_memory_bytes: Option<u64>,
+}
+
+/// Read every display adapter's `DriverDesc` and 64-bit
+/// `HardwareInformation.qwMemorySize` with the system `reg.exe`.
+fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
+    let reg = windows_system_root().join("System32").join("reg.exe");
+    if !reg.is_file() {
+        return None;
+    }
+    let run = |value: &str| -> Option<String> {
+        let mut cmd = std::process::Command::new(&reg);
+        hide_windows_console(&mut cmd);
+        apply_minimal_tool_env(&mut cmd);
+        let out = cmd
+            .args(["query", WINDOWS_DISPLAY_CLASS_KEY, "/s", "/v", value])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        // `reg query` exits non-zero when no subkey has the value; that is
+        // "unknown", not an error, for the memory query.
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let names = run("DriverDesc")?;
+    let memory = run("HardwareInformation.qwMemorySize").unwrap_or_default();
+    Some(parse_windows_display_adapters(&names, &memory))
+}
+
+/// Parse `reg query ... /s /v <value>` output into `(subkey, type, data)`.
+fn parse_reg_query_values(output: &str) -> Vec<(String, String, String)> {
+    let mut rows = Vec::new();
+    let mut current_key: Option<String> = None;
+    for line in output.lines() {
+        if line.starts_with("HKEY_") {
+            current_key = Some(line.trim().to_string());
+            continue;
+        }
+        let Some(key) = &current_key else { continue };
+        let fields: Vec<&str> = line
+            .trim()
+            .split("    ")
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .collect();
+        if fields.len() >= 3 && fields[1].starts_with("REG_") {
+            rows.push((key.clone(), fields[1].to_string(), fields[2..].join(" ")));
+        }
+    }
+    rows
+}
+
+/// Decode a 64-bit memory size stored as `REG_QWORD` (`0x...`) or as an
+/// 8-byte little-endian `REG_BINARY` hex string.
+fn parse_reg_u64(value_type: &str, data: &str) -> Option<u64> {
+    match value_type {
+        "REG_QWORD" => u64::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok(),
+        "REG_BINARY" => {
+            let hex = data.trim();
+            if hex.len() != 16 {
+                return None;
+            }
+            let mut bytes = [0u8; 8];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+            }
+            Some(u64::from_le_bytes(bytes))
+        }
+        _ => None,
+    }
+}
+
+/// Join the `DriverDesc` and memory-size query outputs by registry subkey.
+fn parse_windows_display_adapters(names: &str, memory: &str) -> Vec<WindowsDisplayAdapter> {
+    let memory_by_key: BTreeMap<String, u64> = parse_reg_query_values(memory)
+        .into_iter()
+        .filter_map(|(key, ty, data)| parse_reg_u64(&ty, &data).map(|bytes| (key, bytes)))
+        .collect();
+    parse_reg_query_values(names)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .map(|(key, _, name)| WindowsDisplayAdapter {
+            dedicated_memory_bytes: memory_by_key.get(&key).copied().filter(|b| *b > 0),
+            name,
+        })
+        .collect()
+}
+
+/// Keep real GPUs from AMD, Intel and NVIDIA (dropping Microsoft basic,
+/// remote and other virtual display adapters) and report the adapter with
+/// the most dedicated memory, that memory, and the GPU count.
+fn summarize_windows_display_adapters(
+    adapters: &[WindowsDisplayAdapter],
+) -> Option<(String, Option<u64>, u32)> {
+    let gpus: Vec<&WindowsDisplayAdapter> = adapters
+        .iter()
+        .filter(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            ["amd", "radeon", "nvidia", "geforce", "intel"]
+                .iter()
+                .any(|vendor| lower.contains(vendor))
+        })
+        .collect();
+    let primary = gpus
+        .iter()
+        .max_by_key(|a| a.dedicated_memory_bytes.unwrap_or(0))?;
+    let devices = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
+    Some((
+        primary.name.clone(),
+        primary.dedicated_memory_bytes,
+        devices,
+    ))
 }
 
 /// Locate a directory on Linux containing the CUDA 12 shared runtime libraries
@@ -1493,6 +1709,108 @@ mod tests {
                 .platform_id,
             "linux-aarch64-cpu"
         );
+        let windows = select_pinned_asset("windows", "x86_64", "vulkan").unwrap();
+        assert_eq!(windows.platform_id, "windows-x86_64-vulkan");
+        assert_eq!(windows.backend, "vulkan");
+        assert!(is_zip_archive(windows.filename));
+    }
+
+    #[test]
+    fn windows_without_a_vulkan_gpu_still_has_no_pinned_download() {
+        assert!(select_pinned_asset("windows", "x86_64", "cpu").is_none());
+        assert!(select_pinned_asset("windows", "x86_64", "cuda").is_none());
+        assert!(select_pinned_asset("windows", "aarch64", "vulkan").is_none());
+    }
+
+    #[test]
+    fn zip_detection_only_matches_zip_archives() {
+        assert!(is_zip_archive("llama-b12651-bin-win-vulkan-x64.zip"));
+        assert!(is_zip_archive(".download-abc.ZIP"));
+        assert!(!is_zip_archive("llama-b12651-bin-ubuntu-x64.tar.gz"));
+        assert!(!is_zip_archive("zip"));
+    }
+
+    #[test]
+    fn llama_server_exe_name_matches_platform() {
+        if cfg!(windows) {
+            assert_eq!(llama_server_exe_name(), "llama-server.exe");
+        } else {
+            assert_eq!(llama_server_exe_name(), "llama-server");
+        }
+    }
+
+    const REG_KEY: &str = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+    #[test]
+    fn windows_strix_halo_apu_is_detected_as_one_vulkan_gpu() {
+        let names = format!(
+            "\r\n{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon(TM) 8060S Graphics\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
+             End of search: 2 match(es) found.\r\n"
+        );
+        let memory = format!(
+            "\r\n{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x1800000000\r\n\r\n\
+             End of search: 1 match(es) found.\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory);
+        assert_eq!(adapters.len(), 2);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
+        assert_eq!(vram, Some(96 * 1024 * 1024 * 1024));
+        assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn windows_memory_size_reads_little_endian_reg_binary() {
+        assert_eq!(
+            parse_reg_u64("REG_BINARY", "0000000002000000"),
+            Some(8 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(parse_reg_u64("REG_BINARY", "00000000"), None);
+        assert_eq!(parse_reg_u64("REG_QWORD", "0x200000000"), Some(8 << 30));
+        assert_eq!(parse_reg_u64("REG_DWORD", "0x10000000"), None);
+    }
+
+    #[test]
+    fn windows_igpu_plus_dgpu_counts_two_and_prefers_the_larger_memory() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    Intel(R) UHD Graphics 770\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    AMD Radeon RX 7900 XTX\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x8000000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
+        assert_eq!(devices, 2);
+    }
+
+    #[test]
+    fn windows_virtual_only_or_empty_output_reports_no_gpu() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, "");
+        assert_eq!(adapters.len(), 2);
+        assert!(summarize_windows_display_adapters(&adapters).is_none());
+        assert!(
+            summarize_windows_display_adapters(&parse_windows_display_adapters("", "")).is_none()
+        );
+    }
+
+    #[test]
+    fn windows_gpu_without_memory_value_is_still_detected() {
+        let names =
+            format!("{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon 780M Graphics\r\n");
+        let adapters = parse_windows_display_adapters(&names, "");
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "AMD Radeon 780M Graphics");
+        assert_eq!(vram, None);
+        assert_eq!(devices, 1);
     }
 
     #[test]

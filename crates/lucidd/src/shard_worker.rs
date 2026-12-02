@@ -671,7 +671,12 @@ fn ed25519_pubkey_hex_for_peer(peer: &PeerId) -> Option<String> {
 
 /// File name of the `ggml-rpc` backend server that every pinned `llama.cpp`
 /// release archive ships next to `llama-server`.
+#[cfg(not(windows))]
 pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server";
+/// File name of the `ggml-rpc` backend server that every pinned `llama.cpp`
+/// release archive ships next to `llama-server.exe`.
+#[cfg(windows)]
+pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 
 /// SHA-256 of `ggml-rpc-server` inside each pinned `b12651` archive of
 /// [`crate::runtime_manager::PINNED_LLAMA_ASSETS`], keyed by `platform_id`.
@@ -702,6 +707,10 @@ pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
     (
         "linux-aarch64-cpu",
         "c7b2129989bce69a5f55589a86715bbedcc65b134cbf100535708e90ce159fc9",
+    ),
+    (
+        "windows-x86_64-vulkan",
+        "b19e698dc6d084567e684b00a367ec7c34b6169dbeda8cf8001a79b3feacfbe7",
     ),
 ];
 
