@@ -15,7 +15,7 @@
 
 ## Install in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc21`** (fixes remote model catalog discovery on NATted LAN/WAN fleets by bounding Kademlia `GetRecord`/`GetProviders` post-hit deadlines and directly querying enrolled trusted-circle issuers, plus case-insensitive `approved_provide_models` matching, Windows tray `CREATE_NO_WINDOW` fix, crisp rounded menubar popover, `--parallel 1` full-context window + 600s sharded prefill budget, fail-closed `cargo audit + cargo deny` gate in `Release Bundles`, `snow 0.10.3` security fix, and `4096` default output tokens).
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc22`** (shows enrolled Trusted Circle devices across the tray popover, main window, Peers modal with live inline device naming, and metadata-only Activity Monitor, plus a streamlined Client Mode experience with 1-click Chat, honest `Ready · Circle` badges, and zero provider clutter on low-VRAM laptops — building on `v0.2.0-rc21` remote catalog discovery, `CREATE_NO_WINDOW`, `--parallel 1`, and `snow 0.10.3`).
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash

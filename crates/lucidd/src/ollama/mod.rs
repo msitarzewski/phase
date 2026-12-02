@@ -1624,6 +1624,17 @@ fn control_peer_entries(
         .collect()
 }
 
+fn sorted_enrolled_circle_peers(state: &AppState) -> Vec<String> {
+    let mut peers: Vec<String> = state
+        .consumer
+        .authorized_circle_peers(&state.policy)
+        .into_iter()
+        .map(|peer_id| peer_id.to_string())
+        .collect();
+    peers.sort();
+    peers
+}
+
 async fn handle_control_peers(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
@@ -1644,6 +1655,7 @@ async fn handle_control_peers(State(state): State<AppState>, headers: HeaderMap)
         ),
         None => ("none".to_string(), "unknown".to_string(), Vec::new()),
     };
+    let enrolled_peers = sorted_enrolled_circle_peers(&state);
 
     control_response(
         StatusCode::OK,
@@ -1652,6 +1664,7 @@ async fn handle_control_peers(State(state): State<AppState>, headers: HeaderMap)
             "active_path": active_path,
             "nat": nat,
             "peers": peers,
+            "enrolled_peers": enrolled_peers,
         }),
     )
 }
@@ -1710,6 +1723,44 @@ async fn handle_control_telemetry(
         .router
         .cluster_quorum()
         .and_then(|quorum| quorum.telemetry(&resident_models));
+
+    let helper_peer_ids: std::collections::HashSet<PeerId> =
+        traffic_rows.iter().map(|row| row.peer_id).collect();
+    let mut authorized_non_helpers: Vec<PeerId> = state
+        .consumer
+        .authorized_circle_peers(&state.policy)
+        .into_iter()
+        .filter(|peer_id| !helper_peer_ids.contains(peer_id))
+        .collect();
+    authorized_non_helpers.sort_by_key(|peer_id| peer_id.to_string());
+    let circle_peer_count = authorized_non_helpers.len();
+    let circle_peers: Vec<serde_json::Value> = authorized_non_helpers
+        .into_iter()
+        .enumerate()
+        .map(|(idx, peer_id)| {
+            let path = peer_paths
+                .get(&peer_id)
+                .cloned()
+                .unwrap_or_else(|| "offline".to_string());
+            let online = path != "offline";
+            let label = node_cfg
+                .peer_labels
+                .get(&peer_id.to_string())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if circle_peer_count == 1 {
+                        "Circle Device".to_string()
+                    } else {
+                        format!("Circle Device {}", idx + 1)
+                    }
+                });
+            serde_json::json!({
+                "label": label,
+                "path": path,
+                "online": online,
+            })
+        })
+        .collect();
 
     let helpers: Vec<serde_json::Value> = traffic_rows
         .into_iter()
@@ -1790,6 +1841,7 @@ async fn handle_control_telemetry(
                 })),
                 "resident_models": resident_models,
                 "helpers": helpers,
+                "circle_peers": circle_peers,
             }
         }),
     )
@@ -2930,6 +2982,7 @@ async fn handle_control_cluster(
                 "summary": local_summary,
             },
             "connected_peers": connected_peers,
+            "enrolled_peers": sorted_enrolled_circle_peers(&state),
             "models": inspectable_models,
         }),
     )

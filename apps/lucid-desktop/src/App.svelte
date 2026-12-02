@@ -95,6 +95,11 @@
         map.set(peer.peer_id, peer);
       }
     }
+    for (const enrolledId of clusterStatus?.enrolled_peers ?? []) {
+      if (!map.has(enrolledId)) {
+        map.set(enrolledId, { peer_id: enrolledId, path: null, authorized: true });
+      }
+    }
     for (const savedId of clusterStatus?.cluster_rpc_peers ?? []) {
       if (!map.has(savedId)) {
         map.set(savedId, { peer_id: savedId, path: null, authorized: true });
@@ -102,6 +107,38 @@
     }
     return [...map.values()];
   });
+  interface CircleDeviceItem {
+    peer_id: string;
+    path: string | null;
+    online: boolean;
+  }
+  let trustedCircleDevices = $derived.by<CircleDeviceItem[]>(() => {
+    const byId = new Map<string, CircleDeviceItem>();
+    for (const peer of overview?.peers ?? []) {
+      if (peer.authorized === true) {
+        byId.set(peer.peer_id, {
+          peer_id: peer.peer_id,
+          path: peer.path ?? null,
+          online: true,
+        });
+      }
+    }
+    for (const peerId of overview?.enrolled_peers ?? []) {
+      if (!byId.has(peerId)) {
+        byId.set(peerId, { peer_id: peerId, path: null, online: false });
+      }
+    }
+    return [...byId.values()].sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.peer_id.localeCompare(b.peer_id);
+    });
+  });
+  let savingPeerLabels = $state(false);
+  let peerLabelsError = $state<string | null>(null);
+  let clientOnlyMode = $derived(
+    Boolean(overview?.status.tor_socks5_active) ||
+      overview?.probe?.hardware.can_contribute === false,
+  );
   let clusterMemory = $derived(formatBytes(clusterStatus?.local_node?.available_memory_bytes ?? 0, true));
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
@@ -311,6 +348,9 @@
   }
 
   function modelPoolBadge(model: ModelEntry): PoolFitBadge | null {
+    if (!model.on_device) {
+      return model.can_request ? { label: "Ready · Circle", tone: "sharded" } : null;
+    }
     if (model.pool_mode === "sharded") {
       const hasSlices =
         typeof model.online_slices === "number" &&
@@ -605,8 +645,18 @@
       joinInput = "";
       joinError = null;
       showJoinModal = false;
-      showToast("Join request sent — waiting for approval");
       await refresh();
+      const enrolled = overview?.status.enrollment?.state === "authorized";
+      showToast(
+        enrolled
+          ? "Joined Trusted Circle — ready to chat"
+          : "Join request sent — waiting for approval",
+      );
+      if (enrolled && !(overview?.models ?? []).some((m) => !m.on_device && m.can_request)) {
+        setTimeout(() => {
+          void refresh(true);
+        }, 1200);
+      }
     } catch (err) {
       joinError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -1035,6 +1085,40 @@
     }
   }
 
+  function shortCirclePathLabel(path: string | null | undefined, online: boolean): string {
+    if (!online) return "Offline";
+    switch ((path ?? "").toLowerCase()) {
+      case "direct":
+        return "LAN";
+      case "dcutr":
+        return "Direct";
+      case "relayed":
+        return "Relayed";
+      default:
+        return "Online";
+    }
+  }
+
+  function handleOpenPeers() {
+    peerLabelsDraft = { ...(overview?.status.peer_labels ?? {}) };
+    peerLabelsError = null;
+    showPeersModal = true;
+  }
+
+  async function handleSavePeerLabels() {
+    try {
+      savingPeerLabels = true;
+      peerLabelsError = null;
+      await lucidApi.updateSettings({ peer_labels: peerLabelsDraft });
+      await refresh(true);
+      showToast("Saved device names");
+    } catch (err) {
+      peerLabelsError = err instanceof Error ? err.message : "Could not save device names.";
+    } finally {
+      savingPeerLabels = false;
+    }
+  }
+
   async function handleRestartService() {
     try {
       busy = true;
@@ -1091,19 +1175,44 @@
     </div>
 
     <div class="actions">
+      {#if chatModels.length > 0}
+        <button
+          class:primary={clientOnlyMode}
+          onclick={() => {
+            chatInitialModel =
+              (selectedModel && chatModels.includes(selectedModel.name)
+                ? selectedModel.name
+                : chatModels[0]) ?? null;
+            showChatModal = true;
+          }}
+          disabled={!overview}
+        >
+          Chat
+        </button>
+      {/if}
       <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
         Monitor
       </button>
-      <button class="ghost" onclick={handleOpenCluster} disabled={!overview}>
-        Cluster
-      </button>
-      <button class="ghost" onclick={() => (showPeersModal = true)} disabled={!overview}>
+      {#if !clientOnlyMode}
+        <button class="ghost" onclick={handleOpenCluster} disabled={!overview}>
+          Cluster
+        </button>
+      {/if}
+      <button class="ghost" onclick={handleOpenPeers} disabled={!overview}>
         Peers{#if overview?.peers} ({overview.peers.length}){/if}
       </button>
-      <button onclick={() => (showJoinModal = true)} disabled={!overview}>Join Invite</button>
-      <button class="primary" onclick={handleCreateInvite} disabled={busy || !overview}>
-        Share Invite
+      <button
+        class:primary={clientOnlyMode && chatModels.length === 0}
+        onclick={() => (showJoinModal = true)}
+        disabled={!overview}
+      >
+        Join Invite
       </button>
+      {#if !clientOnlyMode}
+        <button class="primary" onclick={handleCreateInvite} disabled={busy || !overview}>
+          Share Invite
+        </button>
+      {/if}
       {#if updateCheck?.update_available}
         <button
           class="ghost"
@@ -1133,11 +1242,36 @@
     <div class="toast">{toast}</div>
   {/if}
 
-  {#if gpuPool}
-    {@const poolSegs = buildPoolSegments(gpuPool)}
-    {@const pathInfo = poolPathIndicator(gpuPool, overview?.status.active_path)}
-    {@const poolTotal = gpuPool.total_pool_bytes > 0 ? gpuPool.total_pool_bytes : gpuPool.local_usable_bytes}
-    <section class="pool-strip" aria-label="Available GPU Pool">
+  {#if gpuPool || trustedCircleDevices.length > 0}
+    {@const poolSegs = gpuPool ? buildPoolSegments(gpuPool) : []}
+    {@const pathInfo = gpuPool
+      ? poolPathIndicator(gpuPool, overview?.status.active_path)
+      : {
+          label: trustedCircleDevices.some((p) => p.online && p.path === "direct")
+            ? "LAN"
+            : trustedCircleDevices.some((p) => p.online && p.path === "dcutr")
+              ? "Direct"
+              : trustedCircleDevices.some((p) => p.online && p.path === "relayed")
+                ? "Relayed"
+                : "Offline",
+          tone: trustedCircleDevices.some((p) => p.online && p.path === "direct")
+            ? ("lan" as const)
+            : trustedCircleDevices.some((p) => p.online && p.path === "dcutr")
+              ? ("direct" as const)
+              : trustedCircleDevices.some((p) => p.online && p.path === "relayed")
+                ? ("relayed" as const)
+                : ("local" as const),
+        }}
+    {@const poolTotal = gpuPool
+      ? (gpuPool.total_pool_bytes > 0 ? gpuPool.total_pool_bytes : gpuPool.local_usable_bytes)
+      : 0}
+    {@const helperIds = new Set((gpuPool?.online_helpers ?? []).map((h) => h.peer_id).filter(Boolean))}
+    {@const nonHelperCircleDevices = trustedCircleDevices.filter((p) => !helperIds.has(p.peer_id))}
+    {@const onlineCircleCount = trustedCircleDevices.filter((p) => p.online).length}
+    {@const remoteReadyCount = (overview?.models ?? []).filter((m) => !m.on_device && m.can_request).length}
+    {@const circleLabels = overview?.status.peer_labels ?? {}}
+    {@const clientCircleHeadline = clientOnlyMode || (poolSegs.length === 0 && trustedCircleDevices.length > 0)}
+    <section class="pool-strip" aria-label={clientCircleHeadline ? "Trusted Circle" : "Available GPU Pool"}>
       <div class="pool-card">
         <div class="pool-top">
           <div class="pool-summary">
@@ -1148,9 +1282,26 @@
             </span>
             <div class="pool-title-group">
               <div class="pool-headline">
-                <span class="pool-label">Available GPU Pool:</span>
-                <strong class="pool-total">{formatPoolMemory(poolTotal)}</strong>
-                <span class="pool-breakdown">· {poolBreakdownText(poolSegs)}</span>
+                {#if clientCircleHeadline}
+                  <span class="pool-label">Trusted Circle:</span>
+                  {#if trustedCircleDevices.length === 0}
+                    <strong class="pool-total">Client Mode</strong>
+                    <span class="pool-breakdown">· Join an invite link to chat with your circle’s models</span>
+                  {:else}
+                    <strong class="pool-total">
+                      {onlineCircleCount > 0
+                        ? `${onlineCircleCount} ${onlineCircleCount === 1 ? "device" : "devices"} online`
+                        : `${trustedCircleDevices.length} ${trustedCircleDevices.length === 1 ? "device" : "devices"} enrolled`}
+                    </strong>
+                    <span class="pool-breakdown">
+                      · {remoteReadyCount} {remoteReadyCount === 1 ? "remote model" : "remote models"} ready
+                    </span>
+                  {/if}
+                {:else}
+                  <span class="pool-label">Available GPU Pool:</span>
+                  <strong class="pool-total">{formatPoolMemory(poolTotal)}</strong>
+                  <span class="pool-breakdown">· {poolBreakdownText(poolSegs)}</span>
+                {/if}
               </div>
             </div>
           </div>
@@ -1164,12 +1315,12 @@
               class:paused={pathInfo.tone === "paused"}
               title={pathInfo.tone === "paused"
                 ? "GPU slicing paused on relayed or cellular link — local models remain available"
-                : `Active cluster path: ${pathInfo.label}`}
+                : `Active path: ${pathInfo.label}`}
             >
               <span class="pool-path-dot"></span>
               {pathInfo.label}
             </span>
-            {#if !overview?.status.tor_socks5_active}
+            {#if !clientOnlyMode}
               <button
                 class="pool-action-btn"
                 onclick={() => (showAdjustOnboarding = true)}
@@ -1181,22 +1332,22 @@
                 </svg>
                 <span>Allocation</span>
               </button>
+              <button
+                class="pool-action-btn"
+                onclick={handleOpenCluster}
+                disabled={!overview}
+                title="Configure Trusted-Circle GPU cluster, slice distribution, and relay guard"
+              >
+                <svg class="pool-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6.429 9.75 2.25 12l4.179 2.25m0-4.5 5.571 3 5.571-3m-11.142 0L2.25 7.5 12 2.25l9.75 5.25-4.179 2.25m0 0L21.75 12l-4.179 2.25m0 0 4.179 2.25L12 21.75 2.25 16.5l4.179-2.25m11.142 0-5.571 3-5.571-3" />
+                </svg>
+                <span>Cluster</span>
+              </button>
             {/if}
-            <button
-              class="pool-action-btn"
-              onclick={handleOpenCluster}
-              disabled={!overview}
-              title="Configure Trusted-Circle GPU cluster, slice distribution, and relay guard"
-            >
-              <svg class="pool-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M6.429 9.75 2.25 12l4.179 2.25m0-4.5 5.571 3 5.571-3m-11.142 0L2.25 7.5 12 2.25l9.75 5.25-4.179 2.25m0 0L21.75 12l-4.179 2.25m0 0 4.179 2.25L12 21.75 2.25 16.5l4.179-2.25m11.142 0-5.571 3-5.571-3" />
-              </svg>
-              <span>Cluster</span>
-            </button>
           </div>
         </div>
 
-        {#if poolSegs.length > 0}
+        {#if !clientOnlyMode && poolSegs.length > 0}
           <div class="pool-bar" role="img" aria-label={`GPU pool allocation: ${poolBreakdownText(poolSegs)}`}>
             {#each poolSegs as seg (seg.key)}
               <div
@@ -1210,6 +1361,40 @@
                 </span>
               </div>
             {/each}
+          </div>
+        {/if}
+
+        {#if nonHelperCircleDevices.length > 0}
+          <div class="circle-strip-row" aria-label="Trusted Circle devices">
+            <span class="circle-strip-label">Trusted Circle</span>
+            <div class="circle-chips">
+              {#if clientCircleHeadline}
+                <span class="circle-chip local">
+                  <span class="circle-chip-dot online"></span>
+                  <span>{overview?.status.device_name || overview?.probe?.hardware.device_name || "This Device"}</span>
+                  <span class="circle-chip-meta">Client</span>
+                </span>
+              {/if}
+              {#each nonHelperCircleDevices as peer, idx (peer.peer_id)}
+                <button
+                  type="button"
+                  class="circle-chip"
+                  class:offline={!peer.online}
+                  onclick={handleOpenPeers}
+                  title={`${circleLabels[peer.peer_id] || shortPeerId(peer.peer_id)} · ${shortCirclePathLabel(peer.path, peer.online)} (click to manage or name)`}
+                >
+                  <span class="circle-chip-dot" class:online={peer.online}></span>
+                  <span>
+                    {circleLabels[peer.peer_id] ||
+                      (nonHelperCircleDevices.length === 1 ? "Circle Device" : `Circle Device ${idx + 1}`)}
+                  </span>
+                  <span class="circle-chip-meta">{shortCirclePathLabel(peer.path, peer.online)}</span>
+                </button>
+              {/each}
+            </div>
+            <button type="button" class="circle-manage-link" onclick={handleOpenPeers}>
+              Name / Manage
+            </button>
           </div>
         {/if}
       </div>
@@ -1385,37 +1570,39 @@
               </span>
             </div>
 
-            <div class="divider"></div>
+            {#if !clientOnlyMode || selectedModel.on_device}
+              <div class="divider"></div>
 
-            <div class="toggle-row">
-              <div>
-                <div class="row-label">Help provide to my network</div>
-                <div class="row-help">
-                  {#if selectedModel.needs_restart}
-                    Approved to provide — restart the LUCID service to start the local inference worker
-                  {:else if selectedModel.providing}
-                    Sharing with your authorized network · auto-pauses on battery &amp; high heat
-                  {:else if !selectedModel.on_device}
-                    Only models stored on this device can be provided right now
-                  {:else if selectedModel.pool_mode === "sharded" || (selectedModel.fits_pool === true && selectedModel.fits_local === false)}
-                    Fits in your cluster GPU pool — runs sharded across trusted devices
-                  {:else if selectedModel.pool_mode === "needs_memory" && (selectedModel.shortfall_bytes ?? 0) > 0}
-                    Needs +{formatPoolMemory(selectedModel.shortfall_bytes ?? 0)} more GPU pool memory to run smoothly
-                  {:else if !selectedModel.fits_hardware && !modelFitsInPool(selectedModel)}
-                    Larger than recommended memory for this machine
-                  {:else}
-                    Off by default — LUCID always asks permission before sharing your hardware
-                  {/if}
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Help provide to my network</div>
+                  <div class="row-help">
+                    {#if selectedModel.needs_restart}
+                      Approved to provide — restart the LUCID service to start the local inference worker
+                    {:else if selectedModel.providing}
+                      Sharing with your authorized network · auto-pauses on battery &amp; high heat
+                    {:else if !selectedModel.on_device}
+                      Only models stored on this device can be provided right now
+                    {:else if selectedModel.pool_mode === "sharded" || (selectedModel.fits_pool === true && selectedModel.fits_local === false)}
+                      Fits in your cluster GPU pool — runs sharded across trusted devices
+                    {:else if selectedModel.pool_mode === "needs_memory" && (selectedModel.shortfall_bytes ?? 0) > 0}
+                      Needs +{formatPoolMemory(selectedModel.shortfall_bytes ?? 0)} more GPU pool memory to run smoothly
+                    {:else if !selectedModel.fits_hardware && !modelFitsInPool(selectedModel)}
+                      Larger than recommended memory for this machine
+                    {:else}
+                      Off by default — LUCID always asks permission before sharing your hardware
+                    {/if}
+                  </div>
                 </div>
+                <button
+                  class:primary={!selectedModel.providing}
+                  disabled={busy || !selectedModel.on_device}
+                  onclick={() => selectedModel && requestToggleProvide(selectedModel)}
+                >
+                  {selectedModel.providing ? "Stop Providing" : "Provide…"}
+                </button>
               </div>
-              <button
-                class:primary={!selectedModel.providing}
-                disabled={busy || !selectedModel.on_device}
-                onclick={() => selectedModel && requestToggleProvide(selectedModel)}
-              >
-                {selectedModel.providing ? "Stop Providing" : "Provide…"}
-              </button>
-            </div>
+            {/if}
           </section>
 
           <div class="cta-row">
@@ -1441,7 +1628,7 @@
                 Join Network to Use
               </button>
             {/if}
-            {#if !selectedModel.on_device && selectedModel.peer_count > 0}
+            {#if !clientOnlyMode && !selectedModel.on_device && selectedModel.peer_count > 0}
               <button
                 disabled={busy}
                 onclick={() => selectedModel && handlePullModel(selectedModel)}
@@ -1631,12 +1818,25 @@
   </div>
 {/if}
 
-{#snippet connectionList(peers: PeerEntry[] | null | undefined)}
-  {#if !peers}
+{#snippet connectionList(
+  peers: PeerEntry[] | null | undefined,
+  enrolledPeers: string[] | null | undefined = null,
+  editableLabels = false,
+)}
+  {#if !peers && !(enrolledPeers && enrolledPeers.length > 0)}
     <p class="row-help">Connection details unavailable.</p>
   {:else}
-    {@const trustedPeers = peers.filter((p) => p.authorized === true)}
-    {@const meshPeers = peers.filter((p) => p.authorized !== true)}
+    {@const connectedList = peers ?? []}
+    {@const connectedTrustedMap = new Map(
+      connectedList.filter((p) => p.authorized === true).map((p) => [p.peer_id, p]),
+    )}
+    {@const trustedPeers = [
+      ...[...connectedTrustedMap.values()].map((p) => ({ ...p, online: true })),
+      ...(enrolledPeers ?? [])
+        .filter((id) => !connectedTrustedMap.has(id))
+        .map((peer_id) => ({ peer_id, path: null, authorized: true, online: false })),
+    ]}
+    {@const meshPeers = connectedList.filter((p) => p.authorized !== true)}
     {@const labels = overview?.status.peer_labels ?? {}}
     <div class="peer-group">
       <div class="peer-group-head">
@@ -1649,14 +1849,30 @@
       </div>
       {#if trustedPeers.length === 0}
         <p class="row-help">
-          No trusted circle devices connected yet. Use Share Invite or Join Invite to pair your devices.
+          No trusted circle devices enrolled yet. Use Share Invite or Join Invite to pair your devices.
         </p>
       {:else}
         <ul class="peer-list connection-list">
           {#each trustedPeers as peer (peer.peer_id)}
             <li class="peer-row trusted-row">
               <div class="peer-identity">
-                {#if labels[peer.peer_id]}
+                {#if editableLabels}
+                  <input
+                    type="text"
+                    class="device-label-input"
+                    placeholder={`Name device (${shortPeerId(peer.peer_id)})`}
+                    value={peerLabelsDraft[peer.peer_id] ?? ""}
+                    oninput={(e) => {
+                      peerLabelsDraft = {
+                        ...peerLabelsDraft,
+                        [peer.peer_id]: e.currentTarget.value,
+                      };
+                    }}
+                    disabled={savingPeerLabels}
+                    aria-label="Friendly device name"
+                  />
+                  <span class="mono peer-id-sub">{shortPeerId(peer.peer_id)}</span>
+                {:else if labels[peer.peer_id]}
                   <span class="peer-friendly">{labels[peer.peer_id]}</span>
                   <span class="mono peer-id-sub">{shortPeerId(peer.peer_id)}</span>
                 {:else}
@@ -1665,7 +1881,11 @@
               </div>
               <span class="peer-badges">
                 <span class="chip sharing">Circle authorized</span>
-                <span class="chip">{connectionPathLabel(peer.path)}</span>
+                {#if peer.online}
+                  <span class="chip">{connectionPathLabel(peer.path)}</span>
+                {:else}
+                  <span class="chip">Offline</span>
+                {/if}
               </span>
             </li>
           {/each}
@@ -1718,10 +1938,21 @@
           {deviceEnrollment}. Active path · {connectionPathLabel(overview.status.active_path)}.
         </p>
       </section>
+      {#if peerLabelsError}
+        <div class="modal-error" role="alert">{peerLabelsError}</div>
+      {/if}
       <section class="connection-section">
-        {@render connectionList(overview.peers)}
+        {@render connectionList(overview.peers, overview.enrolled_peers, true)}
       </section>
       <div class="modal-actions">
+        {#if trustedCircleDevices.length > 0}
+          <button
+            onclick={handleSavePeerLabels}
+            disabled={savingPeerLabels}
+          >
+            {savingPeerLabels ? "Saving…" : "Save Names"}
+          </button>
+        {/if}
         <button class="primary" onclick={() => (showPeersModal = false)}>Close</button>
       </div>
     </div>
@@ -2129,7 +2360,7 @@
 
         <section class="connection-section">
           <h3 class="row-label">Network connections</h3>
-          {@render connectionList(clusterStatus.connected_peers)}
+          {@render connectionList(clusterStatus.connected_peers, clusterStatus.enrolled_peers)}
         </section>
       {/if}
 
@@ -3383,6 +3614,95 @@
     border-style: dashed;
     color: var(--amber);
     opacity: 0.85;
+  }
+
+  .circle-strip-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+
+  .circle-strip-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+  }
+
+  .circle-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .circle-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+
+  button.circle-chip {
+    cursor: pointer;
+  }
+
+  button.circle-chip:hover {
+    background: var(--bg-hover);
+  }
+
+  .circle-chip.local {
+    border-color: rgba(0, 113, 227, 0.28);
+    background: rgba(0, 113, 227, 0.1);
+  }
+
+  .circle-chip.offline {
+    opacity: 0.7;
+  }
+
+  .circle-chip-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .circle-chip-dot.online {
+    background: var(--green);
+  }
+
+  .circle-chip-meta {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .circle-manage-link {
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--accent);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .circle-manage-link:hover {
+    text-decoration: underline;
   }
 
   /* Model Fit Badges */

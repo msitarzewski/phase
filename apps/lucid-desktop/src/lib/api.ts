@@ -154,6 +154,7 @@ export interface OverviewPayload {
   model_dirs: string[];
   pool?: ClusterPoolSummary | null;
   peers: PeerEntry[] | null;
+  enrolled_peers?: string[] | null;
 }
 
 export interface ProvideResponse {
@@ -212,6 +213,7 @@ export interface ClusterStatus {
   trust_label?: string | null;
   local_node?: ClusterNodeInfo | null;
   connected_peers?: PeerEntry[] | null;
+  enrolled_peers?: string[] | null;
 }
 
 export interface PopoverStatePayload {
@@ -277,6 +279,12 @@ export interface TelemetryHelper {
   rx_bytes: number;
 }
 
+export interface TelemetryCirclePeer {
+  label: string;
+  path: string;
+  online: boolean;
+}
+
 export interface TelemetryPayload {
   timestamp_ms: number;
   active_requests: TelemetryRequest[];
@@ -293,6 +301,7 @@ export interface TelemetryPayload {
     quorum?: TelemetryQuorum | null;
     resident_models: string[];
     helpers: TelemetryHelper[];
+    circle_peers?: TelemetryCirclePeer[];
   };
   local_slices?: number | null;
   quorum?: TelemetryQuorum | null;

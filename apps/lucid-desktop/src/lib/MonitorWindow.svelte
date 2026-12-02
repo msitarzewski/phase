@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import {
     lucidApi,
+    type TelemetryCirclePeer,
     type TelemetryHelper,
     type TelemetryPayload,
     type TelemetryRequest,
@@ -209,6 +210,8 @@
     helperSeries.reduce((sum, h) => sum + h.txRate + h.rxRate, 0),
   );
   let helperCount = $derived(telemetry?.cluster.helpers.length ?? 0);
+  let circlePeers = $derived<TelemetryCirclePeer[]>(telemetry?.cluster.circle_peers ?? []);
+  let onlineCirclePeerCount = $derived(circlePeers.filter((p) => p.online).length);
   let activeHelperCount = $derived.by(() => {
     const participating = helperSeries.filter(
       (h) => (h.slices ?? 0) > 0 || h.activeTunnels > 0,
@@ -276,6 +279,8 @@
     key: string;
     label: string;
     isLocal: boolean;
+    isCirclePeer?: boolean;
+    online?: boolean;
     slicePct: number | null;
     slices: number | null;
     backend: string | null;
@@ -292,32 +297,57 @@
   }
 
   let flowNodes = $derived.by<FlowNode[]>(() => {
+    const remoteItems: Omit<FlowNode, "x" | "width">[] =
+      helperSeries.length > 0
+        ? helperSeries.map((h) => {
+            const backendLabel = formatBackendName(h.backend);
+            const pathLabel = flowPathBadge(h.path);
+            const layersLabel = formatLayersShort(h.layers, totalLayers);
+            return {
+              key: h.label,
+              label: h.label,
+              isLocal: false,
+              isCirclePeer: false,
+              online: h.path !== "unknown" && h.path !== "offline",
+              slicePct: h.slicePct,
+              slices: localSlices === null ? null : h.slices,
+              backend: h.backend,
+              layers: h.layers,
+              path: h.path,
+              pathText: [backendLabel, layersLabel, pathLabel].filter(Boolean).join(" · "),
+              activeTunnels: h.activeTunnels,
+              txRate: h.txRate,
+              rxRate: h.rxRate,
+              txTotal: h.txTotal,
+              rxTotal: h.rxTotal,
+            };
+          })
+        : circlePeers.map((peer, idx) => ({
+            key: `circle-${idx}-${peer.label}`,
+            label: peer.label,
+            isLocal: false,
+            isCirclePeer: true,
+            online: peer.online,
+            slicePct: null,
+            slices: null,
+            backend: null,
+            layers: null,
+            path: peer.path,
+            pathText: peer.online ? `Circle · ${flowPathBadge(peer.path)}` : "Circle · Offline",
+            activeTunnels: peer.online ? 1 : 0,
+            txRate: 0,
+            rxRate: 0,
+            txTotal: 0,
+            rxTotal: 0,
+          }));
     const items: Omit<FlowNode, "x" | "width">[] = [
-      ...helperSeries.map((h) => {
-        const backendLabel = formatBackendName(h.backend);
-        const pathLabel = flowPathBadge(h.path);
-        const layersLabel = formatLayersShort(h.layers, totalLayers);
-        return {
-          key: h.label,
-          label: h.label,
-          isLocal: false,
-          slicePct: h.slicePct,
-          slices: localSlices === null ? null : h.slices,
-          backend: h.backend,
-          layers: h.layers,
-          path: h.path,
-          pathText: [backendLabel, layersLabel, pathLabel].filter(Boolean).join(" · "),
-          activeTunnels: h.activeTunnels,
-          txRate: h.txRate,
-          rxRate: h.rxRate,
-          txTotal: h.txTotal,
-          rxTotal: h.rxTotal,
-        };
-      }),
+      ...remoteItems,
       {
         key: "local",
         label: localSlices !== null ? "This Device" : `This Device · ${localBackend}`,
         isLocal: true,
+        isCirclePeer: false,
+        online: true,
         slicePct: localPct,
         slices: localSlices,
         backend: localBackend,
@@ -369,6 +399,19 @@
         : localReady
           ? "flow-link rx-ready"
           : "flow-link local-idle";
+    }
+    if (node.isCirclePeer) {
+      if (!node.online || node.path === "unknown" || node.path === "offline") {
+        return "flow-link offline";
+      }
+      const peerActive = Boolean(activeReq && activeReq.route === "peer");
+      if (node.path === "relayed") {
+        return peerActive ? "flow-link relayed-live" : "flow-link relayed";
+      }
+      if (dir === "tx") {
+        return peerActive ? "flow-link tx-live" : "flow-link tx-ready";
+      }
+      return peerActive ? "flow-link rx-live" : "flow-link rx-ready";
     }
     if (node.path === "unknown" || node.path === "offline") {
       return "flow-link offline";
@@ -541,11 +584,11 @@
           />
         {/each}
 
-        <!-- Protocol trunk badge positioned over remote helper links -->
-        {#if helperCount > 0}
+        <!-- Protocol trunk badge positioned over remote helper / circle links -->
+        {#if helperCount > 0 || circlePeers.length > 0}
           <rect x="72" y="191" width="144" height="17" rx="8.5" class="flow-proto-pill" />
           <text x="144" y="203" text-anchor="middle" class="flow-proto-text">
-            Noise · /phase/shard-rpc
+            {helperCount > 0 ? "Noise · /phase/shard-rpc" : "Noise · /phase/inference"}
           </text>
         {/if}
 
@@ -604,7 +647,11 @@
           <text x="118" y="160" class="flow-node-sub" class:queued-fill={Boolean(queuedReq)}>
             {latestReq
               ? `${queuedReq ? queuedLabel(queuedReq) : (latestReq.trust_label ?? routeBadge(latestReq.route, helperCount))} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
-              : `${helperCount + 1} GPU${helperCount > 0 ? "s" : ""} configured · loopback`}
+              : helperCount > 0
+                ? `${helperCount + 1} GPUs configured · loopback`
+                : circlePeers.length > 0
+                  ? `${onlineCirclePeerCount} circle ${onlineCirclePeerCount === 1 ? "device" : "devices"} online`
+                  : "1 GPU configured · loopback"}
           </text>
           {#if telemetryQuorum}
             {@const quorumX = queuedWaiting > 0 ? 166 : 230}
@@ -703,6 +750,17 @@
               </text>
               <text x={left + 10} y="310" class="flow-node-sub">
                 {telemetry?.cluster.resident_models.length ? "Model resident" : "On-demand load"}
+              </text>
+            {:else if node.isCirclePeer}
+              <text x={left + 10} y="292" class="flow-node-mono">
+                {node.online
+                  ? activeReq?.route === "peer"
+                    ? "Serving remote"
+                    : "Circle ready"
+                  : "Offline"}
+              </text>
+              <text x={left + 10} y="310" class="flow-node-sub">
+                {node.online ? pathBadge(node.path) : "Not connected"}
               </text>
             {:else}
               <text x={left + 10} y="292" class="flow-node-mono tx-fill">
@@ -824,6 +882,8 @@
           GPU Distribution
           {#if telemetry?.cluster.active_rpc_offload}
             · {helperCount + 1} GPUs
+          {:else if circlePeers.length > 0}
+            · Trusted Circle ({onlineCirclePeerCount} online)
           {:else}
             · Single GPU
           {/if}
@@ -928,6 +988,30 @@
             <div class="helper-foot mono dim">
               <span>Noise /shard-rpc</span>
               <span>Session ↑{formatBytes(helper.txTotal, true)} ↓{formatBytes(helper.rxTotal, true)}</span>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else if circlePeers.length > 0}
+      <div class="helper-grid">
+        {#each circlePeers as peer, idx}
+          <div class="helper-card">
+            <div class="helper-top">
+              <div class="helper-id">
+                <span
+                  class="mini-dot"
+                  class:connected={peer.online}
+                  class:a={idx % 2 === 0}
+                  class:b={idx % 2 === 1}
+                ></span>
+                <strong>{peer.label}</strong>
+                <span class="dim">{peer.online ? pathBadge(peer.path) : "Offline"}</span>
+              </div>
+              <span class="mono dim">{peer.online ? "Trusted Circle" : "Offline"}</span>
+            </div>
+            <div class="helper-foot mono dim">
+              <span>Noise /phase/inference</span>
+              <span>{peer.online ? "Ready for remote chat" : "Waiting for peer"}</span>
             </div>
           </div>
         {/each}

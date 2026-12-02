@@ -3579,3 +3579,141 @@ async fn models_endpoint_falls_back_to_local_probe_when_quorum_is_inactive() {
     assert!(entry["online_slices"].is_null());
     assert_eq!(entry["shortfall_bytes"], 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn circle_peers_exposed_in_peers_cluster_and_metadata_only_telemetry() {
+    use crate::registry::DhtTransport;
+    use crate::{ModelRegistry, PhaseNetDhtTransport, PolicyEngine};
+    use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let remote_identity = NodeIdentity::generate();
+    let remote_pubkey_hex = hex::encode(remote_identity.peer_id_bytes());
+    let remote_peer_id =
+        crate::registry::peer_id_from_ed25519_pubkey(&remote_identity.peer_id_bytes())
+            .unwrap()
+            .to_string();
+
+    let discovery = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    policy
+        .update_config(|pol| {
+            pol.authorized_submitters.push(remote_pubkey_hex.clone());
+        })
+        .unwrap();
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    node_config
+        .update(|cfg| {
+            cfg.peer_labels
+                .insert(remote_peer_id.clone(), "Studio Mac".to_string());
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState {
+        router: Arc::new(LucidRouter::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let app = router(state, false);
+
+    let peers_resp =
+        send_with_bearer(&app, Method::GET, "/api/lucid/peers", Some(&token), None).await;
+    assert_eq!(peers_resp.status, StatusCode::OK);
+    let peers_body = peers_resp.json();
+    assert_eq!(
+        peers_body["enrolled_peers"],
+        serde_json::json!([remote_peer_id])
+    );
+
+    let cluster_resp = send_with_bearer(
+        &app,
+        Method::GET,
+        "/api/lucid/cluster?summary=1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(cluster_resp.status, StatusCode::OK);
+    let cluster_body = cluster_resp.json();
+    assert_eq!(
+        cluster_body["enrolled_peers"],
+        serde_json::json!([remote_peer_id])
+    );
+
+    let telemetry_resp = send_with_bearer(
+        &app,
+        Method::GET,
+        "/api/lucid/telemetry",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(telemetry_resp.status, StatusCode::OK);
+    let telemetry_raw = String::from_utf8(telemetry_resp.body.clone()).unwrap();
+    assert!(
+        !telemetry_raw.contains(&remote_peer_id),
+        "telemetry must remain metadata-only and never expose PeerIds"
+    );
+    let telemetry_body = telemetry_resp.json();
+    assert_eq!(
+        telemetry_body["cluster"]["circle_peers"],
+        serde_json::json!([{
+            "label": "Studio Mac",
+            "path": "offline",
+            "online": false,
+        }])
+    );
+}

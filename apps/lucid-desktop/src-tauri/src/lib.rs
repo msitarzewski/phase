@@ -1313,6 +1313,9 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         "model_dirs": models_json.get("model_dirs").cloned().unwrap_or_else(|| serde_json::json!([])),
         "pool": models_json.get("pool").cloned(),
         "peers": peers_json.get("peers").and_then(serde_json::Value::as_array),
+        "enrolled_peers": peers_json
+            .get("enrolled_peers")
+            .and_then(serde_json::Value::as_array),
     }))
 }
 

@@ -105,6 +105,50 @@
     status: "online" | "stale" | "offline";
   }
 
+  function formatCirclePathDetail(path: string | null | undefined, online: boolean): string {
+    if (!online) return "Circle · Offline";
+    switch ((path ?? "").toLowerCase()) {
+      case "direct":
+        return "Circle · LAN";
+      case "dcutr":
+        return "Circle · Direct";
+      case "relayed":
+        return "Circle · Relayed";
+      default:
+        return "Circle · Online";
+    }
+  }
+
+  const extraCirclePeers = $derived.by(() => {
+    if (!popoverState) return [] as Array<{ peer_id: string; path: string | null; online: boolean }>;
+    const rpcPeerSet = new Set(popoverState.cluster?.cluster_rpc_peers ?? []);
+    const byId = new Map<string, { peer_id: string; path: string | null; online: boolean }>();
+    for (const peer of popoverState.cluster?.connected_peers ?? []) {
+      if (peer.authorized === true && !rpcPeerSet.has(peer.peer_id)) {
+        byId.set(peer.peer_id, { peer_id: peer.peer_id, path: peer.path ?? null, online: true });
+      }
+    }
+    for (const peerId of popoverState.cluster?.enrolled_peers ?? []) {
+      if (!rpcPeerSet.has(peerId) && !byId.has(peerId)) {
+        byId.set(peerId, { peer_id: peerId, path: null, online: false });
+      }
+    }
+    return [...byId.values()].sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.peer_id.localeCompare(b.peer_id);
+    });
+  });
+
+  const onlineCircleCount = $derived.by(() => {
+    if (!popoverState) return 0;
+    const quorumList = popoverState.cluster?.quorum ?? [];
+    const firstQuorum =
+      quorumList.find((q) => q.helpers.some((h) => h.status === "online")) ?? quorumList[0];
+    const onlineHelpers = (firstQuorum?.helpers ?? []).filter((h) => h.status === "online").length;
+    const onlineExtra = extraCirclePeers.filter((p) => p.online).length;
+    return onlineHelpers + onlineExtra;
+  });
+
   const devices = $derived.by((): DeviceRow[] => {
     if (!popoverState) return [];
     const rows: DeviceRow[] = [];
@@ -160,6 +204,18 @@
         name,
         detail,
         status: h?.status === "online" ? "online" : h?.status === "stale" ? "stale" : "offline",
+      });
+    }
+
+    for (let i = 0; i < extraCirclePeers.length; i++) {
+      const peer = extraCirclePeers[i];
+      const name =
+        labels[peer.peer_id] ||
+        (extraCirclePeers.length === 1 ? "Circle Device" : `Circle Device ${i + 1}`);
+      rows.push({
+        name,
+        detail: formatCirclePathDetail(peer.path, peer.online),
+        status: peer.online ? "online" : "offline",
       });
     }
     return rows;
@@ -256,9 +312,17 @@
           {:else if torActive}
             Tor SOCKS5 · {popoverState.status.state === "connected" ? "Protected" : "Ready"}
           {:else if !canContribute}
-            Client Mode · {popoverState.status.state === "connected" ? "Connected" : "Ready"}
+            Client Mode · {onlineCircleCount > 0
+              ? `${onlineCircleCount} in circle`
+              : popoverState.status.state === "connected"
+                ? "Connected"
+                : "Ready"}
           {:else if totalPoolGb > 0}
-            {popoverState.status.state === "connected" ? "Connected" : "Ready"} · {totalPoolGb} GB pool
+            {popoverState.status.state === "connected" ? "Connected" : "Ready"} · {totalPoolGb} GB{extraCirclePeers.some((p) => p.online)
+              ? ` · ${onlineCircleCount} in circle`
+              : " pool"}
+          {:else if onlineCircleCount > 0}
+            {popoverState.status.state === "connected" ? "Connected" : "Ready"} · {onlineCircleCount} in circle
           {:else}
             {popoverState.status.state === "connected" ? "Connected" : "Ready"}
           {/if}

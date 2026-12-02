@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc21</code></strong> (see <a href="#v020-rc21">what's new in <code>v0.2.0-rc21</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc22</code></strong> (see <a href="#v020-rc22">what's new in <code>v0.2.0-rc22</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,21 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc21</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc22</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc22">
+    <h3>LUCID <code>v0.2.0-rc22</code> <span class="pill ok">Latest download · v0.2.0-rc22</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Trusted Circle device visibility everywhere and a streamlined zero-config Client Mode experience for low-VRAM Windows, Linux, and macOS machines:</p>
+    <ul class="list">
+      <li><strong>Enrolled Circle Devices Across Every View:</strong> The tray/menubar popover (<strong>MY DEVICES</strong>), main window top strip, <strong>Peers</strong> modal, and metadata-only <strong>Activity Monitor</strong> (Flow &amp; Metrics) now display all enrolled Trusted Circle devices—including offline enrolled peers—instead of showing only local GPU sharding helpers.</li>
+      <li><strong>Live Inline Device Naming:</strong> Assign friendly names to circle peers directly inside the <strong>Peers</strong> modal (applied live via <code>peer_labels</code> without restarting <code>lucidd</code>), while <code>/api/lucid/telemetry</code> exposes strictly metadata-only <code>cluster.circle_peers</code> with zero PeerIds, IPs, or hostnames.</li>
+      <li><strong>Streamlined Client Mode UX:</strong> On client-only devices (under 6 GB VRAM or Tor Join-Only mode), the main window replaces the local GPU pool bar and disabled provider controls with a clean <strong>Trusted Circle</strong> strip, a primary top-bar <strong>Chat</strong> button, honest <code>Ready · Circle</code> badges on remote models, and immediate post-join confirmation with automatic model refresh.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc21">
-    <h3>LUCID <code>v0.2.0-rc21</code> <span class="pill ok">Latest download · v0.2.0-rc21</span></h3>
+    <h3>LUCID <code>v0.2.0-rc21</code> <span class="pill">Earlier beta · v0.2.0-rc21</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Reliable remote model discovery for client-only and multi-device trusted circles on NATted LAN/WAN networks:</p>
     <ul class="list">
