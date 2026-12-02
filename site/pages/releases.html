@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc13</code></strong> (see <a href="#v020-rc13">what's new in <code>v0.2.0-rc13</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc18</code></strong> (see <a href="#v020-rc18">what's new in <code>v0.2.0-rc18</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,25 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc13</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc18</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc18">
+    <h3>LUCID <code>v0.2.0-rc18</code> <span class="pill ok">Latest download · v0.2.0-rc18</span></h3>
+    <p class="release-meta">Published GitHub Release (<code>52ab8a3</code>) · December 2026</p>
+    <p>Flagship <strong>81 GB 3-GPU cross-OS, cross-vendor sharding</strong> release — verified live running <code>deepseek-v4-flash:0731</code> across Apple Silicon Metal, Linux NVIDIA RTX 5060 Ti CUDA 12.8, and Apple M1 Max Metal over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>:</p>
+    <ul class="list">
+      <li><strong>Pool-Aware Models UI &amp; Single-Source-of-Truth Quorum Fit:</strong> Live <strong>GPU Pool Bar</strong> across local and counted helpers, <strong>Fits in pool</strong> model filter, live <strong>Local First | Spread Across GPUs</strong> slice distribution toggle, and a <strong>Pause GPU slicing on cellular/relayed</strong> roaming guard so laptops automatically fall back to local-only when roaming off LAN. Models, Cluster, and Chat read one unified quorum verdict.</li>
+      <li><strong>Two-Tier Memory Budget Ceiling:</strong> Keeps <code>Auto</code> at the conservative hardware safe working set minus <code>1 GiB</code> (65% Metal / 80% CUDA), while honoring explicit operator Allocation / Helper Budgets up to <code>max_memory_budget_bytes</code> (75% Metal / 90% CUDA) so larger models reach quorum without manual flags.</li>
+      <li><strong>Automatic 10-Minute Idle Model Unload &amp; macOS AC Sleep Guard:</strong> <code>LlamaCppWorker::watch_idle_models()</code> automatically reaps idle <code>llama-server</code> subprocesses after 10 minutes (never interrupting active streams), closing remote <code>--rpc</code> proxies to release helper Metal/CUDA memory. On macOS, <code>AcSleepGuard</code> holds an AC-power-only idle sleep assertion while sharing or clustering (display still sleeps; releases immediately on battery, pause, or exit).</li>
+      <li><strong>Fast LAN Shard-RPC Streaming &amp; Buffered GGUF Scanner:</strong> Enabled <code>TCP_NODELAY</code> and <code>256 KiB</code> shard-RPC splice buffers in <code>phase-net</code> (measured <strong>94.5 MiB/s</strong> wired CUDA weight streaming; <strong>2.33 s</strong> warm TTFT / <strong>8.2 tok/s</strong> decode on 81 GB <code>deepseek-v4-flash:0731</code>), raised sharded cold-load timeout to <code>900s</code>, surfaced explicit helper/local GPU OOM and load-timeout messages in Chat, and switched GGUF header parsing to a <code>256 KiB</code> <code>BufReader</code>.</li>
+      <li><strong>Fail-Closed Native <code>--tor-socks5</code> &amp; Multi-Model Agent Launchers:</strong> Zero-<code>unsafe</code> RFC 1928/1929 Tor SOCKS5 transport with v3 <code>.onion</code> routing and TailsOS Join-Only Desktop mode, enriched <code>GET /v1/models</code> metadata + multi-model <code>lucidd opencode</code> / <code>lucidd pi</code> launchers, and an incompatible-GGUF guard skipping unloadable Ollama-native <code>qwen3vl</code> blobs.</li>
+      <li><strong>Apple HIG Desktop Polish:</strong> Full Light / Dark / System theming, zero emojis across Desktop, daemon, and docs (replaced with outline SVGs), rounded transparent menubar popover, native transparent Activity Monitor titlebar with centered <code>Flow | Metrics</code>, sticky modal headers (<code>X</code>) and footers with <code>Esc</code> to close, inline Join modal errors, and a flush edge-to-edge Chat sheet.</li>
+    </ul>
+    <p><strong>Still open before v0.2.0 final:</strong> public rendezvous registration quotas, independent correctness-evidence validator seam, Linux ARM64 VM qualification, multi-site relay redundancy, and zero-push helper disk cache pre-seeding via <code>SignedFragmentManifest</code>.</p>
+  </article>
 
   <article class="release-entry" id="v020-rc13">
-    <h3>LUCID <code>v0.2.0-rc13</code> <span class="pill ok">Latest download · v0.2.0-rc13</span></h3>
+    <h3>LUCID <code>v0.2.0-rc13</code> <span class="pill">Earlier beta · v0.2.0-rc13–rc17</span></h3>
     <p class="release-meta">Published GitHub Release (<code>ac74584</code>) · November 2026</p>
     <p>Latest downloadable beta on GitHub Releases (macOS Apple Silicon <code>.dmg</code> + CLI, Linux <code>.deb</code> + CLI, and Azure Artifact Signed Windows Desktop <code>setup.exe</code> + CLI):</p>
     <ul class="list">

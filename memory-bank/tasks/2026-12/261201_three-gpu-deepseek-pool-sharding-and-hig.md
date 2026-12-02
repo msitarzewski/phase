@@ -2,7 +2,8 @@
 
 **Date**: 2026-12-01  
 **Branch**: `main`  
-**Commits**: `8427628`, `5c6d6ed`, `26fd926`, `9122f74`, `7b0f59a`
+**Commits**: `8427628`, `5c6d6ed`, `26fd926`, `9122f74`, `7b0f59a`, `65c2c49`, `52ab8a3`  
+**Release Tag**: `v0.2.0-rc18`
 
 ## Objective
 
@@ -19,6 +20,8 @@ Bring an **81 GB (`deepseek-v4-flash:0731`) model** to live end-to-end inference
   - **Cold Load First Reply:** `HTTP 200` (`routed_via=trusted-circle-sharded`, `trust=trusted-circle-sharded`), verified real output (`"Hello! How are you today?"`)
   - **Warm 3-GPU Benchmark:** **`2.33 s` TTFT**, **`8.2 tok/s`** decode (`67 tokens` in `10.55 s` total)
   - **Automatic Idle Unload (Verified Live Twice):** Reaped idle `llama-server` cleanly at `idle_secs=600` (`23:29:53Z` and `00:23:23Z`), freeing local Metal RAM and remote helper RPC buffers automatically.
+  - **Open WebUI Integration Verified Live:** `LUCID.deepseek-v4-flash:0731` streamed directly into Open WebUI via loopback Ollama `/api/chat` (`site/static/deepseek-3gpu-openwebui.jpg`).
+  - **macOS AC-Power Sleep Guard (`52ab8a3`, Verified Live):** `AcSleepGuard` (`crates/lucidd/src/policy.rs`) holds `/usr/bin/caffeinate -s -w <pid>` strictly while `(cluster_enabled || providing_enabled) && !manual_pause && on_battery != Some(true)` (display still sleeps; releases immediately on battery/pause; auto-exits even on `SIGKILL`). `30/30` `policy::tests` green.
 - **Automated Verification:**
   - `cargo clippy -p phase-net -p lucidd --all-targets -- -D warnings`: 0 warnings
   - `cargo clippy --manifest-path apps/lucid-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings`: 0 warnings

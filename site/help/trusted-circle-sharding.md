@@ -18,9 +18,11 @@ Instead of making you guess comma-separated layer ratios for every model and mac
 
 Every helper machine controls how much GPU or unified memory it offers to trusted coordinators:
 
-- In LUCID Desktop, open **Cluster → Slice Quorum & Helper Budget → Share up to X GB as helper** and pick **`Auto`**, a preset, or **`Custom (GB)…`** (`1–1024 GB`).
-- **`Auto` (default):** Automatically offers the machine's measured safe working set (`recommended_max_model_bytes`) minus **`1 GiB` headroom**.
-- **Explicit cap (`cluster_helper_budget_bytes`):** Caps the offer to your chosen limit (validated in `1 GiB..=1 TiB`, never exceeding the hardware probe's safe working set minus `1 GiB` headroom). Helper budget changes apply **live** without restarting `lucidd`.
+- In LUCID Desktop, open **Cluster → Slice Quorum & Helper Budget → Share up to X GB as helper** (or **Allocation**) and pick **`Auto`**, a preset, or **`Custom (GB)…`** (`1–1024 GB`).
+- **`Auto` (default):** Automatically offers the machine's conservative safe working set (`recommended_max_model_bytes`: 65% unified RAM on Metal, 80% VRAM on CUDA) minus **`1 GiB` headroom**.
+- **Explicit cap (`cluster_helper_budget_bytes`):** Honored up to the machine's hardware safety ceiling (`max_memory_budget_bytes`: **75% unified RAM on Metal**, **90% VRAM on CUDA**, never exceeding `1 TiB`). Budget changes apply **live** without restarting `lucidd`.
+- **Slice distribution & cellular roaming:** Choose **Local First** (keeps models local whenever they fit, spilling only oversized models to helpers) or **Spread Across GPUs** (distributes slices proportionally across all online GPUs). Toggle **Pause GPU slicing on cellular/relayed** to exclude helpers reachable only over relayed WAN circuits when roaming off LAN.
+- **Automatic idle unload & macOS AC sleep guard:** Warm `llama-server` models automatically unload after **10 minutes** of inactivity (never interrupting active streams), releasing both local GPU RAM and remote `ggml-rpc-server` buffers. On macOS, `lucidd` holds an AC-power-only idle sleep assertion while sharing or clustering so plugged-in Mac helpers stay awake in the pool (display still sleeps; battery sleep is untouched).
 
 ### Idle-only repacking and manual Rebalance
 

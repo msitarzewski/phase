@@ -68,8 +68,8 @@
 **What Passed:**
 1. Cold load streamed `5.67 GiB` to wired Helper 1 (CUDA) at **`84–94.5 MiB/s` (~755 Mbps)** over Noise-encrypted `/phase/shard-rpc/1.0.0` (`TCP_NODELAY` + `256 KiB` splice buffer) and completed streaming remaining layers to Helper 2 (cached on SSD by `ggml-rpc-server -c`).
 2. First cold `/api/chat` returned `HTTP 200` (`X-Lucid-Routed-Via: trusted-circle-sharded`, `X-Lucid-Trust-Label: trusted-circle-sharded`) with real streamed reply (`"Hello! How are you today?"`).
-3. Warm 3-GPU `/api/chat` streamed **67 tokens in `10.55 s`** (**`2.33 s` TTFT**, **`8.2 tok/s`** decode) across Metal + CUDA + Metal simultaneously.
-4. `LlamaCppWorker::watch_idle_models()` automatically unloaded `deepseek-v4-flash:0731` after **10 minutes (`idle_secs=600`)** live twice (`23:29:53Z` and `00:23:23Z`), tearing down `--rpc` proxies and releasing Metal/CUDA memory on all 3 hosts.
+3. Warm 3-GPU `/api/chat` streamed **67 tokens in `10.55 s`** (**`2.33 s` TTFT**, **`8.2 tok/s`** decode) across Metal + CUDA + Metal simultaneously, and streamed live into **Open WebUI** (`LUCID.deepseek-v4-flash:0731`).
+4. `LlamaCppWorker::watch_idle_models()` automatically unloaded `deepseek-v4-flash:0731` after **10 minutes (`idle_secs=600`)** live twice (`23:29:53Z` and `00:23:23Z`), tearing down `--rpc` proxies and releasing Metal/CUDA memory on all 3 hosts; `AcSleepGuard` (`52ab8a3`) verified live holding `/usr/bin/caffeinate -s -w <pid>` on AC power while sharing/clustering.
 
 **Real-World Findings Diagnosed & Fixed During Run #16:**
 1. **One-way enrollment asymmetry**: `connected_peers[].authorized` checked both issued and received grants (`authorized_circle_peers`), while `/phase/capacity-offer/1.0.0` and `/phase/shard-rpc/1.0.0` strictly checked `active_issued_grants()`. Reverse-enrolling Coordinator with Helper 2 immediately brought Helper 2 online.

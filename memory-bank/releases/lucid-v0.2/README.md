@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTATION ACTIVE — 2026-08-09 checkpoint approved; 2026-08-10 external test topology approved; 2026-08-24 trust/scale sequencing approved; release acceptance incomplete
 **Release:** LUCID v0.2
 **Tracker role:** This README is the authoritative progress tracker for the build.
-**Last tracker update:** 2026-11-27
+**Last tracker update:** 2026-12-01 (`v0.2.0-rc18`, `52ab8a3`)
 
 LUCID v0.2 turns the v0.1 demonstration into a real public-network path: a fresh node can discover the network, resolve a human model name to verified content, pull that content, reach a serving peer through hostile NAT, receive tokens while they are generated, and verify the signed result. Trust, sharding, and Apple-native backends build on that vertical slice without obscuring it.
 
@@ -58,6 +58,16 @@ The release extends the workload-neutral Phase substrate. It must not move model
 - Shipped self-configuring `lucidd` (`node_config.rs`, SHA-256-pinned `runtime_manager.rs`, CLI subcommands) + sandboxed cross-platform Tauri v2 + Svelte 5 desktop app (`apps/lucid-desktop/`, macOS `.dmg` + Ubuntu x86_64/ARM64 `.deb` on `v0.2.0-rc3`; [261123 task record](../../tasks/2026-11/261123_apple-simple-lucid-desktop.md)) and `scripts/setup-cloud-relay.sh` (unprivileged `lucid` service user).
 - Landed `b5bcee9` ([261125 task record](../../tasks/2026-11/261125_shardworker-foundation-and-bench.md)): Ollama blob (`sha256-*`), LM Studio, and multi-folder GGUF hot-import + 1-click P2P pull UI; real-process `/api/lucid/*` boundary tests (`http_api.rs`); fixed intermittent `fake_llama_server` `AddrInUse` teardown flake (5/5 repeats pass); `lucidd bench` whole-model baseline harness; Tier-1 Trusted-Circle `ShardWorker` planner + chained stage-receipt verifier (`shard_plan.rs`, `UntrustedSpotChecked` fail-closed) + draft 7-question ADR ([shardworker-adr.md](./shardworker-adr.md)). All 6 GitHub Actions CI jobs pass (`run 45735251912`).
 - Tracker honesty unchanged until physical multi-network, MLX, baseline, and ADR gates pass: **0 complete, 7 in progress, 2 blocked, 1 not started**.
+
+### 81 GB 3-GPU Cross-OS/Cross-Vendor DeepSeek-V4-Flash Sharding, Pool-Aware Desktop, Tor SOCKS5, & `v0.2.0-rc18` — 2026-11-28 → 2026-12-01
+
+- **Native `--tor-socks5` & v3 `.onion` routing (`261130`)**: Landed fail-closed zero-`unsafe` `Socks5TorTransport` (`crates/phase-net/src/discovery/tor_socks5.rs`), Desktop Private Join-Only Tor mode, and `setup-cloud-relay.sh --enable-onion` ([261130 task record](../../tasks/2026-11/261130_tor-socks5-onion-tails.md)).
+- **NVIDIA RTX 5060 Ti CUDA 12.8 & 3-GPU Heterogeneous Qualification (`Runs #14–#16`, [fleet-progress-report.md](./fleet-progress-report.md))**:
+  - **Run #14A/B**: RTX 5060 Ti 16 GB CUDA 12.8 (`50.9 tok/s` `c=2`, `4/4` remote peer-verified Ed25519 receipts to 2012 Ivy Bridge laptop, `126/126` cumulative remote verified receipts).
+  - **Run #15A/B**: First 3-GPU cross-OS/cross-vendor sliced `gemma-4-12B` across Mac M5 Max Metal + Mac M1 Max Metal + Ubuntu Desktop RTX 5060 Ti CUDA (`37.5 tok/s` `c=4`) over zero-SSH auto-managed `/phase/shard-rpc/1.0.0`.
+  - **Run #16 (`7b0f59a`, `52ab8a3`, `v0.2.0-rc18`)**: **First live 81 GB `deepseek-v4-flash:0731` chat across 3 heterogeneous GPUs** (Mac M5 Max Metal `34/43L` + Ubuntu Desktop RTX 5060 Ti CUDA `3/43L` + Mac M1 Max Metal `6/43L`, `27/27` slices, `121.5 GiB` pool) — hitting **`94.5 MiB/s`** wired CUDA streaming (`TCP_NODELAY` + `256 KiB` splice buffers), **`2.33 s` warm TTFT / `8.2 tok/s`** decode (`67 tokens` in `10.55 s`), live Open WebUI streaming, two live-verified **`600s` automatic idle unloads**, and live-verified **macOS AC-power sleep protection (`AcSleepGuard`)** ([261201 task record](../../tasks/2026-12/261201_three-gpu-deepseek-pool-sharding-and-hig.md)).
+- **Desktop Pool-Aware UX & Apple HIG (`8427628` → `52ab8a3`)**: Live GPU Pool Bar, `Fits in pool` filter, `Local First | Spread Across GPUs`, cellular/relayed helper pause guard, two-tier memory budget ceiling (`Auto` conservative vs explicit up to 75% Metal / 90% CUDA), buffered `256 KiB` GGUF scanner, clear helper/local GPU OOM + load-timeout Chat errors, Light/Dark/System theming, zero emojis, rounded transparent popover, transparent Activity Monitor titlebar, sticky modals + `Esc`, inline Join errors, and flush Chat sheet.
+- **Honest open gates before `v0.2.0` final**: Public rendezvous admission quotas, independent correctness-evidence validator seam, Linux ARM64 VM qualification, multi-site relay redundancy, and zero-push helper disk cache pre-seeding via `SignedFragmentManifest`.
 
 ### Physical 5-node fleet qualification, WAN MLX, & real sliced 2-Mac inference (`v0.2.0-rc4` → `v0.2.0-rc8+`) — 2026-11-26 → 2026-11-27
 

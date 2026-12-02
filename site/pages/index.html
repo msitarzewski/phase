@@ -90,12 +90,12 @@ description: Run open-weight AI models on your own machines and share spare GPU 
   <p class="intro">Numbers below come from physical 5-node fleet tests (macOS Apple Silicon, Linux x86_64 including 2012 Ivy Bridge, and an unprivileged Cloud Relay) rather than synthetic mocks.</p>
   <div class="metrics">
     <div class="metric">
-      <span class="val">126 / 126</span>
-      <span class="lbl">Remote peer-verified Ed25519 receipts (100%)</span>
+      <span class="val">81 GB / 3 GPUs</span>
+      <span class="lbl">DeepSeek-V4-Flash across Metal + CUDA (8.2 tok/s warm, 94.5 MiB/s LAN)</span>
     </div>
     <div class="metric">
-      <span class="val">50.9 tok/s</span>
-      <span class="lbl">NVIDIA RTX 5060 Ti CUDA 12.8 (10.18 GB, c=2)</span>
+      <span class="val">126 / 126</span>
+      <span class="lbl">Remote peer-verified Ed25519 receipts (100%)</span>
     </div>
     <div class="metric">
       <span class="val">37.5 tok/s</span>
@@ -106,7 +106,11 @@ description: Run open-weight AI models on your own machines and share spare GPU 
       <span class="lbl">Apple Silicon MLX over Cellular + VPN + Relay</span>
     </div>
   </div>
-  <p style="margin-top:16px"><a href="releases.html#release-notes">Read the full v0.2.0-rc13 release notes →</a></p>
+  <figure style="margin:24px 0 0">
+    <img src="static/deepseek-3gpu-openwebui.jpg" alt="81 GB DeepSeek-V4-Flash streaming into Open WebUI across three heterogeneous GPUs via LUCID" style="width:100%;height:auto;border-radius:12px;border:1px solid var(--border);display:block">
+    <figcaption style="margin-top:10px;font-size:0.9rem;color:var(--muted)">First live 81 GB <code>deepseek-v4-flash:0731</code> chat streaming into Open WebUI across 3 heterogeneous GPUs (Mac M5 Max Metal 34L + Linux RTX 5060 Ti CUDA 3L + Mac M1 Max Metal 6L = 27/27 slices) over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>.</figcaption>
+  </figure>
+  <p style="margin-top:16px"><a href="releases.html#v020-rc18">Read the full v0.2.0-rc18 release notes →</a></p>
 </section>
 
 <section class="band">
