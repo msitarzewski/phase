@@ -949,10 +949,19 @@ mod tests {
     fn test_blob_id_relative_path_layout() {
         let id = BlobId::from_content(b"hello world");
         let rel = id.relative_path();
-        let rel_str = rel.to_string_lossy();
-        assert!(rel_str.starts_with("blobs/b9/"));
-        assert!(rel_str
-            .ends_with("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9.bin"));
+        // Compare path components so the test holds with `\` on Windows.
+        let parts: Vec<_> = rel
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                "blobs",
+                "b9",
+                "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9.bin"
+            ]
+        );
     }
 
     #[test]

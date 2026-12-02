@@ -3348,6 +3348,12 @@ mod tests {
 
     #[test]
     fn backfill_legacy_approved_sources_resolves_exact_and_latest_models() {
+        // Only absolute paths are backfilled; `/tmp/...` is not absolute on Windows.
+        let blobs = if cfg!(windows) {
+            r"C:\tmp\ollama\blobs\"
+        } else {
+            "/tmp/ollama/blobs/"
+        };
         let mut cfg = lucidd::node_config::NodeConfig {
             providing_enabled: true,
             approved_provide_models: vec!["qwen3-vl:8b".into(), "gemma3".into(), "missing".into()],
@@ -3356,7 +3362,7 @@ mod tests {
         let discovered = vec![
             lucidd::runtime_manager::DiscoveredLocalModel {
                 name: "qwen3-vl:8b".into(),
-                path: "/tmp/ollama/blobs/sha256-abc".into(),
+                path: format!("{blobs}sha256-abc"),
                 size_bytes: 5_000_000_000,
                 source: "ollama".into(),
                 quantization: None,
@@ -3364,7 +3370,7 @@ mod tests {
             },
             lucidd::runtime_manager::DiscoveredLocalModel {
                 name: "gemma3:latest".into(),
-                path: "/tmp/ollama/blobs/sha256-def".into(),
+                path: format!("{blobs}sha256-def"),
                 size_bytes: 4_000_000_000,
                 source: "ollama".into(),
                 quantization: None,
@@ -3386,7 +3392,7 @@ mod tests {
         assert_eq!(cfg.approved_model_sources[0].name, "qwen3-vl:8b");
         assert_eq!(
             cfg.approved_model_sources[0].path,
-            PathBuf::from("/tmp/ollama/blobs/sha256-abc")
+            PathBuf::from(format!("{blobs}sha256-abc"))
         );
         assert_eq!(cfg.approved_model_sources[1].name, "gemma3");
         // Idempotent on second call.

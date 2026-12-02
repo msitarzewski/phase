@@ -841,7 +841,7 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
     // A configured `extra_env` entry must never be able to replace the key.
     let extra_env = vec![(LLAMA_API_KEY_ENV.to_string(), "attacker-chosen".to_string())];
     let cmd = llama_server_command(
-        Path::new("/opt/llama/llama-server"),
+        test_llama_binary(),
         Path::new("/models/m.gguf"),
         18080,
         &key,
@@ -890,7 +890,7 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
 fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
     let key = LlamaApiKey::generate().expect("key");
     let cmd = llama_server_command(
-        Path::new("/opt/llama/llama-server"),
+        test_llama_binary(),
         Path::new("/models/m.gguf"),
         18080,
         &key,
@@ -921,7 +921,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
     let key = LlamaApiKey::generate().expect("key");
     let rpc = vec!["127.0.0.1:50052".to_string(), " [::1]:50053 ".to_string()];
     let cmd = llama_server_command(
-        Path::new("/opt/llama/llama-server"),
+        test_llama_binary(),
         Path::new("/models/m.gguf"),
         18080,
         &key,
@@ -948,7 +948,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
         (Vec::new(), Some("30,70")),
     ] {
         assert!(llama_server_command(
-            Path::new("/opt/llama/llama-server"),
+            test_llama_binary(),
             Path::new("/models/m.gguf"),
             18080,
             &key,
@@ -2928,4 +2928,14 @@ async fn a_generation_counts_as_in_use_until_its_stream_ends_or_drops() {
     assert_eq!(alone.handle.generations_in_flight(cid), 1);
     drop(stream);
     assert_eq!(alone.handle.generations_in_flight(cid), 0, "dropped");
+}
+
+/// An absolute stand-in llama-server path for command-building tests.
+/// `/opt/...` is not absolute on Windows, so Windows needs a drive path.
+fn test_llama_binary() -> &'static Path {
+    if cfg!(windows) {
+        Path::new(r"C:\opt\llama\llama-server.exe")
+    } else {
+        Path::new("/opt/llama/llama-server")
+    }
 }

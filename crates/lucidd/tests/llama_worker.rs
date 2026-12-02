@@ -269,6 +269,7 @@ fn multi_model_worker(
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn lru_eviction_at_cap_and_port_reused_on_reload() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -293,6 +294,7 @@ async fn lru_eviction_at_cap_and_port_reused_on_reload() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn port_range_exhaustion_returns_capacity() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -315,6 +317,7 @@ async fn port_range_exhaustion_returns_capacity() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn happy_path_streams_tokens_and_signs_receipt() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -390,6 +393,7 @@ fn make_chat_manifest(model_id: &str) -> SignedManifest<JobSpec> {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn model_chat_template_drives_completion_and_preserves_signed_receipt() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -428,6 +432,7 @@ async fn model_chat_template_drives_completion_and_preserves_signed_receipt() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn chat_template_failures_fail_closed_while_raw_prompts_bypass_template() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -457,6 +462,7 @@ async fn chat_template_failures_fail_closed_while_raw_prompts_bypass_template() 
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn cancellation_mid_stream_yields_cancelled_completion() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -499,6 +505,7 @@ async fn cancellation_mid_stream_yields_cancelled_completion() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn hang_detection_aborts_request_and_marks_model_suspect() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -537,6 +544,7 @@ async fn hang_detection_aborts_request_and_marks_model_suspect() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn crash_during_load_surfaces_as_dispatch_error() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -580,6 +588,7 @@ async fn missing_model_file_returns_artifact_unavailable() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn embedding_streams_vectors_and_signs_receipt() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -683,6 +692,7 @@ async fn run_embedding_to_final(worker: &LlamaCppWorker, model_id: &str) -> Comp
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn resident_models_list_only_healthy_instances_by_kind() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -749,6 +759,7 @@ async fn resident_models_list_only_healthy_instances_by_kind() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn crashed_child_leaves_resident_models_until_its_respawn_is_healthy() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -876,6 +887,7 @@ fn flexible_worker(
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn llama_server_rejects_unauthenticated_loopback_requests() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -944,6 +956,7 @@ async fn llama_server_rejects_unauthenticated_loopback_requests() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn hang_detection_kills_child_and_releases_its_port() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -980,6 +993,7 @@ async fn hang_detection_kills_child_and_releases_its_port() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn failed_cold_load_never_evicts_a_warm_model() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1011,6 +1025,7 @@ async fn failed_cold_load_never_evicts_a_warm_model() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn cancelled_cold_load_never_evicts_warm_model_or_leaks_its_port() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1061,6 +1076,7 @@ async fn cancelled_cold_load_never_evicts_warm_model_or_leaks_its_port() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn rpc_offload_follows_live_cluster_gate() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1115,6 +1131,7 @@ async fn rpc_offload_follows_live_cluster_gate() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn rpc_cold_load_is_refused_if_cluster_gate_closes_mid_load() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1636,6 +1653,7 @@ async fn load_attaching_rpc_peer(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn rpc_peer_offload_gives_each_model_its_own_tunnels_and_retires_only_the_loser() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1738,6 +1756,7 @@ async fn rpc_peer_offload_gives_each_model_its_own_tunnels_and_retires_only_the_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn rpc_peer_offload_refuses_a_load_whose_peer_device_never_attached() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1776,6 +1795,7 @@ async fn rpc_peer_offload_refuses_a_load_whose_peer_device_never_attached() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn rpc_peer_offload_aborts_cold_load_early_when_peer_tunnel_fails() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -1849,6 +1869,7 @@ async fn rpc_peer_offload_aborts_cold_load_early_when_peer_tunnel_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn rpc_peer_offload_retires_a_respawn_that_did_not_reattach_its_peer() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -2353,6 +2374,7 @@ async fn run_tool_job(worker: &LlamaCppWorker, manifest: SignedManifest<JobSpec>
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn tool_calls_round_trip_through_llama_server_with_signed_receipts() {
     use phase_protocol::ChatRole;
     #[cfg(target_os = "macos")]
@@ -2444,6 +2466,7 @@ async fn tool_calls_round_trip_through_llama_server_with_signed_receipts() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn llama_usage_reaches_openai_and_ollama_in_both_response_modes() {
     use std::sync::Arc;
 
@@ -2601,6 +2624,7 @@ async fn llama_usage_reaches_openai_and_ollama_in_both_response_modes() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn invalid_tool_call_arguments_fail_closed_through_llama_server() {
     use phase_protocol::ChatRole;
     #[cfg(target_os = "macos")]
@@ -2644,6 +2668,7 @@ async fn invalid_tool_call_arguments_fail_closed_through_llama_server() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn progressive_tool_name_prefixes_from_llama_cpp_are_accepted() {
     use phase_protocol::ChatRole;
     #[cfg(target_os = "macos")]
@@ -2767,6 +2792,7 @@ mod slice_plan_fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn a_slice_plan_withdrawn_mid_load_is_never_published() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
@@ -2834,6 +2860,7 @@ async fn a_slice_plan_withdrawn_mid_load_is_never_published() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(unix), ignore = "fixture launcher is a /bin/sh script")]
 async fn under_slice_planning_local_plans_and_embeddings_never_bind_helpers() {
     #[cfg(target_os = "macos")]
     let _fixture_guard = fixture_process_guard().await;
