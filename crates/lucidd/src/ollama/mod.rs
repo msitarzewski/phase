@@ -58,10 +58,10 @@ use crate::router::{
     Router as LucidRouter, RouterError, SpotCheckResult,
 };
 
-/// Explicit caller-signed generation bound for Ollama requests that omit
-/// `options.num_predict`. Remote executors reject unbounded manifests, while
-/// llama.cpp keeps an independent operator-owned ceiling.
-const DEFAULT_MAX_TOKENS: u32 = 512;
+/// Explicit caller-signed generation bound for Ollama/OpenAI requests that omit
+/// `options.num_predict` / `max_tokens`. Remote executors reject unbounded
+/// manifests, while `llama.cpp` and `policy.toml` keep independent ceilings.
+const DEFAULT_MAX_TOKENS: u32 = 4096;
 const MAX_HTTP_MAX_TOKENS: u32 = 8192;
 /// Local HTTP input bound in bytes (UTF-8), sized for 128K–256K-token
 /// contexts on this node's own worker; tool requests share it. Peer relays

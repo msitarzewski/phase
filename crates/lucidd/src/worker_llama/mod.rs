@@ -129,9 +129,9 @@ const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_N_PREDICT: u32 = 8192;
 
 /// A missing client limit must never inherit llama.cpp's backend default,
-/// which may be unlimited. Keep the default modest while allowing an explicit
-/// request up to [`MAX_N_PREDICT`].
-const DEFAULT_N_PREDICT: u32 = 512;
+/// which may be unlimited. Default to 4096 tokens (matching LUCID Desktop)
+/// while still allowing explicit requests up to [`MAX_N_PREDICT`].
+const DEFAULT_N_PREDICT: u32 = 4096;
 
 const MAX_TOP_K: u64 = 1_000;
 const MAX_SEED: u64 = i32::MAX as u64;

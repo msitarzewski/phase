@@ -81,7 +81,7 @@ pub const MLX_BUNDLE_FORMAT: &str = "mlx-bundle-v1";
 pub const MLX_BUNDLE_ROOT_ALGORITHM: &str = "sha256:phase/mlx-bundle-root/v1";
 
 const SUPPORTED_KINDS: [JobSpecKind; 1] = [JobSpecKind::Inference];
-const DEFAULT_MAX_TOKENS: u32 = 512;
+const DEFAULT_MAX_TOKENS: u32 = 4096;
 const ABSOLUTE_MAX_TOKENS: u32 = 8192;
 const MAX_PROMPT_CHARS: usize = 1_000_000;
 const MAX_MESSAGES: usize = 4_096;
