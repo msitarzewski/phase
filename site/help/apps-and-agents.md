@@ -26,6 +26,9 @@ Open WebUI works directly with LUCID using **native tool calling**—you do **no
 
 Open WebUI `v0.12.3+` features—including native `tools` / `tool_choice`, `think` flags, conversation history `thinking` fields, and `presence_penalty` / `frequency_penalty`—are handled cleanly on both `/api/chat` and `/v1/chat/completions`.
 
+> [!NOTE]
+> **Per-client reply length (`num_predict` / `max_tokens`):** Each client sends its own output limit differently—LUCID Desktop sends `4096`, Pi/OpenCode configure `maxTokens` per model, and Open WebUI omits `num_predict` by default. Whenever a client omits a token cap, LUCID defaults to **`4096` tokens** (rather than `llama.cpp`'s unbounded default or a tiny 512-token cutoff), always clamped by `policy.toml`'s `max_tokens_ceiling` (`8192` default). To request longer replies in Open WebUI, open **Chat Controls → Advanced Params → `num_predict`** (up to `max_tokens_ceiling`).
+
 ## Launch a coding agent from the terminal
 
 With LUCID Desktop or `lucidd` running, use:

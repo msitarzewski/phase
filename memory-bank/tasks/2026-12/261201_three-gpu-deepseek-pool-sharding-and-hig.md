@@ -2,8 +2,8 @@
 
 **Date**: 2026-12-01  
 **Branch**: `main`  
-**Commits**: `8427628`, `5c6d6ed`, `26fd926`, `9122f74`, `7b0f59a`, `65c2c49`, `52ab8a3`  
-**Release Tag**: `v0.2.0-rc18`
+**Commits**: `8427628`, `5c6d6ed`, `26fd926`, `9122f74`, `7b0f59a`, `65c2c49`, `52ab8a3`, `348f1d4`, `b155a0a`  
+**Release Tag**: `v0.2.0-rc18` (plus post-tag `b155a0a` default 4096 output tokens)
 
 ## Objective
 
@@ -22,6 +22,7 @@ Bring an **81 GB (`deepseek-v4-flash:0731`) model** to live end-to-end inference
   - **Automatic Idle Unload (Verified Live Twice):** Reaped idle `llama-server` cleanly at `idle_secs=600` (`23:29:53Z` and `00:23:23Z`), freeing local Metal RAM and remote helper RPC buffers automatically.
   - **Open WebUI Integration Verified Live:** `LUCID.deepseek-v4-flash:0731` streamed directly into Open WebUI via loopback Ollama `/api/chat` (`site/static/deepseek-3gpu-openwebui.jpg`).
   - **macOS AC-Power Sleep Guard (`52ab8a3`, Verified Live):** `AcSleepGuard` (`crates/lucidd/src/policy.rs`) holds `/usr/bin/caffeinate -s -w <pid>` strictly while `(cluster_enabled || providing_enabled) && !manual_pause && on_battery != Some(true)` (display still sleeps; releases immediately on battery/pause; auto-exits even on `SIGKILL`). `30/30` `policy::tests` green.
+  - **Default Output Token Limit Fix (`b155a0a`):** Raised `DEFAULT_MAX_TOKENS` / `DEFAULT_N_PREDICT` from `512` -> `4096` across `ollama/mod.rs`, `worker_llama/mod.rs`, and `worker_mlx/mod.rs` (still bounded by `MAX_N_PREDICT = 8192` and `policy.toml` `max_tokens_ceiling`) so clients omitting `num_predict`/`max_tokens` (like Open WebUI) don't truncate mid-sentence at 512 tokens. `196/196` targeted tests green.
 - **Automated Verification:**
   - `cargo clippy -p phase-net -p lucidd --all-targets -- -D warnings`: 0 warnings
   - `cargo clippy --manifest-path apps/lucid-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings`: 0 warnings

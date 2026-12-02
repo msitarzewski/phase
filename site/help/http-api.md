@@ -75,7 +75,7 @@ Both `/api/*` and `/v1/*` share one fair FIFO **`SlotQueue`** (`1` active GPU sl
 
 Only the following keys are permitted inside `options` (unknown keys return `400 Bad Request`):
 
-- `num_predict` (`1..=8192`, default `512`, clamped by `policy.toml` `max_tokens_ceiling`)
+- `num_predict` (`1..=8192`, default `4096`, clamped by `policy.toml` `max_tokens_ceiling`)
 - `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `repeat_penalty` / `repetition_penalty`, `presence_penalty`, `frequency_penalty`
 
 ## OpenAI-compatible endpoints (`/v1/*`)
