@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTATION ACTIVE — 2026-08-09 checkpoint approved; 2026-08-10 external test topology approved; 2026-08-24 trust/scale sequencing approved; release acceptance incomplete
 **Release:** LUCID v0.2
 **Tracker role:** This README is the authoritative progress tracker for the build.
-**Last tracker update:** 2026-12-01 (`v0.2.0-rc18`, `52ab8a3`)
+**Last tracker update:** 2026-12-01 (`v0.2.0-rc19`, `snow 0.10.3` security clean)
 
 LUCID v0.2 turns the v0.1 demonstration into a real public-network path: a fresh node can discover the network, resolve a human model name to verified content, pull that content, reach a serving peer through hostile NAT, receive tokens while they are generated, and verify the signed result. Trust, sharding, and Apple-native backends build on that vertical slice without obscuring it.
 

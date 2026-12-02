@@ -1,7 +1,7 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
 **Last Updated**: 2026-12-01
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 (`v0.2.0-rc18`, `52ab8a3` — 81 GB 3-GPU Cross-OS/Cross-Vendor DeepSeek Sharding Live!)
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 (`v0.2.0-rc19`, `snow 0.10.3` clean — 81 GB 3-GPU Cross-OS/Cross-Vendor DeepSeek Sharding Live!)
 **Phase**: LUCID v0.2 physical fleet qualification achieved its flagship heterogeneous GPU pooling milestone on `main` (`v0.2.0-rc18`, `7b0f59a` + `52ab8a3`): an 81 GB model (`deepseek-v4-flash:0731`) running live across 3 GPUs spanning macOS Apple Silicon Metal and Linux NVIDIA RTX 5060 Ti CUDA over zero-SSH Noise-encrypted `/phase/shard-rpc/1.0.0`, streaming directly into Open WebUI with automatic 10-min idle unloading and macOS AC-power sleep protection. Full scorecard & benchmark trend live in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---

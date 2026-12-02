@@ -3,7 +3,7 @@
 **Date**: 2026-12-01  
 **Branch**: `main`  
 **Commits**: `8427628`, `5c6d6ed`, `26fd926`, `9122f74`, `7b0f59a`, `65c2c49`, `52ab8a3`, `348f1d4`, `b155a0a`  
-**Release Tag**: `v0.2.0-rc18` (plus post-tag `b155a0a` default 4096 output tokens)
+**Release Tag**: `v0.2.0-rc19` (replaces `v0.2.0-rc18` after upgrading `snow 0.10.0 -> 0.10.3` to clear `RUSTSEC-2026-0626` and raising default output tokens to `4096`)
 
 ## Objective
 

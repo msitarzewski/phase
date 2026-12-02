@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc18</code></strong> (see <a href="#v020-rc18">what's new in <code>v0.2.0-rc18</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc19</code></strong> (see <a href="#v020-rc19">what's new in <code>v0.2.0-rc19</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,13 +62,14 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc18</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc19</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
 
-  <article class="release-entry" id="v020-rc18">
-    <h3>LUCID <code>v0.2.0-rc18</code> <span class="pill ok">Latest download · v0.2.0-rc18</span></h3>
-    <p class="release-meta">Published GitHub Release (<code>52ab8a3</code>) · December 2026</p>
-    <p>Flagship <strong>81 GB 3-GPU cross-OS, cross-vendor sharding</strong> release — verified live running <code>deepseek-v4-flash:0731</code> across Apple Silicon Metal, Linux NVIDIA RTX 5060 Ti CUDA 12.8, and Apple M1 Max Metal over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>:</p>
+  <article class="release-entry" id="v020-rc19">
+    <h3>LUCID <code>v0.2.0-rc19</code> <span class="pill ok">Latest download · v0.2.0-rc19</span></h3>
+    <p class="release-meta">Published GitHub Release (supersedes <code>rc16</code>–<code>rc18</code>) · December 2026</p>
+    <p>Flagship <strong>81 GB 3-GPU cross-OS, cross-vendor sharding</strong> release with clean <code>cargo audit</code> + <code>cargo deny</code> gates — verified live running <code>deepseek-v4-flash:0731</code> across Apple Silicon Metal, Linux NVIDIA RTX 5060 Ti CUDA 12.8, and Apple M1 Max Metal over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>:</p>
     <ul class="list">
+      <li><strong>Security Dependency Update (<code>snow 0.10.3</code>) &amp; <code>4096</code> Default Output Tokens:</strong> Updated <code>snow 0.10.0 → 0.10.3</code> in <code>Cargo.lock</code>, clearing <code>RUSTSEC-2026-0626</code> (and eliminating the legacy <code>curve25519-dalek 4.1.3</code> entry / <code>RUSTSEC-2026-0620</code> ignore) so both <code>cargo audit</code> and <code>cargo deny</code> pass with zero vulnerabilities. Raised default output tokens from <code>512 → 4096</code> across Ollama, OpenAI, <code>llama.cpp</code>, and <code>MLX</code> so clients omitting <code>num_predict</code> (such as Open WebUI) stream full answers without truncating mid-sentence.</li>
       <li><strong>Pool-Aware Models UI &amp; Single-Source-of-Truth Quorum Fit:</strong> Live <strong>GPU Pool Bar</strong> across local and counted helpers, <strong>Fits in pool</strong> model filter, live <strong>Local First | Spread Across GPUs</strong> slice distribution toggle, and a <strong>Pause GPU slicing on cellular/relayed</strong> roaming guard so laptops automatically fall back to local-only when roaming off LAN. Models, Cluster, and Chat read one unified quorum verdict.</li>
       <li><strong>Two-Tier Memory Budget Ceiling:</strong> Keeps <code>Auto</code> at the conservative hardware safe working set minus <code>1 GiB</code> (65% Metal / 80% CUDA), while honoring explicit operator Allocation / Helper Budgets up to <code>max_memory_budget_bytes</code> (75% Metal / 90% CUDA) so larger models reach quorum without manual flags.</li>
       <li><strong>Automatic 10-Minute Idle Model Unload &amp; macOS AC Sleep Guard:</strong> <code>LlamaCppWorker::watch_idle_models()</code> automatically reaps idle <code>llama-server</code> subprocesses after 10 minutes (never interrupting active streams), closing remote <code>--rpc</code> proxies to release helper Metal/CUDA memory. On macOS, <code>AcSleepGuard</code> holds an AC-power-only idle sleep assertion while sharing or clustering (display still sleeps; releases immediately on battery, pause, or exit).</li>
