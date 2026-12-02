@@ -1008,6 +1008,173 @@ fn probe_battery() -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------
+// macOS AC-power idle sleep guard (keeps plugged-in helpers awake in pools)
+// ---------------------------------------------------------------------------
+
+/// Pure predicate deciding whether this node should hold an AC-power-only
+/// idle-sleep assertion so a plugged-in laptop helper does not fall asleep out
+/// from under a Trusted-Circle cluster or active model share.
+///
+/// Returns `false` immediately when on battery, manually paused, or neither
+/// cluster participation nor model providing is enabled.
+pub fn should_prevent_system_sleep(
+    node_cfg: &crate::node_config::NodeConfig,
+    policy_cfg: &PolicyConfig,
+    state: &PolicyState,
+) -> bool {
+    (node_cfg.cluster_enabled || node_cfg.providing_enabled)
+        && !policy_cfg.manual_pause
+        && state.on_battery != Some(true)
+}
+
+/// Manages an OS idle-system-sleep assertion while the node is actively
+/// sharing or participating in a Trusted-Circle cluster on AC power.
+///
+/// On macOS this supervises `/usr/bin/caffeinate -s -w <pid>` with a cleared
+/// environment: `-s` prevents system sleep *only* on AC power (display still
+/// sleeps normally; battery sleep is untouched), and `-w <pid>` makes macOS
+/// exit `caffeinate` automatically if `lucidd` terminates even on `SIGKILL`.
+pub struct AcSleepGuard {
+    #[cfg(target_os = "macos")]
+    stop: tokio::sync::watch::Sender<bool>,
+    #[cfg(target_os = "macos")]
+    task: Option<JoinHandle<()>>,
+}
+
+impl AcSleepGuard {
+    pub fn start(
+        policy: Arc<PolicyEngine>,
+        node_config: Arc<crate::node_config::NodeConfigStore>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let (stop, stop_rx) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(run_macos_ac_sleep_guard(policy, node_config, stop_rx));
+            Self {
+                stop,
+                task: Some(task),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (policy, node_config);
+            Self {}
+        }
+    }
+
+    pub async fn shutdown(mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.stop.send(true);
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &mut self;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AcSleepGuard {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_macos_ac_sleep_guard(
+    policy: Arc<PolicyEngine>,
+    node_config: Arc<crate::node_config::NodeConfigStore>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    use std::process::Stdio;
+
+    const CAFFEINATE_PATH: &str = "/usr/bin/caffeinate";
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+    let pid_arg = std::process::id().to_string();
+    let mut child: Option<tokio::process::Child> = None;
+    let mut warned_missing = false;
+    let mut interval = tokio::time::interval(POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                // Reap if caffeinate exited unexpectedly.
+                if let Some(proc) = child.as_mut() {
+                    if matches!(proc.try_wait(), Ok(Some(_))) {
+                        child = None;
+                    }
+                }
+                let want = should_prevent_system_sleep(
+                    &node_config.snapshot(),
+                    &policy.config(),
+                    &policy.state(),
+                );
+                match (want, child.is_some()) {
+                    (true, false) => {
+                        let mut cmd = tokio::process::Command::new(CAFFEINATE_PATH);
+                        cmd.env_clear()
+                            .args(["-s", "-w", &pid_arg])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true);
+                        match cmd.spawn() {
+                            Ok(spawned) => {
+                                tracing::info!(
+                                    "holding macOS AC-power idle sleep assertion while cluster/providing is active"
+                                );
+                                child = Some(spawned);
+                                warned_missing = false;
+                            }
+                            Err(error) => {
+                                if !warned_missing {
+                                    tracing::warn!(
+                                        %error,
+                                        path = CAFFEINATE_PATH,
+                                        "could not spawn caffeinate AC-power sleep guard"
+                                    );
+                                    warned_missing = true;
+                                }
+                            }
+                        }
+                    }
+                    (false, true) => {
+                        if let Some(mut proc) = child.take() {
+                            let _ = proc.kill().await;
+                            let _ = proc.wait().await;
+                            tracing::info!(
+                                "released macOS AC-power idle sleep assertion"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(mut proc) = child.take() {
+        let _ = proc.kill().await;
+        let _ = proc.wait().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1470,5 +1637,41 @@ mod tests {
 
         engine.reload().await.expect("reload");
         assert!(engine.config().manual_pause);
+    }
+
+    #[test]
+    fn ac_sleep_guard_predicate_requires_active_sharing_ac_power_and_unpaused() {
+        let mut node = crate::node_config::NodeConfig::default();
+        let mut pol = PolicyConfig::default();
+        let mut state = PolicyState {
+            on_battery: Some(false),
+            ..PolicyState::default()
+        };
+
+        // Consume-only / idle node: allow system sleep.
+        assert!(!should_prevent_system_sleep(&node, &pol, &state));
+
+        // Active cluster helper on AC power: keep awake.
+        node.cluster_enabled = true;
+        assert!(should_prevent_system_sleep(&node, &pol, &state));
+
+        // Desktop Mac without a battery (`None`): keep awake on AC.
+        state.on_battery = None;
+        assert!(should_prevent_system_sleep(&node, &pol, &state));
+
+        // Unplugged onto battery: release immediately so laptop sleeps normally.
+        state.on_battery = Some(true);
+        assert!(!should_prevent_system_sleep(&node, &pol, &state));
+
+        // Back on AC power, but manually paused: release.
+        state.on_battery = Some(false);
+        pol.manual_pause = true;
+        assert!(!should_prevent_system_sleep(&node, &pol, &state));
+
+        // Unpaused, cluster off, providing models on AC power: keep awake.
+        pol.manual_pause = false;
+        node.cluster_enabled = false;
+        node.providing_enabled = true;
+        assert!(should_prevent_system_sleep(&node, &pol, &state));
     }
 }

@@ -2389,7 +2389,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         consumer,
         discovery,
         policy: policy.clone(),
-        node_config: node_config_store,
+        node_config: node_config_store.clone(),
         cached_probe,
         runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
         started_at: tokio::time::Instant::now(),
@@ -2438,6 +2438,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc_traffic_tracker,
     );
 
+    let ac_sleep_guard =
+        lucidd::policy::AcSleepGuard::start(policy.clone(), node_config_store.clone());
+
     tracing::info!(
         %addr,
         resident_models = resident_models.snapshot().len(),
@@ -2448,6 +2451,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal(exit_on_stdin_eof).await;
+            ac_sleep_guard.shutdown().await;
             // Withdraw the trusted-circle bridge and kill and reap the
             // auto-managed ggml-rpc-server first, rather than after HTTP
             // clients drain (which has no deadline). If serving fails instead,
