@@ -1,7 +1,7 @@
 # Table of Contents: Phase Memory Bank
 
-**Last Updated**: 2026-11-27
-**Version**: 0.8
+**Last Updated**: 2026-12-01
+**Version**: 0.9
 
 ---
 
@@ -11,7 +11,7 @@ This Memory Bank contains all project knowledge, decisions, patterns, and progre
 
 **Navigation**: This TOC is your starting point. Jump to specific files based on what you need.
 
-**Most current shipped and active state lives in** [activeContext.md](./activeContext.md) and [progress.md](./progress.md). Per-month task records are under `tasks/2025-11/`, `tasks/2026-05/`, `tasks/2026-06/`, `tasks/2026-08/`, and `tasks/2026-11/`. Historical release plans are in `releases/phase-core/` and `releases/lucid/`; the active LUCID v0.2 tracker is [`releases/lucid-v0.2/`](./releases/lucid-v0.2/), and the planned independent LUMEN tracker is [`releases/lumen/`](./releases/lumen/). Tracker status is authoritative; implementation existence does not mean a release shipped.
+**Most current shipped and active state lives in** [activeContext.md](./activeContext.md) and [progress.md](./progress.md). Per-month task records are under `tasks/2025-11/`, `tasks/2026-05/`, `tasks/2026-06/`, `tasks/2026-08/`, `tasks/2026-11/`, and `tasks/2026-12/`. Historical release plans are in `releases/phase-core/` and `releases/lucid/`; the active LUCID v0.2 tracker is [`releases/lucid-v0.2/`](./releases/lucid-v0.2/), and the planned independent LUMEN tracker is [`releases/lumen/`](./releases/lumen/). Tracker status is authoritative; implementation existence does not mean a release shipped.
 
 ---
 
@@ -22,10 +22,10 @@ This Memory Bank contains all project knowledge, decisions, patterns, and progre
 | [projectbrief.md](./projectbrief.md) | Vision, goals, MVP scope | Rarely (major pivots) | 2025-11-08 |
 | [systemPatterns.md](./systemPatterns.md) | Architecture patterns | Pattern discovery | 2026-08-09 |
 | [techContext.md](./techContext.md) | Tech stack decisions | New tech adoption | 2026-11-25 |
-| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-11-25 |
-| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-11-25 |
+| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-01 |
+| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-01 |
 | [projectRules.md](./projectRules.md) | Coding standards | New patterns | 2025-11-08 |
-| [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-08-10 |
+| [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-12-01 |
 | [quick-start.md](./quick-start.md) | Common patterns, session data | Weekly | 2026-11-22 |
 
 ---
@@ -227,6 +227,18 @@ What was accomplished
 
 ---
 
+## Current Task Documentation (2026-12)
+
+**Status**: First live **81 GB `deepseek-v4-flash:0731`** chat sharded across 3 heterogeneous cross-OS, cross-vendor GPUs (`Mac M5 Max Metal 34L + Ubuntu Desktop RTX 5060 Ti CUDA 3L + Mac M1 Max Metal 6L`, `27/27` slices, `121.5 GiB` pool, `94.5 MiB/s` wired CUDA streaming, `2.33 s` warm TTFT / `8.2 tok/s`, live `600s` auto-unload) verified on `main` (`7b0f59a`).
+
+| Task | Status | File |
+|---|---|---|
+| First live 81 GB 3-GPU DeepSeek-V4-Flash sharding, pool-aware Desktop UI, idle unload, & transport tuning | ✅ Verified (`Run #16`, `7b0f59a`) | [261201_three-gpu-deepseek-pool-sharding-and-hig.md](./tasks/2026-12/261201_three-gpu-deepseek-pool-sharding-and-hig.md) |
+
+**Monthly Summary**: [tasks/2026-12/README.md](./tasks/2026-12/README.md)
+
+---
+
 ## Current Task Documentation (2026-11)
 
 **Status**: Physical 5-node fleet qualification (`v0.2.0-rc8` + `b97f93e`), WAN MLX (`71.3 tok/s` cellular+VPN, `98.0 tok/s` 2-Mac burst), and first real sliced 2-Mac LLM inference (`21.3 tok/s`, `120/120` verified Ed25519 receipts) completed on `feat/lucid-consumer-experience`; parallel [multi-agent sprint plan](./releases/lucid-v0.2/multi-agent-sprint-plan.md) ready for Tracks A, B, and C.
@@ -363,18 +375,18 @@ What was accomplished
 ## Memory Bank Statistics
 
 **Total Files**: Living Memory Bank; use this TOC and `rg --files memory-bank` rather than a stale manual count
-**Last Updated**: 2026-11-25
+**Last Updated**: 2026-12-01
 **Coverage**:
 - ✅ Project vision and goals (projectbrief.md)
 - ✅ Architecture patterns (systemPatterns.md) - updated with Phase Boot patterns
 - ✅ Tech stack documentation (techContext.md) - LUCID v0.2 checkpoint and experimental MLX adapter reflected
-- ✅ Current focus (activeContext.md) - external foundation/Mac M1 Max (32GB RAM)/Ubuntu Laptop (2012 Retina MacBook Pro, 16GB RAM) acceptance staging
-- ✅ Progress tracking (progress.md) - shipped releases plus unreleased LUCID v0.2 checkpoint
+- ✅ Current focus (activeContext.md) - 81 GB 3-GPU cross-OS/cross-vendor DeepSeek-V4-Flash milestone & next priorities
+- ✅ Progress tracking (progress.md) - shipped releases plus LUCID v0.2 Run #16 milestone
 - ✅ Coding standards (projectRules.md)
 - ✅ Architectural decisions (decisions.md)
 - ✅ Quick reference (quick-start.md)
 - ✅ Navigation (toc.md - this file)
-- ✅ Monthly summaries (2025-11, 2026-05, 2026-06, 2026-08, and 2026-11)
+- ✅ Monthly summaries (2025-11, 2026-05, 2026-06, 2026-08, 2026-11, and 2026-12)
 - ✅ Phase Boot documentation (releases/boot/)
 - ✅ LUCID v0.2 detailed release tracker (releases/lucid-v0.2/)
 - ✅ Independent LUMEN detailed release tracker (releases/lumen/)

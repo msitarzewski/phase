@@ -1,12 +1,23 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-11-27
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 Wave 1 (`v0.2.0-rc9` live fleet-wide) & Wave 2 (`v0.2.0-rc10` integrated across 4 agents)
-**Phase**: LUCID v0.2 physical fleet qualification and multi-agent hardening are advancing rapidly across all 5 hardware nodes (Cloud Relay, Ubuntu Desktop, Ubuntu Laptop, Mac M1 Max, Mac M5 Max). Full scorecard & benchmark trend live in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
+**Last Updated**: 2026-12-01
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 (`main` at `7b0f59a` — 81 GB 3-GPU Cross-OS/Cross-Vendor DeepSeek Sharding Live!)
+**Phase**: LUCID v0.2 physical fleet qualification achieved its flagship heterogeneous GPU pooling milestone on `main` (`7b0f59a`): an 81 GB model (`deepseek-v4-flash:0731`) running live across 3 GPUs spanning macOS Apple Silicon Metal and Linux NVIDIA RTX 5060 Ti CUDA over zero-SSH Noise-encrypted `/phase/shard-rpc/1.0.0`. Full scorecard & benchmark trend live in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---
 
 ## Major Deliverables
+
+### First Live 81 GB 3-GPU Cross-OS/Cross-Vendor `deepseek-v4-flash` Sharding, Pool-Aware Desktop UI, Idle Unload, & Transport Tuning (`8427628` → `7b0f59a`, 2026-12-01)
+
+- **Flagship 3-GPU Heterogeneous Milestone (`Run #16`, `7b0f59a`, [task record](tasks/2026-12/261201_three-gpu-deepseek-pool-sharding-and-hig.md))**:
+  - Sharded **`deepseek-v4-flash:0731` (`80.76 GiB` / `86.7 GB`, 43 layers)** automatically via Discrete Slice Quorum (`27/27` slices, `121.5 GiB` pool) across **Mac M5 Max Metal (`34/43L`, 90 GiB budget)** + **Ubuntu Desktop NVIDIA RTX 5060 Ti CUDA 12.8 (`3/43L`, 11.7 GiB)** + **Mac M1 Max Metal (`6/43L`, 19.8 GiB)** with zero SSH tunnels and zero manual split flags.
+  - Measured **`94.5 MiB/s` (~755 Mbps)** wired CUDA weight streaming over Noise-encrypted `/phase/shard-rpc/1.0.0`, **`2.33 s` warm TTFT / `8.2 tok/s`** decode (`67 tokens` in `10.55 s`), and **two live-verified `600s` automatic idle unloads** freeing local + helper GPU memory.
+- **Pool-Aware Backend, Explicit Budget Ceiling, Idle Unload, & Perf Fixes (`7b0f59a`, `26fd926`)**:
+  - Added `ClusterSpreadMode` (`LocalFirst` | `Spread`), `cluster_pause_on_relayed` cellular roaming guard, live `PoolSummary` on `GET /api/lucid/models`, single-source-of-truth quorum fit across Models/Cluster/Chat, two-tier `effective_helper_budget_with_ceiling()` (conservative `Auto`, explicit slider up to 75% Metal / 90% CUDA), `LlamaCppWorker::watch_idle_models()` (10m default), `256 KiB` `BufReader` GGUF header parser fix (eliminated 1,600% CPU `/api/lucid/models` timeout), `TCP_NODELAY` + `256 KiB` shard-RPC splice buffers, `900s` sharded load timeout (`20m` Chat timeout), specific helper/local GPU OOM + load-timeout Chat errors, full `/v1/models` metadata + multi-model `lucidd opencode`/`pi` launchers, and `qwen3vl` GGUF incompatibility guard.
+- **Desktop Apple HIG & Visual Polish (`8427628`, `5c6d6ed`, `9122f74`, `7b0f59a`)**:
+  - Light/Dark/System theming, 100% emoji purge (replaced with outline SVGs across Desktop, daemon, and `site/`), rounded transparent menubar popover, native `TitleBarStyle::Transparent` Activity Monitor with centered `Flow | Metrics`, sticky modal headers (`X`) / footers / `Esc`, inline Join errors, and flush edge-to-edge Chat modal sheet.
+- **Verification**: `clippy --all-targets -- -D warnings` clean across `phase-net`, `lucidd`, and `lucid-desktop`; 140/140 targeted `lucidd` tests + 34/34 `lucid-desktop` tests + `svelte-check` 0/0 green.
 
 ### Multi-Agent Wave 1 (`v0.2.0-rc9`, Live Fleet-Wide) & Wave 2 (`v0.2.0-rc10`, 2026-11-27)
 

@@ -1,7 +1,7 @@
 # Architectural Decisions: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-05-29
-**Version**: 0.6 (LUCID v0.1.1 — embeddings-on-OutputChunk + self-traffic policy decisions)
+**Last Updated**: 2026-12-01
+**Version**: 0.7 (LUCID v0.2 — Pool-Aware Quorum, Two-Tier Memory Budget Ceiling, and Idle Subprocess Reaping)
 
 ---
 
@@ -1189,6 +1189,34 @@ The current architecture can also distribute useful work without splitting one m
 - Negative: whole-model parallelism cannot serve a model that fits no eligible peer and may not satisfy a single request's latency goal; those measured limits become evidence for or against ShardWorker.
 
 **References**: `releases/lucid-v0.2/reputation-and-redundant-verification.md`, `releases/lucid-v0.2/shardworker.md`, `crates/phase-protocol/src/job_spec.rs:35-81`, `crates/phase-protocol/src/worker.rs:315-378`, `crates/phase-protocol/src/commitment.rs:29-86`, `crates/lucidd/src/router.rs:1164-1398`, `crates/lucidd/src/router.rs:1550-1678`, `crates/lucidd/src/registry.rs:685-711`.
+
+---
+
+### 2026-12-01: Single-Source-of-Truth Pool Fit, Two-Tier Memory Budget Ceiling, and Idle Subprocess Reaping
+
+**Status**: Accepted
+
+**Context**:
+Physical 3-GPU qualification of an 81 GB model (`deepseek-v4-flash:0731`) exposed three coupled architectural inconsistencies across `lucidd` and `apps/lucid-desktop`:
+1. `GET /api/lucid/models` fell back to raw GGUF file size comparisons even when the Slice Quorum engine actively tracked the model, causing Models/Chat to show `"Ready · Sharded"` while Cluster reported `waiting` (`18/27` slices) and Chat returned `503`.
+2. Desktop's Allocation slider allowed explicit budgets up to `max_memory_budget_bytes` (75% Metal / 90% CUDA), while `probed_capacity()` passed `recommended_max_model_bytes` (65% Metal / 80% CUDA) into `effective_helper_budget()`, silently clamping explicit budgets (e.g., 90 GiB -> 82.2 GiB) and stranding slices short of quorum.
+3. Warm `llama-server` subprocesses (and their remote `ggml-rpc-server` allocations on helpers) stayed resident until LRU cap (`3` models) or the 2-hour tunnel idle ceiling, holding tens of gigabytes of GPU memory across idle cluster peers.
+
+**Decision**:
+1. **Single-source-of-truth pool fit (`crates/lucidd/src/ollama/mod.rs`)**: Whenever the Slice Quorum engine tracks a model, `fits_pool` and `pool_mode` derive strictly from the live quorum verdict (`quorum_ready`), and `shortfall_bytes` derives from missing slices. Un-imported discovered GGUFs apply an explicit `+25% + 2 GiB` runtime/KV headroom heuristic.
+2. **Two-tier memory budget ceiling (`crates/lucidd/src/cluster/offer.rs:effective_helper_budget_with_ceiling`)**: Keep `Auto` (`None`) at the conservative `recommended_max_model_bytes - 1 GiB` baseline (65% Metal / 80% CUDA), while honoring explicit operator Allocation / Helper Budget settings (`Some(bytes)`) up to `max_memory_budget_bytes` (75% Metal / 90% CUDA, capped at 1 TiB).
+3. **Idle model reaping (`crates/lucidd/src/worker_llama/mod.rs:watch_idle_models`)**: Automatically unload unused `llama-server` instances after `idle_unload_timeout` (default `10 minutes`) using an atomic `remove_if` check (`Arc::strong_count(model) == 1` and `last_used >= timeout`), guaranteeing zero mid-stream interruptions while closing `--rpc` proxies so helper Metal/CUDA buffers release promptly.
+4. **Low-latency shard-RPC TCP transport (`crates/phase-net/src/discovery/mod.rs`)**: Enable `TCP_NODELAY` on libp2p TCP and use `256 KiB` shard-RPC splice buffers so chatty `ggml-rpc` calls avoid the 40 ms Nagle/delayed-ACK stall.
+
+**Alternatives Considered**:
+- Raising `recommended_max_model_bytes` globally to 75%/90% (rejected: `Auto` should remain conservative on shared desktops/laptops, while intentional operator slider choices should be honored up to `max_memory_budget_bytes`).
+- Relying on the 2-hour shard-RPC tunnel timeout to free helper VRAM (rejected: leaves 10-80 GB pinned across household machines for two hours after a single chat).
+
+**Consequences**:
+- Positive: Models, Cluster, Activity Monitor, and Chat always agree on availability and shortfall; 90 GiB on a 128 GB Mac unlocks `21` local slices (`27/27` ready for 81 GB DeepSeek); idle local + helper GPU memory reclaims cleanly after 10 minutes; wired CUDA shard-RPC streaming reaches `94.5 MiB/s`.
+- Negative: First cold load after an idle unload re-loads from `ggml-rpc-server -c` local SSD cache (fast on SSD, though still requires an initial push until `SignedFragmentManifest` helper pre-seeding is wired).
+
+**References**: `tasks/2026-12/261201_three-gpu-deepseek-pool-sharding-and-hig.md`, `releases/lucid-v0.2/fleet-progress-report.md`, `crates/lucidd/src/cluster/offer.rs:207-265`, `crates/lucidd/src/worker_llama/mod.rs:696-735`, `crates/phase-net/src/discovery/mod.rs:140,1483-1487`, commit `7b0f59a`.
 
 ---
 
