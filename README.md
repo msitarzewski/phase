@@ -15,7 +15,7 @@
 
 ## Install in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc19`** (includes `snow 0.10.3` security fix for `RUSTSEC-2026-0626`, `4096` default output tokens, Pool-Aware Models UI, `Local First | Spread Across GPUs`, cellular/relayed helper pause guard, explicit memory budget ceiling up to 75% Metal / 90% CUDA, 10-min automatic idle model unload, macOS AC-power sleep guard, `TCP_NODELAY` shard-RPC streaming, fail-closed `--tor-socks5` `.onion` routing, Light/Dark/System themes, and Apple HIG Desktop polish).
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc20`** (includes Windows tray `CREATE_NO_WINDOW` console-flash fix, crisp rounded menubar popover without OS square shadow border, `--parallel 1` full-context window + 600s sharded prefill budget, fail-closed `cargo audit + cargo deny` gate in `Release Bundles`, `snow 0.10.3` security fix for `RUSTSEC-2026-0626`, `4096` default output tokens, Pool-Aware Models UI, 10-min automatic idle model unload, macOS AC-power sleep guard, `TCP_NODELAY` shard-RPC streaming, and fail-closed `--tor-socks5` `.onion` routing).
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash

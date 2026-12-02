@@ -238,6 +238,7 @@
   }
 </script>
 
+<div class="popover-frame">
 <div class="popover-shell">
   <header class="pop-header">
     <div class="brand-wrap">
@@ -394,6 +395,7 @@
     <button class="foot-btn quit" onclick={() => runAction("quit")}>Quit LUCID</button>
   </footer>
 </div>
+</div>
 
 <style>
   :global(html),
@@ -407,8 +409,17 @@
     -webkit-user-select: none;
   }
 
-  .popover-shell {
+  .popover-frame {
     height: 100vh;
+    width: 100vw;
+    box-sizing: border-box;
+    padding: 6px 16px 22px 16px;
+    background: transparent;
+    overflow: hidden;
+  }
+
+  .popover-shell {
+    height: 100%;
     box-sizing: border-box;
     padding: 13px;
     border-radius: 14px;

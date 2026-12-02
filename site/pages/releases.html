@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc19</code></strong> (see <a href="#v020-rc19">what's new in <code>v0.2.0-rc19</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc20</code></strong> (see <a href="#v020-rc20">what's new in <code>v0.2.0-rc20</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,22 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc19</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc20</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc20">
+    <h3>LUCID <code>v0.2.0-rc20</code> <span class="pill ok">Latest download · v0.2.0-rc20</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Cross-platform Desktop polish, full-context <code>llama-server</code> allocation, and a fail-closed release advisory gate building on <code>v0.2.0-rc19</code>:</p>
+    <ul class="list">
+      <li><strong>Windows Tray &amp; Subprocess Console-Flash Fix:</strong> Added <code>CREATE_NO_WINDOW</code> to Windows Launch-at-Login registry checks (<code>reg.exe</code>) and all headless <code>lucidd</code> subprocesses (<code>llama-server</code>, <code>ggml-rpc-server</code>, <code>nvidia-smi</code>, <code>tar</code>, updater smoke check), eliminating the flashing Windows Terminal window that stole focus and dismissed the tray popover on Windows 11.</li>
+      <li><strong>Crisp Rounded Menubar Popover (macOS &amp; Windows):</strong> Disabled the native rectangular window frame shadow (<code>.shadow(false)</code>) on the transparent borderless popover and added a transparent shadow gutter so the rounded <code>14px</code> card renders with a smooth drop shadow and zero square corner artifacts.</li>
+      <li><strong>Full Context Window (<code>--parallel 1</code>) &amp; 600s Sharded Prefill Budget:</strong> Pins <code>llama-server</code> to a single slot (<code>--parallel 1</code>) so multi-turn chats receive 100% of <code>--ctx-size</code> (e.g. full <code>8,192</code> tokens instead of <code>8,192 / 4 = 2,048</code> per slot), and raises <code>first_token_timeout</code> to <code>600s</code> for RPC-sharded multi-GPU prefills.</li>
+      <li><strong>Fail-Closed Release Security Gate:</strong> <code>Release Bundles</code> now requires <code>cargo audit</code> and <code>cargo deny check --warn unmaintained</code> to pass before building or publishing installers.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc19">
-    <h3>LUCID <code>v0.2.0-rc19</code> <span class="pill ok">Latest download · v0.2.0-rc19</span></h3>
+    <h3>LUCID <code>v0.2.0-rc19</code> <span class="pill">Earlier beta · v0.2.0-rc19</span></h3>
     <p class="release-meta">Published GitHub Release (supersedes <code>rc16</code>–<code>rc18</code>) · December 2026</p>
     <p>Flagship <strong>81 GB 3-GPU cross-OS, cross-vendor sharding</strong> release with clean <code>cargo audit</code> + <code>cargo deny</code> gates — verified live running <code>deepseek-v4-flash:0731</code> across Apple Silicon Metal, Linux NVIDIA RTX 5060 Ti CUDA 12.8, and Apple M1 Max Metal over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>:</p>
     <ul class="list">

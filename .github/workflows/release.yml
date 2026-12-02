@@ -37,8 +37,36 @@ env:
   LUCID_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Security gate: refuse to build or publish release bundles if `cargo audit`
+  # or `cargo deny` reports a vulnerability, license violation, or disallowed
+  # source on the tagged commit.
+  advisories:
+    name: cargo audit + cargo deny
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: cargo audit
+        run: cargo audit
+
+      - name: cargo deny
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: --warn unmaintained
+
   build-linux:
     name: Build Linux (${{ matrix.target }})
+    needs: advisories
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +135,7 @@ jobs:
 
   build-macos:
     name: Build macOS Apple Silicon (CLI + LUCID.app)
+    needs: advisories
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -164,6 +193,7 @@ jobs:
 
   build-windows-cli:
     name: Build Windows x86_64 CLI
+    needs: advisories
     runs-on: windows-latest
     permissions:
       contents: read

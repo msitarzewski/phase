@@ -220,6 +220,8 @@ impl SandboxedStageProcess {
         }
 
         let mut cmd = Command::new(&cfg.binary_path);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.env_clear();
         cmd.env("NO_COLOR", "1");
         cmd.arg("--host").arg("127.0.0.1");

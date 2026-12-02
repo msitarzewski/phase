@@ -700,8 +700,10 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-const POPOVER_W: f64 = 328.0;
-const POPOVER_H: f64 = 468.0;
+// Visible card is 328x468; add a transparent gutter (16px sides, 6px top, 22px bottom)
+// so CSS box-shadow renders smoothly around the rounded card with `.shadow(false)`.
+const POPOVER_W: f64 = 360.0;
+const POPOVER_H: f64 = 496.0;
 
 fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
     let theme = current_app_theme(app);
@@ -715,6 +717,7 @@ fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
             .inner_size(POPOVER_W, POPOVER_H)
             .resizable(false)
             .decorations(false)
+            .shadow(false)
             .transparent(true)
             .always_on_top(true)
             .skip_taskbar(true)
@@ -778,10 +781,11 @@ fn position_popover_window(
     let (raw_x, raw_y) = if let Some(pos) = anchor {
         let x = pos.x - (phys_w / 2.0);
         // On macOS tray is at the top; on Windows/Linux taskbar may be at the bottom.
+        // Account for the 6px transparent top shadow gutter inside the popover frame.
         let y = if pos.y > mon_y + (mon_h / 2.0) {
-            pos.y - phys_h - margin
+            pos.y - phys_h + (10.0 * scale)
         } else {
-            pos.y + (8.0 * scale)
+            pos.y + (2.0 * scale)
         };
         (x, y)
     } else {
@@ -879,18 +883,19 @@ fn is_launch_at_login_enabled() -> bool {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new(r"C:\Windows\System32\reg.exe")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "LUCID",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new(r"C:\Windows\System32\reg.exe");
+        cmd.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "LUCID",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+        cmd.status().is_ok_and(|s| s.success())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -939,38 +944,45 @@ fn apply_launch_at_login(enabled: bool) -> Result<bool> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let reg = r"C:\Windows\System32\reg.exe";
         if enabled {
             let exe = std::env::current_exe().context("failed to resolve LUCID executable")?;
-            let status = std::process::Command::new(reg)
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "LUCID",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &format!("\"{}\"", exe.display()),
-                    "/f",
-                ])
-                .stdin(Stdio::null())
-                .status()?;
+            let mut cmd = std::process::Command::new(reg);
+            cmd.args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "LUCID",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{}\"", exe.display()),
+                "/f",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+            let status = cmd.status()?;
             if !status.success() {
                 bail!("failed to register LUCID Launch at Login");
             }
             Ok(true)
         } else {
-            let _ = std::process::Command::new(reg)
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "LUCID",
-                    "/f",
-                ])
-                .stdin(Stdio::null())
-                .status();
+            let mut cmd = std::process::Command::new(reg);
+            cmd.args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "LUCID",
+                "/f",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.status();
             Ok(false)
         }
     }

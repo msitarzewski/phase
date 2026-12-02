@@ -475,6 +475,17 @@ pub async fn download_and_install_pinned_runtime(
     Ok((extract_res.0, extract_res.1, asset))
 }
 
+#[cfg(windows)]
+fn hide_windows_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_windows_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd
+}
+
 /// Validate every entry in a `.tar.gz` before unpacking (rejecting `..`,
 /// leading `/`, or non-regular/non-dir/non-internal entries), unpack into a
 /// private staging directory, atomically move into `dest_dir`, and locate
@@ -483,7 +494,9 @@ fn extract_verified_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
     let tar_bin = find_system_tar()?;
 
     // 1. Inspect archive table of contents BEFORE extracting a single byte.
-    let list_out = std::process::Command::new(&tar_bin)
+    let mut list_cmd = std::process::Command::new(&tar_bin);
+    hide_windows_console(&mut list_cmd);
+    let list_out = list_cmd
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .arg("-tzf")
@@ -515,7 +528,9 @@ fn extract_verified_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
     let stage = parent.join(format!(".stage-{}", uuid::Uuid::new_v4().simple()));
     ensure_private_dir(&stage)?;
 
-    let extract_status = std::process::Command::new(&tar_bin)
+    let mut extract_cmd = std::process::Command::new(&tar_bin);
+    hide_windows_console(&mut extract_cmd);
+    let extract_status = extract_cmd
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .arg("-xzf")
@@ -762,7 +777,9 @@ fn verify_executable_file(path: &Path) -> Result<()> {
 }
 
 fn verify_llama_server_version(path: &Path) -> Result<()> {
-    let output = std::process::Command::new(path)
+    let mut cmd = std::process::Command::new(path);
+    hide_windows_console(&mut cmd);
+    let output = cmd
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .arg("--version")
@@ -1029,7 +1046,9 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             if !Path::new(smi).is_file() {
                 continue;
             }
-            if let Ok(out) = std::process::Command::new(smi)
+            let mut smi_cmd = std::process::Command::new(smi);
+            hide_windows_console(&mut smi_cmd);
+            if let Ok(out) = smi_cmd
                 .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",
@@ -1078,7 +1097,9 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             if !Path::new(smi).is_file() {
                 continue;
             }
-            if let Ok(out) = std::process::Command::new(smi)
+            let mut smi_cmd = std::process::Command::new(smi);
+            hide_windows_console(&mut smi_cmd);
+            if let Ok(out) = smi_cmd
                 .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",

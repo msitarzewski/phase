@@ -875,6 +875,10 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
         "expected cross-tenant KV-cache isolation flags in argv: {joined}"
     );
     assert!(joined.contains("--host 127.0.0.1"), "{joined}");
+    assert!(
+        joined.contains("--ctx-size 2048 --parallel 1"),
+        "expected single-slot full-context flag in argv: {joined}"
+    );
     assert!(!joined.contains("--rpc"), "{joined}");
     assert!(
         !joined.contains("--cache-type"),

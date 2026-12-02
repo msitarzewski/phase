@@ -500,7 +500,9 @@ pub async fn install_cli_update(
         }
 
         // Smoke test the staged binary before touching the live executable.
-        let status = Command::new(&staged_bin)
+        let mut smoke_cmd = Command::new(&staged_bin);
+        hide_windows_console(&mut smoke_cmd);
+        let status = smoke_cmd
             .arg("--help")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -545,6 +547,17 @@ fn find_tar_binary() -> Result<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn hide_windows_console(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_windows_console(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 fn extract_verified_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
     let tar_bin = find_tar_binary()?;
     let is_zip = archive
@@ -552,7 +565,9 @@ fn extract_verified_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     let list_flag = if is_zip { "-tf" } else { "-tzf" };
-    let list_out = Command::new(&tar_bin)
+    let mut list_cmd = Command::new(&tar_bin);
+    hide_windows_console(&mut list_cmd);
+    let list_out = list_cmd
         .arg(list_flag)
         .arg(archive)
         .output()
@@ -578,7 +593,9 @@ fn extract_verified_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
     }
 
     let extract_flag = if is_zip { "-xf" } else { "-xzf" };
-    let status = Command::new(&tar_bin)
+    let mut extract_cmd = Command::new(&tar_bin);
+    hide_windows_console(&mut extract_cmd);
+    let status = extract_cmd
         .arg(extract_flag)
         .arg(archive)
         .arg("-C")

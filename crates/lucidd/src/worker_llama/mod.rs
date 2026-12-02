@@ -1688,8 +1688,16 @@ impl Worker for LlamaCppWorker {
                 let (handle, producer) = JobHandle::new(job_id);
                 let identity = self.inner.identity.clone();
                 let client = self.inner.client.clone();
+                let first_token = if model.residency.rpc_layer_offload {
+                    self.inner
+                        .config
+                        .first_token_timeout
+                        .max(Duration::from_secs(600))
+                } else {
+                    self.inner.config.first_token_timeout
+                };
                 let timeouts = InferenceTimeouts {
-                    first_token: self.inner.config.first_token_timeout,
+                    first_token,
                     idle: self.inner.config.per_request_idle_timeout,
                 };
 
@@ -1880,6 +1888,8 @@ fn llama_server_command(
     }
 
     let mut cmd = Command::new(binary);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     // SEC-04 (L8): do not leak lucidd's entire environment (which may hold
     // identity-key paths, tokens, etc.) into the subprocess, and don't let
@@ -1908,6 +1918,10 @@ fn llama_server_command(
     cmd.arg("--host").arg("127.0.0.1");
     cmd.arg("--port").arg(port.to_string());
     cmd.arg("--ctx-size").arg(ctx_size.to_string());
+    // Pin a single server slot so `llama-server` grants 100% of `--ctx-size` to
+    // the active request instead of dividing context across auto-sized slots
+    // (e.g. 8192 / 4 = 2048 tokens/slot).
+    cmd.arg("--parallel").arg("1");
     if n_gpu_layers == i32::MAX {
         cmd.arg("--n-gpu-layers").arg("all");
     } else {
