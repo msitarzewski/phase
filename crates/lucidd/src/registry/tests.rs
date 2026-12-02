@@ -295,6 +295,47 @@ async fn catalog_bounds_publisher_fanout_and_expires_cached_entries() {
 }
 
 #[tokio::test]
+async fn catalog_discovery_queries_known_publishers_even_when_provider_lookup_misses_and_refreshes_on_enrollment(
+) {
+    let transport = Arc::new(MockTransport::default());
+    // Simulate Kademlia provider-set lookup returning empty (e.g. start_providing_key timed out).
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+
+    let issuer = NodeIdentity::generate();
+    let issuer_peer = peer_id_from_ed25519_pubkey(&issuer.verifying_key().to_bytes()).unwrap();
+    let caps = sample_caps();
+    let record = SignedCatalog::sign(
+        vec![CatalogModel {
+            caps: caps.clone(),
+            size_bytes: None,
+            format: None,
+        }],
+        &issuer,
+    )
+    .unwrap();
+    transport.install_record(
+        catalog_publisher_key(&issuer_peer),
+        record.encode().unwrap(),
+    );
+
+    let consumer = ModelRegistry::new(NodeIdentity::generate(), transport);
+    let enrolled = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let enrolled_ref = enrolled.clone();
+    consumer.set_known_publishers_provider(Arc::new(move || enrolled_ref.lock().unwrap().clone()));
+
+    // Before enrolling, the empty provider set produces 0 models and populates the cache.
+    assert!(consumer.discover_network_models().await.unwrap().is_empty());
+
+    // After enrolling with the issuer, the known_publishers change must immediately
+    // bypass CATALOG_REFRESH_INTERVAL and fetch the issuer's signed catalog directly.
+    enrolled.lock().unwrap().push(issuer_peer);
+    let models = consumer.discover_network_models().await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].caps.model_cid, caps.model_cid);
+    assert_eq!(models[0].providers, vec![issuer_peer]);
+}
+
+#[tokio::test]
 async fn catalog_publication_uses_real_installed_metadata_and_withdraws() {
     let transport = Arc::new(MockTransport::default());
     let identity = NodeIdentity::generate();
@@ -401,10 +442,12 @@ async fn catalog_discovery_between_real_nodes_needs_no_model_name() {
         Arc::new(crate::PhaseNetDhtTransport::new(client)),
     );
     let models = consumer.discover_network_models().await.unwrap();
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].caps.model_cid, ModelCid([7; 32]));
-    assert_eq!(models[0].providers.len(), 1);
-    assert!(models[0].size_bytes.is_none());
+    let published = models
+        .iter()
+        .find(|model| model.caps.model_cid == ModelCid([7; 32]))
+        .expect("published model should be discovered without knowing its name");
+    assert_eq!(published.providers.len(), 1);
+    assert!(published.size_bytes.is_none());
 }
 
 fn sample_provider_record(

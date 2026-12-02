@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc20</code></strong> (see <a href="#v020-rc20">what's new in <code>v0.2.0-rc20</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc21</code></strong> (see <a href="#v020-rc21">what's new in <code>v0.2.0-rc21</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,21 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc20</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc21</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc21">
+    <h3>LUCID <code>v0.2.0-rc21</code> <span class="pill ok">Latest download · v0.2.0-rc21</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Reliable remote model discovery for client-only and multi-device trusted circles on NATted LAN/WAN networks:</p>
+    <ul class="list">
+      <li><strong>Instant Remote Model Catalog Discovery on NATted Networks:</strong> Added bounded deadlines (<code>4s</code> initial) and post-hit grace windows (<code>500ms</code> on Kademlia <code>GetRecord</code>, <code>1000ms</code> on <code>GetProviders</code>) in <code>phase-net</code> so signed model catalogs returned by reachable peers and relays flush promptly instead of stalling on unreachable k-bucket peers until caller timeout.</li>
+      <li><strong>Direct Enrolled-Issuer Catalog Queries:</strong> Wired <code>ConsumerControl::authorized_issuers()</code> directly into <code>ModelRegistry</code> as prioritized catalog publishers and bypassed the 30-second negative cache immediately upon new enrollment, so client-only machines (zero sharing required) see their invited providers' models right after joining even if Kademlia provider-set sweeps time out.</li>
+      <li><strong>Case-Insensitive Provide Matching:</strong> Matched <code>approved_provide_models</code> case-insensitively in <code>/api/lucid/models</code> so mixed-case model names in <code>node.toml</code> accurately display as provided.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc20">
-    <h3>LUCID <code>v0.2.0-rc20</code> <span class="pill ok">Latest download · v0.2.0-rc20</span></h3>
+    <h3>LUCID <code>v0.2.0-rc20</code> <span class="pill">Earlier beta · v0.2.0-rc20</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Cross-platform Desktop polish, full-context <code>llama-server</code> allocation, and a fail-closed release advisory gate building on <code>v0.2.0-rc19</code>:</p>
     <ul class="list">

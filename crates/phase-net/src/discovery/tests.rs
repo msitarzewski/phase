@@ -300,6 +300,7 @@ fn kad_record_accumulator_bounds_count_bytes_values_and_keys() {
         values: Vec::new(),
         total_bytes: 0,
         truncated: false,
+        deadline: tokio::time::Instant::now() + KAD_GET_RECORD_TIMEOUT,
     };
     for index in 0..=MAX_KAD_RECORD_VALUES_PER_QUERY {
         by_count.insert_bounded((index as u32).to_be_bytes().to_vec());
@@ -313,6 +314,7 @@ fn kad_record_accumulator_bounds_count_bytes_values_and_keys() {
         values: Vec::new(),
         total_bytes: 0,
         truncated: false,
+        deadline: tokio::time::Instant::now() + KAD_GET_RECORD_TIMEOUT,
     };
     for index in 0..=MAX_KAD_RECORD_BYTES_PER_QUERY / MAX_KAD_RECORD_VALUE_BYTES {
         let mut value = vec![0_u8; MAX_KAD_RECORD_VALUE_BYTES];
@@ -328,6 +330,7 @@ fn kad_record_accumulator_bounds_count_bytes_values_and_keys() {
         values: Vec::new(),
         total_bytes: 0,
         truncated: false,
+        deadline: tokio::time::Instant::now() + KAD_GET_RECORD_TIMEOUT,
     };
     oversized.insert_bounded(vec![0; MAX_KAD_RECORD_VALUE_BYTES + 1]);
     assert!(oversized.values.is_empty());

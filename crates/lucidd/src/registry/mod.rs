@@ -1163,6 +1163,7 @@ struct CachedCatalogModel {
 #[derive(Default)]
 struct NetworkCatalogCache {
     refreshed: Option<tokio::time::Instant>,
+    known_publishers: Vec<PeerId>,
     models: Vec<CachedCatalogModel>,
 }
 
@@ -1347,6 +1348,11 @@ pub struct ModelRegistry {
     catalog_publication: Arc<Mutex<()>>,
     catalog_query: Mutex<()>,
     network_catalog: RwLock<NetworkCatalogCache>,
+    /// Optional dynamic source of explicitly trusted/enrolled catalog publisher
+    /// PeerIds (e.g. `ConsumerControl::authorized_issuers`). Merged ahead of
+    /// Kademlia provider-set lookups so joined circle providers remain
+    /// discoverable even when `CATALOG_SERVICE_KEY` provider lookups miss.
+    known_publishers: std::sync::RwLock<Option<KnownPublishersProvider>>,
     /// Short-TTL, bounded cache of cryptographically verified, conflict-free
     /// alias→CID resolutions to avoid repeating WAN DHT lookups on every
     /// `/api/chat` request.
@@ -1358,6 +1364,7 @@ pub struct ModelRegistry {
 }
 
 type CachedModelPeers = (Vec<(PeerId, ModelCapabilities)>, tokio::time::Instant);
+type KnownPublishersProvider = Arc<dyn Fn() -> Vec<PeerId> + Send + Sync>;
 
 impl ModelRegistry {
     async fn refresh_network_catalog(&self) {
@@ -1409,34 +1416,67 @@ impl ModelRegistry {
     /// Discover model catalogs without requiring a model name in advance.
     /// One serialized query per cache period bounds amplification from local
     /// clients polling the Ollama model list. Remote identities stay internal.
+    /// Register a dynamic source of known trusted-circle publisher PeerIds
+    /// (for example `ConsumerControl::authorized_issuers`) to include in every
+    /// network catalog discovery sweep alongside Kademlia provider discovery.
+    pub fn set_known_publishers_provider(
+        &self,
+        provider: Arc<dyn Fn() -> Vec<PeerId> + Send + Sync>,
+    ) {
+        if let Ok(mut slot) = self.known_publishers.write() {
+            *slot = Some(provider);
+        }
+    }
+
+    fn current_known_publishers(&self) -> Vec<PeerId> {
+        let mut peers = self
+            .known_publishers
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|f| f()))
+            .unwrap_or_default();
+        peers.sort_unstable();
+        peers.dedup();
+        peers.truncate(MAX_CATALOG_PUBLISHERS);
+        peers
+    }
+
     pub async fn discover_network_models(&self) -> Result<Vec<NetworkModel>> {
+        let known_publishers = self.current_known_publishers();
         {
             let cache = self.network_catalog.read().await;
-            if cache
-                .refreshed
-                .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_INTERVAL)
+            if cache.known_publishers == known_publishers
+                && cache
+                    .refreshed
+                    .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_INTERVAL)
             {
                 return Ok(merge_catalog_models(&cache.models, unix_ms_now()));
             }
         }
         let _query = self.catalog_query.lock().await;
+        let known_publishers = self.current_known_publishers();
         {
             let cache = self.network_catalog.read().await;
-            if cache
-                .refreshed
-                .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_INTERVAL)
+            if cache.known_publishers == known_publishers
+                && cache
+                    .refreshed
+                    .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_INTERVAL)
             {
                 return Ok(merge_catalog_models(&cache.models, unix_ms_now()));
             }
         }
-        let result = tokio::time::timeout(CATALOG_QUERY_TIMEOUT, self.query_network_catalog())
-            .await
-            .map_err(|_| anyhow!("network model catalog discovery timed out"))
-            .and_then(|result| result);
+        let result = tokio::time::timeout(
+            CATALOG_QUERY_TIMEOUT,
+            self.query_network_catalog(&known_publishers),
+        )
+        .await
+        .map_err(|_| anyhow!("network model catalog discovery timed out"))
+        .and_then(|result| result);
         let mut cache = self.network_catalog.write().await;
         // Failed attempts are also rate limited. Existing still-valid entries
         // remain useful during a transient discovery failure.
         cache.refreshed = Some(tokio::time::Instant::now());
+        cache.known_publishers = known_publishers;
         match result {
             Ok(models) => {
                 cache.models = models;
@@ -1467,27 +1507,48 @@ impl ModelRegistry {
         merge_catalog_models(&self.network_catalog.read().await.models, unix_ms_now())
     }
 
-    async fn query_network_catalog(&self) -> Result<Vec<CachedCatalogModel>> {
-        let mut publishers = self
+    async fn query_network_catalog(
+        &self,
+        known_publishers: &[PeerId],
+    ) -> Result<Vec<CachedCatalogModel>> {
+        let mut publishers = known_publishers.to_vec();
+        match self
             .transport
             .get_provider_peers(CATALOG_SERVICE_KEY.to_vec())
-            .await?;
-        publishers.sort_unstable();
-        publishers.dedup();
+            .await
+        {
+            Ok(mut discovered) => {
+                discovered.sort_unstable();
+                discovered.dedup();
+                for peer in discovered {
+                    if !publishers.contains(&peer) {
+                        publishers.push(peer);
+                    }
+                }
+            }
+            Err(error) if !publishers.is_empty() => {
+                debug!(
+                    %error,
+                    known_count = publishers.len(),
+                    "catalog provider lookup failed; querying known circle publishers directly"
+                );
+            }
+            Err(error) => return Err(error),
+        }
         publishers.truncate(MAX_CATALOG_PUBLISHERS);
         let mut total_bytes = 0usize;
         let mut models = Vec::new();
         let now = unix_ms_now();
-        // Query bounded publisher catalogs concurrently (preserving sorted
-        // PeerId order via `buffered`) so stale or unreachable publishers
-        // never starve live serving nodes within `CATALOG_QUERY_TIMEOUT`.
+        // Query bounded publisher catalogs concurrently (preserving prioritized
+        // order via `buffered`) so stale or unreachable publishers never starve
+        // live serving nodes within `CATALOG_QUERY_TIMEOUT`.
         let transport = self.transport.clone();
         let mut fetches = stream::iter(publishers)
             .map(move |publisher| {
                 let transport = transport.clone();
                 async move {
                     let res = tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(5),
                         transport.get_record(catalog_publisher_key(&publisher)),
                     )
                     .await;
@@ -1567,6 +1628,7 @@ impl ModelRegistry {
             catalog_publication: Arc::new(Mutex::new(())),
             catalog_query: Mutex::new(()),
             network_catalog: RwLock::new(NetworkCatalogCache::default()),
+            known_publishers: std::sync::RwLock::new(None),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
         }
@@ -1644,6 +1706,7 @@ impl ModelRegistry {
             catalog_publication: Arc::new(Mutex::new(())),
             catalog_query: Mutex::new(()),
             network_catalog: RwLock::new(NetworkCatalogCache::default()),
+            known_publishers: std::sync::RwLock::new(None),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
         }
@@ -3679,7 +3742,7 @@ fn encode_hex_32(value: &[u8; 32]) -> String {
 /// representation; here we build the public key directly through the
 /// `ed25519` submodule, which accepts the raw 32 bytes. This matches the
 /// derivation `phase_net::Discovery` uses on the inbound side.
-pub(crate) fn peer_id_from_ed25519_pubkey(pubkey: &[u8; 32]) -> Result<PeerId> {
+pub fn peer_id_from_ed25519_pubkey(pubkey: &[u8; 32]) -> Result<PeerId> {
     use phase_net::libp2p_identity::{ed25519, PublicKey};
     let ed = ed25519::PublicKey::try_from_bytes(pubkey)
         .map_err(|e| anyhow!("decode ed25519 pubkey: {e}"))?;

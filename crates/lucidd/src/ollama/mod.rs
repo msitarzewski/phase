@@ -2016,7 +2016,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             && (node_cfg
                 .approved_provide_models
                 .iter()
-                .any(|a| a == &m.model_id || a == &cid_hex));
+                .any(|a| a.eq_ignore_ascii_case(&m.model_id) || a.eq_ignore_ascii_case(&cid_hex)));
         let peer_count = remote
             .iter()
             .find(|r| r.caps.model_cid == m.model_cid)
@@ -2064,10 +2064,9 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         }
         let cid_hex = caps.model_cid.to_hex();
         let providing = node_cfg.providing_enabled
-            && node_cfg
-                .approved_provide_models
-                .iter()
-                .any(|a| a == &caps.model_id || a == &cid_hex);
+            && node_cfg.approved_provide_models.iter().any(|a| {
+                a.eq_ignore_ascii_case(&caps.model_id) || a.eq_ignore_ascii_case(&cid_hex)
+            });
         let fit = evaluate_model_pool_fit(
             0,
             true,
@@ -2110,7 +2109,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             && node_cfg
                 .approved_provide_models
                 .iter()
-                .any(|a| a == &disc.name);
+                .any(|a| a.eq_ignore_ascii_case(&disc.name));
         // Models reached here were discovered on disk only — they are NOT yet
         // verified/loaded in an active local worker, so never advertise them as
         // immediately ready on `:11435`.

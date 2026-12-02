@@ -1621,6 +1621,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| identity_sidecar_path(&identity_path, ".control-token")),
     )?;
     let _enrollment_server = consumer.spawn_server();
+    // Always include enrolled trusted-circle issuers as direct catalog
+    // publishers so clients discover their circle providers' models even if
+    // WAN Kademlia provider-set discovery misses or times out.
+    let consumer_for_catalog = consumer.clone();
+    registry.set_known_publishers_provider(Arc::new(move || {
+        consumer_for_catalog
+            .authorized_issuers()
+            .into_iter()
+            .filter_map(|key| lucidd::registry::peer_id_from_ed25519_pubkey(&key).ok())
+            .collect()
+    }));
 
     // Llama execution is rooted in verified content, never directly in the
     // operator's mutable source directory. Consume-only nodes also get a

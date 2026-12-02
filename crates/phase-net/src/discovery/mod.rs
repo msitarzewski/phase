@@ -3774,11 +3774,22 @@ type PendingRendezvousDiscoveries =
 /// query walks the kbucket tree — one per peer that responded — and the
 /// driver folds each value into `values` before sending the final reply
 /// when `step.last` is set.
+/// Bounded deadlines for iterative Kademlia reads. On NATted WAN/LAN fleets,
+/// one unreachable k-bucket peer can delay `step.last` for 10–60s even after
+/// reachable peers have already answered; tightening the deadline after the
+/// first hit still collects concurrent peer replies (preserving equivocation
+/// checks) without discarding valid records on caller timeout.
+const KAD_GET_RECORD_TIMEOUT: Duration = Duration::from_secs(4);
+const KAD_GET_RECORD_POST_HIT_GRACE: Duration = Duration::from_millis(500);
+const KAD_GET_PROVIDERS_TIMEOUT: Duration = Duration::from_secs(4);
+const KAD_GET_PROVIDERS_POST_HIT_GRACE: Duration = Duration::from_millis(1000);
+
 struct PendingGetRecord {
     reply: oneshot::Sender<Result<Vec<Vec<u8>>>>,
     values: Vec<Vec<u8>>,
     total_bytes: usize,
     truncated: bool,
+    deadline: tokio::time::Instant,
 }
 
 impl PendingGetRecord {
@@ -3992,6 +4003,21 @@ impl Driver {
                 query.complete(Some(anyhow!("provider operation timed out")));
             }
         }
+        let expired_records = self
+            .pending_get_records
+            .iter()
+            .filter_map(|(id, query)| {
+                (query.deadline <= now || query.reply.is_closed()).then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        for id in expired_records {
+            if let Some(mut query) = self.swarm.behaviour_mut().kademlia.query_mut(&id) {
+                query.finish();
+            }
+            if let Some(query) = self.pending_get_records.remove(&id) {
+                let _ = query.reply.send(Ok(query.values));
+            }
+        }
     }
 
     async fn run(
@@ -4038,7 +4064,8 @@ impl Driver {
         loop {
             tokio::select! {
                 _ = operation_expiry.tick(), if !driver.pending_relay_listens.is_empty()
-                    || !driver.pending_provider_queries.is_empty() => {
+                    || !driver.pending_provider_queries.is_empty()
+                    || !driver.pending_get_records.is_empty() => {
                     driver.expire_operations();
                 }
                 cmd = cmd_rx.recv() => {
@@ -4248,6 +4275,7 @@ impl Driver {
                         values: Vec::new(),
                         total_bytes: 0,
                         truncated: false,
+                        deadline: tokio::time::Instant::now() + KAD_GET_RECORD_TIMEOUT,
                     },
                 );
             }
@@ -4298,7 +4326,7 @@ impl Driver {
                     PendingProviderQuery {
                         reply: ProviderReply::Lookup(reply),
                         peers: Vec::new(),
-                        deadline: tokio::time::Instant::now() + DISCOVERY_OPERATION_TIMEOUT,
+                        deadline: tokio::time::Instant::now() + KAD_GET_PROVIDERS_TIMEOUT,
                     },
                 );
             }
@@ -4814,6 +4842,11 @@ impl Driver {
                             Ok(GetRecordOk::FoundRecord(rec)) => {
                                 let was_truncated = pending.truncated;
                                 pending.insert_bounded(rec.record.value);
+                                if !pending.values.is_empty() {
+                                    let grace =
+                                        tokio::time::Instant::now() + KAD_GET_RECORD_POST_HIT_GRACE;
+                                    pending.deadline = pending.deadline.min(grace);
+                                }
                                 if pending.truncated && !was_truncated {
                                     warn!(
                                         query = ?id,
@@ -4852,6 +4885,11 @@ impl Driver {
                             Ok(GetProvidersOk::FoundProviders { providers, .. }) => {
                                 for peer in providers {
                                     pending.insert(peer);
+                                }
+                                if !pending.peers.is_empty() {
+                                    let grace = tokio::time::Instant::now()
+                                        + KAD_GET_PROVIDERS_POST_HIT_GRACE;
+                                    pending.deadline = pending.deadline.min(grace);
                                 }
                                 complete |= pending.peers.len() == MAX_PROVIDER_PEERS_PER_QUERY;
                             }

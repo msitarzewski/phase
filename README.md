@@ -15,7 +15,7 @@
 
 ## Install in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc20`** (includes Windows tray `CREATE_NO_WINDOW` console-flash fix, crisp rounded menubar popover without OS square shadow border, `--parallel 1` full-context window + 600s sharded prefill budget, fail-closed `cargo audit + cargo deny` gate in `Release Bundles`, `snow 0.10.3` security fix for `RUSTSEC-2026-0626`, `4096` default output tokens, Pool-Aware Models UI, 10-min automatic idle model unload, macOS AC-power sleep guard, `TCP_NODELAY` shard-RPC streaming, and fail-closed `--tor-socks5` `.onion` routing).
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc21`** (fixes remote model catalog discovery on NATted LAN/WAN fleets by bounding Kademlia `GetRecord`/`GetProviders` post-hit deadlines and directly querying enrolled trusted-circle issuers, plus case-insensitive `approved_provide_models` matching, Windows tray `CREATE_NO_WINDOW` fix, crisp rounded menubar popover, `--parallel 1` full-context window + 600s sharded prefill budget, fail-closed `cargo audit + cargo deny` gate in `Release Bundles`, `snow 0.10.3` security fix, and `4096` default output tokens).
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash
