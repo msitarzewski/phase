@@ -26,7 +26,10 @@ use super::{
 };
 
 const HISTORY_DIR_NAME: &str = "chat-history";
+const FOLDERS_FILE_NAME: &str = "folders.json";
 const MAX_THREADS: usize = 500;
+const MAX_FOLDERS: usize = 50;
+const MAX_FOLDER_NAME_CHARS: usize = 48;
 const MAX_THREAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 120;
 
@@ -81,6 +84,10 @@ pub struct StoredChatThread {
     pub id: String,
     pub title: String,
     pub model: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub messages: Vec<StoredChatMessage>,
@@ -91,6 +98,10 @@ pub struct ChatThreadSummary {
     pub id: String,
     pub title: String,
     pub model: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub message_count: usize,
@@ -184,6 +195,172 @@ fn extract_snippet(haystack: &str, terms: &[String]) -> Option<String> {
     Some(format!("{prefix}{slice}{suffix}"))
 }
 
+fn folders_file_path(state_dir: &Path) -> PathBuf {
+    history_dir(state_dir).join(FOLDERS_FILE_NAME)
+}
+
+fn normalize_folder_name(raw: &str) -> Result<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed: String = cleaned.chars().take(MAX_FOLDER_NAME_CHARS).collect();
+    if trimmed.is_empty() {
+        bail!("Folder name cannot be empty.");
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn read_folders_in_dir(state_dir: &Path) -> Vec<String> {
+    let mut folders: Vec<String> = fs::read(folders_file_path(state_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| normalize_folder_name(&f).ok())
+        .collect();
+    // Ensure any folder referenced by existing threads is also surfaced.
+    for thread in read_all_threads(state_dir) {
+        if let Some(folder) = thread.folder.as_deref() {
+            if let Ok(clean) = normalize_folder_name(folder) {
+                if !folders.iter().any(|f| f.eq_ignore_ascii_case(&clean)) {
+                    folders.push(clean);
+                }
+            }
+        }
+    }
+    folders.sort_by_key(|f| f.to_lowercase());
+    folders.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    folders.truncate(MAX_FOLDERS);
+    folders
+}
+
+fn write_folders_in_dir(state_dir: &Path, folders: &[String]) -> Result<()> {
+    let dir = history_dir(state_dir);
+    ensure_private_dir(&dir)?;
+    let encoded = serde_json::to_vec_pretty(folders).context("serialize chat folders")?;
+    write_private_file(&folders_file_path(state_dir), &encoded)
+}
+
+pub(crate) fn create_folder_in_dir(state_dir: &Path, raw_name: &str) -> Result<Vec<String>> {
+    let name = normalize_folder_name(raw_name)?;
+    let mut folders = read_folders_in_dir(state_dir);
+    if !folders.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
+        if folders.len() >= MAX_FOLDERS {
+            bail!("At most {MAX_FOLDERS} chat folders are supported.");
+        }
+        folders.push(name);
+        folders.sort_by_key(|f| f.to_lowercase());
+        write_folders_in_dir(state_dir, &folders)?;
+    }
+    Ok(folders)
+}
+
+pub(crate) fn rename_folder_in_dir(
+    state_dir: &Path,
+    old_raw: &str,
+    new_raw: &str,
+) -> Result<Vec<String>> {
+    let old_name = normalize_folder_name(old_raw)?;
+    let new_name = normalize_folder_name(new_raw)?;
+    let mut folders = read_folders_in_dir(state_dir);
+    folders.retain(|f| !f.eq_ignore_ascii_case(&old_name));
+    if !folders.iter().any(|f| f.eq_ignore_ascii_case(&new_name)) {
+        folders.push(new_name.clone());
+    }
+    folders.sort_by_key(|f| f.to_lowercase());
+    write_folders_in_dir(state_dir, &folders)?;
+
+    // Update all threads that belonged to `old_name`.
+    for mut thread in read_all_threads(state_dir) {
+        if thread
+            .folder
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&old_name))
+        {
+            thread.folder = Some(new_name.clone());
+            let _ = save_thread_preserving_timestamps(state_dir, thread);
+        }
+    }
+    Ok(folders)
+}
+
+pub(crate) fn delete_folder_in_dir(state_dir: &Path, raw_name: &str) -> Result<Vec<String>> {
+    let name = normalize_folder_name(raw_name)?;
+    let mut folders = read_folders_in_dir(state_dir);
+    folders.retain(|f| !f.eq_ignore_ascii_case(&name));
+    write_folders_in_dir(state_dir, &folders)?;
+
+    // Unfile threads cleanly instead of deleting user conversations.
+    for mut thread in read_all_threads(state_dir) {
+        if thread
+            .folder
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(&name))
+        {
+            thread.folder = None;
+            let _ = save_thread_preserving_timestamps(state_dir, thread);
+        }
+    }
+    Ok(folders)
+}
+
+fn save_thread_preserving_timestamps(
+    state_dir: &Path,
+    thread: StoredChatThread,
+) -> Result<StoredChatThread> {
+    let path = thread_file_path(state_dir, &thread.id)?;
+    let dir = history_dir(state_dir);
+    ensure_private_dir(&dir)?;
+    let encoded = serde_json::to_vec_pretty(&thread).context("serialize chat thread")?;
+    if encoded.len() > MAX_THREAD_BYTES {
+        bail!("Chat thread exceeds the 4 MiB local storage limit.");
+    }
+    write_private_file(&path, &encoded)?;
+    Ok(thread)
+}
+
+pub(crate) fn move_thread_in_dir(
+    state_dir: &Path,
+    thread_id: &str,
+    folder: Option<Option<String>>,
+    pinned: Option<bool>,
+) -> Result<ChatThreadSummary> {
+    let path = thread_file_path(state_dir, thread_id)?;
+    let raw = fs::read(&path).context("Chat thread not found.")?;
+    let mut thread: StoredChatThread =
+        serde_json::from_slice(&raw).context("Saved chat thread could not be read.")?;
+    if let Some(next_folder) = folder {
+        thread.folder = match next_folder {
+            Some(name) if !name.trim().is_empty() => {
+                let clean = normalize_folder_name(&name)?;
+                let _ = create_folder_in_dir(state_dir, &clean);
+                Some(clean)
+            }
+            _ => None,
+        };
+    }
+    if let Some(next_pinned) = pinned {
+        thread.pinned = next_pinned;
+    }
+    let saved = save_thread_preserving_timestamps(state_dir, thread)?;
+    Ok(ChatThreadSummary {
+        id: saved.id,
+        title: saved.title,
+        model: saved.model,
+        folder: saved.folder,
+        pinned: saved.pinned,
+        created_at_ms: saved.created_at_ms,
+        updated_at_ms: saved.updated_at_ms,
+        message_count: saved.messages.len(),
+        preview: preview_text(&saved.messages),
+        match_snippet: None,
+    })
+}
+
 fn read_all_threads(state_dir: &Path) -> Vec<StoredChatThread> {
     let dir = history_dir(state_dir);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -193,6 +370,9 @@ fn read_all_threads(state_dir: &Path) -> Vec<StoredChatThread> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(FOLDERS_FILE_NAME) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -208,7 +388,7 @@ fn read_all_threads(state_dir: &Path) -> Vec<StoredChatThread> {
             threads.push(thread);
         }
     }
-    threads.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+    threads.sort_by_key(|a| (!a.pinned, std::cmp::Reverse(a.updated_at_ms)));
     threads
 }
 
@@ -226,6 +406,9 @@ pub(crate) fn save_thread_to_dir(
     }
     thread.updated_at_ms = now;
     thread.title = normalize_title(&thread.title, &thread.messages);
+    if let Some(folder) = thread.folder.as_deref() {
+        thread.folder = normalize_folder_name(folder).ok();
+    }
 
     let encoded = serde_json::to_vec_pretty(&thread).context("serialize chat thread")?;
     if encoded.len() > MAX_THREAD_BYTES {
@@ -266,7 +449,12 @@ pub(crate) fn search_threads_in_dir(
             let match_snippet = if terms.is_empty() {
                 None
             } else {
-                let mut corpus = format!("{} {}", thread.title, thread.model);
+                let mut corpus = format!(
+                    "{} {} {}",
+                    thread.title,
+                    thread.model,
+                    thread.folder.as_deref().unwrap_or("")
+                );
                 for msg in &thread.messages {
                     corpus.push(' ');
                     corpus.push_str(&msg.content);
@@ -285,6 +473,8 @@ pub(crate) fn search_threads_in_dir(
                 id: thread.id,
                 title: thread.title,
                 model: thread.model,
+                folder: thread.folder,
+                pinned: thread.pinned,
                 created_at_ms: thread.created_at_ms,
                 updated_at_ms: thread.updated_at_ms,
                 message_count: thread.messages.len(),
@@ -408,12 +598,84 @@ pub async fn rename_chat_thread(
         id: saved.id,
         title: saved.title,
         model: saved.model,
+        folder: saved.folder,
+        pinned: saved.pinned,
         created_at_ms: saved.created_at_ms,
         updated_at_ms: saved.updated_at_ms,
         message_count: saved.messages.len(),
         preview: preview_text(&saved.messages),
         match_snippet: None,
     })
+}
+
+#[tauri::command]
+pub async fn list_chat_folders(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<Vec<String>, String> {
+    require_main_window(&window)?;
+    if tor_locked() {
+        return Ok(Vec::new());
+    }
+    Ok(read_folders_in_dir(&ctrl.state_dir))
+}
+
+#[tauri::command]
+pub async fn create_chat_folder(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    require_main_window(&window)?;
+    if tor_locked() {
+        return Err("Chat folders are unavailable in Tor / TailsOS mode.".to_string());
+    }
+    create_folder_in_dir(&ctrl.state_dir, &name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rename_chat_folder(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    old_name: String,
+    new_name: String,
+) -> Result<Vec<String>, String> {
+    require_main_window(&window)?;
+    if tor_locked() {
+        return Err("Chat folders are unavailable in Tor / TailsOS mode.".to_string());
+    }
+    rename_folder_in_dir(&ctrl.state_dir, &old_name, &new_name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_chat_folder(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    require_main_window(&window)?;
+    if tor_locked() {
+        return Err("Chat folders are unavailable in Tor / TailsOS mode.".to_string());
+    }
+    delete_folder_in_dir(&ctrl.state_dir, &name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn move_chat_thread(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    thread_id: String,
+    update_folder: bool,
+    folder: Option<String>,
+    pinned: Option<bool>,
+) -> Result<ChatThreadSummary, String> {
+    require_main_window(&window)?;
+    if tor_locked() {
+        return Err("Chat history is unavailable in Tor / TailsOS mode.".to_string());
+    }
+    let folder_change = if update_folder { Some(folder) } else { None };
+    move_thread_in_dir(&ctrl.state_dir, &thread_id, folder_change, pinned)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -452,6 +714,8 @@ mod tests {
             id: id.to_string(),
             title: title.to_string(),
             model: "qwen3.8-27b".to_string(),
+            folder: None,
+            pinned: false,
             created_at_ms: 0,
             updated_at_ms: 0,
             messages: vec![
@@ -508,5 +772,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(thread_file_path(dir.path(), "../policy.toml").is_err());
         assert!(thread_file_path(dir.path(), "not-a-uuid").is_err());
+    }
+
+    #[test]
+    fn manages_folders_moves_and_pins_threads_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let id1 = Uuid::new_v4().to_string();
+        let id2 = Uuid::new_v4().to_string();
+        save_thread_to_dir(dir.path(), sample_thread(&id1, "First", "hello")).unwrap();
+        save_thread_to_dir(dir.path(), sample_thread(&id2, "Second", "world")).unwrap();
+
+        let folders = create_folder_in_dir(dir.path(), "Research").unwrap();
+        assert_eq!(folders, vec!["Research".to_string()]);
+
+        let moved = move_thread_in_dir(
+            dir.path(),
+            &id1,
+            Some(Some("Research".to_string())),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(moved.folder.as_deref(), Some("Research"));
+        assert!(moved.pinned);
+
+        // Pinned thread sorts first.
+        let ordered = search_threads_in_dir(dir.path(), None);
+        assert_eq!(ordered[0].id, id1);
+
+        // Renaming folder updates its threads.
+        let renamed = rename_folder_in_dir(dir.path(), "Research", "Projects").unwrap();
+        assert_eq!(renamed, vec!["Projects".to_string()]);
+        let after_rename = search_threads_in_dir(dir.path(), None);
+        assert_eq!(after_rename[0].folder.as_deref(), Some("Projects"));
+
+        // Deleting folder unfiles threads without losing them.
+        let remaining = delete_folder_in_dir(dir.path(), "Projects").unwrap();
+        assert!(remaining.is_empty());
+        let after_delete = search_threads_in_dir(dir.path(), None);
+        assert_eq!(after_delete.len(), 2);
+        assert!(after_delete[0].folder.is_none());
     }
 }

@@ -146,7 +146,8 @@
   let clusterMemory = $derived(formatBytes(clusterStatus?.local_node?.available_memory_bytes ?? 0, true));
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
-  let showChatModal = $state(false);
+  let activeTab = $state<"chat" | "models">("chat");
+  let userPickedTab = $state(false);
   let chatInitialModel = $state<string | null>(null);
   let chatModels = $derived(
     (overview?.models ?? [])
@@ -167,6 +168,17 @@
       )
       .map((m) => m.name),
   );
+  let showChatWorkspace = $derived(consumerView || activeTab === "chat");
+
+  $effect(() => {
+    if (consumerView) {
+      activeTab = "chat";
+      return;
+    }
+    if (!userPickedTab && overview) {
+      activeTab = chatModels.length > 0 ? "chat" : "models";
+    }
+  });
 
   // Permission-first modal before enabling providing or installing runtime
   let pendingProvideModel = $state<ModelEntry | null>(null);
@@ -278,14 +290,12 @@
     unlistenPopoverAction = await listen<string>("lucid-popover-action", (event) => {
       const action = event.payload;
       if (action === "chat") {
-        if (consumerView) {
-          showSettingsModal = false;
-          showJoinModal = false;
-          showPeersModal = false;
-          showChatModal = false;
-        } else {
-          showChatModal = true;
-        }
+        showSettingsModal = false;
+        showJoinModal = false;
+        showPeersModal = false;
+        showClusterModal = false;
+        userPickedTab = true;
+        activeTab = "chat";
       } else if (action === "pair") {
         showJoinModal = true;
       } else if (action === "onboarding") {
@@ -307,9 +317,6 @@
     if (pendingProvideModel && !busy) {
       event.preventDefault();
       pendingProvideModel = null;
-    } else if (showChatModal) {
-      event.preventDefault();
-      showChatModal = false;
     } else if (showSettingsModal) {
       event.preventDefault();
       showSettingsModal = false;
@@ -1220,6 +1227,35 @@
       {/if}
     </div>
 
+    {#if !consumerView}
+      <div class="workspace-switch" role="tablist" aria-label="Workspace">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "chat"}
+          class:active={activeTab === "chat"}
+          onclick={() => {
+            userPickedTab = true;
+            activeTab = "chat";
+          }}
+        >
+          Chat
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "models"}
+          class:active={activeTab === "models"}
+          onclick={() => {
+            userPickedTab = true;
+            activeTab = "models";
+          }}
+        >
+          Models{#if overview && overview.models.length > 0} ({overview.models.length}){/if}
+        </button>
+      </div>
+    {/if}
+
     <div class="actions">
       {#if consumerView}
         <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
@@ -1233,21 +1269,6 @@
           Join Invite
         </button>
       {:else}
-        {#if chatModels.length > 0}
-          <button
-            class:primary={clientOnlyMode}
-            onclick={() => {
-              chatInitialModel =
-                (selectedModel && chatModels.includes(selectedModel.name)
-                  ? selectedModel.name
-                  : chatModels[0]) ?? null;
-              showChatModal = true;
-            }}
-            disabled={!overview}
-          >
-            Chat
-          </button>
-        {/if}
         <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
           Monitor
         </button>
@@ -1301,68 +1322,88 @@
     <div class="toast">{toast}</div>
   {/if}
 
-  {#if consumerView}
-    <main class="consumer-stage">
-      {#if chatModels.length > 0}
-        <ChatPanel
-          models={chatModels}
-          {visionModels}
-          initialModel={chatInitialModel}
-          onCopy={copyText}
-          bare
-          consumerMode
-          torActive={Boolean(overview?.status.tor_socks5_active)}
-        />
-      {:else}
-        <div class="consumer-empty">
-          <div class="consumer-card">
-            {#if trustedCircleDevices.length === 0}
-              <h1>Join your Trusted Circle</h1>
-              <p class="subtitle">
-                {#if overview?.status.tor_socks5_active}
-                  Paste a one-time invite link from your circle to start chatting over Tor.
-                {:else}
-                  Paste a one-time invite link from one of your other devices to start chatting.
-                {/if}
-              </p>
-              <textarea
-                rows="3"
-                placeholder="lucid://join/…"
-                bind:value={joinInput}
-                disabled={busy}
-                aria-label="Invite link"
-              ></textarea>
-              {#if joinError}
-                <div class="modal-error" role="alert">{joinError}</div>
+  <!-- Unified first-class full-window Chat workspace (identical in both Providing & Client modes; stays mounted when switching to Models so active conversations are never lost) -->
+  <main class="consumer-stage" class:stage-hidden={!showChatWorkspace}>
+    {#if chatModels.length > 0}
+      <ChatPanel
+        models={chatModels}
+        {visionModels}
+        initialModel={chatInitialModel}
+        onCopy={copyText}
+        bare
+        consumerMode={consumerView}
+        torActive={Boolean(overview?.status.tor_socks5_active)}
+      />
+    {:else}
+      <div class="consumer-empty">
+        <div class="consumer-card">
+          {#if !consumerView}
+            <h1>No models ready to chat yet</h1>
+            <p class="subtitle">
+              Add a local model folder, enable a discovered model, or join a Trusted Circle invite to start chatting.
+            </p>
+            <div class="consumer-actions">
+              <button
+                class="primary"
+                onclick={() => {
+                  userPickedTab = true;
+                  activeTab = "models";
+                }}
+              >
+                Browse Models
+              </button>
+              <button onclick={() => (showJoinModal = true)} disabled={busy}>
+                Join Invite
+              </button>
+            </div>
+          {:else if trustedCircleDevices.length === 0}
+            <h1>Join your Trusted Circle</h1>
+            <p class="subtitle">
+              {#if overview?.status.tor_socks5_active}
+                Paste a one-time invite link from your circle to start chatting over Tor.
+              {:else}
+                Paste a one-time invite link from one of your other devices to start chatting.
               {/if}
-              <div class="consumer-actions">
-                <button
-                  class="primary"
-                  onclick={handleJoinInvite}
-                  disabled={busy || !joinInput.trim()}
-                >
-                  {busy ? "Joining…" : "Join Circle"}
-                </button>
-              </div>
-            {:else}
-              <h1>Connected to your Trusted Circle</h1>
-              <p class="subtitle">
-                Looking for available models on your circle…
-              </p>
-              <div class="consumer-actions">
-                <button class="primary" onclick={() => refresh(false)} disabled={busy}>
-                  Refresh Models
-                </button>
-                <button onclick={() => (showJoinModal = true)} disabled={busy}>
-                  Join Another Device
-                </button>
-              </div>
+            </p>
+            <textarea
+              rows="3"
+              placeholder="lucid://join/…"
+              bind:value={joinInput}
+              disabled={busy}
+              aria-label="Invite link"
+            ></textarea>
+            {#if joinError}
+              <div class="modal-error" role="alert">{joinError}</div>
             {/if}
-          </div>
+            <div class="consumer-actions">
+              <button
+                class="primary"
+                onclick={handleJoinInvite}
+                disabled={busy || !joinInput.trim()}
+              >
+                {busy ? "Joining…" : "Join Circle"}
+              </button>
+            </div>
+          {:else}
+            <h1>Connected to your Trusted Circle</h1>
+            <p class="subtitle">
+              Looking for available models on your circle…
+            </p>
+            <div class="consumer-actions">
+              <button class="primary" onclick={() => refresh(false)} disabled={busy}>
+                Refresh Models
+              </button>
+              <button onclick={() => (showJoinModal = true)} disabled={busy}>
+                Join Another Device
+              </button>
+            </div>
+          {/if}
         </div>
-      {/if}
-    </main>
-  {:else}
+      </div>
+    {/if}
+  </main>
+
+  {#if !showChatWorkspace}
   {#if gpuPool || trustedCircleDevices.length > 0}
     {@const poolSegs = gpuPool ? buildPoolSegments(gpuPool) : []}
     {@const pathInfo = gpuPool
@@ -1747,10 +1788,11 @@
                 class="primary"
                 onclick={() => {
                   chatInitialModel = selectedModel?.name ?? null;
-                  showChatModal = true;
+                  userPickedTab = true;
+                  activeTab = "chat";
                 }}
               >
-                Chat
+                Open in Chat
               </button>
               <button onclick={() => selectedModel && handleOpenChat(selectedModel)}>
                 Open WebUI ↗
@@ -2511,26 +2553,6 @@
   </div>
 {/if}
 
-<!-- Built-in chat modal -->
-{#if showChatModal}
-  <div class="backdrop">
-    <div class="modal wide chat-modal" role="dialog" aria-modal="true" aria-labelledby="lucid-chat-title">
-      <ChatPanel
-        models={chatModels}
-        {visionModels}
-        initialModel={chatInitialModel}
-        onCopy={copyText}
-        onClose={() => (showChatModal = false)}
-        bare
-        torActive={Boolean(overview?.status.tor_socks5_active)}
-      />
-      <div class="modal-actions">
-        <button onclick={() => (showChatModal = false)}>Close</button>
-      </div>
-    </div>
-  </div>
-{/if}
-
 <!-- Settings & Safety Modal -->
 {#if showSettingsModal && overview}
   <div class="backdrop">
@@ -3210,20 +3232,6 @@
     display: block;
   }
 
-  .chat-modal {
-    height: min(680px, calc(100vh - 40px));
-    min-height: 0;
-    overflow: hidden;
-    padding: 0;
-  }
-
-  .chat-modal > .modal-actions {
-    margin: 0;
-    padding: 12px 16px;
-    border-top: 1px solid var(--border);
-    background: var(--bg-elevated);
-  }
-
   .cluster-modal,
   .peers-modal,
   .settings-modal {
@@ -3879,6 +3887,38 @@
     background: var(--bg-hover);
   }
 
+  .workspace-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    gap: 2px;
+    border-radius: 9px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+  }
+
+  .workspace-switch button {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 4px 13px;
+    font-size: 12.5px;
+    font-weight: 550;
+    border-radius: 6.5px;
+    box-shadow: none;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .workspace-switch button:hover {
+    color: var(--text);
+  }
+
+  .workspace-switch button.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  }
+
   .consumer-stage {
     flex: 1;
     min-height: 0;
@@ -3886,6 +3926,10 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--bg);
+  }
+
+  .consumer-stage.stage-hidden {
+    display: none;
   }
 
   .consumer-empty {

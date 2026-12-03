@@ -136,6 +136,16 @@
     white-space: pre-wrap;
   }
 
+  .md-prose {
+    font-size: 15px;
+    line-height: 1.72;
+    letter-spacing: -0.005em;
+    color: var(--text);
+    overflow-wrap: anywhere;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+  }
+
   .md-prose :global(*:first-child) {
     margin-top: 0;
   }
@@ -145,28 +155,29 @@
   }
 
   .md-prose :global(p) {
-    margin: 0.55em 0;
+    margin: 0.7em 0;
   }
 
   .md-prose :global(h1),
   .md-prose :global(h2),
   .md-prose :global(h3),
   .md-prose :global(h4) {
-    margin: 0.9em 0 0.4em;
-    line-height: 1.3;
+    margin: 1.15em 0 0.45em;
+    line-height: 1.28;
+    letter-spacing: -0.02em;
     font-weight: 650;
   }
 
   .md-prose :global(h1) {
-    font-size: 1.3em;
+    font-size: 1.4em;
   }
 
   .md-prose :global(h2) {
-    font-size: 1.15em;
+    font-size: 1.22em;
   }
 
   .md-prose :global(h3) {
-    font-size: 1.05em;
+    font-size: 1.08em;
   }
 
   .md-prose :global(ul),

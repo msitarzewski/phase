@@ -15,7 +15,7 @@
 
 ## Install in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc27`** (adds **Multimodal Vision**—automatic `mmproj` projector detection, **Vision** model badges, **drag-and-drop & `Cmd+V`/`Ctrl+V` screenshot paste** with auto-compression for local + Trusted Circle peer analysis, and strict PNG/JPEG/WebP/GIF magic-byte validation—plus **Windows AMD Radeon & Intel Arc Vulkan GPU support** and Windows file-sync hardening contributed by `@scottconverse`; building on `v0.2.0-rc26` searchable chat history & GUI Tools/Skills/MCP Hub and `v0.2.0-rc25` offline Markdown/KaTeX/Mermaid/HTML chat rendering).
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc28`** (unifies the **full-window first-class Chat workspace** across both Providing & Client modes with **Chat Folders**, drag-to-folder & pinning, and refined **editorial typography**; plus **`v0.2.0-rc27` Multimodal Vision**—automatic `mmproj` detection, **Vision** badges, drag-and-drop & `Cmd+V`/`Ctrl+V` screenshot paste—and **Windows AMD Radeon & Intel Arc Vulkan GPU support** contributed by `@scottconverse`).
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash

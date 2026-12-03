@@ -83,6 +83,8 @@ export interface StoredChatThread {
   id: string;
   title: string;
   model: string;
+  folder?: string | null;
+  pinned?: boolean;
   created_at_ms: number;
   updated_at_ms: number;
   messages: StoredChatMessage[];
@@ -92,6 +94,8 @@ export interface ChatThreadSummary {
   id: string;
   title: string;
   model: string;
+  folder?: string | null;
+  pinned?: boolean;
   created_at_ms: number;
   updated_at_ms: number;
   message_count: number;
@@ -258,6 +262,18 @@ export const chatHistoryApi = {
     invoke<ChatThreadSummary>("rename_chat_thread", { threadId, title }),
   deleteThread: (threadId: string) => invoke<void>("delete_chat_thread", { threadId }),
   clearAll: () => invoke<void>("clear_chat_history"),
+  listFolders: () => invoke<string[]>("list_chat_folders"),
+  createFolder: (name: string) => invoke<string[]>("create_chat_folder", { name }),
+  renameFolder: (oldName: string, newName: string) =>
+    invoke<string[]>("rename_chat_folder", { oldName, newName }),
+  deleteFolder: (name: string) => invoke<string[]>("delete_chat_folder", { name }),
+  moveThread: (threadId: string, opts: { folder?: string | null; pinned?: boolean }) =>
+    invoke<ChatThreadSummary>("move_chat_thread", {
+      threadId,
+      updateFolder: "folder" in opts,
+      folder: "folder" in opts ? (opts.folder ?? null) : null,
+      pinned: "pinned" in opts ? opts.pinned : null,
+    }),
 };
 
 export const toolsHubApi = {

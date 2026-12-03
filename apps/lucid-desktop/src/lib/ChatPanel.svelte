@@ -100,21 +100,33 @@
   let destroyed = false;
   let telemetry = $state<TelemetryPayload | null>(null);
 
-  // Opt-in local searchable history state
-  let historyOpen = $state(false);
+  // Opt-in local searchable history & folders state
+  let historyOpen = $state(true);
   let historyConfig = $state<ChatHistoryConfig>({
     enabled: false,
     tor_locked: false,
     thread_count: 0,
   });
   let threads = $state<ChatThreadSummary[]>([]);
+  let folders = $state<string[]>([]);
+  let selectedFolder = $state<string>("__all__");
   let searchQuery = $state("");
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let currentThreadId = $state<string>(newUuid());
   let currentThreadTitle = $state<string>("");
+  let currentThreadFolder = $state<string | null>(null);
+  let currentThreadPinned = $state<boolean>(false);
   let currentThreadCreatedAt = $state<number>(0);
   let renamingThreadId = $state<string | null>(null);
   let renameDraft = $state<string>("");
+  let creatingFolder = $state(false);
+  let newFolderDraft = $state("");
+  let renamingFolder = $state<string | null>(null);
+  let renameFolderDraft = $state("");
+  let draggedThreadId = $state<string | null>(null);
+  let dragOverFolder = $state<string | null>(null);
+  let movingThreadId = $state<string | null>(null);
+  let lastAppliedInitialModel = $state<string | null>(null);
 
   // GUI Tools, Skills & MCP Hub state
   let toolsHub = $state<ToolsHubSnapshot | null>(null);
@@ -389,12 +401,134 @@
       if (destroyed) return;
       historyConfig = cfg;
       if (!cfg.tor_locked) {
-        threads = await chatHistoryApi.listThreads(searchQuery);
+        const [nextThreads, nextFolders] = await Promise.all([
+          chatHistoryApi.listThreads(searchQuery),
+          chatHistoryApi.listFolders(),
+        ]);
+        if (destroyed) return;
+        threads = nextThreads;
+        folders = nextFolders;
+        if (
+          selectedFolder !== "__all__" &&
+          selectedFolder !== "__unfiled__" &&
+          !folders.includes(selectedFolder)
+        ) {
+          selectedFolder = "__all__";
+        }
       } else {
         threads = [];
+        folders = [];
       }
     } catch {
       // History is optional; never block chat.
+    }
+  }
+
+  const filteredThreads = $derived.by(() => {
+    if (selectedFolder === "__all__") return threads;
+    if (selectedFolder === "__unfiled__") {
+      return threads.filter((t) => !t.folder);
+    }
+    return threads.filter((t) => t.folder === selectedFolder);
+  });
+
+  const unfiledCount = $derived(threads.filter((t) => !t.folder).length);
+
+  function folderThreadCount(folderName: string): number {
+    return threads.filter((t) => t.folder === folderName).length;
+  }
+
+  async function submitNewFolder() {
+    const trimmed = newFolderDraft.trim();
+    creatingFolder = false;
+    newFolderDraft = "";
+    if (!trimmed) return;
+    try {
+      folders = await chatHistoryApi.createFolder(trimmed);
+      selectedFolder = trimmed;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function commitRenameFolder(oldName: string) {
+    const trimmed = renameFolderDraft.trim();
+    renamingFolder = null;
+    renameFolderDraft = "";
+    if (!trimmed || trimmed === oldName) return;
+    try {
+      folders = await chatHistoryApi.renameFolder(oldName, trimmed);
+      if (selectedFolder === oldName) selectedFolder = trimmed;
+      if (currentThreadFolder === oldName) currentThreadFolder = trimmed;
+      await refreshHistory();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function removeFolder(name: string) {
+    try {
+      folders = await chatHistoryApi.deleteFolder(name);
+      if (selectedFolder === name) selectedFolder = "__all__";
+      if (currentThreadFolder === name) currentThreadFolder = null;
+      await refreshHistory();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function moveThreadToFolder(threadId: string, folder: string | null) {
+    movingThreadId = null;
+    try {
+      await chatHistoryApi.moveThread(threadId, { folder });
+      if (currentThreadId === threadId) currentThreadFolder = folder;
+      await refreshHistory();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function togglePinThread(thread: ChatThreadSummary) {
+    try {
+      const nextPinned = !Boolean(thread.pinned);
+      await chatHistoryApi.moveThread(thread.id, { pinned: nextPinned });
+      if (currentThreadId === thread.id) currentThreadPinned = nextPinned;
+      await refreshHistory();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function handleThreadDragStart(event: DragEvent, threadId: string) {
+    draggedThreadId = threadId;
+    if (event.dataTransfer) {
+      event.dataTransfer.setData("application/x-lucid-thread", threadId);
+      event.dataTransfer.effectAllowed = "move";
+    }
+  }
+
+  function handleThreadDragEnd() {
+    draggedThreadId = null;
+    dragOverFolder = null;
+  }
+
+  function handleFolderDragOver(event: DragEvent, targetKey: string) {
+    if (!draggedThreadId && !event.dataTransfer?.types?.includes("application/x-lucid-thread")) {
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    dragOverFolder = targetKey;
+  }
+
+  function handleFolderDrop(event: DragEvent, targetFolder: string | null) {
+    event.preventDefault();
+    const id =
+      draggedThreadId || event.dataTransfer?.getData("application/x-lucid-thread") || null;
+    draggedThreadId = null;
+    dragOverFolder = null;
+    if (id) {
+      void moveThreadToFolder(id, targetFolder);
     }
   }
 
@@ -452,7 +586,16 @@
     if (!initializedModel) {
       selectedModel =
         initialModel && models.includes(initialModel) ? initialModel : (models[0] ?? "");
+      lastAppliedInitialModel = initialModel ?? null;
       initializedModel = true;
+    } else if (
+      initialModel &&
+      initialModel !== lastAppliedInitialModel &&
+      models.includes(initialModel) &&
+      !busy
+    ) {
+      selectedModel = initialModel;
+      lastAppliedInitialModel = initialModel;
     } else if (selectedModel && !models.includes(selectedModel)) {
       selectedModel = models[0] ?? "";
     } else if (!selectedModel && models.length > 0) {
@@ -533,12 +676,16 @@
         id: currentThreadId,
         title: currentThreadTitle,
         model: selectedModel || "unknown",
+        folder: currentThreadFolder,
+        pinned: currentThreadPinned,
         created_at_ms: currentThreadCreatedAt,
         updated_at_ms: Date.now(),
         messages: storedMessages,
       });
       if (!destroyed) {
         currentThreadTitle = saved.title;
+        currentThreadFolder = saved.folder ?? null;
+        currentThreadPinned = Boolean(saved.pinned);
         currentThreadCreatedAt = saved.created_at_ms;
         await refreshHistory();
       }
@@ -553,6 +700,8 @@
       const loaded = await chatHistoryApi.loadThread(threadId);
       currentThreadId = loaded.id;
       currentThreadTitle = loaded.title;
+      currentThreadFolder = loaded.folder ?? null;
+      currentThreadPinned = Boolean(loaded.pinned);
       currentThreadCreatedAt = loaded.created_at_ms;
       if (loaded.model && models.includes(loaded.model)) {
         selectedModel = loaded.model;
@@ -615,6 +764,8 @@
     try {
       await chatHistoryApi.clearAll();
       threads = [];
+      folders = [];
+      selectedFolder = "__all__";
       await refreshHistory();
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
@@ -628,6 +779,9 @@
     error = null;
     currentThreadId = newUuid();
     currentThreadTitle = "";
+    currentThreadFolder =
+      selectedFolder !== "__all__" && selectedFolder !== "__unfiled__" ? selectedFolder : null;
+    currentThreadPinned = false;
     currentThreadCreatedAt = 0;
     sessionApprovedTools = new Set();
   }
@@ -927,11 +1081,23 @@
 
 <section class="chat-shell" class:bare={bare}>
   {#if historyOpen}
-    <aside class="history-sidebar" aria-label="Local chat history">
+    <aside class="history-sidebar" aria-label="Chats and folders">
       <div class="history-top">
         <div class="history-title-row">
-          <strong>History</strong>
-          <button class="ghost small" onclick={startNewChat} disabled={busy}>+ New</button>
+          <strong class="sidebar-heading">Chats</strong>
+          <div class="history-top-actions">
+            <button
+              class="primary small new-chat-btn"
+              onclick={startNewChat}
+              disabled={busy}
+              title="Start a new conversation"
+            >
+              <svg class="btn-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M10 4v12M4 10h12" />
+              </svg>
+              New Chat
+            </button>
+          </div>
         </div>
 
         {#if effectiveTorLocked}
@@ -939,27 +1105,168 @@
             Tor / TailsOS mode: chats stay strictly in RAM and are never written to disk.
           </div>
         {:else}
-          <label class="save-toggle">
-            <input
-              type="checkbox"
-              checked={historyConfig.enabled}
-              onchange={(e) => toggleSaveHistory(e.currentTarget.checked)}
-            />
-            <span>Save chats locally</span>
-          </label>
           <input
             type="search"
             class="history-search"
-            placeholder="Search saved chats…"
+            placeholder="Search chats & folders…"
             value={searchQuery}
             oninput={(e) => handleSearchInput(e.currentTarget.value)}
           />
         {/if}
       </div>
 
+      {#if !effectiveTorLocked}
+        <div class="folders-section" aria-label="Chat folders">
+          <div class="folders-head">
+            <span class="folders-label">Folders</span>
+            <button
+              type="button"
+              class="folder-add-btn"
+              onclick={() => {
+                creatingFolder = !creatingFolder;
+                newFolderDraft = "";
+              }}
+              title="Create a chat folder"
+            >
+              + Folder
+            </button>
+          </div>
+
+          {#if creatingFolder}
+            <div class="folder-create-row">
+              <input
+                class="folder-input"
+                placeholder="Folder name…"
+                bind:value={newFolderDraft}
+                maxlength="48"
+                onkeydown={(e) => {
+                  if (e.key === "Enter") void submitNewFolder();
+                  if (e.key === "Escape") {
+                    creatingFolder = false;
+                    newFolderDraft = "";
+                  }
+                }}
+              />
+              <button type="button" class="primary small" onclick={() => void submitNewFolder()}>
+                Add
+              </button>
+            </div>
+          {/if}
+
+          <div class="folder-list">
+            <button
+              type="button"
+              class="folder-row"
+              class:active={selectedFolder === "__all__"}
+              onclick={() => (selectedFolder = "__all__")}
+            >
+              <svg class="folder-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z" />
+              </svg>
+              <span class="truncate">All Chats</span>
+              <span class="folder-count">{threads.length}</span>
+            </button>
+
+            {#if folders.length > 0}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="folder-row-wrap"
+                class:drop-target={dragOverFolder === "__unfiled__"}
+                ondragover={(e) => handleFolderDragOver(e, "__unfiled__")}
+                ondragleave={() => {
+                  if (dragOverFolder === "__unfiled__") dragOverFolder = null;
+                }}
+                ondrop={(e) => handleFolderDrop(e, null)}
+              >
+                <button
+                  type="button"
+                  class="folder-row"
+                  class:active={selectedFolder === "__unfiled__"}
+                  onclick={() => (selectedFolder = "__unfiled__")}
+                >
+                  <svg class="folder-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z" />
+                  </svg>
+                  <span class="truncate">Unfiled</span>
+                  <span class="folder-count">{unfiledCount}</span>
+                </button>
+              </div>
+            {/if}
+
+            {#each folders as folder (folder)}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="folder-row-wrap"
+                class:drop-target={dragOverFolder === folder}
+                ondragover={(e) => handleFolderDragOver(e, folder)}
+                ondragleave={() => {
+                  if (dragOverFolder === folder) dragOverFolder = null;
+                }}
+                ondrop={(e) => handleFolderDrop(e, folder)}
+              >
+                {#if renamingFolder === folder}
+                  <input
+                    class="rename-input"
+                    bind:value={renameFolderDraft}
+                    maxlength="48"
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") void commitRenameFolder(folder);
+                      if (e.key === "Escape") renamingFolder = null;
+                    }}
+                    onblur={() => void commitRenameFolder(folder)}
+                  />
+                {:else}
+                  <button
+                    type="button"
+                    class="folder-row"
+                    class:active={selectedFolder === folder}
+                    onclick={() => (selectedFolder = folder)}
+                  >
+                    <svg class="folder-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z" />
+                    </svg>
+                    <span class="truncate">{folder}</span>
+                    <span class="folder-count">{folderThreadCount(folder)}</span>
+                  </button>
+                  <div class="folder-actions">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      title="Rename folder"
+                      onclick={() => {
+                        renamingFolder = folder;
+                        renameFolderDraft = folder;
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn danger"
+                      title="Delete folder (keeps chats)"
+                      onclick={() => void removeFolder(folder)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
       <div class="history-list">
-        {#each threads as thread (thread.id)}
-          <div class="thread-item" class:active={thread.id === currentThreadId}>
+        {#each filteredThreads as thread (thread.id)}
+          <div
+            class="thread-item"
+            class:active={thread.id === currentThreadId}
+            class:dragging-thread={draggedThreadId === thread.id}
+            draggable={!effectiveTorLocked && renamingThreadId !== thread.id}
+            ondragstart={(e) => handleThreadDragStart(e, thread.id)}
+            ondragend={handleThreadDragEnd}
+            role="listitem"
+          >
             {#if renamingThreadId === thread.id}
               <input
                 class="rename-input"
@@ -972,11 +1279,21 @@
               />
             {:else}
               <button class="thread-main" onclick={() => openThread(thread.id)} disabled={busy}>
-                <span class="thread-title truncate">{thread.title}</span>
+                <span class="thread-title-line">
+                  {#if thread.pinned}
+                    <span class="pin-dot" title="Pinned"></span>
+                  {/if}
+                  <span class="thread-title truncate">{thread.title}</span>
+                </span>
                 <span class="thread-meta">
                   <span>{formatRelativeTime(thread.updated_at_ms)}</span>
-                  <span>·</span>
-                  <span>{thread.message_count} msgs</span>
+                  {#if thread.folder && selectedFolder === "__all__"}
+                    <span>·</span>
+                    <span class="thread-folder-tag truncate">{thread.folder}</span>
+                  {:else}
+                    <span>·</span>
+                    <span>{thread.message_count} msgs</span>
+                  {/if}
                 </span>
                 {#if thread.match_snippet}
                   <span class="thread-snippet">{thread.match_snippet}</span>
@@ -986,6 +1303,27 @@
               </button>
               <div class="thread-actions">
                 <button
+                  type="button"
+                  class="icon-btn"
+                  class:pinned={thread.pinned}
+                  title={thread.pinned ? "Unpin chat" : "Pin chat"}
+                  onclick={() => void togglePinThread(thread)}
+                >
+                  {thread.pinned ? "Unpin" : "Pin"}
+                </button>
+                {#if folders.length > 0}
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    title="Move to folder"
+                    onclick={() =>
+                      (movingThreadId = movingThreadId === thread.id ? null : thread.id)}
+                  >
+                    Move
+                  </button>
+                {/if}
+                <button
+                  type="button"
                   class="icon-btn"
                   title="Rename chat"
                   onclick={() => {
@@ -996,6 +1334,7 @@
                   Edit
                 </button>
                 <button
+                  type="button"
                   class="icon-btn danger"
                   title="Delete chat"
                   onclick={() => removeThread(thread.id)}
@@ -1003,6 +1342,21 @@
                   ×
                 </button>
               </div>
+              {#if movingThreadId === thread.id}
+                <div class="move-picker">
+                  <select
+                    aria-label="Select folder"
+                    value={thread.folder ?? ""}
+                    onchange={(e) =>
+                      void moveThreadToFolder(thread.id, e.currentTarget.value || null)}
+                  >
+                    <option value="">Unfiled</option>
+                    {#each folders as f (f)}
+                      <option value={f}>{f}</option>
+                    {/each}
+                  </select>
+                </div>
+              {/if}
             {/if}
           </div>
         {:else}
@@ -1011,20 +1365,32 @@
               RAM-only session active.
             {:else if searchQuery.trim()}
               No saved chats match "{searchQuery.trim()}".
+            {:else if selectedFolder !== "__all__" && selectedFolder !== "__unfiled__"}
+              No chats in <strong>{selectedFolder}</strong> yet. Drag any chat here or start a new one.
             {:else if historyConfig.enabled}
-              Saved chats will appear here automatically.
+              Your saved conversations will appear here automatically.
             {:else}
-              Turn on <strong>Save chats locally</strong> above to keep searchable history on this device.
+              Turn on <strong>Save chats locally</strong> below to keep searchable history &amp; folders on this device.
             {/if}
           </div>
         {/each}
       </div>
 
-      {#if !effectiveTorLocked && threads.length > 0}
+      {#if !effectiveTorLocked}
         <div class="history-footer">
-          <button class="ghost small danger-text" onclick={wipeAllHistory} disabled={busy}>
-            Clear All Saved Chats
-          </button>
+          <label class="save-toggle">
+            <input
+              type="checkbox"
+              checked={historyConfig.enabled}
+              onchange={(e) => toggleSaveHistory(e.currentTarget.checked)}
+            />
+            <span>Save chats locally</span>
+          </label>
+          {#if threads.length > 0}
+            <button class="ghost small danger-text" onclick={wipeAllHistory} disabled={busy}>
+              Clear All
+            </button>
+          {/if}
         </div>
       {/if}
     </aside>
@@ -1063,54 +1429,27 @@
         </div>
       </div>
     {/if}
-    {#if !consumerMode}
-      <header class="chat-header">
-        <div>
-          <h2 id="lucid-chat-title">Chat</h2>
-          <p class="subtitle">
-            {#if effectiveTorLocked}
-              Tor mode: RAM-only session, never saved to disk.
-            {:else if historyConfig.enabled}
-              Saving searchable chat history locally on this device only.
-            {:else}
-              Ephemeral session (in-memory only). Open History to opt into local saving.
-            {/if}
-          </p>
-        </div>
-        <div class="chat-header-actions">
-          <button class="ghost" onclick={copyTranscript} disabled={busy || messages.length === 0}>
-            Copy Transcript
-          </button>
-          <button class="ghost" onclick={startNewChat} disabled={busy || messages.length === 0}>
-            New Chat
-          </button>
-          {#if onClose}
-            <button class="ghost chat-close-btn" onclick={onClose} aria-label="Close">
-              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M5 5l10 10M15 5 5 15" />
-              </svg>
-            </button>
-          {/if}
-        </div>
-      </header>
-    {/if}
 
     <div class="chat-controls">
       <button
-        class="ghost small"
+        type="button"
+        class="ghost small sidebar-toggle-btn"
         class:active-pill={historyOpen}
         onclick={() => {
           historyOpen = !historyOpen;
           if (historyOpen) void refreshHistory();
         }}
-        title="Searchable local chat history"
+        title={historyOpen ? "Hide chats sidebar" : "Show chats & folders sidebar"}
+        aria-label={historyOpen ? "Hide sidebar" : "Show sidebar"}
       >
-        History{#if !effectiveTorLocked && historyConfig.thread_count > 0} ({historyConfig.thread_count}){/if}
+        <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M9 4v16" />
+        </svg>
       </button>
 
-      <label>
-        <span>Model</span>
-        <select bind:value={selectedModel} disabled={busy || models.length === 0}>
+      <label class="model-picker">
+        <select bind:value={selectedModel} disabled={busy || models.length === 0} aria-label="Model">
           {#if models.length === 0}
             <option value="">No models available</option>
           {:else}
@@ -1128,7 +1467,7 @@
             <circle cx="8.5" cy="8.5" r="1.5" />
             <path d="m21 15-5-5L5 21" />
           </svg>
-          Vision · Images
+          Vision
         </span>
       {/if}
 
@@ -1149,15 +1488,6 @@
           <input type="checkbox" bind:checked={localOnly} disabled={busy} />
           <span>Local Only</span>
         </label>
-      {:else}
-        <div class="chat-header-actions" style="margin-left: auto;">
-          <button class="ghost small" onclick={copyTranscript} disabled={busy || messages.length === 0}>
-            Copy
-          </button>
-          <button class="ghost small" onclick={startNewChat} disabled={busy || messages.length === 0}>
-            New Chat
-          </button>
-        </div>
       {/if}
 
       {#if activeShardBanner}
@@ -1168,6 +1498,29 @@
           {activeShardBanner}
         </span>
       {/if}
+
+      <div class="chat-header-actions toolbar-right">
+        {#if currentThreadFolder}
+          <span class="folder-pill" title={`Filed in folder "${currentThreadFolder}"`}>
+            {currentThreadFolder}
+          </span>
+        {/if}
+        <button class="ghost small" onclick={copyTranscript} disabled={busy || messages.length === 0}>
+          Copy
+        </button>
+        {#if !historyOpen}
+          <button class="ghost small" onclick={startNewChat} disabled={busy || messages.length === 0}>
+            New Chat
+          </button>
+        {/if}
+        {#if onClose}
+          <button class="ghost chat-close-btn" onclick={onClose} aria-label="Close">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 5l10 10M15 5 5 15" />
+            </svg>
+          </button>
+        {/if}
+      </div>
     </div>
 
     {#if enabledSkills.length > 0}
@@ -1184,33 +1537,71 @@
     {/if}
 
     <div class="messages" bind:this={messageList} onscroll={trackScroll}>
+      <div class="messages-inner">
       {#if messages.length === 0}
         <div class="empty-state">
-          {#if consumerMode}
-            <strong>Ready to chat</strong>
-            <span>
-              {#if effectiveTorLocked}
-                Pick a model above and start chatting. Messages route over Tor and stay in memory only.
-              {:else}
-                Pick a model above and start chatting with your Trusted Circle.
-              {/if}
-            </span>
-          {:else if localOnly}
-            <strong>Local-only chat</strong>
-            {#if models.length === 0}
-              <span>Add a local model in Models to start a chat.</span>
+          <h2 class="welcome-title">
+            {#if effectiveTorLocked}
+              Private Tor Session
+            {:else if localOnly}
+              Local-Only Session
             {:else}
-              <span>Choose a model on this device to keep your prompts here.</span>
+              What would you like to work on?
             {/if}
-          {:else}
-            <strong>Start a chat</strong>
-            <span>
-              {#if historyConfig.enabled && !effectiveTorLocked}
-                Conversations are saved locally and searchable in History. Check "Local Only" to keep prompts on this device.
+          </h2>
+          <p class="welcome-sub">
+            {#if selectedSupportsVision}
+              Using <strong>{selectedModel}</strong> (Vision). Drop or paste a screenshot, or start typing below.
+            {:else if selectedModel}
+              Using <strong>{selectedModel}</strong>.
+              {#if effectiveTorLocked}
+                Routed over Tor and kept strictly in RAM.
+              {:else if historyConfig.enabled}
+                Conversations save privately to this device and can be organized in folders.
               {:else}
-                History stays in memory unless you enable Save in History. Check "Local Only" to keep prompts on this device.
+                Ephemeral session — enable Save chats locally in the sidebar to keep searchable history &amp; folders.
               {/if}
-            </span>
+            {:else}
+              Select a model above to start chatting.
+            {/if}
+          </p>
+          {#if selectedModel}
+            <div class="starter-prompts">
+              <button
+                type="button"
+                class="starter-chip"
+                onclick={() => (draft = "/diagram ")}
+              >
+                <strong>/diagram</strong>
+                <span>Architecture or Mermaid flowchart</span>
+              </button>
+              <button
+                type="button"
+                class="starter-chip"
+                onclick={() => (draft = "/research ")}
+              >
+                <strong>/research</strong>
+                <span>Deep structured analysis</span>
+              </button>
+              <button
+                type="button"
+                class="starter-chip"
+                onclick={() => (draft = "/concise ")}
+              >
+                <strong>/concise</strong>
+                <span>Direct answer, zero fluff</span>
+              </button>
+              {#if selectedSupportsVision}
+                <button
+                  type="button"
+                  class="starter-chip vision-chip"
+                  onclick={() => imageInputEl?.click()}
+                >
+                  <strong>Analyze Image</strong>
+                  <span>Drop, paste, or pick a screenshot</span>
+                </button>
+              {/if}
+            </div>
           {/if}
         </div>
       {:else}
@@ -1333,8 +1724,10 @@
           </div>
         </div>
       {/if}
+      </div>
     </div>
 
+    <div class="composer-shell">
     {#if pendingImages.length > 0 && !selectedSupportsVision}
       <div class="vision-switch-banner" role="status">
         <span>
@@ -1442,6 +1835,7 @@
         </button>
       {/if}
     </div>
+    </div>
   </div>
 </section>
 
@@ -1496,7 +1890,7 @@
   }
 
   .history-sidebar {
-    width: 260px;
+    width: 274px;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -1506,10 +1900,10 @@
   }
 
   .history-top {
-    padding: 12px;
+    padding: 12px 12px 10px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
     border-bottom: 1px solid var(--border);
   }
 
@@ -1517,13 +1911,168 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sidebar-heading {
+    font-size: 13px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .history-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .new-chat-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .btn-ico {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+  }
+
+  .folders-section {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .folders-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+
+  .folders-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  .folder-add-btn {
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .folder-add-btn:hover {
+    background: var(--bg-hover);
+  }
+
+  .folder-create-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .folder-input {
+    flex: 1;
+    min-width: 0;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .folder-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .folder-row-wrap {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .folder-row-wrap.drop-target {
+    background: rgba(0, 113, 227, 0.14);
+    border-color: var(--accent);
+  }
+
+  .folder-row {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .folder-row:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .folder-row.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+
+  .folder-ico {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    opacity: 0.78;
+  }
+
+  .folder-count {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .folder-actions {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    opacity: 0;
+    padding-right: 3px;
+    transition: opacity 0.12s ease;
+  }
+
+  .folder-row-wrap:hover .folder-actions {
+    opacity: 1;
   }
 
   .save-toggle {
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-secondary);
     cursor: pointer;
   }
@@ -1534,8 +2083,9 @@
 
   .history-search {
     width: 100%;
-    padding: 6px 9px;
+    padding: 6px 10px;
     font-size: 12.5px;
+    border-radius: 8px;
   }
 
   .history-tor-note {
@@ -1553,17 +2103,23 @@
     padding: 8px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 3px;
   }
 
   .thread-item {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: 4px;
-    padding: 7px 8px;
+    padding: 8px 9px;
     border-radius: 9px;
     border: 1px solid transparent;
     background: transparent;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .thread-item.dragging-thread {
+    opacity: 0.55;
   }
 
   .thread-item:hover {
@@ -1573,6 +2129,7 @@
   .thread-item.active {
     background: var(--bg-elevated);
     border-color: var(--border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
   }
 
   .thread-main {
@@ -1589,22 +2146,46 @@
     cursor: pointer;
   }
 
+  .thread-title-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .pin-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
   .thread-title {
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 560;
+    letter-spacing: -0.008em;
     color: var(--text);
   }
 
   .thread-meta {
     display: flex;
+    align-items: center;
     gap: 4px;
     font-size: 11px;
     color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .thread-folder-tag {
+    color: var(--accent);
+    font-weight: 550;
   }
 
   .thread-preview,
   .thread-snippet {
     font-size: 11.5px;
+    line-height: 1.4;
     color: var(--text-secondary);
   }
 
@@ -1616,10 +2197,12 @@
   .thread-actions {
     display: flex;
     gap: 2px;
-    opacity: 0.7;
+    opacity: 0;
+    transition: opacity 0.12s ease;
   }
 
-  .thread-item:hover .thread-actions {
+  .thread-item:hover .thread-actions,
+  .thread-item.active .thread-actions {
     opacity: 1;
   }
 
@@ -1627,10 +2210,28 @@
     border: 0;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 10.5px;
     padding: 2px 4px;
     border-radius: 5px;
     cursor: pointer;
+  }
+
+  .icon-btn.pinned {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .move-picker {
+    width: 100%;
+    padding-top: 5px;
+  }
+
+  .move-picker select {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    font-size: 11.5px;
+    padding: 3px 6px;
   }
 
   .icon-btn:hover {
@@ -1650,18 +2251,20 @@
   }
 
   .history-empty {
-    padding: 18px 10px;
+    padding: 20px 12px;
     font-size: 12px;
     color: var(--text-secondary);
     text-align: center;
-    line-height: 1.45;
+    line-height: 1.5;
   }
 
   .history-footer {
-    padding: 8px 12px;
+    padding: 10px 12px;
     border-top: 1px solid var(--border);
     display: flex;
-    justify-content: center;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
 
   .chat-panel {
@@ -1671,48 +2274,57 @@
     flex: 1;
     flex-direction: column;
     overflow: hidden;
-  }
-
-  .chat-header,
-  .chat-controls,
-  .composer {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px 16px;
-  }
-
-  .chat-header {
-    justify-content: space-between;
-    border-bottom: 1px solid var(--border);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: 19px;
-  }
-
-  .subtitle {
-    margin: 4px 0 0;
-    font-size: 12.5px;
-    color: var(--text-secondary);
+    background: var(--bg);
   }
 
   .chat-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 18px;
     flex-wrap: wrap;
     border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+  }
+
+  .sidebar-toggle-btn {
+    padding: 5px 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .model-picker {
+    display: flex;
+    align-items: center;
+  }
+
+  .toolbar-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .folder-pill {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
     background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
   }
 
   .chat-controls label {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
+    gap: 7px;
+    font-size: 12.5px;
   }
 
   .active-pill {
-    background: var(--bg-elevated);
+    background: var(--bg-subtle);
     border-color: var(--accent);
     color: var(--text);
   }
@@ -1722,7 +2334,7 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
-    padding: 6px 16px;
+    padding: 6px 18px;
     border-bottom: 1px solid var(--border);
     background: var(--bg-subtle);
     font-size: 11.5px;
@@ -1742,11 +2354,13 @@
 
   select {
     min-width: 200px;
-    max-width: min(380px, 55vw);
+    max-width: min(360px, 46vw);
+    font-size: 13px;
+    font-weight: 550;
   }
 
   .toggle {
-    margin-left: auto;
+    color: var(--text-secondary);
   }
 
   .toggle input {
@@ -1754,7 +2368,7 @@
   }
 
   .error-banner {
-    padding: 10px 16px;
+    padding: 10px 18px;
     color: var(--red);
     background: rgba(220, 38, 38, 0.12);
     border-bottom: 1px solid rgba(220, 38, 38, 0.25);
@@ -1762,45 +2376,122 @@
   }
 
   .messages {
-    display: flex;
     flex: 1;
     min-height: 0;
-    flex-direction: column;
-    gap: 12px;
     overflow-y: auto;
-    padding: 18px;
+    padding: 28px clamp(16px, 4vw, 40px) 24px;
+  }
+
+  .messages-inner {
+    max-width: 780px;
+    width: 100%;
+    min-height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
   }
 
   .empty-state {
     display: flex;
     flex: 1;
-    min-height: 180px;
+    min-height: 260px;
     align-items: center;
     justify-content: center;
     flex-direction: column;
-    gap: 4px;
+    gap: 10px;
     color: var(--text-secondary);
     text-align: center;
-    padding: 0 18px;
+    padding: 12px 16px 36px;
   }
 
-  .empty-state strong {
+  .welcome-title {
+    margin: 0;
+    font-size: 26px;
+    font-weight: 650;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
     color: var(--text);
   }
 
-  .message {
-    max-width: 92%;
-    align-self: flex-start;
-    padding: 11px 13px;
+  .welcome-sub {
+    margin: 0;
+    max-width: 520px;
+    font-size: 14.5px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+  }
+
+  .welcome-sub strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .starter-prompts {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 12px;
+    max-width: 660px;
+  }
+
+  .starter-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 10px 14px;
+    border-radius: 12px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--bg-subtle);
+    background: var(--bg-elevated);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s ease, transform 0.14s ease, background 0.14s ease;
+  }
+
+  .starter-chip:hover {
+    border-color: var(--accent);
+    background: var(--bg-hover);
+    transform: translateY(-1px);
+  }
+
+  .starter-chip strong {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .starter-chip span {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .starter-chip.vision-chip {
+    border-color: rgba(139, 92, 246, 0.35);
+  }
+
+  .starter-chip.vision-chip strong {
+    color: #8b5cf6;
+  }
+
+  .message {
+    width: 100%;
+    padding: 4px 2px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
   }
 
   .message.user {
-    max-width: 82%;
+    width: fit-content;
+    max-width: min(82%, 620px);
     align-self: flex-end;
+    padding: 12px 16px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
     background: var(--bg-elevated);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   }
 
   .message-header {
@@ -1808,24 +2499,34 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-bottom: 5px;
+    margin-bottom: 6px;
+  }
+
+  .message .copy {
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .message:hover .copy {
+    opacity: 1;
   }
 
   .copy,
   .small {
-    padding: 4px 8px;
+    padding: 4px 9px;
     font-size: 11.5px;
   }
 
   .reply-status {
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: 12.5px;
+    margin-top: 4px;
   }
 
   .message-role {
     font-size: 11px;
     font-weight: 700;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.055em;
     text-transform: uppercase;
     color: var(--text-secondary);
   }
@@ -1833,8 +2534,10 @@
   .message-content {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    font-size: 14px;
-    line-height: 1.5;
+    font-size: 15px;
+    line-height: 1.65;
+    letter-spacing: -0.005em;
+    -webkit-font-smoothing: antialiased;
   }
 
   .tool-activity-list {
@@ -2226,15 +2929,59 @@
     background: rgba(217, 119, 6, 0.16);
   }
 
+  .composer-shell {
+    width: 100%;
+    max-width: 816px;
+    margin: 0 auto;
+    padding: 0 clamp(12px, 3vw, 24px) 16px;
+  }
+
   .composer {
+    display: flex;
     align-items: flex-end;
-    border-top: 1px solid var(--border);
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--bg-elevated);
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.1);
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  .composer:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 6px 24px rgba(0, 113, 227, 0.14);
+  }
+
+  .composer-shell .vision-switch-banner {
+    border: 1px solid rgba(124, 58, 237, 0.3);
+    border-radius: 12px;
+    margin-bottom: 8px;
+  }
+
+  .composer-shell .pending-images {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-bottom: 8px;
+    padding: 8px 10px;
   }
 
   textarea {
     flex: 1;
-    min-height: 70px;
+    min-height: 54px;
+    max-height: 220px;
     resize: vertical;
+    border: none;
+    background: transparent;
+    padding: 4px 2px;
+    font-size: 14.5px;
+    line-height: 1.55;
+    box-shadow: none;
+  }
+
+  textarea:focus {
+    outline: none;
+    box-shadow: none;
   }
 
   .truncate {
