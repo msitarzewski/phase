@@ -2701,6 +2701,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn runs_only_while_cluster_enabled_and_bridges_enrolled_tunnels() {
             let _gate = two_node_gate().await;
             let fixture = Fixture::new(None);
@@ -2813,6 +2814,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn a_crashed_server_is_unbridged_and_restarted() {
             let _gate = two_node_gate().await;
             let fixture = Fixture::new(Some(3_000));
@@ -2835,6 +2837,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn repeated_start_failures_stop_retrying_until_cluster_is_toggled() {
             let _gate = two_node_gate().await;
             // Exits immediately, as if it lost its port every time.
@@ -2883,6 +2886,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn a_listener_that_never_logs_our_accept_is_never_bridged() {
             let _gate = two_node_gate().await;
             // Stands in for another process winning the race for the reserved
@@ -2929,6 +2933,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn withdrawing_cluster_during_startup_kills_the_starting_server() {
             let _gate = two_node_gate().await;
             let fixture = Fixture::with(Behaviour {
@@ -2959,6 +2964,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn dropping_the_provider_without_shutdown_still_reaps_the_server() {
             let _gate = two_node_gate().await;
             let fixture = Fixture::new(None);
@@ -2982,6 +2988,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[cfg_attr(not(unix), ignore = "fixture launcher and lifeline guard need /bin/sh")]
         async fn the_server_dies_with_its_lifeline_even_when_the_guard_is_killed() {
             let _gate = two_node_gate().await;
             let fixture = Fixture::new(None);

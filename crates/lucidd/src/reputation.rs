@@ -540,12 +540,12 @@ impl EvidenceStore {
             .map_err(|source| io_error(&path, source))?
             .len();
         if last_good_offset == 0 {
-            file.set_len(0)
+            truncate_store(&file, &path, 0)
                 .and_then(|()| file.write_all(FILE_MAGIC))
                 .and_then(|()| file.sync_all())
                 .map_err(|source| io_error(&path, source))?;
         } else if current_len != last_good_offset {
-            file.set_len(last_good_offset)
+            truncate_store(&file, &path, last_good_offset)
                 .and_then(|()| file.sync_all())
                 .map_err(|source| io_error(&path, source))?;
         }
@@ -661,6 +661,9 @@ impl EvidenceStore {
             .enumerate()
             .map(|(index, record)| (record.event_id, index))
             .collect();
+        // Directory fsync is Unix-only; Windows refuses to open a directory
+        // this way ("Access is denied"). Same rule as content/ and registry/.
+        #[cfg(unix)]
         if let Some(parent) = nonempty_parent(&self.path) {
             File::open(parent)
                 .and_then(|directory| directory.sync_all())
@@ -990,6 +993,24 @@ fn load_records(
         cursor = frame_end;
     }
     Ok((records, cursor as u64))
+}
+
+/// Cut the store back to `len` bytes. Windows refuses `set_len` on an
+/// append-only handle ("Access is denied"), so there a short-lived plain
+/// write handle does the truncation. Other platforms use the store handle.
+fn truncate_store(file: &File, path: &Path, len: u64) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = file;
+        let writer = OpenOptions::new().write(true).open(path)?;
+        writer.set_len(len)?;
+        writer.sync_all()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        file.set_len(len)
+    }
 }
 
 fn open_store_file(path: &Path) -> Result<(File, bool), EvidenceError> {
