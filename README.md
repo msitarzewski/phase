@@ -15,7 +15,7 @@
 
 ## Install in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc24`** (brings the metadata-only **Activity Monitor** to Simple / Client Mode topbar & tray helper without provider clutter, and wires inbound `Circle Client` relay telemetry into the host's Activity Monitor so local GPU and sharded helper pathways animate live during remote circle chats — building on `v0.2.0-rc23` Chat-first Consumer UI and verified Windows Client Mode chat).
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc25`** (adds offline-first **Markdown**, **KaTeX LaTeX math**, **syntax-highlighted code blocks**, lazy-loaded **Mermaid diagrams**, air-gapped **sandboxed HTML/SVG previews**, and collapsible **`<think>` reasoning traces** to native LUCID Chat — building on `v0.2.0-rc24` Simple Mode Activity Monitor and live inbound `Circle Client` telemetry).
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash

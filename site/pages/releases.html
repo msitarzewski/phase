@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc24</code></strong> (see <a href="#v020-rc24">what's new in <code>v0.2.0-rc24</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc25</code></strong> (see <a href="#v020-rc25">what's new in <code>v0.2.0-rc25</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,22 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc24</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc25</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc25">
+    <h3>LUCID <code>v0.2.0-rc25</code> <span class="pill ok">Latest download · v0.2.0-rc25</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Offline-first rich rendering in native LUCID Chat (Markdown, LaTeX math, Mermaid diagrams, syntax-highlighted code, sandboxed HTML/SVG previews, and collapsible reasoning traces):</p>
+    <ul class="list">
+      <li><strong>GFM Markdown &amp; Strict XSS Sanitization:</strong> Renders headings, lists, tables, blockquotes, inline code, and safe external links via <code>marked</code> + <code>DOMPurify</code>, stripping scripts, event handlers, and external tracking images (zero IP leaks on Tor/TailsOS).</li>
+      <li><strong>Offline LaTeX Math (KaTeX):</strong> Renders display (<code>$$…$$</code>, <code>\[…\]</code>) and inline (<code>$…$</code>, <code>\(…\)</code>) equations with locally bundled KaTeX fonts while leaving currency (<code>$5 and $10</code>) and inline code untouched.</li>
+      <li><strong>Syntax-Highlighted Code &amp; Lazy Mermaid Diagrams:</strong> Fenced code blocks get language headers, adaptive light/dark <code>highlight.js</code> highlighting, and one-click Copy; <code>```mermaid</code> blocks lazy-load Mermaid in <code>strict</code> security mode with a Diagram / Source toggle.</li>
+      <li><strong>Air-Gapped HTML &amp; SVG Previews + Collapsible <code>&lt;think&gt;</code> Traces:</strong> <code>```html</code> and <code>```svg</code> blocks offer a Preview / Code toggle rendered inside a maximally restricted <code>&lt;iframe sandbox=""&gt;</code> with embedded <code>default-src 'none'</code> CSP (zero scripts, zero network, zero Tauri IPC), and reasoning-model <code>&lt;think&gt;</code> blocks collapse cleanly.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc24">
-    <h3>LUCID <code>v0.2.0-rc24</code> <span class="pill ok">Latest download · v0.2.0-rc24</span></h3>
+    <h3>LUCID <code>v0.2.0-rc24</code> <span class="pill">Earlier beta · v0.2.0-rc24</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Activity Monitor in Simple / Client Mode and live inbound Trusted Circle pathway telemetry on hosts:</p>
     <ul class="list">
