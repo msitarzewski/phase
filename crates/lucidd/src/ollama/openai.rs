@@ -125,37 +125,56 @@ fn wire_message(message: OpenAiMessage) -> Result<WireMessage, String> {
         "developer" => "system".to_string(),
         _ => message.role,
     };
+    let mut images = Vec::new();
     let content = match message.content {
         None | Some(serde_json::Value::Null) => String::new(),
         Some(serde_json::Value::String(text)) => text,
         Some(serde_json::Value::Array(parts)) => {
             let mut text = String::new();
             for part in parts {
-                match (
-                    part.get("type").and_then(serde_json::Value::as_str),
-                    part.get("text").and_then(serde_json::Value::as_str),
-                ) {
-                    (Some("text"), Some(fragment))
-                        if part.as_object().is_some_and(|object| object.len() == 2) =>
-                    {
+                match part.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text") if part.as_object().is_some_and(|object| object.len() == 2) => {
+                        let Some(fragment) = part.get("text").and_then(serde_json::Value::as_str)
+                        else {
+                            return Err("text content part must include string text".to_string());
+                        };
                         text.push_str(fragment);
                     }
+                    Some("image_url") => {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|v| {
+                                v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str()))
+                            })
+                            .ok_or_else(|| {
+                                "image_url content part must include a data URL".to_string()
+                            })?;
+                        if !url.trim_start().starts_with("data:") {
+                            return Err(
+                                "only inline base64 data: image URLs are allowed (remote URLs are blocked)"
+                                    .to_string(),
+                            );
+                        }
+                        let normalized = crate::worker_llama::image_data_url_from_base64(url)
+                            .map_err(str::to_string)?;
+                        images.push(normalized);
+                    }
                     _ => {
-                        return Err(
-                            "only text content parts are supported by the configured LUCID workers"
-                                .to_string(),
-                        )
+                        return Err("only text and base64 image_url content parts are supported"
+                            .to_string())
                     }
                 }
             }
             text
         }
-        Some(_) => return Err("message content must be a string, null, or text parts".to_string()),
+        Some(_) => {
+            return Err("message content must be a string, null, or content parts".to_string())
+        }
     };
     Ok(WireMessage {
         role,
         content,
-        images: Vec::new(),
+        images,
         tool_calls: message.tool_calls.unwrap_or_default(),
         tool_call_id: message.tool_call_id,
         tool_name: None,
@@ -257,6 +276,9 @@ pub(super) fn job_from_request(
     };
     // Local bound; the router refuses a job this large for a peer.
     crate::router::tools::validate_tool_request_within(&job, MAX_HTTP_INPUT_BYTES)?;
+    if job.messages.iter().any(|m| !m.images.is_empty()) {
+        crate::worker_llama::validate_message_images(&job.messages)?;
+    }
     Ok((request.model, job, include_usage))
 }
 
@@ -318,14 +340,19 @@ pub(super) async fn handle_chat_completions(
         Err(error) => return bad_request(&error),
     };
     let uses_tools = job.uses_tools();
+    let uses_images = job.messages.iter().any(|m| !m.images.is_empty());
     let stream_mode = job.stream;
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
     let local_only = parse_local_only(&headers);
 
-    let (decision, cid, resolved) = select_chat_route(&state, &model, local_only, uses_tools).await;
+    let (decision, cid, resolved) =
+        select_chat_route(&state, &model, local_only, uses_tools, uses_images).await;
     if let RouteVia::Refused { reason } = &decision.via {
         telemetry_guard.fail_unresolved("refused");
         tracing::info!(model = %sanitize_for_log(&model), "router refused OpenAI model request");
+        if uses_images && crate::router::is_vision_backend_refusal(reason) {
+            return bad_request(VISION_BACKEND_UNSUPPORTED);
+        }
         if uses_tools && crate::router::tools::is_tool_backend_refusal(reason) {
             return bad_request(TOOL_BACKEND_UNSUPPORTED);
         }
@@ -391,6 +418,9 @@ pub(super) async fn handle_chat_completions(
         }
         Err(RouterError::Refused { reason }) => {
             telemetry_guard.fail("refused");
+            if uses_images && crate::router::is_vision_backend_refusal(&reason) {
+                return bad_request(VISION_BACKEND_UNSUPPORTED);
+            }
             if uses_tools && crate::router::tools::is_tool_backend_refusal(&reason) {
                 return bad_request(TOOL_BACKEND_UNSUPPORTED);
             }
@@ -737,7 +767,8 @@ pub(super) async fn handle_models(
             "owned_by": "lucid",
             "context_length": caps.context_length,
             "max_output_tokens": MAX_HTTP_MAX_TOKENS.min(caps.context_length),
-            "tools": crate::router::tools::backend_supports_tool_calling(&caps.backend)
+            "tools": crate::router::tools::backend_supports_tool_calling(&caps.backend),
+            "vision": caps.supports_vision(),
         }]);
         return with_resolved_model(
             Json(serde_json::json!({"object": "list", "data": data})).into_response(),
@@ -751,7 +782,7 @@ pub(super) async fn handle_models(
     } else {
         state.registry.cached_network_models().await
     };
-    let mut caps_by_digest: std::collections::HashMap<String, (u32, bool)> =
+    let mut caps_by_digest: std::collections::HashMap<String, (u32, bool, bool)> =
         std::collections::HashMap::with_capacity(local_models.len() + network_models.len());
     for entry in &network_models {
         caps_by_digest.insert(
@@ -759,6 +790,7 @@ pub(super) async fn handle_models(
             (
                 entry.caps.context_length.max(1),
                 crate::router::tools::backend_supports_tool_calling(&entry.caps.backend),
+                entry.caps.supports_vision(),
             ),
         );
     }
@@ -768,6 +800,7 @@ pub(super) async fn handle_models(
             (
                 caps.context_length.max(1),
                 crate::router::tools::backend_supports_tool_calling(&caps.backend),
+                caps.supports_vision(),
             ),
         );
     }
@@ -780,10 +813,10 @@ pub(super) async fn handle_models(
             let created = chrono::DateTime::parse_from_rfc3339(&model.modified_at)
                 .map(|timestamp| timestamp.timestamp().max(0))
                 .unwrap_or(0);
-            let (context_length, tools) = caps_by_digest
+            let (context_length, tools, vision) = caps_by_digest
                 .get(&model.digest)
                 .copied()
-                .unwrap_or((8192, true));
+                .unwrap_or((8192, true, false));
             serde_json::json!({
                 "id": model.name,
                 "object": "model",
@@ -792,6 +825,7 @@ pub(super) async fn handle_models(
                 "context_length": context_length,
                 "max_output_tokens": MAX_HTTP_MAX_TOKENS.min(context_length),
                 "tools": tools,
+                "vision": vision,
             })
         })
         .collect::<Vec<_>>();

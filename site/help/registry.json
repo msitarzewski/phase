@@ -12,7 +12,7 @@
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the Chat-first Consumer UI with offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in searchable local chat history (RAM-only in Tor/TailsOS), GUI Tools & Skills Hub (Tor .onion DuckDuckGo search, local files, visual Stdio MCP), Activity Monitor (Simple & Power Mode), Prompt Queue, and Context Window (8K–256K + q8_0)."
+          "summary": "Use the Chat-first Consumer UI with Multimodal Vision (screenshot drag-and-drop & paste), offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in searchable local chat history (RAM-only in Tor/TailsOS), GUI Tools & Skills Hub (Tor .onion DuckDuckGo search, local files, visual Stdio MCP), Activity Monitor (Simple & Power Mode), Prompt Queue, and Context Window (8K–256K + q8_0)."
         },
         {
           "slug": "apps-and-agents",

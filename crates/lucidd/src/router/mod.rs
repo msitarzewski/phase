@@ -370,6 +370,17 @@ pub struct Router {
     cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
 }
 
+pub(crate) const VISION_BACKEND_REFUSAL_PREFIX: &str =
+    "image inputs are not supported by any eligible vision model";
+
+pub(crate) fn vision_backend_refusal(model_id: &str) -> String {
+    format!("{VISION_BACKEND_REFUSAL_PREFIX} for model '{model_id}'")
+}
+
+pub(crate) fn is_vision_backend_refusal(reason: &str) -> bool {
+    reason.starts_with(VISION_BACKEND_REFUSAL_PREFIX)
+}
+
 pub(crate) struct ReadyChatModel {
     pub caps: ModelCapabilities,
     pub decision: RouteDecision,
@@ -553,6 +564,17 @@ impl Router {
         local_only: bool,
         requires_tools: bool,
     ) -> Option<ReadyChatModel> {
+        self.ready_chat_model_with_capabilities(requested, local_only, requires_tools, false)
+            .await
+    }
+
+    pub(crate) async fn ready_chat_model_with_capabilities(
+        &self,
+        requested: &str,
+        local_only: bool,
+        requires_tools: bool,
+        requires_vision: bool,
+    ) -> Option<ReadyChatModel> {
         let requested = normalize_model_alias(requested).ok()?;
         let virtual_alias = is_virtual_chat_alias(&requested);
         let requested_cid = ModelCid::from_hex(&requested).ok();
@@ -563,6 +585,7 @@ impl Router {
         let eligible = |caps: &ModelCapabilities| {
             caps.supports_chat()
                 && (!requires_tools || tools::backend_supports_tool_calling(&caps.backend))
+                && (!requires_vision || caps.supports_vision())
                 && matches!(
                     self.policy.should_serve_self(&caps.model_id),
                     PolicyDecision::Allow
@@ -578,7 +601,7 @@ impl Router {
         };
         if let Some(caps) = local_exact {
             return if eligible(caps) {
-                self.ready_local_chat_model(caps, local_only, requires_tools)
+                self.ready_local_chat_model(caps, local_only, requires_tools, requires_vision)
                     .await
             } else {
                 None
@@ -609,7 +632,7 @@ impl Router {
             let mut sharded = None;
             for caps in candidates {
                 if let Some(ready) = self
-                    .ready_local_chat_model(caps, local_only, requires_tools)
+                    .ready_local_chat_model(caps, local_only, requires_tools, requires_vision)
                     .await
                 {
                     if matches!(ready.decision.via, RouteVia::Local) {
@@ -689,6 +712,7 @@ impl Router {
         caps: &ModelCapabilities,
         local_only: bool,
         requires_tools: bool,
+        requires_vision: bool,
     ) -> Option<ReadyChatModel> {
         self.local_worker.as_ref()?;
         let (mut decision, _) = self
@@ -696,6 +720,7 @@ impl Router {
                 &caps.model_cid.to_hex(),
                 local_only,
                 requires_tools,
+                requires_vision,
                 std::slice::from_ref(caps),
             )
             .await;
@@ -753,9 +778,26 @@ impl Router {
         local_only: bool,
         requires_tools: bool,
     ) -> (RouteDecision, Option<ModelCid>) {
-        let local_models = self.registry.local_models_async().await;
-        self.route_with_local_snapshot(model_id, local_only, requires_tools, &local_models)
+        self.route_with_capabilities(model_id, local_only, requires_tools, false)
             .await
+    }
+
+    pub(crate) async fn route_with_capabilities(
+        &self,
+        model_id: &str,
+        local_only: bool,
+        requires_tools: bool,
+        requires_vision: bool,
+    ) -> (RouteDecision, Option<ModelCid>) {
+        let local_models = self.registry.local_models_async().await;
+        self.route_with_local_snapshot(
+            model_id,
+            local_only,
+            requires_tools,
+            requires_vision,
+            &local_models,
+        )
+        .await
     }
 
     async fn route_with_local_snapshot(
@@ -763,6 +805,7 @@ impl Router {
         model_id: &str,
         local_only: bool,
         requires_tools: bool,
+        requires_vision: bool,
         local_models: &[ModelCapabilities],
     ) -> (RouteDecision, Option<ModelCid>) {
         let has_local_worker = self.local_worker.is_some();
@@ -775,8 +818,12 @@ impl Router {
                 .and_then(|alias| find_local_model_by_alias(local_models, alias)),
         };
         let local_has_model = local_model.is_some();
-        let local_model_for_job = local_model
-            .filter(|caps| !requires_tools || tools::backend_supports_tool_calling(&caps.backend));
+        let local_vision_filtered =
+            requires_vision && local_model.is_some_and(|caps| !caps.supports_vision());
+        let local_model_for_job = local_model.filter(|caps| {
+            (!requires_tools || tools::backend_supports_tool_calling(&caps.backend))
+                && (!requires_vision || caps.supports_vision())
+        });
         let policy_model_id = local_model
             .map(|caps| caps.model_id.as_str())
             .or(normalized_alias.as_deref())
@@ -819,15 +866,24 @@ impl Router {
             );
         }
         if local_only && local_model_for_job.is_none() {
+            let (reason, explanation) = if local_vision_filtered {
+                (
+                    vision_backend_refusal(model_id),
+                    "local-only request includes images, which the local model does not support",
+                )
+            } else {
+                (
+                    tools::tool_backend_refusal(model_id),
+                    "local-only request needs tool calling, which the local backend does not support",
+                )
+            };
             return (
                 RouteDecision {
                     local_only,
-                    via: RouteVia::Refused {
-                        reason: tools::tool_backend_refusal(model_id),
-                    },
+                    via: RouteVia::Refused { reason },
                     model_id: model_id.to_string(),
                     fallback_peers: Vec::new(),
-                    explanation: "local-only request needs tool calling, which the local backend does not support".to_string(),
+                    explanation: explanation.to_string(),
                 },
                 None,
             );
@@ -914,14 +970,21 @@ impl Router {
             .collect();
         let filtered = advertised > peers.len();
         let authorized = peers.len();
-        let peers: Vec<_> = peers
+        let peers_after_tools: Vec<_> = peers
             .into_iter()
             .filter(|(_, caps)| {
                 !requires_tools || tools::backend_supports_tool_calling(&caps.backend)
             })
             .collect();
-        let tool_filtered =
-            authorized > peers.len() || (requires_tools && local_has_model && has_local_worker);
+        let after_tools = peers_after_tools.len();
+        let peers: Vec<_> = peers_after_tools
+            .into_iter()
+            .filter(|(_, caps)| !requires_vision || caps.supports_vision())
+            .collect();
+        let vision_filtered =
+            after_tools > peers.len() || (local_vision_filtered && has_local_worker);
+        let tool_filtered = authorized > after_tools
+            || (requires_tools && local_has_model && has_local_worker && !local_vision_filtered);
         let (peers, ranking_explanation) = self.rank_remote_candidates(peers).await;
         let mut iter = peers.into_iter();
         if let Some((peer_id, caps)) = iter.next() {
@@ -952,7 +1015,9 @@ impl Router {
             RouteDecision {
                 local_only,
                 via: RouteVia::Refused {
-                    reason: if tool_filtered {
+                    reason: if vision_filtered {
+                        vision_backend_refusal(model_id)
+                    } else if tool_filtered {
                         tools::tool_backend_refusal(model_id)
                     } else if filtered {
                         format!("no authorized peers serving model '{model_id}'")
@@ -2925,10 +2990,28 @@ async fn prepare_inbound_relay<S>(
         // Tool requests: the shared fail-closed bounds, including the
         // combined content + declarations + history byte cap, run before any
         // model lookup, concurrency permit or replay-cache admission.
-        JobSpec::Inference(spec) if spec.uses_tools() => tools::validate_tool_request(spec)?,
+        JobSpec::Inference(spec) if spec.uses_tools() => {
+            let tool_bytes = tools::validate_tool_request(spec)?;
+            let image_bytes = if spec.messages.iter().any(|m| !m.images.is_empty()) {
+                crate::worker_llama::validate_message_images(&spec.messages)?
+            } else {
+                0
+            };
+            tool_bytes
+                .checked_add(image_bytes)
+                .ok_or_else(|| "prompt size overflow".to_string())?
+        }
         JobSpec::Inference(spec) => {
-            spec.prompt.as_ref().map(|p| p.len()).unwrap_or(0)
-                + spec.messages.iter().map(|m| m.content.len()).sum::<usize>()
+            let text_bytes = spec.prompt.as_ref().map(|p| p.len()).unwrap_or(0)
+                + spec.messages.iter().map(|m| m.content.len()).sum::<usize>();
+            let image_bytes = if spec.messages.iter().any(|m| !m.images.is_empty()) {
+                crate::worker_llama::validate_message_images(&spec.messages)?
+            } else {
+                0
+            };
+            text_bytes
+                .checked_add(image_bytes)
+                .ok_or_else(|| "prompt size overflow".to_string())?
         }
         JobSpec::Embedding(spec) => validate_remote_embedding_input(&spec.input)?,
         _ => return Err("job kind not supported over relay".to_string()),
@@ -2954,6 +3037,13 @@ async fn prepare_inbound_relay<S>(
         && !tools::backend_supports_tool_calling(&local_model.backend)
     {
         return Err("tool calling is not supported by this peer's model backend".to_string());
+    }
+    if matches!(
+        &job.payload,
+        JobSpec::Inference(spec) if spec.messages.iter().any(|m| !m.images.is_empty())
+    ) && !local_model.supports_vision()
+    {
+        return Err("image inputs are not supported by this peer's model".to_string());
     }
     if let PolicyDecision::Pause { reason } = context.policy.should_serve(&local_model.model_id, 0)
     {

@@ -1838,6 +1838,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             else {
                                 continue;
                             };
+                            if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
+                                continue;
+                            }
                             match registry
                                 .import_verified_gguf(
                                     artifact_store.clone(),
@@ -1879,6 +1882,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     artifact_store.clone(),
                                     parent,
                                     approved.path.clone(),
+                                    approved.mmproj_path.clone(),
                                     verified_model_dir.clone(),
                                     &approved.name,
                                     cli.llama_ctx_size as u32,
@@ -3021,13 +3025,6 @@ fn backfill_legacy_approved_sources(
 ) -> usize {
     let mut added = 0usize;
     for approved_name in &cfg.approved_provide_models {
-        if cfg
-            .approved_model_sources
-            .iter()
-            .any(|s| s.name == *approved_name)
-        {
-            continue;
-        }
         let approved_norm = approved_name
             .strip_suffix(":latest")
             .unwrap_or(approved_name);
@@ -3035,6 +3032,21 @@ fn backfill_legacy_approved_sources(
             m.name == *approved_name
                 || m.name.strip_suffix(":latest").unwrap_or(&m.name) == approved_norm
         });
+        let discovered_mmproj = found
+            .and_then(|m| m.mmproj_path.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        if let Some(existing) = cfg
+            .approved_model_sources
+            .iter_mut()
+            .find(|s| s.name == *approved_name)
+        {
+            if existing.mmproj_path.is_none() && discovered_mmproj.is_some() {
+                existing.mmproj_path = discovered_mmproj;
+                added += 1;
+            }
+            continue;
+        }
         if let Some(found) = found {
             let path = PathBuf::from(&found.path);
             if path.is_absolute() {
@@ -3043,6 +3055,7 @@ fn backfill_legacy_approved_sources(
                         name: approved_name.clone(),
                         path,
                         source: found.source.clone(),
+                        mmproj_path: discovered_mmproj,
                     });
                 added += 1;
             }
@@ -3379,6 +3392,8 @@ mod tests {
                 source: "ollama".into(),
                 quantization: None,
                 fits_hardware: true,
+                supports_vision: false,
+                mmproj_path: None,
             },
             lucidd::runtime_manager::DiscoveredLocalModel {
                 name: "gemma3:latest".into(),
@@ -3387,6 +3402,8 @@ mod tests {
                 source: "ollama".into(),
                 quantization: None,
                 fits_hardware: true,
+                supports_vision: false,
+                mmproj_path: None,
             },
             lucidd::runtime_manager::DiscoveredLocalModel {
                 name: "missing".into(),
@@ -3395,6 +3412,8 @@ mod tests {
                 source: "local".into(),
                 quantization: None,
                 fits_hardware: true,
+                supports_vision: false,
+                mmproj_path: None,
             },
         ];
 

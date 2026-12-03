@@ -157,6 +157,16 @@
       )
       .map((m) => m.name),
   );
+  let visionModels = $derived(
+    (overview?.models ?? [])
+      .filter(
+        (m) =>
+          Boolean(m.supports_vision) &&
+          m.pool_mode !== "needs_memory" &&
+          (m.can_request || m.available_locally || (m.on_device && modelFitsInPool(m))),
+      )
+      .map((m) => m.name),
+  );
 
   // Permission-first modal before enabling providing or installing runtime
   let pendingProvideModel = $state<ModelEntry | null>(null);
@@ -1296,6 +1306,7 @@
       {#if chatModels.length > 0}
         <ChatPanel
           models={chatModels}
+          {visionModels}
           initialModel={chatInitialModel}
           onCopy={copyText}
           bare
@@ -1590,16 +1601,23 @@
                   <span>· {formatBytes(model.size_bytes)}</span>
                 {/if}
               </div>
-              {#if fitBadge}
+              {#if fitBadge || model.supports_vision}
                 <div class="row-fit">
-                  <span
-                    class="fit-chip"
-                    class:local={fitBadge.tone === "local"}
-                    class:sharded={fitBadge.tone === "sharded"}
-                    class:needs-memory={fitBadge.tone === "needs_memory"}
-                  >
-                    {fitBadge.label}
-                  </span>
+                  {#if fitBadge}
+                    <span
+                      class="fit-chip"
+                      class:local={fitBadge.tone === "local"}
+                      class:sharded={fitBadge.tone === "sharded"}
+                      class:needs-memory={fitBadge.tone === "needs_memory"}
+                    >
+                      {fitBadge.label}
+                    </span>
+                  {/if}
+                  {#if model.supports_vision}
+                    <span class="fit-chip vision" title="Supports image inputs (PNG, JPEG, WebP, GIF)">
+                      Vision
+                    </span>
+                  {/if}
                 </div>
               {/if}
             </button>
@@ -1637,6 +1655,11 @@
                     {selectedFitBadge.label}
                   </span>
                 {/if}
+                {#if selectedModel.supports_vision}
+                  <span class="badge vision" title="Accepts PNG, JPEG, WebP, and GIF images">
+                    Vision
+                  </span>
+                {/if}
               </div>
               <p class="subtitle">
                 {sourceLabel(selectedModel.source)}
@@ -1645,6 +1668,9 @@
                 {/if}
                 {#if selectedModel.quantization}
                   · {selectedModel.quantization}
+                {/if}
+                {#if selectedModel.supports_vision}
+                  · Text + Images (PNG, JPEG, WebP, GIF)
                 {/if}
                 {#if selectedModel.peer_count > 0}
                   · {selectedModel.peer_count} {selectedModel.peer_count === 1 ? "peer" : "peers"} online
@@ -2491,10 +2517,12 @@
     <div class="modal wide chat-modal" role="dialog" aria-modal="true" aria-labelledby="lucid-chat-title">
       <ChatPanel
         models={chatModels}
+        {visionModels}
         initialModel={chatInitialModel}
         onCopy={copyText}
         onClose={() => (showChatModal = false)}
         bare
+        torActive={Boolean(overview?.status.tor_socks5_active)}
       />
       <div class="modal-actions">
         <button onclick={() => (showChatModal = false)}>Close</button>
@@ -3911,6 +3939,8 @@
   .row-fit {
     display: flex;
     align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
     margin-top: 2px;
   }
 
@@ -3937,6 +3967,12 @@
   .fit-chip.needs-memory {
     background: rgba(217, 119, 6, 0.15);
     color: var(--amber);
+  }
+
+  .fit-chip.vision,
+  .badge.vision {
+    background: rgba(124, 58, 237, 0.15);
+    color: #8b5cf6;
   }
 
   .detail-title-row {

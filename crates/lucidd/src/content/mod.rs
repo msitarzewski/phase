@@ -153,7 +153,9 @@ impl ContentPlaneConfig {
                     "local GGUF max_concurrent must be within 1..=1024".to_string(),
                 ));
             }
-            if activation.backend != "llama.cpp" {
+            if activation.backend != "llama.cpp"
+                && activation.backend != crate::registry::LLAMA_CPP_VISION_BACKEND
+            {
                 return Err(ContentError::Configuration(
                     "local GGUF activation currently supports only the llama.cpp backend"
                         .to_string(),

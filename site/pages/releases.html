@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc26</code></strong> (see <a href="#v020-rc26">what's new in <code>v0.2.0-rc26</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc27</code></strong> (see <a href="#v020-rc27">what's new in <code>v0.2.0-rc27</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,22 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc26</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc27</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc27">
+    <h3>LUCID <code>v0.2.0-rc27</code> <span class="pill ok">Latest download · v0.2.0-rc27</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Multimodal Vision support (screenshot drag-and-drop, clipboard paste, and automatic <code>mmproj</code> discovery) plus community-contributed Windows Vulkan GPU support for AMD Radeon &amp; Intel Arc:</p>
+    <ul class="list">
+      <li><strong>Automatic Multimodal Model Detection &amp; Verified <code>mmproj</code> Staging:</strong> Discovers sibling <code>mmproj*.gguf</code> projectors in LM Studio/local folders (skipping standalone projector files) and Ollama <code>application/vnd.ollama.image.projector</code> layers, stages verified non-symlink projectors alongside content-addressed weights, advertises <code>llama.cpp-vision</code> over the DHT (wire-compatible with v0.2.0-rc26), and surfaces <code>"vision"</code> on Ollama <code>/api/show</code> and OpenAI <code>/v1/models</code>.</li>
+      <li><strong>Screenshot Drag-and-Drop, <code>Cmd+V</code>/<code>Ctrl+V</code> Paste &amp; Vision Badges:</strong> Vision models show crisp <strong>Vision</strong> badges in Models and Chat. Drag screenshots onto Chat, paste directly from clipboard, or click <strong>Image</strong> (PNG, JPEG, WebP, GIF only; strict magic-byte validation rejects SVG/HTML/remote URLs). Large screenshots auto-compress via offscreen canvas so they work both locally and over the encrypted 256 KiB Trusted Circle Noise relay, with a 1-click switch banner if you drop an image onto a text-only model.</li>
+      <li><strong>Windows AMD Radeon &amp; Intel Arc Vulkan GPU Support (PR #19 by <code>@scottconverse</code>):</strong> Adds the SHA-256-pinned <code>llama-b12651-bin-win-vulkan-x64.zip</code> runtime and automatic Windows display-adapter + <code>vulkan-1.dll</code> detection so AMD Radeon (including APUs like Strix Halo) and Intel Arc GPUs run accelerated inference on Windows without requiring CUDA.</li>
+      <li><strong>Windows Artifact Store File-Sync Fix (PR #18 by <code>@scottconverse</code>):</strong> Syncs committed artifact files through a writable handle and skips unsupported directory <code>fsync</code> on Windows, preventing spurious <code>Access is denied</code> errors during Windows model verification.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc26">
-    <h3>LUCID <code>v0.2.0-rc26</code> <span class="pill ok">Latest download · v0.2.0-rc26</span></h3>
+    <h3>LUCID <code>v0.2.0-rc26</code> <span class="pill">Earlier beta · v0.2.0-rc26</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Opt-in searchable local chat history, zero-JSON GUI Tools &amp; Skills Hub, Tor-native DuckDuckGo <code>.onion</code> search &amp; fetch, and visual Stdio MCP connector with receipt-verified approval cards:</p>
     <ul class="list">

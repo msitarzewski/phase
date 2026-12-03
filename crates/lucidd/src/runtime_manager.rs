@@ -231,6 +231,72 @@ pub struct DiscoveredLocalModel {
     pub source: String,
     pub quantization: Option<String>,
     pub fits_hardware: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<String>,
+}
+
+/// True when a GGUF file stem represents a multimodal vision projector
+/// (`mmproj-*.gguf`, `*-mmproj.gguf`, etc.) rather than a standalone LLM.
+pub fn is_mmproj_filename(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower == "mmproj"
+        || lower.starts_with("mmproj-")
+        || lower.starts_with("mmproj_")
+        || lower.starts_with("mmproj.")
+        || lower.contains("-mmproj")
+        || lower.contains("_mmproj")
+}
+
+/// Find a verified, non-symlink companion `mmproj*.gguf` projector in the same
+/// directory as `model_gguf` (LM Studio / HuggingFace GGUF folder convention).
+pub fn find_sibling_mmproj(model_gguf: &Path) -> Option<PathBuf> {
+    let dir = model_gguf.parent()?;
+    let model_stem = model_gguf
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == model_gguf {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_mmproj_filename(stem) {
+            continue;
+        }
+        if !has_gguf_magic(&path) {
+            continue;
+        }
+        let stem_lower = stem.to_ascii_lowercase();
+        let score = if !model_stem.is_empty() && stem_lower.contains(&model_stem) {
+            2
+        } else {
+            1
+        };
+        candidates.push((score, path));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().next().map(|(_, path)| path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1500,6 +1566,22 @@ fn scan_ollama_manifests_recursive(
             );
             continue;
         }
+        let projector_path = layers
+            .iter()
+            .find(|layer| {
+                layer.get("mediaType").and_then(|v| v.as_str())
+                    == Some("application/vnd.ollama.image.projector")
+            })
+            .and_then(|layer| layer.get("digest").and_then(|v| v.as_str()))
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| blobs_root.join(format!("sha256-{h}")))
+            .filter(|p| {
+                fs::symlink_metadata(p)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false)
+                    && has_gguf_magic(p)
+            });
         let rel = path.strip_prefix(root).ok();
         let name = rel
             .map(ollama_manifest_rel_to_name)
@@ -1513,6 +1595,8 @@ fn scan_ollama_manifests_recursive(
             size_bytes,
             source: "ollama".to_string(),
             fits_hardware: max_recommended_bytes == 0 || size_bytes <= max_recommended_bytes,
+            supports_vision: projector_path.is_some(),
+            mmproj_path: projector_path.map(|p| p.display().to_string()),
         });
     }
 }
@@ -1636,6 +1720,10 @@ fn scan_gguf_dir_recursive(
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
+        if is_mmproj_filename(&name) {
+            continue;
+        }
+        let mmproj = find_sibling_mmproj(&path);
         let size_bytes = meta.len();
         out.push(DiscoveredLocalModel {
             quantization: infer_quantization_from_name(&name),
@@ -1644,6 +1732,8 @@ fn scan_gguf_dir_recursive(
             size_bytes,
             source: source.to_string(),
             fits_hardware: max_recommended_bytes == 0 || size_bytes <= max_recommended_bytes,
+            supports_vision: mmproj.is_some(),
+            mmproj_path: mmproj.map(|p| p.display().to_string()),
         });
     }
 }
@@ -1926,5 +2016,44 @@ mod tests {
         // CPU-only laptop -> honest Client Mode
         let cpu = evaluate_contribution_profile("cpu", 32 * GIB, None, 500 * GIB);
         assert!(!cpu.can_contribute);
+    }
+
+    #[test]
+    fn scan_gguf_dir_marks_vision_models_and_skips_standalone_mmproj() {
+        let dir = TempDir::new().unwrap();
+        let vision_dir = dir.path().join("gemma-4-12B-it-GGUF");
+        fs::create_dir_all(&vision_dir).unwrap();
+        fs::write(
+            vision_dir.join("gemma-4-12B-it-Q4_0.gguf"),
+            b"GGUF\x03\x00\x00\x00weights",
+        )
+        .unwrap();
+        let mmproj = vision_dir.join("mmproj-gemma-4-12B-BF16.gguf");
+        fs::write(&mmproj, b"GGUF\x03\x00\x00\x00projector").unwrap();
+
+        let text_dir = dir.path().join("llama-text-only");
+        fs::create_dir_all(&text_dir).unwrap();
+        fs::write(
+            text_dir.join("llama-8b-Q4_K_M.gguf"),
+            b"GGUF\x03\x00\x00\x00textweights",
+        )
+        .unwrap();
+
+        let mut found = Vec::new();
+        scan_gguf_dir_recursive(dir.path(), "lmstudio", 64 * GIB, 3, &mut found);
+        assert_eq!(found.len(), 2, "mmproj must not appear as standalone model");
+        let vision = found
+            .iter()
+            .find(|m| m.name == "gemma-4-12B-it-Q4_0")
+            .unwrap();
+        assert!(vision.supports_vision);
+        assert_eq!(
+            vision.mmproj_path.as_deref(),
+            Some(mmproj.to_string_lossy().as_ref())
+        );
+
+        let text = found.iter().find(|m| m.name == "llama-8b-Q4_K_M").unwrap();
+        assert!(!text.supports_vision);
+        assert!(text.mmproj_path.is_none());
     }
 }

@@ -18,6 +18,26 @@
   import ToolsHubModal from "./ToolsHubModal.svelte";
 
   const MAX_TOOL_ROUNDS = 6;
+  const MAX_PENDING_IMAGES = 4;
+  const ALLOWED_IMAGE_MIMES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+  ]);
+  const MAX_RAW_UPLOAD_BYTES = 20 * 1024 * 1024;
+  // Keeps each attached screenshot crisp while fitting comfortably inside both
+  // local HTTP and the 256 KiB encrypted Noise peer-relay envelope.
+  const TARGET_MAX_IMAGE_CHARS = 150_000;
+
+  interface PendingImage {
+    id: string;
+    name: string;
+    dataUrl: string;
+    width: number;
+    height: number;
+    kb: number;
+  }
 
   interface ToolCallActivity {
     id: string;
@@ -46,6 +66,7 @@
 
   interface Props {
     models: string[];
+    visionModels?: string[];
     initialModel?: string | null;
     onCopy: (text: string, label: string) => Promise<void>;
     onClose?: () => void;
@@ -56,6 +77,7 @@
 
   let {
     models,
+    visionModels = [],
     initialModel = null,
     onCopy,
     onClose,
@@ -99,6 +121,203 @@
   let showToolsModal = $state(false);
   let pendingApproval = $state<PendingApproval | null>(null);
   let sessionApprovedTools = $state<Set<string>>(new Set());
+
+  // Multimodal image attachment state
+  let pendingImages = $state<PendingImage[]>([]);
+  let isDragging = $state(false);
+  let dragDepth = 0;
+  let imageInputEl: HTMLInputElement;
+  let lightboxImage = $state<string | null>(null);
+
+  const visionSet = $derived(new Set(visionModels));
+  const selectedSupportsVision = $derived(
+    selectedModel ? visionSet.has(selectedModel) : false,
+  );
+  const firstVisionModel = $derived(
+    models.find((m) => visionSet.has(m)) ?? null,
+  );
+
+  function readFileAsDataUrl(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          resolve(reader.result);
+        } else {
+          reject(new Error("Could not read image file."));
+        }
+      };
+      reader.onerror = () => reject(new Error("Could not read image file."));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Invalid or corrupted image file."));
+      img.src = dataUrl;
+    });
+  }
+
+  async function prepareImageFile(file: File): Promise<PendingImage> {
+    const mime = (file.type || "").toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+      throw new Error(
+        `Unsupported file "${file.name || "attachment"}". Allowed image types: PNG, JPEG, WebP, GIF.`,
+      );
+    }
+    if (file.size > MAX_RAW_UPLOAD_BYTES) {
+      throw new Error(`Image "${file.name || "screenshot"}" exceeds the 20 MB limit.`);
+    }
+
+    const rawDataUrl = await readFileAsDataUrl(file);
+    const img = await loadImageElement(rawDataUrl);
+    let width = img.naturalWidth || img.width;
+    let height = img.naturalHeight || img.height;
+
+    // Keep original bytes when already small & crisp (also preserves GIF frames).
+    if (
+      rawDataUrl.length <= TARGET_MAX_IMAGE_CHARS &&
+      Math.max(width, height) <= 1280
+    ) {
+      return {
+        id: newUuid(),
+        name: file.name || "screenshot.png",
+        dataUrl: rawDataUrl,
+        width,
+        height,
+        kb: Math.max(1, Math.round((rawDataUrl.length * 0.75) / 1024)),
+      };
+    }
+
+    const attempts: Array<{ maxDim: number; quality: number }> = [
+      { maxDim: 1280, quality: 0.84 },
+      { maxDim: 1024, quality: 0.76 },
+      { maxDim: 840, quality: 0.68 },
+      { maxDim: 680, quality: 0.58 },
+    ];
+
+    let bestUrl = rawDataUrl;
+    let bestW = width;
+    let bestH = height;
+
+    for (const attempt of attempts) {
+      const scale = Math.min(1, attempt.maxDim / Math.max(width, height, 1));
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) break;
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const encoded = canvas.toDataURL("image/jpeg", attempt.quality);
+      bestUrl = encoded;
+      bestW = targetW;
+      bestH = targetH;
+      if (encoded.length <= TARGET_MAX_IMAGE_CHARS) {
+        break;
+      }
+    }
+
+    return {
+      id: newUuid(),
+      name: file.name || "screenshot.jpg",
+      dataUrl: bestUrl,
+      width: bestW,
+      height: bestH,
+      kb: Math.max(1, Math.round((bestUrl.length * 0.75) / 1024)),
+    };
+  }
+
+  async function attachImageFiles(files: File[]) {
+    if (files.length === 0 || busy) return;
+    error = null;
+    const remaining = MAX_PENDING_IMAGES - pendingImages.length;
+    if (remaining <= 0) {
+      error = `At most ${MAX_PENDING_IMAGES} images can be attached to one message.`;
+      return;
+    }
+    const batch = files.slice(0, remaining);
+    const added: PendingImage[] = [];
+    for (const file of batch) {
+      try {
+        added.push(await prepareImageFile(file));
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (added.length > 0) {
+      pendingImages = [...pendingImages, ...added];
+    }
+    if (files.length > remaining && !error) {
+      error = `Attached the first ${remaining} images (limit ${MAX_PENDING_IMAGES} per message).`;
+    }
+  }
+
+  function removePendingImage(id: string) {
+    pendingImages = pendingImages.filter((img) => img.id !== id);
+  }
+
+  function handleDragEnter(event: DragEvent) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepth += 1;
+    isDragging = true;
+  }
+
+  function handleDragOver(event: DragEvent) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "copy";
+    }
+  }
+
+  function handleDragLeave(event: DragEvent) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      isDragging = false;
+    }
+  }
+
+  function handleDrop(event: DragEvent) {
+    event.preventDefault();
+    dragDepth = 0;
+    isDragging = false;
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      void attachImageFiles(files);
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent) {
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      event.preventDefault();
+      void attachImageFiles(imageFiles);
+    }
+  }
+
+  function handleFileInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (files.length > 0) {
+      void attachImageFiles(files);
+    }
+  }
 
   function formatGpuBackend(backend: string | null | undefined): string {
     if (!backend) return "GPU";
@@ -289,6 +508,7 @@
     const storedMessages: StoredChatMessage[] = persistable.map((m) => ({
       role: m.role,
       content: m.content,
+      images: m.images && m.images.length > 0 ? m.images : undefined,
       in_history: true,
       evidence: m.evidence
         ? {
@@ -340,6 +560,7 @@
       messages = loaded.messages.map((m) => ({
         role: (m.role as ChatMessage["role"]) || "assistant",
         content: m.content,
+        images: m.images && m.images.length > 0 ? m.images : undefined,
         inHistory: true,
         status: "complete",
         evidence: m.evidence
@@ -403,6 +624,7 @@
   function startNewChat() {
     if (busy) return;
     messages = [];
+    pendingImages = [];
     error = null;
     currentThreadId = newUuid();
     currentThreadTitle = "";
@@ -473,8 +695,15 @@
   }
 
   async function send() {
-    const rawContent = draft.trim();
+    const attached = pendingImages.map((img) => img.dataUrl);
+    const rawContent = draft.trim() || (attached.length > 0 ? "Analyze this image." : "");
     if (!rawContent || !selectedModel || busy) return;
+    if (attached.length > 0 && !selectedSupportsVision) {
+      error = firstVisionModel
+        ? `Selected model is text-only. Switch to ${firstVisionModel} to analyze images.`
+        : "Selected model is text-only. Choose a Vision model to analyze images.";
+      return;
+    }
 
     const { userContent, systemPrompt, activeTools } = resolvePromptAndSkills(rawContent);
     const request = new AbortController();
@@ -489,13 +718,26 @@
     }
     for (const msg of messages) {
       if (!msg.inHistory) continue;
-      wireMessages.push({ role: msg.role, content: msg.content });
+      wireMessages.push({
+        role: msg.role,
+        content: msg.content,
+        images: msg.images && msg.images.length > 0 ? msg.images : undefined,
+      });
     }
-    wireMessages.push({ role: "user", content: userContent });
+    wireMessages.push({
+      role: "user",
+      content: userContent,
+      images: attached.length > 0 ? attached : undefined,
+    });
 
     const turn = messages.length;
     messages.push(
-      { role: "user", content: rawContent, inHistory: false },
+      {
+        role: "user",
+        content: rawContent,
+        images: attached.length > 0 ? attached : undefined,
+        inHistory: false,
+      },
       {
         role: "assistant",
         content: "",
@@ -506,6 +748,7 @@
     );
     const assistant = messages[turn + 1]!;
     draft = "";
+    pendingImages = [];
 
     try {
       const effectiveLocalOnly = consumerMode ? false : localOnly;
@@ -787,7 +1030,39 @@
     </aside>
   {/if}
 
-  <div class="chat-panel" class:bare={bare} class:consumer={consumerMode} aria-label="LUCID chat">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="chat-panel"
+    class:bare={bare}
+    class:consumer={consumerMode}
+    class:dragging={isDragging}
+    aria-label="LUCID chat"
+    ondragenter={handleDragEnter}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+  >
+    {#if isDragging}
+      <div class="drop-overlay" aria-hidden="true">
+        <div class="drop-card">
+          <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <circle cx="8.5" cy="8.5" r="1.5" />
+            <path d="m21 15-5-5L5 21" />
+          </svg>
+          <strong>Drop screenshot or image to analyze</strong>
+          <span>
+            {#if selectedSupportsVision}
+              PNG, JPEG, WebP, or GIF · auto-sized for {selectedModel}
+            {:else if firstVisionModel}
+              PNG, JPEG, WebP, or GIF · you can switch to {firstVisionModel} with one click
+            {:else}
+              PNG, JPEG, WebP, or GIF · requires a Vision model with an mmproj projector
+            {/if}
+          </span>
+        </div>
+      </div>
+    {/if}
     {#if !consumerMode}
       <header class="chat-header">
         <div>
@@ -840,11 +1115,22 @@
             <option value="">No models available</option>
           {:else}
             {#each models as model}
-              <option value={model}>{model}</option>
+              <option value={model}>{model}{visionSet.has(model) ? " · Vision" : ""}</option>
             {/each}
           {/if}
         </select>
       </label>
+
+      {#if selectedSupportsVision}
+        <span class="badge vision" title="Multimodal Vision enabled: drop, paste, or pick PNG, JPEG, WebP, or GIF images">
+          <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <circle cx="8.5" cy="8.5" r="1.5" />
+            <path d="m21 15-5-5L5 21" />
+          </svg>
+          Vision · Images
+        </span>
+      {/if}
 
       <button
         class="ghost small"
@@ -962,6 +1248,21 @@
               </div>
             {/if}
 
+            {#if message.images && message.images.length > 0}
+              <div class="message-images" aria-label="Attached images">
+                {#each message.images as imgSrc, idx (idx)}
+                  <button
+                    type="button"
+                    class="message-image-btn"
+                    onclick={() => (lightboxImage = imgSrc)}
+                    title="View full image"
+                  >
+                    <img src={imgSrc} alt={`Attached image ${idx + 1}`} />
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
             {#if message.content}
               {#if message.role === "assistant"}
                 <RichMessage
@@ -1034,13 +1335,95 @@
       {/if}
     </div>
 
+    {#if pendingImages.length > 0 && !selectedSupportsVision}
+      <div class="vision-switch-banner" role="status">
+        <span>
+          {#if firstVisionModel}
+            <strong>{selectedModel || "Current model"}</strong> is text-only. Switch to a Vision model to analyze attached images.
+          {:else}
+            <strong>{selectedModel || "Current model"}</strong> is text-only, and no Vision model is currently available.
+          {/if}
+        </span>
+        {#if firstVisionModel}
+          <button
+            class="primary small"
+            onclick={() => {
+              selectedModel = firstVisionModel;
+              error = null;
+            }}
+            disabled={busy}
+          >
+            Switch to {firstVisionModel}
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if pendingImages.length > 0}
+      <div class="pending-images" aria-label="Images ready to send">
+        {#each pendingImages as img (img.id)}
+          <div class="pending-thumb">
+            <button
+              type="button"
+              class="pending-thumb-preview"
+              onclick={() => (lightboxImage = img.dataUrl)}
+              title={`${img.name} (${img.width}×${img.height}, ~${img.kb} KB)`}
+            >
+              <img src={img.dataUrl} alt={img.name} />
+            </button>
+            <div class="pending-thumb-meta">
+              <span class="truncate">{img.name}</span>
+              <span class="pending-thumb-size">{img.width}×{img.height} · ~{img.kb} KB</span>
+            </div>
+            <button
+              type="button"
+              class="pending-remove"
+              onclick={() => removePendingImage(img.id)}
+              aria-label={`Remove ${img.name}`}
+              disabled={busy}
+            >
+              ×
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
     <div class="composer">
+      <input
+        bind:this={imageInputEl}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        class="hidden-file-input"
+        onchange={handleFileInputChange}
+      />
+      <button
+        type="button"
+        class="ghost attach-btn"
+        onclick={() => imageInputEl?.click()}
+        disabled={busy || !selectedModel || pendingImages.length >= MAX_PENDING_IMAGES}
+        title={selectedSupportsVision
+          ? "Attach PNG, JPEG, WebP, or GIF image (or drag-and-drop / paste a screenshot)"
+          : "Attach image (requires a Vision model)"}
+        aria-label="Attach image"
+      >
+        <svg class="attach-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="3" />
+          <circle cx="8.5" cy="8.5" r="1.5" />
+          <path d="m21 15-5-5L5 21" />
+        </svg>
+        <span>Image</span>
+      </button>
       <textarea
         aria-label="Message"
         rows="3"
-        placeholder="Message the selected model… (or start with /diagram, /research, /concise)"
+        placeholder={selectedSupportsVision
+          ? "Message the selected Vision model… Drop or paste a screenshot (PNG, JPEG, WebP, GIF)"
+          : "Message the selected model… (or start with /diagram, /research, /concise)"}
         bind:value={draft}
         onkeydown={handleKeydown}
+        onpaste={handlePaste}
         disabled={busy || !selectedModel}
       ></textarea>
       {#if busy}
@@ -1048,11 +1431,42 @@
           {stopping ? "Stopping…" : "Stop"}
         </button>
       {:else}
-        <button class="primary" onclick={send} disabled={!draft.trim() || !selectedModel}>Send</button>
+        <button
+          class="primary"
+          onclick={send}
+          disabled={(!draft.trim() && pendingImages.length === 0) ||
+            !selectedModel ||
+            (pendingImages.length > 0 && !selectedSupportsVision)}
+        >
+          Send
+        </button>
       {/if}
     </div>
   </div>
 </section>
+
+{#if lightboxImage}
+  <div
+    class="lightbox-backdrop"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) lightboxImage = null;
+    }}
+    onkeydown={(e) => {
+      if (e.key === "Escape") lightboxImage = null;
+    }}
+    role="dialog"
+    aria-modal="true"
+    aria-label="Image preview"
+  >
+    <div class="lightbox-frame">
+      <img src={lightboxImage} alt="Attached preview" />
+      <button class="ghost small lightbox-close" onclick={() => (lightboxImage = null)}>
+        Close
+      </button>
+    </div>
+  </div>
+{/if}
 
 {#if showToolsModal && toolsHub}
   <ToolsHubModal
@@ -1594,6 +2008,211 @@
     color: var(--hud-tx-text);
     background: rgba(14, 165, 233, 0.14);
     border: 1px solid rgba(14, 165, 233, 0.32);
+  }
+
+  .badge.vision {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #8b5cf6;
+    background: rgba(124, 58, 237, 0.14);
+    border: 1px solid rgba(124, 58, 237, 0.32);
+  }
+
+  .chat-panel {
+    position: relative;
+  }
+
+  .chat-panel.dragging {
+    outline: 2px dashed rgba(124, 58, 237, 0.7);
+    outline-offset: -4px;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(15, 23, 42, 0.62);
+    backdrop-filter: blur(4px);
+    pointer-events: none;
+  }
+
+  .drop-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 24px 32px;
+    border-radius: 14px;
+    border: 1.5px dashed rgba(139, 92, 246, 0.75);
+    background: var(--bg-elevated);
+    color: var(--text);
+    text-align: center;
+    box-shadow: var(--shadow);
+  }
+
+  .drop-card span {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .drop-icon {
+    width: 34px;
+    height: 34px;
+    color: #8b5cf6;
+  }
+
+  .vision-switch-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--border);
+    background: rgba(124, 58, 237, 0.1);
+    font-size: 12.5px;
+    color: var(--text);
+  }
+
+  .pending-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 14px 4px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+
+  .pending-thumb {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px 5px 5px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    max-width: 220px;
+  }
+
+  .pending-thumb-preview {
+    padding: 0;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .pending-thumb-preview img {
+    width: 44px;
+    height: 44px;
+    object-fit: cover;
+    border-radius: 6px;
+    display: block;
+  }
+
+  .pending-thumb-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    font-size: 11.5px;
+    line-height: 1.3;
+  }
+
+  .pending-thumb-size {
+    color: var(--text-secondary);
+    font-size: 10.5px;
+  }
+
+  .pending-remove {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 15px;
+    line-height: 1;
+    padding: 2px 4px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .pending-remove:hover {
+    color: var(--red, #dc2626);
+  }
+
+  .message-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 8px;
+  }
+
+  .message-image-btn {
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--bg-subtle);
+    cursor: zoom-in;
+  }
+
+  .message-image-btn img {
+    display: block;
+    max-width: 240px;
+    max-height: 180px;
+    object-fit: cover;
+  }
+
+  .hidden-file-input {
+    display: none;
+  }
+
+  .attach-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    align-self: flex-end;
+  }
+
+  .attach-ico {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+  }
+
+  .lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, 0.78);
+    backdrop-filter: blur(4px);
+  }
+
+  .lightbox-frame {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 10px;
+    max-width: 92vw;
+    max-height: 90vh;
+  }
+
+  .lightbox-frame img {
+    max-width: 90vw;
+    max-height: 82vh;
+    border-radius: 10px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+    object-fit: contain;
+  }
+
+  .lightbox-close {
+    background: var(--bg-elevated);
   }
 
   .badge-ico {

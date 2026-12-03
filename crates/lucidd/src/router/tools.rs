@@ -41,13 +41,14 @@ pub(crate) const MAX_LOCAL_COMBINED_INPUT_BYTES: usize = 1536 * 1024;
 
 const TOOL_TYPE_FUNCTION: &str = "function";
 
-/// The only backend that executes tool calls (llama-server `--jinja` +
-/// `/v1/chat/completions`). MLX and echo fail closed.
+/// Backends that execute tool calls (llama-server `--jinja` +
+/// `/v1/chat/completions`, with or without a multimodal vision projector).
+/// MLX, embedding-only, and echo fail closed.
 const TOOL_CAPABLE_BACKEND: &str = "llama.cpp";
 const TOOL_BACKEND_REFUSAL_PREFIX: &str = "tool calling is not supported by any eligible backend";
 
 pub(crate) fn backend_supports_tool_calling(backend: &str) -> bool {
-    backend == TOOL_CAPABLE_BACKEND
+    backend == TOOL_CAPABLE_BACKEND || backend == crate::registry::LLAMA_CPP_VISION_BACKEND
 }
 
 /// Router refusal reason when tool calling filtered out every candidate.

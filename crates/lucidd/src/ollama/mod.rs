@@ -989,6 +989,7 @@ async fn select_chat_route(
     model: &str,
     local_only: bool,
     requires_tools: bool,
+    requires_vision: bool,
 ) -> (
     RouteDecision,
     Option<crate::registry::ModelCid>,
@@ -997,13 +998,13 @@ async fn select_chat_route(
     if !crate::router::is_virtual_chat_alias(model) {
         let (decision, cid) = state
             .router
-            .route_with_requirements(model, local_only, requires_tools)
+            .route_with_capabilities(model, local_only, requires_tools, requires_vision)
             .await;
         return (decision, cid, None);
     }
     if let Some(ready) = state
         .router
-        .ready_chat_model(model, local_only, requires_tools)
+        .ready_chat_model_with_capabilities(model, local_only, requires_tools, requires_vision)
         .await
     {
         return (
@@ -1033,19 +1034,25 @@ async fn route_job(
     model: &str,
     local_only: bool,
     requires_tools: bool,
+    requires_vision: bool,
     chat_model: bool,
 ) -> Result<(RouteDecision, String, Option<String>), Box<Response>> {
     let (decision, cid, resolved) = if chat_model {
-        select_chat_route(state, model, local_only, requires_tools).await
+        select_chat_route(state, model, local_only, requires_tools, requires_vision).await
     } else {
         let (decision, cid) = state
             .router
-            .route_with_requirements(model, local_only, requires_tools)
+            .route_with_capabilities(model, local_only, requires_tools, requires_vision)
             .await;
         (decision, cid, None)
     };
     if let RouteVia::Refused { reason } = &decision.via {
         tracing::info!(model = %sanitize_for_log(model), "router refused HTTP model request");
+        if requires_vision && crate::router::is_vision_backend_refusal(reason) {
+            return Err(Box::new(invalid_request_response(
+                VISION_BACKEND_UNSUPPORTED,
+            )));
+        }
         if requires_tools && crate::router::tools::is_tool_backend_refusal(reason) {
             return Err(Box::new(invalid_request_response(TOOL_BACKEND_UNSUPPORTED)));
         }
@@ -2121,6 +2128,19 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             pool_summary.spread_mode,
             has_counted_helpers,
         );
+        let supports_vision = loaded
+            .iter()
+            .find(|c| c.model_cid == m.model_cid)
+            .is_some_and(|c| c.supports_vision())
+            || state.verified_model_dir.as_ref().is_some_and(|dir| {
+                crate::worker_llama::companion_mmproj_path(&dir.join(format!("{cid_hex}.gguf")))
+                    .is_some()
+            });
+        let modalities: Vec<&'static str> = if supports_vision {
+            vec!["text", "image"]
+        } else {
+            vec!["text"]
+        };
         seen_names.insert(m.model_id.to_ascii_lowercase());
         entries.push(serde_json::json!({
             "id": m.model_id,
@@ -2134,6 +2154,8 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "available_locally": true,
             "providing": providing,
             "can_request": true,
+            "supports_vision": supports_vision,
+            "modalities": modalities,
             "fits_local": fit.fits_local,
             "fits_pool": fit.fits_pool,
             "fits_hardware": fit.fits_hardware,
@@ -2164,6 +2186,12 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             pool_summary.spread_mode,
             has_counted_helpers,
         );
+        let supports_vision = caps.supports_vision();
+        let modalities: Vec<&'static str> = if supports_vision {
+            vec!["text", "image"]
+        } else {
+            vec!["text"]
+        };
         seen_names.insert(caps.model_id.to_ascii_lowercase());
         entries.push(serde_json::json!({
             "id": caps.model_id,
@@ -2177,6 +2205,8 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "available_locally": true,
             "providing": providing,
             "can_request": true,
+            "supports_vision": supports_vision,
+            "modalities": modalities,
             "fits_local": fit.fits_local,
             "fits_pool": fit.fits_pool,
             "fits_hardware": fit.fits_hardware,
@@ -2211,6 +2241,11 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             pool_summary.spread_mode,
             has_counted_helpers,
         );
+        let modalities: Vec<&'static str> = if disc.supports_vision {
+            vec!["text", "image"]
+        } else {
+            vec!["text"]
+        };
         entries.push(serde_json::json!({
             "id": disc.name,
             "name": disc.name,
@@ -2224,6 +2259,8 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "providing": providing,
             "can_request": false,
             "needs_restart": needs_restart,
+            "supports_vision": disc.supports_vision,
+            "modalities": modalities,
             "fits_local": fit.fits_local,
             "fits_pool": fit.fits_pool,
             "fits_hardware": fit.fits_hardware,
@@ -2252,6 +2289,12 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             pool_summary.spread_mode,
             has_counted_helpers,
         );
+        let supports_vision = net.caps.supports_vision();
+        let modalities: Vec<&'static str> = if supports_vision {
+            vec!["text", "image"]
+        } else {
+            vec!["text"]
+        };
         entries.push(serde_json::json!({
             "id": name,
             "name": net.caps.model_id,
@@ -2264,6 +2307,8 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "available_locally": can_request,
             "providing": false,
             "can_request": can_request,
+            "supports_vision": supports_vision,
+            "modalities": modalities,
             "fits_local": fit.fits_local,
             "fits_pool": fit.fits_pool,
             "fits_hardware": fit.fits_hardware,
@@ -2362,6 +2407,11 @@ async fn handle_control_provide(
             }
             if let Some(found) = discovered_match {
                 let path = std::path::PathBuf::from(&found.path);
+                let mmproj_path = found
+                    .mmproj_path
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_absolute());
                 if path.is_absolute()
                     && !cfg
                         .approved_model_sources
@@ -2373,6 +2423,7 @@ async fn handle_control_provide(
                             name: model_name.clone(),
                             path,
                             source: found.source.clone(),
+                            mmproj_path,
                         });
                 }
             }
@@ -2429,6 +2480,11 @@ async fn handle_control_provide(
             state.verified_model_dir.clone(),
         ) {
             let src_path = std::path::PathBuf::from(&found.path);
+            let mmproj_source = found
+                .mmproj_path
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute());
             if let Some(parent) = src_path.parent().map(std::path::Path::to_path_buf) {
                 match state
                     .registry
@@ -2436,6 +2492,7 @@ async fn handle_control_provide(
                         store,
                         parent,
                         src_path,
+                        mmproj_source,
                         verified_dir,
                         &model_name,
                         8192,
@@ -3699,7 +3756,9 @@ fn model_details_from_caps(caps: &crate::registry::ModelCapabilities) -> TagMode
         .unwrap_or(&caps.model_id)
         .to_string();
     let format = match caps.backend.as_str() {
-        "llama.cpp" | crate::registry::LLAMA_CPP_EMBEDDING_BACKEND => Some("gguf".to_string()),
+        "llama.cpp"
+        | crate::registry::LLAMA_CPP_EMBEDDING_BACKEND
+        | crate::registry::LLAMA_CPP_VISION_BACKEND => Some("gguf".to_string()),
         "echo" => Some("phase-echo".to_string()),
         _ => None,
     };
@@ -3747,16 +3806,20 @@ fn show_response_from_caps(caps: &crate::registry::ModelCapabilities) -> ShowRes
 }
 
 /// Ollama `/api/show` capabilities. Clients such as Open WebUI only offer
-/// native function calling when `"tools"` is listed; only llama.cpp executes
-/// tool calls.
+/// native function calling when `"tools"` is listed and image uploads when
+/// `"vision"` is listed.
 fn model_capabilities(caps: &crate::registry::ModelCapabilities) -> Vec<&'static str> {
     if !caps.supports_chat() {
-        vec!["embedding"]
-    } else if crate::router::tools::backend_supports_tool_calling(&caps.backend) {
-        vec!["completion", "tools"]
-    } else {
-        vec!["completion"]
+        return vec!["embedding"];
     }
+    let mut out = vec!["completion"];
+    if crate::router::tools::backend_supports_tool_calling(&caps.backend) {
+        out.push("tools");
+    }
+    if caps.supports_vision() {
+        out.push("vision");
+    }
+    out
 }
 
 fn show_response_from_installed_and_caps(
@@ -3910,12 +3973,27 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), &'static str> {
         Some(_) => return Err("think must be a boolean or one of low, medium, high"),
     }
     let mut total_bytes = 0usize;
+    let mut total_images = 0usize;
+    let mut total_image_bytes = 0usize;
     for message in &request.messages {
         if parse_role(&message.role).is_none() {
             return Err("chat message role must be system, user, assistant, or tool");
         }
-        if !message.images.is_empty() {
-            return Err("image inputs are not supported by the configured LUCID workers");
+        if message.images.len() > crate::worker_llama::MAX_IMAGES_PER_MESSAGE {
+            return Err("at most 4 images per message are allowed");
+        }
+        for image in &message.images {
+            total_images += 1;
+            if total_images > crate::worker_llama::MAX_TOTAL_IMAGES_PER_REQUEST {
+                return Err("at most 8 images per request are allowed");
+            }
+            let normalized = crate::worker_llama::image_data_url_from_base64(image)?;
+            total_image_bytes = total_image_bytes
+                .checked_add(normalized.len())
+                .ok_or("attached images exceed the maximum request payload limit")?;
+            if total_image_bytes > crate::worker_llama::MAX_TOTAL_IMAGE_BASE64_BYTES {
+                return Err("attached images exceed the maximum request payload limit");
+            }
         }
         total_bytes = total_bytes
             .checked_add(message.content.len())
@@ -4250,6 +4328,8 @@ fn tool_request_rejection(error: &RouterError) -> Option<Response> {
 
 const TOOL_BACKEND_UNSUPPORTED: &str =
     "tool calling requires a llama.cpp backend; no eligible executor for this model supports it";
+const VISION_BACKEND_UNSUPPORTED: &str =
+    "Selected model does not support image inputs. Choose a Vision model.";
 
 fn validate_generate_request(request: &GenerateRequest) -> Result<(), &'static str> {
     if request.system.is_some()
@@ -4383,7 +4463,7 @@ async fn handle_generate(
     // Route decision. Refusals short-circuit to 503 without ever
     // touching the worker.
     let (decision, model_cid, resolved) =
-        match route_job(&state, &model, local_only, false, true).await {
+        match route_job(&state, &model, local_only, false, false, true).await {
             Ok(route) => route,
             Err(response) => {
                 telemetry_guard.fail_unresolved("refused");
@@ -4688,6 +4768,7 @@ async fn handle_chat(
         parallel_tool_calls: None,
     };
     let uses_tools = job.uses_tools();
+    let uses_images = job.messages.iter().any(|m| !m.images.is_empty());
     // Local bound here; a job this large that routes to a peer is refused
     // by the router before any relay.
     if let Err(error) =
@@ -4704,7 +4785,7 @@ async fn handle_chat(
     // Route decision (M5). Refusals short-circuit to 503 before we
     // build a manifest or touch a worker.
     let (decision, model_cid, resolved) =
-        match route_job(&state, &model, local_only, uses_tools, true).await {
+        match route_job(&state, &model, local_only, uses_tools, uses_images, true).await {
             Ok(route) => route,
             Err(response) => {
                 telemetry_guard.fail_unresolved("refused");
@@ -4765,9 +4846,15 @@ async fn handle_chat(
         .await
     {
         Ok(t) => t,
-        Err(e) if uses_tools && tool_request_rejection(&e).is_some() => {
+        Err(e) if (uses_tools || uses_images) && tool_request_rejection(&e).is_some() => {
             telemetry_guard.fail("refused");
             return tool_request_rejection(&e).expect("checked by the match guard");
+        }
+        Err(RouterError::Refused { reason })
+            if uses_images && crate::router::is_vision_backend_refusal(&reason) =>
+        {
+            telemetry_guard.fail("refused");
+            return invalid_request_response(VISION_BACKEND_UNSUPPORTED);
         }
         Err(RouterError::Refused { reason }) => {
             telemetry_guard.fail("refused");
@@ -5167,7 +5254,7 @@ async fn run_embedding(
 
     // Route decision. Refusals short-circuit to 503 before we build a
     // manifest or touch a worker — identical to handle_chat.
-    let (decision, model_cid, _) = route_job(state, model, local_only, false, false).await?;
+    let (decision, model_cid, _) = route_job(state, model, local_only, false, false, false).await?;
     let routed_via = public_routed_via(&decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     tracing::info!(

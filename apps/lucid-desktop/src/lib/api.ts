@@ -107,6 +107,8 @@ export interface DiscoveredLocalModel {
   source: string;
   quantization: string | null;
   fits_hardware: boolean;
+  supports_vision?: boolean;
+  mmproj_path?: string | null;
 }
 
 export interface SystemProbe {
@@ -130,6 +132,8 @@ export interface ModelEntry {
   available_locally: boolean;
   providing: boolean;
   can_request: boolean;
+  supports_vision?: boolean;
+  modalities?: string[];
   needs_restart?: boolean;
   fits_hardware: boolean;
   fits_local?: boolean;

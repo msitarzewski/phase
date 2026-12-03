@@ -717,7 +717,8 @@ pub struct ModelCapabilities {
     /// Worker's self-reported maximum concurrent inference requests.
     pub max_concurrent: u32,
 
-    /// Backend that loaded the model, e.g. `"llama.cpp"` / `"mlx"`.
+    /// Backend that loaded the model, e.g. `"llama.cpp"`, `"llama.cpp-vision"`,
+    /// `"llama.cpp-embedding"`, or `"mlx"`.
     pub backend: String,
 
     /// Unix millisecond timestamp the advertisement was produced.
@@ -729,6 +730,7 @@ pub struct ModelCapabilities {
 }
 
 pub(crate) const LLAMA_CPP_EMBEDDING_BACKEND: &str = "llama.cpp-embedding";
+pub(crate) const LLAMA_CPP_VISION_BACKEND: &str = "llama.cpp-vision";
 
 impl ModelCapabilities {
     /// Older advertisements have no task metadata. Recognize conventional
@@ -749,6 +751,12 @@ impl ModelCapabilities {
                         | "mxbai"
                 )
             })
+    }
+
+    /// True when the signed backend advertisement declares a vision-capable
+    /// multimodal projector (`mmproj`) for image inputs alongside chat.
+    pub(crate) fn supports_vision(&self) -> bool {
+        self.supports_chat() && self.backend == LLAMA_CPP_VISION_BACKEND
     }
 
     /// Build an advertisement with `advertised_at = now` and
@@ -2008,21 +2016,24 @@ impl ModelRegistry {
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
-        let (model_cid, size_bytes, embedding_only) = tokio::task::spawn_blocking(move || {
-            let (cid, size) = import_gguf_bytes(
-                &artifact_store,
-                &source_root,
-                &source_path,
-                &verified_model_dir,
-                cache.as_deref(),
-            )?;
-            let path = verified_model_dir.join(format!("{}.gguf", cid.to_hex()));
-            let embedding_only =
-                crate::shard_plan::inspect_gguf_embedding_only(&path).unwrap_or(false);
-            Ok::<_, anyhow::Error>((cid, size, embedding_only))
-        })
-        .await
-        .context("join verified GGUF import task")??;
+        let (model_cid, size_bytes, embedding_only, supports_vision) =
+            tokio::task::spawn_blocking(move || {
+                let (cid, size) = import_gguf_bytes(
+                    &artifact_store,
+                    &source_root,
+                    &source_path,
+                    &verified_model_dir,
+                    cache.as_deref(),
+                )?;
+                let path = verified_model_dir.join(format!("{}.gguf", cid.to_hex()));
+                let embedding_only =
+                    crate::shard_plan::inspect_gguf_embedding_only(&path).unwrap_or(false);
+                let supports_vision = !embedding_only
+                    && stage_companion_mmproj(&source_path, None, &verified_model_dir, &cid);
+                Ok::<_, anyhow::Error>((cid, size, embedding_only, supports_vision))
+            })
+            .await
+            .context("join verified GGUF import task")??;
 
         self.register_verified_alias(
             &normalized_alias,
@@ -2032,6 +2043,8 @@ impl ModelRegistry {
             max_concurrent,
             if embedding_only && backend == "llama.cpp" {
                 LLAMA_CPP_EMBEDDING_BACKEND
+            } else if supports_vision && backend == "llama.cpp" {
+                LLAMA_CPP_VISION_BACKEND
             } else {
                 backend
             },
@@ -2049,6 +2062,7 @@ impl ModelRegistry {
         artifact_store: Arc<ArtifactStore>,
         source_root: PathBuf,
         source_path: PathBuf,
+        mmproj_source: Option<PathBuf>,
         verified_model_dir: PathBuf,
         alias: &str,
         context_length: u32,
@@ -2057,21 +2071,29 @@ impl ModelRegistry {
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
-        let (model_cid, size_bytes, embedding_only) = tokio::task::spawn_blocking(move || {
-            let (cid, size) = import_gguf_file_bytes(
-                &artifact_store,
-                &source_root,
-                &source_path,
-                &verified_model_dir,
-                cache.as_deref(),
-            )?;
-            let path = verified_model_dir.join(format!("{}.gguf", cid.to_hex()));
-            let embedding_only =
-                crate::shard_plan::inspect_gguf_embedding_only(&path).unwrap_or(false);
-            Ok::<_, anyhow::Error>((cid, size, embedding_only))
-        })
-        .await
-        .context("join verified GGUF file import task")??;
+        let (model_cid, size_bytes, embedding_only, supports_vision) =
+            tokio::task::spawn_blocking(move || {
+                let (cid, size) = import_gguf_file_bytes(
+                    &artifact_store,
+                    &source_root,
+                    &source_path,
+                    &verified_model_dir,
+                    cache.as_deref(),
+                )?;
+                let path = verified_model_dir.join(format!("{}.gguf", cid.to_hex()));
+                let embedding_only =
+                    crate::shard_plan::inspect_gguf_embedding_only(&path).unwrap_or(false);
+                let supports_vision = !embedding_only
+                    && stage_companion_mmproj(
+                        &source_path,
+                        mmproj_source.as_deref(),
+                        &verified_model_dir,
+                        &cid,
+                    );
+                Ok::<_, anyhow::Error>((cid, size, embedding_only, supports_vision))
+            })
+            .await
+            .context("join verified GGUF file import task")??;
 
         self.register_verified_alias(
             &normalized_alias,
@@ -2081,6 +2103,8 @@ impl ModelRegistry {
             max_concurrent,
             if embedding_only && backend == "llama.cpp" {
                 LLAMA_CPP_EMBEDDING_BACKEND
+            } else if supports_vision && backend == "llama.cpp" {
+                LLAMA_CPP_VISION_BACKEND
             } else {
                 backend
             },
@@ -2305,6 +2329,7 @@ impl ModelRegistry {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn register_verified_alias(
         &self,
         normalized_alias: &str,
@@ -3390,6 +3415,83 @@ fn publish_worker_model_link(
                 worker_path, installed_path
             )
         }),
+    }
+}
+
+const MAX_MMPROJ_SIZE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Stage a verified companion multimodal projector (`mmproj`) GGUF next to the
+/// content-addressed worker weights as `<verified_model_dir>/<cid>.mmproj.gguf`.
+///
+/// Fails closed (returns `false`) on symlinks, missing files, invalid GGUF
+/// headers, or oversize projectors so the base text model still loads safely.
+fn stage_companion_mmproj(
+    source_path: &Path,
+    explicit_mmproj: Option<&Path>,
+    verified_model_dir: &Path,
+    cid: &ModelCid,
+) -> bool {
+    let dst = verified_model_dir.join(format!("{}.mmproj.gguf", cid.to_hex()));
+    let candidate = explicit_mmproj
+        .map(Path::to_path_buf)
+        .or_else(|| crate::runtime_manager::find_sibling_mmproj(source_path));
+    let Some(candidate) = candidate else {
+        return fs::symlink_metadata(&dst)
+            .ok()
+            .is_some_and(|meta| meta.file_type().is_file() && meta.len() > 0)
+            && crate::runtime_manager::has_gguf_magic(&dst);
+    };
+
+    let Ok(src_meta) = fs::symlink_metadata(&candidate) else {
+        return false;
+    };
+    if !src_meta.file_type().is_file()
+        || src_meta.len() == 0
+        || src_meta.len() > MAX_MMPROJ_SIZE_BYTES
+        || !crate::runtime_manager::has_gguf_magic(&candidate)
+    {
+        warn!(
+            mmproj = ?candidate,
+            "ignoring invalid or non-GGUF companion mmproj projector"
+        );
+        return false;
+    }
+
+    if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+        if dst_meta.file_type().is_file()
+            && dst_meta.len() == src_meta.len()
+            && crate::runtime_manager::has_gguf_magic(&dst)
+        {
+            return true;
+        }
+        let _ = fs::remove_file(&dst);
+    }
+
+    if fs::create_dir_all(verified_model_dir).is_err() {
+        return false;
+    }
+    if fs::hard_link(&candidate, &dst).is_ok() {
+        return true;
+    }
+
+    // Fallback for cross-filesystem installs: atomic temp copy + rename.
+    let tmp = verified_model_dir.join(format!(
+        ".{}.mmproj.tmp.{}",
+        cid.to_hex(),
+        std::process::id()
+    ));
+    match fs::copy(&candidate, &tmp).and_then(|_| fs::rename(&tmp, &dst)) {
+        Ok(()) => true,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            warn!(
+                mmproj = ?candidate,
+                dst = ?dst,
+                %error,
+                "failed to stage companion mmproj projector; model will run text-only"
+            );
+            false
+        }
     }
 }
 

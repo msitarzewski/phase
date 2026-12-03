@@ -19,6 +19,7 @@ export interface ChatToolCall {
 export interface ChatRequestMessage {
   role: ChatRole;
   content: string;
+  images?: string[];
   tool_calls?: ChatToolCall[];
   tool_call_id?: string;
 }
@@ -67,6 +68,7 @@ export interface StoredToolCallRecord {
 export interface StoredChatMessage {
   role: string;
   content: string;
+  images?: string[];
   in_history: boolean;
   evidence?: {
     routed_via?: string | null;

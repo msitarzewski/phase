@@ -64,6 +64,8 @@ pub struct ChatMessage {
     role: String,
     #[serde(default)]
     content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ChatToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +410,20 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         && body.starts_with("Model timed out while loading")
     {
         "Model timed out while loading across the cluster. Try again — weights already cached on helpers will load faster."
+    } else if status == StatusCode::BAD_REQUEST
+        && (body.contains("does not support image inputs") || body.contains("multimodal images"))
+    {
+        "This model is text-only. Switch to a Vision model to analyze images."
+    } else if status == StatusCode::BAD_REQUEST
+        && (body.contains("unsupported image")
+            || body.contains("not valid base64")
+            || body.contains("image MIME header"))
+    {
+        "Only PNG, JPEG, WebP, and GIF images are supported."
+    } else if status == StatusCode::BAD_REQUEST
+        && (body.contains("attached images exceed") || body.contains("exceeds the remote peer"))
+    {
+        "Attached images are too large for this route. Try fewer or smaller images."
     } else if status == StatusCode::BAD_REQUEST
         && body.contains("tool calling requires a llama.cpp backend")
     {

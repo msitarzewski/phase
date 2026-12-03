@@ -1623,32 +1623,52 @@ impl Worker for LlamaCppWorker {
             JobSpec::Inference(spec) => {
                 let inference = spec.clone();
 
-                // The native `/completion` path below is text-only. Silently
-                // discarding protocol-level images would execute a different
-                // job than the signed manifest describes, so reject before
-                // either model loading or backend dispatch.
-                if inference
+                let uses_images = inference
                     .messages
                     .iter()
-                    .any(|message| !message.images.is_empty())
-                {
-                    return Err(WorkerError::BadManifest(
-                        "multimodal images are not supported by the llama.cpp text backend"
-                            .to_string(),
-                    ));
+                    .any(|message| !message.images.is_empty());
+                if uses_images {
+                    let resolved =
+                        resolve_model_path(&self.inner.config.model_dir, &inference.model_cid)
+                            .map_err(|reason| {
+                                tracing::warn!(
+                                    model_cid = %inference.model_cid,
+                                    reason = %reason,
+                                    "multimodal model path resolution failed"
+                                );
+                                WorkerError::BadManifest(
+                                    "multimodal images require a vision-capable model with an mmproj projector"
+                                        .to_string(),
+                                )
+                            })?;
+                    if companion_mmproj_path(&resolved).is_none() {
+                        return Err(WorkerError::BadManifest(
+                            "multimodal images require a vision-capable model with an mmproj projector"
+                                .to_string(),
+                        ));
+                    }
+                    validate_message_images(&inference.messages).map_err(|e| {
+                        WorkerError::BadManifest(format!("invalid multimodal image: {e}"))
+                    })?;
                 }
 
                 // Validate and freeze the exact backend request before model
                 // loading. Sampling fields cross a trust boundary here: they
                 // must not overwrite server-owned fields or rely on
-                // llama.cpp-specific permissive defaults. Tool-calling jobs
-                // take the OpenAI-compatible chat path (llama-server renders
-                // and parses tool calls via `--jinja`); every other job stays
+                // llama.cpp-specific permissive defaults. Tool-calling and
+                // multimodal vision jobs take the OpenAI-compatible chat path
+                // (`llama-server --jinja` + `--mmproj`); every other job stays
                 // on the native template + `/completion` path unchanged.
                 let uses_tools = inference.uses_tools();
-                let mut request = if uses_tools {
+                let uses_chat_completions = uses_tools || uses_images;
+                let mut request = if uses_chat_completions {
                     build_chat_completions_request(&inference).map_err(|e| {
-                        WorkerError::BadManifest(format!("invalid tool request: {e}"))
+                        let label = if uses_tools {
+                            "invalid tool request"
+                        } else {
+                            "invalid multimodal request"
+                        };
+                        WorkerError::BadManifest(format!("{label}: {e}"))
                     })?
                 } else {
                     build_completion_request(&inference)
@@ -1674,7 +1694,7 @@ impl Worker for LlamaCppWorker {
                     .ensure_loaded(&inference.model_cid, false, local_only)
                     .await?;
                 require_local_instance(&model, local_only)?;
-                if !uses_tools && !inference.messages.is_empty() {
+                if !uses_chat_completions && !inference.messages.is_empty() {
                     apply_chat_template(
                         &self.inner.client,
                         &model,
@@ -1701,7 +1721,7 @@ impl Worker for LlamaCppWorker {
                     idle: self.inner.config.per_request_idle_timeout,
                 };
 
-                let stream: JobStream = if uses_tools {
+                let stream: JobStream = if uses_chat_completions {
                     Box::pin(run_inference(
                         client,
                         model,
@@ -1934,6 +1954,12 @@ fn llama_server_command(
     if embeddings {
         cmd.arg("--embeddings");
         cmd.arg("--pooling").arg("mean");
+    } else if let Some(mmproj) = companion_mmproj_path(model) {
+        // Attach the verified local multimodal projector when present.
+        cmd.arg("--mmproj").arg(mmproj);
+    } else {
+        // Never let llama-server attempt unverified auto-downloads of mmproj.
+        cmd.arg("--no-mmproj-auto");
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -2842,7 +2868,7 @@ fn build_chat_completions_request(
         .messages
         .iter()
         .map(openai_chat_message)
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     body.insert("messages".to_string(), serde_json::Value::Array(messages));
 
     // A forced function is expressed as "required" over exactly that one
@@ -2900,7 +2926,170 @@ fn build_chat_completions_request(
     })
 }
 
-fn openai_chat_message(message: &phase_protocol::ChatMessage) -> serde_json::Value {
+pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = 4;
+pub(crate) const MAX_TOTAL_IMAGES_PER_REQUEST: usize = 8;
+pub(crate) const MAX_TOTAL_IMAGE_BASE64_BYTES: usize = 3 * 1024 * 1024;
+
+/// Resolve a verified local companion multimodal projector (`mmproj`) for a
+/// loaded GGUF model path. Checks `<stem>.mmproj.gguf` (content-addressed
+/// verified staging path) first, then a sibling `mmproj*.gguf` in the same
+/// directory. Symlinks and non-GGUF files fail closed to `None`.
+pub(crate) fn companion_mmproj_path(model: &Path) -> Option<PathBuf> {
+    if let (Some(parent), Some(stem)) = (model.parent(), model.file_stem().and_then(|s| s.to_str()))
+    {
+        let staged = parent.join(format!("{stem}.mmproj.gguf"));
+        if std::fs::symlink_metadata(&staged)
+            .ok()
+            .is_some_and(|meta| meta.file_type().is_file() && meta.len() > 0)
+            && crate::runtime_manager::has_gguf_magic(&staged)
+        {
+            return Some(staged);
+        }
+    }
+    crate::runtime_manager::find_sibling_mmproj(model)
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_b64_prefix(b64: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let bytes = b64.as_bytes();
+    if bytes.len() < 16 || !bytes.len().is_multiple_of(4) {
+        return Err("image payload is not valid base64");
+    }
+    // Validate every byte in the entire payload so malformed or injected bytes
+    // are rejected before reaching llama-server.
+    let pad_start = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
+    if bytes.len() - pad_start > 2 {
+        return Err("image payload has invalid base64 padding");
+    }
+    for &b in &bytes[..pad_start] {
+        if b64_val(b).is_none() {
+            return Err("image payload contains non-base64 characters");
+        }
+    }
+    for &b in &bytes[pad_start..] {
+        if b != b'=' {
+            return Err("image payload contains trailing data after base64 padding");
+        }
+    }
+
+    let mut out = Vec::with_capacity(max_bytes);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let v0 = b64_val(chunk[0]).ok_or("invalid base64")?;
+        let v1 = b64_val(chunk[1]).ok_or("invalid base64")?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if out.len() >= max_bytes {
+            break;
+        }
+        if chunk[2] != b'=' {
+            let v2 = b64_val(chunk[2]).ok_or("invalid base64")?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if out.len() >= max_bytes {
+                break;
+            }
+            if chunk[3] != b'=' {
+                let v3 = b64_val(chunk[3]).ok_or("invalid base64")?;
+                out.push((v2 << 6) | v3);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a base64 image (raw base64 or `data:image/...;base64,...`) against
+/// strict PNG, JPEG, WebP, or GIF magic bytes and return a normalized data URL.
+pub(crate) fn image_data_url_from_base64(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    let (declared_mime, payload) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((header, data)) = rest.split_once(',') else {
+            return Err("malformed image data URL");
+        };
+        let Some(mime) = header.strip_suffix(";base64") else {
+            return Err("image data URL must be base64-encoded");
+        };
+        let normalized_mime = match mime.to_ascii_lowercase().as_str() {
+            "image/png" => "image/png",
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/webp" => "image/webp",
+            "image/gif" => "image/gif",
+            _ => return Err("unsupported image type; allowed types are PNG, JPEG, WebP, and GIF"),
+        };
+        (Some(normalized_mime), data)
+    } else {
+        (None, trimmed)
+    };
+
+    if payload.len() > MAX_TOTAL_IMAGE_BASE64_BYTES {
+        return Err("image exceeds maximum size limit");
+    }
+
+    let header = decode_b64_prefix(payload, 12)?;
+    let sniffed_mime = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        "image/webp"
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        return Err("unsupported image format; allowed types are PNG, JPEG, WebP, and GIF");
+    };
+
+    if let Some(declared) = declared_mime {
+        if declared != sniffed_mime {
+            return Err("image MIME header does not match image magic bytes");
+        }
+    }
+
+    Ok(format!("data:{sniffed_mime};base64,{payload}"))
+}
+
+/// Validate all image attachments across chat messages and return total base64
+/// payload bytes.
+pub(crate) fn validate_message_images(
+    messages: &[phase_protocol::ChatMessage],
+) -> Result<usize, String> {
+    let mut total_images = 0usize;
+    let mut total_bytes = 0usize;
+    for message in messages {
+        if message.images.len() > MAX_IMAGES_PER_MESSAGE {
+            return Err(format!(
+                "at most {MAX_IMAGES_PER_MESSAGE} images per message are allowed"
+            ));
+        }
+        for image in &message.images {
+            total_images += 1;
+            if total_images > MAX_TOTAL_IMAGES_PER_REQUEST {
+                return Err(format!(
+                    "at most {MAX_TOTAL_IMAGES_PER_REQUEST} images per request are allowed"
+                ));
+            }
+            let normalized = image_data_url_from_base64(image).map_err(str::to_string)?;
+            total_bytes = total_bytes
+                .checked_add(normalized.len())
+                .ok_or_else(|| "image payload size overflow".to_string())?;
+            if total_bytes > MAX_TOTAL_IMAGE_BASE64_BYTES {
+                return Err("attached images exceed the maximum request payload limit".to_string());
+            }
+        }
+    }
+    Ok(total_bytes)
+}
+
+fn openai_chat_message(message: &phase_protocol::ChatMessage) -> Result<serde_json::Value, String> {
     let role = match message.role {
         ChatRole::System => "system",
         ChatRole::User => "user",
@@ -2909,7 +3098,25 @@ fn openai_chat_message(message: &phase_protocol::ChatMessage) -> serde_json::Val
     };
     let mut object = serde_json::Map::new();
     object.insert("role".to_string(), serde_json::json!(role));
-    object.insert("content".to_string(), serde_json::json!(message.content));
+    if message.images.is_empty() {
+        object.insert("content".to_string(), serde_json::json!(message.content));
+    } else {
+        let mut parts = Vec::with_capacity(message.images.len() + 1);
+        if !message.content.is_empty() {
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": message.content,
+            }));
+        }
+        for image in &message.images {
+            let url = image_data_url_from_base64(image).map_err(str::to_string)?;
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": url },
+            }));
+        }
+        object.insert("content".to_string(), serde_json::Value::Array(parts));
+    }
     if !message.tool_calls.is_empty() {
         let calls = message
             .tool_calls
@@ -2939,7 +3146,7 @@ fn openai_chat_message(message: &phase_protocol::ChatMessage) -> serde_json::Val
     if let Some(name) = &message.name {
         object.insert("name".to_string(), serde_json::json!(name));
     }
-    serde_json::Value::Object(object)
+    Ok(serde_json::Value::Object(object))
 }
 
 fn openai_tool_definition(tool: &ToolDefinition) -> Result<serde_json::Value, String> {

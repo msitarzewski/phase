@@ -65,6 +65,8 @@ pub struct StoredChatMessage {
     pub role: String,
     pub content: String,
     #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default)]
     pub in_history: bool,
     #[serde(default)]
     pub evidence: Option<StoredChatEvidence>,
@@ -456,6 +458,7 @@ mod tests {
                 StoredChatMessage {
                     role: "user".to_string(),
                     content: content.to_string(),
+                    images: Vec::new(),
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -464,6 +467,7 @@ mod tests {
                 StoredChatMessage {
                     role: "assistant".to_string(),
                     content: "Here is the Mermaid architecture diagram.".to_string(),
+                    images: Vec::new(),
                     in_history: true,
                     evidence: None,
                     shard_summary: None,

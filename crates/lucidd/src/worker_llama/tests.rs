@@ -2939,3 +2939,131 @@ fn test_llama_binary() -> &'static Path {
         Path::new("/opt/llama/llama-server")
     }
 }
+
+#[test]
+fn image_data_url_validates_allowed_magic_bytes_and_rejects_svg_or_mismatches() {
+    // 1x1 PNG (starts with 0x89 'P' 'N' 'G' \r \n 0x1a \n)
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    assert_eq!(
+        image_data_url_from_base64(png_b64).unwrap(),
+        format!("data:image/png;base64,{png_b64}")
+    );
+    assert_eq!(
+        image_data_url_from_base64(&format!("data:image/png;base64,{png_b64}")).unwrap(),
+        format!("data:image/png;base64,{png_b64}")
+    );
+    // Declared MIME mismatch must fail closed.
+    assert!(image_data_url_from_base64(&format!("data:image/jpeg;base64,{png_b64}")).is_err());
+
+    // Valid JPEG magic (FF D8 FF E0 ...)
+    let jpeg_b64 = "/9j/4AAQSkZJRgABAQEASABIAAD/";
+    assert_eq!(
+        image_data_url_from_base64(jpeg_b64).unwrap(),
+        format!("data:image/jpeg;base64,{jpeg_b64}")
+    );
+
+    // Valid GIF89a magic
+    let gif_b64 = "R0lGODlhAQABAAAAACw=";
+    assert_eq!(
+        image_data_url_from_base64(gif_b64).unwrap(),
+        format!("data:image/gif;base64,{gif_b64}")
+    );
+
+    // Valid WebP magic (RIFF....WEBP)
+    let webp_b64 = "UklGRh4AAABXRUJQVlA4";
+    assert_eq!(
+        image_data_url_from_base64(webp_b64).unwrap(),
+        format!("data:image/webp;base64,{webp_b64}")
+    );
+
+    // SVG / HTML / arbitrary text must be rejected.
+    let svg_b64 = "PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
+    assert!(image_data_url_from_base64(svg_b64).is_err());
+    assert!(image_data_url_from_base64(&format!("data:image/svg+xml;base64,{svg_b64}")).is_err());
+    assert!(image_data_url_from_base64("not-valid-base64!!!").is_err());
+}
+
+#[test]
+fn openai_chat_message_encodes_multimodal_images_as_content_parts() {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let msg = phase_protocol::ChatMessage {
+        role: ChatRole::User,
+        content: "What is in this screenshot?".to_string(),
+        images: vec![png_b64.to_string()],
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        name: None,
+    };
+    let encoded = openai_chat_message(&msg).unwrap();
+    let parts = encoded["content"]
+        .as_array()
+        .expect("multimodal content array");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "What is in this screenshot?");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        format!("data:image/png;base64,{png_b64}")
+    );
+}
+
+#[test]
+fn llama_server_command_attaches_companion_mmproj_or_disables_auto_download() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let model = dir.path().join("abcdef.gguf");
+    std::fs::write(&model, b"GGUF\x03\x00\x00\x00weights").unwrap();
+    let key = LlamaApiKey::generate().unwrap();
+
+    // Without companion mmproj -> passes --no-mmproj-auto
+    let cmd_text = llama_server_command(
+        test_llama_binary(),
+        &model,
+        18080,
+        &key,
+        99,
+        8192,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    let args_text: Vec<String> = cmd_text
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(args_text.iter().any(|a| a == "--no-mmproj-auto"));
+    assert!(!args_text.iter().any(|a| a == "--mmproj"));
+
+    // With companion mmproj -> passes --mmproj <path>
+    let mmproj = dir.path().join("abcdef.mmproj.gguf");
+    std::fs::write(&mmproj, b"GGUF\x03\x00\x00\x00projector").unwrap();
+    let cmd_vision = llama_server_command(
+        test_llama_binary(),
+        &model,
+        18080,
+        &key,
+        99,
+        8192,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    let args_vision: Vec<String> = cmd_vision
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let idx = args_vision
+        .iter()
+        .position(|a| a == "--mmproj")
+        .expect("--mmproj flag present");
+    assert_eq!(args_vision[idx + 1], mmproj.to_string_lossy());
+    assert!(!args_vision.iter().any(|a| a == "--no-mmproj-auto"));
+}

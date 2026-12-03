@@ -95,6 +95,10 @@ pub struct ApprovedModelSource {
     pub name: String,
     pub path: PathBuf,
     pub source: String,
+    /// Optional companion multimodal projector GGUF (`mmproj`) for vision models
+    /// (for example Ollama's `application/vnd.ollama.image.projector` blob).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<PathBuf>,
 }
 
 /// Persistent user-approved node configuration.
@@ -417,6 +421,11 @@ fn validate_node_config(cfg: &NodeConfig) -> Result<()> {
     for src in &cfg.approved_model_sources {
         if !src.path.is_absolute() {
             bail!("approved_model_sources path must be absolute");
+        }
+        if let Some(mmproj) = &src.mmproj_path {
+            if !mmproj.is_absolute() {
+                bail!("approved_model_sources mmproj_path must be absolute");
+            }
         }
     }
     if cfg.bootstrap_peers.len() > MAX_BOOTSTRAP_PEERS {
