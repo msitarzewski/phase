@@ -188,6 +188,7 @@
   let latestReq = $derived<TelemetryRequest | null>(
     activeReq ?? telemetry?.recent_requests[0] ?? null,
   );
+  let isCircleClient = $derived(latestReq?.endpoint === "circle");
   let activeStageIndex = $derived.by(() => {
     if (!latestReq) return -1;
     switch (latestReq.phase) {
@@ -526,10 +527,10 @@
           marker-end={activeReq || activeStageIndex >= 1 ? "url(#arrow-send)" : "url(#arrow-dim)"}
         />
         <text x="188" y="84" text-anchor="end" class="flow-edge-label">
-          {latestReq ? `/${latestReq.endpoint}` : "POST /api/chat"}
+          {isCircleClient ? "/phase/job-relay" : latestReq ? `/${latestReq.endpoint}` : "POST /api/chat"}
         </text>
         <text x="188" y="96" text-anchor="end" class="flow-edge-sub">
-          {activeReq ? activeReq.phase : "loopback"}
+          {activeReq ? activeReq.phase : isCircleClient ? "Noise" : "loopback"}
         </text>
 
         <!-- Router -> Client return Stream & Verify arc -->
@@ -554,7 +555,9 @@
               ? "done"
               : latestReq?.phase === "streaming"
                 ? `${latestReq.tokens} tok`
-                : "NDJSON"}
+                : isCircleClient
+                  ? "Noise"
+                  : "NDJSON"}
         </text>
 
         <!-- Fan-out & Return Connectors from Router to Compute Nodes -->
@@ -611,9 +614,13 @@
             class:led-live={Boolean(activeReq)}
             class:led-ok={!activeReq && latestReq?.phase === "done"}
           />
-          <text x="156" y="29" class="flow-node-title">Local Client</text>
+          <text x="156" y="29" class="flow-node-title">
+            {isCircleClient ? "Circle Client" : "Local Client"}
+          </text>
           <text x="144" y="46" class="flow-node-sub">
-            {latestReq ? `Chat · TTFT ${formatMs(latestReq.ttft_ms)}` : "LUCID Chat / Open WebUI"}
+            {latestReq
+              ? `${isCircleClient ? "Remote" : "Chat"} · TTFT ${formatMs(latestReq.ttft_ms)}`
+              : "LUCID Chat / Open WebUI"}
           </text>
         </g>
 
@@ -709,10 +716,16 @@
               cy="252"
               r="3.8"
               class="flow-led"
-              class:led-live={node.isLocal ? localActive : node.txRate > 0 || node.rxRate > 0}
+              class:led-live={node.isLocal
+                ? localActive
+                : node.isCirclePeer
+                  ? Boolean(activeReq && activeReq.route === "peer" && node.online)
+                  : node.txRate > 0 || node.rxRate > 0}
               class:led-ok={node.isLocal
                 ? !localActive && localReady
-                : node.activeTunnels > 0 && node.txRate === 0 && node.rxRate === 0}
+                : node.isCirclePeer
+                  ? Boolean(node.online && !(activeReq && activeReq.route === "peer"))
+                  : node.activeTunnels > 0 && node.txRate === 0 && node.rxRate === 0}
               class:led-warn={!node.isLocal && node.path === "relayed"}
               class:led-off={!node.isLocal && node.activeTunnels === 0 && (node.path === "unknown" || node.path === "offline")}
             />
@@ -755,7 +768,9 @@
               <text x={left + 10} y="292" class="flow-node-mono">
                 {node.online
                   ? activeReq?.route === "peer"
-                    ? "Serving remote"
+                    ? currentTokS > 0
+                      ? `${currentTokS.toFixed(1)} tok/s`
+                      : "Streaming…"
                     : "Circle ready"
                   : "Offline"}
               </text>
@@ -1044,7 +1059,11 @@
         {#each [...telemetry.active_requests, ...telemetry.recent_requests].slice(0, 8) as req (req.id)}
           <div class="rt-row" class:live={req.total_ms === null}>
             <span class="rt-model mono truncate" title={req.model}>{req.model}</span>
-            <span class="rt-route">{routeBadge(req.route, activeHelperCount)}</span>
+            <span class="rt-route">
+              {req.endpoint === "circle"
+                ? `Circle · ${routeBadge(req.route, activeHelperCount)}`
+                : routeBadge(req.route, activeHelperCount)}
+            </span>
             <span class="mono">{formatMs(req.ttft_ms)}</span>
             <span class="mono accent">
               {req.tok_per_s > 0 ? `${req.tok_per_s.toFixed(1)}` : "—"}

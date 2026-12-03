@@ -25,14 +25,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use lucidd::content::{ContentPlane, ContentPlaneConfig, LocalGgufActivation};
 use lucidd::echo::EchoWorker;
-use lucidd::ollama::{AppState, ResidentModel, ResidentModelsProvider};
+use lucidd::ollama::{AppState, ResidentModel, ResidentModelsProvider, TelemetryTracker};
 use lucidd::registry::DhtTransport;
 use lucidd::reputation::{
     EvidenceRuntime, OperatorOverride, DEFAULT_EVIDENCE_RETENTION, MAX_OPERATOR_OVERRIDES,
 };
 use lucidd::router::queue::{SlotQueue, SlotQueueConfig};
 use lucidd::router::{
-    make_inbound_relay_handlers_with_queue, RedundantVerificationConfig, Router as LucidRouter,
+    make_inbound_relay_handlers_with_queue_and_telemetry, RedundantVerificationConfig,
+    Router as LucidRouter,
 };
 use lucidd::{
     LlamaCppConfig, LlamaCppWorker, MlxConfig, MlxWorker, ModelRegistry, PhaseNetDhtTransport,
@@ -2089,12 +2090,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     });
 
+    // Metadata-only Activity Monitor telemetry shared across local HTTP calls
+    // and inbound Trusted Circle relay jobs. Never records prompts or PeerIds.
+    let monitor_telemetry = Arc::new(TelemetryTracker::default());
+
     // Register the inbound peer-relay handler so other peers can ask us
     // to serve work. Only installed when we have a local worker —
     // consume-only nodes can't help anyone.
     if let (Some(worker), Some(queue)) = (local_worker.clone(), slot_queue.clone()) {
-        let handlers =
-            make_inbound_relay_handlers_with_queue(worker, registry.clone(), policy.clone(), queue);
+        let handlers = make_inbound_relay_handlers_with_queue_and_telemetry(
+            worker,
+            registry.clone(),
+            policy.clone(),
+            queue,
+            monitor_telemetry.clone(),
+            local_worker_uses_rpc_offload,
+        );
         if let Err(e) = discovery.set_job_relay_handler(Some(handlers.batch)).await {
             tracing::warn!(error = %e, "set_job_relay_handler failed");
         }
@@ -2447,6 +2458,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr.ip().to_canonical().is_loopback(),
         resident_models_provider,
         rpc_traffic_tracker,
+        Some(monitor_telemetry),
     );
 
     let ac_sleep_guard =

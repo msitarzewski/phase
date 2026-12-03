@@ -2778,6 +2778,11 @@ struct InboundRelayContext {
     /// Its remote ceiling follows `max_concurrent_remote_jobs` live.
     slots: Arc<SlotQueue>,
     replay_cache: Arc<RemoteReplayCache>,
+    /// Optional metadata-only Activity Monitor telemetry tracker shared with
+    /// `/api/lucid/telemetry`. Never receives prompts, replies, PeerIds, or IPs.
+    telemetry: Option<Arc<crate::ollama::TelemetryTracker>>,
+    /// Whether the local worker dispatches layers over trusted-circle shard-RPC.
+    sharded_route: bool,
 }
 
 impl InboundRelayContext {
@@ -2802,6 +2807,16 @@ impl InboundRelayContext {
             policy,
             slots,
             replay_cache: Arc::new(RemoteReplayCache::default()),
+            telemetry: None,
+            sharded_route: false,
+        }
+    }
+
+    fn route_label(&self) -> &'static str {
+        if self.sharded_route {
+            crate::shard_plan::ShardTrustTier::TrustedCircle.trust_label()
+        } else {
+            "local"
         }
     }
 }
@@ -3058,6 +3073,36 @@ pub fn make_inbound_relay_handlers_with_queue(
     ))
 }
 
+/// Build v1 and v2 inbound relay handlers sharing `queue` and metadata-only
+/// Activity Monitor `telemetry` so inbound Trusted Circle inference animates
+/// the host's Activity Monitor pathways without exposing prompts or PeerIds.
+pub fn make_inbound_relay_handlers_with_queue_and_telemetry(
+    worker: Arc<dyn DynWorker>,
+    registry: Arc<ModelRegistry>,
+    policy: Arc<PolicyEngine>,
+    queue: Arc<SlotQueue>,
+    telemetry: Arc<crate::ollama::TelemetryTracker>,
+    sharded_route: bool,
+) -> InboundRelayHandlers {
+    let mut context = InboundRelayContext::with_queue(worker, registry, policy, queue);
+    context.telemetry = Some(telemetry);
+    context.sharded_route = sharded_route;
+    inbound_relay_handlers(context)
+}
+
+fn inbound_done_reason(completion: &Completion, error: Option<&String>) -> &'static str {
+    if error.is_some() {
+        return "error";
+    }
+    match completion {
+        Completion::Stop | Completion::ToolCalls => "stop",
+        Completion::Length => "length",
+        Completion::Cancelled => "cancelled",
+        Completion::Error => "error",
+        _ => "stop",
+    }
+}
+
 fn inbound_relay_handlers(context: InboundRelayContext) -> InboundRelayHandlers {
     InboundRelayHandlers {
         batch: make_inbound_relay_handler_with_context(context.clone()),
@@ -3122,6 +3167,13 @@ fn make_inbound_relay_stream_handler_with_context(
                 }
             };
 
+            let route_label = context.route_label();
+            let telemetry_guard = context.telemetry.as_ref().map(|tracker| {
+                let guard = tracker.begin("circle", &model_id);
+                guard.set_routed(&model_id, Some(route_label), Some(route_label));
+                guard
+            });
+
             let frame = |sequence, kind| JobRelayStreamFrame {
                 schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
                 job_id: open.job_id,
@@ -3182,6 +3234,9 @@ fn make_inbound_relay_stream_handler_with_context(
                     let mut status = Some(ticket.status());
                     loop {
                         if let Some(status) = status.take() {
+                            if let Some(guard) = telemetry_guard.as_ref() {
+                                guard.set_queued(Some(status));
+                            }
                             let Some(update) =
                                 progress_frame(sequence, queue::queued_progress(status))
                             else {
@@ -3200,6 +3255,9 @@ fn make_inbound_relay_stream_handler_with_context(
                                 TicketUpdate::Granted(permit) => break permit,
                                 TicketUpdate::Moved(changed) => status = Some(changed),
                                 TicketUpdate::Closed => {
+                                    if let Some(guard) = telemetry_guard {
+                                        guard.fail("busy");
+                                    }
                                     let _ = send_live_handler_frame_before(
                                         &frames,
                                         frame(sequence, JobRelayStreamFrameKind::Failed {
@@ -3221,6 +3279,9 @@ fn make_inbound_relay_stream_handler_with_context(
                                     &model_id,
                                     false,
                                 ) {
+                                    if let Some(guard) = telemetry_guard {
+                                        guard.fail("refused");
+                                    }
                                     let _ = send_live_handler_frame_before(
                                         &frames,
                                         frame(sequence, JobRelayStreamFrameKind::Failed {
@@ -3235,6 +3296,9 @@ fn make_inbound_relay_stream_handler_with_context(
                                 status = Some(ticket.status());
                             }
                             _ = tokio::time::sleep_until(wait_deadline) => {
+                                if let Some(guard) = telemetry_guard {
+                                    guard.fail("timeout");
+                                }
                                 let reason = if queue_limited {
                                     QUEUE_WAIT_TIMEOUT_REASON
                                 } else if expiry_limited {
@@ -3257,12 +3321,18 @@ fn make_inbound_relay_stream_handler_with_context(
                 }
             };
             if sequence > 0 {
+                if let Some(guard) = telemetry_guard.as_ref() {
+                    guard.clear_queued();
+                }
                 // The job waited: everything that can change meanwhile is
                 // checked again before it reaches the worker. Returning
                 // drops the slot permit, which passes the slot on.
                 if let Err(reason) =
                     recheck_queued_inbound(&context, &job, delivering_peer, &model_id, true)
                 {
+                    if let Some(guard) = telemetry_guard {
+                        guard.fail("refused");
+                    }
                     let _ = send_live_handler_frame_before(
                         &frames,
                         frame(
@@ -3305,6 +3375,9 @@ fn make_inbound_relay_stream_handler_with_context(
                             Ok(Err(error)) => bounded_reason(&format!("local worker dispatch failed: {error}")),
                             Err(_) => "remote job deadline reached during dispatch".to_string(),
                         };
+                        if let Some(guard) = telemetry_guard {
+                            guard.fail("dispatch_error");
+                        }
                         let kind = if sequence == 0 {
                             JobRelayStreamFrameKind::Rejected { reason }
                         } else {
@@ -3350,11 +3423,16 @@ fn make_inbound_relay_stream_handler_with_context(
 
             let mut saw_terminal = false;
             let mut saw_output = false;
+            let mut final_completion_tokens: Option<u64> = None;
+            let mut final_done_reason: &'static str = "stop";
             let mut controls_open = true;
             let mut keepalive_at = TokioInstant::now() + keepalive_every;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => {
+                        if let Some(guard) = telemetry_guard {
+                            guard.fail("timeout");
+                        }
                         handle.cancel();
                         let _ = frames.try_send(JobRelayStreamFrame {
                             schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
@@ -3412,10 +3490,29 @@ fn make_inbound_relay_stream_handler_with_context(
                             return;
                         }
                         saw_terminal = terminal;
-                        saw_output |= matches!(event, JobEvent::Output(_));
+                        match &event {
+                            JobEvent::Output(_) => {
+                                saw_output = true;
+                                if let Some(guard) = telemetry_guard.as_ref() {
+                                    guard.record_token();
+                                }
+                            }
+                            JobEvent::Final { result, error } => {
+                                if result.metrics.completion_tokens > 0 {
+                                    final_completion_tokens =
+                                        Some(result.metrics.completion_tokens);
+                                }
+                                final_done_reason =
+                                    inbound_done_reason(&result.completion, error.as_ref());
+                            }
+                            _ => {}
+                        }
                         let payload = match serde_json::to_vec(&event) {
                             Ok(payload) => payload,
                             Err(error) => {
+                                if let Some(guard) = telemetry_guard {
+                                    guard.fail("encode_error");
+                                }
                                 let _ = send_live_handler_frame_before(&frames, JobRelayStreamFrame {
                                     schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
                                     job_id: open.job_id,
@@ -3447,6 +3544,9 @@ fn make_inbound_relay_stream_handler_with_context(
             }
 
             if !saw_terminal {
+                if let Some(guard) = telemetry_guard {
+                    guard.fail("execution_error");
+                }
                 let _ = send_live_handler_frame_before(
                     &frames,
                     JobRelayStreamFrame {
@@ -3466,6 +3566,9 @@ fn make_inbound_relay_stream_handler_with_context(
 
             match timeout_at(deadline, handle.finish()).await {
                 Err(_) => {
+                    if let Some(guard) = telemetry_guard {
+                        guard.fail("timeout");
+                    }
                     let _ = frames.try_send(JobRelayStreamFrame {
                         schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
                         job_id: open.job_id,
@@ -3477,6 +3580,13 @@ fn make_inbound_relay_stream_handler_with_context(
                 }
                 Ok(Ok(receipt)) => match serde_json::to_vec(&receipt) {
                     Ok(payload) => {
+                        if let Some(guard) = telemetry_guard {
+                            guard.finish(
+                                final_done_reason,
+                                Some(route_label),
+                                final_completion_tokens,
+                            );
+                        }
                         let _ = send_live_handler_frame_before(
                             &frames,
                             JobRelayStreamFrame {
@@ -3490,6 +3600,9 @@ fn make_inbound_relay_stream_handler_with_context(
                         .await;
                     }
                     Err(error) => {
+                        if let Some(guard) = telemetry_guard {
+                            guard.fail("encode_error");
+                        }
                         let _ = send_live_handler_frame_before(
                             &frames,
                             JobRelayStreamFrame {
@@ -3506,6 +3619,9 @@ fn make_inbound_relay_stream_handler_with_context(
                     }
                 },
                 Ok(Err(error)) => {
+                    if let Some(guard) = telemetry_guard {
+                        guard.fail("receipt_error");
+                    }
                     let _ = send_live_handler_frame_before(
                         &frames,
                         JobRelayStreamFrame {
@@ -3582,16 +3698,26 @@ fn make_inbound_relay_handler_with_context_and_timeout(
         let context = context.clone();
         Box::pin(async move {
             let deadline = TokioInstant::now() + job_timeout;
+            let route_label = context.route_label();
             let execution = timeout_at(deadline, async {
-                let (permit, job, _model_id) =
+                let (permit, job, model_id) =
                     prepare_inbound_relay(delivering_peer, bytes, None, &context, admit_batch_slot)
                         .await?;
-                let (handle, stream) = context
-                    .worker
-                    .execute_boxed(job)
-                    .await
-                    .map_err(|error| format!("local worker dispatch failed: {error}"))?;
-                Ok((permit, handle, stream))
+                let telemetry_guard = context.telemetry.as_ref().map(|tracker| {
+                    let guard = tracker.begin("circle", &model_id);
+                    guard.set_routed(&model_id, Some(route_label), Some(route_label));
+                    guard
+                });
+                let (handle, stream) = match context.worker.execute_boxed(job).await {
+                    Ok(exec) => exec,
+                    Err(error) => {
+                        if let Some(guard) = telemetry_guard {
+                            guard.fail("dispatch_error");
+                        }
+                        return Err(format!("local worker dispatch failed: {error}"));
+                    }
+                };
+                Ok((permit, handle, stream, telemetry_guard))
             })
             .await;
             let execution = match execution {
@@ -3601,7 +3727,7 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             // Keep the shared validator's permit alive through the entire v1
             // batch drain and receipt/response encoding, matching the legacy
             // handler's semaphore lifetime.
-            let (_permit, handle, mut stream) = match execution {
+            let (_permit, handle, mut stream, telemetry_guard) = match execution {
                 Ok(execution) => execution,
                 Err(reason) => {
                     warn!(%reason, "relay: rejecting inbound batch request");
@@ -3610,11 +3736,34 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             };
 
             let mut events: Vec<JobEvent> = Vec::new();
+            let mut final_completion_tokens: Option<u64> = None;
+            let mut final_done_reason: &'static str = "stop";
             loop {
                 match timeout_at(deadline, futures::StreamExt::next(&mut stream)).await {
-                    Ok(Some(event)) => events.push(event),
+                    Ok(Some(event)) => {
+                        match &event {
+                            JobEvent::Output(_) => {
+                                if let Some(guard) = telemetry_guard.as_ref() {
+                                    guard.record_token();
+                                }
+                            }
+                            JobEvent::Final { result, error } => {
+                                if result.metrics.completion_tokens > 0 {
+                                    final_completion_tokens =
+                                        Some(result.metrics.completion_tokens);
+                                }
+                                final_done_reason =
+                                    inbound_done_reason(&result.completion, error.as_ref());
+                            }
+                            _ => {}
+                        }
+                        events.push(event);
+                    }
                     Ok(None) => break,
                     Err(_) => {
+                        if let Some(guard) = telemetry_guard {
+                            guard.fail("timeout");
+                        }
                         handle.cancel();
                         return JobRelayResponse::Err {
                             reason: "remote batch job drain deadline reached".to_string(),
@@ -3642,6 +3791,9 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                     Vec::new()
                 }
                 Err(_) => {
+                    if let Some(guard) = telemetry_guard {
+                        guard.fail("timeout");
+                    }
                     return JobRelayResponse::Err {
                         reason: "remote batch receipt deadline reached".to_string(),
                     };
@@ -3651,11 +3803,21 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             let encoded = match serde_json::to_vec(&events) {
                 Ok(b) => b,
                 Err(e) => {
+                    if let Some(guard) = telemetry_guard {
+                        guard.fail("encode_error");
+                    }
                     return JobRelayResponse::Err {
                         reason: format!("encode events: {e}"),
                     };
                 }
             };
+            if let Some(guard) = telemetry_guard {
+                guard.finish(
+                    final_done_reason,
+                    Some(route_label),
+                    final_completion_tokens,
+                );
+            }
             JobRelayResponse::Ok {
                 events: encoded,
                 receipt: receipt_bytes,

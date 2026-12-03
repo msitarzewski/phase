@@ -15,7 +15,7 @@
 
 ## Install in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc23`** (adds a full-window Chat-first Consumer view and stripped-down tray helper for Client Mode & Tor/TailsOS devices with zero provider screens, fixes case-insensitive `serve_models` policy matching for mixed-case LM Studio models, and logs inbound relay rejections — building on `v0.2.0-rc22` circle device visibility and live inline peer naming).
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, and both LUCID Desktop (**Settings → Software Updates** / top-bar **Update** pill) and the CLI (`lucidd update`) support verified updates. Latest beta download: **`v0.2.0-rc24`** (brings the metadata-only **Activity Monitor** to Simple / Client Mode topbar & tray helper without provider clutter, and wires inbound `Circle Client` relay telemetry into the host's Activity Monitor so local GPU and sharded helper pathways animate live during remote circle chats — building on `v0.2.0-rc23` Chat-first Consumer UI and verified Windows Client Mode chat).
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash

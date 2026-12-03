@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc23</code></strong> (see <a href="#v020-rc23">what's new in <code>v0.2.0-rc23</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc24</code></strong> (see <a href="#v020-rc24">what's new in <code>v0.2.0-rc24</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,21 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc23</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc24</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc24">
+    <h3>LUCID <code>v0.2.0-rc24</code> <span class="pill ok">Latest download · v0.2.0-rc24</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Activity Monitor in Simple / Client Mode and live inbound Trusted Circle pathway telemetry on hosts:</p>
+    <ul class="list">
+      <li><strong>Activity Monitor in Simple / Client Mode:</strong> Added a clean <strong>Monitor</strong> button to the Consumer Mode topbar and restored <strong>Activity Monitor</strong> in the Client Mode tray helper—letting every device inspect live topology, throughput, and round-trips without exposing provider dashboards or GPU sliders.</li>
+      <li><strong>Live Inbound <code>Circle Client</code> Telemetry (Metadata-Only):</strong> Shared <code>TelemetryTracker</code> between local HTTP endpoints and inbound libp2p <code>/phase/job-relay</code> handlers so host devices animate every active pathway (<code>Circle Client → LUCID Coordinator → This Device + Helpers</code>), live <code>tok/s</code>, and <code>Circle · …</code> round-trips while serving remote circle chats—still recording zero prompts, replies, PeerIds, or IPs.</li>
+      <li><strong>Client Mode Flow Polish:</strong> Pulses the remote Circle Device LED and shows live decode throughput directly inside the Circle Device card while streaming from a remote host.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc23">
-    <h3>LUCID <code>v0.2.0-rc23</code> <span class="pill ok">Latest download · v0.2.0-rc23</span></h3>
+    <h3>LUCID <code>v0.2.0-rc23</code> <span class="pill">Earlier beta · v0.2.0-rc23</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Chat-first Consumer UI for Client Mode &amp; Tor/TailsOS devices, ultra-clean tray helper, and case-insensitive remote model policy matching:</p>
     <ul class="list">

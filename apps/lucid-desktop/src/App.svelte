@@ -1212,6 +1212,9 @@
 
     <div class="actions">
       {#if consumerView}
+        <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
+          Monitor
+        </button>
         <button
           class="ghost"
           onclick={() => (showJoinModal = true)}

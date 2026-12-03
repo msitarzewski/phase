@@ -410,22 +410,31 @@ impl AppState {
         loopback_bind: bool,
         resident_models_provider: ResidentModelsProvider,
     ) -> Router {
-        build_router(self, loopback_bind, Some(resident_models_provider), None)
+        build_router(
+            self,
+            loopback_bind,
+            Some(resident_models_provider),
+            None,
+            None,
+        )
     }
 
     /// Build the HTTP router with residency telemetry plus live encrypted
-    /// `/phase/shard-rpc/1.0.0` byte counters for `/api/lucid/telemetry`.
+    /// `/phase/shard-rpc/1.0.0` byte counters and shared request telemetry for
+    /// `/api/lucid/telemetry`.
     pub fn router_with_monitor(
         self,
         loopback_bind: bool,
         resident_models_provider: ResidentModelsProvider,
         rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
+        telemetry: Option<Arc<TelemetryTracker>>,
     ) -> Router {
         build_router(
             self,
             loopback_bind,
             Some(resident_models_provider),
             rpc_traffic,
+            telemetry,
         )
     }
 }
@@ -445,24 +454,24 @@ struct MonitorState {
 const MAX_RECENT_TELEMETRY_REQUESTS: usize = 16;
 
 #[derive(Debug, Clone, Serialize)]
-struct RequestTelemetrySnapshot {
-    id: u64,
-    endpoint: &'static str,
-    model: String,
-    phase: &'static str,
-    route: Option<String>,
-    trust_label: Option<String>,
-    started_at_ms: u64,
-    elapsed_ms: u64,
-    ttft_ms: Option<u64>,
-    total_ms: Option<u64>,
-    tokens: u64,
-    tok_per_s: f64,
-    done_reason: Option<String>,
+pub(crate) struct RequestTelemetrySnapshot {
+    pub(crate) id: u64,
+    pub(crate) endpoint: &'static str,
+    pub(crate) model: String,
+    pub(crate) phase: &'static str,
+    pub(crate) route: Option<String>,
+    pub(crate) trust_label: Option<String>,
+    pub(crate) started_at_ms: u64,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) ttft_ms: Option<u64>,
+    pub(crate) total_ms: Option<u64>,
+    pub(crate) tokens: u64,
+    pub(crate) tok_per_s: f64,
+    pub(crate) done_reason: Option<String>,
     /// 1-based place in the slot queue while `phase == "queued"`.
-    queue_position: Option<u32>,
+    pub(crate) queue_position: Option<u32>,
     /// Queue length while `phase == "queued"`.
-    queue_depth: Option<u32>,
+    pub(crate) queue_depth: Option<u32>,
 }
 
 struct ActiveRequestRecord {
@@ -522,12 +531,16 @@ struct TelemetryInner {
 /// telemetry. Prompt text, reply text, peer identifiers, and network addresses
 /// are never passed into this struct.
 #[derive(Default)]
-struct TelemetryTracker {
+pub struct TelemetryTracker {
     inner: std::sync::Mutex<TelemetryInner>,
 }
 
 impl TelemetryTracker {
-    fn begin(self: &Arc<Self>, endpoint: &'static str, model: &str) -> RequestTelemetryGuard {
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        endpoint: &'static str,
+        model: &str,
+    ) -> RequestTelemetryGuard {
         let mut inner = self
             .inner
             .lock()
@@ -689,7 +702,9 @@ impl TelemetryTracker {
         }
     }
 
-    fn snapshot(&self) -> (Vec<RequestTelemetrySnapshot>, Vec<RequestTelemetrySnapshot>) {
+    pub(crate) fn snapshot(
+        &self,
+    ) -> (Vec<RequestTelemetrySnapshot>, Vec<RequestTelemetrySnapshot>) {
         let inner = self
             .inner
             .lock()
@@ -704,19 +719,32 @@ impl TelemetryTracker {
     }
 }
 
-struct RequestTelemetryGuard {
+pub(crate) struct RequestTelemetryGuard {
     tracker: Arc<TelemetryTracker>,
     id: u64,
     finished: bool,
 }
 
 impl RequestTelemetryGuard {
-    fn set_routed(&self, resolved_model: &str, route: Option<&str>, trust_label: Option<&str>) {
+    pub(crate) fn set_routed(
+        &self,
+        resolved_model: &str,
+        route: Option<&str>,
+        trust_label: Option<&str>,
+    ) {
         self.tracker
             .set_routed(self.id, resolved_model, route, trust_label);
     }
 
-    fn record_token(&self) {
+    pub(crate) fn set_queued(&self, status: Option<QueueStatus>) {
+        self.tracker.set_queued(self.id, status);
+    }
+
+    pub(crate) fn clear_queued(&self) {
+        self.tracker.clear_queued(self.id);
+    }
+
+    pub(crate) fn record_token(&self) {
         self.tracker.record_token(self.id);
     }
 
@@ -727,7 +755,12 @@ impl RequestTelemetryGuard {
         }
     }
 
-    fn finish(mut self, done_reason: &str, trust_label: Option<&str>, final_tokens: Option<u64>) {
+    pub(crate) fn finish(
+        mut self,
+        done_reason: &str,
+        trust_label: Option<&str>,
+        final_tokens: Option<u64>,
+    ) {
         self.finished = true;
         let phase = if matches!(done_reason, "error" | "cancelled") {
             "error"
@@ -738,7 +771,7 @@ impl RequestTelemetryGuard {
             .complete(self.id, phase, Some(done_reason), trust_label, final_tokens);
     }
 
-    fn fail(mut self, reason: &str) {
+    pub(crate) fn fail(mut self, reason: &str) {
         self.finished = true;
         self.tracker
             .complete(self.id, "error", Some(reason), None, None);
@@ -1075,7 +1108,7 @@ async fn require_loopback_host(request: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState, loopback_bind: bool) -> Router {
-    build_router(state, loopback_bind, None, None)
+    build_router(state, loopback_bind, None, None, None)
 }
 
 fn build_router(
@@ -1083,9 +1116,10 @@ fn build_router(
     loopback_bind: bool,
     resident_models_provider: Option<ResidentModelsProvider>,
     rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
+    telemetry: Option<Arc<TelemetryTracker>>,
 ) -> Router {
     let monitor = MonitorState {
-        telemetry: Arc::new(TelemetryTracker::default()),
+        telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
         rpc_traffic,
         resident_models: resident_models_provider.clone(),
         queue: state.router.slot_queue().cloned(),

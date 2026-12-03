@@ -4109,3 +4109,66 @@ async fn virtual_chat_skips_waiting_quorum_and_local_only_skips_ready_rpc_plan()
     assert!(matches!(ready.decision.via, RouteVia::TrustedCircleSharded));
     assert!(router.ready_chat_model("auto", true, false).await.is_none());
 }
+
+#[tokio::test]
+async fn inbound_circle_relay_records_metadata_only_telemetry() {
+    let worker = HeldWorker::new();
+    let client = NodeIdentity::generate();
+    let client_peer = peer_id_of(&client);
+    let policy = queue_test_policy();
+    let queue = SlotQueue::with_policy(SlotQueueConfig::default(), policy.clone());
+    let telemetry = Arc::new(crate::ollama::TelemetryTracker::default());
+    let handlers = make_inbound_relay_handlers_with_queue_and_telemetry(
+        Arc::new(worker.clone()),
+        registry_with_model("qwen3-mini").await,
+        policy,
+        queue,
+        Arc::clone(&telemetry),
+        true,
+    );
+    let manifest = inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    let mut running = start_live_relay(&handlers.stream, client_peer, &manifest, 30_000);
+    assert!(matches!(
+        next_frame(&mut running).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+
+    let (active, recent) = telemetry.snapshot();
+    assert_eq!(active.len(), 1, "active circle request should be tracked");
+    assert!(recent.is_empty());
+    assert_eq!(active[0].endpoint, "circle");
+    assert_eq!(active[0].model, "qwen3-mini");
+    assert_eq!(active[0].route.as_deref(), Some("trusted-circle-sharded"));
+
+    worker.release_one();
+    loop {
+        let frame = next_frame(&mut running).await;
+        if matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. }) {
+            break;
+        }
+    }
+    running.task.await.unwrap();
+
+    let (active, recent) = telemetry.snapshot();
+    assert!(active.is_empty());
+    assert_eq!(recent.len(), 1);
+    let done = &recent[0];
+    assert_eq!(done.endpoint, "circle");
+    assert_eq!(done.model, "qwen3-mini");
+    assert_eq!(done.route.as_deref(), Some("trusted-circle-sharded"));
+    assert_eq!(done.trust_label.as_deref(), Some("trusted-circle-sharded"));
+    assert_eq!(done.phase, "done");
+    assert!(done.tokens >= 1);
+    assert!(done.total_ms.is_some());
+
+    let serialized = serde_json::to_string(done).unwrap();
+    assert!(
+        !serialized.contains(&client_peer.to_string()),
+        "PeerId must never appear in telemetry"
+    );
+    assert!(
+        !serialized.contains("hello"),
+        "prompt text must never appear in telemetry"
+    );
+}
