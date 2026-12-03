@@ -2255,3 +2255,47 @@ fn gguf_import_hashes_every_time_without_unix_file_identity() {
     let changed = import_gguf_bytes(&store, dir.path(), &source, &verified, cache).unwrap();
     assert_ne!(original.0, changed.0);
 }
+
+#[tokio::test]
+async fn catalog_partial_refresh_keeps_models_of_healthy_peers() {
+    let transport = Arc::new(MockTransport::default());
+    let identities = (0..2).map(|_| NodeIdentity::generate()).collect::<Vec<_>>();
+    let peers = identities
+        .iter()
+        .map(|id| peer_id_from_ed25519_pubkey(&id.verifying_key().to_bytes()).unwrap())
+        .collect::<Vec<_>>();
+    *transport.catalog_providers.lock().unwrap() = Some(peers.clone());
+    for (i, identity) in identities.iter().enumerate() {
+        let mut caps = sample_caps();
+        caps.model_id = format!("model-{i}");
+        caps.model_cid = ModelCid([i as u8 + 1; 32]);
+        let snapshot = SignedCatalog::sign(
+            vec![CatalogModel {
+                caps,
+                size_bytes: None,
+                format: None,
+            }],
+            identity,
+        )
+        .unwrap();
+        transport.install_record(catalog_publisher_key(&peers[i]), snapshot.encode().unwrap());
+    }
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+    assert_eq!(registry.discover_network_models().await.unwrap().len(), 2);
+
+    // Peer 1 answers nothing this round (partial refresh). Its model must stay.
+    transport.replace_records(catalog_publisher_key(&peers[1]), Vec::new());
+    registry.network_catalog.write().await.refreshed = None;
+    assert_eq!(
+        registry.discover_network_models().await.unwrap().len(),
+        2,
+        "a healthy peer's model must survive a partial refresh"
+    );
+
+    // A peer that is no longer discovered is removed.
+    *transport.catalog_providers.lock().unwrap() = Some(vec![peers[0]]);
+    registry.network_catalog.write().await.refreshed = None;
+    let models = registry.discover_network_models().await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].caps.model_cid, ModelCid([1; 32]));
+}
