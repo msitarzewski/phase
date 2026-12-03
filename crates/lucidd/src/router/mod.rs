@@ -833,41 +833,30 @@ impl Router {
             );
         }
 
-        // 2. Policy gate. The policy engine returns Allow on the happy
-        //    path; otherwise we refuse with the structured reason.
-        //
-        //    NOTE: this governs the operator's OWN self-initiated request.
-        //    `should_serve_self` honors ONLY `manual_pause` — an explicit
-        //    "this node is off" the operator set themselves. Every other gate
-        //    in the full `should_serve` (battery, thermal, time window,
-        //    concurrency, model allowlist) is donation-protection: it exists
-        //    to shield the node from *other* peers' work, so it must not block
-        //    the operator using their own GPU (a laptop on battery should
-        //    still answer its owner's curl). The inbound relay path keeps the
-        //    full `should_serve` gate — sovereignty there is donation-
-        //    protection by definition.
-        match self.policy.should_serve_self(policy_model_id) {
-            PolicyDecision::Allow => {}
-            PolicyDecision::Pause { reason } => {
-                return (
-                    RouteDecision {
-                        local_only,
-                        via: RouteVia::Refused {
-                            reason: pause_reason_string(&reason),
-                        },
-                        model_id: model_id.to_string(),
-                        fallback_peers: Vec::new(),
-                        explanation:
-                            "operator policy refused this request before candidate selection"
-                                .to_string(),
-                    },
-                    None,
-                );
-            }
-        }
-
-        // 3. Local has the model — fast path (labelled honestly if RPC-offloaded).
+        // 2. Local has the model — fast path (labelled honestly if RPC-offloaded).
+        //    `should_serve_self` honors ONLY `manual_pause` (this node's local
+        //    worker is paused). It must NOT block outbound client chats to
+        //    authorized remote Trusted Circle peers when this device is in
+        //    Client Mode or has local sharing paused.
         if let Some(local_model) = local_model_for_job.filter(|_| has_local_worker) {
+            match self.policy.should_serve_self(policy_model_id) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Pause { reason } => {
+                    return (
+                        RouteDecision {
+                            local_only,
+                            via: RouteVia::Refused {
+                                reason: pause_reason_string(&reason),
+                            },
+                            model_id: model_id.to_string(),
+                            fallback_peers: Vec::new(),
+                            explanation: "operator policy refused local execution while paused"
+                                .to_string(),
+                        },
+                        None,
+                    );
+                }
+            }
             if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
                 return (
                     RouteDecision {

@@ -334,6 +334,8 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
             && body.starts_with("Network model request failed.")
     {
         OFFLINE_PEER
+    } else if status == StatusCode::SERVICE_UNAVAILABLE && body.contains("operator paused") {
+        "Local inference is paused on this device. Resume it in Settings to run local models."
     } else if body.starts_with("Access is not authorized.") {
         "This device doesn’t have access to the model. Ask its owner for a valid invitation."
     } else if status == StatusCode::INTERNAL_SERVER_ERROR

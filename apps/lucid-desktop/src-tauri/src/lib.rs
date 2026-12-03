@@ -1063,7 +1063,7 @@ async fn toggle_sharing(
             serde_json::json!({
                 "providing_enabled": enabled,
                 "cluster_enabled": enabled,
-                "manual_pause": !enabled,
+                "manual_pause": false,
             }),
             Duration::from_secs(10),
         )
@@ -1160,7 +1160,7 @@ async fn complete_onboarding(
                 "cluster_helper_budget_bytes": mem_budget,
                 "disk_budget_bytes": disk_budget,
                 "device_name": args.device_name,
-                "manual_pause": !args.sharing_enabled,
+                "manual_pause": false,
                 "auto_pause_on_battery": true,
             }),
             Duration::from_secs(10),

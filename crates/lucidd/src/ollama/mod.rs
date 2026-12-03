@@ -1525,18 +1525,19 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
     let node_cfg = state.node_config.snapshot();
     let policy_cfg = state.policy.config();
     let policy_state = state.policy.state();
-    let paused_reason = if policy_cfg.manual_pause {
-        Some("manual_pause")
-    } else if policy_cfg.auto_pause_on_battery && policy_state.on_battery == Some(true) {
-        Some("battery")
-    } else if let (Some(limit), Some(temp)) = (
-        policy_cfg.auto_pause_on_thermal_threshold_c,
-        policy_state.temperature_c,
-    ) {
-        (temp >= limit).then_some("thermal")
-    } else {
-        None
-    };
+    let paused_reason =
+        if policy_cfg.manual_pause && (node_cfg.providing_enabled || node_cfg.cluster_enabled) {
+            Some("manual_pause")
+        } else if policy_cfg.auto_pause_on_battery && policy_state.on_battery == Some(true) {
+            Some("battery")
+        } else if let (Some(limit), Some(temp)) = (
+            policy_cfg.auto_pause_on_thermal_threshold_c,
+            policy_state.temperature_c,
+        ) {
+            (temp >= limit).then_some("thermal")
+        } else {
+            None
+        };
 
     let tor_socks5_active = state.tor_socks5_proxy.is_some();
     control_response(
@@ -2370,12 +2371,15 @@ async fn handle_control_provide(
     };
 
     // Sync PolicyEngine allowlist immediately so remote authorization matches
-    // user-approved models with zero restart lag.
+    // user-approved models with zero restart lag. Never set `manual_pause`
+    // here: an empty `serve_models` list already refuses inbound remote jobs
+    // without blocking this device from chatting with remote circle peers.
     let serve_list = updated.approved_provide_models.clone();
-    let pause_remote = !updated.providing_enabled;
     if let Err(err) = state.policy.update_config(|pol| {
         pol.serve_models = serve_list;
-        pol.manual_pause = pause_remote;
+        if updated.providing_enabled {
+            pol.manual_pause = false;
+        }
     }) {
         tracing::warn!(error = %err, "failed to sync policy after provide toggle");
     }

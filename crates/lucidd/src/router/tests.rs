@@ -315,6 +315,52 @@ async fn route_refused_when_policy_pauses() {
 }
 
 #[tokio::test]
+async fn manual_pause_still_allows_client_mode_remote_peer_chat() {
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let foreign = NodeIdentity::generate();
+    let foreign_caps = sample_caps("gemma-4-12b-it-qat-q4_0", 1);
+    let cid = foreign_caps.model_cid;
+    let ad = crate::registry::SignedModelAdvertisement::sign(foreign_caps, &foreign).unwrap();
+    transport
+        .store
+        .lock()
+        .unwrap()
+        .entry(cid.dht_key())
+        .or_default()
+        .push(ad.encode().unwrap());
+
+    let client_registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
+    let mut caps_for_name = sample_caps("gemma-4-12b-it-qat-q4_0", 1);
+    caps_for_name.model_cid = cid;
+    client_registry
+        .advertise_loaded(caps_for_name)
+        .await
+        .unwrap();
+
+    let config = PolicyConfig {
+        manual_pause: true,
+        ..PolicyConfig::default()
+    };
+    let policy = Arc::new(PolicyEngine::new_for_tests(config, PolicyState::default()));
+    let router = Router::new(
+        None,
+        client_registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    )
+    .with_remote_access(None, true);
+
+    let decision = router.route("gemma-4-12b-it-qat-q4_0", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Peer { .. }),
+        "manual_pause must not block Client Mode remote peer chat; got {:?}",
+        decision.via
+    );
+}
+
+#[tokio::test]
 async fn open_network_opt_in_allows_dht_advertisers_that_are_refused_by_default() {
     // Build a registry whose DHT mock contains a third-party
     // advertisement for "qwen3-big" but does NOT have the model
