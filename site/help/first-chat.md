@@ -3,20 +3,33 @@
 LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, and OpenCode.
 
 > [!NOTE]
-> Prompt Queue, floating Activity Monitor (`Metrics | Flow`), Context Window (`8K–256K`), Quantized KV Cache (`q8_0`), Native Tool Calling, in-app Software Updates, and Discrete Slice Quorum require **`v0.2.0-rc13`** or newer. See [Download & Release Notes](../releases.html#release-notes) if you are upgrading from `v0.2.0-rc12`.
+> Rich offline chat parsers (Markdown, KaTeX, Mermaid, sandboxed HTML/SVG), opt-in searchable local chat history, the zero-JSON **Tools & Skills Hub** (including Tor `.onion` DuckDuckGo Search & Fetch and visual Stdio MCP), Simple Mode Activity Monitor, and inbound `Circle Client` telemetry require **`v0.2.0-rc24`**–**`v0.2.0-rc26`**. See [Download & Release Notes](../releases.html#release-notes) to upgrade.
 
 ## Using the built-in Desktop Chat
 
 1. Open **LUCID** and complete the brief welcome screen (click **Start Privately (Don't Share)** to stay consume-only).
-2. Pick any model in the left sidebar—either an **On Device** model or a model shared by an invited circle peer—and click **Chat**.
-3. Type a message and press Enter or **Send**. Replies stream live token by token (up to `4096` output tokens per Desktop Chat turn).
+2. On Client Mode devices (under 6 GB VRAM) and Tor / TailsOS sessions, LUCID opens straight into the clean **Chat-first Consumer UI** (Simple Mode) with zero provider screens. On provider devices, pick any **On Device** or **Circle** model and click **Chat**.
+3. Type a message (or start with a slash skill like `/diagram`, `/research`, or `/concise`) and press Enter or **Send**. Replies stream live token by token (up to `4096` output tokens per Desktop Chat turn).
 
-What the chat panel guarantees:
+What the chat panel includes:
 
-- **Memory-only history:** Conversations live only in the window's in-memory state. Nothing is written to disk or `localStorage`, and clicking **Clear** resets the conversation immediately.
+- **Offline-first rich rendering:** Assistant replies render GFM **Markdown** (tables, headings, lists, links), offline **KaTeX LaTeX math** (`$$...$$`, `$...$`, `\[...\]`, `\(...\)`), syntax-highlighted code blocks with one-click **Copy**, lazy-loaded **Mermaid diagrams** (**Diagram / Source** toggle), air-gapped **sandboxed HTML & SVG previews** (`<iframe sandbox="">` with `default-src 'none'` CSP), and collapsible **`<think>`** reasoning traces. All HTML is sanitized with `DOMPurify` and external tracking `<img>` URLs are stripped.
+- **Opt-in searchable local chat history:** History starts **off by default** (ephemeral / in-memory only). Click **History** in the Chat toolbar and turn on **Save chats locally** to persist threads privately (`0700`/`0600`) on this device only—never synced over P2P—with instant full-text search, match snippets, inline rename, delete, and **Clear All Saved Chats**. In Tor / TailsOS mode, history is automatically hard-locked to RAM-only.
 - **Stop cancels immediately:** Clicking **Stop** cancels the in-flight request, closes the upstream HTTP stream to `lucidd` (and any remote peer stream), or immediately frees your spot if you were waiting in the Prompt Queue. Stopped replies stay visible as partial output and are excluded from future prompt context.
-- **Copy:** One-click copy on any assistant reply or the whole transcript.
-- **Local Only toggle:** Sends `X-Lucid-Local-Only: true`. `lucidd` refuses remote peer routing *and* refuses local RPC-offloaded models when **Local Only** is checked.
+- **Copy:** One-click copy on any assistant reply, any code block, or the whole transcript.
+- **Local Only toggle (Power Mode):** Sends `X-Lucid-Local-Only: true`. `lucidd` refuses remote peer routing *and* refuses local RPC-offloaded models when **Local Only** is checked.
+
+## Built-in Tools, Skills, and Visual MCP (zero JSON editing)
+
+Click **Tools & Skills** in the Chat toolbar to manage everything visually—no config files to edit by hand:
+
+- **Built-In Tools (1-click toggles):**
+  - **Date & Time** and **Calculator** (pure-Rust arithmetic evaluator; optional auto-approve).
+  - **Web Search (DuckDuckGo)** and **Web Fetch**: zero API keys, SSRF-blocked against loopback and private LAN IPs. When **Tor / TailsOS mode** is active, both route fail-closed over `socks5h://` (remote DNS inside Tor) targeting **DuckDuckGo's official `.onion` service** and supporting `.onion` page fetches.
+  - **Local Folder Reader**: pick approved folders with your native OS folder picker (canonicalized paths block `..` and symlink escapes).
+- **Skills:** Toggle starter skills (`/concise`, `/diagram`, `/research`), create your own with **+ New Skill**, or click **Import `SKILL.md`…** to load Markdown skills with YAML frontmatter. Trigger any skill on demand by starting your prompt with `/<trigger>`.
+- **Visual Stdio MCP Connector:** Click **+ Add Server** or **Import from Apps** (1-click discovery from Claude Desktop, Cursor, and Antigravity), click **Test & Discover** to fetch available tools, and check only the exact tools you want enabled. External MCP subprocesses lock off automatically in Tor / TailsOS mode so third-party binaries cannot bypass `socks5h://`.
+- **Receipt-verified approval cards:** `lucidd` only releases tool calls after the Ed25519 execution receipt verifies, and Desktop Chat shows an inline **Allow Once / Allow for This Chat / Deny** card with exact JSON arguments before executing web, file, or MCP tools locally on your machine.
 
 ## Sharing smoothly with the Prompt Queue
 
@@ -31,12 +44,12 @@ See [Operator policy and safety controls](operator-policy.md#fair-prompt-queue-a
 
 ## Watching live traffic with Activity Monitor
 
-Click **Monitor** in the top bar of LUCID Desktop to open the floating **Activity Monitor** HUD. It lets you see where every prompt is running in real time—with **strictly metadata-only privacy**: it never captures or displays prompt text, reply text, PeerIds, or IP addresses.
+Click **Monitor** in the top bar (or **Activity Monitor** in the menubar/tray helper—available in both Power Mode and Simple / Client Mode) to open the floating **Activity Monitor** HUD. It lets you see where every prompt is running in real time—with **strictly metadata-only privacy**: it never captures or displays prompt text, reply text, PeerIds, or IP addresses.
 
 Toggle between two live views at the top of the monitor window:
 
-- **`Metrics` view:** Live request stream, token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), GPU slice distribution (`Helper 1 · 2 slices`, `This Device · <BACKEND>` slice count, and quorum badge such as `10 / 10 slices` or `7 / 10 slices · waiting`), and per-helper encrypted RPC bandwidth when pooling GPUs.
-- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N`) with animated outbound/inbound connectors, live connection path badges (`Direct LAN`, `Direct (DCUtR)`, `Relayed`, `Offline`), live slice badges (`Helper 1 · 2 slices`, `10 / 10 slices` quorum pill on the coordinator), and round-trip stage flow.
+- **`Metrics` view:** Live request stream (including inbound `Circle · …` jobs served for enrolled circle devices), token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), GPU slice distribution (`Helper 1 · 2 slices`, `This Device · <BACKEND>` slice count, and quorum badge such as `10 / 10 slices` or `7 / 10 slices · waiting`), and per-helper encrypted RPC bandwidth when pooling GPUs.
+- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client` or `Circle Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N` or enrolled circle devices) with animated outbound/inbound connectors, live connection path badges (`Direct LAN`, `Direct (DCUtR)`, `Relayed`, `Offline`), live slice badges (`Helper 1 · 2 slices`, `10 / 10 slices` quorum pill on the coordinator), and round-trip stage flow.
 
 ## Context window sizing and memory headroom
 

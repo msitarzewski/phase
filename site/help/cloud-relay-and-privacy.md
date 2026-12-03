@@ -60,27 +60,30 @@ Or publish a TXT record on your own domain (`_dns` value `/ip4/203.0.113.10/tcp/
 
 ## Running over Tor and TailsOS
 
-Native `--tor-socks5` support is not yet built into `phase-net`. Today, privacy-focused users can run `lucidd` in **consume-only outbound-only** mode behind an OS-level transparent Tor proxy such as TailsOS or Whonix:
+`phase-net` and `lucidd` include **native, fail-closed `--tor-socks5` & v3 `.onion` transport** (zero-`unsafe` RFC 1928/1929 SOCKS5h with remote DNS resolution through Tor). You can run LUCID over Tor on macOS, Linux, Windows, or **TailsOS** in Join-Only mode:
 
 ```bash
 lucidd \
   --mode consume-only \
-  --outbound-only \
+  --tor-socks5 127.0.0.1:9050 \
   --no-default-bootstrap \
-  --bootstrap-peer /ip4/203.0.113.10/tcp/443/p2p/12D3KooWYourRelayPeerId \
-  --relay-peer /ip4/203.0.113.10/tcp/443/p2p/12D3KooWYourRelayPeerId
+  --bootstrap-peer /onion3/<your-relay-56-char-v3-address>:443/p2p/12D3KooWYourRelayPeerId \
+  --relay-peer /onion3/<your-relay-56-char-v3-address>:443/p2p/12D3KooWYourRelayPeerId
 ```
 
-What `--outbound-only` disables automatically in `phase-net`:
+In LUCID Desktop, launch with `LUCID_TOR_SOCKS5=127.0.0.1:9050` (on TailsOS, the Tor daemon listens on `127.0.0.1:9050` by default).
 
-- Zero direct TCP/QUIC listen sockets
-- mDNS LAN broadcast discovery disabled
-- DCUtR hole punching disabled (prevents leaking your real IP during direct-upgrade attempts)
-- AutoNAT client probes disabled
+What `--tor-socks5` enforces automatically (fail-closed):
+
+- Zero direct TCP/QUIC listen sockets, zero mDNS LAN discovery, zero DCUtR hole punching, and zero AutoNAT probes
+- Zero clearnet model/runtime downloads and local providing disabled (Join-Only Consumer UI)
+- **RAM-only chat history:** Local disk chat history is hard-locked off so nothing is written to disk
+- **Tor-native DuckDuckGo `.onion` Search & `.onion` Web Fetch:** Built-in Chat Web Search and Web Fetch route strictly through `socks5h://` (remote DNS via Tor) targeting DuckDuckGo's official `.onion` service
+- **External MCP subprocess lockdown:** Third-party stdio MCP binaries are automatically disabled so an external subprocess cannot bypass the SOCKS5h proxy
 
 ### Honest Tor & TailsOS caveats
 
 1. **Serving peers still see plaintext prompts:** Tor hides your IP address from the relay and serving peer; it does *not* hide your prompt text from the serving peer executing inference.
-2. **Same-LAN RFC 1918 addresses:** TailsOS's firewall blocks non-Tor internet traffic, but carefully audit your local network rules and avoid dialing private LAN multiaddrs if you require strict Tor-only routing.
-3. **Use TCP port `443` relays:** Tor exits only carry TCP (never UDP/QUIC) and commonly allow port `443` cleanly.
+2. **Avoid private LAN multiaddrs:** Even when TailsOS's kernel firewall blocks non-Tor internet traffic, only dial Tor `.onion` or public relay addresses when you require strict Tor-only routing.
+3. **Use TCP port `443` or v3 `.onion` relays:** Tor only carries TCP (never UDP/QUIC), and `.onion` relays keep traffic end-to-end inside Tor without using an exit node.
 4. **Use an ephemeral identity** (`--identity-path /tmp/ephemeral.key`) if you do not want sessions linked across reboots by `PeerId`.

@@ -44,18 +44,18 @@ description: Run open-weight AI models on your own machines and share spare GPU 
   <div class="grid">
     <a class="card" href="help/first-chat.html">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z"/></svg></span>
-      <h3>Built-in Chat, Queue &amp; Context</h3>
-      <p>Token-by-token streaming chat (Stop, Copy, <strong>Local Only</strong> toggle, memory-only history), a fair FIFO <strong>Prompt Queue</strong> showing live wait position when sharing, and an <strong>8K–256K Context Window</strong> selector with opt-in <strong>Q8_0 KV Cache</strong>.</p>
+      <h3>Rich Chat, Searchable History &amp; Queue</h3>
+      <p>Chat-first streaming UI with offline <strong>Markdown, KaTeX math, Mermaid diagrams, syntax-highlighted code &amp; sandboxed HTML/SVG</strong>, opt-in <strong>searchable local history</strong> (RAM-only in Tor/TailsOS), fair FIFO <strong>Prompt Queue</strong>, and <strong>8K–256K Context + Q8_0 KV</strong>.</p>
     </a>
     <a class="card" href="help/apps-and-agents.html">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11.42 15.17 17.25 21A2.652 2.652 0 0 0 21 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 1 1-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 0 0 4.486-6.336l-3.276 3.277a3.004 3.004 0 0 1-2.25-2.25l3.276-3.276a4.5 4.5 0 0 0-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085"/></svg></span>
-      <h3>Native Tool Calling &amp; Agents</h3>
-      <p>Works out of the box with <strong>Open WebUI</strong> (including Docker <code>host.docker.internal</code>), <strong>Pi 1.6.1</strong>, and <strong>OpenCode 2.4.2</strong> on Ollama <code>/api/chat</code> and OpenAI <code>/v1/chat/completions</code>—releasing tool calls only after receipt verification.</p>
+      <h3>GUI Tools, Skills, MCP &amp; Agents</h3>
+      <p>Zero-JSON <strong>Tools &amp; Skills Hub</strong> in Desktop Chat (Tor <code>.onion</code> DuckDuckGo Search &amp; Fetch, Local Files, <code>/slash</code> Skills, visual stdio MCP + 1-click app import &amp; approval cards)—plus <strong>Open WebUI</strong>, <strong>Pi</strong>, <strong>OpenCode</strong>, and <strong>Hermes</strong>.</p>
     </a>
     <a class="card" href="help/first-chat.html#watching-live-traffic-with-activity-monitor">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 0 1 3 19.875v-6.75ZM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V8.625ZM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V4.125Z"/></svg></span>
       <h3>Activity Monitor (Metrics &amp; Flow)</h3>
-      <p>Floating live HUD with a <strong>Metrics | Flow</strong> toggle displaying a real-time topology map (<code>Local Client → LUCID Coordinator → This Device + Helpers</code>), animated path badges, and queue depth—strictly metadata-only (zero prompts, replies, or PeerIds).</p>
+      <p>Available in both Power &amp; Simple Mode: live topology map (<code>Local / Circle Client → LUCID Coordinator → This Device + Helpers</code>), animated path badges, and queue depth—strictly metadata-only (zero prompts, replies, or PeerIds).</p>
     </a>
     <a class="card" href="help/first-chat.html#joining-a-trusted-circle">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z"/></svg></span>
@@ -110,16 +110,17 @@ description: Run open-weight AI models on your own machines and share spare GPU 
     <img src="static/deepseek-3gpu-live.jpg" alt="81 GB DeepSeek-V4-Flash running in LUCID Desktop Chat and Activity Monitor across three heterogeneous GPUs (Metal + CUDA + Metal)" style="width:100%;height:auto;border-radius:12px;border:1px solid var(--border);display:block">
     <figcaption style="margin-top:10px;font-size:0.9rem;color:var(--muted)">Live 81 GB <code>deepseek-v4-flash:0731</code> running across 3 heterogeneous GPUs (Local Metal 34L + Helper 1 CUDA 3L + Helper 2 Metal 6L = 27/27 slices, <code>8.2–8.6 tok/s</code> verified) in LUCID Desktop Chat and Activity Monitor over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>.</figcaption>
   </figure>
-  <p style="margin-top:16px"><a href="releases.html#v020-rc25">Read the full v0.2.0-rc25 release notes →</a></p>
+  <p style="margin-top:16px"><a href="releases.html#v020-rc26">Read the full v0.2.0-rc26 release notes →</a></p>
 </section>
 
 <section class="band">
   <h2>What leaves your machine</h2>
   <p class="intro">LUCID talks only to the places listed below—there are no user accounts, no cloud dashboards, no analytics, and no crash telemetry.</p>
   <ul class="list">
-    <li><strong>Bootstrap DNS (optional):</strong> On startup, <code>lucidd</code> queries TXT records on <code>bootstrap.phasebased.net</code> via your system resolver for PeerID-pinned relay addresses. Pass <code>--no-default-bootstrap</code> to disable it completely.</li>
-    <li><strong>Encrypted libp2p peers &amp; relays:</strong> Traffic uses Noise XX (over TCP or Circuit Relay v2) or TLS 1.3 (over QUIC). Pass <code>--outbound-only</code> to disable direct listeners, mDNS, and hole punching.</li>
+    <li><strong>Bootstrap DNS (optional):</strong> On startup, <code>lucidd</code> queries TXT records on <code>bootstrap.phasebased.net</code> via your system resolver for PeerID-pinned relay addresses. Pass <code>--no-default-bootstrap</code> (or <code>--tor-socks5</code>) to disable it completely.</li>
+    <li><strong>Encrypted libp2p peers &amp; relays:</strong> Traffic uses Noise XX (over TCP or Circuit Relay v2), TLS 1.3 (over QUIC), or fail-closed <code>--tor-socks5</code> (including v3 <code>.onion</code> relays). Pass <code>--outbound-only</code> to disable direct listeners, mDNS, and hole punching.</li>
     <li><strong>Prompts—only when routed remotely:</strong> Requests marked <code>X-Lucid-Local-Only</code> (or the Desktop <strong>Local Only</strong> toggle) never leave your machine and refuse remote or RPC-offloaded execution. When routed to an invited peer, that serving peer sees the plaintext prompt in order to run inference.</li>
+    <li><strong>Opt-in Chat Tools (explicit approval):</strong> Built-in <strong>Web Search</strong> and <strong>Web Fetch</strong> are off by default, always require your approval card before running, block loopback/LAN SSRF targets, and route fail-closed over <code>socks5h://</code> (targeting DuckDuckGo's <code>.onion</code> service) whenever Tor mode is active.</li>
     <li><strong>Model downloads &amp; release checks:</strong> Model weights download only when you explicitly run <code>/api/pull</code> or click <strong>Download Locally</strong> (or approve downloading the SHA-256-pinned <code>llama.cpp b12651</code> runtime). LUCID Desktop checks GitHub Releases for newer versions on launch and installs only after you click <strong>Install</strong> and SHA-256 + OS signature verification passes.</li>
   </ul>
   <p><a href="security.html">Read the full Security &amp; Trust Model →</a></p>
@@ -133,15 +134,15 @@ description: Run open-weight AI models on your own machines and share spare GPU 
       <ul class="list">
         <li><strong>Attributable output integrity:</strong> Every remote reply carries an Ed25519 <code>SignedReceipt</code> binding the manifest hash, delivering <code>PeerId</code>, and streaming SHA-256 chunk commitment.</li>
         <li><strong>Honest trust labels:</strong> Streaming responses start at <code>remote-pending</code> and upgrade to <code>remote-receipt-verified</code> or <code>remote-spot-checked</code> only after terminal verification passes.</li>
-        <li><strong>Strict localhost lockdown:</strong> Loopback-only bind, <code>Host</code> header <code>403</code> DNS-rebinding guard, constant-time Bearer control tokens, per-spawn 256-bit <code>LLAMA_API_KEY</code>, and co-tenant KV-cache stripping (<code>--no-cache-prompt --cache-ram 0 --cache-reuse 0</code>).</li>
+        <li><strong>Strict localhost lockdown:</strong> Loopback-only bind, <code>Host</code> header <code>403</code> DNS-rebinding guard, constant-time Bearer control tokens, per-spawn 256-bit <code>LLAMA_API_KEY</code>, co-tenant KV-cache stripping, and air-gapped HTML/SVG chat previews.</li>
       </ul>
     </div>
     <div>
       <h3>Honest current limits</h3>
       <ul class="list">
         <li><strong>Receipts do not prove hidden weights:</strong> A signed receipt proves which peer produced the exact tokens delivered, not that the peer ran a specific unquantized model or precision.</li>
-        <li><strong>Serving peers see plaintext prompts:</strong> Encrypted transport hides prompts from relays and ISPs, not from the machine executing inference.</li>
-        <li><strong>Not yet built in:</strong> Native <code>--tor-socks5</code> transport (use <a href="help/cloud-relay-and-privacy.html#running-over-tor-and-tailsos">TailsOS/Tor</a> for now), Tier-2 untrusted sharding (strictly fail-closed), per-chunk Merkle blob hashes (whole-file SHA-256 at commit), and public rendezvous serving (disabled pending quotas).</li>
+        <li><strong>Serving peers see plaintext prompts:</strong> Encrypted transport and Tor hide prompts from relays and ISPs, not from the machine executing inference.</li>
+        <li><strong>Not yet built in:</strong> Tier-2 untrusted sharding (strictly fail-closed), per-chunk Merkle blob hashes (whole-file SHA-256 at commit), and public rendezvous serving (disabled pending quotas).</li>
       </ul>
     </div>
   </div>

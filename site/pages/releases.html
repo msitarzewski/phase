@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc25</code></strong> (see <a href="#v020-rc25">what's new in <code>v0.2.0-rc25</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc26</code></strong> (see <a href="#v020-rc26">what's new in <code>v0.2.0-rc26</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,22 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc25</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc26</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc26">
+    <h3>LUCID <code>v0.2.0-rc26</code> <span class="pill ok">Latest download · v0.2.0-rc26</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Opt-in searchable local chat history, zero-JSON GUI Tools &amp; Skills Hub, Tor-native DuckDuckGo <code>.onion</code> search &amp; fetch, and visual Stdio MCP connector with receipt-verified approval cards:</p>
+    <ul class="list">
+      <li><strong>Opt-In Searchable Local Chat History:</strong> Collapsible <strong>History</strong> sidebar in Chat (off by default for ephemeral privacy). Flip <strong>Save chats locally</strong> on to persist threads privately (<code>0700</code>/<code>0600</code>, never synced over P2P) with instant full-text search, match snippets, inline rename, delete, and Clear All. Automatically hard-locked to RAM-only in Tor / TailsOS mode.</li>
+      <li><strong>Zero-JSON GUI Tools &amp; Skills Hub:</strong> Click <strong>Tools &amp; Skills</strong> right in the Chat toolbar to toggle built-in <strong>Date &amp; Time</strong>, pure-Rust <strong>Calculator</strong>, <strong>Web Search (DuckDuckGo)</strong>, <strong>Web Fetch</strong>, and OS-picker <strong>Local Folder Reader</strong> (canonicalized anti-traversal allowlist)—plus visual <strong>Skills</strong> (starter <code>/concise</code>, <code>/diagram</code>, <code>/research</code>, <strong>+ New Skill</strong> editor, and <strong>Import <code>SKILL.md</code>…</strong> file picker).</li>
+      <li><strong>Tor-Native DuckDuckGo <code>.onion</code> Search &amp; <code>.onion</code> Fetch:</strong> When Tor / TailsOS mode is active, built-in Web Search and Web Fetch route fail-closed through <code>socks5h://</code> (remote DNS via Tor) targeting DuckDuckGo's official <code>.onion</code> endpoint, while blocking loopback and private LAN SSRF targets everywhere.</li>
+      <li><strong>Visual Stdio MCP Connector &amp; Receipt-Verified Approval Loop:</strong> Add local stdio MCP servers through a GUI form or 1-click <strong>Import from Apps</strong> (Claude Desktop, Cursor, Antigravity), click <strong>Test &amp; Discover</strong> to toggle individual tools, and approve every web, file, or MCP call via inline <strong>Allow Once / Allow for This Chat / Deny</strong> cards—released only after <code>lucidd</code> verifies the Ed25519 execution receipt. External MCP subprocesses automatically lock off in Tor / TailsOS mode.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc25">
-    <h3>LUCID <code>v0.2.0-rc25</code> <span class="pill ok">Latest download · v0.2.0-rc25</span></h3>
+    <h3>LUCID <code>v0.2.0-rc25</code> <span class="pill">Earlier beta · v0.2.0-rc25</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Offline-first rich rendering in native LUCID Chat (Markdown, LaTeX math, Mermaid diagrams, syntax-highlighted code, sandboxed HTML/SVG previews, and collapsible reasoning traces):</p>
     <ul class="list">

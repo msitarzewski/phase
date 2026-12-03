@@ -1,6 +1,6 @@
-# Connect Open WebUI, Pi and OpenCode
+# Connect Open WebUI, Pi, OpenCode, Hermes & MCP
 
-LUCID speaks both the **Ollama API** (`/api/*`) and the **OpenAI Chat Completions API** (`/v1/chat/completions`, `/v1/models`) on your machine, with full native **tool calling** across local GPUs and invited peers. Pick your favorite chat interface or terminal coding agent below—everything stays private on `127.0.0.1`.
+LUCID speaks both the **Ollama API** (`/api/*`) and the **OpenAI Chat Completions API** (`/v1/chat/completions`, `/v1/models`) on your machine, with full native **tool calling** across local GPUs, 3-GPU sharded clusters, and invited Trusted Circle peers. Use LUCID Desktop's built-in **Tools & Skills Hub** (visual Stdio MCP, Tor `.onion` search, and `/slash` skills—see [Built-in Tools, Skills, and Visual MCP](first-chat.md#built-in-tools-skills-and-visual-mcp-zero-json-editing)) or plug in any external chat UI or autonomous agent below—everything stays private on `127.0.0.1`.
 
 > [!TIP]
 > **Which port should I use?**
@@ -140,6 +140,21 @@ Verify both endpoints in a terminal anytime:
 curl -s http://127.0.0.1:11435/api/tags
 curl -s http://127.0.0.1:11435/api/show -H "Content-Type: application/json" -d '{"model":"your-model-name"}'
 ```
+
+## 5. Hermes & other OpenAI-compatible agents
+
+Any OpenAI-compatible agent—including **Hermes Agent**, Continue, or custom Python/Node tool loops—works out of the box against LUCID's `/v1` endpoint (including from Client Mode devices routing over Noise to your Trusted Circle GPUs):
+
+```yaml
+base_url: http://127.0.0.1:11435/v1   # or :11434 for standalone lucidd
+api_key: lucid-local                  # any non-empty string
+model: your-model-name                # or "auto"
+```
+
+Keep two fail-closed tool-calling bounds in mind:
+
+- **On a local or sharded coordinator:** up to `64` tools and `1.5 MiB` combined prompt + schemas + tool history.
+- **Over a remote peer relay (Client Mode):** up to `64` tools and `256 KiB` combined input—keep the active MCP toolset focused when running agents remotely.
 
 ## Technical details: how tool calling works under the hood
 

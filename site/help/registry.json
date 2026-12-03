@@ -12,12 +12,12 @@
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the built-in streaming Desktop chat, watch live traffic and slice badges in Activity Monitor (Metrics & Flow), share fairly with the Prompt Queue, adjust Context Window (8K–256K) and Quantized KV Cache (q8_0), and join private circles."
+          "summary": "Use the Chat-first Consumer UI with offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in searchable local chat history (RAM-only in Tor/TailsOS), GUI Tools & Skills Hub (Tor .onion DuckDuckGo search, local files, visual Stdio MCP), Activity Monitor (Simple & Power Mode), Prompt Queue, and Context Window (8K–256K + q8_0)."
         },
         {
           "slug": "apps-and-agents",
-          "title": "Connect Open WebUI, Pi and OpenCode",
-          "summary": "Ready-to-paste setup for Open WebUI (native tool calling + Docker), Pi 1.6.1, and OpenCode 2.4.2 over LUCID's Ollama and OpenAI /v1 APIs with receipt-verified tool calls."
+          "title": "Connect Open WebUI, Pi, OpenCode, Hermes & MCP",
+          "summary": "Ready-to-paste setup for Open WebUI (native tool calling + Docker), Pi 1.6.1, OpenCode 2.4.2, Hermes Agent, and LUCID Desktop's built-in visual Stdio MCP host over LUCID's Ollama and OpenAI /v1 APIs with receipt-verified tool calls."
         },
         {
           "slug": "models-and-sharing",
@@ -47,7 +47,7 @@
         {
           "slug": "cloud-relay-and-privacy",
           "title": "Run a Cloud Relay and Tor/Tails guidance",
-          "summary": "Deploy an unprivileged Linux Circuit Relay v2 node on port 443 or 4001, see how roaming self-heals across QUIC, TCP, and relays, configure DNS TXT bootstrap, and run over TailsOS/Tor."
+          "summary": "Deploy an unprivileged Linux Circuit Relay v2 node on port 443 or 4001, see how roaming self-heals across QUIC, TCP, and relays, configure DNS TXT bootstrap, and run native fail-closed --tor-socks5 with v3 .onion relays and Tor DuckDuckGo .onion search."
         }
       ]
     },
