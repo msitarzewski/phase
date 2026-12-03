@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { lucidApi, type TelemetryPayload } from "./api";
   import { streamChatMessage, type ChatEvidence, type ChatRequestMessage } from "./chatClient";
+  import RichMessage from "./RichMessage.svelte";
 
   interface ChatMessage extends ChatRequestMessage {
     inHistory: boolean;
@@ -364,7 +365,15 @@
             {/if}
           </div>
           {#if message.content}
-            <div class="message-content">{message.content}</div>
+            {#if message.role === "assistant"}
+              <RichMessage
+                content={message.content}
+                streaming={message.status === "streaming"}
+                {onCopy}
+              />
+            {:else}
+              <div class="message-content">{message.content}</div>
+            {/if}
           {/if}
           {#if message.status === "streaming" && !message.content}
             <div class="reply-status" role="status">{message.statusMessage || "Waiting for the model…"}</div>
@@ -528,7 +537,7 @@
   }
 
   .message {
-    max-width: 86%;
+    max-width: 92%;
     align-self: flex-start;
     padding: 11px 13px;
     border: 1px solid var(--border);
@@ -537,6 +546,7 @@
   }
 
   .message.user {
+    max-width: 82%;
     align-self: flex-end;
     background: var(--bg-elevated);
   }
