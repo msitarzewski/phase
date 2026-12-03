@@ -25,7 +25,7 @@ Importing a 27 GB GGUF file hashes the entire file once to verify its `ModelCid`
 
 To run GGUF models locally, LUCID uses a SHA-256-pinned `llama.cpp` release (`b12651`):
 
-- **Desktop app:** Clicking **Provide…** or **Set up runtime** prompts for explicit confirmation (`confirm_permission: true`), then either pins an already-installed `llama-server` binary or downloads the official `b12651` archive for your hardware (`macos-arm64-metal`, `linux-x86_64-cuda`, `linux-x86_64-vulkan`, `linux-x86_64-cpu`, or `linux-aarch64-cpu`).
+- **Desktop app:** Clicking **Provide…** or **Set up runtime** prompts for explicit confirmation (`confirm_permission: true`), then either pins an already-installed `llama-server` binary or downloads the official `b12651` archive for your hardware (`macos-arm64-metal`, `linux-x86_64-cuda`, `linux-x86_64-vulkan`, `linux-x86_64-cpu`, `linux-aarch64-cpu`, or `windows-x86_64-vulkan`). On Windows, LUCID uses the Vulkan build for AMD Radeon (including APUs such as Strix Halo), Intel Arc and NVIDIA GPUs without `nvidia-smi`, detected from the display-adapter registry and the driver's `vulkan-1.dll`.
 - **Verification:** Downloads require HTTPS, enforce a 320 MiB cap, verify exact SHA-256 **before** extracting, inspect every `tar` entry for traversal, extract into a mode-`0700` directory, and record `llama_server_binary` and `llama_server_sha256` in `node.toml`.
 - **Tamper detection:** On every startup, `lucidd` re-hashes the configured `llama-server` binary and refuses to start the worker if the SHA-256 does not match (probe status reports `"tampered"`).
 
