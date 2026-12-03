@@ -18,7 +18,7 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="downloads">
   <h2>Choose your platform</h2>
-  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc22</code></strong> (see <a href="#v020-rc22">what's new in <code>v0.2.0-rc22</code></a> below).</p>
+  <p class="intro">Pick the Desktop app for a guided setup and built-in streaming chat, or the CLI installer for servers, relays, and headless GPU boxes. Latest published beta download: <strong><code>v0.2.0-rc23</code></strong> (see <a href="#v020-rc23">what's new in <code>v0.2.0-rc23</code></a> below).</p>
 
   <div class="grid">
     <div class="card">
@@ -62,10 +62,21 @@ description: Install LUCID on macOS Apple Silicon, Linux x86_64/ARM64, and Windo
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Chronological summary of the <code>v0.2.0-rc22</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+  <p class="intro">Chronological summary of the <code>v0.2.0-rc23</code> beta download, prior prereleases, and shipped milestones, grounded directly in repository commits and physical fleet evidence.</p>
+
+  <article class="release-entry" id="v020-rc23">
+    <h3>LUCID <code>v0.2.0-rc23</code> <span class="pill ok">Latest download · v0.2.0-rc23</span></h3>
+    <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
+    <p>Chat-first Consumer UI for Client Mode &amp; Tor/TailsOS devices, ultra-clean tray helper, and case-insensitive remote model policy matching:</p>
+    <ul class="list">
+      <li><strong>Full-Window Chat-First Consumer Experience:</strong> On Client Mode devices (under 6 GB VRAM) and Tor/TailsOS Join-Only sessions, LUCID opens straight into full-window Chat (or a single inline <strong>Join your Trusted Circle</strong> invite card before joining)—with zero provider dashboards, zero GPU/slider/model-folder clutter, and a stripped-down Settings sheet (Appearance + verified Software Updates).</li>
+      <li><strong>Clean Client Mode Tray Helper:</strong> Hides Sharing, Activity Monitor, and Memory &amp; Disk sliders in Client Mode, showing only <strong>MY CIRCLE</strong> and three actions: <strong>Open Chat</strong>, <strong>Join a Circle…</strong>, and <strong>Settings…</strong>.</li>
+      <li><strong>Case-Insensitive <code>serve_models</code> Policy Matching:</strong> Matches <code>policy.toml</code> <code>serve_models</code> globs case-insensitively so mixed-case LM Studio model names (such as <code>gemma-4-12B-it-QAT-Q4_0</code> and <code>Qwen3.8-27B-Q8_0</code>) serve remote circle chats cleanly instead of rejecting canonicalized lowercase catalog IDs, and logs inbound relay rejections for clear diagnostics.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020-rc22">
-    <h3>LUCID <code>v0.2.0-rc22</code> <span class="pill ok">Latest download · v0.2.0-rc22</span></h3>
+    <h3>LUCID <code>v0.2.0-rc22</code> <span class="pill">Earlier beta · v0.2.0-rc22</span></h3>
     <p class="release-meta">Published GitHub Release (macOS Developer ID + Apple Notarized · Windows Azure Artifact Signed · Linux x86_64 &amp; ARM64 <code>.deb</code> + CLI) · December 2026</p>
     <p>Trusted Circle device visibility everywhere and a streamlined zero-config Client Mode experience for low-VRAM Windows, Linux, and macOS machines:</p>
     <ul class="list">

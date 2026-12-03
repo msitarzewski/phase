@@ -139,6 +139,10 @@
     Boolean(overview?.status.tor_socks5_active) ||
       overview?.probe?.hardware.can_contribute === false,
   );
+  let showAdvancedConsole = $state(false);
+  let consumerView = $derived(
+    clientOnlyMode && (Boolean(overview?.status.tor_socks5_active) || !showAdvancedConsole),
+  );
   let clusterMemory = $derived(formatBytes(clusterStatus?.local_node?.available_memory_bytes ?? 0, true));
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
@@ -264,11 +268,20 @@
     unlistenPopoverAction = await listen<string>("lucid-popover-action", (event) => {
       const action = event.payload;
       if (action === "chat") {
-        showChatModal = true;
+        if (consumerView) {
+          showSettingsModal = false;
+          showJoinModal = false;
+          showPeersModal = false;
+          showChatModal = false;
+        } else {
+          showChatModal = true;
+        }
       } else if (action === "pair") {
         showJoinModal = true;
       } else if (action === "onboarding") {
         showAdjustOnboarding = true;
+      } else if (action === "settings") {
+        handleOpenSettings();
       }
     });
   });
@@ -1153,65 +1166,98 @@
     <div class="brand">
       <span class="dot" class:green={overview?.status.state === "connected"} class:amber={Boolean(overview?.status.paused_reason)}></span>
       <span class="brand-name">LUCID</span>
-      <span class="pill">
-        {#if loading}
-          Starting…
-        {:else if overview}
-          {statusPillText(
-            overview.status.state,
-            overview.status.peer_count,
-            overview.status.paused_reason,
-            overview.status.authorized_peer_count
-          )}
-        {:else}
-          Offline
-        {/if}
-      </span>
-      {#if overview?.status.tor_socks5_active}
-        <span class="pill tor-pill" title={`Fail-closed Tor SOCKS5 via ${overview.status.tor_socks5_proxy ?? "127.0.0.1:9050"}`}>
-          Tor SOCKS5 · Protected
+      {#if consumerView}
+        {@const onlineCircleCount = trustedCircleDevices.filter((p) => p.online).length}
+        <button
+          type="button"
+          class="pill pill-btn"
+          onclick={handleOpenPeers}
+          disabled={!overview}
+          title="View or name your Trusted Circle devices"
+        >
+          {#if loading}
+            Starting…
+          {:else if overview?.status.tor_socks5_active}
+            Tor Protected{onlineCircleCount > 0 ? ` · ${onlineCircleCount} in circle` : ""}
+          {:else if onlineCircleCount > 0}
+            Trusted Circle · {onlineCircleCount} online
+          {:else if trustedCircleDevices.length > 0}
+            Trusted Circle · Offline
+          {:else}
+            Client Mode
+          {/if}
+        </button>
+      {:else}
+        <span class="pill">
+          {#if loading}
+            Starting…
+          {:else if overview}
+            {statusPillText(
+              overview.status.state,
+              overview.status.peer_count,
+              overview.status.paused_reason,
+              overview.status.authorized_peer_count
+            )}
+          {:else}
+            Offline
+          {/if}
         </span>
+        {#if overview?.status.tor_socks5_active}
+          <span class="pill tor-pill" title={`Fail-closed Tor SOCKS5 via ${overview.status.tor_socks5_proxy ?? "127.0.0.1:9050"}`}>
+            Tor SOCKS5 · Protected
+          </span>
+        {/if}
       {/if}
     </div>
 
     <div class="actions">
-      {#if chatModels.length > 0}
+      {#if consumerView}
         <button
-          class:primary={clientOnlyMode}
-          onclick={() => {
-            chatInitialModel =
-              (selectedModel && chatModels.includes(selectedModel.name)
-                ? selectedModel.name
-                : chatModels[0]) ?? null;
-            showChatModal = true;
-          }}
+          class="ghost"
+          onclick={() => (showJoinModal = true)}
           disabled={!overview}
         >
-          Chat
+          Join Invite
         </button>
-      {/if}
-      <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
-        Monitor
-      </button>
-      {#if !clientOnlyMode}
-        <button class="ghost" onclick={handleOpenCluster} disabled={!overview}>
-          Cluster
+      {:else}
+        {#if chatModels.length > 0}
+          <button
+            class:primary={clientOnlyMode}
+            onclick={() => {
+              chatInitialModel =
+                (selectedModel && chatModels.includes(selectedModel.name)
+                  ? selectedModel.name
+                  : chatModels[0]) ?? null;
+              showChatModal = true;
+            }}
+            disabled={!overview}
+          >
+            Chat
+          </button>
+        {/if}
+        <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
+          Monitor
         </button>
-      {/if}
-      <button class="ghost" onclick={handleOpenPeers} disabled={!overview}>
-        Peers{#if overview?.peers} ({overview.peers.length}){/if}
-      </button>
-      <button
-        class:primary={clientOnlyMode && chatModels.length === 0}
-        onclick={() => (showJoinModal = true)}
-        disabled={!overview}
-      >
-        Join Invite
-      </button>
-      {#if !clientOnlyMode}
-        <button class="primary" onclick={handleCreateInvite} disabled={busy || !overview}>
-          Share Invite
+        {#if !clientOnlyMode}
+          <button class="ghost" onclick={handleOpenCluster} disabled={!overview}>
+            Cluster
+          </button>
+        {/if}
+        <button class="ghost" onclick={handleOpenPeers} disabled={!overview}>
+          Peers{#if overview?.peers} ({overview.peers.length}){/if}
         </button>
+        <button
+          class:primary={clientOnlyMode && chatModels.length === 0}
+          onclick={() => (showJoinModal = true)}
+          disabled={!overview}
+        >
+          Join Invite
+        </button>
+        {#if !clientOnlyMode}
+          <button class="primary" onclick={handleCreateInvite} disabled={busy || !overview}>
+            Share Invite
+          </button>
+        {/if}
       {/if}
       {#if updateCheck?.update_available}
         <button
@@ -1242,6 +1288,67 @@
     <div class="toast">{toast}</div>
   {/if}
 
+  {#if consumerView}
+    <main class="consumer-stage">
+      {#if chatModels.length > 0}
+        <ChatPanel
+          models={chatModels}
+          initialModel={chatInitialModel}
+          onCopy={copyText}
+          bare
+          consumerMode
+          torActive={Boolean(overview?.status.tor_socks5_active)}
+        />
+      {:else}
+        <div class="consumer-empty">
+          <div class="consumer-card">
+            {#if trustedCircleDevices.length === 0}
+              <h1>Join your Trusted Circle</h1>
+              <p class="subtitle">
+                {#if overview?.status.tor_socks5_active}
+                  Paste a one-time invite link from your circle to start chatting over Tor.
+                {:else}
+                  Paste a one-time invite link from one of your other devices to start chatting.
+                {/if}
+              </p>
+              <textarea
+                rows="3"
+                placeholder="lucid://join/…"
+                bind:value={joinInput}
+                disabled={busy}
+                aria-label="Invite link"
+              ></textarea>
+              {#if joinError}
+                <div class="modal-error" role="alert">{joinError}</div>
+              {/if}
+              <div class="consumer-actions">
+                <button
+                  class="primary"
+                  onclick={handleJoinInvite}
+                  disabled={busy || !joinInput.trim()}
+                >
+                  {busy ? "Joining…" : "Join Circle"}
+                </button>
+              </div>
+            {:else}
+              <h1>Connected to your Trusted Circle</h1>
+              <p class="subtitle">
+                Looking for available models on your circle…
+              </p>
+              <div class="consumer-actions">
+                <button class="primary" onclick={() => refresh(false)} disabled={busy}>
+                  Refresh Models
+                </button>
+                <button onclick={() => (showJoinModal = true)} disabled={busy}>
+                  Join Another Device
+                </button>
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    </main>
+  {:else}
   {#if gpuPool || trustedCircleDevices.length > 0}
     {@const poolSegs = gpuPool ? buildPoolSegments(gpuPool) : []}
     {@const pathInfo = gpuPool
@@ -1685,6 +1792,7 @@
       {/if}
     </main>
   </div>
+  {/if}
 </div>
 
 <!-- Consumer-First 2-Question Onboarding / Memory & Disk Comfort Sheet -->
@@ -2397,45 +2505,47 @@
   <div class="backdrop">
     <div class="modal wide settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="modal-head">
-        <h2 id="settings-title">Settings &amp; Safety</h2>
+        <h2 id="settings-title">{clientOnlyMode ? "Settings" : "Settings & Safety"}</h2>
         {@render modalCloseBtn(() => (showSettingsModal = false))}
       </div>
 
-      <div class="card compact">
-        <div class="toggle-row">
-          <div>
-            <div class="row-label">Pause all providing</div>
-            <div class="row-help">Immediately refuse remote requests while keeping local chat working</div>
+      {#if !clientOnlyMode}
+        <div class="card compact">
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Pause all providing</div>
+              <div class="row-help">Immediately refuse remote requests while keeping local chat working</div>
+            </div>
+            <button
+              onclick={() =>
+                handleTogglePolicy(
+                  { manual_pause: !overview?.status.policy.manual_pause },
+                  overview?.status.policy.manual_pause ? "Providing resumed" : "Providing paused"
+                )}
+            >
+              {overview.status.policy.manual_pause ? "Resume" : "Pause"}
+            </button>
           </div>
-          <button
-            onclick={() =>
-              handleTogglePolicy(
-                { manual_pause: !overview?.status.policy.manual_pause },
-                overview?.status.policy.manual_pause ? "Providing resumed" : "Providing paused"
-              )}
-          >
-            {overview.status.policy.manual_pause ? "Resume" : "Pause"}
-          </button>
-        </div>
 
-        <div class="divider"></div>
+          <div class="divider"></div>
 
-        <div class="toggle-row">
-          <div>
-            <div class="row-label">Auto-pause on battery</div>
-            <div class="row-help">Protects laptop battery life automatically</div>
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Auto-pause on battery</div>
+              <div class="row-help">Protects laptop battery life automatically</div>
+            </div>
+            <button
+              onclick={() =>
+                handleTogglePolicy(
+                  { auto_pause_on_battery: !overview?.status.policy.auto_pause_on_battery },
+                  "Updated battery protection"
+                )}
+            >
+              {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
+            </button>
           </div>
-          <button
-            onclick={() =>
-              handleTogglePolicy(
-                { auto_pause_on_battery: !overview?.status.policy.auto_pause_on_battery },
-                "Updated battery protection"
-              )}
-          >
-            {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
-          </button>
         </div>
-      </div>
+      {/if}
 
       <div class="card compact">
         <div class="toggle-row">
@@ -2461,82 +2571,84 @@
         </div>
       </div>
 
-      <div class="card compact">
-        <div class="toggle-row">
-          <div>
-            <div class="row-label">Memory &amp; Disk Comfort Limits</div>
-            <div class="row-help">
-              Adjust how much memory and disk space LUCID is allowed to use on this device.
+      {#if !clientOnlyMode}
+        <div class="card compact">
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Memory &amp; Disk Comfort Limits</div>
+              <div class="row-help">
+                Adjust how much memory and disk space LUCID is allowed to use on this device.
+              </div>
             </div>
+            <button
+              onclick={() => {
+                showSettingsModal = false;
+                showAdjustOnboarding = true;
+              }}
+            >
+              Adjust Sliders…
+            </button>
           </div>
-          <button
-            onclick={() => {
-              showSettingsModal = false;
-              showAdjustOnboarding = true;
-            }}
+        </div>
+
+        <div class="field context-window">
+          <label for="context-window">Context Window</label>
+          <select
+            id="context-window"
+            value={pendingContextSize ?? overview.status.llama_ctx_size}
+            disabled={pendingContextSize !== null || pendingKvCacheQ8 !== null}
+            aria-describedby="context-window-help"
+            onchange={(event) => handleContextSizeChange(Number(event.currentTarget.value))}
           >
-            Adjust Sliders…
-          </button>
+            <option value={8192}>8K (Default)</option>
+            <option value={16384}>16K</option>
+            <option value={32768}>32K (Coding)</option>
+            <option value={65536}>64K</option>
+            <option value={131072}>128K (High VRAM)</option>
+            <option value={262144}>256K (Max VRAM)</option>
+          </select>
+          <div class="row-help" id="context-window-help" aria-live="polite">
+            {pendingContextSize === null ? "Changing the context window restarts the local engine." : "Restarting the local engine…"}
+            {#if (pendingContextSize ?? overview.status.llama_ctx_size) >= 131072}
+              <div class="context-vram-warning">FP16 KV cache at 128K–256K uses ~16–64+ GiB extra RAM/VRAM and may OOM smaller cluster helpers.</div>
+            {/if}
+          </div>
+          {#if contextSizeError}<div class="row-help" role="alert">{contextSizeError}</div>{/if}
         </div>
-      </div>
 
-      <div class="field context-window">
-        <label for="context-window">Context Window</label>
-        <select
-          id="context-window"
-          value={pendingContextSize ?? overview.status.llama_ctx_size}
-          disabled={pendingContextSize !== null || pendingKvCacheQ8 !== null}
-          aria-describedby="context-window-help"
-          onchange={(event) => handleContextSizeChange(Number(event.currentTarget.value))}
-        >
-          <option value={8192}>8K (Default)</option>
-          <option value={16384}>16K</option>
-          <option value={32768}>32K (Coding)</option>
-          <option value={65536}>64K</option>
-          <option value={131072}>128K (High VRAM)</option>
-          <option value={262144}>256K (Max VRAM)</option>
-        </select>
-        <div class="row-help" id="context-window-help" aria-live="polite">
-          {pendingContextSize === null ? "Changing the context window restarts the local engine." : "Restarting the local engine…"}
-          {#if (pendingContextSize ?? overview.status.llama_ctx_size) >= 131072}
-            <div class="context-vram-warning">FP16 KV cache at 128K–256K uses ~16–64+ GiB extra RAM/VRAM and may OOM smaller cluster helpers.</div>
-          {/if}
+        <div class="field kv-cache-field">
+          <label class="kv-toggle-label" for="kv-cache-q8">
+            <input
+              id="kv-cache-q8"
+              type="checkbox"
+              checked={pendingKvCacheQ8 ?? Boolean(overview.status.llama_kv_cache_q8)}
+              disabled={pendingKvCacheQ8 !== null || pendingContextSize !== null}
+              aria-describedby="kv-cache-q8-help"
+              onchange={(event) => handleKvCacheQ8Change(event.currentTarget.checked)}
+            />
+            <span>Quantized KV Cache (<span class="mono">q8_0</span>)</span>
+          </label>
+          <div class="row-help" id="kv-cache-q8-help" aria-live="polite">
+            {pendingKvCacheQ8 === null
+              ? "Roughly doubles how much context fits per slice with minor precision trade-off (restarts local engine)."
+              : "Restarting the local engine…"}
+          </div>
+          {#if kvCacheQ8Error}<div class="row-help" role="alert">{kvCacheQ8Error}</div>{/if}
         </div>
-        {#if contextSizeError}<div class="row-help" role="alert">{contextSizeError}</div>{/if}
-      </div>
 
-      <div class="field kv-cache-field">
-        <label class="kv-toggle-label" for="kv-cache-q8">
-          <input
-            id="kv-cache-q8"
-            type="checkbox"
-            checked={pendingKvCacheQ8 ?? Boolean(overview.status.llama_kv_cache_q8)}
-            disabled={pendingKvCacheQ8 !== null || pendingContextSize !== null}
-            aria-describedby="kv-cache-q8-help"
-            onchange={(event) => handleKvCacheQ8Change(event.currentTarget.checked)}
-          />
-          <span>Quantized KV Cache (<span class="mono">q8_0</span>)</span>
-        </label>
-        <div class="row-help" id="kv-cache-q8-help" aria-live="polite">
-          {pendingKvCacheQ8 === null
-            ? "Roughly doubles how much context fits per slice with minor precision trade-off (restarts local engine)."
-            : "Restarting the local engine…"}
+        <div class="field">
+          <label for="chat-url">Chat App URL (Open WebUI)</label>
+          <div class="inline-field">
+            <input id="chat-url" type="text" bind:value={chatUrlDraft} />
+            <button
+              onclick={() =>
+                handleTogglePolicy({ chat_app_url: chatUrlDraft }, "Saved chat app URL")}
+            >
+              Save
+            </button>
+          </div>
         </div>
-        {#if kvCacheQ8Error}<div class="row-help" role="alert">{kvCacheQ8Error}</div>{/if}
-      </div>
-
-      <div class="field">
-        <label for="chat-url">Chat App URL (Open WebUI)</label>
-        <div class="inline-field">
-          <input id="chat-url" type="text" bind:value={chatUrlDraft} />
-          <button
-            onclick={() =>
-              handleTogglePolicy({ chat_app_url: chatUrlDraft }, "Saved chat app URL")}
-          >
-            Save
-          </button>
-        </div>
-      </div>
+      {/if}
 
       <div class="card compact">
         <div class="toggle-row">
@@ -2583,7 +2695,7 @@
         {/if}
       </div>
 
-      {#if overview.model_dirs.length > 0}
+      {#if !clientOnlyMode && overview.model_dirs.length > 0}
         <div class="field">
           <div class="section-title">Approved model folders</div>
           {#each overview.model_dirs as dir (dir)}
@@ -2592,6 +2704,27 @@
               <button class="ghost" onclick={() => handleRemoveFolder(dir)}>Remove</button>
             </div>
           {/each}
+        </div>
+      {/if}
+
+      {#if clientOnlyMode && !overview.status.tor_socks5_active}
+        <div class="card compact">
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Advanced Node View</div>
+              <div class="row-help">
+                Show the technical models list, loopback API address, and activity monitor.
+              </div>
+            </div>
+            <button
+              onclick={() => {
+                showAdvancedConsole = !showAdvancedConsole;
+                showSettingsModal = false;
+              }}
+            >
+              {showAdvancedConsole ? "Back to Simple Chat" : "Open Node Console"}
+            </button>
+          </div>
         </div>
       {/if}
 
@@ -3703,6 +3836,72 @@
 
   .circle-manage-link:hover {
     text-decoration: underline;
+  }
+
+  .pill-btn {
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+  }
+
+  .pill-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .consumer-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  .consumer-empty {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 24px;
+  }
+
+  .consumer-card {
+    width: 100%;
+    max-width: 460px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 26px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: var(--shadow);
+  }
+
+  .consumer-card h1 {
+    margin: 0;
+    font-size: 20px;
+    letter-spacing: -0.02em;
+  }
+
+  .consumer-card textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+  }
+
+  .consumer-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    justify-content: flex-end;
   }
 
   /* Model Fit Badges */

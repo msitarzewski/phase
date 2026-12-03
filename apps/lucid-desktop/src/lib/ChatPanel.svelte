@@ -17,9 +17,19 @@
     onCopy: (text: string, label: string) => Promise<void>;
     onClose?: () => void;
     bare?: boolean;
+    consumerMode?: boolean;
+    torActive?: boolean;
   }
 
-  let { models, initialModel = null, onCopy, onClose, bare = false }: Props = $props();
+  let {
+    models,
+    initialModel = null,
+    onCopy,
+    onClose,
+    bare = false,
+    consumerMode = false,
+    torActive = false,
+  }: Props = $props();
   let selectedModel = $state("");
   let initializedModel = $state(false);
   let messages = $state<ChatMessage[]>([]);
@@ -178,7 +188,8 @@
     draft = "";
 
     try {
-      const reply = await streamChatMessage(selectedModel, requestMessages, localOnly, request.signal, (chunk) => {
+      const effectiveLocalOnly = consumerMode ? false : localOnly;
+      const reply = await streamChatMessage(selectedModel, requestMessages, effectiveLocalOnly, request.signal, (chunk) => {
         if (destroyed) return;
         if (chunk.status_message && !assistant.content) assistant.statusMessage = chunk.status_message;
         if (chunk.delta) {
@@ -248,28 +259,30 @@
   }
 </script>
 
-<section class="chat-panel" class:bare={bare} aria-label="LUCID chat">
-  <header class="chat-header">
-    <div>
-      <h2 id="lucid-chat-title">Chat</h2>
-      <p class="subtitle">Conversation history stays in memory for this session only.</p>
-    </div>
-    <div class="chat-header-actions">
-      <button class="ghost" onclick={copyTranscript} disabled={busy || messages.length === 0}>
-        Copy Transcript
-      </button>
-      <button class="ghost" onclick={clearHistory} disabled={busy || messages.length === 0}>
-        Clear
-      </button>
-      {#if onClose}
-        <button class="ghost chat-close-btn" onclick={onClose} aria-label="Close">
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M5 5l10 10M15 5 5 15" />
-          </svg>
+<section class="chat-panel" class:bare={bare} class:consumer={consumerMode} aria-label="LUCID chat">
+  {#if !consumerMode}
+    <header class="chat-header">
+      <div>
+        <h2 id="lucid-chat-title">Chat</h2>
+        <p class="subtitle">Conversation history stays in memory for this session only.</p>
+      </div>
+      <div class="chat-header-actions">
+        <button class="ghost" onclick={copyTranscript} disabled={busy || messages.length === 0}>
+          Copy Transcript
         </button>
-      {/if}
-    </div>
-  </header>
+        <button class="ghost" onclick={clearHistory} disabled={busy || messages.length === 0}>
+          Clear
+        </button>
+        {#if onClose}
+          <button class="ghost chat-close-btn" onclick={onClose} aria-label="Close">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 5l10 10M15 5 5 15" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+    </header>
+  {/if}
 
   <div class="chat-controls">
     <label>
@@ -285,10 +298,21 @@
       </select>
     </label>
 
-    <label class="toggle">
-      <input type="checkbox" bind:checked={localOnly} disabled={busy} />
-      <span>Local Only</span>
-    </label>
+    {#if !consumerMode}
+      <label class="toggle">
+        <input type="checkbox" bind:checked={localOnly} disabled={busy} />
+        <span>Local Only</span>
+      </label>
+    {:else}
+      <div class="chat-header-actions" style="margin-left: auto;">
+        <button class="ghost" onclick={copyTranscript} disabled={busy || messages.length === 0}>
+          Copy
+        </button>
+        <button class="ghost" onclick={clearHistory} disabled={busy || messages.length === 0}>
+          New Chat
+        </button>
+      </div>
+    {/if}
 
     {#if activeShardBanner}
       <span class="badge sharded" title="Distributed across your trusted circle over Noise /phase/shard-rpc">
@@ -307,7 +331,16 @@
   <div class="messages" bind:this={messageList} onscroll={trackScroll}>
     {#if messages.length === 0}
       <div class="empty-state">
-        {#if localOnly}
+        {#if consumerMode}
+          <strong>Ready to chat</strong>
+          <span>
+            {#if torActive}
+              Pick a model above and start chatting. Messages route over Tor and stay in memory only.
+            {:else}
+              Pick a model above and start chatting with your Trusted Circle.
+            {/if}
+          </span>
+        {:else if localOnly}
           <strong>Local-only chat</strong>
           {#if models.length === 0}
             <span>Add a local model in Models to start a chat.</span>

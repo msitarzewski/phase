@@ -279,7 +279,13 @@ impl CompiledPolicy {
     }
 
     fn matches_model(&self, model_id: &str) -> bool {
-        self.serve_globs.iter().any(|pat| pat.matches(model_id))
+        let options = glob::MatchOptions {
+            case_sensitive: false,
+            ..Default::default()
+        };
+        self.serve_globs
+            .iter()
+            .any(|pat| pat.matches_with(model_id, options))
     }
 }
 
@@ -653,9 +659,13 @@ fn decide_self(config: &PolicyConfig, _model_id: &str) -> PolicyDecision {
 
 #[cfg(test)]
 fn matches_any_glob(patterns: &[String], model_id: &str) -> bool {
+    let options = glob::MatchOptions {
+        case_sensitive: false,
+        ..Default::default()
+    };
     patterns.iter().any(|p| {
         glob::Pattern::new(p)
-            .map(|pat| pat.matches(model_id))
+            .map(|pat| pat.matches_with(model_id, options))
             .unwrap_or(false)
     })
 }
@@ -1435,6 +1445,29 @@ mod tests {
     fn glob_empty_allowlist_matches_nothing() {
         let pats: Vec<String> = vec![];
         assert!(!matches_any_glob(&pats, "qwen3-next-80b-q4"));
+    }
+
+    #[test]
+    fn serve_models_matches_mixed_case_lmstudio_names() {
+        let mut c = cfg();
+        c.serve_models = vec![
+            "gemma-4-12B-it-QAT-Q4_0".to_string(),
+            "Qwen3.8-27B-Q8_0".to_string(),
+        ];
+        assert_eq!(
+            decide(&c, &st(), "gemma-4-12b-it-qat-q4_0", 0),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decide(&c, &st(), "qwen3.8-27b-q8_0", 0),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            decide(&c, &st(), "deepseek-v3-q4", 0),
+            PolicyDecision::Pause {
+                reason: PauseReason::ModelNotInAllowlist { .. }
+            }
+        ));
     }
 
     // --- TimeWindow --------------------------------------------------------

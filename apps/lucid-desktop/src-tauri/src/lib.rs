@@ -1211,6 +1211,7 @@ async fn popover_action(
         "open_chat" => show_main_window(&app, Some("chat")),
         "open_pair" => show_main_window(&app, Some("pair")),
         "open_onboarding" => show_main_window(&app, Some("onboarding")),
+        "open_settings" => show_main_window(&app, Some("settings")),
         "open_monitor" => {
             show_or_create_monitor_window(&app).map_err(|e| e.to_string())?;
         }

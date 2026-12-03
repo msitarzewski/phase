@@ -412,7 +412,14 @@ export const lucidApi = {
     device_name: string | null;
   }) => invoke<OverviewPayload>("complete_onboarding", { args }),
   popoverAction: (
-    action: "open_main" | "open_chat" | "open_monitor" | "open_pair" | "open_onboarding" | "quit"
+    action:
+      | "open_main"
+      | "open_chat"
+      | "open_monitor"
+      | "open_pair"
+      | "open_onboarding"
+      | "open_settings"
+      | "quit"
   ) => invoke<void>("popover_action", { action }),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),

@@ -3117,6 +3117,7 @@ fn make_inbound_relay_stream_handler_with_context(
                 Ok(execution) => execution,
                 Err(reason) => {
                     let reason = bounded_reason(&reason);
+                    tracing::warn!(reason = %reason, "inbound live relay job rejected");
                     let _ = send_live_handler_frame_before(
                         &frames,
                         JobRelayStreamFrame {
