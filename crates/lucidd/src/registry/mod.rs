@@ -60,7 +60,7 @@
 //! consumers may additionally opt into a private, atomically replaced replay
 //! state file through [`ModelRegistry::new_with_alias_replay_state`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -1524,8 +1524,24 @@ impl ModelRegistry {
         cache.refreshed = Some(tokio::time::Instant::now());
         cache.known_publishers = known_publishers;
         match result {
-            Ok(models) => {
-                cache.models = models;
+            Ok((models, reported, queried)) => {
+                // A publisher that did not give a successful, verifiable
+                // report this round (timeout, error, empty or bad record,
+                // byte budget hit) keeps its previous still-listed entries so
+                // a partial refresh cannot drop healthy peers' models. Only
+                // publishers that reported (their list is authoritative) or
+                // are no longer queried are replaced or removed.
+                let retained = cache
+                    .models
+                    .iter()
+                    .filter(|entry| {
+                        !reported.contains(&entry.publisher) && queried.contains(&entry.publisher)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut merged = models;
+                merged.extend(retained);
+                cache.models = merged;
                 Ok(merge_catalog_models(&cache.models, unix_ms_now()))
             }
             Err(error) if cache.models.is_empty() => Err(error),
@@ -1556,7 +1572,7 @@ impl ModelRegistry {
     async fn query_network_catalog(
         &self,
         known_publishers: &[PeerId],
-    ) -> Result<Vec<CachedCatalogModel>> {
+    ) -> Result<(Vec<CachedCatalogModel>, HashSet<PeerId>, HashSet<PeerId>)> {
         let mut publishers = known_publishers.to_vec();
         match self
             .transport
@@ -1582,8 +1598,10 @@ impl ModelRegistry {
             Err(error) => return Err(error),
         }
         publishers.truncate(MAX_CATALOG_PUBLISHERS);
+        let queried: HashSet<PeerId> = publishers.iter().copied().collect();
         let mut total_bytes = 0usize;
         let mut models = Vec::new();
+        let mut reported = HashSet::new();
         let now = unix_ms_now();
         // Query bounded publisher catalogs concurrently (preserving prioritized
         // order via `buffered`) so stale or unreachable publishers never starve
@@ -1620,7 +1638,7 @@ impl ModelRegistry {
                     break;
                 };
                 if next > MAX_CATALOG_TOTAL_BYTES {
-                    return Ok(models);
+                    return Ok((models, reported, queried));
                 }
                 total_bytes = next;
                 match SignedCatalog::decode(&bytes, publisher, now) {
@@ -1636,6 +1654,7 @@ impl ModelRegistry {
                 }
             }
             if let Some(catalog) = newest {
+                reported.insert(publisher);
                 models.extend(catalog.models.into_iter().map(|model| CachedCatalogModel {
                     publisher,
                     expires_at: catalog.valid_until,
@@ -1646,7 +1665,7 @@ impl ModelRegistry {
                 break;
             }
         }
-        Ok(models)
+        Ok((models, reported, queried))
     }
 
     /// Create a registry bound to `identity` and `transport`. The
