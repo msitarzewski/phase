@@ -43,10 +43,31 @@ pub(super) struct ActiveChat {
     cancel: Option<oneshot::Sender<()>>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChatToolFunction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChatToolCall {
+    #[serde(default)]
+    pub id: String,
+    pub function: ChatToolFunction,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ChatMessage {
     role: String,
+    #[serde(default)]
     content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ChatToolCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -70,6 +91,7 @@ struct ChatDone<'a> {
     request_id: &'a str,
     cancelled: bool,
     evidence: Option<ChatEvidence>,
+    tool_calls: Vec<ChatToolCall>,
 }
 
 #[derive(Clone, Serialize)]
@@ -157,6 +179,7 @@ pub async fn send_chat_message(
     model: String,
     messages: Vec<ChatMessage>,
     local_only: bool,
+    tools: Option<Vec<serde_json::Value>>,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     let id = Uuid::parse_str(&request_id).map_err(|_| "Invalid chat request ID.")?;
@@ -182,12 +205,13 @@ pub async fn send_chat_message(
                 .map_err(|_| {
                     "Couldn’t start the local LUCID service. Reopen LUCID and try again."
                 })?;
-            stream_chat(
+            stream_chat_with_tools(
                 &ctrl.http,
                 port,
                 model,
                 messages,
                 local_only,
+                tools,
                 |delta, evidence, status_message| {
                     window
                         .emit_to(
@@ -219,14 +243,27 @@ pub async fn send_chat_message(
                     },
                 );
             }
-            result => {
+            Some(Ok((evidence, tool_calls))) => {
                 let _ = window.emit_to(
                     target,
                     CHAT_DONE,
                     ChatDone {
                         request_id: &request_id,
-                        cancelled: result.is_none(),
-                        evidence: result.and_then(std::result::Result::ok),
+                        cancelled: false,
+                        evidence: Some(evidence),
+                        tool_calls,
+                    },
+                );
+            }
+            None => {
+                let _ = window.emit_to(
+                    target,
+                    CHAT_DONE,
+                    ChatDone {
+                        request_id: &request_id,
+                        cancelled: true,
+                        evidence: None,
+                        tool_calls: Vec::new(),
                     },
                 );
             }
@@ -267,6 +304,7 @@ async fn until_cancelled<T>(
     }
 }
 
+#[cfg(test)]
 async fn stream_chat(
     client: &reqwest::Client,
     port: u16,
@@ -275,18 +313,38 @@ async fn stream_chat(
     local_only: bool,
     on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
 ) -> ChatResult<ChatEvidence> {
+    let (evidence, _) =
+        stream_chat_with_tools(client, port, model, messages, local_only, None, on_chunk).await?;
+    Ok(evidence)
+}
+
+async fn stream_chat_with_tools(
+    client: &reqwest::Client,
+    port: u16,
+    model: String,
+    messages: Vec<ChatMessage>,
+    local_only: bool,
+    tools: Option<Vec<serde_json::Value>>,
+    on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
+) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>)> {
     let url = loopback_chat_url(port).map_err(|_| "Invalid local LUCID chat endpoint.")?;
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "options": {
+            "num_predict": 4096
+        },
+    });
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("tools".to_string(), serde_json::Value::Array(tools));
+        }
+    }
     let mut request = client
         .post(url)
         .header(HOST, format!("127.0.0.1:{port}"))
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "stream": true,
-            "options": {
-                "num_predict": 4096
-            },
-        }))
+        .json(&payload)
         // Per-request override. Control API requests keep the shorter client timeout.
         .timeout(CHAT_REQUEST_TIMEOUT);
     if local_only {
@@ -350,6 +408,12 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         && body.starts_with("Model timed out while loading")
     {
         "Model timed out while loading across the cluster. Try again — weights already cached on helpers will load faster."
+    } else if status == StatusCode::BAD_REQUEST
+        && body.contains("tool calling requires a llama.cpp backend")
+    {
+        "Tool calling requires a llama.cpp model. Turn off Tools or pick a llama.cpp model."
+    } else if status == StatusCode::BAD_REQUEST && body.contains("tool request rejected") {
+        "Active tools exceeded this route’s size limit. Disable a few tools and try again."
     } else if status == StatusCode::INTERNAL_SERVER_ERROR
         && body.starts_with("Local model execution failed.")
     {
@@ -362,7 +426,7 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
 async fn read_chat_stream(
     mut response: Response,
     mut on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
-) -> ChatResult<ChatEvidence> {
+) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>)> {
     let headers = response.headers();
     let media_type = single_header(headers, CONTENT_TYPE.as_str())
         .and_then(|value| value.split(';').next())
@@ -385,6 +449,7 @@ async fn read_chat_stream(
     on_chunk("", Some(initial), None)?;
 
     let mut pending = Vec::new();
+    let mut tool_calls = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| INTERRUPTED)? {
         for part in chunk.split_inclusive(|byte| *byte == b'\n') {
             if part.len() > MAX_FRAME_BYTES - pending.len() {
@@ -392,20 +457,36 @@ async fn read_chat_stream(
             }
             pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
-                if let Some(final_evidence) = apply_frame(&pending, routed_via, &mut on_chunk)? {
-                    return Ok(final_evidence);
+                if let Some(final_evidence) =
+                    apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
+                {
+                    return Ok((final_evidence, tool_calls));
                 }
                 pending.clear();
             }
         }
     }
-    apply_frame(&pending, routed_via, &mut on_chunk)?.ok_or(INTERRUPTED)
+    let final_evidence =
+        apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
+            .ok_or(INTERRUPTED)?;
+    Ok((final_evidence, tool_calls))
 }
 
+#[cfg(test)]
 fn apply_frame(
     line: &[u8],
     routed_via: Option<&'static str>,
     on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
+) -> ChatResult<Option<ChatEvidence>> {
+    let mut ignored_calls = Vec::new();
+    apply_frame_with_tools(line, routed_via, on_chunk, &mut ignored_calls)
+}
+
+fn apply_frame_with_tools(
+    line: &[u8],
+    routed_via: Option<&'static str>,
+    on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
+    tool_calls: &mut Vec<ChatToolCall>,
 ) -> ChatResult<Option<ChatEvidence>> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
@@ -431,6 +512,14 @@ fn apply_frame(
     if let Some(message) = frame.message {
         if message.role != "assistant" {
             return Err(INVALID_STREAM);
+        }
+        if let Some(calls) = message.tool_calls {
+            for mut call in calls {
+                if call.id.trim().is_empty() {
+                    call.id = format!("call_{}", tool_calls.len() + 1);
+                }
+                tool_calls.push(call);
+            }
         }
         if !message.content.is_empty() {
             // Generated text supersedes any queue status on the same frame.

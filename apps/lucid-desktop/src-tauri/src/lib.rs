@@ -15,6 +15,8 @@
 #![deny(unsafe_code)]
 
 mod chat;
+mod chat_store;
+mod tools_hub;
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -156,6 +158,8 @@ struct DesktopPrefs {
     llama_kv_cache_q8: bool,
     #[serde(default)]
     theme: ThemePreference,
+    #[serde(default)]
+    save_chat_history: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -166,6 +170,7 @@ impl Default for DesktopPrefs {
             llama_ctx_size: default_llama_ctx_size(),
             llama_kv_cache_q8: false,
             theme: ThemePreference::System,
+            save_chat_history: false,
         }
     }
 }
@@ -2934,6 +2939,24 @@ pub fn run() {
             open_chat,
             chat::send_chat_message,
             chat::cancel_chat_message,
+            chat_store::get_chat_history_config,
+            chat_store::set_chat_history_enabled,
+            chat_store::list_chat_threads,
+            chat_store::load_chat_thread,
+            chat_store::save_chat_thread,
+            chat_store::rename_chat_thread,
+            chat_store::delete_chat_thread,
+            chat_store::clear_chat_history,
+            tools_hub::get_tools_hub,
+            tools_hub::update_builtin_tools,
+            tools_hub::save_skill,
+            tools_hub::delete_skill,
+            tools_hub::import_skill_file,
+            tools_hub::save_mcp_server,
+            tools_hub::delete_mcp_server,
+            tools_hub::test_mcp_server,
+            tools_hub::discover_external_mcp_servers,
+            tools_hub::execute_chat_tool,
             restart_daemon,
             get_cluster_status,
             preview_cluster_plan,

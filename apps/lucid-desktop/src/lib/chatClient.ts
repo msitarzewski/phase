@@ -3,11 +3,24 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
 
-export type ChatRole = "user" | "assistant";
+export type ChatRole = "system" | "user" | "assistant" | "tool";
+
+export interface ChatToolFunction {
+  index?: number;
+  name: string;
+  arguments: Record<string, unknown> | unknown;
+}
+
+export interface ChatToolCall {
+  id: string;
+  function: ChatToolFunction;
+}
 
 export interface ChatRequestMessage {
   role: ChatRole;
   content: string;
+  tool_calls?: ChatToolCall[];
+  tool_call_id?: string;
 }
 
 export interface ChatEvidence {
@@ -24,10 +37,11 @@ interface ChatChunk {
   status_message?: string | null;
 }
 
-interface ChatDone {
+export interface ChatDone {
   request_id: string;
   cancelled: boolean;
   evidence: ChatEvidence | null;
+  tool_calls: ChatToolCall[];
 }
 
 interface ChatError {
@@ -35,10 +49,135 @@ interface ChatError {
   message: string;
 }
 
-function newRequestId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
+export interface ChatHistoryConfig {
+  enabled: boolean;
+  tor_locked: boolean;
+  thread_count: number;
+}
+
+export interface StoredToolCallRecord {
+  id: string;
+  name: string;
+  arguments: unknown;
+  source?: string | null;
+  status?: string | null;
+  output?: string | null;
+}
+
+export interface StoredChatMessage {
+  role: string;
+  content: string;
+  in_history: boolean;
+  evidence?: {
+    routed_via?: string | null;
+    receipt_verified?: boolean | null;
+    trust_label?: string | null;
+  } | null;
+  shard_summary?: string | null;
+  tool_calls?: StoredToolCallRecord[];
+}
+
+export interface StoredChatThread {
+  id: string;
+  title: string;
+  model: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  messages: StoredChatMessage[];
+}
+
+export interface ChatThreadSummary {
+  id: string;
+  title: string;
+  model: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  message_count: number;
+  preview: string;
+  match_snippet: string | null;
+}
+
+export interface BuiltinToolsConfig {
+  date_time: boolean;
+  calculate: boolean;
+  web_search: boolean;
+  web_fetch: boolean;
+  local_files: boolean;
+  allowed_folders: string[];
+  auto_approve_safe_tools: boolean;
+}
+
+export interface SkillDefinition {
+  id: string;
+  name: string;
+  trigger: string;
+  description: string;
+  instructions: string;
+  enabled: boolean;
+  attached_tools: string[];
+}
+
+export interface McpDiscoveredTool {
+  name: string;
+  description: string;
+  input_schema: unknown;
+  enabled: boolean;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+  discovered_tools: McpDiscoveredTool[];
+  last_status: string | null;
+}
+
+export interface ActiveToolSpec {
+  name: string;
+  display_name: string;
+  source: string;
+  safe_auto_approve: boolean;
+  definition: unknown;
+}
+
+export interface ToolsHubSnapshot {
+  state: {
+    builtins: BuiltinToolsConfig;
+    skills: SkillDefinition[];
+    mcp_servers: McpServerConfig[];
+  };
+  tor_active: boolean;
+  mcp_locked_by_tor: boolean;
+  active_tool_definitions: ActiveToolSpec[];
+}
+
+export interface ExternalMcpCandidate {
+  source_app: string;
+  name: string;
+  command: string;
+  args: string[];
+  env_keys: string[];
+  env: Record<string, string>;
+}
+
+export interface ToolExecutionResult {
+  ok: boolean;
+  output: string;
+  source: string;
+}
+
+export function newUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export async function streamChatMessage(
@@ -47,8 +186,9 @@ export async function streamChatMessage(
   localOnly: boolean,
   signal: AbortSignal,
   onChunk: (chunk: ChatChunk) => void,
+  tools?: unknown[],
 ): Promise<ChatDone> {
-  const requestId = newRequestId();
+  const requestId = newUuid();
   const window = getCurrentWebviewWindow();
   const unlisten: UnlistenFn[] = [];
   let finish!: (result: ChatDone | ChatError) => void;
@@ -63,29 +203,73 @@ export async function streamChatMessage(
 
   try {
     // Subscribe before starting so even an immediate response reaches this turn.
-    unlisten.push(await window.listen<ChatChunk>("lucid://chat-chunk", ({ payload }) => {
-      if (payload.request_id === requestId) onChunk(payload);
-    }));
-    unlisten.push(await window.listen<ChatDone>("lucid://chat-done", ({ payload }) => {
-      if (payload.request_id === requestId) finish(payload);
-    }));
-    unlisten.push(await window.listen<ChatError>("lucid://chat-error", ({ payload }) => {
-      if (payload.request_id === requestId) finish(payload);
-    }));
+    unlisten.push(
+      await window.listen<ChatChunk>("lucid://chat-chunk", ({ payload }) => {
+        if (payload.request_id === requestId) onChunk(payload);
+      }),
+    );
+    unlisten.push(
+      await window.listen<ChatDone>("lucid://chat-done", ({ payload }) => {
+        if (payload.request_id === requestId) finish(payload);
+      }),
+    );
+    unlisten.push(
+      await window.listen<ChatError>("lucid://chat-error", ({ payload }) => {
+        if (payload.request_id === requestId) finish(payload);
+      }),
+    );
     if (signal.aborted) {
-      return { request_id: requestId, cancelled: true, evidence: null };
+      return { request_id: requestId, cancelled: true, evidence: null, tool_calls: [] };
     }
 
-    await invoke("send_chat_message", { requestId, model, messages, localOnly });
+    await invoke("send_chat_message", {
+      requestId,
+      model,
+      messages,
+      localOnly,
+      tools: tools && tools.length > 0 ? tools : null,
+    });
     // Wait for the native command to register the request before asking it to stop.
     signal.addEventListener("abort", cancel, { once: true });
     if (signal.aborted) cancel();
 
     const result = await terminal;
     if ("message" in result) throw new Error(result.message);
-    return result;
+    return {
+      ...result,
+      tool_calls: result.tool_calls ?? [],
+    };
   } finally {
     signal.removeEventListener("abort", cancel);
-    for (const remove of unlisten) remove();
+    for (const stop of unlisten) stop();
   }
 }
+
+export const chatHistoryApi = {
+  getConfig: () => invoke<ChatHistoryConfig>("get_chat_history_config"),
+  setEnabled: (enabled: boolean) => invoke<ChatHistoryConfig>("set_chat_history_enabled", { enabled }),
+  listThreads: (query?: string) =>
+    invoke<ChatThreadSummary[]>("list_chat_threads", { query: query?.trim() || null }),
+  loadThread: (threadId: string) => invoke<StoredChatThread>("load_chat_thread", { threadId }),
+  saveThread: (thread: StoredChatThread) => invoke<StoredChatThread>("save_chat_thread", { thread }),
+  renameThread: (threadId: string, title: string) =>
+    invoke<ChatThreadSummary>("rename_chat_thread", { threadId, title }),
+  deleteThread: (threadId: string) => invoke<void>("delete_chat_thread", { threadId }),
+  clearAll: () => invoke<void>("clear_chat_history"),
+};
+
+export const toolsHubApi = {
+  get: () => invoke<ToolsHubSnapshot>("get_tools_hub"),
+  updateBuiltins: (builtins: BuiltinToolsConfig) =>
+    invoke<ToolsHubSnapshot>("update_builtin_tools", { builtins }),
+  saveSkill: (skill: SkillDefinition) => invoke<ToolsHubSnapshot>("save_skill", { skill }),
+  deleteSkill: (skillId: string) => invoke<ToolsHubSnapshot>("delete_skill", { skillId }),
+  importSkillFile: (path: string) => invoke<ToolsHubSnapshot>("import_skill_file", { path }),
+  saveMcpServer: (server: McpServerConfig) =>
+    invoke<ToolsHubSnapshot>("save_mcp_server", { server }),
+  deleteMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("delete_mcp_server", { serverId }),
+  testMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("test_mcp_server", { serverId }),
+  discoverExternalMcp: () => invoke<ExternalMcpCandidate[]>("discover_external_mcp_servers"),
+  executeTool: (toolName: string, argumentsObj: unknown) =>
+    invoke<ToolExecutionResult>("execute_chat_tool", { toolName, arguments: argumentsObj }),
+};
