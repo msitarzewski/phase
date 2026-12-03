@@ -16,6 +16,9 @@ struct MockTransport {
     fail_provider_puts: StdMutex<usize>,
     catalog_providers: StdMutex<Option<Vec<PeerId>>>,
     catalog_queries: std::sync::atomic::AtomicUsize,
+    /// Artificial delay applied to catalog publisher record reads so tests
+    /// can simulate a catalog sweep that outlives the request wait bound.
+    catalog_delay: StdMutex<Option<std::time::Duration>>,
 }
 
 impl MockTransport {
@@ -59,6 +62,9 @@ impl MockTransport {
     fn replace_records(&self, key: Vec<u8>, values: Vec<Vec<u8>>) {
         self.store.lock().unwrap().insert(key, values);
     }
+    fn set_catalog_delay(&self, delay: std::time::Duration) {
+        *self.catalog_delay.lock().unwrap() = Some(delay);
+    }
 }
 
 #[async_trait]
@@ -82,6 +88,14 @@ impl DhtTransport for MockTransport {
         Ok(())
     }
     async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        let catalog_delay = if key.starts_with(CATALOG_KEY_PREFIX) {
+            *self.catalog_delay.lock().unwrap()
+        } else {
+            None
+        };
+        if let Some(delay) = catalog_delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self
             .store
             .lock()
@@ -2298,4 +2312,51 @@ async fn catalog_partial_refresh_keeps_models_of_healthy_peers() {
     let models = registry.discover_network_models().await.unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].caps.model_cid, ModelCid([1; 32]));
+}
+
+/// A catalog sweep that outlives the 1500 ms request bound must not be
+/// cancelled by the request: once it finishes in the background, a later
+/// lookup still finds the authorized publisher. Before the single-flight
+/// background refresh, the request's `timeout` dropped the sweep future,
+/// so every lookup cancelled its own refresh and the publisher never
+/// appeared in the catalog.
+#[tokio::test]
+async fn catalog_slow_refresh_keeps_authorized_publisher() {
+    let transport = Arc::new(MockTransport::default());
+    let identity = NodeIdentity::generate();
+    let peer = peer_id_from_ed25519_pubkey(&identity.verifying_key().to_bytes()).unwrap();
+    *transport.catalog_providers.lock().unwrap() = Some(vec![peer]);
+    let cid = ModelCid([9u8; 32]);
+    let mut caps = sample_caps();
+    caps.model_cid = cid;
+    let snapshot = SignedCatalog::sign(
+        vec![CatalogModel {
+            caps,
+            size_bytes: None,
+            format: None,
+        }],
+        &identity,
+    )
+    .unwrap();
+    transport.install_record(catalog_publisher_key(&peer), snapshot.encode().unwrap());
+
+    // A first, fast sweep proves the authorized publisher serves this model.
+    let warm = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+    assert_eq!(warm.discover_network_models().await.unwrap().len(), 1);
+
+    // A fresh node with a cold catalog whose sweep is slower than the
+    // 1500 ms request bound. The refresh must keep running past the request.
+    transport.set_catalog_delay(Duration::from_millis(2000));
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+
+    // First lookup: the sweep is still in flight, so it falls back empty.
+    let _ = registry.find_peers_for_model(&cid).await.unwrap();
+    // Give the uncancelled background sweep time to complete.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let peers = registry.find_peers_for_model(&cid).await.unwrap();
+    assert!(
+        peers.iter().any(|(publisher, _)| *publisher == peer),
+        "a slow catalog refresh must still surface the authorized publisher"
+    );
 }

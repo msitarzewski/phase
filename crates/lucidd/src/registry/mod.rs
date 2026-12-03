@@ -1354,13 +1354,17 @@ pub struct ModelRegistry {
     accepted_content_provider_records: AcceptedContentProviderRecords,
     catalog_refresh_task: Mutex<Option<JoinHandle<()>>>,
     catalog_publication: Arc<Mutex<()>>,
-    catalog_query: Mutex<()>,
-    network_catalog: RwLock<NetworkCatalogCache>,
+    catalog_query: Arc<Mutex<()>>,
+    network_catalog: Arc<RwLock<NetworkCatalogCache>>,
+    /// Single-flight guard for catalog discovery sweeps. A background sweep
+    /// holds this lock for its whole duration, so request-driven waits can
+    /// await completion without ever cancelling the sweep itself.
+    catalog_sweep: Arc<Mutex<()>>,
     /// Optional dynamic source of explicitly trusted/enrolled catalog publisher
     /// PeerIds (e.g. `ConsumerControl::authorized_issuers`). Merged ahead of
     /// Kademlia provider-set lookups so joined circle providers remain
     /// discoverable even when `CATALOG_SERVICE_KEY` provider lookups miss.
-    known_publishers: std::sync::RwLock<Option<KnownPublishersProvider>>,
+    known_publishers: Arc<std::sync::RwLock<Option<KnownPublishersProvider>>>,
     /// Short-TTL, bounded cache of cryptographically verified, conflict-free
     /// alias→CID resolutions to avoid repeating WAN DHT lookups on every
     /// `/api/chat` request.
@@ -1436,9 +1440,10 @@ impl ModelRegistry {
         }
     }
 
-    fn current_known_publishers(&self) -> Vec<PeerId> {
-        let mut peers = self
-            .known_publishers
+    fn current_known_publishers(
+        known_publishers: &std::sync::RwLock<Option<KnownPublishersProvider>>,
+    ) -> Vec<PeerId> {
+        let mut peers = known_publishers
             .read()
             .ok()
             .and_then(|slot| slot.as_ref().map(|f| f()))
@@ -1449,11 +1454,58 @@ impl ModelRegistry {
         peers
     }
 
+    /// Start a catalog discovery sweep in the background unless one is
+    /// already running. The sweep owns an owned guard on `catalog_sweep`
+    /// for its whole lifetime, so a request that waits on that guard times
+    /// out without cancelling the sweep itself (unlike a timeout around the
+    /// sweep future, which drops and cancels it).
+    fn spawn_background_catalog_refresh(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Ok(guard) = self.catalog_sweep.clone().try_lock_owned() else {
+            // Another sweep is already in flight; its result will be used.
+            return;
+        };
+        let transport = self.transport.clone();
+        let known_publishers = self.known_publishers.clone();
+        let catalog_query = self.catalog_query.clone();
+        let network_catalog = self.network_catalog.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Err(error) = Self::discover_catalog(
+                transport,
+                &known_publishers,
+                &catalog_query,
+                &network_catalog,
+            )
+            .await
+            {
+                debug!(%error, "background model catalog refresh failed");
+            }
+        });
+    }
+
     pub async fn discover_network_models(&self) -> Result<Vec<NetworkModel>> {
-        let known_publishers = self.current_known_publishers();
+        Self::discover_catalog(
+            self.transport.clone(),
+            &self.known_publishers,
+            &self.catalog_query,
+            &self.network_catalog,
+        )
+        .await
+    }
+
+    async fn discover_catalog(
+        transport: Arc<dyn DhtTransport>,
+        known_publishers: &std::sync::RwLock<Option<KnownPublishersProvider>>,
+        catalog_query: &Mutex<()>,
+        network_catalog: &RwLock<NetworkCatalogCache>,
+    ) -> Result<Vec<NetworkModel>> {
+        let mut known = Self::current_known_publishers(known_publishers);
         {
-            let cache = self.network_catalog.read().await;
-            if cache.known_publishers == known_publishers
+            let cache = network_catalog.read().await;
+            if cache.known_publishers == known
                 && cache
                     .refreshed
                     .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_INTERVAL)
@@ -1461,11 +1513,11 @@ impl ModelRegistry {
                 return Ok(merge_catalog_models(&cache.models, unix_ms_now()));
             }
         }
-        let _query = self.catalog_query.lock().await;
-        let known_publishers = self.current_known_publishers();
+        let _query = catalog_query.lock().await;
+        known = Self::current_known_publishers(known_publishers);
         {
-            let cache = self.network_catalog.read().await;
-            if cache.known_publishers == known_publishers
+            let cache = network_catalog.read().await;
+            if cache.known_publishers == known
                 && cache
                     .refreshed
                     .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_INTERVAL)
@@ -1475,16 +1527,16 @@ impl ModelRegistry {
         }
         let result = tokio::time::timeout(
             CATALOG_QUERY_TIMEOUT,
-            self.query_network_catalog(&known_publishers),
+            Self::query_network_catalog(transport, &known),
         )
         .await
         .map_err(|_| anyhow!("network model catalog discovery timed out"))
         .and_then(|result| result);
-        let mut cache = self.network_catalog.write().await;
+        let mut cache = network_catalog.write().await;
         // Failed attempts are also rate limited. Existing still-valid entries
         // remain useful during a transient discovery failure.
         cache.refreshed = Some(tokio::time::Instant::now());
-        cache.known_publishers = known_publishers;
+        cache.known_publishers = known;
         match result {
             Ok((models, reported, queried)) => {
                 // A publisher that did not give a successful, verifiable
@@ -1532,12 +1584,11 @@ impl ModelRegistry {
     }
 
     async fn query_network_catalog(
-        &self,
+        transport: Arc<dyn DhtTransport>,
         known_publishers: &[PeerId],
     ) -> Result<(Vec<CachedCatalogModel>, HashSet<PeerId>, HashSet<PeerId>)> {
         let mut publishers = known_publishers.to_vec();
-        match self
-            .transport
+        match transport
             .get_provider_peers(CATALOG_SERVICE_KEY.to_vec())
             .await
         {
@@ -1568,7 +1619,6 @@ impl ModelRegistry {
         // Query bounded publisher catalogs concurrently (preserving prioritized
         // order via `buffered`) so stale or unreachable publishers never starve
         // live serving nodes within `CATALOG_QUERY_TIMEOUT`.
-        let transport = self.transport.clone();
         let mut fetches = stream::iter(publishers)
             .map(move |publisher| {
                 let transport = transport.clone();
@@ -1653,9 +1703,10 @@ impl ModelRegistry {
             accepted_content_provider_records: Arc::new(RwLock::new(HashMap::new())),
             catalog_refresh_task: Mutex::new(None),
             catalog_publication: Arc::new(Mutex::new(())),
-            catalog_query: Mutex::new(()),
-            network_catalog: RwLock::new(NetworkCatalogCache::default()),
-            known_publishers: std::sync::RwLock::new(None),
+            catalog_query: Arc::new(Mutex::new(())),
+            network_catalog: Arc::new(RwLock::new(NetworkCatalogCache::default())),
+            catalog_sweep: Arc::new(Mutex::new(())),
+            known_publishers: Arc::new(std::sync::RwLock::new(None)),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
         }
@@ -1731,9 +1782,10 @@ impl ModelRegistry {
             accepted_content_provider_records: Arc::new(RwLock::new(HashMap::new())),
             catalog_refresh_task: Mutex::new(None),
             catalog_publication: Arc::new(Mutex::new(())),
-            catalog_query: Mutex::new(()),
-            network_catalog: RwLock::new(NetworkCatalogCache::default()),
-            known_publishers: std::sync::RwLock::new(None),
+            catalog_query: Arc::new(Mutex::new(())),
+            network_catalog: Arc::new(RwLock::new(NetworkCatalogCache::default())),
+            catalog_sweep: Arc::new(Mutex::new(())),
+            known_publishers: Arc::new(std::sync::RwLock::new(None)),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
         }
@@ -2907,12 +2959,20 @@ impl ModelRegistry {
         let needs_catalog_refresh = {
             let cache = self.network_catalog.read().await;
             let candidates = lookup_cached(&cache);
+            let due = cache
+                .refreshed
+                .is_none_or(|at| at.elapsed() >= CATALOG_REFRESH_INTERVAL);
             if !candidates.is_empty() {
+                // Stale-while-revalidate: serve still-valid cached entries
+                // immediately and refresh in the background instead of
+                // blocking (or, worse, cancelling the sweep on a timeout).
+                drop(cache);
+                if due {
+                    self.spawn_background_catalog_refresh();
+                }
                 return Ok(candidates);
             }
-            cache
-                .refreshed
-                .is_none_or(|at| at.elapsed() >= CATALOG_REFRESH_INTERVAL)
+            due
         };
         // Check short-TTL verified single-key peer cache before hitting WAN DHT.
         {
@@ -2934,9 +2994,16 @@ impl ModelRegistry {
         // Bound opportunistic multi-peer catalog refresh tightly so a slow or
         // unreachable peer never stalls live `/api/chat` routing for 8 seconds.
         if needs_catalog_refresh {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(1500), self.discover_network_models())
-                    .await;
+            // No valid cached entry yet: kick off (or join) a single-flight
+            // background sweep and wait for it, bounded. The wait times out
+            // without cancelling the sweep, which keeps running in its own
+            // task and fills the catalog for later requests.
+            self.spawn_background_catalog_refresh();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.catalog_sweep.clone().lock_owned(),
+            )
+            .await;
             let cache = self.network_catalog.read().await;
             let candidates = lookup_cached(&cache);
             if !candidates.is_empty() {
