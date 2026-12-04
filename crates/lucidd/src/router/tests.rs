@@ -4172,3 +4172,118 @@ async fn inbound_circle_relay_records_metadata_only_telemetry() {
         "prompt text must never appear in telemetry"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn wan_sharded_model_delegates_to_enrolled_home_peer_unless_local_only_or_untrusted() {
+    let temp = tempfile::tempdir().unwrap();
+    let local_identity = NodeIdentity::generate();
+    let home_identity = NodeIdentity::generate();
+    let stranger_identity = NodeIdentity::generate();
+    let home_peer = peer_id_of(&home_identity);
+    let transport = Arc::new(MockDht {
+        catalog_providers: vec![home_peer],
+        ..MockDht::default()
+    });
+
+    let local_registry = Arc::new(ModelRegistry::new(
+        local_identity.clone(),
+        transport.clone(),
+    ));
+    let home_registry = ModelRegistry::new(home_identity.clone(), transport.clone());
+    let stranger_registry = ModelRegistry::new(stranger_identity, transport.clone());
+
+    let caps = sample_caps("qwen4-35b", 7);
+    let cid_hex = caps.model_cid.to_hex();
+    local_registry.advertise_loaded(caps.clone()).await.unwrap();
+    stranger_registry
+        .advertise_loaded(caps.clone())
+        .await
+        .unwrap();
+    home_registry.advertise_loaded(caps.clone()).await.unwrap();
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let consumer = ConsumerControl::open(
+        local_identity.clone(),
+        transport.clone(),
+        policy.clone(),
+        temp.path().join("consumer.json"),
+        temp.path().join("consumer.token"),
+    )
+    .unwrap();
+    let issuer = ConsumerControl::open(
+        home_identity,
+        transport,
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        temp.path().join("issuer.json"),
+        temp.path().join("issuer.token"),
+    )
+    .unwrap();
+
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[8]);
+    cluster.poll().await;
+    cluster.poll().await;
+    // Simulate a 45ms WAN link to the helper.
+    cluster.set_helper_rtt_ms(0, Some(45));
+
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        local_registry,
+        policy,
+        local_identity,
+        build_test_discovery(),
+    )
+    // Even if open peers were enabled globally, WAN delegation MUST NOT delegate
+    // to an unenrolled stranger — only to enrolled trusted-circle peers.
+    .with_remote_access(Some(consumer.clone()), true)
+    .with_cluster_quorum(cluster.handle.clone());
+
+    // 1. Only a stranger advertises the model -> stays on TrustedCircleSharded.
+    let decision = router.route("qwen4-35b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::TrustedCircleSharded),
+        "must not delegate to unenrolled stranger; got {:?}",
+        decision.via
+    );
+
+    // 2. Enroll the home peer into the trusted circle.
+    let invitation = issuer.create_invitation(900).await.unwrap();
+    let server = issuer.spawn_server();
+    consumer.enroll(&invitation.invitation).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while consumer.enrollment_status().state != "authorized" {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("home issuer approves enrollment");
+    server.abort();
+
+    // 3. Over WAN (45ms helper RTT), routes via enrolled home peer instead of WAN sharding!
+    let delegated = router.route("qwen4-35b", false).await;
+    assert!(
+        matches!(delegated.via, RouteVia::Peer { peer_id } if peer_id == home_peer),
+        "expected delegation to home peer {home_peer}, got {:?}",
+        delegated.via
+    );
+
+    // 4. `local_only = true` still refuses (never delegates or shards).
+    assert!(matches!(
+        router.route("qwen4-35b", true).await.via,
+        RouteVia::Refused { .. }
+    ));
+
+    // 5. Back on home LAN (1ms helper RTT), keeps local TrustedCircleSharded.
+    cluster.set_helper_rtt_ms(0, Some(1));
+    let lan = router.route("qwen4-35b", false).await;
+    assert!(
+        matches!(lan.via, RouteVia::TrustedCircleSharded),
+        "on LAN (1ms), should run local sharded instead of delegating; got {:?}",
+        lan.via
+    );
+}

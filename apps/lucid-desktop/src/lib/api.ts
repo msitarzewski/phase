@@ -288,6 +288,7 @@ export interface TelemetryHelper {
   backend?: string | null;
   layers?: number | null;
   path: string;
+  rtt_ms?: number | null;
   active_tunnels: number;
   tx_bytes: number;
   rx_bytes: number;

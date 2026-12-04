@@ -338,6 +338,14 @@ impl Cluster {
         self.clock_skew_ms
             .fetch_add(by.as_millis() as u64, Ordering::SeqCst);
     }
+
+    /// Override a helper's measured RTT in milliseconds (for WAN-routing tests).
+    pub(crate) fn set_helper_rtt_ms(&self, idx: usize, rtt_ms: Option<u32>) {
+        let mut state = self.handle.lock();
+        if let Some(helper) = state.helpers.get_mut(idx) {
+            helper.rtt_ms = rtt_ms;
+        }
+    }
 }
 
 fn unix_time_ms() -> u64 {

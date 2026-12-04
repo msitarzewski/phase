@@ -169,10 +169,13 @@ async fn helpers_count_only_after_two_offers_and_the_model_waits_until_then() {
     };
     assert_eq!(plan.helpers.len(), 2);
     assert!(!cluster.handle.hides(CID));
-    assert_eq!(
+    assert!(matches!(
         cluster.handle.route_quorum(CID),
-        RouteQuorum::Ready { uses_helpers: true }
-    );
+        RouteQuorum::Ready {
+            uses_helpers: true,
+            ..
+        }
+    ));
     // The model is advertised only once it is ready.
     assert_eq!(
         *cluster.models.advertised.lock().unwrap(),
@@ -192,7 +195,8 @@ async fn a_model_that_fits_locally_is_ready_without_helpers() {
     assert_eq!(
         cluster.handle.route_quorum(CID),
         RouteQuorum::Ready {
-            uses_helpers: false
+            uses_helpers: false,
+            max_helper_rtt_ms: None,
         }
     );
 }
@@ -964,4 +968,60 @@ async fn pause_on_relayed_excludes_relayed_helpers_and_falls_back_cleanly() {
     assert_eq!(restored.online_helpers[0].state, PoolHelperState::Counted);
     assert!(restored.total_pool_bytes > restored.local_usable_bytes);
     assert!(ready_plan_of(&cluster).uses_helpers());
+}
+
+#[tokio::test(start_paused = true)]
+async fn spread_mode_skips_wan_helpers_when_model_fits_locally_but_uses_them_when_needed() {
+    let cluster = cluster(CID, 10, &[8]);
+    cluster.poll().await;
+    cluster.poll().await;
+    cluster.handle.set_spread_mode(ClusterSpreadMode::Spread);
+
+    // On LAN (rtt <= 15ms), Spread uses the helper even though the model fits locally.
+    assert!(ready_plan_of(&cluster).uses_helpers());
+
+    // Simulate a coffee-shop WAN link (45ms RTT) on the helper and replan.
+    {
+        let now = Instant::now();
+        let now_ms = cluster.handle.now_ms();
+        let mut state = cluster.handle.lock();
+        state.helpers[0].rtt_ms = Some(45);
+        reevaluate(
+            &cluster.handle.shared.settings,
+            &mut state,
+            now,
+            now_ms,
+            true,
+        );
+    }
+    assert!(
+        !ready_plan_of(&cluster).uses_helpers(),
+        "locally-fitting model must stay local instead of spilling across a 45ms WAN link"
+    );
+
+    // When local memory is too small to fit the model alone, the WAN helper IS used
+    // and `route_quorum` exposes its 45ms RTT so the router can delegate to a home peer.
+    cluster.set_local_slices(3);
+    {
+        let now = Instant::now();
+        let now_ms = cluster.handle.now_ms();
+        let mut state = cluster.handle.lock();
+        state.local = (cluster.engine.local)();
+        state.helpers[0].rtt_ms = Some(45);
+        reevaluate(
+            &cluster.handle.shared.settings,
+            &mut state,
+            now,
+            now_ms,
+            true,
+        );
+    }
+    assert!(ready_plan_of(&cluster).uses_helpers());
+    assert_eq!(
+        cluster.handle.route_quorum(CID),
+        RouteQuorum::Ready {
+            uses_helpers: true,
+            max_helper_rtt_ms: Some(45),
+        }
+    );
 }

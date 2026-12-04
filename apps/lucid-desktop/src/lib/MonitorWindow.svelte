@@ -20,6 +20,7 @@
     backend: string | null;
     layers: number | null;
     path: string;
+    rttMs: number | null;
     activeTunnels: number;
     txRate: number;
     rxRate: number;
@@ -93,14 +94,17 @@
     return typeof total === "number" && total > 0 ? `${layers}/${total}L` : `${layers}L`;
   }
 
-  function flowPathBadge(path: string): string {
+  function flowPathBadge(path: string, rttMs: number | null = null): string {
     switch (path) {
       case "direct":
+        if (rttMs !== null) {
+          return rttMs > 15 ? `WAN · ${rttMs}ms` : `LAN · ${rttMs}ms`;
+        }
         return "LAN";
       case "dcutr":
-        return "DCUtR";
+        return rttMs !== null ? `DCUtR · ${rttMs}ms` : "DCUtR";
       case "relayed":
-        return "Relay";
+        return rttMs !== null ? `Relay · ${rttMs}ms` : "Relay";
       default:
         return "Offline";
     }
@@ -162,6 +166,7 @@
           backend: helper.backend ?? null,
           layers: typeof helper.layers === "number" && helper.layers >= 0 ? helper.layers : null,
           path: helper.path,
+          rttMs: typeof helper.rtt_ms === "number" ? helper.rtt_ms : null,
           activeTunnels: helper.active_tunnels,
           txRate,
           rxRate,
@@ -341,7 +346,7 @@
       helperSeries.length > 0
         ? helperSeries.map((h) => {
             const backendLabel = formatBackendName(h.backend);
-            const pathLabel = flowPathBadge(h.path);
+            const pathLabel = flowPathBadge(h.path, h.rttMs);
             const layersLabel = formatLayersShort(h.layers, totalLayers);
             return {
               key: h.label,

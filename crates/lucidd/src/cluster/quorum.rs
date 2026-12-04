@@ -82,6 +82,13 @@ pub const IDLE_REPACK_AFTER: Duration = Duration::from_secs(10 * 60);
 pub const QUORUM_REFUSAL_PREFIX: &str = "cluster quorum not met";
 /// Helpers one coordinator plans with (16 RPC devices minus itself).
 pub const MAX_QUORUM_HELPERS: usize = 15;
+/// Round-trip time ceiling (ms) considered LAN-fast for opportunistic `Spread`
+/// sharding and remote home-cluster delegation. Helpers above this threshold
+/// are treated as WAN peers (e.g. coffee shop <-> home over Tailscale/VPN):
+/// - Locally-fitting models stay local instead of spilling onto WAN links.
+/// - Sharded models prefer delegating to an enrolled home coordinator over
+///   `/phase/job-relay/2.0.0` when available.
+pub const WAN_RTT_THRESHOLD_MS: u32 = 15;
 /// How often the engine wakes to check which helpers are due.
 const ENGINE_TICK: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_OFFER_REQUESTS: usize = phase_net::MAX_OUTBOUND_CAPACITY_OFFERS;
@@ -162,6 +169,8 @@ pub struct PoolHelperSummary {
     pub backend: Option<String>,
     pub path: String,
     pub state: PoolHelperState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
 }
 
 /// Live cluster memory pool snapshot returned by [`QuorumHandle::pool_summary`].
@@ -233,12 +242,19 @@ pub enum SpawnPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteQuorum {
     Unmanaged,
-    Ready { uses_helpers: bool },
-    NotReady { reason: String },
+    Ready {
+        uses_helpers: bool,
+        /// Highest measured round-trip latency (ms) among the helpers assigned
+        /// in this plan (`None` when local-only or before first RTT sample).
+        max_helper_rtt_ms: Option<u32>,
+    },
+    NotReady {
+        reason: String,
+    },
 }
 
 /// Aggregate, metadata-only telemetry for the Activity Monitor.
-/// Per-helper slice/layer/backend metadata carried inside [`QuorumTelemetry`]
+/// Per-helper slice/layer/backend/RTT metadata carried inside [`QuorumTelemetry`]
 /// for `/api/lucid/telemetry` (matched by `PeerId` in the HTTP layer and never
 /// serialized with PeerIds).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +262,7 @@ pub struct HelperTelemetryMeta {
     pub slices: u32,
     pub layers: Option<u32>,
     pub backend: Option<String>,
+    pub rtt_ms: Option<u32>,
 }
 
 /// Compact quorum snapshot for `/api/lucid/telemetry`.
@@ -288,6 +305,14 @@ impl QuorumTelemetry {
             .iter()
             .find(|(helper, _)| helper == peer)
             .and_then(|(_, meta)| meta.backend.as_deref())
+    }
+
+    /// Measured round-trip latency (ms) to `peer` from capacity-offer probes.
+    pub fn rtt_ms_for(&self, peer: &PeerId) -> Option<u32> {
+        self.helper_meta
+            .iter()
+            .find(|(helper, _)| helper == peer)
+            .and_then(|(_, meta)| meta.rtt_ms)
     }
 }
 
@@ -360,6 +385,8 @@ struct HelperRecord {
     status: HelperStatus,
     /// Latest observed live transport path (`"direct"`, `"dcutr"`, `"relayed"`, `"unknown"`).
     path: Option<String>,
+    /// Smoothed round-trip time (ms) measured across recent capacity-offer polls.
+    rtt_ms: Option<u32>,
     excluded_until: Option<Instant>,
     last_polled: Option<Instant>,
 }
@@ -374,6 +401,7 @@ impl HelperRecord {
             offer: None,
             status: HelperStatus::Stale,
             path: None,
+            rtt_ms: None,
             excluded_until: None,
             last_polled: None,
         }
@@ -450,7 +478,7 @@ struct ModelEntry {
 
 /// One poll result for one helper.
 enum PollOutcome {
-    Offer(VerifiedCapacityOffer),
+    Offer(VerifiedCapacityOffer, u32),
     Refused,
     UpdateRequired,
     /// Asked again inside the helper's rate-limit interval: no news.
@@ -584,9 +612,27 @@ impl QuorumHandle {
     pub fn route_quorum(&self, model_cid: &str) -> RouteQuorum {
         match self.spawn_plan(model_cid) {
             SpawnPlan::Unmanaged => RouteQuorum::Unmanaged,
-            SpawnPlan::Ready(plan) => RouteQuorum::Ready {
-                uses_helpers: plan.uses_helpers(),
-            },
+            SpawnPlan::Ready(plan) => {
+                let max_helper_rtt_ms = if plan.uses_helpers() {
+                    let state = self.lock();
+                    plan.helpers
+                        .iter()
+                        .filter_map(|peer| {
+                            state
+                                .helpers
+                                .iter()
+                                .find(|h| &h.peer == peer)
+                                .and_then(|h| h.rtt_ms)
+                        })
+                        .max()
+                } else {
+                    None
+                };
+                RouteQuorum::Ready {
+                    uses_helpers: plan.uses_helpers(),
+                    max_helper_rtt_ms,
+                }
+            }
             SpawnPlan::NotReady(reason) => RouteQuorum::NotReady { reason },
         }
     }
@@ -732,6 +778,7 @@ impl QuorumHandle {
                     backend,
                     path,
                     state: helper_state,
+                    rtt_ms: helper.rtt_ms,
                 }
             })
             .collect();
@@ -784,12 +831,18 @@ impl QuorumHandle {
                         .find(|a| a.peer_id.as_deref() == Some(peer_str.as_str()))
                         .map(|a| a.layer_count)
                 });
+                let rtt_ms = state
+                    .helpers
+                    .iter()
+                    .find(|h| &h.peer == peer)
+                    .and_then(|h| h.rtt_ms);
                 (
                     *peer,
                     HelperTelemetryMeta {
                         slices: helper.slices,
                         layers,
                         backend: helper.backend.clone(),
+                        rtt_ms,
                     },
                 )
             })
@@ -1504,8 +1557,10 @@ impl QuorumEngine {
         let Ok(bytes) = request.encode() else {
             return PollOutcome::Missed;
         };
+        let started = Instant::now();
         match self.transport.request_offer(peer, bytes).await {
             Ok(CapacityOfferReply::Offer(payload)) => {
+                let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                 match verify_capacity_offer(
                     &payload,
                     &peer,
@@ -1524,7 +1579,7 @@ impl QuorumEngine {
                             _ => true,
                         };
                         if runtime_matches {
-                            PollOutcome::Offer(offer)
+                            PollOutcome::Offer(offer, rtt_ms)
                         } else {
                             PollOutcome::UpdateRequired
                         }
@@ -1559,7 +1614,7 @@ impl QuorumEngine {
 
 fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
     match outcome {
-        PollOutcome::Offer(offer) if !single_gpu_offer(&offer) => {
+        PollOutcome::Offer(offer, _) if !single_gpu_offer(&offer) => {
             // A sliced plan gives each RPC endpoint one `--tensor-split`
             // weight: a CPU-only or multi-GPU helper would shift layers.
             tracing::warn!(
@@ -1571,9 +1626,13 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             helper.offer = None;
             helper.drop_now(HelperStatus::Refused);
         }
-        PollOutcome::Offer(offer) if offer.offer().serving => {
+        PollOutcome::Offer(offer, sample_rtt_ms) if offer.offer().serving => {
             helper.missed = 0;
             helper.consecutive_ok = helper.consecutive_ok.saturating_add(1);
+            helper.rtt_ms = Some(match helper.rtt_ms {
+                Some(prev) => ((u64::from(prev) * 3 + u64::from(sample_rtt_ms)) / 4) as u32,
+                None => sample_rtt_ms,
+            });
             helper.offer = Some(offer);
             if helper.consecutive_ok >= STABLE_OFFERS_TO_COUNT {
                 helper.counted = true;
@@ -1584,9 +1643,10 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
                 HelperStatus::Stale
             };
         }
-        PollOutcome::Offer(offer) => {
+        PollOutcome::Offer(offer, sample_rtt_ms) => {
             // The helper answers but its RPC server is down: it cannot hold
             // slices right now.
+            helper.rtt_ms = Some(sample_rtt_ms);
             helper.offer = Some(offer);
             helper.drop_now(HelperStatus::Stale);
         }
@@ -1605,6 +1665,7 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             if helper.missed >= MISSED_POLLS_TO_DROP {
                 helper.counted = false;
                 helper.offer = None;
+                helper.rtt_ms = None;
                 helper.status = HelperStatus::Stale;
             }
         }
@@ -1634,29 +1695,79 @@ fn plan_model(
     // A sliced plan gives this node exactly one `--tensor-split` weight, so
     // without exactly one GPU here only what fits locally is served.
     let can_slice = local.single_gpu();
-    let offers: Vec<HelperSliceOffer> = helpers
+    let all_offers: Vec<(Option<u32>, HelperSliceOffer)> = helpers
         .iter()
         .filter(|_| can_slice)
         .filter_map(|helper| {
             let offer = helper.live_offer(now, now_ms, pause_on_relayed)?;
-            Some(HelperSliceOffer {
-                peer_id: helper.peer.to_string(),
-                usable_bytes: offer.usable_bytes(),
-                backend: offer.offer().backend.clone(),
-            })
+            Some((
+                helper.rtt_ms,
+                HelperSliceOffer {
+                    peer_id: helper.peer.to_string(),
+                    usable_bytes: offer.usable_bytes(),
+                    backend: offer.offer().backend.clone(),
+                },
+            ))
         })
         .collect();
-    let mut plan = plan_slice_quorum(
-        spec,
-        settings.ctx_size,
-        settings.kv_cache_q8,
-        entry.override_slices,
-        local.effective_budget(local_budget),
-        &local.backend,
-        &offers,
-        spread_mode,
-    )
-    .map_err(|error| error.to_string())?;
+    let local_usable = local.effective_budget(local_budget);
+
+    // RTT-aware Spread: when a model already fits on local + LAN-fast helpers
+    // (`rtt_ms <= WAN_RTT_THRESHOLD_MS`), never opportunistically spill layers
+    // onto high-latency WAN helpers (e.g. coffee-shop Wi-Fi <-> home). Models
+    // that genuinely need WAN VRAM still fall back to the full helper pool.
+    let has_wan_helpers = all_offers
+        .iter()
+        .any(|(rtt, _)| rtt.is_some_and(|ms| ms > WAN_RTT_THRESHOLD_MS));
+    let mut plan = if spread_mode == ClusterSpreadMode::Spread && has_wan_helpers {
+        let lan_offers: Vec<HelperSliceOffer> = all_offers
+            .iter()
+            .filter(|(rtt, _)| rtt.is_none_or(|ms| ms <= WAN_RTT_THRESHOLD_MS))
+            .map(|(_, offer)| offer.clone())
+            .collect();
+        let lan_plan = plan_slice_quorum(
+            spec,
+            settings.ctx_size,
+            settings.kv_cache_q8,
+            entry.override_slices,
+            local_usable,
+            &local.backend,
+            &lan_offers,
+            spread_mode,
+        )
+        .map_err(|error| error.to_string())?;
+        if lan_plan.state == QuorumState::Ready {
+            lan_plan
+        } else {
+            let offers: Vec<HelperSliceOffer> =
+                all_offers.into_iter().map(|(_, offer)| offer).collect();
+            plan_slice_quorum(
+                spec,
+                settings.ctx_size,
+                settings.kv_cache_q8,
+                entry.override_slices,
+                local_usable,
+                &local.backend,
+                &offers,
+                spread_mode,
+            )
+            .map_err(|error| error.to_string())?
+        }
+    } else {
+        let offers: Vec<HelperSliceOffer> =
+            all_offers.into_iter().map(|(_, offer)| offer).collect();
+        plan_slice_quorum(
+            spec,
+            settings.ctx_size,
+            settings.kv_cache_q8,
+            entry.override_slices,
+            local_usable,
+            &local.backend,
+            &offers,
+            spread_mode,
+        )
+        .map_err(|error| error.to_string())?
+    };
     if !can_slice && matches!(plan.state, QuorumState::Waiting { .. }) {
         plan.state = QuorumState::Blocked {
             reason: format!(

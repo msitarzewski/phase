@@ -1880,6 +1880,9 @@ async fn handle_control_telemetry(
                 .as_ref()
                 .and_then(|quorum| quorum.backend_for(&row.peer_id))
                 .map(str::to_string);
+            let rtt_ms = quorum
+                .as_ref()
+                .and_then(|quorum| quorum.rtt_ms_for(&row.peer_id));
             let auto_pct = match (slices, quorum.as_ref().map(|q| q.required)) {
                 (Some(s), Some(req)) if req > 0 => Some(((s as f64 / req as f64) * 100.0).round()),
                 _ => None,
@@ -1891,6 +1894,7 @@ async fn handle_control_telemetry(
                 "backend": backend,
                 "layers": layers,
                 "path": path,
+                "rtt_ms": rtt_ms,
                 "active_tunnels": row.active_tunnels,
                 "tx_bytes": row.tx_bytes,
                 "rx_bytes": row.rx_bytes,

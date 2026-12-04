@@ -836,12 +836,17 @@ impl Router {
             }
             _ => crate::cluster::quorum::RouteQuorum::Unmanaged,
         };
-        let model_uses_offload = match &quorum_route {
-            crate::cluster::quorum::RouteQuorum::Ready { uses_helpers } => *uses_helpers,
+        let (model_uses_offload, max_helper_rtt_ms) = match &quorum_route {
+            crate::cluster::quorum::RouteQuorum::Ready {
+                uses_helpers,
+                max_helper_rtt_ms,
+            } => (*uses_helpers, *max_helper_rtt_ms),
             // No plan yet (it may still turn out local-only): refused below
             // with the retryable quorum reason rather than as offloaded.
-            crate::cluster::quorum::RouteQuorum::NotReady { .. } => false,
-            crate::cluster::quorum::RouteQuorum::Unmanaged => self.local_worker_uses_rpc_offload,
+            crate::cluster::quorum::RouteQuorum::NotReady { .. } => (false, None),
+            crate::cluster::quorum::RouteQuorum::Unmanaged => {
+                (self.local_worker_uses_rpc_offload, None)
+            }
         };
 
         // 1. Local-only privacy posture wins over everything else.
@@ -925,6 +930,56 @@ impl Router {
                     },
                     None,
                 );
+            }
+            // Home-cluster remote delegation: when local execution would have to
+            // shard across WAN helpers (`rtt_ms > WAN_RTT_THRESHOLD_MS`, e.g.
+            // coffee shop <-> home), check if an *enrolled* trusted-circle peer
+            // already serves this exact `model_cid`. Delegating the full prompt
+            // once over `/phase/job-relay/2.0.0` eliminates per-token WAN RTT!
+            if model_uses_offload
+                && !local_only
+                && max_helper_rtt_ms
+                    .is_some_and(|rtt| rtt > crate::cluster::quorum::WAN_RTT_THRESHOLD_MS)
+            {
+                let local_peer = *self.phase_net.local_peer_id();
+                if let Ok(candidates) = self
+                    .registry
+                    .find_peers_for_model(&local_model.model_cid)
+                    .await
+                {
+                    let authorized_issuers = self.authorized_issuers();
+                    let trusted_home: Vec<_> = candidates
+                        .into_iter()
+                        .filter(|(peer, caps)| {
+                            *peer != local_peer
+                                && caps.model_cid == local_model.model_cid
+                                && self.remote_peer_allowed(peer, &authorized_issuers, false)
+                                && (!requires_tools
+                                    || tools::backend_supports_tool_calling(&caps.backend))
+                                && (!requires_vision || caps.supports_vision())
+                        })
+                        .collect();
+                    if !trusted_home.is_empty() {
+                        let (ranked, _) = self.rank_remote_candidates(trusted_home).await;
+                        let mut iter = ranked.into_iter();
+                        if let Some((peer_id, caps)) = iter.next() {
+                            let fallback_peers: Vec<PeerId> = iter.map(|(p, _)| p).collect();
+                            return (
+                                RouteDecision {
+                                    local_only,
+                                    via: RouteVia::Peer { peer_id },
+                                    model_id: model_id.to_string(),
+                                    fallback_peers,
+                                    explanation: format!(
+                                        "delegated to enrolled home coordinator over /phase/job-relay/2.0.0 (avoiding {}ms WAN per-token sharding RTT)",
+                                        max_helper_rtt_ms.unwrap_or(0)
+                                    ),
+                                },
+                                Some(caps.model_cid),
+                            );
+                        }
+                    }
+                }
             }
             let (via, explanation) = if model_uses_offload {
                 (

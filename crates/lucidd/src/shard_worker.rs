@@ -657,6 +657,7 @@ pub struct ShardHydrateControlResponse {
 }
 
 struct HydrationJobState {
+    job_id: u64,
     model_cid_hex: String,
     state: String,
     total_tensors: u32,
@@ -701,6 +702,7 @@ pub struct ShardHydrationEngine {
     rpc_hash_cache_dir: PathBuf,
     verified_models_dir: Option<PathBuf>,
     tor_mode: bool,
+    next_job_id: std::sync::atomic::AtomicU64,
     jobs: Arc<std::sync::Mutex<std::collections::HashMap<String, HydrationJobState>>>,
 }
 
@@ -718,6 +720,7 @@ impl ShardHydrationEngine {
             rpc_hash_cache_dir,
             verified_models_dir,
             tor_mode,
+            next_job_id: std::sync::atomic::AtomicU64::new(1),
             jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -818,6 +821,9 @@ impl ShardHydrationEngine {
 
                 // 2. Fast-path: if everything is already cached, return ready immediately!
                 if missing.is_empty() {
+                    let job_id = self
+                        .next_job_id
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let resp = ShardHydrateControlResponse {
                         model_cid_hex: model_cid.clone(),
                         state: "ready".to_string(),
@@ -834,9 +840,15 @@ impl ShardHydrationEngine {
                         error: None,
                     };
                     if let Ok(mut jobs) = self.jobs.lock() {
+                        if let Some(prev) = jobs.get_mut(&model_cid) {
+                            if let Some(tx) = prev.cancel_tx.take() {
+                                let _ = tx.send(true);
+                            }
+                        }
                         jobs.insert(
                             model_cid,
                             HydrationJobState {
+                                job_id,
                                 model_cid_hex: resp.model_cid_hex.clone(),
                                 state: resp.state.clone(),
                                 total_tensors,
@@ -854,6 +866,9 @@ impl ShardHydrationEngine {
                 }
 
                 // Cancel any prior in-flight job for this model CID before spawning a fresh one.
+                let job_id = self
+                    .next_job_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                 let initial_resp = {
                     let mut jobs = self
@@ -866,6 +881,7 @@ impl ShardHydrationEngine {
                         }
                     }
                     let job = HydrationJobState {
+                        job_id,
                         model_cid_hex: model_cid.clone(),
                         state: "hydrating".to_string(),
                         total_tensors,
@@ -898,7 +914,7 @@ impl ShardHydrationEngine {
                 tokio::spawn(async move {
                     engine
                         .run_background_hydration(
-                            model_cid, missing, source_url, keep_set, budget, cancel_rx,
+                            job_id, model_cid, missing, source_url, keep_set, budget, cancel_rx,
                         )
                         .await;
                 });
@@ -908,8 +924,10 @@ impl ShardHydrationEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_background_hydration(
         self: Arc<Self>,
+        job_id: u64,
         model_cid: String,
         mut missing: Vec<SliceTensorEntry>,
         source_url: Option<String>,
@@ -925,6 +943,45 @@ impl ShardHydrationEngine {
             disk_budget_bytes.saturating_sub(needed_bytes),
         );
 
+        // 0. Promote any verified legacy `ggml-rpc-cache/rpc/<fnv64>` tensors into
+        //    `slice-cache/<sha256>` via zero-copy hardlink after SHA-256 verification.
+        {
+            let mut still_missing = Vec::with_capacity(missing.len());
+            for entry in missing {
+                if *cancel_rx.borrow() {
+                    self.mark_job_state(job_id, &model_cid, "cancelled", None);
+                    return;
+                }
+                if entry.fnv64_hex.is_some() {
+                    let slice_dir = self.slice_cache_dir.clone();
+                    let rpc_dir = self.rpc_hash_cache_dir.clone();
+                    let entry_clone = entry.clone();
+                    let promoted = tokio::task::spawn_blocking(move || {
+                        promote_legacy_rpc_cache_tensor(&entry_clone, &rpc_dir, &slice_dir)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if promoted {
+                        self.record_tensor_ready(
+                            job_id,
+                            &model_cid,
+                            &entry.sha256_hex,
+                            entry.size,
+                            false,
+                        );
+                        continue;
+                    }
+                }
+                still_missing.push(entry);
+            }
+            missing = still_missing;
+        }
+
+        if missing.is_empty() {
+            self.mark_job_state(job_id, &model_cid, "ready", None);
+            return;
+        }
+
         // 1. Local verified GGUF fast-path (zero network!).
         if let Some(ref models_dir) = self.verified_models_dir {
             let local_gguf = models_dir.join(format!("{model_cid}.gguf"));
@@ -932,7 +989,7 @@ impl ShardHydrationEngine {
                 let mut still_missing = Vec::new();
                 for entry in missing {
                     if *cancel_rx.borrow() {
-                        self.mark_job_state(&model_cid, "cancelled", None);
+                        self.mark_job_state(job_id, &model_cid, "cancelled", None);
                         return;
                     }
                     let gguf_clone = local_gguf.clone();
@@ -950,6 +1007,7 @@ impl ShardHydrationEngine {
                     .await;
                     match res {
                         Ok(Ok(())) => self.record_tensor_ready(
+                            job_id,
                             &model_cid,
                             &entry.sha256_hex,
                             entry.size,
@@ -963,13 +1021,14 @@ impl ShardHydrationEngine {
         }
 
         if missing.is_empty() {
-            self.mark_job_state(&model_cid, "ready", None);
+            self.mark_job_state(job_id, &model_cid, "ready", None);
             return;
         }
 
         // 2. Direct HTTPS Range hydration (hard-blocked in Tor mode!).
         if self.tor_mode {
             self.mark_job_state(
+                job_id,
                 &model_cid,
                 "partial",
                 Some("external HTTPS slice hydration is disabled in Tor mode".to_string()),
@@ -978,6 +1037,7 @@ impl ShardHydrationEngine {
         }
         let Some(url_str) = source_url else {
             self.mark_job_state(
+                job_id,
                 &model_cid,
                 "partial",
                 Some("no trusted HTTPS source URL available for uncached slices".to_string()),
@@ -987,7 +1047,7 @@ impl ShardHydrationEngine {
         let validated_url = match validate_trusted_hydration_url(&url_str) {
             Ok(u) => u,
             Err(err) => {
-                self.mark_job_state(&model_cid, "error", Some(err.to_string()));
+                self.mark_job_state(job_id, &model_cid, "error", Some(err.to_string()));
                 return;
             }
         };
@@ -1001,7 +1061,7 @@ impl ShardHydrationEngine {
         {
             Ok(c) => c,
             Err(err) => {
-                self.mark_job_state(&model_cid, "error", Some(err.to_string()));
+                self.mark_job_state(job_id, &model_cid, "error", Some(err.to_string()));
                 return;
             }
         };
@@ -1013,7 +1073,7 @@ impl ShardHydrationEngine {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         join_set.abort_all();
-                        self.mark_job_state(&model_cid, "cancelled", None);
+                        self.mark_job_state(job_id, &model_cid, "cancelled", None);
                         return;
                     }
                     continue;
@@ -1042,7 +1102,7 @@ impl ShardHydrationEngine {
                     cancel_clone,
                 )
                 .await?;
-                engine.record_tensor_ready(&cid, &entry.sha256_hex, entry.size, true);
+                engine.record_tensor_ready(job_id, &cid, &entry.sha256_hex, entry.size, true);
                 Ok::<(), anyhow::Error>(())
             });
         }
@@ -1051,7 +1111,7 @@ impl ShardHydrationEngine {
         while let Some(res) = join_set.join_next().await {
             if *cancel_rx.borrow() {
                 join_set.abort_all();
-                self.mark_job_state(&model_cid, "cancelled", None);
+                self.mark_job_state(job_id, &model_cid, "cancelled", None);
                 return;
             }
             match res {
@@ -1071,15 +1131,25 @@ impl ShardHydrationEngine {
 
         if let Some(err) = first_error {
             tracing::warn!(model_cid = %model_cid, error = %err, "helper slice hydration finished with errors");
-            self.mark_job_state(&model_cid, "partial", Some(err));
+            self.mark_job_state(job_id, &model_cid, "partial", Some(err));
         } else {
-            self.mark_job_state(&model_cid, "ready", None);
+            self.mark_job_state(job_id, &model_cid, "ready", None);
         }
     }
 
-    fn record_tensor_ready(&self, model_cid: &str, sha256_hex: &str, size: u64, downloaded: bool) {
+    fn record_tensor_ready(
+        &self,
+        job_id: u64,
+        model_cid: &str,
+        sha256_hex: &str,
+        size: u64,
+        downloaded: bool,
+    ) {
         if let Ok(mut jobs) = self.jobs.lock() {
             if let Some(job) = jobs.get_mut(model_cid) {
+                if job.job_id != job_id {
+                    return;
+                }
                 if job.ready_sha256s.insert(sha256_hex.to_string()) {
                     job.ready_bytes = job.ready_bytes.saturating_add(size);
                     if downloaded {
@@ -1090,9 +1160,12 @@ impl ShardHydrationEngine {
         }
     }
 
-    fn mark_job_state(&self, model_cid: &str, state: &str, error: Option<String>) {
+    fn mark_job_state(&self, job_id: u64, model_cid: &str, state: &str, error: Option<String>) {
         if let Ok(mut jobs) = self.jobs.lock() {
             if let Some(job) = jobs.get_mut(model_cid) {
+                if job.job_id != job_id {
+                    return;
+                }
                 job.state = state.to_string();
                 job.error = error;
                 if state != "hydrating" {
@@ -1101,6 +1174,64 @@ impl ShardHydrationEngine {
             }
         }
     }
+}
+
+/// If a verified legacy `ggml-rpc-cache/rpc/<fnv64>` file exists with matching
+/// size and SHA-256, hardlink (or atomically copy) it into `slice-cache/<sha256>`
+/// so upgrading helpers never re-download already-cached weights.
+fn promote_legacy_rpc_cache_tensor(
+    entry: &SliceTensorEntry,
+    rpc_hash_cache_dir: &Path,
+    slice_cache_dir: &Path,
+) -> bool {
+    use std::io::Read;
+    let Some(fnv) = entry.fnv64_hex.as_deref() else {
+        return false;
+    };
+    let src = rpc_hash_cache_dir.join(fnv);
+    let Ok(meta) = std::fs::metadata(&src) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != entry.size {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(&src) else {
+        return false;
+    };
+    let mut sha = Sha256::new();
+    let mut buf = vec![0_u8; 4 * 1024 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => sha.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    if hex::encode(sha.finalize()) != entry.sha256_hex {
+        return false;
+    }
+    let dst = slice_cache_dir.join(&entry.sha256_hex);
+    if dst.is_file() {
+        return true;
+    }
+    if std::fs::hard_link(&src, &dst).is_ok() {
+        return true;
+    }
+    let tmp = slice_cache_dir.join(format!(
+        ".{}.{}.promote.tmp",
+        entry.sha256_hex,
+        std::process::id()
+    ));
+    if std::fs::copy(&src, &tmp).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        return std::fs::rename(&tmp, &dst).is_ok();
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// Build the helper's `/phase/shard-hydrate/1.0.0` responder, enforcing the
@@ -4337,5 +4468,89 @@ mod capacity_offer_tests {
         let tor_resp = tor_done.expect("Tor mode refusal must settle quickly");
         assert_eq!(tor_resp.state, "partial");
         assert!(tor_resp.error.unwrap_or_default().contains("Tor"));
+    }
+
+    #[test]
+    fn legacy_rpc_cache_tensor_promotes_only_when_sha256_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpc_dir = dir.path().join("rpc");
+        let slice_dir = dir.path().join("slice-cache");
+        std::fs::create_dir_all(&rpc_dir).unwrap();
+        std::fs::create_dir_all(&slice_dir).unwrap();
+
+        let payload = vec![0xab_u8; 128 * 1024];
+        let fnv_hex = format!("{:016x}", crate::shard_plan::fnv1a_64(&payload));
+        let sha_hex = hex::encode(Sha256::digest(&payload));
+        std::fs::write(rpc_dir.join(&fnv_hex), &payload).unwrap();
+
+        let bad_entry = SliceTensorEntry {
+            name: "blk.0.ffn_gate.weight".into(),
+            layer: 0,
+            offset: 0,
+            size: payload.len() as u64,
+            sha256_hex: "0".repeat(64),
+            fnv64_hex: Some(fnv_hex.clone()),
+        };
+        assert!(
+            !promote_legacy_rpc_cache_tensor(&bad_entry, &rpc_dir, &slice_dir),
+            "tampered legacy cache must fail closed"
+        );
+        assert!(!slice_dir.join(&bad_entry.sha256_hex).exists());
+
+        let good_entry = SliceTensorEntry {
+            sha256_hex: sha_hex.clone(),
+            ..bad_entry
+        };
+        assert!(promote_legacy_rpc_cache_tensor(
+            &good_entry,
+            &rpc_dir,
+            &slice_dir
+        ));
+        assert_eq!(std::fs::read(slice_dir.join(&sha_hex)).unwrap(), payload);
+    }
+
+    #[test]
+    fn stale_hydration_job_id_cannot_overwrite_newer_job_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = NodeIdentity::generate();
+        let engine = ShardHydrationEngine::new(
+            peer_id_of(&helper),
+            dir.path().join("slice"),
+            dir.path().join("rpc"),
+            None,
+            false,
+        );
+        let cid = "a".repeat(64);
+        {
+            let mut jobs = engine.jobs.lock().unwrap();
+            jobs.insert(
+                cid.clone(),
+                HydrationJobState {
+                    job_id: 2,
+                    model_cid_hex: cid.clone(),
+                    state: "hydrating".into(),
+                    total_tensors: 10,
+                    total_bytes: 1024,
+                    ready_bytes: 0,
+                    started_at: std::time::Instant::now(),
+                    downloaded_bytes: 0,
+                    ready_sha256s: std::collections::HashSet::new(),
+                    error: None,
+                    cancel_tx: None,
+                },
+            );
+        }
+        // Old job 1 exiting after cancellation must NOT overwrite job 2!
+        engine.mark_job_state(1, &cid, "cancelled", None);
+        assert_eq!(
+            engine.jobs.lock().unwrap().get(&cid).unwrap().state,
+            "hydrating"
+        );
+        // Current job 2 CAN update itself.
+        engine.mark_job_state(2, &cid, "ready", None);
+        assert_eq!(
+            engine.jobs.lock().unwrap().get(&cid).unwrap().state,
+            "ready"
+        );
     }
 }
