@@ -1175,32 +1175,66 @@ struct NetworkCatalogCache {
     models: Vec<CachedCatalogModel>,
 }
 
+/// Upper bound on how long a single `publish_model_catalog` call waits inline
+/// for Kademlia `ADD_PROVIDER` before continuing to write the signed catalog
+/// record while the provider announcement completes in the background.
+const CATALOG_PROVIDER_ANNOUNCE_WAIT: Duration = Duration::from_millis(800);
+
 async fn publish_model_catalog(
-    transport: &dyn DhtTransport,
+    transport: &Arc<dyn DhtTransport>,
     identity: &NodeIdentity,
     loaded: &RwLock<HashMap<ModelCid, ModelCapabilities>>,
     installed: &RwLock<HashMap<String, InstalledModel>>,
     advertised: &Mutex<HashMap<ModelCid, tokio::task::JoinHandle<()>>>,
     publication: &Mutex<()>,
+    provider_announced: &Mutex<Option<tokio::time::Instant>>,
 ) -> Result<()> {
     let _publication = publication.lock().await;
     // Opt-out is explicit for legacy/test transports and happens before any
     // catalog record is written. Production transport always implements this.
     // On WAN Kademlia fleets with NATted peers, `start_providing_key` can hit
     // its 10s query deadline while waiting for unreachable k-bucket peers even
-    // though reachable relays already accepted ADD_PROVIDER; continue signing
-    // and publishing the fresh catalog record so serving nodes never expire.
-    match transport
-        .start_providing_key(CATALOG_SERVICE_KEY.to_vec())
-        .await
-    {
-        Ok(()) => {}
-        Err(error) if error.is::<ProviderDiscoveryUnsupported>() => return Err(error),
-        Err(error) => {
-            warn!(
-                %error,
-                "catalog start_providing_key did not complete cleanly; continuing to publish signed catalog record"
-            );
+    // though reachable relays already accepted ADD_PROVIDER. Throttle provider
+    // announcements to once per refresh interval and cap the inline wait so
+    // registering multiple local models never stalls startup for minutes.
+    let should_announce = {
+        let last = provider_announced.lock().await;
+        last.is_none_or(|ts| ts.elapsed() >= CATALOG_REFRESH_INTERVAL)
+    };
+    if should_announce {
+        let transport_bg = transport.clone();
+        let announce_handle = tokio::spawn(async move {
+            transport_bg
+                .start_providing_key(CATALOG_SERVICE_KEY.to_vec())
+                .await
+        });
+        match tokio::time::timeout(CATALOG_PROVIDER_ANNOUNCE_WAIT, announce_handle).await {
+            Ok(Ok(Ok(()))) => {
+                *provider_announced.lock().await = Some(tokio::time::Instant::now());
+            }
+            Ok(Ok(Err(error))) if error.is::<ProviderDiscoveryUnsupported>() => {
+                return Err(error);
+            }
+            Ok(Ok(Err(error))) => {
+                *provider_announced.lock().await = Some(tokio::time::Instant::now());
+                warn!(
+                    %error,
+                    "catalog start_providing_key did not complete cleanly; continuing to publish signed catalog record"
+                );
+            }
+            Ok(Err(join_error)) => {
+                *provider_announced.lock().await = Some(tokio::time::Instant::now());
+                warn!(
+                    error = %join_error,
+                    "catalog start_providing_key task aborted; continuing to publish signed catalog record"
+                );
+            }
+            Err(_) => {
+                *provider_announced.lock().await = Some(tokio::time::Instant::now());
+                debug!(
+                    "catalog start_providing_key continuing in background; publishing signed catalog record"
+                );
+            }
         }
     }
     let loaded = loaded.read().await;
@@ -1354,6 +1388,7 @@ pub struct ModelRegistry {
     accepted_content_provider_records: AcceptedContentProviderRecords,
     catalog_refresh_task: Mutex<Option<JoinHandle<()>>>,
     catalog_publication: Arc<Mutex<()>>,
+    catalog_provider_announced: Arc<Mutex<Option<tokio::time::Instant>>>,
     catalog_query: Mutex<()>,
     network_catalog: RwLock<NetworkCatalogCache>,
     /// Optional dynamic source of explicitly trusted/enrolled catalog publisher
@@ -1384,16 +1419,18 @@ impl ModelRegistry {
             let installed = self.installed.clone();
             let advertised = self.refresh_tasks.clone();
             let publication = self.catalog_publication.clone();
+            let provider_announced = self.catalog_provider_announced.clone();
             *task = Some(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(CATALOG_REFRESH_INTERVAL).await;
                     if let Err(error) = publish_model_catalog(
-                        transport.as_ref(),
+                        &transport,
                         &identity,
                         &loaded,
                         &installed,
                         &advertised,
                         &publication,
+                        &provider_announced,
                     )
                     .await
                     {
@@ -1406,12 +1443,13 @@ impl ModelRegistry {
         }
         drop(task);
         if let Err(error) = publish_model_catalog(
-            self.transport.as_ref(),
+            &self.transport,
             &self.identity,
             &self.loaded,
             &self.installed,
             &self.refresh_tasks,
             &self.catalog_publication,
+            &self.catalog_provider_announced,
         )
         .await
         {
@@ -1634,6 +1672,7 @@ impl ModelRegistry {
             accepted_content_provider_records: Arc::new(RwLock::new(HashMap::new())),
             catalog_refresh_task: Mutex::new(None),
             catalog_publication: Arc::new(Mutex::new(())),
+            catalog_provider_announced: Arc::new(Mutex::new(None)),
             catalog_query: Mutex::new(()),
             network_catalog: RwLock::new(NetworkCatalogCache::default()),
             known_publishers: std::sync::RwLock::new(None),
@@ -1712,6 +1751,7 @@ impl ModelRegistry {
             accepted_content_provider_records: Arc::new(RwLock::new(HashMap::new())),
             catalog_refresh_task: Mutex::new(None),
             catalog_publication: Arc::new(Mutex::new(())),
+            catalog_provider_announced: Arc::new(Mutex::new(None)),
             catalog_query: Mutex::new(()),
             network_catalog: RwLock::new(NetworkCatalogCache::default()),
             known_publishers: std::sync::RwLock::new(None),

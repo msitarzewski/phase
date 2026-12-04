@@ -38,11 +38,20 @@ interface ChatChunk {
   status_message?: string | null;
 }
 
+export interface ChatUsage {
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  eval_duration_ms?: number | null;
+  total_duration_ms?: number | null;
+  commitment?: string | null;
+}
+
 export interface ChatDone {
   request_id: string;
   cancelled: boolean;
   evidence: ChatEvidence | null;
   tool_calls: ChatToolCall[];
+  usage?: ChatUsage | null;
 }
 
 interface ChatError {
@@ -77,6 +86,12 @@ export interface StoredChatMessage {
   } | null;
   shard_summary?: string | null;
   tool_calls?: StoredToolCallRecord[];
+  model?: string | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  eval_duration_ms?: number | null;
+  total_duration_ms?: number | null;
+  commitment?: string | null;
 }
 
 export interface StoredChatThread {
@@ -154,10 +169,20 @@ export interface ToolsHubSnapshot {
     builtins: BuiltinToolsConfig;
     skills: SkillDefinition[];
     mcp_servers: McpServerConfig[];
+    system_prompt?: string;
+    always_allowed_tools?: string[];
+    always_allow_all_tools?: boolean;
   };
   tor_active: boolean;
   mcp_locked_by_tor: boolean;
   active_tool_definitions: ActiveToolSpec[];
+}
+
+export interface ToolApprovalsPatch {
+  always_allowed_tools?: string[];
+  add_always_allowed_tool?: string;
+  remove_always_allowed_tool?: string;
+  always_allow_all_tools?: boolean;
 }
 
 export interface ExternalMcpCandidate {
@@ -280,6 +305,10 @@ export const toolsHubApi = {
   get: () => invoke<ToolsHubSnapshot>("get_tools_hub"),
   updateBuiltins: (builtins: BuiltinToolsConfig) =>
     invoke<ToolsHubSnapshot>("update_builtin_tools", { builtins }),
+  updateToolApprovals: (patch: ToolApprovalsPatch) =>
+    invoke<ToolsHubSnapshot>("update_tool_approvals", { patch }),
+  updateSystemPrompt: (systemPrompt: string) =>
+    invoke<ToolsHubSnapshot>("update_system_prompt", { systemPrompt }),
   saveSkill: (skill: SkillDefinition) => invoke<ToolsHubSnapshot>("save_skill", { skill }),
   deleteSkill: (skillId: string) => invoke<ToolsHubSnapshot>("delete_skill", { skillId }),
   importSkillFile: (path: string) => invoke<ToolsHubSnapshot>("import_skill_file", { path }),

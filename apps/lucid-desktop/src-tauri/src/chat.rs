@@ -88,12 +88,38 @@ struct ChatChunk<'a> {
     status_message: Option<&'a str>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
+}
+
+impl ChatUsage {
+    fn is_empty(&self) -> bool {
+        self.prompt_tokens.is_none()
+            && self.completion_tokens.is_none()
+            && self.eval_duration_ms.is_none()
+            && self.total_duration_ms.is_none()
+            && self.commitment.is_none()
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct ChatDone<'a> {
     request_id: &'a str,
     cancelled: bool,
     evidence: Option<ChatEvidence>,
     tool_calls: Vec<ChatToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<ChatUsage>,
 }
 
 #[derive(Clone, Serialize)]
@@ -113,6 +139,16 @@ struct ChatFrame {
     /// Advisory queue/progress metadata, read leniently by [`status_message`]
     /// so a malformed or newer status object can never fail a reply.
     x_lucid_status: Option<serde_json::Value>,
+    #[serde(default)]
+    prompt_eval_count: Option<u64>,
+    #[serde(default)]
+    eval_count: Option<u64>,
+    #[serde(default)]
+    eval_duration: Option<u64>,
+    #[serde(default)]
+    total_duration: Option<u64>,
+    #[serde(default)]
+    x_phase_commitment: Option<String>,
 }
 
 /// Status text for a non-terminal frame's `x_lucid_status`, built locally
@@ -245,7 +281,7 @@ pub async fn send_chat_message(
                     },
                 );
             }
-            Some(Ok((evidence, tool_calls))) => {
+            Some(Ok((evidence, tool_calls, usage))) => {
                 let _ = window.emit_to(
                     target,
                     CHAT_DONE,
@@ -254,6 +290,7 @@ pub async fn send_chat_message(
                         cancelled: false,
                         evidence: Some(evidence),
                         tool_calls,
+                        usage,
                     },
                 );
             }
@@ -266,6 +303,7 @@ pub async fn send_chat_message(
                         cancelled: true,
                         evidence: None,
                         tool_calls: Vec::new(),
+                        usage: None,
                     },
                 );
             }
@@ -315,7 +353,7 @@ async fn stream_chat(
     local_only: bool,
     on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
 ) -> ChatResult<ChatEvidence> {
-    let (evidence, _) =
+    let (evidence, _, _) =
         stream_chat_with_tools(client, port, model, messages, local_only, None, on_chunk).await?;
     Ok(evidence)
 }
@@ -328,7 +366,7 @@ async fn stream_chat_with_tools(
     local_only: bool,
     tools: Option<Vec<serde_json::Value>>,
     on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
-) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>)> {
+) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>, Option<ChatUsage>)> {
     let url = loopback_chat_url(port).map_err(|_| "Invalid local LUCID chat endpoint.")?;
     let mut payload = serde_json::json!({
         "model": model,
@@ -416,10 +454,11 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         "This model is text-only. Switch to a Vision model to analyze images."
     } else if status == StatusCode::BAD_REQUEST
         && (body.contains("unsupported image")
+            || body.contains("WebP images are not supported")
             || body.contains("not valid base64")
             || body.contains("image MIME header"))
     {
-        "Only PNG, JPEG, WebP, and GIF images are supported."
+        "Only PNG, JPEG, and GIF images are supported directly by the model. Re-attach the image to convert it automatically."
     } else if status == StatusCode::BAD_REQUEST
         && (body.contains("attached images exceed") || body.contains("exceeds the remote peer"))
     {
@@ -442,7 +481,7 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
 async fn read_chat_stream(
     mut response: Response,
     mut on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
-) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>)> {
+) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>, Option<ChatUsage>)> {
     let headers = response.headers();
     let media_type = single_header(headers, CONTENT_TYPE.as_str())
         .and_then(|value| value.split(';').next())
@@ -473,19 +512,19 @@ async fn read_chat_stream(
             }
             pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
-                if let Some(final_evidence) =
+                if let Some((final_evidence, usage)) =
                     apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
                 {
-                    return Ok((final_evidence, tool_calls));
+                    return Ok((final_evidence, tool_calls, usage));
                 }
                 pending.clear();
             }
         }
     }
-    let final_evidence =
+    let (final_evidence, usage) =
         apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
             .ok_or(INTERRUPTED)?;
-    Ok((final_evidence, tool_calls))
+    Ok((final_evidence, tool_calls, usage))
 }
 
 #[cfg(test)]
@@ -495,7 +534,19 @@ fn apply_frame(
     on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
 ) -> ChatResult<Option<ChatEvidence>> {
     let mut ignored_calls = Vec::new();
-    apply_frame_with_tools(line, routed_via, on_chunk, &mut ignored_calls)
+    Ok(
+        apply_frame_with_tools(line, routed_via, on_chunk, &mut ignored_calls)?
+            .map(|(evidence, _)| evidence),
+    )
+}
+
+fn sanitize_hex_commitment(raw: Option<String>) -> Option<String> {
+    let text = raw?.trim().to_string();
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(text)
+    } else {
+        None
+    }
 }
 
 fn apply_frame_with_tools(
@@ -503,7 +554,7 @@ fn apply_frame_with_tools(
     routed_via: Option<&'static str>,
     on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
     tool_calls: &mut Vec<ChatToolCall>,
-) -> ChatResult<Option<ChatEvidence>> {
+) -> ChatResult<Option<(ChatEvidence, Option<ChatUsage>)>> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
@@ -567,11 +618,19 @@ fn apply_frame_with_tools(
             }
             _ => None,
         };
-        ChatEvidence {
+        let evidence = ChatEvidence {
             routed_via,
             receipt_verified,
             trust_label,
-        }
+        };
+        let usage = ChatUsage {
+            prompt_tokens: frame.prompt_eval_count,
+            completion_tokens: frame.eval_count,
+            eval_duration_ms: frame.eval_duration.map(|ns| ns / 1_000_000),
+            total_duration_ms: frame.total_duration.map(|ns| ns / 1_000_000),
+            commitment: sanitize_hex_commitment(frame.x_phase_commitment),
+        };
+        (evidence, (!usage.is_empty()).then_some(usage))
     }))
 }
 

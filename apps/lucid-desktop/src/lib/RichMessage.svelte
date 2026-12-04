@@ -1,5 +1,6 @@
 <script lang="ts">
   import "katex/dist/katex.min.css";
+  import ChartBlock from "./ChartBlock.svelte";
   import { parseRichMessage } from "./markdown";
   import MermaidBlock from "./MermaidBlock.svelte";
 
@@ -36,6 +37,13 @@
       <div class="md-prose">{@html seg.html}</div>
     {:else if seg.kind === "mermaid"}
       <MermaidBlock
+        code={seg.code}
+        highlightedHtml={seg.highlightedHtml}
+        closed={seg.closed}
+        {onCopy}
+      />
+    {:else if seg.kind === "chart"}
+      <ChartBlock
         code={seg.code}
         highlightedHtml={seg.highlightedHtml}
         closed={seg.closed}

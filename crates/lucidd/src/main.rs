@@ -25,7 +25,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use lucidd::content::{ContentPlane, ContentPlaneConfig, LocalGgufActivation};
 use lucidd::echo::EchoWorker;
-use lucidd::ollama::{AppState, ResidentModel, ResidentModelsProvider, TelemetryTracker};
+use lucidd::ollama::{
+    AppState, ModelActivationOp, ModelActivator, ResidentModel, ResidentModelsProvider,
+    TelemetryTracker,
+};
 use lucidd::registry::DhtTransport;
 use lucidd::reputation::{
     EvidenceRuntime, OperatorOverride, DEFAULT_EVIDENCE_RETENTION, MAX_OPERATOR_OVERRIDES,
@@ -1691,6 +1694,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Automatic slice planning (Wave 4 slice quorums): shared by the worker,
     // the router and the HTTP layer; driven by the engine started below.
     let mut cluster_quorum: Option<lucidd::cluster::quorum::QuorumHandle> = None;
+    // Defer multi-GB GGUF SHA-256 verification and catalog restoration until
+    // right after loopback HTTP binds so desktop/CLI clients connect in <1s.
+    struct DeferredLlamaHydration {
+        model_dir: PathBuf,
+        verified_model_dir: PathBuf,
+        artifact_store: Arc<ArtifactStore>,
+        scan_dirs: Vec<PathBuf>,
+        approved_sources: Vec<lucidd::node_config::ApprovedModelSource>,
+    }
+    let mut deferred_llama_hydration: Option<DeferredLlamaHydration> = None;
+    let mut model_activator: Option<ModelActivator> = None;
     let local_worker: Option<Arc<dyn DynWorker>> = if no_local_worker {
         tracing::info!(
             mode = ?effective_mode,
@@ -1809,12 +1823,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // Auto-detect source GGUFs, verify their content, and publish
-                // signed alias→CID records before the worker can execute them.
-                // Also import any explicitly user-approved Ollama/LM-Studio/
-                // multi-folder models persisted in node.toml.
+                // Validate configured scan directories fail-fast at startup, then
+                // defer multi-GB SHA-256 verification + catalog restoration until
+                // immediately after loopback HTTP binds so clients connect in <1s.
                 {
-                    let mut advertised = 0usize;
                     let mut scan_dirs = Vec::new();
                     if let Some(cli_dir) = &cli.model_dir {
                         scan_dirs.push(cli_dir.clone());
@@ -1822,100 +1834,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
                     }
                     for dir in &scan_dirs {
-                        let entries = std::fs::read_dir(dir).map_err(|error| {
+                        std::fs::read_dir(dir).map_err(|error| {
                             format!("cannot read --model-dir {}: {error}", dir.display())
                         })?;
-                        for entry in entries {
-                            let entry = entry.map_err(|error| {
-                                format!("cannot enumerate --model-dir {}: {error}", dir.display())
-                            })?;
-                            let path = entry.path();
-                            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
-                                continue;
-                            }
-                            let Some(model_id) =
-                                path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
-                            else {
-                                continue;
-                            };
-                            if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
-                                continue;
-                            }
-                            match registry
-                                .import_verified_gguf(
-                                    artifact_store.clone(),
-                                    dir.clone(),
-                                    path,
-                                    verified_model_dir.clone(),
-                                    &model_id,
-                                    cli.llama_ctx_size as u32,
-                                    1,
-                                    "llama.cpp",
-                                )
-                                .await
-                            {
-                                Ok(caps) => {
-                                    advertised += 1;
-                                    tracing::info!(
-                                        model = %model_id,
-                                        cid = %caps.model_cid.to_hex(),
-                                        "verified and advertised local model"
-                                    );
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        model = %model_id,
-                                        error = %error,
-                                        "failed to verify/import local model"
-                                    );
-                                }
-                            }
-                        }
                     }
-                    if cli.model_dir.is_none() {
-                        for approved in &node_cfg.approved_model_sources {
-                            let Some(parent) = approved.path.parent().map(PathBuf::from) else {
-                                continue;
-                            };
-                            match registry
-                                .import_verified_gguf_file(
-                                    artifact_store.clone(),
-                                    parent,
-                                    approved.path.clone(),
-                                    approved.mmproj_path.clone(),
-                                    verified_model_dir.clone(),
-                                    &approved.name,
-                                    cli.llama_ctx_size as u32,
-                                    1,
-                                    "llama.cpp",
-                                )
-                                .await
-                            {
-                                Ok(caps) => {
-                                    advertised += 1;
-                                    tracing::info!(
-                                        model = %approved.name,
-                                        source = %approved.source,
-                                        cid = %caps.model_cid.to_hex(),
-                                        "verified and advertised approved local/Ollama model"
-                                    );
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        model = %approved.name,
-                                        error = %error,
-                                        "failed to verify/import approved local/Ollama model"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    tracing::info!(
-                        count = advertised,
-                        source_dir = ?model_dir,
-                        verified_dir = ?verified_model_dir,
-                        "verified local models"
-                    );
+                    let approved_sources = if cli.model_dir.is_none() {
+                        node_cfg.approved_model_sources.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    deferred_llama_hydration = Some(DeferredLlamaHydration {
+                        model_dir,
+                        verified_model_dir: verified_model_dir.clone(),
+                        artifact_store,
+                        scan_dirs,
+                        approved_sources,
+                    });
                 }
 
                 let extra_env = llama_runtime_extra_env(&server_binary_path);
@@ -1998,6 +1932,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // PeerId (a random key would fail that bind). See the echo arm.
                 let worker_identity = node_identity.clone();
                 let worker = Arc::new(LlamaCppWorker::new(worker_identity, config));
+                let llama_for_activate = worker.clone();
+                model_activator = Some(Arc::new(move |op: ModelActivationOp| {
+                    let worker = llama_for_activate.clone();
+                    Box::pin(async move {
+                        match op {
+                            ModelActivationOp::Activate {
+                                model_cid,
+                                local_only,
+                                unload_others,
+                            } => {
+                                worker
+                                    .activate_model(&model_cid, local_only, unload_others)
+                                    .await
+                            }
+                            ModelActivationOp::UnloadIdle => {
+                                worker.unload_idle_other_models(None).await;
+                                Ok(())
+                            }
+                        }
+                    })
+                }));
                 // Retire loaded models whose slice plan changes.
                 let _cluster_plan_watcher = worker.watch_cluster_plans();
                 // Unload idle models to release local and helper GPU memory.
@@ -2313,26 +2268,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?)),
         None => None,
     };
-    if let Some(plane) = content_plane.as_ref() {
-        let restored = plane.restore_installed_catalog().await?;
-        plane.persist_installed_catalog().await?;
-        if !restored.is_empty() {
-            tracing::info!(
-                count = restored.len(),
-                "restored independently verified installed-content catalog"
-            );
-        }
-    }
     if serve_model_content {
         let plane = content_plane
             .as_ref()
             .ok_or("--serve-model-content requires a configured content store")?;
         discovery.set_blob_stream_handler(Some(plane.blob_stream_handler()))?;
-        for installed in registry.local_installed_async().await {
-            registry
-                .publish_installed_content_provider(&installed.model_cid)
-                .await?;
-        }
         tracing::info!("verified model-content serving enabled");
     }
 
@@ -2404,6 +2344,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((verified, store)) => (Some(verified), Some(store)),
         None => (None, None),
     };
+    let content_plane_for_hydration = content_plane.clone();
     let state = AppState {
         router,
         client_identity,
@@ -2463,10 +2404,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resident_models_provider,
         rpc_traffic_tracker,
         Some(monitor_telemetry),
+        model_activator,
     );
 
     let ac_sleep_guard =
         lucidd::policy::AcSleepGuard::start(policy.clone(), node_config_store.clone());
+
+    let registry_for_hydration = registry.clone();
+    let llama_ctx_size_for_hydration = cli.llama_ctx_size as u32;
 
     tracing::info!(
         %addr,
@@ -2474,6 +2419,150 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "lucidd listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    // Run local model verification and installed-catalog restoration right
+    // after the HTTP socket is open so desktop and CLI clients connect
+    // immediately while cryptographic GGUF verification completes cleanly.
+    if deferred_llama_hydration.is_some() || content_plane_for_hydration.is_some() {
+        tokio::spawn(async move {
+            if let Some(DeferredLlamaHydration {
+                model_dir,
+                verified_model_dir,
+                artifact_store,
+                scan_dirs,
+                approved_sources,
+            }) = deferred_llama_hydration
+            {
+                let mut advertised = 0usize;
+                for dir in &scan_dirs {
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        tracing::warn!(dir = %dir.display(), "cannot read model directory during startup hydration");
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                            continue;
+                        }
+                        let Some(model_id) =
+                            path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                        else {
+                            continue;
+                        };
+                        if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
+                            continue;
+                        }
+                        match registry_for_hydration
+                            .import_verified_gguf(
+                                artifact_store.clone(),
+                                dir.clone(),
+                                path,
+                                verified_model_dir.clone(),
+                                &model_id,
+                                llama_ctx_size_for_hydration,
+                                1,
+                                "llama.cpp",
+                            )
+                            .await
+                        {
+                            Ok(caps) => {
+                                advertised += 1;
+                                tracing::info!(
+                                    model = %model_id,
+                                    cid = %caps.model_cid.to_hex(),
+                                    "verified and advertised local model"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    model = %model_id,
+                                    error = %error,
+                                    "failed to verify/import local model"
+                                );
+                            }
+                        }
+                    }
+                }
+                for approved in &approved_sources {
+                    let Some(parent) = approved.path.parent().map(PathBuf::from) else {
+                        continue;
+                    };
+                    match registry_for_hydration
+                        .import_verified_gguf_file(
+                            artifact_store.clone(),
+                            parent,
+                            approved.path.clone(),
+                            approved.mmproj_path.clone(),
+                            verified_model_dir.clone(),
+                            &approved.name,
+                            llama_ctx_size_for_hydration,
+                            1,
+                            "llama.cpp",
+                        )
+                        .await
+                    {
+                        Ok(caps) => {
+                            advertised += 1;
+                            tracing::info!(
+                                model = %approved.name,
+                                source = %approved.source,
+                                cid = %caps.model_cid.to_hex(),
+                                "verified and advertised approved local/Ollama model"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                model = %approved.name,
+                                error = %error,
+                                "failed to verify/import approved local/Ollama model"
+                            );
+                        }
+                    }
+                }
+                tracing::info!(
+                    count = advertised,
+                    source_dir = ?model_dir,
+                    verified_dir = ?verified_model_dir,
+                    "verified local models"
+                );
+            }
+
+            if let Some(plane) = content_plane_for_hydration.as_ref() {
+                match plane.restore_installed_catalog().await {
+                    Ok(restored) => {
+                        if let Err(error) = plane.persist_installed_catalog().await {
+                            tracing::warn!(%error, "failed to persist restored content catalog");
+                        }
+                        if !restored.is_empty() {
+                            tracing::info!(
+                                count = restored.len(),
+                                "restored independently verified installed-content catalog"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to restore installed-content catalog during startup hydration");
+                    }
+                }
+            }
+
+            if serve_model_content {
+                for installed in registry_for_hydration.local_installed_async().await {
+                    if let Err(error) = registry_for_hydration
+                        .publish_installed_content_provider(&installed.model_cid)
+                        .await
+                    {
+                        tracing::warn!(
+                            cid = %installed.model_cid.to_hex(),
+                            %error,
+                            "failed to publish installed content provider"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     let exit_on_stdin_eof = cli.exit_on_stdin_eof;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -3233,7 +3322,7 @@ mod tests {
         ])
         .expect("flags parse");
         let reason = managed_shard_rpc_config(&cli, &node_cfg, owner).unwrap_err();
-        assert!(reason.contains("not the pinned b12651"), "{reason}");
+        assert!(reason.contains("not the pinned b12977"), "{reason}");
 
         // The trusted owner comes from the identity key.
         let identity = dir.path().join("identity.key");

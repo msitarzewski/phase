@@ -1588,24 +1588,36 @@ fn read_gguf_tensor_table(
             .context("GGUF tensor offset overflow")?;
 
         let mut layer = None;
-        let budget = if let Some(rest) = name.strip_prefix("blk.") {
+        // Qwen4 (`qwen4exp`) per-layer n-gram embedding tables are tens of GiB
+        // on disk and streamed lazily via mmap (`--lazy-mode auto`) rather than
+        // pinned into GPU VRAM. Validate their full byte extent in `tensors`
+        // and `measured`, but bound their VRAM working-set contribution so the
+        // cluster planner doesn't falsely reject Qwen4 on coordinator memory.
+        let is_lazy_ple =
+            name == "per_layer_token_embd" || name.starts_with("per_layer_token_embd.");
+        let (budget, accounted_bytes) = if let Some(rest) = name.strip_prefix("blk.") {
             let (index, _) = rest
                 .split_once('.')
                 .context("invalid GGUF layer tensor name")?;
             let index = index.parse::<u32>().context("invalid GGUF layer index")?;
             layer = Some(index);
-            layer_weight_bytes
-                .get_mut(index as usize)
-                .context("GGUF tensor layer index out of bounds")?
+            (
+                layer_weight_bytes
+                    .get_mut(index as usize)
+                    .context("GGUF tensor layer index out of bounds")?,
+                bytes,
+            )
+        } else if is_lazy_ple {
+            (&mut embedding_bytes, bytes.min(128 * 1024 * 1024))
         } else if name == "token_embd" || name.starts_with("token_embd.") {
-            &mut embedding_bytes
+            (&mut embedding_bytes, bytes)
         } else {
             // Output, output normalization and other shared tensors are fixed
             // coordinator weights.
-            &mut output_bytes
+            (&mut output_bytes, bytes)
         };
         *budget = budget
-            .checked_add(bytes)
+            .checked_add(accounted_bytes)
             .context("GGUF weight byte count overflow")?;
         measured = measured
             .checked_add(bytes)
@@ -4226,5 +4238,50 @@ mod tests {
         let good_path = dir.path().join("llamacpp-qwen3vl.gguf");
         std::fs::write(&good_path, build_qwen3vl_gguf(true)).unwrap();
         assert_eq!(gguf_llama_cpp_incompatibility(&good_path), None);
+    }
+
+    #[test]
+    fn qwen4exp_lazy_per_layer_token_embd_does_not_inflate_coordinator_output_bytes() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u64.to_le_bytes()); // tensor_count
+        bytes.extend_from_slice(&2_u64.to_le_bytes()); // kv_count
+        write_gguf_string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8_u32.to_le_bytes());
+        write_gguf_string(&mut bytes, "qwen4exp");
+        write_gguf_string(&mut bytes, "qwen4exp.block_count");
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+
+        // 1. blk.0.attn_q.weight: 64 bytes (16 f32) at offset 0
+        write_tensor_info(&mut bytes, "blk.0.attn_q.weight", &[16], 0, 0);
+        // 2. output.weight: 128 bytes (32 f32) at offset 64
+        write_tensor_info(&mut bytes, "output.weight", &[32], 0, 64);
+        // 3. per_layer_token_embd.weight: 256 MiB lazy mmap table (F32: 1024 x 65536)
+        let ple_offset = 192_u64;
+        let ple_bytes = 256_u64 * 1024 * 1024;
+        write_tensor_info(
+            &mut bytes,
+            "per_layer_token_embd.weight",
+            &[1024, 65536],
+            0,
+            ple_offset,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Qwen4-35B-A3B.gguf");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = std::io::BufWriter::new(file);
+        std::io::Write::write_all(&mut writer, &bytes).unwrap();
+        let header_end = bytes.len() as u64;
+        let data_offset = header_end.div_ceil(GGUF_DEFAULT_ALIGNMENT) * GGUF_DEFAULT_ALIGNMENT;
+        let file = writer.into_inner().unwrap();
+        file.set_len(data_offset + ple_offset + ple_bytes).unwrap();
+
+        let spec = inspect_gguf_shard_spec(&path, "cid".into(), "Qwen4-35B-A3B".into())
+            .expect("qwen4exp GGUF should inspect cleanly");
+        assert_eq!(spec.model.lm_head_bytes, 128);
+        assert_eq!(spec.model.embedding_bytes, 128 * 1024 * 1024);
     }
 }

@@ -77,6 +77,18 @@ pub struct StoredChatMessage {
     pub shard_summary: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<StoredToolCallRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -727,6 +739,12 @@ mod tests {
                     evidence: None,
                     shard_summary: None,
                     tool_calls: Vec::new(),
+                    model: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    eval_duration_ms: None,
+                    total_duration_ms: None,
+                    commitment: None,
                 },
                 StoredChatMessage {
                     role: "assistant".to_string(),
@@ -736,6 +754,12 @@ mod tests {
                     evidence: None,
                     shard_summary: None,
                     tool_calls: Vec::new(),
+                    model: Some("qwen3.8-27b".to_string()),
+                    prompt_tokens: Some(42),
+                    completion_tokens: Some(18),
+                    eval_duration_ms: Some(900),
+                    total_duration_ms: Some(1200),
+                    commitment: None,
                 },
             ],
         }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import lucidLogo from "../../src-tauri/icons/128x128@2x.png";
   import type { DaemonStatus, HardwareCapability } from "./api";
 
   interface Props {
@@ -149,7 +150,7 @@
 <div class="onboard-backdrop">
   <div class="onboard-sheet">
     <div class="emblem" aria-hidden="true">
-      <div class="emblem-ring"></div>
+      <img class="emblem-logo" src={lucidLogo} alt="" width="44" height="44" />
     </div>
 
     {#if canContribute}
@@ -363,23 +364,25 @@
   }
 
   .emblem {
-    width: 52px;
-    height: 52px;
+    width: 56px;
+    height: 56px;
     border-radius: 14px;
-    background: linear-gradient(145deg, #1b2838, #0f161f);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.08);
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 8px 24px rgba(10, 132, 255, 0.22);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+    padding: 6px;
   }
 
-  .emblem-ring {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    border: 2.5px solid #64d2ff;
-    box-shadow: 0 0 14px rgba(48, 209, 88, 0.55), inset 0 0 8px rgba(100, 210, 255, 0.4);
+  .emblem-logo {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    user-select: none;
+    pointer-events: none;
   }
 
   .eyebrow {

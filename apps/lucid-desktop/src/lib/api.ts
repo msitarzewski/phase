@@ -380,6 +380,17 @@ export const lucidApi = {
       model,
       cid: cid ?? null,
     }),
+  activateChatModel: (model: string, localOnly: boolean, unloadOthers = true) =>
+    invoke<{
+      status: "loaded" | "remote" | "ready" | string;
+      model: string;
+      route: string;
+      resident_models: string[];
+    }>("activate_chat_model", {
+      model,
+      localOnly,
+      unloadOthers,
+    }),
   setupRuntime: (action: "pin_detected" | "download_pinned", confirmPermission: boolean) =>
     invoke<{ detail: string; runtime: RuntimeBinaryStatus }>("setup_runtime", {
       action,

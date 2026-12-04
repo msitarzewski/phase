@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
+  import lucidLogo from "../src-tauri/icons/128x128@2x.png";
   import {
     applyDocumentTheme,
     lucidApi,
@@ -25,6 +26,7 @@
     statusPillText,
   } from "./lib/format";
   import ChatPanel from "./lib/ChatPanel.svelte";
+  import { chatHistoryApi, type ChatHistoryConfig } from "./lib/chatClient";
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
   let overview = $state<OverviewPayload | null>(null);
@@ -146,16 +148,24 @@
   let clusterMemory = $derived(formatBytes(clusterStatus?.local_node?.available_memory_bytes ?? 0, true));
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
-  let activeTab = $state<"chat" | "models">("chat");
-  let userPickedTab = $state(false);
+  let showModelsModal = $state(false);
+  let reloadingModels = $state(false);
+  let showTourModal = $state(false);
+  let tourStep = $state(0);
+  let showAboutModal = $state(false);
+  let showAppMenu = $state(false);
+  let appMenuEl: HTMLDivElement | undefined = $state(undefined);
+  let chatHistoryConfig = $state<ChatHistoryConfig>({
+    enabled: false,
+    tor_locked: false,
+    thread_count: 0,
+  });
+  let savingChatHistory = $state(false);
+  let historyVersion = $state(0);
   let chatInitialModel = $state<string | null>(null);
   let chatModels = $derived(
     (overview?.models ?? [])
-      .filter(
-        (m) =>
-          m.pool_mode !== "needs_memory" &&
-          (m.can_request || m.available_locally || (m.on_device && modelFitsInPool(m))),
-      )
+      .filter((m) => m.pool_mode !== "needs_memory" && (m.can_request || m.available_locally))
       .map((m) => m.name),
   );
   let visionModels = $derived(
@@ -164,19 +174,14 @@
         (m) =>
           Boolean(m.supports_vision) &&
           m.pool_mode !== "needs_memory" &&
-          (m.can_request || m.available_locally || (m.on_device && modelFitsInPool(m))),
+          (m.can_request || m.available_locally),
       )
       .map((m) => m.name),
   );
-  let showChatWorkspace = $derived(consumerView || activeTab === "chat");
 
   $effect(() => {
     if (consumerView) {
-      activeTab = "chat";
-      return;
-    }
-    if (!userPickedTab && overview) {
-      activeTab = chatModels.length > 0 ? "chat" : "models";
+      showModelsModal = false;
     }
   });
 
@@ -291,11 +296,13 @@
       const action = event.payload;
       if (action === "chat") {
         showSettingsModal = false;
+        showModelsModal = false;
+        showTourModal = false;
+        showAboutModal = false;
+        showAppMenu = false;
         showJoinModal = false;
         showPeersModal = false;
         showClusterModal = false;
-        userPickedTab = true;
-        activeTab = "chat";
       } else if (action === "pair") {
         showJoinModal = true;
       } else if (action === "onboarding") {
@@ -312,11 +319,27 @@
     if (unlistenPopoverAction) unlistenPopoverAction();
   });
 
+  function handleWindowPointerDown(event: MouseEvent) {
+    if (!showAppMenu) return;
+    const target = event.target as Node | null;
+    if (appMenuEl && target && appMenuEl.contains(target)) return;
+    showAppMenu = false;
+  }
+
   function handleGlobalKeydown(event: KeyboardEvent) {
     if (event.key !== "Escape") return;
-    if (pendingProvideModel && !busy) {
+    if (showAppMenu) {
+      event.preventDefault();
+      showAppMenu = false;
+    } else if (pendingProvideModel && !busy) {
       event.preventDefault();
       pendingProvideModel = null;
+    } else if (showTourModal) {
+      event.preventDefault();
+      showTourModal = false;
+    } else if (showAboutModal) {
+      event.preventDefault();
+      showAboutModal = false;
     } else if (showSettingsModal) {
       event.preventDefault();
       showSettingsModal = false;
@@ -333,6 +356,9 @@
       event.preventDefault();
       showJoinModal = false;
       joinError = null;
+    } else if (showModelsModal) {
+      event.preventDefault();
+      showModelsModal = false;
     } else if (showAdjustOnboarding) {
       event.preventDefault();
       showAdjustOnboarding = false;
@@ -829,10 +855,53 @@
     }
   }
 
+  async function refreshChatHistoryConfig() {
+    try {
+      chatHistoryConfig = await chatHistoryApi.getConfig();
+    } catch {
+      // Advisory; never block Settings.
+    }
+  }
+
+  async function handleToggleSaveChats(nextEnabled: boolean) {
+    if (savingChatHistory || chatHistoryConfig.tor_locked) return;
+    savingChatHistory = true;
+    try {
+      chatHistoryConfig = await chatHistoryApi.setEnabled(nextEnabled);
+      historyVersion += 1;
+      showToast(nextEnabled ? "Local chat history enabled" : "Local chat history paused");
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingChatHistory = false;
+    }
+  }
+
+  async function handleClearChatHistory() {
+    if (savingChatHistory || chatHistoryConfig.tor_locked) return;
+    savingChatHistory = true;
+    try {
+      await chatHistoryApi.clearAll();
+      await refreshChatHistoryConfig();
+      historyVersion += 1;
+      showToast("Saved chat history cleared");
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingChatHistory = false;
+    }
+  }
+
+  function handleOpenTour() {
+    tourStep = 0;
+    showTourModal = true;
+  }
+
   function handleOpenSettings() {
     chatUrlDraft = overview?.status.chat_app_url ?? chatUrlDraft;
     showSettingsModal = true;
     void loadClusterStatus(true);
+    void refreshChatHistoryConfig();
   }
 
   function handleOpenCluster() {
@@ -1066,6 +1135,25 @@
     }
   }
 
+  async function handleReloadModels(silent = false) {
+    if (reloadingModels) return;
+    reloadingModels = true;
+    try {
+      await lucidApi.refreshProbe();
+      await refresh(true);
+      if (!silent) {
+        const count = overview?.models.length ?? 0;
+        showToast(`Models reloaded · ${count} ${count === 1 ? "model" : "models"} found`);
+      }
+    } catch (err) {
+      if (!silent) {
+        showToast(err instanceof Error ? err.message : "Could not reload models");
+      }
+    } finally {
+      reloadingModels = false;
+    }
+  }
+
   async function handleRebalanceCluster() {
     try {
       rebalancing = true;
@@ -1176,141 +1264,244 @@
       busy = false;
     }
   }
+  let brandStatusTitle = $derived.by(() => {
+    if (loading) return "Starting LUCID… — Click for connection summary";
+    if (!overview) return "Offline — Click for connection summary";
+    const summary = statusPillText(
+      overview.status.state,
+      overview.status.peer_count,
+      overview.status.paused_reason,
+      overview.status.authorized_peer_count,
+    );
+    return `${summary} — Click for connection summary & peers`;
+  });
+  let footerStatusLabel = $derived.by(() => {
+    if (loading) return "Starting…";
+    if (!overview) return "Offline";
+    if (overview.status.paused_reason) return "Paused";
+    if (overview.status.state === "connected") return "Connected";
+    return overview.status.state || "Connecting…";
+  });
+
+  const TOUR_STEPS = [
+    {
+      kicker: "Step 1 of 5 · Welcome",
+      title: "Private AI you actually own",
+      body: "LUCID runs open-weight AI models directly on your own machines and across devices in your Trusted Circle. Conversations stay encrypted end-to-end with Noise transport, signed execution receipts, and zero central servers or telemetry.",
+      bullets: [
+        "Every reply carries cryptographic provenance showing where it ran.",
+        "Works locally on Mac (Apple Silicon), Linux (CUDA), and Windows.",
+        "Optional fail-closed Tor SOCKS5 mode keeps traffic strictly private.",
+      ],
+    },
+    {
+      kicker: "Step 2 of 5 · Models",
+      title: "Bring the models you already have",
+      body: "LUCID automatically detects GGUF models from Ollama, LM Studio, and any folder you add—or pulls verified models peer-to-peer from your circle. Only active, ready models appear in your Chat picker.",
+      bullets: [
+        "Open Models from the ⌄ menu in the upper right anytime.",
+        "Toggle Provide to share a model with your Trusted Circle.",
+        "Switching models in Chat immediately warms the chosen model on your GPUs.",
+      ],
+      actionLabel: "Open Models",
+      action: "models" as const,
+    },
+    {
+      kicker: "Step 3 of 5 · Trusted Circles & GPU Pooling",
+      title: "Pool GPUs across your devices",
+      body: "Link your laptop, desktop, or trusted friends with a one-time invite. LUCID automatically pools unified memory and VRAM to split large models across multiple GPUs with zero manual configuration.",
+      bullets: [
+        "Use Share Invite or Join Invite in the ⌄ menu to pair devices.",
+        "Click the green status dot in the bottom-left footer to view or name peers.",
+        "Auto-pauses on battery and respects your memory & disk comfort sliders.",
+      ],
+      actionLabel: "Open Cluster",
+      action: "cluster" as const,
+    },
+    {
+      kicker: "Step 4 of 5 · Tools, Skills & Interactive Charts",
+      title: "Search, chart, and customize",
+      body: "Expand the composer tray (^) beneath the chat box to attach screenshots for Vision models, enable DuckDuckGo web search & fetch, add local folders or MCP servers, and write a persistent System Prompt.",
+      bullets: [
+        "Type /chart or /diagram to render interactive Chart.js graphs and Mermaid diagrams.",
+        "Approve tools once, for this chat, or always for that specific tool.",
+        "Every chat automatically knows today’s real local date and timezone.",
+      ],
+    },
+    {
+      kicker: "Step 5 of 5 · Live Telemetry & Privacy",
+      title: "See every token and layer live",
+      body: "Open Activity Monitor from the ⌄ menu to watch live token/sec speed, encrypted GPU layer traffic across your cluster, and receipt verification—all metadata-only, never logging prompts.",
+      bullets: [
+        "Toggle Local Only in the composer tray to pin a prompt strictly to this device.",
+        "Turn on Save chats locally in Settings whenever you want searchable history & folders.",
+        "You can revisit this tour anytime from the ⌄ menu.",
+      ],
+      actionLabel: "Open Monitor",
+      action: "monitor" as const,
+    },
+  ];
 </script>
 
-<div class="shell">
-  <header class="topbar">
-    <div class="brand">
-      <span class="dot" class:green={overview?.status.state === "connected"} class:amber={Boolean(overview?.status.paused_reason)}></span>
-      <span class="brand-name">LUCID</span>
-      {#if consumerView}
-        {@const onlineCircleCount = trustedCircleDevices.filter((p) => p.online).length}
-        <button
-          type="button"
-          class="pill pill-btn"
-          onclick={handleOpenPeers}
-          disabled={!overview}
-          title="View or name your Trusted Circle devices"
-        >
-          {#if loading}
-            Starting…
-          {:else if overview?.status.tor_socks5_active}
-            Tor Protected{onlineCircleCount > 0 ? ` · ${onlineCircleCount} in circle` : ""}
-          {:else if onlineCircleCount > 0}
-            Trusted Circle · {onlineCircleCount} online
-          {:else if trustedCircleDevices.length > 0}
-            Trusted Circle · Offline
-          {:else}
-            Client Mode
-          {/if}
-        </button>
-      {:else}
-        <span class="pill">
-          {#if loading}
-            Starting…
-          {:else if overview}
-            {statusPillText(
-              overview.status.state,
-              overview.status.peer_count,
-              overview.status.paused_reason,
-              overview.status.authorized_peer_count
-            )}
-          {:else}
-            Offline
-          {/if}
-        </span>
-        {#if overview?.status.tor_socks5_active}
-          <span class="pill tor-pill" title={`Fail-closed Tor SOCKS5 via ${overview.status.tor_socks5_proxy ?? "127.0.0.1:9050"}`}>
-            Tor SOCKS5 · Protected
-          </span>
-        {/if}
-      {/if}
-    </div>
+<svelte:window onkeydown={handleGlobalKeydown} onpointerdown={handleWindowPointerDown} />
 
-    {#if !consumerView}
-      <div class="workspace-switch" role="tablist" aria-label="Workspace">
+{#snippet appMenuDropdown()}
+  <div class="app-menu-wrap" bind:this={appMenuEl}>
+    <button
+      type="button"
+      class="ghost icon-btn app-menu-trigger"
+      class:open={showAppMenu}
+      onclick={() => (showAppMenu = !showAppMenu)}
+      aria-haspopup="menu"
+      aria-expanded={showAppMenu}
+      aria-label="Menu"
+      title="Menu (Models, Monitor, Cluster, Peers, Invites, Settings, About)"
+    >
+      <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+      {#if updateCheck?.update_available}
+        <span class="menu-badge-dot" aria-hidden="true"></span>
+      {/if}
+    </button>
+
+    {#if showAppMenu}
+      <div class="app-menu-popover" role="menu" aria-label="Application menu">
+        {#if !consumerView}
+          <button
+            type="button"
+            class="app-menu-item"
+            role="menuitem"
+            disabled={!overview}
+            onclick={() => {
+              showAppMenu = false;
+              showModelsModal = true;
+              void handleReloadModels(true);
+            }}
+          >
+            <span>Models</span>
+            {#if overview && overview.models.length > 0}
+              <span class="menu-meta">{overview.models.length}</span>
+            {/if}
+          </button>
+        {/if}
         <button
           type="button"
-          role="tab"
-          aria-selected={activeTab === "chat"}
-          class:active={activeTab === "chat"}
+          class="app-menu-item"
+          role="menuitem"
+          disabled={!overview}
           onclick={() => {
-            userPickedTab = true;
-            activeTab = "chat";
+            showAppMenu = false;
+            void handleOpenMonitor();
           }}
         >
-          Chat
+          <span>Monitor</span>
+          <span class="menu-meta">Activity</span>
+        </button>
+        {#if !consumerView && !clientOnlyMode}
+          <button
+            type="button"
+            class="app-menu-item"
+            role="menuitem"
+            disabled={!overview}
+            onclick={() => {
+              showAppMenu = false;
+              void handleOpenCluster();
+            }}
+          >
+            <span>Cluster</span>
+            <span class="menu-meta">{overview?.status.cluster_enabled ? "On" : "Off"}</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="app-menu-item"
+          role="menuitem"
+          disabled={!overview}
+          onclick={() => {
+            showAppMenu = false;
+            handleOpenPeers();
+          }}
+        >
+          <span>Peers</span>
+          {#if overview?.peers}
+            <span class="menu-meta">{overview.peers.length}</span>
+          {/if}
+        </button>
+
+        <div class="app-menu-sep" role="separator"></div>
+
+        {#if !consumerView && !clientOnlyMode}
+          <button
+            type="button"
+            class="app-menu-item"
+            role="menuitem"
+            disabled={busy || !overview}
+            onclick={() => {
+              showAppMenu = false;
+              void handleCreateInvite();
+            }}
+          >
+            <span>Share Invite</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="app-menu-item"
+          role="menuitem"
+          disabled={!overview}
+          onclick={() => {
+            showAppMenu = false;
+            showJoinModal = true;
+          }}
+        >
+          <span>Join Invite</span>
+        </button>
+
+        <div class="app-menu-sep" role="separator"></div>
+
+        <button
+          type="button"
+          class="app-menu-item"
+          role="menuitem"
+          onclick={() => {
+            showAppMenu = false;
+            handleOpenSettings();
+          }}
+        >
+          <span>Settings…</span>
+          {#if updateCheck?.update_available}
+            <span class="menu-meta accent">Update</span>
+          {/if}
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={activeTab === "models"}
-          class:active={activeTab === "models"}
+          class="app-menu-item"
+          role="menuitem"
           onclick={() => {
-            userPickedTab = true;
-            activeTab = "models";
+            showAppMenu = false;
+            handleOpenTour();
           }}
         >
-          Models{#if overview && overview.models.length > 0} ({overview.models.length}){/if}
+          <span>Take a Tour</span>
+        </button>
+        <button
+          type="button"
+          class="app-menu-item"
+          role="menuitem"
+          onclick={() => {
+            showAppMenu = false;
+            showAboutModal = true;
+          }}
+        >
+          <span>About LUCID</span>
         </button>
       </div>
     {/if}
+  </div>
+{/snippet}
 
-    <div class="actions">
-      {#if consumerView}
-        <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
-          Monitor
-        </button>
-        <button
-          class="ghost"
-          onclick={() => (showJoinModal = true)}
-          disabled={!overview}
-        >
-          Join Invite
-        </button>
-      {:else}
-        <button class="ghost" onclick={handleOpenMonitor} disabled={!overview}>
-          Monitor
-        </button>
-        {#if !clientOnlyMode}
-          <button class="ghost" onclick={handleOpenCluster} disabled={!overview}>
-            Cluster
-          </button>
-        {/if}
-        <button class="ghost" onclick={handleOpenPeers} disabled={!overview}>
-          Peers{#if overview?.peers} ({overview.peers.length}){/if}
-        </button>
-        <button
-          class:primary={clientOnlyMode && chatModels.length === 0}
-          onclick={() => (showJoinModal = true)}
-          disabled={!overview}
-        >
-          Join Invite
-        </button>
-        {#if !clientOnlyMode}
-          <button class="primary" onclick={handleCreateInvite} disabled={busy || !overview}>
-            Share Invite
-          </button>
-        {/if}
-      {/if}
-      {#if updateCheck?.update_available}
-        <button
-          class="ghost"
-          onclick={handleOpenSettings}
-          title={`Update available: ${updateCheck.latest_tag}`}
-        >
-          Update
-        </button>
-      {/if}
-      <button class="ghost icon-btn" onclick={handleOpenSettings} aria-label="Settings" title="Settings & Safety">
-        <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" />
-          <path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />
-        </svg>
-      </button>
-    </div>
-  </header>
-
+<div class="shell">
   {#if errorBanner}
     <div class="banner error">
       <span>{errorBanner}</span>
@@ -1322,88 +1513,196 @@
     <div class="toast">{toast}</div>
   {/if}
 
-  <!-- Unified first-class full-window Chat workspace (identical in both Providing & Client modes; stays mounted when switching to Models so active conversations are never lost) -->
-  <main class="consumer-stage" class:stage-hidden={!showChatWorkspace}>
+  <!-- Pure full-window Chat workspace (primary experience) -->
+  <main class="consumer-stage">
     {#if chatModels.length > 0}
       <ChatPanel
         models={chatModels}
         {visionModels}
         initialModel={chatInitialModel}
         onCopy={copyText}
+        onOpenSettings={handleOpenSettings}
+        headerRight={appMenuDropdown}
+        {historyVersion}
         bare
         consumerMode={consumerView}
         torActive={Boolean(overview?.status.tor_socks5_active)}
       />
     {:else}
-      <div class="consumer-empty">
-        <div class="consumer-card">
-          {#if !consumerView}
-            <h1>No models ready to chat yet</h1>
-            <p class="subtitle">
-              Add a local model folder, enable a discovered model, or join a Trusted Circle invite to start chatting.
-            </p>
-            <div class="consumer-actions">
-              <button
-                class="primary"
-                onclick={() => {
-                  userPickedTab = true;
-                  activeTab = "models";
-                }}
-              >
-                Browse Models
-              </button>
-              <button onclick={() => (showJoinModal = true)} disabled={busy}>
-                Join Invite
-              </button>
+      <div class="welcome-stage">
+        <div class="welcome-topbar">
+          {@render appMenuDropdown()}
+        </div>
+        <div class="consumer-empty">
+          <div class="consumer-card welcome-hero-card">
+            <div class="welcome-logo-tile" aria-hidden="true">
+              <img src={lucidLogo} alt="" width="48" height="48" />
             </div>
-          {:else if trustedCircleDevices.length === 0}
-            <h1>Join your Trusted Circle</h1>
-            <p class="subtitle">
-              {#if overview?.status.tor_socks5_active}
-                Paste a one-time invite link from your circle to start chatting over Tor.
-              {:else}
-                Paste a one-time invite link from one of your other devices to start chatting.
+            {#if !consumerView}
+              <h1>Welcome to LUCID</h1>
+              <p class="subtitle">
+                Private, verifiable AI powered by your own devices and Trusted Circle. Enable a
+                model on this machine or join a circle invite to start chatting.
+              </p>
+              <div class="consumer-actions">
+                <button
+                  type="button"
+                  class="primary"
+                  onclick={() => (showModelsModal = true)}
+                  disabled={!overview}
+                >
+                  Browse Models
+                </button>
+                <button type="button" onclick={() => (showJoinModal = true)} disabled={busy || !overview}>
+                  Join Invite
+                </button>
+                <button type="button" class="ghost" onclick={handleOpenTour}>
+                  Take a Tour
+                </button>
+              </div>
+            {:else if trustedCircleDevices.length === 0}
+              <h1>Welcome to LUCID</h1>
+              <p class="subtitle">
+                {#if overview?.status.tor_socks5_active}
+                  Paste a one-time invite link from your Trusted Circle to start chatting over Tor.
+                {:else}
+                  Paste a one-time invite link from one of your other devices or friends to start chatting privately.
+                {/if}
+              </p>
+              <textarea
+                rows="3"
+                placeholder="lucid://join/…"
+                bind:value={joinInput}
+                disabled={busy}
+                aria-label="Invite link"
+              ></textarea>
+              {#if joinError}
+                <div class="modal-error" role="alert">{joinError}</div>
               {/if}
-            </p>
-            <textarea
-              rows="3"
-              placeholder="lucid://join/…"
-              bind:value={joinInput}
-              disabled={busy}
-              aria-label="Invite link"
-            ></textarea>
-            {#if joinError}
-              <div class="modal-error" role="alert">{joinError}</div>
+              <div class="consumer-actions">
+                <button
+                  type="button"
+                  class="primary"
+                  onclick={handleJoinInvite}
+                  disabled={busy || !joinInput.trim()}
+                >
+                  {busy ? "Joining…" : "Join Circle"}
+                </button>
+                <button type="button" class="ghost" onclick={handleOpenTour}>
+                  Take a Tour
+                </button>
+              </div>
+            {:else}
+              <h1>Connected to your Trusted Circle</h1>
+              <p class="subtitle">
+                Looking for ready models across your circle…
+              </p>
+              <div class="consumer-actions">
+                <button type="button" class="primary" onclick={() => refresh(false)} disabled={busy}>
+                  Refresh Models
+                </button>
+                <button type="button" onclick={() => (showJoinModal = true)} disabled={busy}>
+                  Join Another Device
+                </button>
+                <button type="button" class="ghost" onclick={handleOpenTour}>
+                  Take a Tour
+                </button>
+              </div>
             {/if}
-            <div class="consumer-actions">
-              <button
-                class="primary"
-                onclick={handleJoinInvite}
-                disabled={busy || !joinInput.trim()}
-              >
-                {busy ? "Joining…" : "Join Circle"}
-              </button>
-            </div>
-          {:else}
-            <h1>Connected to your Trusted Circle</h1>
-            <p class="subtitle">
-              Looking for available models on your circle…
-            </p>
-            <div class="consumer-actions">
-              <button class="primary" onclick={() => refresh(false)} disabled={busy}>
-                Refresh Models
-              </button>
-              <button onclick={() => (showJoinModal = true)} disabled={busy}>
-                Join Another Device
-              </button>
-            </div>
-          {/if}
+          </div>
         </div>
       </div>
     {/if}
   </main>
 
-  {#if !showChatWorkspace}
+  <!-- Persistent bottom status footer (stays pinned bottom-left even when sidebar is closed) -->
+  <footer class="app-footer" aria-label="Connection status">
+    <div class="footer-left">
+      <button
+        type="button"
+        class="footer-status-btn"
+        onclick={handleOpenPeers}
+        disabled={!overview}
+        title={brandStatusTitle}
+        aria-label={brandStatusTitle}
+      >
+        <span
+          class="dot"
+          class:green={overview?.status.state === "connected" && !overview?.status.paused_reason}
+          class:amber={Boolean(overview?.status.paused_reason)}
+        ></span>
+        <span>{footerStatusLabel}</span>
+      </button>
+      {#if overview?.status.tor_socks5_active}
+        <button
+          type="button"
+          class="footer-tor-chip"
+          onclick={handleOpenPeers}
+          title={`Fail-closed Tor SOCKS5 via ${overview.status.tor_socks5_proxy ?? "127.0.0.1:9050"}`}
+        >
+          Tor SOCKS5
+        </button>
+      {/if}
+    </div>
+    <div class="footer-right">
+      {#if updateCheck?.update_available}
+        <button
+          type="button"
+          class="footer-link-btn accent"
+          onclick={handleOpenSettings}
+          title={`Update available: ${updateCheck.latest_tag}`}
+        >
+          Update {updateCheck.latest_tag}
+        </button>
+      {:else if overview}
+        <span class="footer-meta">
+          {chatModels.length} {chatModels.length === 1 ? "model" : "models"} ready{#if (overview.pool?.total_pool_bytes ?? 0) > 0}{" · "}{formatPoolMemory(overview.pool?.total_pool_bytes ?? 0)} pool{/if}
+        </span>
+      {/if}
+    </div>
+  </footer>
+</div>
+
+<!-- Models Catalog Sheet / Modal -->
+{#if showModelsModal && !consumerView}
+  <div class="backdrop">
+    <div class="modal models-modal" role="dialog" aria-modal="true" aria-labelledby="models-modal-title">
+      <div class="modal-head models-modal-head">
+        <div>
+          <h2 id="models-modal-title">Models</h2>
+          <p class="models-modal-sub">
+            Enable local models, manage folders, or download verified models from your Trusted Circle.
+          </p>
+        </div>
+        <div class="models-modal-head-actions">
+          <button
+            type="button"
+            class="ghost small models-reload-btn"
+            onclick={() => void handleReloadModels(false)}
+            disabled={reloadingModels || busy}
+            title="Rescan local model folders, Ollama, LM Studio, and network catalog"
+            aria-label="Reload models"
+          >
+            <svg
+              class="reload-ico"
+              class:spinning={reloadingModels}
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.7-4.4" />
+              <path d="M16.5 3.8v3.6h-3.6" />
+            </svg>
+            <span>{reloadingModels ? "Reloading…" : "Reload"}</span>
+          </button>
+          {@render modalCloseBtn(() => (showModelsModal = false))}
+        </div>
+      </div>
+      <div class="models-modal-body">
   {#if gpuPool || trustedCircleDevices.length > 0}
     {@const poolSegs = gpuPool ? buildPoolSegments(gpuPool) : []}
     {@const pathInfo = gpuPool
@@ -1788,8 +2087,7 @@
                 class="primary"
                 onclick={() => {
                   chatInitialModel = selectedModel?.name ?? null;
-                  userPickedTab = true;
-                  activeTab = "chat";
+                  showModelsModal = false;
                 }}
               >
                 Open in Chat
@@ -1863,8 +2161,10 @@
       {/if}
     </main>
   </div>
-  {/if}
-</div>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <!-- Consumer-First 2-Question Onboarding / Memory & Disk Comfort Sheet -->
 {#if (showOnboarding || showAdjustOnboarding) && overview?.probe}
@@ -1877,8 +2177,6 @@
     onCancel={() => (showAdjustOnboarding = false)}
   />
 {/if}
-
-<svelte:window onkeydown={handleGlobalKeydown} />
 
 {#snippet modalCloseBtn(onClose: () => void, disabled = false)}
   <button
@@ -2103,20 +2401,64 @@
   {/if}
 {/snippet}
 
-<!-- Peers Modal -->
+<!-- Connection & Peers Modal -->
 {#if showPeersModal && overview}
+  {@const poolBytes = overview.pool?.total_pool_bytes ?? 0}
+  {@const connLabel = statusPillText(
+    overview.status.state,
+    overview.status.peer_count,
+    overview.status.paused_reason,
+    overview.status.authorized_peer_count,
+  )}
   <div class="backdrop">
     <div class="modal peers-modal" role="dialog" aria-modal="true" aria-labelledby="peers-title">
       <div class="modal-head">
-        <h2 id="peers-title">Peers</h2>
+        <div class="conn-modal-title-wrap">
+          <span
+            class="dot"
+            class:green={overview.status.state === "connected" && !overview.status.paused_reason}
+            class:amber={Boolean(overview.status.paused_reason)}
+          ></span>
+          <h2 id="peers-title">Connection &amp; Peers</h2>
+        </div>
         {@render modalCloseBtn(() => (showPeersModal = false))}
       </div>
-      <section class="card compact">
-        <h3 class="row-label">Network enrollment</h3>
-        <p class="row-help">
-          {deviceEnrollment}. Active path · {connectionPathLabel(overview.status.active_path)}.
-        </p>
+
+      <section class="card compact conn-summary-card">
+        <div class="conn-summary-grid">
+          <div class="conn-stat">
+            <span class="conn-stat-label">Status</span>
+            <strong class="conn-stat-value">{connLabel}</strong>
+          </div>
+          <div class="conn-stat">
+            <span class="conn-stat-label">Path</span>
+            <strong class="conn-stat-value">
+              {overview.status.tor_socks5_active
+                ? "Tor SOCKS5 (fail-closed)"
+                : connectionPathLabel(overview.status.active_path)}
+            </strong>
+          </div>
+          <div class="conn-stat">
+            <span class="conn-stat-label">Trusted Circle</span>
+            <strong class="conn-stat-value">
+              {overview.status.authorized_peer_count ?? 0} authorized · {overview.peers?.length ?? 0} connected
+            </strong>
+          </div>
+          <div class="conn-stat">
+            <span class="conn-stat-label">Ready Models</span>
+            <strong class="conn-stat-value">
+              {chatModels.length} ready{#if poolBytes > 0} · {formatPoolMemory(poolBytes)} pool{/if}
+            </strong>
+          </div>
+        </div>
+        <div class="conn-meta-row">
+          <span>{deviceEnrollment}</span>
+          {#if overview.status.api_address}
+            <span class="mono">{overview.status.api_address}</span>
+          {/if}
+        </div>
       </section>
+
       {#if peerLabelsError}
         <div class="modal-error" role="alert">{peerLabelsError}</div>
       {/if}
@@ -2622,6 +2964,42 @@
             {/each}
           </div>
         </div>
+
+        <div class="divider"></div>
+
+        <div class="toggle-row">
+          <div>
+            <div class="row-label">Save chats locally</div>
+            <div class="row-help">
+              {#if chatHistoryConfig.tor_locked || overview.status.tor_socks5_active}
+                Disabled in Tor / TailsOS mode — chats stay strictly in RAM.
+              {:else if chatHistoryConfig.enabled}
+                Conversations and folders are saved privately on this device ({chatHistoryConfig.thread_count} saved).
+              {:else}
+                Off by default — chats stay in RAM unless you enable local history.
+              {/if}
+            </div>
+          </div>
+          <div class="settings-inline-actions">
+            <button
+              type="button"
+              disabled={savingChatHistory || chatHistoryConfig.tor_locked || Boolean(overview.status.tor_socks5_active)}
+              onclick={() => handleToggleSaveChats(!chatHistoryConfig.enabled)}
+            >
+              {chatHistoryConfig.enabled ? "On" : "Off"}
+            </button>
+            {#if !chatHistoryConfig.tor_locked && !overview.status.tor_socks5_active && chatHistoryConfig.thread_count > 0}
+              <button
+                type="button"
+                class="ghost danger-text"
+                disabled={savingChatHistory}
+                onclick={handleClearChatHistory}
+              >
+                Clear
+              </button>
+            {/if}
+          </div>
+        </div>
       </div>
 
       {#if !clientOnlyMode}
@@ -2788,32 +3166,709 @@
   </div>
 {/if}
 
+<!-- About LUCID Modal -->
+{#if showAboutModal}
+  <div class="backdrop">
+    <div class="modal about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title">
+      <div class="modal-head">
+        <span class="about-kicker">About</span>
+        {@render modalCloseBtn(() => (showAboutModal = false))}
+      </div>
+
+      <div class="about-hero">
+        <div class="about-logo-tile" aria-hidden="true">
+          <img src={lucidLogo} alt="" width="48" height="48" />
+        </div>
+        <h2 id="about-title">LUCID</h2>
+        <p class="about-version">
+          Private peer-to-peer AI · {updateCheck?.current_version ?? "v0.2.0"}
+        </p>
+      </div>
+
+      <div class="about-sections">
+        <section class="card compact about-card">
+          <h3>The Goal</h3>
+          <p>
+            LUCID lets people pool idle GPUs and unified memory across their own devices and Trusted
+            Circles to run open-weight AI models privately—with end-to-end encryption, signed
+            execution receipts, and zero central servers or telemetry.
+          </p>
+        </section>
+
+        <section class="card compact about-card">
+          <h3>Why Do It</h3>
+          <p>
+            Today’s best AI models either lock your prompts inside cloud APIs or demand datacenter
+            hardware no single laptop owns. By combining the Macs, Linux rigs, and Windows PCs you
+            and the people you trust already have, everyone gets fast, private, verifiable AI they
+            actually control.
+          </p>
+        </section>
+
+        <section class="card compact about-card">
+          <h3>How You Can Help</h3>
+          <ul class="about-help-list">
+            <li>
+              <strong>Share idle compute:</strong> Keep LUCID running on plugged-in devices to lend
+              unused GPU memory to your circle.
+            </li>
+            <li>
+              <strong>Grow a Trusted Circle:</strong> Share an invite with friends or teammates so
+              you can split larger models across multiple GPUs together.
+            </li>
+            <li>
+              <strong>Build &amp; test:</strong> Report issues, share feedback, or contribute code
+              and docs to the open-source Phase / LUCID project.
+            </li>
+          </ul>
+          <div class="about-links">
+            <button
+              type="button"
+              class="ghost small"
+              onclick={() => copyText("https://phasebased.net", "Website URL")}
+            >
+              Copy phasebased.net
+            </button>
+            <button
+              type="button"
+              class="ghost small"
+              onclick={() => copyText("https://github.com/phasebased/phase", "GitHub URL")}
+            >
+              Copy github.com/phasebased/phase
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="ghost"
+          onclick={() => {
+            showAboutModal = false;
+            handleOpenTour();
+          }}
+        >
+          Take a Tour
+        </button>
+        <button class="primary" onclick={() => (showAboutModal = false)}>Close</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Interactive Guided Tour Modal -->
+{#if showTourModal}
+  {@const step = TOUR_STEPS[tourStep] ?? TOUR_STEPS[0]!}
+  <div class="backdrop">
+    <div class="modal tour-modal" role="dialog" aria-modal="true" aria-labelledby="tour-title">
+      <div class="modal-head">
+        <span class="about-kicker">{step.kicker}</span>
+        {@render modalCloseBtn(() => (showTourModal = false))}
+      </div>
+
+      <div class="tour-hero">
+        {#if tourStep === 0}
+          <div class="about-logo-tile" aria-hidden="true">
+            <img src={lucidLogo} alt="" width="48" height="48" />
+          </div>
+        {/if}
+        <h2 id="tour-title">{step.title}</h2>
+        <p class="tour-body">{step.body}</p>
+      </div>
+
+      <div class="card compact tour-points">
+        <ul>
+          {#each step.bullets as bullet}
+            <li>{bullet}</li>
+          {/each}
+        </ul>
+      </div>
+
+      <div class="tour-footer">
+        <div class="tour-dots" role="tablist" aria-label="Tour steps">
+          {#each TOUR_STEPS as _, idx (idx)}
+            <button
+              type="button"
+              role="tab"
+              class="tour-dot"
+              class:active={tourStep === idx}
+              aria-label={`Step ${idx + 1}`}
+              aria-selected={tourStep === idx}
+              onclick={() => (tourStep = idx)}
+            ></button>
+          {/each}
+        </div>
+
+        <div class="tour-nav">
+          {#if step.action && step.actionLabel}
+            <button
+              type="button"
+              class="ghost"
+              onclick={() => {
+                const act = step.action;
+                showTourModal = false;
+                if (act === "models" && !consumerView) showModelsModal = true;
+                else if (act === "cluster" && !clientOnlyMode && !consumerView) void handleOpenCluster();
+                else if (act === "monitor") void handleOpenMonitor();
+              }}
+            >
+              {step.actionLabel}
+            </button>
+          {/if}
+          {#if tourStep > 0}
+            <button type="button" onclick={() => (tourStep -= 1)}>Back</button>
+          {/if}
+          {#if tourStep < TOUR_STEPS.length - 1}
+            <button type="button" class="primary" onclick={() => (tourStep += 1)}>Next</button>
+          {:else}
+            <button type="button" class="primary" onclick={() => (showTourModal = false)}>
+              Get Started
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .shell {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
   }
 
-  .topbar {
+  .app-footer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 18px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-elevated);
+    gap: 12px;
+    height: 30px;
+    padding: 0 12px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
+    background: color-mix(in srgb, var(--bg) 42%, transparent);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    font-size: 11.5px;
+    color: var(--text-secondary);
   }
 
-  .brand {
+  .footer-left,
+  .footer-right {
     display: flex;
     align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .footer-status-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px 2px 6px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 560;
+    line-height: 1.2;
+  }
+
+  .footer-status-btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .footer-status-btn .dot {
+    width: 7px;
+    height: 7px;
+  }
+
+  .footer-tor-chip {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #e9d5ff;
+    background: rgba(147, 51, 234, 0.24);
+    border: 1px solid rgba(192, 132, 252, 0.42);
+  }
+
+  .footer-meta {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .footer-link-btn {
+    border: 0;
+    background: transparent;
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .footer-link-btn.accent {
+    color: var(--accent);
+  }
+
+  .footer-link-btn:hover {
+    background: var(--bg-subtle);
+  }
+
+  .welcome-stage {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .welcome-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 10px 14px 0;
+    flex-shrink: 0;
+  }
+
+  .welcome-hero-card {
+    align-items: center;
+    text-align: center;
+  }
+
+  .welcome-logo-tile {
+    width: 60px;
+    height: 60px;
+    border-radius: 15px;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+    padding: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 4px;
+  }
+
+  .welcome-logo-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  .modal.models-modal {
+    width: calc(100vw - 36px);
+    max-width: 1280px;
+    height: calc(100vh - 48px);
+    max-height: calc(100vh - 48px);
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .modal-head.models-modal-head {
+    margin: 0;
+    padding: 20px 20px 16px 24px;
+    align-items: flex-start;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .modal-head.models-modal-head h2 {
+    margin: 0;
+  }
+
+  .models-modal-sub {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .models-modal-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .models-reload-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    margin-top: -3px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  .reload-ico {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  .reload-ico.spinning {
+    animation: modelsSpin 0.85s linear infinite;
+  }
+
+  @keyframes modelsSpin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .models-modal-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .settings-inline-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .danger-text {
+    color: var(--red);
+  }
+
+  .modal.tour-modal {
+    width: min(540px, 92vw);
+    max-width: 540px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+  }
+
+  .tour-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 4px 0 12px;
+  }
+
+  .tour-hero h2 {
+    margin: 2px 0 0;
+    font-size: 20px;
+    letter-spacing: -0.02em;
+  }
+
+  .tour-body {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+
+  .tour-points ul {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.8px;
+    line-height: 1.48;
+    color: var(--text);
+  }
+
+  .tour-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+  }
+
+  .tour-dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .tour-dot {
+    width: 7px;
+    height: 7px;
+    padding: 0;
+    border-radius: 999px;
+    border: 0;
+    background: var(--border);
+    transition: width 140ms ease, background 140ms ease;
+  }
+
+  .tour-dot.active {
+    width: 18px;
+    background: var(--accent);
+  }
+
+  .tour-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .app-menu-wrap {
+    position: relative;
+  }
+
+  .app-menu-trigger {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 9px;
+  }
+
+  .app-menu-trigger.open {
+    background: var(--bg-subtle);
+    border-color: var(--border);
+  }
+
+  .app-menu-trigger .ui-icon {
+    width: 16px;
+    height: 16px;
+    transition: transform 140ms ease;
+  }
+
+  .app-menu-trigger.open .ui-icon {
+    transform: rotate(180deg);
+  }
+
+  .menu-badge-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .app-menu-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 190px;
+    padding: 5px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
+    z-index: 90;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .app-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    width: 100%;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+  }
+
+  .app-menu-item:hover:not(:disabled) {
+    background: var(--bg-subtle);
+  }
+
+  .menu-meta {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .menu-meta.accent {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .app-menu-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--border);
+  }
+
+  .conn-modal-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .conn-summary-card {
+    display: flex;
+    flex-direction: column;
     gap: 10px;
   }
 
-  .brand-name {
-    font-weight: 700;
+  .conn-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+  }
+
+  .conn-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .conn-stat-label {
+    font-size: 11px;
+    text-transform: uppercase;
     letter-spacing: 0.04em;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .conn-stat-value {
     font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .conn-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex-wrap: wrap;
+  }
+
+  .modal.about-modal {
+    width: min(520px, 92vw);
+    max-width: 520px;
+  }
+
+  .about-kicker {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 24px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  .about-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    margin: 2px 0 14px;
+  }
+
+  .about-logo-tile {
+    width: 60px;
+    height: 60px;
+    border-radius: 15px;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+    padding: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .about-logo-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  .about-hero h2 {
+    margin: 2px 0 0;
+    font-size: 20px;
+    letter-spacing: 0.05em;
+  }
+
+  .about-version {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .about-sections {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .about-card h3 {
+    margin: 0 0 5px;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .about-card p {
+    margin: 0;
+    font-size: 12.8px;
+    line-height: 1.52;
+    color: var(--text-secondary);
+  }
+
+  .about-help-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12.6px;
+    line-height: 1.48;
+    color: var(--text-secondary);
+  }
+
+  .about-help-list strong {
+    color: var(--text);
+  }
+
+  .about-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
   }
 
   .dot {
@@ -2893,9 +3948,21 @@
 
   .workspace {
     display: grid;
-    grid-template-columns: 290px 1fr;
+    grid-template-columns: clamp(230px, 28%, 310px) minmax(0, 1fr);
     flex: 1;
     min-height: 0;
+  }
+
+  @media (max-width: 780px) {
+    .workspace {
+      grid-template-columns: 1fr;
+      grid-template-rows: minmax(170px, 38%) minmax(0, 1fr);
+    }
+
+    .sidebar {
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+    }
   }
 
   .sidebar {
@@ -3027,14 +4094,20 @@
 
   .detail {
     overflow-y: auto;
-    padding: 28px 34px;
+    padding: clamp(16px, 2.5vw, 28px) clamp(18px, 3vw, 34px);
+    min-width: 0;
   }
 
   .detail-inner {
-    max-width: 680px;
+    width: 100%;
+    max-width: 760px;
     display: flex;
     flex-direction: column;
     gap: 18px;
+  }
+
+  .detail-inner h1 {
+    overflow-wrap: anywhere;
   }
 
   h1 {
@@ -3195,11 +4268,11 @@
     top: 0;
     z-index: 3;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
+    gap: 16px;
     margin: 0 -24px;
-    padding: 18px 20px 12px 24px;
+    padding: 20px 20px 16px 24px;
     background: var(--bg-elevated);
     border-bottom: 1px solid var(--border);
   }
@@ -3207,12 +4280,14 @@
   .modal-head h2 {
     margin: 0;
     font-size: 18px;
-    line-height: 1.25;
+    line-height: 1.3;
   }
 
   .modal-close-btn {
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
+    margin-top: -3px;
+    margin-right: -2px;
     padding: 0;
     border-radius: 999px;
     display: inline-flex;
@@ -3220,10 +4295,12 @@
     justify-content: center;
     color: var(--text-secondary);
     flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .modal-close-btn:hover:not(:disabled) {
     color: var(--text);
+    background: var(--bg-subtle);
   }
 
   .modal-close-btn svg {
@@ -3234,13 +4311,13 @@
 
   .cluster-modal,
   .peers-modal,
-  .settings-modal {
+  .settings-modal,
+  .about-modal {
     max-height: calc(100vh - 40px);
     overflow-y: auto;
   }
 
   .cluster-modal h3,
-  .peers-modal h3,
   .cluster-modal .row-help,
   .peers-modal .row-help {
     margin: 0;
@@ -3887,49 +4964,12 @@
     background: var(--bg-hover);
   }
 
-  .workspace-switch {
-    display: inline-flex;
-    align-items: center;
-    padding: 3px;
-    gap: 2px;
-    border-radius: 9px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border);
-  }
-
-  .workspace-switch button {
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    padding: 4px 13px;
-    font-size: 12.5px;
-    font-weight: 550;
-    border-radius: 6.5px;
-    box-shadow: none;
-    transition: background 0.14s ease, color 0.14s ease;
-  }
-
-  .workspace-switch button:hover {
-    color: var(--text);
-  }
-
-  .workspace-switch button.active {
-    background: var(--bg-elevated);
-    color: var(--text);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
-  }
-
   .consumer-stage {
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
     background: var(--bg);
-  }
-
-  .consumer-stage.stage-hidden {
-    display: none;
   }
 
   .consumer-empty {

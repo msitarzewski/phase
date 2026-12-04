@@ -12,7 +12,10 @@
   let view = $state<"diagram" | "source">("diagram");
   let svg = $state<string | null>(null);
   let renderError = $state<string | null>(null);
+  let renderedKey = "";
   let renderSeq = 0;
+
+  const diagramKey = $derived(closed ? code.trim() : "");
 
   function detectDarkTheme(): boolean {
     if (typeof document === "undefined") return true;
@@ -23,11 +26,14 @@
   }
 
   $effect(() => {
-    const diagramCode = code.trim();
-    const isClosed = closed;
-    if (!isClosed || !diagramCode) {
+    const diagramCode = diagramKey;
+    if (!diagramCode) {
       svg = null;
       renderError = null;
+      renderedKey = "";
+      return;
+    }
+    if (renderedKey === diagramCode && svg) {
       return;
     }
 
@@ -48,10 +54,12 @@
         const result = await mermaid.render(id, diagramCode);
         if (cancelled || seq !== renderSeq) return;
         svg = sanitizeMermaidSvg(result.svg);
+        renderedKey = diagramCode;
         renderError = null;
       } catch (err) {
         if (cancelled || seq !== renderSeq) return;
         svg = null;
+        renderedKey = "";
         renderError = err instanceof Error ? err.message : "Could not render Mermaid diagram";
       }
     })();

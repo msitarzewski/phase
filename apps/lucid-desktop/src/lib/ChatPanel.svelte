@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, type Snippet } from "svelte";
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
     chatHistoryApi,
@@ -11,7 +11,9 @@
     type ChatRequestMessage,
     type ChatThreadSummary,
     type ChatToolCall,
+    type ChatUsage,
     type StoredChatMessage,
+    type StoredChatThread,
     type ToolsHubSnapshot,
   } from "./chatClient";
   import RichMessage from "./RichMessage.svelte";
@@ -22,7 +24,15 @@
   const ALLOWED_IMAGE_MIMES = new Set([
     "image/png",
     "image/jpeg",
+    "image/jpg",
     "image/webp",
+    "image/gif",
+  ]);
+  // Formats llama-server's stb_image decoder accepts natively without re-encoding.
+  // WebP is decoded in the WebView and transcoded to PNG/JPEG before sending.
+  const BACKEND_NATIVE_IMAGE_MIMES = new Set([
+    "image/png",
+    "image/jpeg",
     "image/gif",
   ]);
   const MAX_RAW_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -48,11 +58,13 @@
     output?: string;
   }
 
+  type ToolApprovalDecision = "once" | "session" | "always" | "deny";
+
   interface PendingApproval {
     call: ChatToolCall;
     displayName: string;
     source: string;
-    resolve: (decision: "once" | "session" | "deny") => void;
+    resolve: (decision: ToolApprovalDecision) => void;
   }
 
   interface ChatMessage extends ChatRequestMessage {
@@ -62,6 +74,8 @@
     status?: "streaming" | "complete" | "stopped" | "interrupted";
     statusMessage?: string | null;
     toolActivities?: ToolCallActivity[];
+    model?: string | null;
+    usage?: ChatUsage | null;
   }
 
   interface Props {
@@ -70,6 +84,9 @@
     initialModel?: string | null;
     onCopy: (text: string, label: string) => Promise<void>;
     onClose?: () => void;
+    onOpenSettings?: () => void;
+    headerRight?: Snippet;
+    historyVersion?: number;
     bare?: boolean;
     consumerMode?: boolean;
     torActive?: boolean;
@@ -81,6 +98,9 @@
     initialModel = null,
     onCopy,
     onClose,
+    onOpenSettings,
+    headerRight,
+    historyVersion = 0,
     bare = false,
     consumerMode = false,
     torActive = false,
@@ -94,14 +114,26 @@
   let busy = $state(false);
   let stopping = $state(false);
   let error = $state<string | null>(null);
-  let messageList: HTMLDivElement;
+  let messageList: HTMLDivElement | undefined = $state(undefined);
+  let textareaEl: HTMLTextAreaElement | undefined = $state(undefined);
+  let searchInputEl: HTMLInputElement | undefined = $state(undefined);
+  let composerExpanded = $state(false);
+  let showJumpToBottom = $state(false);
+  let expandedEvidenceIndex = $state<number | null>(null);
+  let copiedMessageIndex = $state<number | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let followReply = true;
   let activeRequest: AbortController | undefined;
   let destroyed = false;
   let telemetry = $state<TelemetryPayload | null>(null);
+  let activatingModel = $state<string | null>(null);
+  let activationSeq = 0;
+  let activationTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Opt-in local searchable history & folders state
   let historyOpen = $state(true);
+  let showSidebarMenu = $state(false);
+  let sidebarMenuEl: HTMLDivElement | undefined = $state(undefined);
   let historyConfig = $state<ChatHistoryConfig>({
     enabled: false,
     tor_locked: false,
@@ -125,14 +157,181 @@
   let renameFolderDraft = $state("");
   let draggedThreadId = $state<string | null>(null);
   let dragOverFolder = $state<string | null>(null);
-  let movingThreadId = $state<string | null>(null);
+  let collapsedGroups = $state<Record<string, boolean>>({});
+  let openThreadMenu = $state<{
+    thread: ChatThreadSummary;
+    top: number;
+    left: number;
+    showFolders: boolean;
+  } | null>(null);
+  let threadMenuEl: HTMLDivElement | undefined = $state(undefined);
+  let chatInfoThread = $state<StoredChatThread | null>(null);
+  let chatInfoLoading = $state(false);
+  let chatInfoError = $state<string | null>(null);
   let lastAppliedInitialModel = $state<string | null>(null);
 
   // GUI Tools, Skills & MCP Hub state
   let toolsHub = $state<ToolsHubSnapshot | null>(null);
   let showToolsModal = $state(false);
+  let toolsModalTab = $state<"prompt" | "builtins" | "skills" | "mcp">("builtins");
+  let expandedToolOutputs = $state<Record<string, boolean>>({});
   let pendingApproval = $state<PendingApproval | null>(null);
+  let confirmingAlways = $state(false);
   let sessionApprovedTools = $state<Set<string>>(new Set());
+
+  const hasCustomSystemPrompt = $derived(
+    Boolean((toolsHub?.state.system_prompt ?? "").trim()),
+  );
+
+  function openToolsModal(initialTab: "prompt" | "builtins" | "skills" | "mcp" = "builtins") {
+    toolsModalTab = initialTab;
+    void refreshToolsHub();
+    showToolsModal = true;
+  }
+
+  interface RenderedEntry {
+    key: string;
+    value: string;
+  }
+
+  interface RenderedToolOutput {
+    kind: "kv" | "list" | "text";
+    entries?: RenderedEntry[];
+    items?: Array<{ title?: string; fields: RenderedEntry[] }>;
+    text?: string;
+    truncated?: boolean;
+    fullText?: string;
+  }
+
+  function formatScalar(val: unknown): string {
+    if (val === null || val === undefined) return "—";
+    if (typeof val === "string") return val;
+    if (typeof val === "number" || typeof val === "boolean") return String(val);
+    if (Array.isArray(val)) {
+      if (val.every((v) => v === null || typeof v !== "object")) {
+        return val.map(formatScalar).join(", ");
+      }
+      return `${val.length} items`;
+    }
+    try {
+      return Object.entries(val as Record<string, unknown>)
+        .slice(0, 6)
+        .map(([k, v]) => `${k}: ${formatScalar(v)}`)
+        .join(" · ");
+    } catch {
+      return String(val);
+    }
+  }
+
+  function formatToolArguments(args: unknown): RenderedEntry[] {
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      return [];
+    }
+    return Object.entries(args as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined && v !== null && v !== "")
+      .map(([key, value]) => ({
+        key: key.replaceAll("_", " "),
+        value: formatScalar(value),
+      }));
+  }
+
+  function primaryToolHint(act: ToolCallActivity): string | null {
+    const entries = formatToolArguments(act.arguments);
+    if (entries.length === 0) return null;
+    const preferred =
+      entries.find((e) => /^(query|q|url|path|expression|command|prompt|symbol|topic)$/i.test(e.key)) ??
+      entries[0];
+    if (!preferred?.value) return null;
+    const compact = preferred.value.replace(/\s+/g, " ").trim();
+    return compact.length > 52 ? `${compact.slice(0, 49)}…` : compact;
+  }
+
+  function summarizeToolRollup(activities: ToolCallActivity[]): {
+    label: string;
+    detail: string | null;
+    state: "running" | "error" | "done";
+  } {
+    const running = activities.filter((a) => a.status === "running" || a.status === "pending");
+    const hasError = activities.some((a) => a.status === "error" || a.status === "denied");
+    if (running.length > 0) {
+      const current = running[running.length - 1]!;
+      const progress = activities.length > 1 ? ` (${activities.length - running.length + 1}/${activities.length})` : "";
+      return {
+        label: `Running ${current.name}${progress}…`,
+        detail: primaryToolHint(current),
+        state: "running",
+      };
+    }
+    if (activities.length === 1) {
+      const only = activities[0]!;
+      const verb = only.status === "denied" ? "Declined" : only.status === "error" ? "Failed" : "Used";
+      return {
+        label: `${verb} ${only.name}`,
+        detail: primaryToolHint(only),
+        state: hasError ? "error" : "done",
+      };
+    }
+    const uniqueNames = Array.from(new Set(activities.map((a) => a.name)));
+    const summaryNames =
+      uniqueNames.length <= 3
+        ? uniqueNames.join(", ")
+        : `${uniqueNames.slice(0, 2).join(", ")} +${uniqueNames.length - 2}`;
+    return {
+      label: `Used ${activities.length} tools`,
+      detail: summaryNames,
+      state: hasError ? "error" : "done",
+    };
+  }
+
+  function renderStructuredOutput(raw: string | undefined): RenderedToolOutput | null {
+    if (!raw || !raw.trim()) return null;
+    const trimmed = raw.trim();
+
+    if (
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          const items = parsed.slice(0, 12).map((item) => {
+            if (item && typeof item === "object" && !Array.isArray(item)) {
+              const obj = item as Record<string, unknown>;
+              const titleRaw = obj.title ?? obj.name ?? obj.label ?? obj.url;
+              const title = typeof titleRaw === "string" ? titleRaw : undefined;
+              const fields = Object.entries(obj)
+                .filter(([k]) => !(title && (k === "title" || k === "name")))
+                .slice(0, 6)
+                .map(([k, v]) => ({ key: k.replaceAll("_", " "), value: formatScalar(v) }));
+              return { title, fields };
+            }
+            return { fields: [{ key: "value", value: formatScalar(item) }] };
+          });
+          return { kind: "list", items, truncated: parsed.length > 12 };
+        }
+        if (parsed && typeof parsed === "object") {
+          const entries = Object.entries(parsed as Record<string, unknown>)
+            .slice(0, 18)
+            .map(([k, v]) => ({ key: k.replaceAll("_", " "), value: formatScalar(v) }));
+          return { kind: "kv", entries, truncated: Object.keys(parsed).length > 18 };
+        }
+      } catch {
+        // Fall through to clean text preview.
+      }
+    }
+
+    const cleaned = trimmed.replace(/\n{3,}/g, "\n\n");
+    const maxChars = 420;
+    if (cleaned.length > maxChars) {
+      return {
+        kind: "text",
+        text: `${cleaned.slice(0, maxChars).trimEnd()}…`,
+        fullText: cleaned,
+        truncated: true,
+      };
+    }
+    return { kind: "text", text: cleaned, fullText: cleaned, truncated: false };
+  }
 
   // Multimodal image attachment state
   let pendingImages = $state<PendingImage[]>([]);
@@ -173,8 +372,88 @@
     });
   }
 
+  function inferImageMime(file: File): string {
+    const raw = (file.type || "").toLowerCase().trim();
+    if (raw) return raw === "image/jpg" ? "image/jpeg" : raw;
+    const ext = file.name.toLowerCase().split(".").pop() ?? "";
+    if (ext === "png") return "image/png";
+    if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+    if (ext === "webp") return "image/webp";
+    if (ext === "gif") return "image/gif";
+    return "";
+  }
+
+  function dataUrlMime(dataUrl: string): string {
+    const match = dataUrl.match(/^data:([^;]+);base64,/i);
+    const mime = match?.[1]?.toLowerCase() ?? "";
+    return mime === "image/jpg" ? "image/jpeg" : mime;
+  }
+
+  function transcodeImageElement(
+    img: HTMLImageElement,
+    preferPng: boolean,
+  ): { dataUrl: string; width: number; height: number } | null {
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+
+    if (preferPng) {
+      const scale = Math.min(1, 1280 / Math.max(width, height, 1));
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        const pngUrl = canvas.toDataURL("image/png");
+        if (pngUrl.length <= TARGET_MAX_IMAGE_CHARS) {
+          return { dataUrl: pngUrl, width: targetW, height: targetH };
+        }
+      }
+    }
+
+    const attempts: Array<{ maxDim: number; quality: number }> = [
+      { maxDim: 1280, quality: 0.84 },
+      { maxDim: 1024, quality: 0.76 },
+      { maxDim: 840, quality: 0.68 },
+      { maxDim: 680, quality: 0.58 },
+    ];
+
+    let best: { dataUrl: string; width: number; height: number } | null = null;
+    for (const attempt of attempts) {
+      const scale = Math.min(1, attempt.maxDim / Math.max(width, height, 1));
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) break;
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const encoded = canvas.toDataURL("image/jpeg", attempt.quality);
+      best = { dataUrl: encoded, width: targetW, height: targetH };
+      if (encoded.length <= TARGET_MAX_IMAGE_CHARS) {
+        break;
+      }
+    }
+    return best;
+  }
+
+  async function normalizeWireImageDataUrl(dataUrl: string): Promise<string> {
+    if (BACKEND_NATIVE_IMAGE_MIMES.has(dataUrlMime(dataUrl))) {
+      return dataUrl;
+    }
+    const img = await loadImageElement(dataUrl);
+    const converted = transcodeImageElement(img, true);
+    if (!converted) {
+      throw new Error("Could not convert image to PNG or JPEG.");
+    }
+    return converted.dataUrl;
+  }
+
   async function prepareImageFile(file: File): Promise<PendingImage> {
-    const mime = (file.type || "").toLowerCase();
+    const mime = inferImageMime(file);
     if (!ALLOWED_IMAGE_MIMES.has(mime)) {
       throw new Error(
         `Unsupported file "${file.name || "attachment"}". Allowed image types: PNG, JPEG, WebP, GIF.`,
@@ -186,11 +465,15 @@
 
     const rawDataUrl = await readFileAsDataUrl(file);
     const img = await loadImageElement(rawDataUrl);
-    let width = img.naturalWidth || img.width;
-    let height = img.naturalHeight || img.height;
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    const effectiveMime = dataUrlMime(rawDataUrl) || mime;
 
-    // Keep original bytes when already small & crisp (also preserves GIF frames).
+    // Keep original bytes only when already backend-native (PNG/JPEG/GIF) and
+    // within size bounds. WebP must be transcoded because llama-server's
+    // stb_image decoder does not support WebP.
     if (
+      BACKEND_NATIVE_IMAGE_MIMES.has(effectiveMime) &&
       rawDataUrl.length <= TARGET_MAX_IMAGE_CHARS &&
       Math.max(width, height) <= 1280
     ) {
@@ -204,43 +487,22 @@
       };
     }
 
-    const attempts: Array<{ maxDim: number; quality: number }> = [
-      { maxDim: 1280, quality: 0.84 },
-      { maxDim: 1024, quality: 0.76 },
-      { maxDim: 840, quality: 0.68 },
-      { maxDim: 680, quality: 0.58 },
-    ];
-
-    let bestUrl = rawDataUrl;
-    let bestW = width;
-    let bestH = height;
-
-    for (const attempt of attempts) {
-      const scale = Math.min(1, attempt.maxDim / Math.max(width, height, 1));
-      const targetW = Math.max(1, Math.round(width * scale));
-      const targetH = Math.max(1, Math.round(height * scale));
-      const canvas = document.createElement("canvas");
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) break;
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      const encoded = canvas.toDataURL("image/jpeg", attempt.quality);
-      bestUrl = encoded;
-      bestW = targetW;
-      bestH = targetH;
-      if (encoded.length <= TARGET_MAX_IMAGE_CHARS) {
-        break;
-      }
+    const converted = transcodeImageElement(
+      img,
+      effectiveMime === "image/webp" || effectiveMime === "image/png",
+    );
+    if (!converted) {
+      throw new Error(`Could not process image "${file.name || "screenshot"}".`);
     }
 
+    const fallbackExt = dataUrlMime(converted.dataUrl) === "image/png" ? "png" : "jpg";
     return {
       id: newUuid(),
-      name: file.name || "screenshot.jpg",
-      dataUrl: bestUrl,
-      width: bestW,
-      height: bestH,
-      kb: Math.max(1, Math.round((bestUrl.length * 0.75) / 1024)),
+      name: file.name || `screenshot.${fallbackExt}`,
+      dataUrl: converted.dataUrl,
+      width: converted.width,
+      height: converted.height,
+      kb: Math.max(1, Math.round((converted.dataUrl.length * 0.75) / 1024)),
     };
   }
 
@@ -378,12 +640,9 @@
     return `${gpuCount}-GPU Sharded · ${[localPart, ...helperParts].join(" + ")}`;
   }
 
-  function formatRelativeTime(ms: number): string {
-    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    if (diffSec < 60) return "just now";
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-    return `${Math.floor(diffSec / 86400)}d ago`;
+  function sumOptional(a: number | null | undefined, b: number | null | undefined): number | null {
+    if (a == null && b == null) return null;
+    return (a ?? 0) + (b ?? 0);
   }
 
   async function refreshTelemetry() {
@@ -393,6 +652,46 @@
     } catch {
       // Telemetry is advisory metadata; never block chat.
     }
+  }
+
+  function scheduleModelActivation(model: string, immediate = false) {
+    if (!model || busy || destroyed) return;
+    if (activationTimer) {
+      clearTimeout(activationTimer);
+      activationTimer = null;
+    }
+    const seq = ++activationSeq;
+    const run = async () => {
+      if (destroyed || seq !== activationSeq) return;
+      activatingModel = model;
+      error = null;
+      try {
+        await lucidApi.activateChatModel(model, localOnly, true);
+        if (destroyed || seq !== activationSeq) return;
+        await refreshTelemetry();
+      } catch (err) {
+        if (destroyed || seq !== activationSeq) return;
+        error = err instanceof Error ? err.message : String(err);
+      } finally {
+        if (!destroyed && seq === activationSeq) {
+          activatingModel = null;
+        }
+      }
+    };
+    if (immediate) {
+      void run();
+    } else {
+      activationTimer = setTimeout(() => {
+        activationTimer = null;
+        void run();
+      }, 250);
+    }
+  }
+
+  function selectAndActivateModel(model: string) {
+    if (!model) return;
+    selectedModel = model;
+    scheduleModelActivation(model, true);
   }
 
   async function refreshHistory() {
@@ -432,7 +731,413 @@
     return threads.filter((t) => t.folder === selectedFolder);
   });
 
+  const groupedThreads = $derived.by(() => {
+    const pinned: ChatThreadSummary[] = [];
+    const recents: ChatThreadSummary[] = [];
+
+    for (const thread of filteredThreads) {
+      if (thread.pinned) {
+        pinned.push(thread);
+      } else {
+        recents.push(thread);
+      }
+    }
+
+    const groups: Array<{ id: string; label: string; items: ChatThreadSummary[] }> = [];
+    if (pinned.length > 0) groups.push({ id: "pinned", label: "Pinned", items: pinned });
+    if (recents.length > 0) groups.push({ id: "recents", label: "Recents", items: recents });
+    return groups;
+  });
+
+  function toggleGroupCollapsed(groupId: string) {
+    collapsedGroups = {
+      ...collapsedGroups,
+      [groupId]: !collapsedGroups[groupId],
+    };
+  }
+
+  function openThreadContextMenu(event: MouseEvent, thread: ChatThreadSummary) {
+    event.stopPropagation();
+    if (openThreadMenu?.thread.id === thread.id) {
+      openThreadMenu = null;
+      return;
+    }
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const menuWidth = 224;
+    const menuEstHeight = 250;
+    const left = Math.min(
+      Math.max(8, rect.right - 12),
+      Math.max(8, window.innerWidth - menuWidth - 12),
+    );
+    const top = Math.min(
+      Math.max(8, rect.bottom + 4),
+      Math.max(8, window.innerHeight - menuEstHeight - 12),
+    );
+    openThreadMenu = {
+      thread,
+      top,
+      left,
+      showFolders: false,
+    };
+  }
+
+  function buildInMemoryThreadSnapshot(): StoredChatThread {
+    const storedMessages: StoredChatMessage[] = messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      images: m.images && m.images.length > 0 ? m.images : undefined,
+      in_history: m.inHistory,
+      evidence: m.evidence
+        ? {
+            routed_via: m.evidence.routed_via,
+            receipt_verified: m.evidence.receipt_verified,
+            trust_label: m.evidence.trust_label,
+          }
+        : null,
+      shard_summary: m.shardSummary ?? null,
+      tool_calls: (m.toolActivities ?? []).map((t) => ({
+        id: t.id,
+        name: t.name,
+        arguments: t.arguments,
+        source: t.source,
+        status: t.status,
+        output: t.output ?? null,
+      })),
+      model: m.model ?? (m.role === "assistant" ? selectedModel || null : null),
+      prompt_tokens: m.usage?.prompt_tokens ?? null,
+      completion_tokens: m.usage?.completion_tokens ?? null,
+      eval_duration_ms: m.usage?.eval_duration_ms ?? null,
+      total_duration_ms: m.usage?.total_duration_ms ?? null,
+      commitment: m.usage?.commitment ?? null,
+    }));
+    const now = Date.now();
+    return {
+      id: currentThreadId,
+      title: currentThreadTitle || messages.find((m) => m.role === "user")?.content.slice(0, 60) || "Current Chat",
+      model: selectedModel || "unknown",
+      folder: currentThreadFolder,
+      pinned: currentThreadPinned,
+      created_at_ms: currentThreadCreatedAt || now,
+      updated_at_ms: now,
+      messages: storedMessages,
+    };
+  }
+
+  async function openThreadInfoModal(thread?: ChatThreadSummary) {
+    openThreadMenu = null;
+    chatInfoError = null;
+    if (!thread || (thread.id === currentThreadId && messages.length > 0)) {
+      chatInfoThread = buildInMemoryThreadSnapshot();
+      chatInfoLoading = false;
+      return;
+    }
+    chatInfoLoading = true;
+    chatInfoThread = null;
+    try {
+      const loaded = await chatHistoryApi.loadThread(thread.id);
+      if (!destroyed) {
+        chatInfoThread = loaded;
+      }
+    } catch (err) {
+      if (!destroyed) {
+        chatInfoError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (!destroyed) {
+        chatInfoLoading = false;
+      }
+    }
+  }
+
+  function estimateTokensFromChars(chars: number): number {
+    return chars > 0 ? Math.max(1, Math.round(chars / 4)) : 0;
+  }
+
+  function formatDurationMs(ms: number): string {
+    if (!ms || ms <= 0) return "—";
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    const secs = ms / 1000;
+    if (secs < 60) return `${secs.toFixed(secs >= 10 ? 1 : 2)}s`;
+    const mins = Math.floor(secs / 60);
+    const rem = Math.round(secs % 60);
+    return `${mins}m ${rem}s`;
+  }
+
+  function formatExactDateTime(ms: number): string {
+    if (!ms || ms <= 0) return "Just now";
+    try {
+      return new Intl.DateTimeFormat("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      }).format(new Date(ms));
+    } catch {
+      return "—";
+    }
+  }
+
+  function formatRouteShort(ev: StoredChatMessage["evidence"]): string {
+    if (!ev) return "Local";
+    if (ev.trust_label === "trusted-circle-sharded" || ev.routed_via === "trusted-circle-sharded") {
+      return "Trusted Circle (Sharded)";
+    }
+    if (ev.trust_label === "remote-spot-checked") return "Verified Peer (Spot-checked)";
+    if (ev.trust_label === "remote-receipt-verified" || ev.routed_via === "peer") {
+      return ev.receipt_verified ? "Verified Peer (Ed25519)" : "Peer";
+    }
+    return "Local";
+  }
+
+  interface ChatInfoModelStat {
+    model: string;
+    turns: number;
+    promptTokens: number;
+    completionTokens: number;
+    evalDurationMs: number;
+    totalDurationMs: number;
+    routeLabel: string;
+    shardSummary: string | null;
+  }
+
+  interface ChatInfoTurnRow {
+    index: number;
+    model: string;
+    promptTokens: number | null;
+    completionTokens: number | null;
+    estimatedTokens: number;
+    evalDurationMs: number | null;
+    totalDurationMs: number | null;
+    tokPerSec: number | null;
+    images: number;
+    toolCalls: number;
+    routeLabel: string;
+    receiptVerified: boolean | null;
+    commitment: string | null;
+    userPreview: string;
+  }
+
+  const chatInfoStats = $derived.by(() => {
+    const thread = chatInfoThread;
+    if (!thread) return null;
+
+    const msgs = thread.messages ?? [];
+    let userMessages = 0;
+    let assistantMessages = 0;
+    let totalChars = 0;
+    let totalImages = 0;
+    let totalImageBytes = 0;
+    let totalToolCalls = 0;
+    let exactPromptTokens = 0;
+    let exactCompletionTokens = 0;
+    let measuredTurns = 0;
+    let totalEvalMs = 0;
+    let totalDurationMs = 0;
+    let verifiedReceipts = 0;
+    let latestCommitment: string | null = null;
+    let shardSummary: string | null = null;
+
+    const modelMap = new Map<string, ChatInfoModelStat>();
+    const turns: ChatInfoTurnRow[] = [];
+    let pendingUserImages = 0;
+    let pendingUserPreview = "";
+
+    for (const msg of msgs) {
+      const contentLen = (msg.content ?? "").length;
+      totalChars += contentLen;
+      const imgCount = msg.images?.length ?? 0;
+      totalImages += imgCount;
+      for (const img of msg.images ?? []) {
+        totalImageBytes += Math.round(img.length * 0.75);
+      }
+
+      if (msg.role === "user") {
+        userMessages += 1;
+        pendingUserImages = imgCount;
+        pendingUserPreview = (msg.content ?? "").trim().replace(/\s+/g, " ").slice(0, 72);
+      } else if (msg.role === "assistant") {
+        assistantMessages += 1;
+        const toolCount = msg.tool_calls?.length ?? 0;
+        totalToolCalls += toolCount;
+
+        const modelName = msg.model || thread.model || "unknown";
+        const pTok = typeof msg.prompt_tokens === "number" ? msg.prompt_tokens : null;
+        const cTok = typeof msg.completion_tokens === "number" ? msg.completion_tokens : null;
+        const eMs = typeof msg.eval_duration_ms === "number" ? msg.eval_duration_ms : null;
+        const tMs = typeof msg.total_duration_ms === "number" ? msg.total_duration_ms : null;
+
+        if (pTok !== null || cTok !== null) {
+          measuredTurns += 1;
+          exactPromptTokens += pTok ?? 0;
+          exactCompletionTokens += cTok ?? 0;
+        }
+        if (eMs !== null) totalEvalMs += eMs;
+        if (tMs !== null) totalDurationMs += tMs;
+        if (msg.evidence?.receipt_verified) verifiedReceipts += 1;
+        if (msg.commitment) latestCommitment = msg.commitment;
+        if (msg.shard_summary) shardSummary = msg.shard_summary;
+
+        const routeLabel = formatRouteShort(msg.evidence);
+        const existing = modelMap.get(modelName) ?? {
+          model: modelName,
+          turns: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          evalDurationMs: 0,
+          totalDurationMs: 0,
+          routeLabel,
+          shardSummary: msg.shard_summary ?? null,
+        };
+        existing.turns += 1;
+        existing.promptTokens += pTok ?? 0;
+        existing.completionTokens += cTok ?? 0;
+        existing.evalDurationMs += eMs ?? 0;
+        existing.totalDurationMs += tMs ?? 0;
+        existing.routeLabel = routeLabel;
+        if (msg.shard_summary) existing.shardSummary = msg.shard_summary;
+        modelMap.set(modelName, existing);
+
+        const tokPerSec =
+          cTok !== null && cTok > 0 && eMs !== null && eMs > 0
+            ? cTok / (eMs / 1000)
+            : null;
+
+        turns.push({
+          index: assistantMessages,
+          model: modelName,
+          promptTokens: pTok,
+          completionTokens: cTok,
+          estimatedTokens: estimateTokensFromChars(contentLen),
+          evalDurationMs: eMs,
+          totalDurationMs: tMs,
+          tokPerSec,
+          images: pendingUserImages,
+          toolCalls: toolCount,
+          routeLabel,
+          receiptVerified: msg.evidence?.receipt_verified ?? null,
+          commitment: msg.commitment ?? null,
+          userPreview: pendingUserPreview,
+        });
+        pendingUserImages = 0;
+        pendingUserPreview = "";
+      }
+    }
+
+    const approxPayloadBytes =
+      totalChars + totalImageBytes + msgs.length * 180;
+    const avgTokPerSec =
+      exactCompletionTokens > 0 && totalEvalMs > 0
+        ? exactCompletionTokens / (totalEvalMs / 1000)
+        : null;
+    const estimatedTotalTokens = estimateTokensFromChars(totalChars);
+
+    return {
+      thread,
+      totalMessages: msgs.length,
+      userMessages,
+      assistantMessages,
+      totalChars,
+      totalImages,
+      totalImageBytes,
+      totalToolCalls,
+      exactPromptTokens,
+      exactCompletionTokens,
+      exactTotalTokens: exactPromptTokens + exactCompletionTokens,
+      estimatedTotalTokens,
+      hasExactTokens: measuredTurns > 0,
+      measuredTurns,
+      totalEvalMs,
+      totalDurationMs,
+      avgTokPerSec,
+      verifiedReceipts,
+      latestCommitment,
+      shardSummary,
+      approxPayloadBytes,
+      models: Array.from(modelMap.values()),
+      turns,
+      persisted: historyConfig.enabled && !effectiveTorLocked && threads.some((t) => t.id === thread.id),
+    };
+  });
+
   const unfiledCount = $derived(threads.filter((t) => !t.folder).length);
+
+  const compactShardLabel = $derived.by(() => {
+    if (!activeShardBanner) return null;
+    const match = activeShardBanner.match(/^(\d+-GPU)/);
+    return match ? match[1] : "Sharded";
+  });
+
+  function formatShortModelName(model: string): string {
+    if (!model) return "No model";
+    let clean = model.trim();
+    // Drop publisher prefix if present (e.g. "org/model")
+    if (clean.includes("/")) {
+      clean = clean.slice(clean.lastIndexOf("/") + 1);
+    }
+    // Strip common GGUF quantization, MoE active-param, instruct, and snapshot suffixes
+    clean = clean
+      .replace(/\.gguf$/i, "")
+      .replace(/:latest$/i, "")
+      .replace(/[-:_](?:imatrix|qat|instruct|chat|it|gguf)\b/gi, "")
+      .replace(/[-:_](?:i?q[1-8](?:_[0-9a-z]+)*|fp16|bf16|f16|f32|int[48]|mxfp4)\b/gi, "")
+      .replace(/[-:_]a\d+(?:\.\d+)?b\b/gi, "")
+      .replace(/[-:_]\d{4}\b/g, "");
+    // Insert space between brand and version (e.g. "Qwen3.8" -> "Qwen 3.8")
+    clean = clean.replace(/([a-zA-Z])(\d+(?:\.\d+)?)/g, "$1 $2");
+    const tokens = clean
+      .split(/[-_:\s]+/)
+      .filter(Boolean)
+      .map((tok) => {
+        if (/^\d+(?:\.\d+)?[bm]$/i.test(tok)) return tok.toUpperCase();
+        if (/^v\d/i.test(tok)) return tok.toUpperCase();
+        if (/^[a-z]{1,2}\d/i.test(tok)) return tok.toUpperCase();
+        if (tok.toLowerCase() === "deepseek") return "DeepSeek";
+        if (tok.toLowerCase() === "qwen") return "Qwen";
+        if (tok.toLowerCase() === "gemma") return "Gemma";
+        if (tok.toLowerCase() === "llama") return "Llama";
+        if (tok.toLowerCase() === "nemotron") return "Nemotron";
+        return tok.charAt(0).toUpperCase() + tok.slice(1);
+      });
+    const result = tokens.join(" ").trim() || model;
+    return result.length > 24 ? `${result.slice(0, 22).trimEnd()}…` : result;
+  }
+
+  function resizeComposer() {
+    if (!textareaEl) return;
+    textareaEl.style.height = "auto";
+    const nextHeight = Math.min(textareaEl.scrollHeight, 200);
+    textareaEl.style.height = `${Math.max(nextHeight, 24)}px`;
+  }
+
+  function scrollToBottom() {
+    if (!messageList) return;
+    followReply = true;
+    showJumpToBottom = false;
+    messageList.scrollTo({ top: messageList.scrollHeight, behavior: "smooth" });
+  }
+
+  async function copyReplyWithFeedback(content: string, idx: number) {
+    await onCopy(content, "reply");
+    copiedMessageIndex = idx;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      if (!destroyed) copiedMessageIndex = null;
+    }, 1500);
+  }
+
+  function provenanceChipLabel(message: ChatMessage): string {
+    const verified = message.evidence?.receipt_verified;
+    const prefix =
+      verified === true ? "Verified" : verified === false ? "Unverified" : "Local";
+    if (message.shardSummary) {
+      const m = message.shardSummary.match(/^(\d+-GPU)/);
+      if (m) return `${prefix} · ${m[1]}`;
+      return `${prefix} · Sharded`;
+    }
+    if (message.evidence?.routed_via === "local") return `${prefix} · Local`;
+    return prefix;
+  }
 
   function folderThreadCount(folderName: string): number {
     return threads.filter((t) => t.folder === folderName).length;
@@ -478,7 +1183,7 @@
   }
 
   async function moveThreadToFolder(threadId: string, folder: string | null) {
-    movingThreadId = null;
+    openThreadMenu = null;
     try {
       await chatHistoryApi.moveThread(threadId, { folder });
       if (currentThreadId === threadId) currentThreadFolder = folder;
@@ -568,16 +1273,99 @@
     void refreshTelemetry();
     void refreshHistory();
     void refreshToolsHub();
+
+    const onGlobalKeydown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key === "\\") {
+        event.preventDefault();
+        historyOpen = !historyOpen;
+        if (historyOpen) void refreshHistory();
+      } else if (mod && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        if (!historyOpen) {
+          historyOpen = true;
+          void refreshHistory();
+        }
+        requestAnimationFrame(() => searchInputEl?.focus());
+      } else if (mod && event.key.toLowerCase() === "n" && !event.shiftKey) {
+        event.preventDefault();
+        startNewChat();
+        requestAnimationFrame(() => textareaEl?.focus());
+      } else if (openThreadMenu && !mod && !event.altKey) {
+        const key = event.key.toLowerCase();
+        const targetThread = openThreadMenu.thread;
+        if (key === "escape") {
+          event.preventDefault();
+          openThreadMenu = null;
+        } else if (key === "p") {
+          event.preventDefault();
+          openThreadMenu = null;
+          void togglePinThread(targetThread);
+        } else if (key === "r") {
+          event.preventDefault();
+          openThreadMenu = null;
+          renamingThreadId = targetThread.id;
+          renameDraft = targetThread.title;
+        } else if (key === "i") {
+          event.preventDefault();
+          void openThreadInfoModal(targetThread);
+        }
+      } else if (event.key === "Escape") {
+        if (chatInfoThread || chatInfoLoading || chatInfoError) {
+          chatInfoThread = null;
+          chatInfoLoading = false;
+          chatInfoError = null;
+        } else if (openThreadMenu) {
+          openThreadMenu = null;
+        } else if (showSidebarMenu) {
+          showSidebarMenu = false;
+        } else if (lightboxImage) {
+          lightboxImage = null;
+        } else if (composerExpanded && document.activeElement !== textareaEl) {
+          composerExpanded = false;
+        }
+      }
+    };
+    const onGlobalPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (showSidebarMenu && (!sidebarMenuEl || !target || !sidebarMenuEl.contains(target))) {
+        showSidebarMenu = false;
+      }
+      if (openThreadMenu && (!threadMenuEl || !target || !threadMenuEl.contains(target))) {
+        openThreadMenu = null;
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeydown);
+    window.addEventListener("pointerdown", onGlobalPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onGlobalKeydown);
+      window.removeEventListener("pointerdown", onGlobalPointerDown);
+    };
+  });
+
+  $effect(() => {
+    const version = historyVersion;
+    if (version > 0) {
+      void refreshHistory();
+    }
   });
 
   onDestroy(() => {
     destroyed = true;
     if (searchTimer) clearTimeout(searchTimer);
+    if (copiedTimer) clearTimeout(copiedTimer);
+    if (activationTimer) clearTimeout(activationTimer);
     if (pendingApproval) {
       pendingApproval.resolve("deny");
       pendingApproval = null;
     }
     activeRequest?.abort();
+  });
+
+  $effect(() => {
+    void draft;
+    void textareaEl;
+    requestAnimationFrame(() => resizeComposer());
   });
 
   $effect(() => {
@@ -596,6 +1384,7 @@
     ) {
       selectedModel = initialModel;
       lastAppliedInitialModel = initialModel;
+      scheduleModelActivation(initialModel, true);
     } else if (selectedModel && !models.includes(selectedModel)) {
       selectedModel = models[0] ?? "";
     } else if (!selectedModel && models.length > 0) {
@@ -614,13 +1403,17 @@
     if (!messageList || !followReply) return;
 
     const frame = requestAnimationFrame(() => {
-      if (followReply) messageList.scrollTop = messageList.scrollHeight;
+      if (followReply && messageList) messageList.scrollTop = messageList.scrollHeight;
     });
     return () => cancelAnimationFrame(frame);
   });
 
   function trackScroll() {
-    followReply = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight <= 48;
+    if (!messageList) return;
+    const distanceFromBottom =
+      messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight;
+    followReply = distanceFromBottom <= 48;
+    showJumpToBottom = messages.length > 0 && distanceFromBottom > 110;
   }
 
   function handleSearchInput(value: string) {
@@ -629,18 +1422,6 @@
     searchTimer = setTimeout(() => {
       void refreshHistory();
     }, 150);
-  }
-
-  async function toggleSaveHistory(nextEnabled: boolean) {
-    try {
-      historyConfig = await chatHistoryApi.setEnabled(nextEnabled);
-      if (nextEnabled && messages.some((m) => m.inHistory)) {
-        await persistCurrentThread();
-      }
-      await refreshHistory();
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-    }
   }
 
   async function persistCurrentThread() {
@@ -666,9 +1447,15 @@
         name: t.name,
         arguments: t.arguments,
         source: t.source,
-        status: t.status,
+        status: t.status === "pending" || t.status === "running" ? "done" : t.status,
         output: t.output ?? null,
       })),
+      model: m.model ?? null,
+      prompt_tokens: m.usage?.prompt_tokens ?? null,
+      completion_tokens: m.usage?.completion_tokens ?? null,
+      eval_duration_ms: m.usage?.eval_duration_ms ?? null,
+      total_duration_ms: m.usage?.total_duration_ms ?? null,
+      commitment: m.usage?.commitment ?? null,
     }));
 
     try {
@@ -720,16 +1507,38 @@
             }
           : null,
         shardSummary: m.shard_summary ?? null,
-        toolActivities: (m.tool_calls ?? []).map((t) => ({
-          id: t.id,
-          name: t.name,
-          arguments: t.arguments,
-          source: t.source ?? "Tool",
-          status: (t.status as ToolCallActivity["status"]) ?? "done",
-          output: t.output ?? undefined,
-        })),
+        toolActivities: (m.tool_calls ?? []).map((t) => {
+          const savedStatus = (t.status as ToolCallActivity["status"]) ?? "done";
+          const normalizedStatus: ToolCallActivity["status"] =
+            savedStatus === "pending" || savedStatus === "running" ? "done" : savedStatus;
+          return {
+            id: t.id,
+            name: t.name,
+            arguments: t.arguments,
+            source: t.source ?? "Tool",
+            status: normalizedStatus,
+            output: t.output ?? undefined,
+          };
+        }),
+        model: m.model ?? (m.role === "assistant" ? loaded.model || null : null),
+        usage:
+          m.prompt_tokens != null ||
+          m.completion_tokens != null ||
+          m.eval_duration_ms != null ||
+          m.total_duration_ms != null ||
+          m.commitment != null
+            ? {
+                prompt_tokens: m.prompt_tokens ?? null,
+                completion_tokens: m.completion_tokens ?? null,
+                eval_duration_ms: m.eval_duration_ms ?? null,
+                total_duration_ms: m.total_duration_ms ?? null,
+                commitment: m.commitment ?? null,
+              }
+            : null,
       }));
       error = null;
+      expandedEvidenceIndex = null;
+      showJumpToBottom = false;
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     }
@@ -760,18 +1569,6 @@
     }
   }
 
-  async function wipeAllHistory() {
-    try {
-      await chatHistoryApi.clearAll();
-      threads = [];
-      folders = [];
-      selectedFolder = "__all__";
-      await refreshHistory();
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-    }
-  }
-
   function startNewChat() {
     if (busy) return;
     messages = [];
@@ -784,6 +1581,8 @@
     currentThreadPinned = false;
     currentThreadCreatedAt = 0;
     sessionApprovedTools = new Set();
+    expandedEvidenceIndex = null;
+    showJumpToBottom = false;
   }
 
   function stop() {
@@ -800,13 +1599,15 @@
     call: ChatToolCall,
     displayName: string,
     source: string,
-  ): Promise<"once" | "session" | "deny"> {
+  ): Promise<ToolApprovalDecision> {
+    confirmingAlways = false;
     return new Promise((resolve) => {
       pendingApproval = {
         call,
         displayName,
         source,
         resolve: (decision) => {
+          confirmingAlways = false;
           pendingApproval = null;
           resolve(decision);
         },
@@ -837,19 +1638,62 @@
       }
     }
 
-    const systemPrompt =
-      activeSkills.length > 0
-        ? activeSkills
-            .map((s) => `[Skill: ${s.name}]\n${s.instructions.trim()}`)
-            .join("\n\n")
-        : null;
+    const now = new Date();
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+    const formattedDate = new Intl.DateTimeFormat("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(now);
+    const currentYear = now.getFullYear();
 
     const activeTools = (hub?.active_tool_definitions ?? []).map((t) => t.definition);
+    const hasWebSearch = (hub?.active_tool_definitions ?? []).some(
+      (t) => t.name === "web_search" || t.name === "web_fetch",
+    );
+
+    const temporalGrounding = [
+      `Current local date and time: ${formattedDate} (${tz}).`,
+      `Treat ${currentYear} and today's date above as the present—never assume your training cutoff is today.`,
+      hasWebSearch
+        ? `When asked about current events, news, market prices, recent releases, or anything time-sensitive, use your web search tools anchored to ${currentYear} / today's date rather than guessing from older training data.`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const uiRenderingHint =
+      "LUCID natively renders interactive charts from fenced ```chart blocks containing strict Chart.js JSON (type: line|bar|pie|doughnut|radar|polarArea|scatter|bubble, data: { labels, datasets }, options: { plugins: { title: { display: true, text } } }; pure JSON only, no JS functions), Mermaid diagrams from ```mermaid blocks, KaTeX math, and sandboxed HTML/SVG previews. When the user asks for a chart, graph, plot, or visual data comparison, output a valid ```chart JSON block directly instead of saying you cannot generate charts.";
+
+    const customSystemPrompt = (hub?.state.system_prompt ?? "").trim();
+    const skillBlocks = activeSkills.map(
+      (s) => `[Skill: ${s.name}]\n${s.instructions.trim()}`,
+    );
+    const systemPrompt = [
+      temporalGrounding,
+      uiRenderingHint,
+      customSystemPrompt ? `[User System Instructions]\n${customSystemPrompt}` : "",
+      ...skillBlocks,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
     return { userContent, systemPrompt, activeTools };
   }
 
   async function send() {
-    const attached = pendingImages.map((img) => img.dataUrl);
+    let attached: string[];
+    try {
+      attached = await Promise.all(
+        pendingImages.map((img) => normalizeWireImageDataUrl(img.dataUrl)),
+      );
+    } catch (convErr) {
+      error = convErr instanceof Error ? convErr.message : String(convErr);
+      return;
+    }
     const rawContent = draft.trim() || (attached.length > 0 ? "Analyze this image." : "");
     if (!rawContent || !selectedModel || busy) return;
     if (attached.length > 0 && !selectedSupportsVision) {
@@ -870,13 +1714,24 @@
     if (systemPrompt) {
       wireMessages.push({ role: "system", content: systemPrompt });
     }
-    for (const msg of messages) {
-      if (!msg.inHistory) continue;
-      wireMessages.push({
-        role: msg.role,
-        content: msg.content,
-        images: msg.images && msg.images.length > 0 ? msg.images : undefined,
-      });
+    try {
+      for (const msg of messages) {
+        if (!msg.inHistory) continue;
+        const normalizedHistoryImages =
+          msg.images && msg.images.length > 0
+            ? await Promise.all(msg.images.map((src) => normalizeWireImageDataUrl(src)))
+            : undefined;
+        wireMessages.push({
+          role: msg.role,
+          content: msg.content,
+          images: normalizedHistoryImages,
+        });
+      }
+    } catch (convErr) {
+      busy = false;
+      activeRequest = undefined;
+      error = convErr instanceof Error ? convErr.message : String(convErr);
+      return;
     }
     wireMessages.push({
       role: "user",
@@ -932,6 +1787,17 @@
         if (destroyed) return;
 
         assistant.evidence = reply.evidence;
+        assistant.model = selectedModel || assistant.model || null;
+        if (reply.usage) {
+          const prev = assistant.usage;
+          assistant.usage = {
+            prompt_tokens: sumOptional(prev?.prompt_tokens, reply.usage.prompt_tokens),
+            completion_tokens: sumOptional(prev?.completion_tokens, reply.usage.completion_tokens),
+            eval_duration_ms: sumOptional(prev?.eval_duration_ms, reply.usage.eval_duration_ms),
+            total_duration_ms: sumOptional(prev?.total_duration_ms, reply.usage.total_duration_ms),
+            commitment: reply.usage.commitment ?? prev?.commitment ?? null,
+          };
+        }
         if (reply.cancelled) {
           cancelled = true;
           break;
@@ -968,22 +1834,45 @@
           const displayName = spec?.display_name ?? call.function.name;
           const source = spec?.source ?? "Tool";
 
-          const activity: ToolCallActivity = {
-            id: call.id,
-            name: displayName,
-            arguments: call.function.arguments,
-            source,
-            status: "pending",
+          const activityIdx = (assistant.toolActivities ?? []).length;
+          const updateActivity = (patch: Partial<ToolCallActivity>) => {
+            assistant.toolActivities = (assistant.toolActivities ?? []).map((item, i) =>
+              i === activityIdx ? { ...item, ...patch } : item,
+            );
           };
-          assistant.toolActivities = [...(assistant.toolActivities ?? []), activity];
 
+          assistant.toolActivities = [
+            ...(assistant.toolActivities ?? []),
+            {
+              id: call.id || `${round}-${activityIdx}`,
+              name: displayName,
+              arguments: call.function.arguments,
+              source,
+              status: "pending",
+            },
+          ];
+
+          const alwaysAllowedTools = toolsHub?.state.always_allowed_tools ?? [];
           const autoApproved =
-            Boolean(spec?.safe_auto_approve) || sessionApprovedTools.has(call.function.name);
+            Boolean(spec?.safe_auto_approve) ||
+            alwaysAllowedTools.includes(call.function.name) ||
+            sessionApprovedTools.has(call.function.name);
 
           let allowed = autoApproved;
           if (!autoApproved) {
             const decision = await requestToolApproval(call, displayName, source);
-            if (decision === "session") {
+            if (decision === "always") {
+              sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
+              allowed = true;
+              try {
+                const next = await toolsHubApi.updateToolApprovals({
+                  add_always_allowed_tool: call.function.name,
+                });
+                if (!destroyed) toolsHub = next;
+              } catch {
+                // Keep session approval if persisting preferences fails.
+              }
+            } else if (decision === "session") {
               sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
               allowed = true;
             } else if (decision === "once") {
@@ -995,29 +1884,38 @@
 
           if (destroyed || request.signal.aborted) {
             cancelled = true;
+            updateActivity({ status: "denied", output: "Cancelled." });
             break;
           }
 
           let toolResultText = "";
           if (!allowed) {
-            activity.status = "denied";
-            activity.output = "Denied by user.";
+            updateActivity({ status: "denied", output: "Denied by user." });
             toolResultText = "User denied permission to run this tool.";
           } else {
-            activity.status = "running";
-            assistant.toolActivities = [...(assistant.toolActivities ?? [])];
-            const execResult = await toolsHubApi.executeTool(
-              call.function.name,
-              call.function.arguments ?? {},
-            );
-            activity.status = execResult.ok ? "done" : "error";
-            activity.source = execResult.source;
-            activity.output = execResult.output;
-            toolResultText = execResult.ok
-              ? execResult.output
-              : `Tool error: ${execResult.output}`;
+            updateActivity({ status: "running" });
+            try {
+              const execResult = await toolsHubApi.executeTool(
+                call.function.name,
+                call.function.arguments ?? {},
+              );
+              updateActivity({
+                status: execResult.ok ? "done" : "error",
+                source: execResult.source,
+                output: execResult.output,
+              });
+              toolResultText = execResult.ok
+                ? execResult.output
+                : `Tool error: ${execResult.output}`;
+            } catch (toolErr) {
+              const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+              updateActivity({
+                status: "error",
+                output: errMsg,
+              });
+              toolResultText = `Tool error: ${errMsg}`;
+            }
           }
-          assistant.toolActivities = [...(assistant.toolActivities ?? [])];
 
           wireMessages.push({
             role: "tool",
@@ -1053,6 +1951,27 @@
     }
   }
 
+  async function regenerateLastReply() {
+    if (busy || messages.length < 2) return;
+    const last = messages.at(-1);
+    const prevUser = messages.at(-2);
+    if (!last || last.role !== "assistant" || !prevUser || prevUser.role !== "user") return;
+    const promptText = prevUser.content;
+    const promptImages = prevUser.images ?? [];
+    messages = messages.slice(0, -2);
+    expandedEvidenceIndex = null;
+    draft = promptText;
+    pendingImages = promptImages.map((dataUrl, i) => ({
+      id: newUuid(),
+      name: `image-${i + 1}.jpg`,
+      dataUrl,
+      width: 0,
+      height: 0,
+      kb: Math.max(1, Math.round((dataUrl.length * 0.75) / 1024)),
+    }));
+    await send();
+  }
+
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -1079,24 +1998,397 @@
   }
 </script>
 
+{#snippet composerCard()}
+  <div class="composer-card" class:expanded={composerExpanded}>
+    {#if pendingImages.length > 0 && !selectedSupportsVision}
+      <div class="vision-switch-banner" role="status">
+        <span>
+          {#if firstVisionModel}
+            <strong>{selectedModel || "Current model"}</strong> is text-only. Switch to a Vision model to analyze images.
+          {:else}
+            <strong>{selectedModel || "Current model"}</strong> is text-only, and no Vision model is available.
+          {/if}
+        </span>
+        {#if firstVisionModel}
+          <button
+            type="button"
+            class="primary small"
+            onclick={() => {
+              selectAndActivateModel(firstVisionModel);
+            }}
+            disabled={busy}
+          >
+            Switch to {firstVisionModel}
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if pendingImages.length > 0}
+      <div class="pending-images" aria-label="Images ready to send">
+        {#each pendingImages as img (img.id)}
+          <div class="pending-thumb">
+            <button
+              type="button"
+              class="pending-thumb-preview"
+              onclick={() => (lightboxImage = img.dataUrl)}
+              title={`${img.name}${img.width ? ` (${img.width}×${img.height}, ~${img.kb} KB)` : ""}`}
+            >
+              <img src={img.dataUrl} alt={img.name} />
+            </button>
+            <div class="pending-thumb-meta">
+              <span class="truncate">{img.name}</span>
+              <span class="pending-thumb-size">
+                {img.width ? `${img.width}×${img.height} · ` : ""}~{img.kb} KB
+              </span>
+            </div>
+            <button
+              type="button"
+              class="pending-remove"
+              onclick={() => removePendingImage(img.id)}
+              aria-label={`Remove ${img.name}`}
+              disabled={busy}
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="composer-main-row">
+      <input
+        bind:this={imageInputEl}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        class="hidden-file-input"
+        onchange={handleFileInputChange}
+      />
+
+      <button
+        type="button"
+        class="tray-toggle-btn"
+        class:open={composerExpanded}
+        onclick={() => (composerExpanded = !composerExpanded)}
+        aria-expanded={composerExpanded}
+        aria-label={composerExpanded ? "Collapse composer controls" : "Expand composer controls"}
+        title={composerExpanded ? "Hide model, tools & attachment controls" : "Show model, tools & attachment controls"}
+      >
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 12.5l4-4 4 4" />
+        </svg>
+        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt)}
+          <span class="tray-active-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+
+      <textarea
+        bind:this={textareaEl}
+        aria-label="Message"
+        rows="1"
+        placeholder={selectedModel
+          ? selectedSupportsVision
+            ? `Message ${formatShortModelName(selectedModel)} or drop a screenshot…`
+            : `Message ${formatShortModelName(selectedModel)}…`
+          : "Select a model to start chatting…"}
+        bind:value={draft}
+        oninput={resizeComposer}
+        onkeydown={handleKeydown}
+        onpaste={handlePaste}
+        disabled={busy || !selectedModel}
+      ></textarea>
+
+      <div class="composer-right">
+        {#if busy}
+          <button
+            type="button"
+            class="send-circle-btn stop-mode"
+            onclick={stop}
+            disabled={stopping}
+            aria-label={stopping ? "Stopping reply" : "Stop generating"}
+            title={stopping ? "Stopping…" : "Stop generating"}
+          >
+            <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <rect x="5.5" y="5.5" width="9" height="9" rx="2" />
+            </svg>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="send-circle-btn"
+            class:ready={(draft.trim().length > 0 || pendingImages.length > 0) &&
+              Boolean(selectedModel) &&
+              (pendingImages.length === 0 || selectedSupportsVision)}
+            onclick={send}
+            disabled={(!draft.trim() && pendingImages.length === 0) ||
+              !selectedModel ||
+              (pendingImages.length > 0 && !selectedSupportsVision)}
+            aria-label="Send message"
+            title="Send message (Enter)"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 15.5V4.5M5.5 9l4.5-4.5L14.5 9" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if composerExpanded}
+      <div class="composer-tray" aria-label="Composer controls">
+        <div class="tray-left">
+          <button
+            type="button"
+            class="tray-icon-btn"
+            onclick={() => imageInputEl?.click()}
+            disabled={busy || !selectedModel || pendingImages.length >= MAX_PENDING_IMAGES}
+            title={selectedSupportsVision
+              ? "Attach image (PNG, JPEG, WebP, GIF · or drag-and-drop / Cmd+V)"
+              : "Attach image (requires a Vision model)"}
+            aria-label="Attach image"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="tray-icon-btn"
+            class:active={activeToolCount > 0 || enabledSkills.length > 0}
+            onclick={() => openToolsModal("builtins")}
+            title={`Tools & Skills${activeToolCount + enabledSkills.length > 0 ? ` (${activeToolCount + enabledSkills.length} active)` : ""}`}
+            aria-label="Tools and Skills"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z" />
+            </svg>
+            {#if activeToolCount + enabledSkills.length > 0}
+              <span class="tray-badge">{activeToolCount + enabledSkills.length}</span>
+            {/if}
+          </button>
+
+          <button
+            type="button"
+            class="tray-icon-btn"
+            class:active={hasCustomSystemPrompt}
+            onclick={() => openToolsModal("prompt")}
+            title={hasCustomSystemPrompt
+              ? "System Prompt (custom instructions active)"
+              : "System Prompt (configure custom instructions)"}
+            aria-label="System Prompt"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6h16M4 12h11M4 18h7" />
+            </svg>
+            {#if hasCustomSystemPrompt}
+              <span class="tray-dot-indicator" aria-hidden="true"></span>
+            {/if}
+          </button>
+
+          {#if !consumerMode}
+            <button
+              type="button"
+              class="tray-icon-btn"
+              class:active={localOnly}
+              onclick={() => (localOnly = !localOnly)}
+              disabled={busy}
+              aria-pressed={localOnly}
+              title={localOnly
+                ? "Local Only: ON — inference pinned strictly to this device"
+                : "Local Only: OFF — click to pin inference to this device"}
+              aria-label="Toggle Local Only"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="12" rx="2" />
+                <path d="M2 20h20" />
+              </svg>
+            </button>
+          {/if}
+        </div>
+
+        <div class="tray-right">
+          <label
+            class="inline-model-picker"
+            class:loading={Boolean(activatingModel && activatingModel === selectedModel)}
+            title={activatingModel && activatingModel === selectedModel
+              ? `Loading ${selectedModel} on cluster…`
+              : selectedModel
+                ? `Model: ${selectedModel}${selectedSupportsVision ? " (Vision)" : ""}`
+                : "Select model"}
+          >
+            {#if activatingModel && activatingModel === selectedModel}
+              <span class="model-loading-dot" aria-hidden="true"></span>
+            {:else if selectedSupportsVision}
+              <span class="model-vision-dot" aria-hidden="true"></span>
+            {/if}
+            <span class="inline-model-label truncate">{formatShortModelName(selectedModel)}</span>
+            <svg class="model-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m4.5 6.5 3.5 3.5 3.5-3.5" />
+            </svg>
+            <select
+              bind:value={selectedModel}
+              onchange={() => scheduleModelActivation(selectedModel)}
+              disabled={busy || models.length === 0}
+              aria-label="Model"
+            >
+              {#if models.length === 0}
+                <option value="">No models available</option>
+              {:else}
+                {#each models as model}
+                  <option value={model}>{model}{visionSet.has(model) ? " · Vision" : ""}</option>
+                {/each}
+              {/if}
+            </select>
+          </label>
+
+          {#each enabledSkills.slice(0, 2) as skill (skill.id)}
+            <button
+              type="button"
+              class="tray-status-chip skill"
+              onclick={() => openToolsModal("skills")}
+              title={`Active skill: ${skill.name}`}
+            >
+              /{skill.trigger}
+            </button>
+          {/each}
+
+          {#if selectedSupportsVision}
+            <span
+              class="tray-status-icon vision"
+              title="Vision active · drag-drop, paste, or attach PNG, JPEG, WebP, or GIF"
+              aria-label="Vision active"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+            </span>
+          {:else if firstVisionModel}
+            <button
+              type="button"
+              class="tray-status-icon muted"
+              onclick={() => selectAndActivateModel(firstVisionModel)}
+              disabled={busy}
+              title={`Vision off · click to switch to ${firstVisionModel}`}
+              aria-label={`Switch to ${firstVisionModel} for Vision`}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+            </button>
+          {/if}
+
+          {#if activeShardBanner && compactShardLabel}
+            <span class="tray-status-icon sharded" title={activeShardBanner} aria-label={activeShardBanner}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
+              </svg>
+            </span>
+          {/if}
+        </div>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 <section class="chat-shell" class:bare={bare}>
   {#if historyOpen}
     <aside class="history-sidebar" aria-label="Chats and folders">
       <div class="history-top">
         <div class="history-title-row">
           <strong class="sidebar-heading">Chats</strong>
-          <div class="history-top-actions">
+          <div class="sidebar-menu-wrap" bind:this={sidebarMenuEl}>
             <button
-              class="primary small new-chat-btn"
-              onclick={startNewChat}
-              disabled={busy}
-              title="Start a new conversation"
+              type="button"
+              class="sidebar-menu-btn"
+              class:open={showSidebarMenu}
+              onclick={() => (showSidebarMenu = !showSidebarMenu)}
+              aria-haspopup="menu"
+              aria-expanded={showSidebarMenu}
+              aria-label="Chat sidebar menu"
+              title="Sidebar menu"
             >
-              <svg class="btn-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-                <path d="M10 4v12M4 10h12" />
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" />
               </svg>
-              New Chat
             </button>
+            {#if showSidebarMenu}
+              <div class="sidebar-menu-popover" role="menu" aria-label="Chat actions">
+                <button
+                  type="button"
+                  class="sidebar-menu-item"
+                  role="menuitem"
+                  disabled={busy}
+                  onclick={() => {
+                    showSidebarMenu = false;
+                    startNewChat();
+                    requestAnimationFrame(() => textareaEl?.focus());
+                  }}
+                >
+                  <span>New Chat</span>
+                  <span class="sidebar-menu-kbd">⌘N</span>
+                </button>
+                {#if !effectiveTorLocked}
+                  <button
+                    type="button"
+                    class="sidebar-menu-item"
+                    role="menuitem"
+                    onclick={() => {
+                      showSidebarMenu = false;
+                      creatingFolder = true;
+                      newFolderDraft = "";
+                    }}
+                  >
+                    <span>New Folder</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="sidebar-menu-item"
+                    role="menuitem"
+                    onclick={() => {
+                      showSidebarMenu = false;
+                      requestAnimationFrame(() => searchInputEl?.focus());
+                    }}
+                  >
+                    <span>Search Chats</span>
+                    <span class="sidebar-menu-kbd">⌘K</span>
+                  </button>
+                {/if}
+                {#if messages.length > 0}
+                  <button
+                    type="button"
+                    class="sidebar-menu-item"
+                    role="menuitem"
+                    onclick={() => {
+                      showSidebarMenu = false;
+                      void openThreadInfoModal();
+                    }}
+                  >
+                    <span>Current Chat Info…</span>
+                  </button>
+                {/if}
+                <div class="sidebar-menu-sep" role="separator"></div>
+                <button
+                  type="button"
+                  class="sidebar-menu-item"
+                  role="menuitem"
+                  onclick={() => {
+                    showSidebarMenu = false;
+                    historyOpen = false;
+                  }}
+                >
+                  <span>Hide Sidebar</span>
+                  <span class="sidebar-menu-kbd">⌘\</span>
+                </button>
+              </div>
+            {/if}
           </div>
         </div>
 
@@ -1105,13 +2397,20 @@
             Tor / TailsOS mode: chats stay strictly in RAM and are never written to disk.
           </div>
         {:else}
-          <input
-            type="search"
-            class="history-search"
-            placeholder="Search chats & folders…"
-            value={searchQuery}
-            oninput={(e) => handleSearchInput(e.currentTarget.value)}
-          />
+          <div class="search-wrap">
+            <svg class="search-ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+              <circle cx="8.75" cy="8.75" r="5.25" />
+              <path d="m16.5 16.5-3.6-3.6" />
+            </svg>
+            <input
+              bind:this={searchInputEl}
+              type="search"
+              class="history-search"
+              placeholder="Search chats…"
+              value={searchQuery}
+              oninput={(e) => handleSearchInput(e.currentTarget.value)}
+            />
+          </div>
         {/if}
       </div>
 
@@ -1128,7 +2427,7 @@
               }}
               title="Create a chat folder"
             >
-              + Folder
+              + New
             </button>
           </div>
 
@@ -1233,20 +2532,26 @@
                       type="button"
                       class="icon-btn"
                       title="Rename folder"
+                      aria-label={`Rename folder ${folder}`}
                       onclick={() => {
                         renamingFolder = folder;
                         renameFolderDraft = folder;
                       }}
                     >
-                      Edit
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.7-7.5Z" />
+                      </svg>
                     </button>
                     <button
                       type="button"
                       class="icon-btn danger"
                       title="Delete folder (keeps chats)"
+                      aria-label={`Delete folder ${folder}`}
                       onclick={() => void removeFolder(folder)}
                     >
-                      ×
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+                      </svg>
                     </button>
                   </div>
                 {/if}
@@ -1256,109 +2561,100 @@
         </div>
       {/if}
 
-      <div class="history-list">
-        {#each filteredThreads as thread (thread.id)}
-          <div
-            class="thread-item"
-            class:active={thread.id === currentThreadId}
-            class:dragging-thread={draggedThreadId === thread.id}
-            draggable={!effectiveTorLocked && renamingThreadId !== thread.id}
-            ondragstart={(e) => handleThreadDragStart(e, thread.id)}
-            ondragend={handleThreadDragEnd}
-            role="listitem"
+      <div class="history-list" role="list">
+        {#each groupedThreads as group (group.id)}
+          {@const isCollapsed = Boolean(collapsedGroups[group.id])}
+          <button
+            type="button"
+            class="thread-group-toggle"
+            class:collapsed={isCollapsed}
+            aria-expanded={!isCollapsed}
+            onclick={() => toggleGroupCollapsed(group.id)}
           >
-            {#if renamingThreadId === thread.id}
-              <input
-                class="rename-input"
-                bind:value={renameDraft}
-                onkeydown={(e) => {
-                  if (e.key === "Enter") void commitRename(thread.id);
-                  if (e.key === "Escape") renamingThreadId = null;
-                }}
-                onblur={() => void commitRename(thread.id)}
-              />
-            {:else}
-              <button class="thread-main" onclick={() => openThread(thread.id)} disabled={busy}>
-                <span class="thread-title-line">
-                  {#if thread.pinned}
-                    <span class="pin-dot" title="Pinned"></span>
-                  {/if}
-                  <span class="thread-title truncate">{thread.title}</span>
-                </span>
-                <span class="thread-meta">
-                  <span>{formatRelativeTime(thread.updated_at_ms)}</span>
-                  {#if thread.folder && selectedFolder === "__all__"}
-                    <span>·</span>
-                    <span class="thread-folder-tag truncate">{thread.folder}</span>
-                  {:else}
-                    <span>·</span>
-                    <span>{thread.message_count} msgs</span>
-                  {/if}
-                </span>
-                {#if thread.match_snippet}
-                  <span class="thread-snippet">{thread.match_snippet}</span>
-                {:else if thread.preview}
-                  <span class="thread-preview truncate">{thread.preview}</span>
-                {/if}
-              </button>
-              <div class="thread-actions">
-                <button
-                  type="button"
-                  class="icon-btn"
-                  class:pinned={thread.pinned}
-                  title={thread.pinned ? "Unpin chat" : "Pin chat"}
-                  onclick={() => void togglePinThread(thread)}
-                >
-                  {thread.pinned ? "Unpin" : "Pin"}
-                </button>
-                {#if folders.length > 0}
+            <span>{group.label}</span>
+            <svg class="group-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+            </svg>
+          </button>
+          {#if !isCollapsed}
+            {#each group.items as thread (thread.id)}
+              {@const isMenuOpen = openThreadMenu?.thread.id === thread.id}
+              {@const isStreamingThread = busy && thread.id === currentThreadId}
+              <div
+                class="thread-item"
+                class:active={thread.id === currentThreadId}
+                class:menu-open={isMenuOpen}
+                class:dragging-thread={draggedThreadId === thread.id}
+                draggable={!effectiveTorLocked && renamingThreadId !== thread.id}
+                ondragstart={(e) => handleThreadDragStart(e, thread.id)}
+                ondragend={handleThreadDragEnd}
+                role="listitem"
+              >
+                {#if renamingThreadId === thread.id}
+                  <input
+                    class="rename-input"
+                    bind:value={renameDraft}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") void commitRename(thread.id);
+                      if (e.key === "Escape") renamingThreadId = null;
+                    }}
+                    onblur={() => void commitRename(thread.id)}
+                  />
+                {:else}
                   <button
                     type="button"
-                    class="icon-btn"
-                    title="Move to folder"
-                    onclick={() =>
-                      (movingThreadId = movingThreadId === thread.id ? null : thread.id)}
+                    class="thread-main"
+                    onclick={() => openThread(thread.id)}
+                    disabled={busy}
+                    title={thread.title}
                   >
-                    Move
+                    <span class="thread-title truncate">{thread.title}</span>
+                    {#if thread.match_snippet}
+                      <span class="thread-snippet">{thread.match_snippet}</span>
+                    {/if}
                   </button>
+                  <div class="thread-trailing">
+                    {#if isStreamingThread}
+                      <span class="thread-live-dot" title="Generating reply"></span>
+                    {/if}
+                    <div class="thread-actions">
+                      <button
+                        type="button"
+                        class="thread-act-btn"
+                        class:pinned={thread.pinned}
+                        title={thread.pinned ? "Unpin" : "Pin"}
+                        aria-label={thread.pinned ? "Unpin chat" : "Pin chat"}
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          void togglePinThread(thread);
+                        }}
+                      >
+                        <svg viewBox="0 0 16 16" fill={thread.pinned ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M9.8 2.2 13.8 6.2 12 8l-1.3-.3-2.5 2.5.4 2.1-1.3 1.3-2.4-2.4-2.7 2.7M4.9 11.1 2.5 8.7l1.3-1.3 2.1.4 2.5-2.5L8 4l1.8-1.8Z" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="thread-act-btn"
+                        class:active={isMenuOpen}
+                        title="More options"
+                        aria-label={`More options for ${thread.title}`}
+                        aria-haspopup="menu"
+                        aria-expanded={isMenuOpen}
+                        onclick={(e) => openThreadContextMenu(e, thread)}
+                      >
+                        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <circle cx="3.2" cy="8" r="1.15" />
+                          <circle cx="8" cy="8" r="1.15" />
+                          <circle cx="12.8" cy="8" r="1.15" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
                 {/if}
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Rename chat"
-                  onclick={() => {
-                    renamingThreadId = thread.id;
-                    renameDraft = thread.title;
-                  }}
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn danger"
-                  title="Delete chat"
-                  onclick={() => removeThread(thread.id)}
-                >
-                  ×
-                </button>
               </div>
-              {#if movingThreadId === thread.id}
-                <div class="move-picker">
-                  <select
-                    aria-label="Select folder"
-                    value={thread.folder ?? ""}
-                    onchange={(e) =>
-                      void moveThreadToFolder(thread.id, e.currentTarget.value || null)}
-                  >
-                    <option value="">Unfiled</option>
-                    {#each folders as f (f)}
-                      <option value={f}>{f}</option>
-                    {/each}
-                  </select>
-                </div>
-              {/if}
-            {/if}
-          </div>
+            {/each}
+          {/if}
         {:else}
           <div class="history-empty">
             {#if effectiveTorLocked}
@@ -1366,33 +2662,21 @@
             {:else if searchQuery.trim()}
               No saved chats match "{searchQuery.trim()}".
             {:else if selectedFolder !== "__all__" && selectedFolder !== "__unfiled__"}
-              No chats in <strong>{selectedFolder}</strong> yet. Drag any chat here or start a new one.
+              No chats in <strong>{selectedFolder}</strong> yet.
             {:else if historyConfig.enabled}
-              Your saved conversations will appear here automatically.
+              Saved conversations appear here automatically.
             {:else}
-              Turn on <strong>Save chats locally</strong> below to keep searchable history &amp; folders on this device.
+              Enable <strong>Save chats locally</strong> in
+              {#if onOpenSettings}
+                <button type="button" class="inline-link-btn" onclick={onOpenSettings}>Settings</button>
+              {:else}
+                <strong>Settings</strong>
+              {/if}
+              to keep searchable history &amp; folders.
             {/if}
           </div>
         {/each}
       </div>
-
-      {#if !effectiveTorLocked}
-        <div class="history-footer">
-          <label class="save-toggle">
-            <input
-              type="checkbox"
-              checked={historyConfig.enabled}
-              onchange={(e) => toggleSaveHistory(e.currentTarget.checked)}
-            />
-            <span>Save chats locally</span>
-          </label>
-          {#if threads.length > 0}
-            <button class="ghost small danger-text" onclick={wipeAllHistory} disabled={busy}>
-              Clear All
-            </button>
-          {/if}
-        </div>
-      {/if}
     </aside>
   {/if}
 
@@ -1421,7 +2705,7 @@
             {#if selectedSupportsVision}
               PNG, JPEG, WebP, or GIF · auto-sized for {selectedModel}
             {:else if firstVisionModel}
-              PNG, JPEG, WebP, or GIF · you can switch to {firstVisionModel} with one click
+              PNG, JPEG, WebP, or GIF · switch to {firstVisionModel} with one click
             {:else}
               PNG, JPEG, WebP, or GIF · requires a Vision model with an mmproj projector
             {/if}
@@ -1430,414 +2714,960 @@
       </div>
     {/if}
 
-    <div class="chat-controls">
-      <button
-        type="button"
-        class="ghost small sidebar-toggle-btn"
-        class:active-pill={historyOpen}
-        onclick={() => {
-          historyOpen = !historyOpen;
-          if (historyOpen) void refreshHistory();
-        }}
-        title={historyOpen ? "Hide chats sidebar" : "Show chats & folders sidebar"}
-        aria-label={historyOpen ? "Hide sidebar" : "Show sidebar"}
-      >
-        <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="16" rx="2" />
-          <path d="M9 4v16" />
-        </svg>
-      </button>
+    <header class="chat-topbar" class:has-messages={messages.length > 0}>
+      <div class="topbar-left">
+        <div class="topbar-cluster">
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            class:active={historyOpen}
+            onclick={() => {
+              historyOpen = !historyOpen;
+              if (historyOpen) void refreshHistory();
+            }}
+            title={historyOpen ? "Hide sidebar (Cmd+\\)" : "Show sidebar (Cmd+\\)"}
+            aria-label={historyOpen ? "Hide sidebar" : "Show sidebar"}
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="15" height="13" rx="2" />
+              <path d="M7.5 3.5v13" />
+            </svg>
+          </button>
 
-      <label class="model-picker">
-        <select bind:value={selectedModel} disabled={busy || models.length === 0} aria-label="Model">
-          {#if models.length === 0}
-            <option value="">No models available</option>
-          {:else}
-            {#each models as model}
-              <option value={model}>{model}{visionSet.has(model) ? " · Vision" : ""}</option>
-            {/each}
-          {/if}
-        </select>
-      </label>
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            onclick={() => {
+              startNewChat();
+              requestAnimationFrame(() => textareaEl?.focus());
+            }}
+            disabled={busy || (messages.length === 0 && !draft)}
+            title="New chat (Cmd+N)"
+            aria-label="New chat"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12.5 3.5h-7a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7" />
+              <path d="M15.3 2.7a1.5 1.5 0 0 1 2.1 2.1L10.5 11.7 7.5 12.5l.8-3 7-6.8Z" />
+            </svg>
+          </button>
+        </div>
 
-      {#if selectedSupportsVision}
-        <span class="badge vision" title="Multimodal Vision enabled: drop, paste, or pick PNG, JPEG, WebP, or GIF images">
-          <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="18" height="18" rx="3" />
-            <circle cx="8.5" cy="8.5" r="1.5" />
-            <path d="m21 15-5-5L5 21" />
-          </svg>
-          Vision
+        <span class="topbar-thread-title truncate">
+          {currentThreadTitle || "New Chat"}
         </span>
-      {/if}
 
-      <button
-        class="ghost small"
-        class:active-pill={activeToolCount > 0 || enabledSkills.length > 0}
-        onclick={() => {
-          void refreshToolsHub();
-          showToolsModal = true;
-        }}
-        title="Manage built-in tools, skills, and MCP servers"
-      >
-        Tools &amp; Skills{#if activeToolCount > 0} ({activeToolCount}){/if}
-      </button>
-
-      {#if !consumerMode}
-        <label class="toggle">
-          <input type="checkbox" bind:checked={localOnly} disabled={busy} />
-          <span>Local Only</span>
-        </label>
-      {/if}
-
-      {#if activeShardBanner}
-        <span class="badge sharded" title="Distributed across your trusted circle over Noise /phase/shard-rpc">
-          <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
-          </svg>
-          {activeShardBanner}
-        </span>
-      {/if}
-
-      <div class="chat-header-actions toolbar-right">
         {#if currentThreadFolder}
           <span class="folder-pill" title={`Filed in folder "${currentThreadFolder}"`}>
             {currentThreadFolder}
           </span>
         {/if}
-        <button class="ghost small" onclick={copyTranscript} disabled={busy || messages.length === 0}>
-          Copy
-        </button>
-        {#if !historyOpen}
-          <button class="ghost small" onclick={startNewChat} disabled={busy || messages.length === 0}>
-            New Chat
+      </div>
+
+      <div class="topbar-right">
+        {#if messages.length > 0}
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            onclick={copyTranscript}
+            disabled={busy}
+            title="Copy conversation transcript"
+            aria-label="Copy conversation transcript"
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="7" y="7" width="9.5" height="9.5" rx="2" />
+              <path d="M13 7V5a1.5 1.5 0 0 0-1.5-1.5h-6A1.5 1.5 0 0 0 4 5v6A1.5 1.5 0 0 0 5.5 12.5H7" />
+            </svg>
           </button>
         {/if}
+
         {#if onClose}
-          <button class="ghost chat-close-btn" onclick={onClose} aria-label="Close">
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            onclick={onClose}
+            aria-label="Close"
+            title="Close"
+          >
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 5l10 10M15 5 5 15" />
             </svg>
           </button>
         {/if}
-      </div>
-    </div>
 
-    {#if enabledSkills.length > 0}
-      <div class="active-skills-bar">
-        <span class="skills-label">Active skills:</span>
-        {#each enabledSkills as skill (skill.id)}
-          <span class="skill-chip">/{skill.trigger} · {skill.name}</span>
-        {/each}
+        {@render headerRight?.()}
       </div>
-    {/if}
+    </header>
 
     {#if error}
-      <div class="error-banner" role="alert">{error}</div>
+      <div class="error-banner" role="alert">
+        <span>{error}</span>
+        <button type="button" class="error-dismiss" onclick={() => (error = null)} aria-label="Dismiss error">
+          ×
+        </button>
+      </div>
     {/if}
 
-    <div class="messages" bind:this={messageList} onscroll={trackScroll}>
-      <div class="messages-inner">
-      {#if messages.length === 0}
-        <div class="empty-state">
-          <h2 class="welcome-title">
+    {#if messages.length === 0}
+      <div class="empty-stage">
+        <div class="empty-hero">
+          <h1 class="welcome-wordmark">
             {#if effectiveTorLocked}
               Private Tor Session
             {:else if localOnly}
               Local-Only Session
             {:else}
-              What would you like to work on?
+              LUCID
             {/if}
-          </h2>
+          </h1>
           <p class="welcome-sub">
-            {#if selectedSupportsVision}
-              Using <strong>{selectedModel}</strong> (Vision). Drop or paste a screenshot, or start typing below.
-            {:else if selectedModel}
-              Using <strong>{selectedModel}</strong>.
-              {#if effectiveTorLocked}
-                Routed over Tor and kept strictly in RAM.
-              {:else if historyConfig.enabled}
-                Conversations save privately to this device and can be organized in folders.
-              {:else}
-                Ephemeral session — enable Save chats locally in the sidebar to keep searchable history &amp; folders.
-              {/if}
+            {#if effectiveTorLocked}
+              Routed over Tor · strictly in RAM
+            {:else if localOnly}
+              Inference pinned strictly to this device
+            {:else if activeShardBanner}
+              {activeShardBanner}
+            {:else if selectedSupportsVision}
+              Private multimodal intelligence · drop or paste an image anytime
             {:else}
-              Select a model above to start chatting.
+              Private intelligence across your trusted devices
             {/if}
           </p>
+
+          <div class="centered-composer">
+            {@render composerCard()}
+          </div>
+
           {#if selectedModel}
-            <div class="starter-prompts">
+            <div class="starter-pills" aria-label="Quick starters">
               <button
                 type="button"
-                class="starter-chip"
-                onclick={() => (draft = "/diagram ")}
+                class="starter-pill"
+                onclick={() => {
+                  draft = "/chart ";
+                  requestAnimationFrame(() => textareaEl?.focus());
+                }}
               >
-                <strong>/diagram</strong>
-                <span>Architecture or Mermaid flowchart</span>
+                /chart
               </button>
               <button
                 type="button"
-                class="starter-chip"
-                onclick={() => (draft = "/research ")}
+                class="starter-pill"
+                onclick={() => {
+                  draft = "/diagram ";
+                  requestAnimationFrame(() => textareaEl?.focus());
+                }}
               >
-                <strong>/research</strong>
-                <span>Deep structured analysis</span>
+                /diagram
               </button>
               <button
                 type="button"
-                class="starter-chip"
-                onclick={() => (draft = "/concise ")}
+                class="starter-pill"
+                onclick={() => {
+                  draft = "/research ";
+                  requestAnimationFrame(() => textareaEl?.focus());
+                }}
               >
-                <strong>/concise</strong>
-                <span>Direct answer, zero fluff</span>
+                /research
+              </button>
+              <button
+                type="button"
+                class="starter-pill"
+                onclick={() => {
+                  draft = "/concise ";
+                  requestAnimationFrame(() => textareaEl?.focus());
+                }}
+              >
+                /concise
               </button>
               {#if selectedSupportsVision}
                 <button
                   type="button"
-                  class="starter-chip vision-chip"
+                  class="starter-pill vision"
                   onclick={() => imageInputEl?.click()}
                 >
-                  <strong>Analyze Image</strong>
-                  <span>Drop, paste, or pick a screenshot</span>
+                  Analyze image
                 </button>
               {/if}
             </div>
           {/if}
         </div>
-      {:else}
-        {#each messages as message}
-          <article class:user={message.role === "user"} class="message">
-            <div class="message-header">
-              <span class="message-role">{message.role === "user" ? "You" : "Assistant"}</span>
-              {#if message.role === "assistant" && message.content}
-                <button class="ghost copy" onclick={() => onCopy(message.content, "reply")} aria-label="Copy assistant reply">
-                  Copy
-                </button>
+      </div>
+    {:else}
+      <div class="messages" bind:this={messageList} onscroll={trackScroll}>
+        <div class="messages-inner">
+          {#each messages as message, msgIdx (msgIdx)}
+            <article class:user={message.role === "user"} class="message">
+              {#if message.toolActivities && message.toolActivities.length > 0}
+                {@const rollup = summarizeToolRollup(message.toolActivities)}
+                <details class="tool-rollup">
+                  <summary class="tool-rollup-summary">
+                    <span
+                      class="tool-dot"
+                      class:ok={rollup.state === "done"}
+                      class:err={rollup.state === "error"}
+                      class:run={rollup.state === "running"}
+                    ></span>
+                    <span class="tool-rollup-label">{rollup.label}</span>
+                    {#if rollup.detail}
+                      <span class="tool-rollup-detail truncate">{rollup.detail}</span>
+                    {/if}
+                    <svg class="tool-rollup-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 4 4 4-4 4" />
+                    </svg>
+                  </summary>
+
+                  <div class="tool-rollup-body">
+                    {#each message.toolActivities as act, actIdx (`${act.id}:${actIdx}`)}
+                      {@const argEntries = formatToolArguments(act.arguments)}
+                      {@const rendered = renderStructuredOutput(act.output)}
+                      {@const outputKey = `${msgIdx}:${act.id}:${actIdx}`}
+                      <div class="tool-step">
+                        <div class="tool-step-head">
+                          <span
+                            class="tool-dot"
+                            class:ok={act.status === "done"}
+                            class:err={act.status === "error" || act.status === "denied"}
+                            class:run={act.status === "running"}
+                          ></span>
+                          <strong class="tool-step-name">{act.name}</strong>
+                          <span class="tool-src">{act.source}</span>
+                          <span class="tool-status">{act.status}</span>
+                        </div>
+
+                        {#if argEntries.length > 0}
+                          <div class="tool-kv-grid">
+                            {#each argEntries as entry (entry.key)}
+                              <div class="tool-kv-row">
+                                <span class="tool-kv-key">{entry.key}</span>
+                                <span class="tool-kv-val">{entry.value}</span>
+                              </div>
+                            {/each}
+                          </div>
+                        {/if}
+
+                        {#if rendered}
+                          <div class="tool-rendered-out">
+                            {#if rendered.kind === "kv" && rendered.entries}
+                              <div class="tool-kv-grid">
+                                {#each rendered.entries as entry (entry.key)}
+                                  <div class="tool-kv-row">
+                                    <span class="tool-kv-key">{entry.key}</span>
+                                    <span class="tool-kv-val">{entry.value}</span>
+                                  </div>
+                                {/each}
+                              </div>
+                            {:else if rendered.kind === "list" && rendered.items}
+                              <div class="tool-item-cards">
+                                {#each rendered.items as item, idx (idx)}
+                                  <div class="tool-item-card">
+                                    {#if item.title}
+                                      <div class="tool-item-title">{item.title}</div>
+                                    {/if}
+                                    {#each item.fields as field (field.key)}
+                                      <div class="tool-kv-row compact">
+                                        <span class="tool-kv-key">{field.key}</span>
+                                        <span class="tool-kv-val">{field.value}</span>
+                                      </div>
+                                    {/each}
+                                  </div>
+                                {/each}
+                              </div>
+                            {:else if rendered.text}
+                              <div class="tool-text-out">
+                                {expandedToolOutputs[outputKey] && rendered.fullText
+                                  ? rendered.fullText
+                                  : rendered.text}
+                              </div>
+                              {#if rendered.truncated}
+                                <button
+                                  type="button"
+                                  class="tool-more-btn"
+                                  onclick={() =>
+                                    (expandedToolOutputs = {
+                                      ...expandedToolOutputs,
+                                      [outputKey]: !expandedToolOutputs[outputKey],
+                                    })}
+                                >
+                                  {expandedToolOutputs[outputKey] ? "Show less" : "Show full output"}
+                                </button>
+                              {/if}
+                            {/if}
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                </details>
               {/if}
-            </div>
 
-            {#if message.toolActivities && message.toolActivities.length > 0}
-              <div class="tool-activity-list">
-                {#each message.toolActivities as act (act.id)}
-                  <details class="tool-activity" open={act.status === "running"}>
-                    <summary class="tool-activity-head">
-                      <span class="tool-dot" class:ok={act.status === "done"} class:err={act.status === "error" || act.status === "denied"} class:run={act.status === "running"}></span>
-                      <strong>{act.name}</strong>
-                      <span class="tool-src">{act.source}</span>
-                      <span class="tool-status">{act.status}</span>
-                    </summary>
-                    <div class="tool-activity-body">
-                      <div class="tool-section-label">Arguments</div>
-                      <pre class="tool-pre">{JSON.stringify(act.arguments ?? {}, null, 2)}</pre>
-                      {#if act.output}
-                        <div class="tool-section-label">Result</div>
-                        <pre class="tool-pre">{act.output}</pre>
-                      {/if}
-                    </div>
-                  </details>
-                {/each}
+              {#if message.images && message.images.length > 0}
+                <div class="message-images" aria-label="Attached images">
+                  {#each message.images as imgSrc, idx (idx)}
+                    <button
+                      type="button"
+                      class="message-image-btn"
+                      onclick={() => (lightboxImage = imgSrc)}
+                      title="View full image"
+                    >
+                      <img src={imgSrc} alt={`Attached image ${idx + 1}`} />
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if message.content}
+                {#if message.role === "assistant"}
+                  <RichMessage
+                    content={message.content}
+                    streaming={message.status === "streaming"}
+                    {onCopy}
+                  />
+                {:else}
+                  <div class="message-content">{message.content}</div>
+                {/if}
+              {/if}
+
+              {#if message.status === "streaming" && !message.content}
+                <div class="thinking-row" role="status">
+                  <span class="thinking-dots" aria-hidden="true">
+                    <span></span><span></span><span></span>
+                  </span>
+                  <span>{message.statusMessage || "Thinking…"}</span>
+                </div>
+              {:else if message.status === "stopped"}
+                <div class="reply-status" role="status">Stopped</div>
+              {:else if message.status === "interrupted"}
+                <div class="reply-status">Interrupted</div>
+              {/if}
+
+              {#if message.role === "assistant" && message.status !== "streaming" && (message.content || message.evidence)}
+                <div class="message-footer">
+                  <div class="message-actions">
+                    {#if message.content}
+                      <button
+                        type="button"
+                        class="msg-action-btn"
+                        onclick={() => void copyReplyWithFeedback(message.content, msgIdx)}
+                        aria-label="Copy assistant reply"
+                        title="Copy reply"
+                      >
+                        {#if copiedMessageIndex === msgIdx}
+                          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+                          </svg>
+                          <span>Copied</span>
+                        {:else}
+                          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                            <path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+                          </svg>
+                        {/if}
+                      </button>
+                    {/if}
+
+                    {#if msgIdx === messages.length - 1 && !busy}
+                      <button
+                        type="button"
+                        class="msg-action-btn"
+                        onclick={() => void regenerateLastReply()}
+                        aria-label="Regenerate reply"
+                        title="Regenerate reply"
+                      >
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M13 8a5 5 0 1 1-1.35-3.42L13 6" />
+                          <path d="M13 2.75V6H9.75" />
+                        </svg>
+                      </button>
+                    {/if}
+                  </div>
+
+                  {#if message.evidence}
+                    <button
+                      type="button"
+                      class="provenance-chip"
+                      class:verified={message.evidence.receipt_verified === true}
+                      class:unverified={message.evidence.receipt_verified === false}
+                      onclick={() =>
+                        (expandedEvidenceIndex = expandedEvidenceIndex === msgIdx ? null : msgIdx)}
+                      aria-expanded={expandedEvidenceIndex === msgIdx}
+                      title="Inspect response provenance"
+                    >
+                      <span class="prov-dot" aria-hidden="true"></span>
+                      <span>{provenanceChipLabel(message)}</span>
+                    </button>
+                  {/if}
+                </div>
+
+                {#if expandedEvidenceIndex === msgIdx && message.evidence}
+                  <div class="evidence-details" aria-label="Response provenance">
+                    {#if message.shardSummary}
+                      <span class="badge sharded">{message.shardSummary}</span>
+                    {:else if message.evidence.routed_via}
+                      <span class="badge">Route: {message.evidence.routed_via}</span>
+                    {/if}
+                    {#if message.evidence.trust_label}
+                      <span class="badge">Trust: {message.evidence.trust_label}</span>
+                    {/if}
+                    {#if message.evidence.receipt_verified !== null}
+                      <span
+                        class="badge"
+                        class:verified={message.evidence.receipt_verified}
+                        class:unverified={!message.evidence.receipt_verified}
+                      >
+                        Receipt: {message.evidence.receipt_verified ? "verified" : "unverified"}
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
+              {/if}
+            </article>
+          {/each}
+
+          {#if pendingApproval}
+            {@const approvalArgs = formatToolArguments(pendingApproval.call.function.arguments)}
+            <div class="approval-card" role="alertdialog" aria-label="Approve tool execution">
+              <div class="approval-head">
+                <div>
+                  <strong>Allow tool: {pendingApproval.displayName}?</strong>
+                  <span class="tool-src">{pendingApproval.source} · Receipt verified</span>
+                </div>
               </div>
-            {/if}
-
-            {#if message.images && message.images.length > 0}
-              <div class="message-images" aria-label="Attached images">
-                {#each message.images as imgSrc, idx (idx)}
+              {#if approvalArgs.length > 0}
+                <div class="tool-kv-grid approval-kv">
+                  {#each approvalArgs as entry (entry.key)}
+                    <div class="tool-kv-row">
+                      <span class="tool-kv-key">{entry.key}</span>
+                      <span class="tool-kv-val">{entry.value}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if confirmingAlways}
+                <div class="approval-warning-box" role="alert">
+                  <p class="approval-warning-text">
+                    <strong>Always allow {pendingApproval.displayName}?</strong>
+                    Future chats will run <strong>{pendingApproval.displayName}</strong> automatically
+                    without asking. Other tools will still require approval. You can revoke this anytime
+                    in Tools &amp; Skills.
+                  </p>
+                  <div class="approval-actions">
+                    <button
+                      type="button"
+                      class="confirm-always-btn small"
+                      onclick={() => pendingApproval?.resolve("always")}
+                    >
+                      Always Allow {pendingApproval.displayName}
+                    </button>
+                    <button
+                      type="button"
+                      class="ghost small"
+                      onclick={() => (confirmingAlways = false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              {:else}
+                <div class="approval-actions">
                   <button
                     type="button"
-                    class="message-image-btn"
-                    onclick={() => (lightboxImage = imgSrc)}
-                    title="View full image"
+                    class="primary small"
+                    onclick={() => pendingApproval?.resolve("once")}
+                    title="Allow this single tool call"
                   >
-                    <img src={imgSrc} alt={`Attached image ${idx + 1}`} />
+                    Allow
                   </button>
-                {/each}
-              </div>
-            {/if}
-
-            {#if message.content}
-              {#if message.role === "assistant"}
-                <RichMessage
-                  content={message.content}
-                  streaming={message.status === "streaming"}
-                  {onCopy}
-                />
-              {:else}
-                <div class="message-content">{message.content}</div>
-              {/if}
-            {/if}
-            {#if message.status === "streaming" && !message.content}
-              <div class="reply-status" role="status">{message.statusMessage || "Waiting for the model…"}</div>
-            {:else if message.status === "stopped"}
-              <div class="reply-status" role="status">Reply stopped</div>
-            {:else if message.status === "interrupted"}
-              <div class="reply-status">Reply interrupted</div>
-            {/if}
-            {#if message.role === "assistant" && message.evidence}
-              <div class="evidence" aria-label="Response provenance">
-                {#if message.shardSummary}
-                  <span class="badge sharded">
-                    <svg class="badge-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
-                    </svg>
-                    {message.shardSummary}
-                  </span>
-                {:else if message.evidence.routed_via}
-                  <span class="badge">Route: {message.evidence.routed_via}</span>
-                {/if}
-                {#if message.evidence.trust_label}
-                  <span class="badge">Trust: {message.evidence.trust_label}</span>
-                {/if}
-                {#if message.evidence.receipt_verified !== null}
-                  <span
-                    class="badge"
-                    class:verified={message.evidence.receipt_verified}
-                    class:unverified={!message.evidence.receipt_verified}
+                  <button
+                    type="button"
+                    class="ghost small"
+                    onclick={() => pendingApproval?.resolve("session")}
+                    title={`Allow ${pendingApproval.displayName} for the rest of this chat`}
                   >
-                    Receipt: {message.evidence.receipt_verified ? "verified" : "unverified"}
-                  </span>
-                {/if}
-              </div>
-            {/if}
-          </article>
-        {/each}
-      {/if}
-
-      {#if pendingApproval}
-        <div class="approval-card" role="alertdialog" aria-label="Approve tool execution">
-          <div class="approval-head">
-            <div>
-              <strong>Allow tool: {pendingApproval.displayName}?</strong>
-              <span class="tool-src">{pendingApproval.source} · Receipt verified</span>
+                    Allow Chat
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost small warning-text"
+                    onclick={() => (confirmingAlways = true)}
+                    title={`Always allow ${pendingApproval.displayName} across all chats`}
+                  >
+                    Always
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost small danger-text"
+                    onclick={() => pendingApproval?.resolve("deny")}
+                  >
+                    Deny
+                  </button>
+                </div>
+              {/if}
             </div>
-          </div>
-          <pre class="tool-pre">{JSON.stringify(pendingApproval.call.function.arguments ?? {}, null, 2)}</pre>
-          <div class="approval-actions">
-            <button class="primary small" onclick={() => pendingApproval?.resolve("once")}>
-              Allow Once
-            </button>
-            <button class="ghost small" onclick={() => pendingApproval?.resolve("session")}>
-              Allow for This Chat
-            </button>
-            <button class="ghost small danger-text" onclick={() => pendingApproval?.resolve("deny")}>
-              Deny
-            </button>
-          </div>
-        </div>
-      {/if}
-      </div>
-    </div>
-
-    <div class="composer-shell">
-    {#if pendingImages.length > 0 && !selectedSupportsVision}
-      <div class="vision-switch-banner" role="status">
-        <span>
-          {#if firstVisionModel}
-            <strong>{selectedModel || "Current model"}</strong> is text-only. Switch to a Vision model to analyze attached images.
-          {:else}
-            <strong>{selectedModel || "Current model"}</strong> is text-only, and no Vision model is currently available.
           {/if}
-        </span>
-        {#if firstVisionModel}
+        </div>
+      </div>
+
+      <div class="composer-dock">
+        {#if showJumpToBottom}
           <button
-            class="primary small"
-            onclick={() => {
-              selectedModel = firstVisionModel;
-              error = null;
-            }}
-            disabled={busy}
+            type="button"
+            class="jump-bottom-btn"
+            onclick={scrollToBottom}
+            aria-label="Scroll to latest message"
+            title="Scroll to latest message"
           >
-            Switch to {firstVisionModel}
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 4.5v11M5.5 11l4.5 4.5L14.5 11" />
+            </svg>
           </button>
         {/if}
+        {@render composerCard()}
       </div>
     {/if}
-
-    {#if pendingImages.length > 0}
-      <div class="pending-images" aria-label="Images ready to send">
-        {#each pendingImages as img (img.id)}
-          <div class="pending-thumb">
-            <button
-              type="button"
-              class="pending-thumb-preview"
-              onclick={() => (lightboxImage = img.dataUrl)}
-              title={`${img.name} (${img.width}×${img.height}, ~${img.kb} KB)`}
-            >
-              <img src={img.dataUrl} alt={img.name} />
-            </button>
-            <div class="pending-thumb-meta">
-              <span class="truncate">{img.name}</span>
-              <span class="pending-thumb-size">{img.width}×{img.height} · ~{img.kb} KB</span>
-            </div>
-            <button
-              type="button"
-              class="pending-remove"
-              onclick={() => removePendingImage(img.id)}
-              aria-label={`Remove ${img.name}`}
-              disabled={busy}
-            >
-              ×
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
-
-    <div class="composer">
-      <input
-        bind:this={imageInputEl}
-        type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif"
-        multiple
-        class="hidden-file-input"
-        onchange={handleFileInputChange}
-      />
-      <button
-        type="button"
-        class="ghost attach-btn"
-        onclick={() => imageInputEl?.click()}
-        disabled={busy || !selectedModel || pendingImages.length >= MAX_PENDING_IMAGES}
-        title={selectedSupportsVision
-          ? "Attach PNG, JPEG, WebP, or GIF image (or drag-and-drop / paste a screenshot)"
-          : "Attach image (requires a Vision model)"}
-        aria-label="Attach image"
-      >
-        <svg class="attach-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="3" width="18" height="18" rx="3" />
-          <circle cx="8.5" cy="8.5" r="1.5" />
-          <path d="m21 15-5-5L5 21" />
-        </svg>
-        <span>Image</span>
-      </button>
-      <textarea
-        aria-label="Message"
-        rows="3"
-        placeholder={selectedSupportsVision
-          ? "Message the selected Vision model… Drop or paste a screenshot (PNG, JPEG, WebP, GIF)"
-          : "Message the selected model… (or start with /diagram, /research, /concise)"}
-        bind:value={draft}
-        onkeydown={handleKeydown}
-        onpaste={handlePaste}
-        disabled={busy || !selectedModel}
-      ></textarea>
-      {#if busy}
-        <button class="primary" onclick={stop} disabled={stopping}>
-          {stopping ? "Stopping…" : "Stop"}
-        </button>
-      {:else}
-        <button
-          class="primary"
-          onclick={send}
-          disabled={(!draft.trim() && pendingImages.length === 0) ||
-            !selectedModel ||
-            (pendingImages.length > 0 && !selectedSupportsVision)}
-        >
-          Send
-        </button>
-      {/if}
-    </div>
-    </div>
   </div>
 </section>
+
+{#if openThreadMenu}
+  {@const menuThread = openThreadMenu.thread}
+  <div
+    bind:this={threadMenuEl}
+    class="thread-popover"
+    role="menu"
+    aria-label={`Actions for ${menuThread.title}`}
+    style={`top: ${openThreadMenu.top}px; left: ${openThreadMenu.left}px;`}
+  >
+    <button
+      type="button"
+      class="thread-pop-item"
+      role="menuitem"
+      onclick={() => {
+        openThreadMenu = null;
+        void togglePinThread(menuThread);
+      }}
+    >
+      <svg class="pop-ico" viewBox="0 0 16 16" fill={menuThread.pinned ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9.8 2.2 13.8 6.2 12 8l-1.3-.3-2.5 2.5.4 2.1-1.3 1.3-2.4-2.4-2.7 2.7M4.9 11.1 2.5 8.7l1.3-1.3 2.1.4 2.5-2.5L8 4l1.8-1.8Z" />
+      </svg>
+      <span>{menuThread.pinned ? "Unpin" : "Pin"}</span>
+      <span class="pop-kbd">P</span>
+    </button>
+
+    <button
+      type="button"
+      class="thread-pop-item"
+      role="menuitem"
+      onclick={() => {
+        openThreadMenu = null;
+        renamingThreadId = menuThread.id;
+        renameDraft = menuThread.title;
+      }}
+    >
+      <svg class="pop-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.7-7.5Z" />
+      </svg>
+      <span>Rename</span>
+      <span class="pop-kbd">R</span>
+    </button>
+
+    <button
+      type="button"
+      class="thread-pop-item"
+      role="menuitem"
+      onclick={() => void openThreadInfoModal(menuThread)}
+    >
+      <svg class="pop-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="6" />
+        <path d="M8 7.2v3.6" />
+        <circle cx="8" cy="5.1" r="0.6" fill="currentColor" stroke="none" />
+      </svg>
+      <span>Info</span>
+      <span class="pop-kbd">I</span>
+    </button>
+
+    {#if folders.length > 0}
+      <button
+        type="button"
+        class="thread-pop-item"
+        class:expanded={openThreadMenu.showFolders}
+        role="menuitem"
+        aria-expanded={openThreadMenu.showFolders}
+        onclick={() => {
+          if (openThreadMenu) {
+            openThreadMenu = { ...openThreadMenu, showFolders: !openThreadMenu.showFolders };
+          }
+        }}
+      >
+        <svg class="pop-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.4 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+        </svg>
+        <span>Move to folder</span>
+        <svg class="pop-chev" class:rotated={openThreadMenu.showFolders} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6.25 4.5 9.75 8l-3.5 3.5" />
+        </svg>
+      </button>
+
+      {#if openThreadMenu.showFolders}
+        <div class="thread-pop-sub">
+          <button
+            type="button"
+            class="thread-pop-sub-item"
+            class:selected={!menuThread.folder}
+            onclick={() => void moveThreadToFolder(menuThread.id, null)}
+          >
+            <span class="truncate">Unfiled</span>
+            {#if !menuThread.folder}
+              <span class="pop-check">✓</span>
+            {/if}
+          </button>
+          {#each folders as f (f)}
+            <button
+              type="button"
+              class="thread-pop-sub-item"
+              class:selected={menuThread.folder === f}
+              onclick={() => void moveThreadToFolder(menuThread.id, f)}
+            >
+              <span class="truncate">{f}</span>
+              {#if menuThread.folder === f}
+                <span class="pop-check">✓</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    {/if}
+
+    <div class="thread-pop-sep" role="separator"></div>
+
+    <button
+      type="button"
+      class="thread-pop-item danger"
+      role="menuitem"
+      onclick={() => {
+        openThreadMenu = null;
+        void removeThread(menuThread.id);
+      }}
+    >
+      <svg class="pop-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 4.5h10M6 4.5V3.2c0-.4.3-.7.7-.7h2.6c.4 0 .7.3.7.7v1.3M4.5 4.5l.6 8.1c0 .5.4.9 1 .9h3.8c.5 0 .9-.4 1-.9l.6-8.1M6.8 7v4M9.2 7v4" />
+      </svg>
+      <span>Delete</span>
+    </button>
+  </div>
+{/if}
+
+{#if chatInfoLoading || chatInfoError || chatInfoStats}
+  <div
+    class="chat-info-backdrop"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) {
+        chatInfoThread = null;
+        chatInfoLoading = false;
+        chatInfoError = null;
+      }
+    }}
+    onkeydown={(e) => {
+      if (e.key === "Escape") {
+        chatInfoThread = null;
+        chatInfoLoading = false;
+        chatInfoError = null;
+      }
+    }}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="chat-info-title"
+  >
+    <div class="chat-info-modal">
+      <div class="chat-info-head">
+        <div class="chat-info-title-block">
+          <h2 id="chat-info-title">{chatInfoStats?.thread.title || "Chat Info"}</h2>
+          {#if chatInfoStats}
+            <p class="chat-info-sub">
+              Created {formatExactDateTime(chatInfoStats.thread.created_at_ms)}
+              · Updated {formatExactDateTime(chatInfoStats.thread.updated_at_ms)}
+              {#if chatInfoStats.thread.folder}
+                · Folder: {chatInfoStats.thread.folder}
+              {/if}
+              {#if chatInfoStats.thread.pinned}
+                · Pinned
+              {/if}
+            </p>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="ghost chat-info-close-btn"
+          onclick={() => {
+            chatInfoThread = null;
+            chatInfoLoading = false;
+            chatInfoError = null;
+          }}
+          aria-label="Close"
+          title="Close (Esc)"
+        >
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 5l10 10M15 5 5 15" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="chat-info-body">
+        {#if chatInfoLoading}
+          <p class="chat-info-empty">Loading chat details…</p>
+        {:else if chatInfoError}
+          <p class="chat-info-error" role="alert">{chatInfoError}</p>
+        {:else if chatInfoStats}
+          <div class="chat-info-kpis">
+            <div class="chat-info-kpi">
+              <span class="kpi-label">Turns</span>
+              <strong class="kpi-val">{chatInfoStats.assistantMessages}</strong>
+              <span class="kpi-sub">
+                {chatInfoStats.totalMessages} msgs ({chatInfoStats.userMessages} user · {chatInfoStats.assistantMessages} reply)
+              </span>
+            </div>
+
+            <div class="chat-info-kpi">
+              <span class="kpi-label">Tokens</span>
+              {#if chatInfoStats.hasExactTokens}
+                <strong class="kpi-val">{chatInfoStats.exactTotalTokens.toLocaleString()}</strong>
+                <span class="kpi-sub">
+                  {chatInfoStats.exactPromptTokens.toLocaleString()} in · {chatInfoStats.exactCompletionTokens.toLocaleString()} out
+                </span>
+              {:else}
+                <strong class="kpi-val">~{chatInfoStats.estimatedTotalTokens.toLocaleString()}</strong>
+                <span class="kpi-sub">Estimated ({chatInfoStats.totalChars.toLocaleString()} chars)</span>
+              {/if}
+            </div>
+
+            <div class="chat-info-kpi">
+              <span class="kpi-label">Generation</span>
+              <strong class="kpi-val">
+                {chatInfoStats.avgTokPerSec ? `${chatInfoStats.avgTokPerSec.toFixed(1)} tok/s` : "—"}
+              </strong>
+              <span class="kpi-sub">
+                {chatInfoStats.totalDurationMs > 0
+                  ? `${formatDurationMs(chatInfoStats.totalDurationMs)} total`
+                  : "No timing recorded"}
+              </span>
+            </div>
+
+            <div class="chat-info-kpi">
+              <span class="kpi-label">Payload &amp; Tools</span>
+              <strong class="kpi-val">
+                {chatInfoStats.approxPayloadBytes >= 1024
+                  ? `${(chatInfoStats.approxPayloadBytes / 1024).toFixed(1)} KB`
+                  : `${chatInfoStats.approxPayloadBytes} B`}
+              </strong>
+              <span class="kpi-sub">
+                {chatInfoStats.totalImages} img · {chatInfoStats.totalToolCalls} tool calls
+              </span>
+            </div>
+          </div>
+
+          <section class="chat-info-section">
+            <h3>Models &amp; Routing</h3>
+            {#if chatInfoStats.models.length > 0}
+              <div class="chat-info-model-list">
+                {#each chatInfoStats.models as m (m.model)}
+                  {@const mSpeed =
+                    m.completionTokens > 0 && m.evalDurationMs > 0
+                      ? m.completionTokens / (m.evalDurationMs / 1000)
+                      : null}
+                  <div class="chat-info-model-row">
+                    <div class="model-row-main">
+                      <span class="mono model-row-name">{m.model}</span>
+                      <span class="model-row-meta">
+                        {m.turns} {m.turns === 1 ? "turn" : "turns"}
+                        · {m.routeLabel}
+                        {#if m.shardSummary}
+                          · {m.shardSummary}
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="model-row-metrics">
+                      {#if m.promptTokens > 0 || m.completionTokens > 0}
+                        <span>{(m.promptTokens + m.completionTokens).toLocaleString()} tok</span>
+                      {/if}
+                      {#if mSpeed}
+                        <span>{mSpeed.toFixed(1)} tok/s</span>
+                      {/if}
+                      {#if m.totalDurationMs > 0}
+                        <span>{formatDurationMs(m.totalDurationMs)}</span>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="chat-info-model-row">
+                <span class="mono">{chatInfoStats.thread.model}</span>
+                <span class="model-row-meta">No completed turns yet</span>
+              </div>
+            {/if}
+          </section>
+
+          <section class="chat-info-section">
+            <h3>Receipts &amp; Storage</h3>
+            <dl class="chat-info-kv">
+              <div>
+                <dt>Storage</dt>
+                <dd>
+                  {chatInfoStats.persisted
+                    ? "Local disk only (0600, never synced)"
+                    : "In-memory only (not saved to disk)"}
+                </dd>
+              </div>
+              <div>
+                <dt>Verified Receipts</dt>
+                <dd>
+                  {chatInfoStats.verifiedReceipts > 0
+                    ? `${chatInfoStats.verifiedReceipts} Ed25519 verified`
+                    : "Local / Trusted Circle execution"}
+                </dd>
+              </div>
+              <div>
+                <dt>Thread ID</dt>
+                <dd>
+                  <button
+                    type="button"
+                    class="inline-copy-link mono"
+                    onclick={() => void onCopy(chatInfoStats.thread.id, "Thread ID")}
+                    title="Copy thread UUID"
+                  >
+                    {chatInfoStats.thread.id}
+                  </button>
+                </dd>
+              </div>
+              {#if chatInfoStats.latestCommitment}
+                <div>
+                  <dt>Latest Commitment</dt>
+                  <dd>
+                    <button
+                      type="button"
+                      class="inline-copy-link mono"
+                      onclick={() =>
+                        void onCopy(chatInfoStats.latestCommitment ?? "", "Receipt commitment")}
+                      title="Copy SHA-256 commitment"
+                    >
+                      {chatInfoStats.latestCommitment.slice(0, 20)}…{chatInfoStats.latestCommitment.slice(-12)}
+                    </button>
+                  </dd>
+                </div>
+              {/if}
+            </dl>
+          </section>
+
+          {#if chatInfoStats.turns.length > 0}
+            <section class="chat-info-section">
+              <h3>Turn Ledger</h3>
+              <div class="turn-ledger-wrap">
+                <table class="turn-ledger">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Model</th>
+                      <th>Tokens</th>
+                      <th>Speed</th>
+                      <th>Time</th>
+                      <th>Extra</th>
+                      <th>Route</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each chatInfoStats.turns as row (row.index)}
+                      <tr>
+                        <td class="mono">{row.index}</td>
+                        <td class="mono turn-model-cell" title={row.model}>
+                          {formatShortModelName(row.model)}
+                        </td>
+                        <td class="mono">
+                          {#if row.promptTokens != null || row.completionTokens != null}
+                            {(row.promptTokens ?? 0).toLocaleString()} → {(row.completionTokens ?? 0).toLocaleString()}
+                          {:else}
+                            ~{row.estimatedTokens.toLocaleString()}
+                          {/if}
+                        </td>
+                        <td class="mono">
+                          {row.tokPerSec ? `${row.tokPerSec.toFixed(1)}/s` : "—"}
+                        </td>
+                        <td class="mono">
+                          {row.totalDurationMs ? formatDurationMs(row.totalDurationMs) : "—"}
+                        </td>
+                        <td>
+                          {#if row.images > 0 || row.toolCalls > 0}
+                            {[
+                              row.images > 0 ? `${row.images} img` : "",
+                              row.toolCalls > 0 ? `${row.toolCalls} tool` : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          {:else}
+                            —
+                          {/if}
+                        </td>
+                        <td>{row.routeLabel}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          {/if}
+        {/if}
+      </div>
+
+      <div class="chat-info-footer">
+        {#if chatInfoStats}
+          <button
+            type="button"
+            class="ghost small"
+            onclick={() => {
+              const summary = {
+                id: chatInfoStats.thread.id,
+                title: chatInfoStats.thread.title,
+                folder: chatInfoStats.thread.folder ?? null,
+                pinned: Boolean(chatInfoStats.thread.pinned),
+                created_at: new Date(chatInfoStats.thread.created_at_ms).toISOString(),
+                updated_at: new Date(chatInfoStats.thread.updated_at_ms).toISOString(),
+                turns: chatInfoStats.assistantMessages,
+                messages: chatInfoStats.totalMessages,
+                tokens: chatInfoStats.hasExactTokens
+                  ? {
+                      prompt: chatInfoStats.exactPromptTokens,
+                      completion: chatInfoStats.exactCompletionTokens,
+                      total: chatInfoStats.exactTotalTokens,
+                    }
+                  : { estimated_total: chatInfoStats.estimatedTotalTokens },
+                avg_tok_per_sec: chatInfoStats.avgTokPerSec
+                  ? Number(chatInfoStats.avgTokPerSec.toFixed(2))
+                  : null,
+                total_duration_ms: chatInfoStats.totalDurationMs,
+                images: chatInfoStats.totalImages,
+                tool_calls: chatInfoStats.totalToolCalls,
+                models: chatInfoStats.models,
+                latest_commitment: chatInfoStats.latestCommitment,
+              };
+              void onCopy(JSON.stringify(summary, null, 2), "Chat Info JSON");
+            }}
+          >
+            Copy JSON
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="primary small"
+          onclick={() => {
+            chatInfoThread = null;
+            chatInfoLoading = false;
+            chatInfoError = null;
+          }}
+        >
+          Close
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if lightboxImage}
   <div
@@ -1865,6 +3695,7 @@
 {#if showToolsModal && toolsHub}
   <ToolsHubModal
     snapshot={toolsHub}
+    initialTab={toolsModalTab}
     onUpdate={(next) => (toolsHub = next)}
     onClose={() => (showToolsModal = false)}
   />
@@ -1875,8 +3706,7 @@
     display: flex;
     flex: 1;
     min-height: 0;
-    overflow: hidden;
-    background: var(--bg-elevated);
+    background: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     box-shadow: var(--shadow);
@@ -1889,8 +3719,9 @@
     background: transparent;
   }
 
+  /* Sidebar */
   .history-sidebar {
-    width: 274px;
+    width: 262px;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -1921,22 +3752,120 @@
     color: var(--text);
   }
 
-  .history-top-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  .sidebar-menu-wrap {
+    position: relative;
   }
 
-  .new-chat-btn {
+  .sidebar-menu-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
 
-  .btn-ico {
-    width: 12px;
-    height: 12px;
-    flex-shrink: 0;
+  .sidebar-menu-btn:hover,
+  .sidebar-menu-btn.open {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .sidebar-menu-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .sidebar-menu-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 170px;
+    padding: 4px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .sidebar-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 9px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    text-align: left;
+  }
+
+  .sidebar-menu-item:hover:not(:disabled) {
+    background: var(--bg-subtle);
+  }
+
+  .sidebar-menu-kbd {
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .sidebar-menu-sep {
+    height: 1px;
+    margin: 3px 5px;
+    background: var(--border);
+  }
+
+  .search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-ico {
+    position: absolute;
+    left: 9px;
+    width: 13px;
+    height: 13px;
+    color: var(--text-secondary);
+    pointer-events: none;
+  }
+
+  .history-search {
+    width: 100%;
+    padding: 6px 10px 6px 28px;
+    font-size: 12.5px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text);
+  }
+
+  .history-search:focus {
+    outline: none;
+    border-color: var(--text-secondary);
+  }
+
+  .history-tor-note {
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    background: var(--pop-tor-bg);
+    border: 1px solid var(--pop-tor-border);
+    color: var(--pop-tor-text);
   }
 
   .folders-section {
@@ -1944,8 +3873,8 @@
     border-bottom: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    max-height: 220px;
+    gap: 5px;
+    max-height: 210px;
     overflow-y: auto;
   }
 
@@ -1958,7 +3887,7 @@
 
   .folders-label {
     font-size: 10.5px;
-    font-weight: 700;
+    font-weight: 650;
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: var(--text-secondary);
@@ -1967,16 +3896,16 @@
   .folder-add-btn {
     border: 0;
     background: transparent;
-    color: var(--accent);
-    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-size: 11px;
     font-weight: 600;
-    padding: 1px 5px;
-    border-radius: 5px;
-    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 6px;
   }
 
   .folder-add-btn:hover {
     background: var(--bg-hover);
+    color: var(--text);
   }
 
   .folder-create-row {
@@ -1990,25 +3919,28 @@
     min-width: 0;
     padding: 4px 8px;
     font-size: 12px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg-elevated);
   }
 
   .folder-list {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
   }
 
   .folder-row-wrap {
     display: flex;
     align-items: center;
     gap: 2px;
-    border-radius: 7px;
+    border-radius: 8px;
     border: 1px solid transparent;
     transition: background 0.12s ease, border-color 0.12s ease;
   }
 
   .folder-row-wrap.drop-target {
-    background: rgba(0, 113, 227, 0.14);
+    background: rgba(0, 113, 227, 0.12);
     border-color: var(--accent);
   }
 
@@ -2026,7 +3958,6 @@
     font-size: 12.5px;
     font-weight: 500;
     text-align: left;
-    cursor: pointer;
   }
 
   .folder-row:hover {
@@ -2038,14 +3969,14 @@
     background: var(--bg-elevated);
     color: var(--text);
     font-weight: 600;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   }
 
   .folder-ico {
     width: 14px;
     height: 14px;
     flex-shrink: 0;
-    opacity: 0.78;
+    opacity: 0.72;
   }
 
   .folder-count {
@@ -2068,68 +3999,76 @@
     opacity: 1;
   }
 
-  .save-toggle {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12px;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .save-toggle input {
-    width: auto;
-  }
-
-  .history-search {
-    width: 100%;
-    padding: 6px 10px;
-    font-size: 12.5px;
-    border-radius: 8px;
-  }
-
-  .history-tor-note {
-    padding: 7px 9px;
-    border-radius: 8px;
-    font-size: 11.5px;
-    background: var(--pop-tor-bg);
-    border: 1px solid var(--pop-tor-border);
-    color: var(--pop-tor-text);
-  }
-
   .history-list {
     flex: 1;
     overflow-y: auto;
-    padding: 8px;
+    padding: 4px 8px 46px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 1px;
+  }
+
+  .thread-group-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    align-self: flex-start;
+    margin-top: 8px;
+    margin-bottom: 3px;
+    padding: 4px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+
+  .thread-group-toggle:first-child {
+    margin-top: 2px;
+  }
+
+  .thread-group-toggle:hover {
+    color: var(--text);
+    background: var(--bg-hover);
+  }
+
+  .group-chev {
+    width: 13px;
+    height: 13px;
+    opacity: 0.72;
+    transition: transform 0.14s ease;
+  }
+
+  .thread-group-toggle.collapsed .group-chev {
+    transform: rotate(-90deg);
   }
 
   .thread-item {
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
+    align-items: center;
     gap: 4px;
-    padding: 8px 9px;
-    border-radius: 9px;
+    min-height: 32px;
+    padding: 4px 6px 4px 10px;
+    border-radius: 8px;
     border: 1px solid transparent;
     background: transparent;
-    transition: background 0.12s ease, border-color 0.12s ease;
+    transition: background 0.12s ease;
   }
 
   .thread-item.dragging-thread {
-    opacity: 0.55;
+    opacity: 0.5;
   }
 
-  .thread-item:hover {
+  .thread-item:hover,
+  .thread-item.menu-open {
     background: var(--bg-hover);
   }
 
   .thread-item.active {
-    background: var(--bg-elevated);
-    border-color: var(--border);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
   }
 
   .thread-main {
@@ -2138,7 +4077,7 @@
     text-align: left;
     border: 0;
     background: transparent;
-    padding: 0;
+    padding: 2px 0;
     color: inherit;
     display: flex;
     flex-direction: column;
@@ -2146,92 +4085,539 @@
     cursor: pointer;
   }
 
-  .thread-title-line {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-  }
-
-  .pin-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: var(--accent);
-    flex-shrink: 0;
-  }
-
   .thread-title {
-    font-size: 13px;
-    font-weight: 560;
+    font-size: 13.2px;
+    font-weight: 420;
+    line-height: 1.35;
     letter-spacing: -0.008em;
     color: var(--text);
   }
 
-  .thread-meta {
-    display: flex;
-    align-items: center;
-    gap: 4px;
+  .thread-item.active .thread-title {
+    font-weight: 540;
+  }
+
+  .thread-snippet {
     font-size: 11px;
-    color: var(--text-secondary);
-    min-width: 0;
-  }
-
-  .thread-folder-tag {
-    color: var(--accent);
-    font-weight: 550;
-  }
-
-  .thread-preview,
-  .thread-snippet {
-    font-size: 11.5px;
-    line-height: 1.4;
-    color: var(--text-secondary);
-  }
-
-  .thread-snippet {
+    line-height: 1.35;
     color: var(--accent);
     overflow-wrap: anywhere;
   }
 
+  .thread-trailing {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .thread-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: #8b5cf6;
+    margin-right: 4px;
+    flex-shrink: 0;
+    animation: pulseDot 1.6s ease-in-out infinite;
+  }
+
+  @keyframes pulseDot {
+    0%, 100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.5;
+      transform: scale(0.84);
+    }
+  }
+
   .thread-actions {
     display: flex;
-    gap: 2px;
+    align-items: center;
+    gap: 1px;
     opacity: 0;
+    pointer-events: none;
     transition: opacity 0.12s ease;
   }
 
   .thread-item:hover .thread-actions,
-  .thread-item.active .thread-actions {
+  .thread-item.menu-open .thread-actions,
+  .thread-item:focus-within .thread-actions {
     opacity: 1;
+    pointer-events: auto;
   }
 
-  .icon-btn {
+  .thread-act-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
     border: 0;
+    border-radius: 6px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 10.5px;
-    padding: 2px 4px;
-    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .thread-act-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .thread-act-btn.pinned {
+    color: var(--text);
+  }
+
+  .thread-act-btn:hover,
+  .thread-act-btn.active {
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+    color: var(--text);
+  }
+
+  /* Floating thread overflow popover */
+  .thread-popover {
+    position: fixed;
+    z-index: 80;
+    width: 214px;
+    padding: 6px;
+    border-radius: 13px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .thread-pop-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 450;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.1s ease;
+  }
+
+  .thread-pop-item:hover,
+  .thread-pop-item.expanded {
+    background: var(--bg-hover);
+  }
+
+  .thread-pop-item.danger {
+    color: var(--red);
+  }
+
+  .thread-pop-item.danger:hover {
+    background: rgba(220, 38, 38, 0.09);
+  }
+
+  .pop-ico {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .pop-kbd {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    opacity: 0.72;
+    font-weight: 500;
+  }
+
+  .pop-chev {
+    margin-left: auto;
+    width: 13px;
+    height: 13px;
+    color: var(--text-secondary);
+    transition: transform 0.14s ease;
+  }
+
+  .pop-chev.rotated {
+    transform: rotate(90deg);
+  }
+
+  .thread-pop-sub {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 2px 0 4px 20px;
+    padding-left: 8px;
+    border-left: 1px solid var(--border);
+    max-height: 160px;
+    overflow-y: auto;
+  }
+
+  .thread-pop-sub-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    text-align: left;
     cursor: pointer;
   }
 
-  .icon-btn.pinned {
-    color: var(--accent);
-    font-weight: 600;
+  .thread-pop-sub-item:hover {
+    background: var(--bg-hover);
+    color: var(--text);
   }
 
-  .move-picker {
-    width: 100%;
-    padding-top: 5px;
+  .thread-pop-sub-item.selected {
+    color: var(--text);
+    font-weight: 550;
   }
 
-  .move-picker select {
-    width: 100%;
-    min-width: 0;
-    max-width: none;
+  .pop-check {
     font-size: 11.5px;
-    padding: 3px 6px;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .thread-pop-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--border);
+  }
+
+  /* Chat Info Modal */
+  .chat-info-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .chat-info-modal {
+    width: min(680px, 94vw);
+    max-height: min(86vh, 720px);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: 0 22px 56px rgba(0, 0, 0, 0.28);
+    overflow: hidden;
+  }
+
+  .chat-info-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 20px 20px 16px 24px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .chat-info-title-block {
+    min-width: 0;
+  }
+
+  .chat-info-head h2 {
+    margin: 0;
+    font-size: 18px;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+
+  .chat-info-sub {
+    margin: 4px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .chat-info-close-btn {
+    width: 30px;
+    height: 30px;
+    margin-top: -3px;
+    margin-right: -2px;
+    padding: 0;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .chat-info-close-btn:hover {
+    color: var(--text);
+    background: var(--bg-subtle);
+  }
+
+  .chat-info-close-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+
+  .chat-info-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 18px 24px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .chat-info-empty {
+    margin: 12px 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .chat-info-error {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: rgba(220, 38, 38, 0.1);
+    color: var(--red);
+    font-size: 13px;
+  }
+
+  .chat-info-kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+    gap: 10px;
+  }
+
+  .chat-info-kpi {
+    padding: 12px 13px;
+    border-radius: 11px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+  }
+
+  .kpi-val {
+    font-size: 18px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    line-height: 1.2;
+  }
+
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+    line-height: 1.35;
+  }
+
+  .chat-info-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .chat-info-section h3 {
+    margin: 0;
+    font-size: 11.5px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  .chat-info-model-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .chat-info-model-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+  }
+
+  .model-row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .model-row-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .model-row-meta {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .model-row-metrics {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .chat-info-kv {
+    margin: 0;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    display: grid;
+    gap: 8px;
+  }
+
+  .chat-info-kv > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+
+  .chat-info-kv dt {
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .chat-info-kv dd {
+    margin: 0;
+    color: var(--text);
+    text-align: right;
+  }
+
+  .inline-copy-link {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: var(--accent);
+    font-size: 12px;
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+  }
+
+  .inline-copy-link:hover {
+    opacity: 0.85;
+  }
+
+  .turn-ledger-wrap {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow-x: auto;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .turn-ledger {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.8px;
+  }
+
+  .turn-ledger th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-weight: 600;
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .turn-ledger td {
+    padding: 7px 10px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    color: var(--text);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .turn-ledger tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .turn-model-cell {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .chat-info-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 20px 16px 24px;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .icon-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .icon-btn svg {
+    width: 13px;
+    height: 13px;
   }
 
   .icon-btn:hover {
@@ -2246,8 +4632,11 @@
 
   .rename-input {
     width: 100%;
-    padding: 4px 6px;
+    padding: 4px 7px;
     font-size: 12.5px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
   }
 
   .history-empty {
@@ -2258,310 +4647,539 @@
     line-height: 1.5;
   }
 
-  .history-footer {
-    padding: 10px 12px;
-    border-top: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+  .inline-link-btn {
+    border: 0;
+    background: transparent;
+    padding: 0 2px;
+    color: var(--accent);
+    font-size: inherit;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 
+  .small {
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+
+  /* Main Chat Canvas */
   .chat-panel {
+    position: relative;
     display: flex;
     min-height: 0;
     min-width: 0;
     flex: 1;
     flex-direction: column;
-    overflow: hidden;
     background: var(--bg);
   }
 
-  .chat-controls {
+  .chat-panel.dragging {
+    outline: 2px dashed rgba(124, 58, 237, 0.7);
+    outline-offset: -4px;
+  }
+
+  /* Minimal Frosted-Glass Top Bar */
+  .chat-topbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
+    min-height: 44px;
+    border-bottom: 1px solid transparent;
+    background: color-mix(in srgb, var(--bg) 48%, transparent);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    transition: border-color 0.16s ease, background 0.16s ease;
+  }
+
+  .chat-topbar.has-messages {
+    border-bottom-color: color-mix(in srgb, var(--border) 50%, transparent);
+  }
+
+  .topbar-left,
+  .topbar-right {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px 18px;
-    flex-wrap: wrap;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-elevated);
+    min-width: 0;
   }
 
-  .sidebar-toggle-btn {
-    padding: 5px 7px;
+  .topbar-cluster {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .topbar-cluster .topbar-icon-btn {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .topbar-cluster .topbar-icon-btn + .topbar-icon-btn {
+    border-left: 1px solid var(--border);
+  }
+
+  .topbar-icon-btn {
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
 
-  .model-picker {
-    display: flex;
-    align-items: center;
+  .topbar-icon-btn svg {
+    width: 15px;
+    height: 15px;
   }
 
-  .toolbar-right {
-    margin-left: auto;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .folder-pill {
-    font-size: 11.5px;
-    font-weight: 600;
-    padding: 2px 9px;
-    border-radius: 999px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border);
-    color: var(--text-secondary);
-  }
-
-  .chat-controls label {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12.5px;
-  }
-
-  .active-pill {
-    background: var(--bg-subtle);
-    border-color: var(--accent);
+  .topbar-icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
     color: var(--text);
   }
 
-  .active-skills-bar {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: 6px 18px;
-    border-bottom: 1px solid var(--border);
+  .topbar-icon-btn.active {
+    color: var(--text);
     background: var(--bg-subtle);
-    font-size: 11.5px;
   }
 
-  .skills-label {
-    color: var(--text-secondary);
+  .topbar-thread-title {
+    font-size: 13px;
+    font-weight: 580;
+    letter-spacing: -0.01em;
+    color: var(--text);
+    max-width: 340px;
   }
 
-  .skill-chip {
+  .folder-pill {
+    font-size: 11px;
+    font-weight: 560;
     padding: 2px 8px;
     border-radius: 999px;
-    background: var(--bg-elevated);
+    background: var(--bg-subtle);
     border: 1px solid var(--border);
-    font-weight: 600;
-  }
-
-  select {
-    min-width: 200px;
-    max-width: min(360px, 46vw);
-    font-size: 13px;
-    font-weight: 550;
-  }
-
-  .toggle {
     color: var(--text-secondary);
-  }
-
-  .toggle input {
-    width: auto;
+    flex-shrink: 0;
   }
 
   .error-banner {
-    padding: 10px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 44px;
+    padding: 8px 16px;
     color: var(--red);
-    background: rgba(220, 38, 38, 0.12);
-    border-bottom: 1px solid rgba(220, 38, 38, 0.25);
-    font-size: 13px;
+    background: rgba(220, 38, 38, 0.1);
+    border-bottom: 1px solid rgba(220, 38, 38, 0.22);
+    font-size: 12.5px;
+    position: relative;
+    z-index: 10;
   }
 
+  .error-dismiss {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    padding: 2px 6px;
+    font-size: 15px;
+    line-height: 1;
+  }
+
+  /* Centered Empty State (Greeting + Composer Underneath) */
+  .empty-stage {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 60px clamp(16px, 4vw, 36px) 76px;
+  }
+
+  .empty-hero {
+    width: 100%;
+    max-width: 720px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+
+  .welcome-wordmark {
+    margin: 0;
+    font-size: clamp(32px, 4.4vw, 44px);
+    font-weight: 750;
+    letter-spacing: 0.08em;
+    line-height: 1.1;
+    color: var(--text);
+  }
+
+  .welcome-sub {
+    margin: 10px 0 28px;
+    max-width: 520px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    letter-spacing: -0.005em;
+  }
+
+  .centered-composer {
+    width: 100%;
+    max-width: 520px;
+  }
+
+  .starter-pills {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 7px;
+    margin-top: 14px;
+  }
+
+  .starter-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 520;
+    transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+  }
+
+  .starter-pill:hover {
+    background: var(--bg-elevated);
+    border-color: var(--text-secondary);
+    color: var(--text);
+  }
+
+  .starter-pill.vision {
+    color: #8b5cf6;
+    border-color: rgba(139, 92, 246, 0.3);
+  }
+
+  .starter-pill.vision:hover {
+    background: rgba(139, 92, 246, 0.08);
+    border-color: rgba(139, 92, 246, 0.6);
+  }
+
+  /* Active Message Stream */
   .messages {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 28px clamp(16px, 4vw, 40px) 24px;
+    padding: 64px clamp(16px, 4vw, 40px) 156px;
+    user-select: text;
   }
 
   .messages-inner {
-    max-width: 780px;
+    max-width: 760px;
     width: 100%;
-    min-height: 100%;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 24px;
   }
 
-  .empty-state {
-    display: flex;
-    flex: 1;
-    min-height: 260px;
-    align-items: center;
-    justify-content: center;
-    flex-direction: column;
-    gap: 10px;
-    color: var(--text-secondary);
-    text-align: center;
-    padding: 12px 16px 36px;
-  }
-
-  .welcome-title {
-    margin: 0;
-    font-size: 26px;
-    font-weight: 650;
-    letter-spacing: -0.03em;
-    line-height: 1.2;
-    color: var(--text);
-  }
-
-  .welcome-sub {
-    margin: 0;
-    max-width: 520px;
-    font-size: 14.5px;
-    line-height: 1.6;
-    color: var(--text-secondary);
-  }
-
-  .welcome-sub strong {
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  .starter-prompts {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 8px;
-    margin-top: 12px;
-    max-width: 660px;
-  }
-
-  .starter-chip {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    padding: 10px 14px;
-    border-radius: 12px;
-    border: 1px solid var(--border);
-    background: var(--bg-elevated);
-    text-align: left;
-    cursor: pointer;
-    transition: border-color 0.14s ease, transform 0.14s ease, background 0.14s ease;
-  }
-
-  .starter-chip:hover {
-    border-color: var(--accent);
-    background: var(--bg-hover);
-    transform: translateY(-1px);
-  }
-
-  .starter-chip strong {
-    font-size: 12.5px;
-    font-weight: 650;
-    color: var(--text);
-  }
-
-  .starter-chip span {
-    font-size: 11.5px;
-    color: var(--text-secondary);
-  }
-
-  .starter-chip.vision-chip {
-    border-color: rgba(139, 92, 246, 0.35);
-  }
-
-  .starter-chip.vision-chip strong {
-    color: #8b5cf6;
-  }
-
   .message {
     width: 100%;
-    padding: 4px 2px;
+    padding: 2px 0;
     border: none;
-    border-radius: 0;
     background: transparent;
   }
 
   .message.user {
     width: fit-content;
-    max-width: min(82%, 620px);
+    max-width: min(82%, 600px);
     align-self: flex-end;
-    padding: 12px 16px;
+    padding: 11px 16px;
     border: 1px solid var(--border);
-    border-radius: 16px;
+    border-radius: 18px;
     background: var(--bg-elevated);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
-  }
-
-  .message-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 6px;
-  }
-
-  .message .copy {
-    opacity: 0;
-    transition: opacity 0.14s ease;
-  }
-
-  .message:hover .copy {
-    opacity: 1;
-  }
-
-  .copy,
-  .small {
-    padding: 4px 9px;
-    font-size: 11.5px;
-  }
-
-  .reply-status {
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    margin-top: 4px;
-  }
-
-  .message-role {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.055em;
-    text-transform: uppercase;
-    color: var(--text-secondary);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   }
 
   .message-content {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     font-size: 15px;
-    line-height: 1.65;
+    line-height: 1.62;
     letter-spacing: -0.005em;
     -webkit-font-smoothing: antialiased;
   }
 
-  .tool-activity-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-bottom: 8px;
+  .thinking-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text-secondary);
+    font-size: 13px;
+    padding: 4px 0;
   }
 
-  .tool-activity {
+  .thinking-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .thinking-dots span {
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--text-secondary);
+    animation: lucidPulse 1.2s ease-in-out infinite;
+  }
+
+  .thinking-dots span:nth-child(2) {
+    animation-delay: 0.18s;
+  }
+
+  .thinking-dots span:nth-child(3) {
+    animation-delay: 0.36s;
+  }
+
+  @keyframes lucidPulse {
+    0%, 80%, 100% {
+      opacity: 0.25;
+      transform: scale(0.85);
+    }
+    40% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  .reply-status {
+    color: var(--text-secondary);
+    font-size: 12px;
+    margin-top: 6px;
+  }
+
+  /* Quiet Message Footer */
+  .message-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 8px;
+    min-height: 24px;
+  }
+
+  .message-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .message:hover .message-actions,
+  .message:focus-within .message-actions {
+    opacity: 1;
+  }
+
+  .msg-action-btn {
+    height: 24px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .msg-action-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .msg-action-btn:hover {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .provenance-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 520;
+    opacity: 0.72;
+    transition: opacity 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .provenance-chip:hover {
+    opacity: 1;
+    background: var(--bg-subtle);
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .prov-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--text-secondary);
+  }
+
+  .provenance-chip.verified .prov-dot {
+    background: var(--green);
+  }
+
+  .provenance-chip.unverified .prov-dot {
+    background: var(--amber);
+  }
+
+  .evidence-details {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .badge {
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: 9px;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 560;
+  }
+
+  .badge.verified {
+    color: var(--green);
+    border-color: rgba(40, 167, 69, 0.3);
+    background: rgba(40, 167, 69, 0.12);
+  }
+
+  .badge.unverified {
+    color: var(--amber);
+    border-color: rgba(217, 119, 6, 0.3);
+    background: rgba(217, 119, 6, 0.12);
+  }
+
+  .badge.sharded {
+    color: var(--hud-tx-text);
+    background: rgba(14, 165, 233, 0.12);
+    border-color: rgba(14, 165, 233, 0.3);
+  }
+
+  /* Rolled-Up Tool Activity & Structured Disclosure */
+  .tool-rollup {
+    margin-bottom: 10px;
+    border: 1px solid var(--border);
+    border-radius: 11px;
     background: var(--bg-elevated);
     overflow: hidden;
   }
 
-  .tool-activity-head {
+  .tool-rollup-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .tool-rollup-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .tool-rollup-summary:hover {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .tool-rollup-label {
+    font-weight: 560;
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .tool-rollup-detail {
+    font-size: 12px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .tool-rollup-chevron {
+    margin-left: auto;
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+    transition: transform 0.16s ease;
+  }
+
+  .tool-rollup[open] .tool-rollup-chevron {
+    transform: rotate(90deg);
+  }
+
+  .tool-rollup-body {
+    border-top: 1px solid var(--border);
+    padding: 8px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--bg);
+  }
+
+  .tool-step {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .tool-step:last-child {
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+
+  .tool-step-head {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 6px 10px;
     font-size: 12px;
-    cursor: pointer;
-    user-select: none;
+  }
+
+  .tool-step-name {
+    font-weight: 600;
+    color: var(--text);
   }
 
   .tool-dot {
@@ -2582,6 +5200,7 @@
 
   .tool-dot.run {
     background: var(--accent);
+    animation: lucidPulse 1.1s ease-in-out infinite;
   }
 
   .tool-src {
@@ -2591,49 +5210,116 @@
 
   .tool-status {
     margin-left: auto;
-    font-size: 11px;
+    font-size: 10.5px;
     text-transform: uppercase;
+    letter-spacing: 0.04em;
     color: var(--text-secondary);
   }
 
-  .tool-activity-body {
-    padding: 8px 10px;
-    border-top: 1px solid var(--border);
+  .tool-kv-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+  }
+
+  .approval-kv {
+    margin: 2px 0;
+  }
+
+  .tool-kv-row {
+    display: grid;
+    grid-template-columns: minmax(72px, 120px) minmax(0, 1fr);
+    gap: 8px;
+    font-size: 12px;
+    line-height: 1.45;
+    align-items: baseline;
+  }
+
+  .tool-kv-row.compact {
+    font-size: 11.5px;
+  }
+
+  .tool-kv-key {
+    color: var(--text-secondary);
+    font-weight: 560;
+    text-transform: capitalize;
+    overflow-wrap: anywhere;
+  }
+
+  .tool-kv-val {
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .tool-rendered-out {
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
 
-  .tool-section-label {
-    font-size: 10.5px;
-    font-weight: 700;
-    text-transform: uppercase;
-    color: var(--text-secondary);
+  .tool-item-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
-  .tool-pre {
-    margin: 0;
-    padding: 8px 10px;
-    border-radius: 7px;
+  .tool-item-card {
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .tool-item-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .tool-text-out {
+    padding: 7px 10px;
+    border-radius: 8px;
     background: var(--bg-subtle);
-    font-size: 11.5px;
-    max-height: 180px;
-    overflow: auto;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .tool-more-btn {
+    align-self: flex-start;
+    padding: 2px 8px;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 560;
+  }
+
+  .tool-more-btn:hover {
+    background: var(--bg-subtle);
   }
 
   .approval-card {
     align-self: flex-start;
     width: min(560px, 100%);
-    padding: 12px 14px;
-    border-radius: 12px;
-    border: 1px solid var(--accent);
+    padding: 13px 15px;
+    border-radius: 14px;
+    border: 1px solid var(--border);
     background: var(--bg-elevated);
+    box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
 
   .approval-head {
@@ -2655,128 +5341,467 @@
     flex-wrap: wrap;
   }
 
-  .evidence {
+  .approval-warning-box {
     display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 9px;
+    flex-direction: column;
+    gap: 9px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(217, 119, 6, 0.45);
+    background: rgba(217, 119, 6, 0.1);
   }
 
-  .badge {
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    font-size: 11px;
+  .approval-warning-text {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.48;
+    color: var(--text);
+  }
+
+  .warning-text {
+    color: var(--amber);
+  }
+
+  button.confirm-always-btn {
+    border: 1px solid #92400e;
+    background: #b45309;
+    color: #ffffff;
     font-weight: 600;
   }
 
-  .badge.verified {
-    color: var(--green);
-    background: rgba(40, 167, 69, 0.16);
+  button.confirm-always-btn:hover:not(:disabled) {
+    background: #92400e;
+    border-color: #78350f;
+    color: #ffffff;
   }
 
-  .chat-header-actions {
+  /* Composer Dock (Active Thread — floats over scrolling stream with air gap above glass footer) */
+  .composer-dock {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 30px;
+    width: 100%;
+    max-width: 792px;
+    margin: 0 auto;
+    padding: 0 clamp(12px, 3vw, 24px) 26px;
+    pointer-events: none;
+    z-index: 14;
+  }
+
+  .composer-dock > :global(*) {
+    pointer-events: auto;
+  }
+
+  .jump-bottom-btn {
+    position: absolute;
+    top: -42px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 5;
+  }
+
+  .jump-bottom-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  /* EDWARD-Style Progressive Disclosure Composer Card */
+  .composer-card {
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    background: color-mix(in srgb, var(--bg-elevated) 90%, transparent);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06);
+    overflow: hidden;
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .composer-card:focus-within {
+    border-color: rgba(128, 128, 138, 0.42);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.1);
+  }
+
+  .composer-card.expanded {
+    border-radius: 16px;
+  }
+
+  .composer-main-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    padding: 10px 12px;
+    min-height: 52px;
+  }
+
+  .hidden-file-input {
+    display: none;
+  }
+
+  .tray-toggle-btn {
+    position: relative;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .tray-toggle-btn:hover {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .tray-toggle-btn.open {
+    border-color: var(--border);
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .tray-toggle-btn svg {
+    width: 15px;
+    height: 15px;
+    transition: transform 0.18s ease;
+  }
+
+  .tray-toggle-btn.open svg {
+    transform: rotate(180deg);
+  }
+
+  .tray-active-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+
+  textarea {
+    flex: 1;
+    min-width: 0;
+    min-height: 24px;
+    max-height: 200px;
+    height: 24px;
+    resize: none;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    padding: 4px 0;
+    margin: 0;
+    font: inherit;
+    font-size: 14.5px;
+    line-height: 1.5;
+    box-shadow: none;
+    overflow-y: auto;
+  }
+
+  textarea::placeholder {
+    color: var(--text-secondary);
+    opacity: 0.78;
+  }
+
+  textarea:focus {
+    outline: none;
+    box-shadow: none;
+  }
+
+  .composer-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
-  .chat-close-btn {
+  .inline-model-picker {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 210px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 560;
+    letter-spacing: -0.005em;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .inline-model-picker:hover {
+    background: var(--bg-subtle);
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .inline-model-picker.loading {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    color: var(--text);
+  }
+
+  .inline-model-picker select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+    font-size: 13px;
+  }
+
+  .inline-model-label {
+    pointer-events: none;
+  }
+
+  .model-chevron {
+    width: 12px;
+    height: 12px;
+    opacity: 0.7;
+    flex-shrink: 0;
+    pointer-events: none;
+  }
+
+  .model-vision-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #8b5cf6;
+    flex-shrink: 0;
+    pointer-events: none;
+  }
+
+  .model-loading-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    flex-shrink: 0;
+    pointer-events: none;
+    animation: model-pulse 1.1s ease-in-out infinite;
+  }
+
+  @keyframes model-pulse {
+    0%, 100% {
+      opacity: 0.35;
+      transform: scale(0.85);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.15);
+    }
+  }
+
+  .send-circle-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+  }
+
+  .send-circle-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .send-circle-btn.ready {
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--bg-elevated);
+  }
+
+  .send-circle-btn.ready:hover:not(:disabled) {
+    opacity: 0.88;
+    background: var(--text);
+    transform: translateY(-0.5px);
+  }
+
+  .send-circle-btn.stop-mode {
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--bg-elevated);
+  }
+
+  .send-circle-btn.stop-mode:hover:not(:disabled) {
+    background: var(--red);
+    border-color: var(--red);
+    color: #ffffff;
+  }
+
+  /* Expanded Composer Tray */
+  .composer-tray {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .tray-left,
+  .tray-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tray-icon-btn {
+    position: relative;
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tray-icon-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .tray-icon-btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .tray-icon-btn.active {
+    background: var(--bg-subtle);
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .tray-badge {
+    position: absolute;
+    top: -3px;
+    right: -4px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3.5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 14px;
+    text-align: center;
+  }
+
+  .tray-dot-indicator {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+
+  .tray-status-chip {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 560;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .tray-status-chip.skill {
+    color: var(--text);
+    background: var(--bg-subtle);
+  }
+
+  .tray-status-icon {
     width: 28px;
     height: 28px;
     padding: 0;
     border-radius: 999px;
+    border: 1px solid transparent;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tray-status-icon svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .tray-status-icon.vision {
+    color: #8b5cf6;
+    background: rgba(139, 92, 246, 0.13);
+    border-color: rgba(139, 92, 246, 0.28);
+  }
+
+  .tray-status-icon.muted {
     color: var(--text-secondary);
+    background: var(--bg-subtle);
+    border-color: var(--border);
   }
 
-  .chat-close-btn:hover {
-    color: var(--text);
+  .tray-status-icon.muted:hover:not(:disabled) {
+    color: #8b5cf6;
+    border-color: rgba(139, 92, 246, 0.45);
   }
 
-  .chat-close-btn svg {
-    width: 15px;
-    height: 15px;
-    display: block;
-  }
-
-  .badge.sharded {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+  .tray-status-icon.sharded {
     color: var(--hud-tx-text);
-    background: rgba(14, 165, 233, 0.14);
-    border: 1px solid rgba(14, 165, 233, 0.32);
+    background: rgba(14, 165, 233, 0.13);
+    border-color: rgba(14, 165, 233, 0.28);
   }
 
-  .badge.vision {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: #8b5cf6;
-    background: rgba(124, 58, 237, 0.14);
-    border: 1px solid rgba(124, 58, 237, 0.32);
-  }
-
-  .chat-panel {
-    position: relative;
-  }
-
-  .chat-panel.dragging {
-    outline: 2px dashed rgba(124, 58, 237, 0.7);
-    outline-offset: -4px;
-  }
-
-  .drop-overlay {
-    position: absolute;
-    inset: 0;
-    z-index: 25;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: rgba(15, 23, 42, 0.62);
-    backdrop-filter: blur(4px);
-    pointer-events: none;
-  }
-
-  .drop-card {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    padding: 24px 32px;
-    border-radius: 14px;
-    border: 1.5px dashed rgba(139, 92, 246, 0.75);
-    background: var(--bg-elevated);
-    color: var(--text);
-    text-align: center;
-    box-shadow: var(--shadow);
-  }
-
-  .drop-card span {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .drop-icon {
-    width: 34px;
-    height: 34px;
-    color: #8b5cf6;
-  }
-
+  /* Attached Images Inside Composer & Messages */
   .vision-switch-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     padding: 8px 14px;
-    border-top: 1px solid var(--border);
-    background: rgba(124, 58, 237, 0.1);
-    font-size: 12.5px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(124, 58, 237, 0.08);
+    font-size: 12px;
     color: var(--text);
   }
 
@@ -2784,8 +5809,8 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 10px 14px 4px;
-    border-top: 1px solid var(--border);
+    padding: 10px 12px 8px;
+    border-bottom: 1px solid var(--border);
     background: var(--bg-subtle);
   }
 
@@ -2793,24 +5818,23 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 5px 8px 5px 5px;
+    padding: 4px 7px 4px 4px;
     border-radius: 10px;
     border: 1px solid var(--border);
     background: var(--bg-elevated);
-    max-width: 220px;
+    max-width: 215px;
   }
 
   .pending-thumb-preview {
     padding: 0;
     border: none;
     background: transparent;
-    cursor: pointer;
     flex-shrink: 0;
   }
 
   .pending-thumb-preview img {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
     object-fit: cover;
     border-radius: 6px;
     display: block;
@@ -2830,31 +5854,38 @@
   }
 
   .pending-remove {
+    width: 20px;
+    height: 20px;
+    padding: 0;
     background: transparent;
     border: none;
     color: var(--text-secondary);
-    font-size: 15px;
-    line-height: 1;
-    padding: 2px 4px;
-    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
+  .pending-remove svg {
+    width: 12px;
+    height: 12px;
+  }
+
   .pending-remove:hover {
-    color: var(--red, #dc2626);
+    color: var(--red);
   }
 
   .message-images {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin: 6px 0 8px;
+    margin: 0 0 8px;
   }
 
   .message-image-btn {
     padding: 0;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     overflow: hidden;
     background: var(--bg-subtle);
     cursor: zoom-in;
@@ -2867,22 +5898,42 @@
     object-fit: cover;
   }
 
-  .hidden-file-input {
-    display: none;
-  }
-
-  .attach-btn {
-    display: inline-flex;
+  /* Drag Overlay & Lightbox */
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 25;
+    display: flex;
     align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-    align-self: flex-end;
+    justify-content: center;
+    background: rgba(15, 23, 42, 0.58);
+    backdrop-filter: blur(4px);
+    pointer-events: none;
   }
 
-  .attach-ico {
-    width: 15px;
-    height: 15px;
-    flex-shrink: 0;
+  .drop-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 24px 32px;
+    border-radius: 16px;
+    border: 1.5px dashed rgba(139, 92, 246, 0.75);
+    background: var(--bg-elevated);
+    color: var(--text);
+    text-align: center;
+    box-shadow: var(--shadow);
+  }
+
+  .drop-card span {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .drop-icon {
+    width: 34px;
+    height: 34px;
+    color: #8b5cf6;
   }
 
   .lightbox-backdrop {
@@ -2918,72 +5969,6 @@
     background: var(--bg-elevated);
   }
 
-  .badge-ico {
-    width: 12px;
-    height: 12px;
-    flex-shrink: 0;
-  }
-
-  .badge.unverified {
-    color: var(--amber);
-    background: rgba(217, 119, 6, 0.16);
-  }
-
-  .composer-shell {
-    width: 100%;
-    max-width: 816px;
-    margin: 0 auto;
-    padding: 0 clamp(12px, 3vw, 24px) 16px;
-  }
-
-  .composer {
-    display: flex;
-    align-items: flex-end;
-    gap: 10px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    background: var(--bg-elevated);
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.1);
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
-  }
-
-  .composer:focus-within {
-    border-color: var(--accent);
-    box-shadow: 0 6px 24px rgba(0, 113, 227, 0.14);
-  }
-
-  .composer-shell .vision-switch-banner {
-    border: 1px solid rgba(124, 58, 237, 0.3);
-    border-radius: 12px;
-    margin-bottom: 8px;
-  }
-
-  .composer-shell .pending-images {
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    margin-bottom: 8px;
-    padding: 8px 10px;
-  }
-
-  textarea {
-    flex: 1;
-    min-height: 54px;
-    max-height: 220px;
-    resize: vertical;
-    border: none;
-    background: transparent;
-    padding: 4px 2px;
-    font-size: 14.5px;
-    line-height: 1.55;
-    box-shadow: none;
-  }
-
-  textarea:focus {
-    outline: none;
-    box-shadow: none;
-  }
-
   .truncate {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2992,22 +5977,11 @@
 
   @media (max-width: 640px) {
     .history-sidebar {
-      width: 200px;
+      width: 204px;
     }
 
-    .chat-controls label,
-    select {
-      width: 100%;
-      max-width: none;
-    }
-
-    .toggle {
-      margin-left: 0;
-    }
-
-    .composer {
-      align-items: stretch;
-      flex-direction: column;
+    .inline-model-picker {
+      max-width: 120px;
     }
   }
 </style>

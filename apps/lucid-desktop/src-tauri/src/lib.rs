@@ -46,6 +46,33 @@ const DEFAULT_CHAT_URL: &str = "http://localhost:3000";
 const ALLOWED_LLAMA_CTX_SIZES: [u32; 6] = [8192, 16384, 32768, 65536, 131072, 262144];
 const MIN_HELPER_BUDGET_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_HELPER_BUDGET_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB
+const MAIN_WINDOW_MIN_WIDTH: u32 = 820;
+const MAIN_WINDOW_MIN_HEIGHT: u32 = 540;
+const MAIN_WINDOW_MAX_WIDTH: u32 = 3840;
+const MAIN_WINDOW_MAX_HEIGHT: u32 = 2400;
+
+fn sanitize_saved_window_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width < MAIN_WINDOW_MIN_WIDTH || height < MAIN_WINDOW_MIN_HEIGHT {
+        return None;
+    }
+    Some((
+        width.min(MAIN_WINDOW_MAX_WIDTH),
+        height.min(MAIN_WINDOW_MAX_HEIGHT),
+    ))
+}
+
+fn logical_window_size(
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f64,
+) -> Option<(u32, u32)> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return None;
+    }
+    let w = (f64::from(physical_width) / scale_factor).round() as u32;
+    let h = (f64::from(physical_height) / scale_factor).round() as u32;
+    sanitize_saved_window_size(w, h)
+}
 
 fn default_llama_ctx_size() -> u32 {
     ALLOWED_LLAMA_CTX_SIZES[0]
@@ -160,6 +187,19 @@ struct DesktopPrefs {
     theme: ThemePreference,
     #[serde(default)]
     save_chat_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_height: Option<u32>,
+}
+
+impl DesktopPrefs {
+    fn saved_window_size(&self) -> Option<(u32, u32)> {
+        match (self.window_width, self.window_height) {
+            (Some(w), Some(h)) => sanitize_saved_window_size(w, h),
+            _ => None,
+        }
+    }
 }
 
 impl Default for DesktopPrefs {
@@ -171,6 +211,8 @@ impl Default for DesktopPrefs {
             llama_kv_cache_q8: false,
             theme: ThemePreference::System,
             save_chat_history: false,
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -191,6 +233,7 @@ struct AppController {
     state_dir: PathBuf,
     daemon: Mutex<Option<ManagedDaemon>>,
     prefs: Mutex<DesktopPrefs>,
+    initial_window_size: Option<(u32, u32)>,
     theme_cache: std::sync::RwLock<ThemePreference>,
     settings_update: Mutex<()>,
     http: reqwest::Client,
@@ -203,6 +246,7 @@ impl AppController {
         ensure_private_dir(&state_dir)?;
         let prefs = load_prefs(&state_dir);
         let initial_theme = prefs.theme;
+        let initial_window_size = prefs.saved_window_size();
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -214,6 +258,7 @@ impl AppController {
             state_dir,
             daemon: Mutex::new(None),
             prefs: Mutex::new(prefs),
+            initial_window_size,
             theme_cache: std::sync::RwLock::new(initial_theme),
             settings_update: Mutex::new(()),
             http,
@@ -616,20 +661,19 @@ fn tray_icon_for_theme(theme: tauri::Theme) -> tauri::image::Image<'static> {
     }
 }
 
-fn set_macos_dock_accessory(app: &AppHandle, accessory: bool) {
+fn set_macos_dock_regular(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
-        let policy = if accessory {
-            tauri::ActivationPolicy::Accessory
-        } else {
-            tauri::ActivationPolicy::Regular
-        };
-        let _ = app.set_activation_policy(policy);
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, accessory);
+        let _ = app;
     }
+}
+
+fn should_start_hidden_in_menubar(onboarding_completed: bool, args: &[String]) -> bool {
+    onboarding_completed && args.iter().any(|arg| arg == "--background")
 }
 
 fn hide_popover_window(app: &AppHandle) {
@@ -640,7 +684,7 @@ fn hide_popover_window(app: &AppHandle) {
 
 fn show_main_window(app: &AppHandle, action: Option<&str>) {
     hide_popover_window(app);
-    set_macos_dock_accessory(app, false);
+    set_macos_dock_regular(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -851,6 +895,7 @@ fn macos_launch_agent_plist(exe_path: &Path) -> String {
   <key>ProgramArguments</key>
   <array>
     <string>{escaped}</string>
+    <string>--background</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -1082,8 +1127,8 @@ async fn toggle_sharing(
                 .and_then(|v| v.as_str())
                 .unwrap_or("not_installed");
             if rt_status != "ready" {
-                let mode = if rt_status == "detected_unpinned" {
-                    "pin_existing"
+                let action = if rt_status == "detected_unpinned" {
+                    "pin_detected"
                 } else {
                     "download_pinned"
                 };
@@ -1091,7 +1136,10 @@ async fn toggle_sharing(
                     .api_post(
                         &app,
                         "/api/lucid/runtime/setup",
-                        serde_json::json!({ "mode": mode }),
+                        serde_json::json!({
+                            "action": action,
+                            "confirm_permission": true,
+                        }),
                         Duration::from_secs(300),
                     )
                     .await
@@ -1181,8 +1229,8 @@ async fn complete_onboarding(
                 .and_then(|v| v.as_str())
                 .unwrap_or("not_installed");
             if rt_status != "ready" {
-                let mode = if rt_status == "detected_unpinned" {
-                    "pin_existing"
+                let action = if rt_status == "detected_unpinned" {
+                    "pin_detected"
                 } else {
                     "download_pinned"
                 };
@@ -1190,7 +1238,10 @@ async fn complete_onboarding(
                     .api_post(
                         &app,
                         "/api/lucid/runtime/setup",
-                        serde_json::json!({ "mode": mode }),
+                        serde_json::json!({
+                            "action": action,
+                            "confirm_permission": true,
+                        }),
                         Duration::from_secs(300),
                     )
                     .await;
@@ -1388,6 +1439,30 @@ async fn pull_model(
             "cid": cid,
         }),
         Duration::from_secs(3600),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn activate_chat_model(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    model: String,
+    local_only: bool,
+    unload_others: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    ctrl.api_post(
+        &app,
+        "/api/lucid/models/activate",
+        serde_json::json!({
+            "model": model,
+            "local_only": local_only,
+            "unload_others": unload_others.unwrap_or(true),
+        }),
+        Duration::from_secs(900),
     )
     .await
     .map_err(|e| e.to_string())
@@ -2782,7 +2857,9 @@ pub fn run() {
     }
 
     let state_dir = resolve_state_dir().expect("failed to resolve LUCID state directory");
-    let start_in_menubar = node_onboarding_completed(&state_dir);
+    let launch_args: Vec<String> = std::env::args().collect();
+    let start_in_menubar =
+        should_start_hidden_in_menubar(node_onboarding_completed(&state_dir), &launch_args);
     let controller = Arc::new(AppController::new(state_dir).expect("failed to init LUCID state"));
     let ctrl_for_exit = controller.clone();
     let ctrl_for_boot = controller.clone();
@@ -2859,15 +2936,65 @@ pub fn run() {
             })
             .build(app)?;
 
+            set_macos_dock_regular(app.handle());
+
             if let Some(main_win) = app.get_webview_window("main") {
+                if let Some((w, h)) = ctrl_for_boot.initial_window_size {
+                    let _ = main_win.set_size(tauri::LogicalSize::new(f64::from(w), f64::from(h)));
+                }
                 apply_theme_to_window(&main_win, current_app_theme(app.handle()));
-                let win_for_close = main_win.clone();
+                let win_for_events = main_win.clone();
+                let ctrl_for_resize = ctrl_for_boot.clone();
+                let resize_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                #[cfg(not(target_os = "macos"))]
                 let app_for_close = app.handle().clone();
                 main_win.on_window_event(move |event| match event {
+                    WindowEvent::Resized(physical) => {
+                        let scale = win_for_events.scale_factor().unwrap_or(1.0);
+                        let Some((w, h)) =
+                            logical_window_size(physical.width, physical.height, scale)
+                        else {
+                            return;
+                        };
+                        let seq = resize_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            .wrapping_add(1);
+                        let seq_check = resize_seq.clone();
+                        let ctrl = ctrl_for_resize.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            if seq_check.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                                return;
+                            }
+                            let mut prefs = ctrl.prefs.lock().await;
+                            if prefs.window_width != Some(w) || prefs.window_height != Some(h) {
+                                prefs.window_width = Some(w);
+                                prefs.window_height = Some(h);
+                                let _ = save_prefs(&ctrl.state_dir, &prefs);
+                            }
+                        });
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
+                        if let Ok(physical) = win_for_events.inner_size() {
+                            let scale = win_for_events.scale_factor().unwrap_or(1.0);
+                            if let Some((w, h)) =
+                                logical_window_size(physical.width, physical.height, scale)
+                            {
+                                let ctrl = ctrl_for_resize.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let mut prefs = ctrl.prefs.lock().await;
+                                    if prefs.window_width != Some(w)
+                                        || prefs.window_height != Some(h)
+                                    {
+                                        prefs.window_width = Some(w);
+                                        prefs.window_height = Some(h);
+                                        let _ = save_prefs(&ctrl.state_dir, &prefs);
+                                    }
+                                });
+                            }
+                        }
                         api.prevent_close();
-                        let _ = win_for_close.hide();
-                        set_macos_dock_accessory(&app_for_close, true);
+                        let _ = win_for_events.hide();
                     }
                     #[cfg(not(target_os = "macos"))]
                     WindowEvent::ThemeChanged(theme) => {
@@ -2880,9 +3007,7 @@ pub fn run() {
 
                 if start_in_menubar {
                     let _ = main_win.hide();
-                    set_macos_dock_accessory(app.handle(), true);
                 } else {
-                    set_macos_dock_accessory(app.handle(), false);
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
                 }
@@ -2930,6 +3055,7 @@ pub fn run() {
             refresh_probe,
             set_provide_permission,
             pull_model,
+            activate_chat_model,
             setup_runtime,
             add_model_folder,
             remove_model_folder,
@@ -2954,6 +3080,8 @@ pub fn run() {
             chat_store::move_chat_thread,
             tools_hub::get_tools_hub,
             tools_hub::update_builtin_tools,
+            tools_hub::update_tool_approvals,
+            tools_hub::update_system_prompt,
             tools_hub::save_skill,
             tools_hub::delete_skill,
             tools_hub::import_skill_file,
@@ -2972,9 +3100,21 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building LUCID desktop app");
 
-    app.run(move |_handle, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(move |handle, event| match event {
+        tauri::RunEvent::Exit => {
             tauri::async_runtime::block_on(ctrl_for_exit.stop_daemon());
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                show_main_window(handle, None);
+            }
+        }
+        _ => {
+            let _ = handle;
         }
     });
 }
@@ -3389,8 +3529,19 @@ mod tests {
         ));
         assert!(plist.contains("net.phasebased.lucid"));
         assert!(plist.contains("/Applications/LUCID &amp; Co.app/Contents/MacOS/lucid-desktop"));
+        assert!(plist.contains("<string>--background</string>"));
         assert!(plist.contains("<string>Aqua</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn starts_hidden_only_when_launched_in_background_after_onboarding() {
+        let normal = vec!["lucid-desktop".to_string()];
+        let bg = vec!["lucid-desktop".to_string(), "--background".to_string()];
+        assert!(!should_start_hidden_in_menubar(false, &normal));
+        assert!(!should_start_hidden_in_menubar(true, &normal));
+        assert!(!should_start_hidden_in_menubar(false, &bg));
+        assert!(should_start_hidden_in_menubar(true, &bg));
     }
 
     #[test]
@@ -3486,5 +3637,36 @@ mod tests {
             assert_eq!(roundtrip, expected);
             assert_eq!(roundtrip.to_tauri_theme(), native);
         }
+    }
+
+    #[test]
+    fn desktop_prefs_window_size_validates_and_roundtrips() {
+        // Legacy prefs without window dimensions default to None.
+        let legacy = serde_json::json!({
+            "api_port": 11435,
+            "chat_app_url": "http://127.0.0.1:3000"
+        });
+        let parsed: DesktopPrefs = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.saved_window_size(), None);
+
+        // Retina 2x physical dimensions convert to logical pixels cleanly.
+        assert_eq!(logical_window_size(2400, 1600, 2.0), Some((1200, 800)));
+        // Minimized / below-minimum sizes are rejected.
+        assert_eq!(logical_window_size(0, 0, 2.0), None);
+        assert_eq!(sanitize_saved_window_size(600, 500), None);
+        // Oversized values clamp safely.
+        assert_eq!(
+            sanitize_saved_window_size(9999, 9999),
+            Some((MAIN_WINDOW_MAX_WIDTH, MAIN_WINDOW_MAX_HEIGHT))
+        );
+
+        let prefs = DesktopPrefs {
+            window_width: Some(1280),
+            window_height: Some(860),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: DesktopPrefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.saved_window_size(), Some((1280, 860)));
     }
 }

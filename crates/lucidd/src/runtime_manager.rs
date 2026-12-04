@@ -32,10 +32,10 @@ use crate::node_config::{ensure_private_dir, NodeConfig};
 
 /// Upstream `ggml-org/llama.cpp` release tag pinned for automatic runtime
 /// setup. Every downloadable archive below has its exact upstream SHA-256.
-pub const PINNED_LLAMA_CPP_TAG: &str = "b12651";
+pub const PINNED_LLAMA_CPP_TAG: &str = "b12977";
 
 /// Maximum download size for a pinned `llama.cpp` archive (320 MiB — covers
-/// the ~220 MiB CUDA Linux tarball while rejecting unbounded streams).
+/// the ~230 MiB CUDA Linux tarball while rejecting unbounded streams).
 const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 320 * 1024 * 1024;
 const MAX_DISCOVERED_MODELS: usize = 64;
 const MAX_SCAN_DEPTH: usize = 4;
@@ -60,47 +60,47 @@ impl PinnedLlamaAsset {
     }
 }
 
-/// Verified upstream `ggml-org/llama.cpp` `b12651` release assets.
+/// Verified upstream `ggml-org/llama.cpp` `b12977` release assets.
 pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "macos-arm64-metal",
         backend: "metal",
-        filename: "llama-b12651-bin-macos-arm64.tar.gz",
-        sha256: "264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2",
-        size_bytes: 16_644_358,
+        filename: "llama-b12977-bin-macos-arm64.tar.gz",
+        sha256: "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9",
+        size_bytes: 17_066_377,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-x86_64-cuda",
         backend: "cuda",
-        filename: "llama-b12651-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        sha256: "cb099350c6a025e67eefaa13f2b67b2dcce53e38a0da22476e070d166ef367ea",
-        size_bytes: 220_195_495,
+        filename: "llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        sha256: "894a5a682bf6dd95782b2f3225da8eb042ec99dc1d934b0d6d8ac1088a2b9ef9",
+        size_bytes: 229_754_183,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-x86_64-vulkan",
         backend: "vulkan",
-        filename: "llama-b12651-bin-ubuntu-vulkan-x64.tar.gz",
-        sha256: "0bbcf2093f15c64c8a9bf54b809c9b2c812b982992dc2fbc9b36720c1d32cf13",
-        size_bytes: 36_976_824,
+        filename: "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz",
+        sha256: "0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a",
+        size_bytes: 36_505_403,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-x86_64-cpu",
         backend: "cpu",
-        filename: "llama-b12651-bin-ubuntu-x64.tar.gz",
-        sha256: "17b242259181d5b1b1f7719aba27929700a8b0dab39bfaef1b971a992b397b38",
-        size_bytes: 23_297_838,
+        filename: "llama-b12977-bin-ubuntu-x64.tar.gz",
+        sha256: "59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b",
+        size_bytes: 23_770_604,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-aarch64-cpu",
         backend: "cpu",
-        filename: "llama-b12651-bin-ubuntu-arm64.tar.gz",
-        sha256: "b4a8d17e16a1b42f6a1395dc5cd6967ec0d98005eb3be85b7eb893b082306ed4",
-        size_bytes: 18_813_487,
+        filename: "llama-b12977-bin-ubuntu-arm64.tar.gz",
+        sha256: "529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d",
+        size_bytes: 19_314_037,
     },
     // Windows Vulkan covers AMD Radeon (discrete and APU, e.g. Strix Halo),
     // Intel Arc and NVIDIA GPUs through the GPU vendor's own Vulkan driver.
@@ -110,9 +110,9 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "windows-x86_64-vulkan",
         backend: "vulkan",
-        filename: "llama-b12651-bin-win-vulkan-x64.zip",
-        sha256: "e58fa9a137d8046c69334005ad6fb3e904ddc7e56f2a61ad1b844335826ef3f4",
-        size_bytes: 38_939_211,
+        filename: "llama-b12977-bin-win-vulkan-x64.zip",
+        sha256: "7eb25d19b6279242eadcd6bca45a1ffb2660b7de7fe074014ae6e2dc739c511f",
+        size_bytes: 38_599_391,
     },
 ];
 
@@ -130,21 +130,21 @@ fn is_zip_archive(filename: &str) -> bool {
 }
 
 /// Verified SHA-256 digests of the `ggml-rpc-server` executable inside
-/// [`PINNED_LLAMA_CPP_TAG`] (`b12651`) upstream archives across macOS, Linux,
+/// [`PINNED_LLAMA_CPP_TAG`] (`b12977`) upstream archives across macOS, Linux,
 /// and Windows backends. Heterogeneous cross-OS Slice Quorum pools share the
 /// same `llama.cpp` RPC wire protocol while each OS/arch executes its own
 /// native binary.
 pub const PINNED_GGML_RPC_SERVER_SHA256S: &[&str] = &[
-    // macos-arm64-metal (llama-b12651-bin-macos-arm64.tar.gz)
-    "cc5945ecb7744b0e843acd44115d12729427d4b494820b79b519ebd3114ef8ce",
-    // linux-x86_64-cuda (llama-b12651-bin-ubuntu-cuda-12.8-x64.tar.gz)
+    // macos-arm64-metal (llama-b12977-bin-macos-arm64.tar.gz)
+    "49328546e556f1e8700ef3b3434524ac5d3ae05dbbfde288bd4616c1ddc79a3e",
+    // linux-x86_64-cuda (llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz)
     "7f8f4a788f8c2fee8d2ead139d1a0d97e2336051dff0115f2847229da1dbb156",
     // linux-x86_64-vulkan & linux-x86_64-cpu
     "a8a238a73da848562e08256364fe983b143e343beab89585981af2d56c8c9dde",
-    // linux-aarch64-cpu (llama-b12651-bin-ubuntu-arm64.tar.gz)
+    // linux-aarch64-cpu (llama-b12977-bin-ubuntu-arm64.tar.gz)
     "c7b2129989bce69a5f55589a86715bbedcc65b134cbf100535708e90ce159fc9",
-    // windows-x86_64 (llama-b12651-bin-win-*-x64.zip ggml-rpc-server.exe)
-    "b19e698dc6d084567e684b00a367ec7c34b6169dbeda8cf8001a79b3feacfbe7",
+    // windows-x86_64 (llama-b12977-bin-win-*-x64.zip ggml-rpc-server.exe)
+    "a98d828473998efac984bc7fbf510e9e6f5cf931ddde9a32fb04976ada6ca186",
 ];
 
 /// Returns true when two `ggml-rpc-server` binary digests represent the same
@@ -247,6 +247,19 @@ pub fn is_mmproj_filename(stem: &str) -> bool {
         || lower.starts_with("mmproj.")
         || lower.contains("-mmproj")
         || lower.contains("_mmproj")
+}
+
+/// True when a GGUF file stem represents a speculative Multi-Token Prediction
+/// companion draft file (`mtp-Qwen4-*.gguf`, `*-mtp.gguf`, etc.) rather than a
+/// standalone chat model.
+pub fn is_mtp_draft_filename(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower == "mtp"
+        || lower.starts_with("mtp-")
+        || lower.starts_with("mtp_")
+        || lower.starts_with("mtp.")
+        || lower.ends_with("-mtp")
+        || lower.ends_with("_mtp")
 }
 
 /// Find a verified, non-symlink companion `mmproj*.gguf` projector in the same
@@ -783,6 +796,20 @@ fn find_file_named(dir: &Path, name: &str, max_depth: usize) -> Option<PathBuf> 
     None
 }
 
+/// True when `pinned` lives inside LUCID's managed `runtime/` directory under
+/// an older release tag than [`PINNED_LLAMA_CPP_TAG`]. User-supplied custom
+/// binaries outside `default_runtime_dir()` always return `false`.
+fn is_outdated_managed_runtime(pinned: &Path, rt_dir: &Path) -> bool {
+    let Ok(rel) = pinned.strip_prefix(rt_dir) else {
+        return false;
+    };
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    let expected_prefix = format!("{PINNED_LLAMA_CPP_TAG}-");
+    first.starts_with('b') && !first.starts_with(&expected_prefix)
+}
+
 fn inspect_runtime_status(
     node_cfg: &NodeConfig,
     hardware: &HardwareCapability,
@@ -795,7 +822,17 @@ fn inspect_runtime_status(
             &node_cfg.llama_server_sha256,
         ) {
             (Ok(()), Some(expected)) => match sha256_file_hex(pinned) {
-                Ok(actual) if actual.eq_ignore_ascii_case(expected) => "ready",
+                Ok(actual) if actual.eq_ignore_ascii_case(expected) => {
+                    if downloadable.is_some()
+                        && default_runtime_dir()
+                            .ok()
+                            .is_some_and(|rt_dir| is_outdated_managed_runtime(pinned, &rt_dir))
+                    {
+                        "update_available"
+                    } else {
+                        "ready"
+                    }
+                }
                 Ok(_) => "tampered",
                 Err(_) => "not_installed",
             },
@@ -1720,7 +1757,7 @@ fn scan_gguf_dir_recursive(
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        if is_mmproj_filename(&name) {
+        if is_mmproj_filename(&name) || is_mtp_draft_filename(&name) {
             continue;
         }
         let mmproj = find_sibling_mmproj(&path);
@@ -1972,7 +2009,7 @@ mod tests {
     }
 
     #[test]
-    fn rpc_runtimes_compatible_accepts_cross_os_pinned_b12651_and_rejects_unknown() {
+    fn rpc_runtimes_compatible_accepts_cross_os_pinned_b12977_and_rejects_unknown() {
         let mac_metal = PINNED_GGML_RPC_SERVER_SHA256S[0];
         let linux_cuda = PINNED_GGML_RPC_SERVER_SHA256S[1];
         let win_x64 = PINNED_GGML_RPC_SERVER_SHA256S[4];
@@ -1983,6 +2020,23 @@ mod tests {
         assert!(rpc_runtimes_compatible(&unknown, &unknown));
         assert!(!rpc_runtimes_compatible(mac_metal, &unknown));
         assert!(!rpc_runtimes_compatible(&unknown, linux_cuda));
+    }
+
+    #[test]
+    fn outdated_managed_runtime_detects_older_tag_only_inside_runtime_dir() {
+        let rt_dir = Path::new("/tmp/lucid/runtime");
+        assert!(is_outdated_managed_runtime(
+            Path::new("/tmp/lucid/runtime/b12651-macos-arm64-metal/llama-b12651/llama-server"),
+            rt_dir
+        ));
+        assert!(!is_outdated_managed_runtime(
+            Path::new("/tmp/lucid/runtime/b12977-macos-arm64-metal/llama-b12977/llama-server"),
+            rt_dir
+        ));
+        assert!(!is_outdated_managed_runtime(
+            Path::new("/opt/homebrew/bin/llama-server"),
+            rt_dir
+        ));
     }
 
     #[test]
@@ -2030,6 +2084,8 @@ mod tests {
         .unwrap();
         let mmproj = vision_dir.join("mmproj-gemma-4-12B-BF16.gguf");
         fs::write(&mmproj, b"GGUF\x03\x00\x00\x00projector").unwrap();
+        let mtp = vision_dir.join("mtp-gemma-4-12B-Q4_0.gguf");
+        fs::write(&mtp, b"GGUF\x03\x00\x00\x00draft").unwrap();
 
         let text_dir = dir.path().join("llama-text-only");
         fs::create_dir_all(&text_dir).unwrap();

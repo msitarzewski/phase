@@ -289,6 +289,31 @@ struct PsResponse {
 pub type ResidentModelsProvider =
     Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<ResidentModel>> + Send + Sync>;
 
+/// On-demand model switching action performed by the local worker when the
+/// user selects a different model in Chat.
+#[derive(Debug, Clone)]
+pub enum ModelActivationOp {
+    /// Ensure `model_cid` is warm on the local worker (optionally unloading
+    /// other idle warm generation models first so GPU memory on this device
+    /// and cluster helpers is freed before spawning the replacement).
+    Activate {
+        model_cid: String,
+        local_only: bool,
+        unload_others: bool,
+    },
+    /// Unload idle warm generation models (used when switching Chat to a
+    /// remote peer's model so local/helper GPU memory is released).
+    UnloadIdle,
+}
+
+/// Hook backed by the local GPU worker (when present) to pre-warm or switch
+/// resident models on demand from `POST /api/lucid/models/activate`.
+pub type ModelActivator = Arc<
+    dyn Fn(ModelActivationOp) -> futures::future::BoxFuture<'static, Result<(), WorkerError>>
+        + Send
+        + Sync,
+>;
+
 /// `/api/embed` request. Ollama accepts `input` as either a single string or
 /// an array of strings. Controls that the signed embedding job cannot yet
 /// represent are parsed so the handler can reject them explicitly.
@@ -416,6 +441,7 @@ impl AppState {
             Some(resident_models_provider),
             None,
             None,
+            None,
         )
     }
 
@@ -428,6 +454,7 @@ impl AppState {
         resident_models_provider: ResidentModelsProvider,
         rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
         telemetry: Option<Arc<TelemetryTracker>>,
+        model_activator: Option<ModelActivator>,
     ) -> Router {
         build_router(
             self,
@@ -435,6 +462,7 @@ impl AppState {
             Some(resident_models_provider),
             rpc_traffic,
             telemetry,
+            model_activator,
         )
     }
 }
@@ -449,6 +477,8 @@ struct MonitorState {
     resident_models: Option<ResidentModelsProvider>,
     /// Shared execution-slot queue, for aggregate counters only.
     queue: Option<Arc<SlotQueue>>,
+    /// Optional local GPU worker hook for explicit model switching/pre-warming.
+    model_activator: Option<ModelActivator>,
 }
 
 const MAX_RECENT_TELEMETRY_REQUESTS: usize = 16;
@@ -1115,7 +1145,7 @@ async fn require_loopback_host(request: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState, loopback_bind: bool) -> Router {
-    build_router(state, loopback_bind, None, None, None)
+    build_router(state, loopback_bind, None, None, None, None)
 }
 
 fn build_router(
@@ -1124,12 +1154,14 @@ fn build_router(
     resident_models_provider: Option<ResidentModelsProvider>,
     rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
     telemetry: Option<Arc<TelemetryTracker>>,
+    model_activator: Option<ModelActivator>,
 ) -> Router {
     let monitor = MonitorState {
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
         rpc_traffic,
         resident_models: resident_models_provider.clone(),
         queue: state.router.slot_queue().cloned(),
+        model_activator,
     };
     let app = Router::new()
         .route("/api/chat", post(handle_chat))
@@ -1161,6 +1193,10 @@ fn build_router(
             post(handle_control_probe_refresh).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/lucid/models", get(handle_control_models))
+        .route(
+            "/api/lucid/models/activate",
+            post(handle_control_activate_model).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route(
             "/api/lucid/provide",
             post(handle_control_provide).layer(DefaultBodyLimit::max(4 * 1024)),
@@ -2046,12 +2082,6 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         .discover_network_models()
         .await
         .unwrap_or_default();
-    let authorized_issuers: std::collections::HashSet<_> = state
-        .consumer
-        .authorized_issuers()
-        .iter()
-        .filter_map(|key| crate::registry::peer_id_from_ed25519_pubkey(key).ok())
-        .collect();
 
     let probe_local_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
         node_cfg.cluster_helper_budget_bytes,
@@ -2116,6 +2146,16 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             .find(|r| r.caps.model_cid == m.model_cid)
             .map(|r| r.providers.len())
             .unwrap_or(0);
+        let is_loaded_locally = loaded.iter().any(|c| c.model_cid == m.model_cid);
+        let has_remote_provider = remote
+            .iter()
+            .find(|r| r.caps.model_cid == m.model_cid)
+            .is_some_and(|r| {
+                r.providers
+                    .iter()
+                    .any(|p| state.router.can_request_remote_provider(p))
+            });
+        let can_request = is_loaded_locally || has_remote_provider;
         let fallback_fits_local = probe.hardware.recommended_max_model_bytes == 0
             || m.size_bytes <= probe.hardware.recommended_max_model_bytes;
         let fit = evaluate_model_pool_fit(
@@ -2151,9 +2191,9 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "quantization": serde_json::Value::Null,
             "peer_count": peer_count,
             "on_device": true,
-            "available_locally": true,
+            "available_locally": is_loaded_locally,
             "providing": providing,
-            "can_request": true,
+            "can_request": can_request,
             "supports_vision": supports_vision,
             "modalities": modalities,
             "fits_local": fit.fits_local,
@@ -2278,7 +2318,10 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             continue;
         }
         let cid_hex = net.caps.model_cid.to_hex();
-        let can_request = net.providers.iter().any(|p| authorized_issuers.contains(p));
+        let can_request = net
+            .providers
+            .iter()
+            .any(|p| state.router.can_request_remote_provider(p));
         let fit = evaluate_model_pool_fit(
             0,
             false,
@@ -2338,6 +2381,165 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             },
         }),
     )
+}
+
+fn default_activate_unload_others() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivateModelRequest {
+    model: String,
+    #[serde(default)]
+    local_only: bool,
+    #[serde(default = "default_activate_unload_others")]
+    unload_others: bool,
+}
+
+async fn handle_control_activate_model(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+    Json(req): Json<ActivateModelRequest>,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let model_name = req.model.trim().to_string();
+    if model_name.is_empty() || model_name.len() > 256 {
+        return control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "Invalid model name."}),
+        );
+    }
+
+    let (decision, cid, resolved) =
+        select_chat_route(&state, &model_name, req.local_only, false, false).await;
+
+    let resident_names = async {
+        match monitor.resident_models.as_ref() {
+            Some(provider) => provider()
+                .await
+                .into_iter()
+                .map(|m| m.name)
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        }
+    };
+
+    match &decision.via {
+        RouteVia::Refused { reason } => {
+            tracing::info!(
+                model = %sanitize_for_log(&model_name),
+                "model activation refused by router"
+            );
+            control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error": reason}),
+            )
+        }
+        RouteVia::Peer { .. } => {
+            if req.unload_others {
+                if let Some(activator) = monitor.model_activator.as_ref() {
+                    if let Err(err) = activator(ModelActivationOp::UnloadIdle).await {
+                        tracing::warn!(
+                            model = %sanitize_for_log(&model_name),
+                            error = %err,
+                            "idle local unload failed while switching to remote model"
+                        );
+                    }
+                }
+            }
+            let display_model = resolved.unwrap_or(model_name);
+            let resident_models = resident_names.await;
+            control_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "status": "remote",
+                    "model": display_model,
+                    "route": "peer",
+                    "resident_models": resident_models,
+                }),
+            )
+        }
+        RouteVia::Local | RouteVia::TrustedCircleSharded => {
+            let Some(cid) = cid else {
+                return control_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({"error": "Model CID resolution failed."}),
+                );
+            };
+            let cid_hex = cid.to_hex();
+            let route_str = if matches!(decision.via, RouteVia::TrustedCircleSharded) {
+                crate::shard_plan::ShardTrustTier::TrustedCircle.trust_label()
+            } else {
+                "local"
+            };
+            let display_model = match resolved {
+                Some(name) => name,
+                None => state
+                    .registry
+                    .local_models_async()
+                    .await
+                    .into_iter()
+                    .find(|caps| caps.model_cid == cid)
+                    .map(|caps| caps.model_id)
+                    .unwrap_or_else(|| model_name.clone()),
+            };
+
+            let Some(activator) = monitor.model_activator.as_ref() else {
+                let resident_models = resident_names.await;
+                return control_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "status": "ready",
+                        "model": display_model,
+                        "route": route_str,
+                        "resident_models": resident_models,
+                    }),
+                );
+            };
+
+            let telemetry_guard = monitor.telemetry.begin("activate", &display_model);
+            telemetry_guard.set_routed(&display_model, Some(route_str), Some(route_str));
+            match activator(ModelActivationOp::Activate {
+                model_cid: cid_hex,
+                local_only: req.local_only,
+                unload_others: req.unload_others,
+            })
+            .await
+            {
+                Ok(()) => {
+                    telemetry_guard.finish("activated", Some(route_str), Some(0));
+                    let resident_models = resident_names.await;
+                    control_response(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "status": "loaded",
+                            "model": display_model,
+                            "route": route_str,
+                            "resident_models": resident_models,
+                        }),
+                    )
+                }
+                Err(err) => {
+                    telemetry_guard.fail("error");
+                    tracing::warn!(
+                        model = %sanitize_for_log(&display_model),
+                        error = %err,
+                        "explicit model activation failed"
+                    );
+                    let status = match &err {
+                        WorkerError::Capacity => StatusCode::CONFLICT,
+                        WorkerError::ArtifactUnavailable(_) => StatusCode::NOT_FOUND,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    };
+                    control_response(status, serde_json::json!({"error": err.to_string()}))
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

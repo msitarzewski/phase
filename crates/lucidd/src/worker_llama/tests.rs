@@ -2969,18 +2969,44 @@ fn image_data_url_validates_allowed_magic_bytes_and_rejects_svg_or_mismatches() 
         format!("data:image/gif;base64,{gif_b64}")
     );
 
-    // Valid WebP magic (RIFF....WEBP)
+    // WebP magic (RIFF....WEBP) must fail closed clearly because llama-server's
+    // stb_image decoder does not support WebP.
     let webp_b64 = "UklGRh4AAABXRUJQVlA4";
-    assert_eq!(
-        image_data_url_from_base64(webp_b64).unwrap(),
-        format!("data:image/webp;base64,{webp_b64}")
-    );
+    let webp_raw_err = image_data_url_from_base64(webp_b64).unwrap_err();
+    assert!(webp_raw_err.contains("WebP"));
+    let webp_url_err =
+        image_data_url_from_base64(&format!("data:image/webp;base64,{webp_b64}")).unwrap_err();
+    assert!(webp_url_err.contains("WebP"));
 
     // SVG / HTML / arbitrary text must be rejected.
     let svg_b64 = "PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+";
     assert!(image_data_url_from_base64(svg_b64).is_err());
     assert!(image_data_url_from_base64(&format!("data:image/svg+xml;base64,{svg_b64}")).is_err());
     assert!(image_data_url_from_base64("not-valid-base64!!!").is_err());
+}
+
+#[test]
+fn extract_llama_error_type_keeps_safe_tokens_only() {
+    assert_eq!(
+        extract_llama_error_type(
+            br#"{"error":{"code":500,"message":"Failed to load image /tmp/secret","type":"server_error"}}"#
+        )
+        .as_deref(),
+        Some("server_error")
+    );
+    assert_eq!(
+        extract_llama_error_type(
+            br#"{"error":{"type":"exceed_context_size_error","message":"n_ctx"}}"#
+        )
+        .as_deref(),
+        Some("exceed_context_size_error")
+    );
+    // Reject spaces, paths, or overly long strings that could leak data.
+    assert_eq!(
+        extract_llama_error_type(br#"{"error":{"type":"bad /secret/path"}}"#),
+        None
+    );
+    assert_eq!(extract_llama_error_type(b"not json"), None);
 }
 
 #[test]
@@ -3066,4 +3092,93 @@ fn llama_server_command_attaches_companion_mmproj_or_disables_auto_download() {
         .expect("--mmproj flag present");
     assert_eq!(args_vision[idx + 1], mmproj.to_string_lossy());
     assert!(!args_vision.iter().any(|a| a == "--no-mmproj-auto"));
+}
+
+#[tokio::test]
+async fn unload_idle_other_models_preserves_target_busy_and_embeddings() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("model-a.gguf"), b"GGUF").unwrap();
+    std::fs::write(dir.path().join("model-b.gguf"), b"GGUF").unwrap();
+    std::fs::write(dir.path().join("model-busy.gguf"), b"GGUF").unwrap();
+
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            server_binary_path: test_llama_binary().to_path_buf(),
+            model_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        },
+    );
+
+    let make_stop_aware = |port: u16, instance: u64, model_id: &str, emb: bool| {
+        let (kill, mut kill_rx) = watch::channel(false);
+        let (stopped_tx, stopped) = watch::channel(false);
+        let supervisor = tokio::spawn(async move {
+            let _ = kill_rx.wait_for(|v| *v).await;
+            let _ = stopped_tx.send(true);
+        });
+        Arc::new(LoadedModel {
+            port,
+            api_key: LlamaApiKey::generate().expect("test API key"),
+            last_used: Mutex::new(Instant::now()),
+            failed: Arc::new(Notify::new()),
+            failed_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            kill,
+            stopped,
+            supervisor,
+            residency: Arc::new(Residency::healthy(model_id, emb, false, SystemTime::now())),
+            plan_fingerprint: None,
+            instance,
+        })
+    };
+
+    let idle_a = make_stop_aware(19101, 1, "model-a", false);
+    let target_b = make_stop_aware(19102, 2, "model-b", false);
+    let busy_c = make_stop_aware(19103, 3, "model-busy", false);
+    let emb_a = make_stop_aware(19104, 4, "model-a", true);
+
+    worker
+        .inner
+        .loaded_models
+        .insert("model-a".to_string(), idle_a);
+    worker
+        .inner
+        .loaded_models
+        .insert("model-b".to_string(), target_b);
+    worker
+        .inner
+        .loaded_models
+        .insert("model-busy".to_string(), busy_c.clone());
+    worker
+        .inner
+        .loaded_models
+        .insert("model-a\u{0}emb".to_string(), emb_a);
+
+    // Activating an unavailable model must fail without evicting warm models.
+    let err = worker
+        .activate_model("does-not-exist", false, true)
+        .await
+        .expect_err("missing model should fail");
+    assert!(matches!(err, WorkerError::ArtifactUnavailable(_)));
+    assert!(worker.inner.loaded_models.contains_key("model-a"));
+
+    // Activating already-warm model-b unloads idle model-a, while keeping
+    // model-b, in-flight model-busy (strong_count == 2), and embedding model.
+    worker
+        .activate_model("model-b", false, true)
+        .await
+        .expect("activate already-warm model-b");
+    assert!(!worker.inner.loaded_models.contains_key("model-a"));
+    assert!(worker.inner.loaded_models.contains_key("model-b"));
+    assert!(worker.inner.loaded_models.contains_key("model-busy"));
+    assert!(worker.inner.loaded_models.contains_key("model-a\u{0}emb"));
+
+    // Once the in-flight handle drops, unloading all idle models evicts both
+    // model-b and model-busy, still leaving the embedding instance intact.
+    drop(busy_c);
+    let unloaded = worker.unload_idle_other_models(None).await;
+    assert_eq!(unloaded, 2);
+    assert!(!worker.inner.loaded_models.contains_key("model-b"));
+    assert!(!worker.inner.loaded_models.contains_key("model-busy"));
+    assert!(worker.inner.loaded_models.contains_key("model-a\u{0}emb"));
 }

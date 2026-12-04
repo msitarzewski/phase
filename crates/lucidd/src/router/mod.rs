@@ -1060,6 +1060,14 @@ impl Router {
             && (operator.pinned || allow_open_peers || authorized_issuers.contains(peer))
     }
 
+    /// True when this router is permitted to dispatch a remote inference job to
+    /// `peer` (authorized circle peer, pinned peer, or open peer when enabled,
+    /// and never operator-blocked).
+    pub fn can_request_remote_provider(&self, peer: &PeerId) -> bool {
+        let authorized_issuers = self.authorized_issuers();
+        self.remote_peer_allowed(peer, &authorized_issuers, self.allow_open_peers)
+    }
+
     async fn rank_remote_candidates(
         &self,
         peers: Vec<(PeerId, ModelCapabilities)>,

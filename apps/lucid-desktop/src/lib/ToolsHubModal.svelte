@@ -6,20 +6,61 @@
     type ExternalMcpCandidate,
     type McpServerConfig,
     type SkillDefinition,
+    type ToolApprovalsPatch,
     type ToolsHubSnapshot,
   } from "./chatClient";
 
   interface Props {
     snapshot: ToolsHubSnapshot;
+    initialTab?: "prompt" | "builtins" | "skills" | "mcp";
     onUpdate: (next: ToolsHubSnapshot) => void;
     onClose: () => void;
   }
 
-  let { snapshot, onUpdate, onClose }: Props = $props();
-  let tab = $state<"builtins" | "skills" | "mcp">("builtins");
+  let { snapshot, initialTab = "builtins", onUpdate, onClose }: Props = $props();
+  let tab = $state<"prompt" | "builtins" | "skills" | "mcp">("builtins");
+  let promptDraft = $state("");
+  let promptInitialized = false;
   let busy = $state(false);
   let statusError = $state<string | null>(null);
   let statusNotice = $state<string | null>(null);
+
+  $effect(() => {
+    if (!promptInitialized) {
+      tab = initialTab;
+      promptDraft = snapshot.state.system_prompt ?? "";
+      promptInitialized = true;
+    }
+  });
+
+  const liveDatePreview = $derived.by(() => {
+    const now = new Date();
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+    const formatted = new Intl.DateTimeFormat("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    }).format(now);
+    return `${formatted} (${tz})`;
+  });
+
+  async function saveSystemPrompt() {
+    clearFeedback();
+    busy = true;
+    try {
+      const next = await toolsHubApi.updateSystemPrompt(promptDraft);
+      onUpdate(next);
+      promptDraft = next.state.system_prompt ?? "";
+      statusNotice = promptDraft
+        ? "System prompt saved for all future chats."
+        : "Custom system prompt cleared (automatic date & chart grounding remains active).";
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   // Skill editor state
   let editingSkill = $state<SkillDefinition | null>(null);
@@ -35,6 +76,39 @@
   } | null>(null);
   let discoveredExternal = $state<ExternalMcpCandidate[] | null>(null);
   let testingServerId = $state<string | null>(null);
+
+  const alwaysAllowedList = $derived(snapshot.state.always_allowed_tools ?? []);
+
+  function toolDisplayName(wireName: string): string {
+    const match = snapshot.active_tool_definitions.find((t) => t.name === wireName);
+    if (match) return match.display_name;
+    switch (wireName) {
+      case "web_search":
+        return "Web Search";
+      case "web_fetch":
+        return "Web Fetch";
+      case "list_local_folder":
+        return "List Local Folder";
+      case "read_local_file":
+        return "Read Local File";
+      default:
+        return wireName;
+    }
+  }
+
+  async function saveToolApprovals(patch: ToolApprovalsPatch, notice?: string) {
+    clearFeedback();
+    busy = true;
+    try {
+      const next = await toolsHubApi.updateToolApprovals(patch);
+      onUpdate(next);
+      if (notice) statusNotice = notice;
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   function clearFeedback() {
     statusError = null;
@@ -351,10 +425,32 @@
           Everything runs locally on this device after Ed25519 receipt verification. Zero JSON editing.
         </p>
       </div>
-      <button class="ghost close-x" onclick={onClose} aria-label="Close">Close</button>
+      <button
+        type="button"
+        class="ghost hub-close-btn"
+        onclick={onClose}
+        aria-label="Close"
+        title="Close (Esc)"
+      >
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 5l10 10M15 5 5 15" />
+        </svg>
+      </button>
     </header>
 
     <div class="hub-tabs" role="tablist">
+      <button
+        class="hub-tab"
+        class:active={tab === "prompt"}
+        onclick={() => {
+          clearFeedback();
+          tab = "prompt";
+        }}
+        role="tab"
+        aria-selected={tab === "prompt"}
+      >
+        System Prompt{#if (snapshot.state.system_prompt ?? "").trim()} · On{/if}
+      </button>
       <button
         class="hub-tab"
         class:active={tab === "builtins"}
@@ -401,7 +497,61 @@
     {/if}
 
     <div class="hub-body">
-      {#if tab === "builtins"}
+      {#if tab === "prompt"}
+        <div class="prompt-panel">
+          <div class="prompt-grounding-card">
+            <div class="tool-title">
+              <strong>Automatic Grounding (Always On)</strong>
+              <span class="mini-pill">Local Clock</span>
+            </div>
+            <p class="prompt-note">
+              Every chat automatically receives today’s real date (<strong>{liveDatePreview}</strong>),
+              instructions to anchor web searches to today rather than training cutoff dates, and
+              LUCID’s native interactive rendering capabilities (<code>```chart</code> Chart.js JSON,
+              <code>```mermaid</code> diagrams, KaTeX math, and sandboxed HTML/SVG).
+            </p>
+          </div>
+
+          <label class="prompt-editor-label">
+            <div class="prompt-editor-head">
+              <strong>Custom System Instructions</strong>
+              <span class="prompt-counter">{promptDraft.length} / 8192</span>
+            </div>
+            <textarea
+              class="prompt-textarea"
+              rows="8"
+              maxlength="8192"
+              placeholder="Optional instructions applied to every chat (e.g., tone, coding conventions, domain context, preferred citation format)…"
+              bind:value={promptDraft}
+              disabled={busy}
+            ></textarea>
+          </label>
+
+          <div class="prompt-actions">
+            <button
+              type="button"
+              class="primary small"
+              onclick={saveSystemPrompt}
+              disabled={busy || promptDraft.trim() === (snapshot.state.system_prompt ?? "").trim()}
+            >
+              Save System Prompt
+            </button>
+            {#if promptDraft.trim().length > 0 || (snapshot.state.system_prompt ?? "").trim().length > 0}
+              <button
+                type="button"
+                class="ghost small"
+                onclick={() => {
+                  promptDraft = "";
+                  void saveSystemPrompt();
+                }}
+                disabled={busy}
+              >
+                Clear
+              </button>
+            {/if}
+          </div>
+        </div>
+      {:else if tab === "builtins"}
         <div class="card-list">
           <label class="tool-card">
             <div class="tool-info">
@@ -525,7 +675,7 @@
             <div class="tool-info">
               <strong>Auto-approve Date &amp; Calculator</strong>
               <span class="tool-desc">
-                Web search, page fetches, local file reads, and MCP tools always ask before executing.
+                Pure local tools run without asking. Other tools follow your approval choices below.
               </span>
             </div>
             <input
@@ -535,6 +685,61 @@
               onchange={(e) => saveBuiltins({ auto_approve_safe_tools: e.currentTarget.checked })}
             />
           </label>
+
+          <div class="tool-card column subtle">
+            <div class="tool-row">
+              <div class="tool-info">
+                <div class="tool-title">
+                  <strong>Always-Allowed Tools</strong>
+                  {#if alwaysAllowedList.length > 0}
+                    <span class="mini-pill">{alwaysAllowedList.length} saved</span>
+                  {/if}
+                </div>
+                <span class="tool-desc">
+                  Tools you chose <strong>Always</strong> for in chat run automatically across all chats.
+                  Other tools still ask before running.
+                </span>
+              </div>
+              {#if alwaysAllowedList.length > 0}
+                <button
+                  type="button"
+                  class="ghost small"
+                  disabled={busy}
+                  onclick={() =>
+                    saveToolApprovals(
+                      { always_allowed_tools: [], always_allow_all_tools: false },
+                      "Reset all saved tool approvals.",
+                    )}
+                >
+                  Reset All
+                </button>
+              {/if}
+            </div>
+
+            {#if alwaysAllowedList.length > 0}
+              <div class="folder-chips">
+                {#each alwaysAllowedList as toolName (toolName)}
+                  <span class="folder-chip">
+                    <span title={toolName}>{toolDisplayName(toolName)}</span>
+                    <button
+                      type="button"
+                      class="chip-x"
+                      onclick={() =>
+                        saveToolApprovals({ remove_always_allowed_tool: toolName })}
+                      disabled={busy}
+                      aria-label={`Revoke always-allow for ${toolDisplayName(toolName)}`}
+                    >
+                      ×
+                    </button>
+                  </span>
+                {/each}
+              </div>
+            {:else}
+              <span class="tool-desc">
+                None yet. Click <strong>Always</strong> on a tool approval prompt in chat to allow that specific tool across all chats.
+              </span>
+            {/if}
+          </div>
         </div>
       {:else if tab === "skills"}
         <div class="section-bar">
@@ -802,20 +1007,48 @@
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
-    padding: 16px 18px 12px;
+    gap: 16px;
+    padding: 20px 20px 16px 24px;
     border-bottom: 1px solid var(--border);
   }
 
   .hub-header h3 {
     margin: 0;
-    font-size: 16px;
+    font-size: 18px;
+    line-height: 1.3;
   }
 
   .hub-sub {
-    margin: 3px 0 0;
+    margin: 4px 0 0;
     font-size: 12.5px;
+    line-height: 1.45;
     color: var(--text-secondary);
+  }
+
+  .hub-close-btn {
+    width: 30px;
+    height: 30px;
+    margin-top: -3px;
+    margin-right: -2px;
+    padding: 0;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .hub-close-btn:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--bg-subtle);
+  }
+
+  .hub-close-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
   }
 
   .hub-tabs {
@@ -1059,5 +1292,80 @@
   input[type="checkbox"] {
     width: auto;
     cursor: pointer;
+  }
+
+  .prompt-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .prompt-grounding-card {
+    padding: 12px 14px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .prompt-note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+
+  .prompt-note code {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+  }
+
+  .prompt-editor-label {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .prompt-editor-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+
+  .prompt-counter {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .prompt-textarea {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.55;
+    resize: vertical;
+  }
+
+  .prompt-textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .prompt-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 </style>

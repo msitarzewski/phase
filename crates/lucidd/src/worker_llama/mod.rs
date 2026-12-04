@@ -1603,6 +1603,93 @@ impl LlamaCppWorker {
             // returns or removes one entry.
         }
     }
+
+    /// Unload warm generation models other than `keep_model_id` that currently
+    /// have no active requests (`Arc::strong_count == 1`). Reaping their
+    /// subprocesses closes loopback `--rpc` proxies and immediately releases
+    /// GPU memory on this machine and any trusted-circle cluster helpers.
+    pub async fn unload_idle_other_models(&self, keep_model_id: Option<&str>) -> usize {
+        let _load_guard = self.inner.load_gate.lock().await;
+        let candidates: Vec<(String, u64)> = self
+            .inner
+            .loaded_models
+            .iter()
+            .filter(|entry| {
+                let key = entry.key();
+                // Leave embedding instances and the requested target untouched.
+                if key.contains('\u{0}') {
+                    return false;
+                }
+                if keep_model_id.is_some_and(|keep| keep == key) {
+                    return false;
+                }
+                Arc::strong_count(entry.value()) == 1
+            })
+            .map(|entry| (entry.key().clone(), entry.value().instance))
+            .collect();
+        let mut unloaded = 0usize;
+        for (key, instance) in candidates {
+            let Some((_, model)) = self.inner.loaded_models.remove_if(&key, |_, model| {
+                model.instance == instance && Arc::strong_count(model) == 1
+            }) else {
+                continue;
+            };
+            tracing::info!(
+                model = %key,
+                "unloading idle llama-server model for explicit model switch"
+            );
+            model.shutdown();
+            if !model.wait_stopped(SUPERVISOR_STOP_TIMEOUT).await {
+                tracing::warn!(
+                    model = %key,
+                    "switched-out llama-server supervisor did not stop in time"
+                );
+            }
+            unloaded += 1;
+        }
+        unloaded
+    }
+
+    /// Pre-warm a local generation model on demand (for example when switching
+    /// models in the desktop chat picker). Validates that the target model is
+    /// available and permitted before unloading other idle models so a failed
+    /// or refused switch never evicts a healthy warm model.
+    pub async fn activate_model(
+        &self,
+        model_id: &str,
+        local_only: bool,
+        unload_others: bool,
+    ) -> Result<(), WorkerError> {
+        self.require_rpc_offload_allowed()?;
+        if let Err(detail) = resolve_model_path(&self.inner.config.model_dir, model_id) {
+            tracing::warn!(
+                model = %model_id,
+                reason = %detail,
+                "model activation path resolution rejected"
+            );
+            return Err(WorkerError::ArtifactUnavailable("model unavailable".into()));
+        }
+        if let Some(quorum) = &self.inner.config.cluster_quorum {
+            match quorum.spawn_plan(model_id) {
+                SpawnPlan::Ready(plan) => {
+                    if local_only && plan.uses_helpers() {
+                        return Err(local_only_offload_refused(model_id));
+                    }
+                }
+                SpawnPlan::NotReady(reason) => return Err(WorkerError::Other(reason)),
+                SpawnPlan::Unmanaged => {}
+            }
+        } else if local_only && self.uses_rpc_layer_offload() {
+            return Err(local_only_offload_refused(model_id));
+        }
+
+        if unload_others {
+            self.unload_idle_other_models(Some(model_id)).await;
+        }
+        let model = self.ensure_loaded(model_id, false, local_only).await?;
+        require_local_instance(&model, local_only)?;
+        Ok(())
+    }
 }
 
 impl Worker for LlamaCppWorker {
@@ -3009,7 +3096,9 @@ fn decode_b64_prefix(b64: &str, max_bytes: usize) -> Result<Vec<u8>, &'static st
 }
 
 /// Validate a base64 image (raw base64 or `data:image/...;base64,...`) against
-/// strict PNG, JPEG, WebP, or GIF magic bytes and return a normalized data URL.
+/// strict PNG, JPEG, or GIF magic bytes and return a normalized data URL.
+/// WebP is rejected explicitly because `llama-server`'s `stb_image` decoder
+/// does not support WebP and fails at inference time.
 pub(crate) fn image_data_url_from_base64(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     let (declared_mime, payload) = if let Some(rest) = trimmed.strip_prefix("data:") {
@@ -3022,9 +3111,13 @@ pub(crate) fn image_data_url_from_base64(raw: &str) -> Result<String, &'static s
         let normalized_mime = match mime.to_ascii_lowercase().as_str() {
             "image/png" => "image/png",
             "image/jpeg" | "image/jpg" => "image/jpeg",
-            "image/webp" => "image/webp",
             "image/gif" => "image/gif",
-            _ => return Err("unsupported image type; allowed types are PNG, JPEG, WebP, and GIF"),
+            "image/webp" => {
+                return Err(
+                    "WebP images are not supported by the llama.cpp vision backend; convert to PNG, JPEG, or GIF",
+                );
+            }
+            _ => return Err("unsupported image type; allowed types are PNG, JPEG, and GIF"),
         };
         (Some(normalized_mime), data)
     } else {
@@ -3041,11 +3134,13 @@ pub(crate) fn image_data_url_from_base64(raw: &str) -> Result<String, &'static s
     } else if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "image/jpeg"
     } else if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
-        "image/webp"
+        return Err(
+            "WebP images are not supported by the llama.cpp vision backend; convert to PNG, JPEG, or GIF",
+        );
     } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         "image/gif"
     } else {
-        return Err("unsupported image format; allowed types are PNG, JPEG, WebP, and GIF");
+        return Err("unsupported image format; allowed types are PNG, JPEG, and GIF");
     };
 
     if let Some(declared) = declared_mime {
@@ -3292,6 +3387,25 @@ impl InferenceTimeouts {
     }
 }
 
+/// Extract a safe, bounded structured `error.type` identifier (ASCII
+/// alphanumeric / `_` / `-`, up to 64 bytes) from a llama-server JSON error
+/// payload for local diagnostic logging. Never returns raw `error.message`
+/// text, which may echo prompt fragments or internal paths.
+fn extract_llama_error_type(body: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let raw = parsed.get("error")?.get("type")?.as_str()?;
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
 /// Drive a single inference: render the prompt, fire `POST /completion`
 /// with `stream: true`, decode SSE frames into [`JobEvent::Output`], and
 /// produce a signed receipt at the end.
@@ -3356,23 +3470,43 @@ fn run_inference<D: SseFrameDecoder>(
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 let status = r.status();
-                if let Err(error) = read_limited_body(r, MAX_BACKEND_ERROR_BODY_BYTES).await {
-                    if matches!(error, BackendBodyReadError::TooLarge { .. }) {
-                        // A backend that violates its response envelope is
-                        // not safe to reuse. Dropping the response cancels
-                        // the request; shutdown also terminates the child.
-                        model.shutdown();
+                match read_limited_body(r, MAX_BACKEND_ERROR_BODY_BYTES).await {
+                    Err(error) => {
+                        if matches!(error, BackendBodyReadError::TooLarge { .. }) {
+                            // A backend that violates its response envelope is
+                            // not safe to reuse. Dropping the response cancels
+                            // the request; shutdown also terminates the child.
+                            model.shutdown();
+                        }
+                        tracing::warn!(
+                            port = model.port,
+                            endpoint,
+                            status = %status,
+                            error = %error,
+                            "llama-server returned non-success status with unreadable error body"
+                        );
+                        yield emit_final_error(
+                            &mut producer,
+                            &identity,
+                            manifest_hash,
+                            0,
+                            0,
+                            started_at,
+                            format!("llama-server returned {status}; {error}"),
+                        );
+                        return;
                     }
-                    yield emit_final_error(
-                        &mut producer,
-                        &identity,
-                        manifest_hash,
-                        0,
-                        0,
-                        started_at,
-                        format!("llama-server returned {status}; {error}"),
-                    );
-                    return;
+                    Ok(body_bytes) => {
+                        let error_type = extract_llama_error_type(&body_bytes);
+                        tracing::warn!(
+                            port = model.port,
+                            endpoint,
+                            status = %status,
+                            error_type = error_type.as_deref().unwrap_or("unknown"),
+                            body_bytes = body_bytes.len(),
+                            "llama-server returned non-success status"
+                        );
+                    }
                 }
                 // Do not echo raw backend error text into signed receipts or
                 // remote error responses: backend messages may quote prompt

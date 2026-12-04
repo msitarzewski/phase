@@ -678,7 +678,7 @@ pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server";
 #[cfg(windows)]
 pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 
-/// SHA-256 of `ggml-rpc-server` inside each pinned `b12651` archive of
+/// SHA-256 of `ggml-rpc-server` inside each pinned `b12977` archive of
 /// [`crate::runtime_manager::PINNED_LLAMA_ASSETS`], keyed by `platform_id`.
 /// Each digest was taken from an archive whose own pinned SHA-256 matched.
 ///
@@ -690,7 +690,7 @@ pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
     (
         "macos-arm64-metal",
-        "cc5945ecb7744b0e843acd44115d12729427d4b494820b79b519ebd3114ef8ce",
+        "49328546e556f1e8700ef3b3434524ac5d3ae05dbbfde288bd4616c1ddc79a3e",
     ),
     (
         "linux-x86_64-cuda",
@@ -710,7 +710,7 @@ pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
     ),
     (
         "windows-x86_64-vulkan",
-        "b19e698dc6d084567e684b00a367ec7c34b6169dbeda8cf8001a79b3feacfbe7",
+        "a98d828473998efac984bc7fbf510e9e6f5cf931ddde9a32fb04976ada6ca186",
     ),
 ];
 
@@ -2574,10 +2574,10 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             );
             assert_eq!(located.sha256(), digest);
 
-            // Production pins accept only the real b12651 bytes.
+            // Production pins accept only the real b12977 bytes.
             let unpinned = locate_pinned_ggml_rpc_server(&fixture.llama_server, owner).unwrap_err();
             assert!(
-                format!("{unpinned:#}").contains("not the pinned b12651"),
+                format!("{unpinned:#}").contains("not the pinned b12977"),
                 "{unpinned:#}"
             );
             // Never resolved through PATH or a relative path.
@@ -2692,7 +2692,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         #[test]
         fn pinned_rpc_server_digests_cover_every_pinned_llama_asset() {
             for asset in crate::runtime_manager::PINNED_LLAMA_ASSETS {
-                assert_eq!(asset.tag, "b12651");
+                assert_eq!(asset.tag, crate::runtime_manager::PINNED_LLAMA_CPP_TAG);
                 let pinned = PINNED_GGML_RPC_SERVER_SHA256
                     .iter()
                     .find(|(platform, _)| *platform == asset.platform_id)

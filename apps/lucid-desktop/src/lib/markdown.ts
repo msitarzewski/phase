@@ -8,6 +8,7 @@ export type RichSegment =
   | { kind: "markdown"; html: string }
   | { kind: "code"; lang: string; code: string; highlightedHtml: string; closed: boolean }
   | { kind: "mermaid"; code: string; highlightedHtml: string; closed: boolean }
+  | { kind: "chart"; code: string; highlightedHtml: string; closed: boolean }
   | {
       kind: "html";
       lang: "html" | "svg";
@@ -141,16 +142,33 @@ function renderMarkdownWithMath(source: string): string {
     stash(`<div class="katex-block">${renderKatex(expr, true)}</div>`),
   );
 
-  // 3. Inline math: \(...\) and $...$ (avoiding plain currency like "$5 and $10").
+  // 3. Inline math: \(...\) and $...$ (avoiding currency like "$5 and $10" and
+  //    stock tickers like "($ANT) and ($NVDA)").
   text = text.replace(/\\\((.+?)\\\)/g, (_m, expr: string) => stash(renderKatex(expr, false)));
-  text = text.replace(/(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\d)/g, (full, prefix: string, expr: string) => {
-    // Skip obvious currency pairs like "$5 and $10" where the inside has spaces
-    // around words without LaTeX commands or math operators.
-    if (/^\d[\d,.]*\s+[a-zA-Z]/.test(expr) && !/[\\^_{}=+\-*/<>]/.test(expr)) {
-      return full;
-    }
-    return `${prefix}${stash(renderKatex(expr, false))}`;
-  });
+  text = text.replace(
+    /(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?![0-9A-Za-z])/g,
+    (full, prefix: string, expr: string) => {
+      // Skip Markdown emphasis markers (`**`, `__`) accidentally spanned across two `$` signs.
+      if (/\*\*|__/.test(expr)) {
+        return full;
+      }
+      // Skip obvious currency spans like "$5 and $10" without LaTeX commands/operators.
+      if (/^\d[\d,.]*\s+[a-zA-Z]/.test(expr) && !/[\\^_{}=+\-*/<>]/.test(expr)) {
+        return full;
+      }
+      // Skip spans with unbalanced parentheses (e.g. "$ANT) and ($NVDA" or prose between `$`).
+      let parenDepth = 0;
+      for (const ch of expr) {
+        if (ch === "(") parenDepth += 1;
+        else if (ch === ")") parenDepth -= 1;
+        if (parenDepth < 0) return full;
+      }
+      if (parenDepth !== 0) {
+        return full;
+      }
+      return `${prefix}${stash(renderKatex(expr, false))}`;
+    },
+  );
 
   // 4. Restore inline code spans so Marked renders them normally.
   text = text.replace(/\uE000LUCIDCODE(\d+)\uE001/g, (_m, idx: string) => codeSpans[Number(idx)] ?? "");
@@ -259,6 +277,16 @@ function parseBodySegments(body: string): RichSegment[] {
         kind: "mermaid",
         code,
         highlightedHtml: highlightCode(code, "plaintext"),
+        closed,
+      });
+      return;
+    }
+
+    if (lang === "chart" || lang === "chartjs" || lang === "chart-js") {
+      segments.push({
+        kind: "chart",
+        code,
+        highlightedHtml: highlightCode(code, "json"),
         closed,
       });
       return;

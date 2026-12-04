@@ -649,7 +649,7 @@
             {telemetry?.cluster.tensor_split ?? (telemetryQuorum ? telemetryQuorum.state : "100%")}
           </text>
           <text x="118" y="146" class="flow-node-mono">
-            {truncateLabel(latestReq?.model ?? telemetry?.cluster.resident_models[0] ?? "No active model", 28)}
+            {truncateLabel(activeReq?.model ?? telemetry?.cluster.resident_models[0] ?? latestReq?.model ?? "No active model", 28)}
           </text>
           <text x="118" y="160" class="flow-node-sub" class:queued-fill={Boolean(queuedReq)}>
             {latestReq

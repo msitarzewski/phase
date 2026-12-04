@@ -30,8 +30,8 @@ Point an Ollama-compatible client at `http://localhost:11434`. The supported end
 | `POST /api/lucid/pull` | JSON | Permission-gated P2P verified model download/resume |
 | `GET /api/lucid/peers` | JSON | Connected libp2p peers & active transport paths (`direct` / `relayed`) |
 | `POST /api/lucid/settings` | JSON | Hot-update `policy.toml` / `node.toml` (`manual_pause`, `thermal_limit_c`, `cluster_enabled`, etc.) |
-| `GET /api/lucid/runtime` | JSON | Inspect pinned `llama.cpp b12651` runtime status |
-| `POST /api/lucid/runtime/setup` | JSON | Permission-gated SHA-256-verified `llama.cpp b12651` download or pin |
+| `GET /api/lucid/runtime` | JSON | Inspect pinned `llama.cpp b12977` runtime status |
+| `POST /api/lucid/runtime/setup` | JSON | Permission-gated SHA-256-verified `llama.cpp b12977` download or pin |
 | `POST /api/lucid/enroll` | JSON | Bearer-authenticated opaque network invitation enrollment |
 | `POST /api/lucid/invitations` | JSON | Bearer-authenticated one-time invitation creation on a serving or shard-worker node |
 | `GET /api/lucid/cluster` | JSON | Tier-1 Trusted-Circle cluster status, `cluster_enabled`, loopback bridge status, & inspectable GGUF layer counts |

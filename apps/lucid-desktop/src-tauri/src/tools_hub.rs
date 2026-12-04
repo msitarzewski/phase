@@ -136,6 +136,12 @@ pub struct ToolsHubState {
     pub skills: Vec<SkillDefinition>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub always_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub always_allow_all_tools: bool,
 }
 
 impl Default for ToolsHubState {
@@ -144,6 +150,9 @@ impl Default for ToolsHubState {
             builtins: BuiltinToolsConfig::default(),
             skills: default_starter_skills(),
             mcp_servers: Vec::new(),
+            system_prompt: String::new(),
+            always_allowed_tools: Vec::new(),
+            always_allow_all_tools: false,
         }
     }
 }
@@ -201,6 +210,15 @@ fn default_starter_skills() -> Vec<SkillDefinition> {
             instructions: "When explaining architectures, protocols, or workflows, include a clean ```mermaid fenced diagram (flowchart TD/LR or sequenceDiagram) with quoted labels for any parentheses or special characters, followed by a concise breakdown.".to_string(),
             enabled: false,
             attached_tools: Vec::new(),
+        },
+        SkillDefinition {
+            id: "starter-chart".to_string(),
+            name: "Data Visualizer".to_string(),
+            trigger: "chart".to_string(),
+            description: "Builds interactive Chart.js line, bar, pie, and radar charts.".to_string(),
+            instructions: "Output an interactive chart inside a fenced ```chart block containing strict Chart.js JSON: {\"type\":\"line|bar|pie|doughnut|radar|scatter\",\"data\":{\"labels\":[...],\"datasets\":[{\"label\":\"Series\",\"data\":[...]}]},\"options\":{\"plugins\":{\"title\":{\"display\":true,\"text\":\"Chart Title\"}}}}. Use valid JSON only (double quotes, no comments, no JS functions), followed by concise analytical takeaways.".to_string(),
+            enabled: false,
+            attached_tools: vec!["web_search".to_string()],
         },
         SkillDefinition {
             id: "starter-research".to_string(),
@@ -1678,6 +1696,73 @@ pub async fn get_tools_hub(
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
 
+const MAX_SYSTEM_PROMPT_CHARS: usize = 8_192;
+const MAX_ALWAYS_ALLOWED_TOOLS: usize = 128;
+const MAX_TOOL_NAME_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolApprovalsPatch {
+    #[serde(default)]
+    pub always_allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub add_always_allowed_tool: Option<String>,
+    #[serde(default)]
+    pub remove_always_allowed_tool: Option<String>,
+    #[serde(default)]
+    pub always_allow_all_tools: Option<bool>,
+}
+
+fn sanitize_tool_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TOOL_NAME_CHARS {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn apply_tool_approvals_patch(state: &mut ToolsHubState, patch: ToolApprovalsPatch) {
+    if let Some(list) = patch.always_allowed_tools {
+        let mut deduped = Vec::new();
+        for item in list {
+            if let Some(clean) = sanitize_tool_name(&item) {
+                if !deduped.iter().any(|existing| existing == &clean) {
+                    deduped.push(clean);
+                    if deduped.len() >= MAX_ALWAYS_ALLOWED_TOOLS {
+                        break;
+                    }
+                }
+            }
+        }
+        state.always_allowed_tools = deduped;
+    }
+    if let Some(add) = patch.add_always_allowed_tool {
+        if let Some(clean) = sanitize_tool_name(&add) {
+            if !state
+                .always_allowed_tools
+                .iter()
+                .any(|existing| existing == &clean)
+                && state.always_allowed_tools.len() < MAX_ALWAYS_ALLOWED_TOOLS
+            {
+                state.always_allowed_tools.push(clean);
+            }
+        }
+    }
+    if let Some(remove) = patch.remove_always_allowed_tool {
+        let target = remove.trim();
+        state.always_allowed_tools.retain(|item| item != target);
+    }
+    if let Some(allow_all) = patch.always_allow_all_tools {
+        state.always_allow_all_tools = allow_all;
+    }
+}
+
 #[tauri::command]
 pub async fn update_builtin_tools(
     window: WebviewWindow,
@@ -1687,6 +1772,38 @@ pub async fn update_builtin_tools(
     require_main_window(&window)?;
     let mut state = load_tools_state(&ctrl.state_dir);
     state.builtins = builtins;
+    save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_tool_approvals(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    patch: ToolApprovalsPatch,
+) -> Result<ToolsHubSnapshot, String> {
+    require_main_window(&window)?;
+    let mut state = load_tools_state(&ctrl.state_dir);
+    apply_tool_approvals_patch(&mut state, patch);
+    save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_system_prompt(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    system_prompt: String,
+) -> Result<ToolsHubSnapshot, String> {
+    require_main_window(&window)?;
+    let trimmed = system_prompt.trim();
+    if trimmed.chars().count() > MAX_SYSTEM_PROMPT_CHARS {
+        return Err(format!(
+            "System prompt exceeds the {MAX_SYSTEM_PROMPT_CHARS}-character limit."
+        ));
+    }
+    let mut state = load_tools_state(&ctrl.state_dir);
+    state.system_prompt = trimmed.to_string();
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
@@ -1956,5 +2073,66 @@ mod tests {
         assert_eq!(hits[0].0, "LUCID Network");
         assert_eq!(hits[0].1, "https://phasebased.net/");
         assert!(hits[0].2.contains("Private verified AI"));
+    }
+
+    #[test]
+    fn tool_approvals_patch_persists_dedupes_and_revokes_cleanly() {
+        // Legacy state without approval fields deserializes with safe defaults.
+        let mut state: ToolsHubState = serde_json::from_str("{}").expect("legacy state defaults");
+        assert!(state.always_allowed_tools.is_empty());
+        assert!(!state.always_allow_all_tools);
+
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                add_always_allowed_tool: Some("web_search".to_string()),
+                ..Default::default()
+            },
+        );
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                add_always_allowed_tool: Some("web_search".to_string()),
+                ..Default::default()
+            },
+        );
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                add_always_allowed_tool: Some("web_fetch".to_string()),
+                ..Default::default()
+            },
+        );
+        // Invalid characters are rejected silently.
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                add_always_allowed_tool: Some("bad tool; rm -rf".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.always_allowed_tools, vec!["web_search", "web_fetch"]);
+
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                remove_always_allowed_tool: Some("web_search".to_string()),
+                always_allow_all_tools: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.always_allowed_tools, vec!["web_fetch"]);
+        assert!(state.always_allow_all_tools);
+
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                always_allowed_tools: Some(vec![]),
+                always_allow_all_tools: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(state.always_allowed_tools.is_empty());
+        assert!(!state.always_allow_all_tools);
     }
 }
