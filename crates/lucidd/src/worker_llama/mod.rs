@@ -265,6 +265,58 @@ pub struct LlamaCppConfig {
     /// order), the plan's split is passed, and a model whose quorum is not
     /// ready is not loaded. A loaded instance whose plan changes is retired.
     pub cluster_quorum: Option<QuorumHandle>,
+
+    /// Coordinator context for zero-push trusted-source slice hydration
+    /// (`/phase/shard-hydrate/1.0.0` + `/phase/shard-rpc/2.0.0`).
+    pub slice_hydration: Option<SliceHydrationContext>,
+}
+
+/// Coordinator-side inputs for zero-push trusted-source slice hydration.
+#[derive(Clone)]
+pub struct SliceHydrationContext {
+    pub cache_dir: PathBuf,
+    pub node_config: Arc<crate::node_config::NodeConfigStore>,
+    pub tor_mode: bool,
+}
+
+impl std::fmt::Debug for SliceHydrationContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SliceHydrationContext")
+            .field("cache_dir", &self.cache_dir)
+            .field("tor_mode", &self.tor_mode)
+            .finish()
+    }
+}
+
+/// Stable error message emitted when a cold model load or activation is
+/// explicitly cancelled by the operator or superseded by a model switch.
+pub const MODEL_LOAD_CANCELLED_MSG: &str = "model load cancelled";
+
+/// Persist a verified HTTPS download URL for `model_cid_hex` into
+/// `<cache_dir>/model-sources/<model_cid>.json` so future sharded loads can
+/// instruct helpers to pull their slices directly from the trusted source.
+pub fn record_verified_model_source_url(cache_dir: &Path, model_cid_hex: &str, url: &str) {
+    if crate::shard_plan::validate_trusted_hydration_url(url).is_err() {
+        return;
+    }
+    let dir = cache_dir.join("model-sources");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{}.json", model_cid_hex.to_ascii_lowercase()));
+    let payload = serde_json::json!({
+        "model_cid_hex": model_cid_hex.to_ascii_lowercase(),
+        "source_url": url,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 /// Runtime gate for Tier-1 Trusted-Circle `ggml-rpc` layer offload. Layer
@@ -395,6 +447,7 @@ impl Default for LlamaCppConfig {
             rpc_cluster_gate: None,
             kv_cache_q8: false,
             cluster_quorum: None,
+            slice_hydration: None,
         }
     }
 }
@@ -899,6 +952,9 @@ struct Inner {
     retiring: std::sync::Mutex<Vec<Arc<LoadedModel>>>,
     /// Source of [`LoadedModel::instance`].
     next_instance: std::sync::atomic::AtomicU64,
+    /// Active cold-load cancellation handle (`(model_id, cancel_tx)`), cleared
+    /// automatically when the cold load exits.
+    active_load_cancel: std::sync::Mutex<Option<(String, watch::Sender<bool>)>>,
 }
 
 fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
@@ -966,6 +1022,7 @@ impl LlamaCppWorker {
                 ports_in_use: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
                 retiring: std::sync::Mutex::new(Vec::new()),
                 next_instance: std::sync::atomic::AtomicU64::new(1),
+                active_load_cancel: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -1236,6 +1293,24 @@ impl LlamaCppWorker {
         // mid-load (client disconnect), kills the child (`kill_on_drop`) and
         // releases the port (`PortGuard`). No warm model has been touched
         // yet — eviction is deferred until the new model is healthy.
+        let (load_cancel_tx, load_cancel_rx) = watch::channel(false);
+        struct ActiveLoadCancelGuard<'a> {
+            slot: &'a std::sync::Mutex<Option<(String, watch::Sender<bool>)>>,
+        }
+        impl Drop for ActiveLoadCancelGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.slot.lock() {
+                    *guard = None;
+                }
+            }
+        }
+        if let Ok(mut guard) = self.inner.active_load_cancel.lock() {
+            *guard = Some((model_id.to_string(), load_cancel_tx));
+        }
+        let _active_load_guard = ActiveLoadCancelGuard {
+            slot: &self.inner.active_load_cancel,
+        };
+
         let port_guard = self.allocate_port()?;
         let port = port_guard.port();
         let api_key = LlamaApiKey::generate()?;
@@ -1273,9 +1348,31 @@ impl LlamaCppWorker {
                                 .to_string(),
                         )
                     })?;
+                    let hydrated_hashes =
+                        if let Some(hydration_ctx) = self.inner.config.slice_hydration.as_ref() {
+                            hydrate_plan_helpers(
+                                hydration_ctx,
+                                &self.inner.identity,
+                                offload,
+                                &model_path,
+                                model_id,
+                                plan,
+                                load_cancel_rx.clone(),
+                            )
+                            .await?
+                        } else {
+                            std::collections::HashMap::new()
+                        };
+                    if *load_cancel_rx.borrow() {
+                        return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+                    }
                     Some(
                         offload
-                            .bind_subset(self.rpc_gate(), &plan.helpers)
+                            .bind_subset_with_hydration(
+                                self.rpc_gate(),
+                                &plan.helpers,
+                                hydrated_hashes,
+                            )
                             .await
                             .map_err(|error| {
                                 WorkerError::Other(format!(
@@ -1355,11 +1452,19 @@ impl LlamaCppWorker {
             self.inner.config.model_load_timeout,
             &mut child,
             attach_failures,
+            Some(load_cancel_rx),
         )
         .await
         {
             let _ = child.kill().await;
+            if let Some(offload) = self.inner.config.rpc_peer_offload.as_ref() {
+                offload.traffic_tracker().clear_all_hydration();
+            }
             return match err {
+                HealthWaitError::Cancelled => {
+                    tracing::info!(model = %model_id, "cold model load cancelled by operator");
+                    Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()))
+                }
                 HealthWaitError::RpcPeerAttachFailed => {
                     tracing::warn!(
                         model = %model_id,
@@ -1372,6 +1477,9 @@ impl LlamaCppWorker {
                     "llama-server health check: {e}"
                 ))),
             };
+        }
+        if let Some(offload) = self.inner.config.rpc_peer_offload.as_ref() {
+            offload.traffic_tracker().clear_all_hydration();
         }
         let healthy_since = SystemTime::now();
 
@@ -1690,6 +1798,323 @@ impl LlamaCppWorker {
         require_local_instance(&model, local_only)?;
         Ok(())
     }
+
+    /// Cancel any in-flight cold model load (helper hydration or `llama-server`
+    /// startup). Returns the cancelled model ID if a load was in flight.
+    pub fn cancel_current_load(&self) -> Option<String> {
+        let guard = self.inner.active_load_cancel.lock().ok()?;
+        let (model_id, tx) = guard.as_ref()?;
+        let _ = tx.send(true);
+        Some(model_id.clone())
+    }
+
+    /// The model ID currently cold-loading, if any.
+    pub fn loading_model_id(&self) -> Option<String> {
+        let guard = self.inner.active_load_cancel.lock().ok()?;
+        guard.as_ref().map(|(id, _)| id.clone())
+    }
+}
+
+/// Coordinator-side helper slice hydration before launching `llama-server`.
+/// Returns per-helper confirmed hydrated SHA-256 sets for `/phase/shard-rpc/2.0.0`.
+async fn hydrate_plan_helpers(
+    ctx: &SliceHydrationContext,
+    identity: &NodeIdentity,
+    offload: &rpc_peers::RpcPeerOffload,
+    model_path: &Path,
+    model_cid_hex: &str,
+    plan: &crate::cluster::quorum::ActiveSlicePlan,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<
+    std::collections::HashMap<phase_net::PeerId, Arc<std::collections::HashSet<[u8; 32]>>>,
+    WorkerError,
+> {
+    let mut hydrated_map = std::collections::HashMap::new();
+    let remote_assignments: Vec<crate::shard_plan::DeviceSliceAssignment> = plan
+        .plan
+        .assignments
+        .iter()
+        .filter(|a| a.peer_id.is_some() && a.layer_count > 0)
+        .cloned()
+        .collect();
+    if remote_assignments.is_empty() {
+        return Ok(hydrated_map);
+    }
+
+    let path_owned = model_path.to_path_buf();
+    let cid_owned = model_cid_hex.to_ascii_lowercase();
+    let cache_dir_owned = ctx.cache_dir.clone();
+    let index = match tokio::select! {
+        _ = cancel_rx.wait_for(|c| *c) => {
+            return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+        }
+        res = tokio::task::spawn_blocking(move || {
+            crate::shard_plan::build_or_load_tensor_index(
+                &path_owned,
+                &cid_owned,
+                Some(&cache_dir_owned),
+            )
+        }) => res,
+    } {
+        Ok(Ok(idx)) => Arc::new(idx),
+        Ok(Err(err)) => {
+            tracing::warn!(model = %model_cid_hex, error = %err, "slice tensor index build failed; proceeding without pre-hydration");
+            return Ok(hydrated_map);
+        }
+        Err(join_err) => {
+            tracing::warn!(model = %model_cid_hex, error = %join_err, "slice tensor index task failed");
+            return Ok(hydrated_map);
+        }
+    };
+
+    let source_url = resolve_model_hydration_source_url(ctx, model_cid_hex).await;
+    let discovery = offload.discovery();
+    let coord_peer_str = discovery.local_peer_id().to_string();
+    let tracker = offload.traffic_tracker();
+    let now_ms = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for assignment in remote_assignments {
+        let Some(peer_str) = assignment.peer_id.clone() else {
+            continue;
+        };
+        let Ok(peer) = peer_str.parse::<phase_net::PeerId>() else {
+            continue;
+        };
+        let manifest = match crate::shard_plan::build_slice_hydration_manifest(
+            &index,
+            &coord_peer_str,
+            &peer_str,
+            assignment.layer_start,
+            assignment.layer_end,
+            source_url.clone(),
+            now_ms,
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::debug!(%peer, error = %err, "skipping hydration manifest for helper");
+                continue;
+            }
+        };
+        let signed = match crate::shard_plan::sign_slice_hydration_manifest(identity, manifest) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(%peer, error = %err, "failed to sign slice hydration manifest");
+                continue;
+            }
+        };
+        let discovery = discovery.clone();
+        let tracker = tracker.clone();
+        let cid = model_cid_hex.to_ascii_lowercase();
+        let mut peer_cancel = cancel_rx.clone();
+        tasks.spawn(async move {
+            let start_req = crate::shard_worker::ShardHydrateControlRequest::Start {
+                signed_manifest: signed,
+            };
+            let Ok(start_bytes) = serde_json::to_vec(&start_req) else {
+                return (peer, None);
+            };
+            let reply = tokio::select! {
+                () = async { let _ = peer_cancel.wait_for(|c| *c).await; } => return (peer, None),
+                res = discovery.request_shard_hydrate(peer, start_bytes) => res,
+            };
+            let mut status = match reply {
+                Ok(phase_net::ShardHydrateReply::Ok(bytes)) => {
+                    match serde_json::from_slice::<crate::shard_worker::ShardHydrateControlResponse>(&bytes) {
+                        Ok(s) => s,
+                        Err(_) => return (peer, None),
+                    }
+                }
+                Ok(phase_net::ShardHydrateReply::Refused(reason)) => {
+                    tracing::debug!(%peer, %reason, "helper refused slice hydration");
+                    return (peer, None);
+                }
+                Err(err) => {
+                    tracing::debug!(%peer, error = %err, "helper does not support /phase/shard-hydrate/1.0.0; using raw RPC");
+                    return (peer, None);
+                }
+            };
+            tracker.set_hydration(
+                peer,
+                Some(rpc_peers::HelperHydrationSnapshot {
+                    state: status.state.clone(),
+                    ready_tensors: status.ready_tensors,
+                    total_tensors: status.total_tensors,
+                    ready_bytes: status.ready_bytes,
+                    total_bytes: status.total_bytes,
+                    bytes_per_sec: status.bytes_per_sec,
+                    error: status.error.clone(),
+                }),
+            );
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while status.state == "hydrating" && Instant::now() < deadline {
+                let cancelled = tokio::select! {
+                    () = async { let _ = peer_cancel.wait_for(|c| *c).await; } => true,
+                    () = tokio::time::sleep(Duration::from_millis(400)) => false,
+                };
+                if cancelled {
+                    let cancel_req = crate::shard_worker::ShardHydrateControlRequest::Cancel {
+                        model_cid_hex: cid.clone(),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&cancel_req) {
+                        let _ = discovery.request_shard_hydrate(peer, bytes).await;
+                    }
+                    tracker.set_hydration(peer, None);
+                    return (peer, None);
+                }
+                let poll_req = crate::shard_worker::ShardHydrateControlRequest::Poll {
+                    model_cid_hex: cid.clone(),
+                };
+                let Ok(poll_bytes) = serde_json::to_vec(&poll_req) else {
+                    break;
+                };
+                match discovery.request_shard_hydrate(peer, poll_bytes).await {
+                    Ok(phase_net::ShardHydrateReply::Ok(bytes)) => {
+                        if let Ok(next) = serde_json::from_slice::<
+                            crate::shard_worker::ShardHydrateControlResponse,
+                        >(&bytes)
+                        {
+                            status = next;
+                            tracker.set_hydration(
+                                peer,
+                                Some(rpc_peers::HelperHydrationSnapshot {
+                                    state: status.state.clone(),
+                                    ready_tensors: status.ready_tensors,
+                                    total_tensors: status.total_tensors,
+                                    ready_bytes: status.ready_bytes,
+                                    total_bytes: status.total_bytes,
+                                    bytes_per_sec: status.bytes_per_sec,
+                                    error: status.error.clone(),
+                                }),
+                            );
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let mut digests = std::collections::HashSet::with_capacity(status.ready_sha256s.len());
+            for hex_str in &status.ready_sha256s {
+                if let Ok(bytes) = hex::decode(hex_str) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                        digests.insert(arr);
+                    }
+                }
+            }
+            tracing::info!(
+                %peer,
+                state = %status.state,
+                ready_tensors = status.ready_tensors,
+                total_tensors = status.total_tensors,
+                ready_mb = status.ready_bytes / (1024 * 1024),
+                "helper slice hydration phase finished"
+            );
+            (peer, Some(Arc::new(digests)))
+        });
+    }
+
+    while let Some(res) = tokio::select! {
+        _ = cancel_rx.wait_for(|c| *c) => {
+            tasks.abort_all();
+            tracker.clear_all_hydration();
+            return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+        }
+        next = tasks.join_next() => next,
+    } {
+        if let Ok((peer, Some(digests))) = res {
+            if !digests.is_empty() {
+                hydrated_map.insert(peer, digests);
+            }
+        }
+    }
+
+    Ok(hydrated_map)
+}
+
+async fn resolve_model_hydration_source_url(
+    ctx: &SliceHydrationContext,
+    model_cid_hex: &str,
+) -> Option<String> {
+    let cid = model_cid_hex.to_ascii_lowercase();
+    let cached_path = ctx
+        .cache_dir
+        .join("model-sources")
+        .join(format!("{cid}.json"));
+    if let Ok(raw) = std::fs::read(&cached_path) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(url) = val.get("source_url").and_then(|v| v.as_str()) {
+                if crate::shard_plan::validate_trusted_hydration_url(url).is_ok() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    if ctx.tor_mode {
+        return None;
+    }
+    // Check approved_model_sources for an LM Studio path (`.../<org>/<repo>/<file>.gguf`)
+    // and confirm via Hugging Face HEAD `x-linked-etag` == `model_cid` before trusting it!
+    let cfg = ctx.node_config.snapshot();
+    for src in &cfg.approved_model_sources {
+        let p = Path::new(&src.path);
+        let Some(file_name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(repo) = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+        else {
+            continue;
+        };
+        let Some(org) = p
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+        else {
+            continue;
+        };
+        if !file_name.ends_with(".gguf") || org.is_empty() || repo.is_empty() || org.contains('.') {
+            continue;
+        }
+        let candidate = format!("https://huggingface.co/{org}/{repo}/resolve/main/{file_name}");
+        if crate::shard_plan::validate_trusted_hydration_url(&candidate).is_err() {
+            continue;
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(6))
+            .build()
+            .ok()?;
+        if let Ok(resp) = client.head(&candidate).send().await {
+            let etag = resp
+                .headers()
+                .get("x-linked-etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim_matches('"').to_ascii_lowercase());
+            if etag.as_deref() == Some(cid.as_str()) {
+                let commit = resp
+                    .headers()
+                    .get("x-repo-commit")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+                let pinned = match commit {
+                    Some(sha) => {
+                        format!("https://huggingface.co/{org}/{repo}/resolve/{sha}/{file_name}")
+                    }
+                    None => candidate,
+                };
+                record_verified_model_source_url(&ctx.cache_dir, &cid, &pinned);
+                return Some(pinned);
+            }
+        }
+    }
+    None
 }
 
 impl Worker for LlamaCppWorker {
@@ -2268,8 +2693,20 @@ fn spawn_llama_child(mut cmd: Command) -> std::io::Result<ManagedLlamaChild> {
 }
 
 enum HealthWaitError {
+    Cancelled,
     RpcPeerAttachFailed,
     Failed(String),
+}
+
+async fn load_cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = cancel {
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.wait_for(|c| *c).await;
+        return;
+    }
+    std::future::pending().await
 }
 
 /// Resolves when a post-HELLO RPC tunnel fails to establish during startup;
@@ -2284,18 +2721,18 @@ async fn rpc_attach_failed(failures: &mut Option<watch::Receiver<u64>>) {
 }
 
 /// Block (asynchronously) until `GET /health` returns 200, an enrolled RPC peer
-/// fails to attach during startup, or `deadline` elapses. 503 means "still
-/// loading" per the research brief — keep polling. Connect-refused with no
-/// response after the timeout is fatal.
+/// fails to attach during startup, cancellation fires, or `deadline` elapses.
 async fn wait_for_health(
     client: &reqwest::Client,
     port: u16,
     deadline: Duration,
     child: &mut ManagedLlamaChild,
     mut attach_failures: Option<watch::Receiver<u64>>,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<(), HealthWaitError> {
     tokio::select! {
         biased;
+        () = load_cancelled(&mut cancel_rx) => Err(HealthWaitError::Cancelled),
         () = rpc_attach_failed(&mut attach_failures) => Err(HealthWaitError::RpcPeerAttachFailed),
         res = wait_for_health_loop(client, port, deadline, child) => res.map_err(HealthWaitError::Failed),
     }
@@ -2644,10 +3081,12 @@ async fn supervise(
                             config.model_load_timeout,
                             respawned,
                             attach_failures,
+                            None,
                         )
                         .await
                         {
                             match err {
+                                HealthWaitError::Cancelled => {}
                                 HealthWaitError::RpcPeerAttachFailed => {
                                     tracing::warn!(
                                         model = %model_id,

@@ -50,7 +50,9 @@
 //! weight upload short, failing the load. A single-client `ggml-rpc-server`
 //! serves one tunnel at a time; further connections wait in its backlog.
 
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -62,7 +64,8 @@ use phase_net::{
     SHARD_RPC_DEFAULT_SESSION_MS, SHARD_RPC_SCHEMA_VERSION,
 };
 use ring::rand::SecureRandom;
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -81,6 +84,23 @@ pub const RPC_PEER_GATE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const GGML_RPC_FRAME_HEADER_BYTES: usize = 9;
 const GGML_RPC_CMD_HELLO: u8 = 0x0e;
 const GGML_RPC_MAX_HELLO_PAYLOAD_BYTES: u64 = 4096;
+
+/// `ggml-rpc` `RPC_CMD_SET_TENSOR` opcode (`b12977`).
+pub const GGML_RPC_CMD_SET_TENSOR: u8 = 0x06;
+/// Packed `sizeof(rpc_msg_set_tensor_req)` in `llama.cpp b12977`:
+/// `rpc_tensor` (296 bytes) + `cache_flag` (1 byte) + `offset` (8 bytes).
+pub const GGML_RPC_SET_TENSOR_HEADER_BYTES: usize = 305;
+/// Synthetic wire-dedup opcode carried ONLY inside `/phase/shard-rpc/2.0.0`.
+/// Never collides with any `enum rpc_cmd` (`0..=25`).
+pub const LUCID_RPC_CMD_SET_TENSOR_HYDRATED: u8 = 0xfe;
+/// Minimum tensor payload size inspected for wire-level SHA-256 dedup (64 KiB).
+pub const LUCID_RPC_DEDUP_MIN_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Upper bound on a single buffered `SET_TENSOR` payload for dedup hashing (512 MiB).
+pub const LUCID_RPC_DEDUP_MAX_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+/// Fixed wire body size of a `LUCID_RPC_CMD_SET_TENSOR_HYDRATED` frame:
+/// `header` (305) + `sha256` (32) + `expected_payload_len` (8).
+pub const LUCID_RPC_HYDRATED_REF_BODY_BYTES: u64 =
+    (GGML_RPC_SET_TENSOR_HEADER_BYTES + 32 + 8) as u64;
 
 /// Connections per proxy that may be waiting for their HELLO at once. They
 /// never count against the tunnel cap, so stray or silent local clients
@@ -172,14 +192,31 @@ fn invalid_input(message: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
 }
 
-/// Point-in-time live traffic snapshot for one helper peer's `/phase/shard-rpc/1.0.0`
-/// tunnel(s). Byte counters only — never inspects or exposes payload content.
+/// Point-in-time slice hydration progress for one helper peer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HelperHydrationSnapshot {
+    /// `"hydrating"`, `"ready"`, `"partial"`, or `"error"`
+    pub state: String,
+    pub ready_tensors: u32,
+    pub total_tensors: u32,
+    pub ready_bytes: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Point-in-time live traffic snapshot for one helper peer's `/phase/shard-rpc`
+/// tunnel(s). Byte counters and hydration progress only — never exposes payload content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcPeerTrafficSnapshot {
     pub peer_id: PeerId,
     pub active_tunnels: usize,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    pub dedup_hits: u64,
+    pub dedup_saved_bytes: u64,
+    pub hydration: Option<HelperHydrationSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +224,9 @@ struct RpcPeerTrafficSlot {
     peer_id: PeerId,
     counters: ShardRpcTrafficCounters,
     active_tunnels: Arc<AtomicUsize>,
+    dedup_hits: Arc<AtomicU64>,
+    dedup_saved_bytes: Arc<AtomicU64>,
+    hydration: Arc<std::sync::Mutex<Option<HelperHydrationSnapshot>>>,
 }
 
 /// Shared live traffic counters for every peer configured in [`RpcPeerOffload`].
@@ -204,6 +244,9 @@ impl RpcTrafficTracker {
                 peer_id,
                 counters: ShardRpcTrafficCounters::default(),
                 active_tunnels: Arc::new(AtomicUsize::new(0)),
+                dedup_hits: Arc::new(AtomicU64::new(0)),
+                dedup_saved_bytes: Arc::new(AtomicU64::new(0)),
+                hydration: Arc::new(std::sync::Mutex::new(None)),
             })
             .collect();
         Self { slots }
@@ -211,6 +254,22 @@ impl RpcTrafficTracker {
 
     fn slot_for(&self, peer: PeerId) -> Option<RpcPeerTrafficSlot> {
         self.slots.iter().find(|s| s.peer_id == peer).cloned()
+    }
+
+    pub fn set_hydration(&self, peer: PeerId, status: Option<HelperHydrationSnapshot>) {
+        if let Some(slot) = self.slot_for(peer) {
+            if let Ok(mut guard) = slot.hydration.lock() {
+                *guard = status;
+            }
+        }
+    }
+
+    pub fn clear_all_hydration(&self) {
+        for slot in &self.slots {
+            if let Ok(mut guard) = slot.hydration.lock() {
+                *guard = None;
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Vec<RpcPeerTrafficSnapshot> {
@@ -221,6 +280,9 @@ impl RpcTrafficTracker {
                 active_tunnels: slot.active_tunnels.load(Ordering::Relaxed),
                 tx_bytes: slot.counters.bytes_to_remote.load(Ordering::Relaxed),
                 rx_bytes: slot.counters.bytes_from_remote.load(Ordering::Relaxed),
+                dedup_hits: slot.dedup_hits.load(Ordering::Relaxed),
+                dedup_saved_bytes: slot.dedup_saved_bytes.load(Ordering::Relaxed),
+                hydration: slot.hydration.lock().ok().and_then(|g| g.clone()),
             })
             .collect()
     }
@@ -292,6 +354,10 @@ impl RpcPeerOffload {
         &self.peers
     }
 
+    pub fn discovery(&self) -> Arc<Discovery> {
+        self.discovery.clone()
+    }
+
     pub fn traffic_tracker(&self) -> Arc<RpcTrafficTracker> {
         self.traffic.clone()
     }
@@ -300,17 +366,31 @@ impl RpcPeerOffload {
     /// model. Each accepted connection is admitted only while `gate` is open.
     pub(crate) async fn bind(&self, gate: RpcClusterGate) -> std::io::Result<RpcPeerProxySet> {
         let peers = self.peers.clone();
-        self.bind_peers(gate, &peers).await
+        self.bind_peers(gate, &peers, HashMap::new()).await
     }
 
     /// [`Self::bind`] for exactly `peers`, in the given order: the helpers a
     /// slice plan assigns at least one slice. Helpers left out get no proxy
     /// and do not appear in `--rpc`. Every peer must be one of this
     /// offload's configured peers, at most once.
+    #[cfg(test)]
     pub(crate) async fn bind_subset(
         &self,
         gate: RpcClusterGate,
         peers: &[PeerId],
+    ) -> std::io::Result<RpcPeerProxySet> {
+        self.bind_subset_with_hydration(gate, peers, HashMap::new())
+            .await
+    }
+
+    /// Same as [`Self::bind_subset`], attaching per-peer confirmed hydrated
+    /// tensor SHA-256 sets so `/phase/shard-rpc/2.0.0` can substitute matching
+    /// `RPC_CMD_SET_TENSOR` payloads with 345-byte references.
+    pub(crate) async fn bind_subset_with_hydration(
+        &self,
+        gate: RpcClusterGate,
+        peers: &[PeerId],
+        hydrated_hashes: HashMap<PeerId, Arc<HashSet<[u8; 32]>>>,
     ) -> std::io::Result<RpcPeerProxySet> {
         if peers.is_empty() {
             return Err(invalid_input(
@@ -329,13 +409,14 @@ impl RpcPeerOffload {
                 )));
             }
         }
-        self.bind_peers(gate, peers).await
+        self.bind_peers(gate, peers, hydrated_hashes).await
     }
 
     async fn bind_peers(
         &self,
         gate: RpcClusterGate,
         peers: &[PeerId],
+        hydrated_hashes: HashMap<PeerId, Arc<HashSet<[u8; 32]>>>,
     ) -> std::io::Result<RpcPeerProxySet> {
         let (losses_tx, remote_losses) = watch::channel(0_u64);
         let losses_tx = Arc::new(losses_tx);
@@ -350,6 +431,7 @@ impl RpcPeerOffload {
             let endpoint = listener.local_addr()?;
             let attached = Arc::new(std::sync::Mutex::new(Attachment::default()));
             let traffic_slot = self.traffic.slot_for(peer);
+            let peer_hydrated = hydrated_hashes.get(&peer).cloned();
             let accept_task = tokio::spawn(run_rpc_peer_proxy(
                 listener,
                 ProxyContext {
@@ -366,6 +448,7 @@ impl RpcPeerOffload {
                     pending: Arc::new(Semaphore::new(MAX_PENDING_RPC_HANDSHAKES)),
                     tunnel_slots: Arc::new(Semaphore::new(self.tunnel.max_connections_per_peer)),
                     traffic: traffic_slot,
+                    hydrated_hashes: peer_hydrated,
                 },
             ));
             tracing::debug!(%peer, %endpoint, "bound trusted-circle RPC peer proxy");
@@ -576,6 +659,8 @@ struct ProxyContext {
     tunnel_slots: Arc<Semaphore>,
     /// Optional live TX/RX byte counters for Activity Monitor telemetry.
     traffic: Option<RpcPeerTrafficSlot>,
+    /// Confirmed hydrated tensor SHA-256 digests on `peer` for wire-level dedup.
+    hydrated_hashes: Option<Arc<HashSet<[u8; 32]>>>,
 }
 
 async fn run_rpc_peer_proxy(listener: TcpListener, context: ProxyContext) {
@@ -708,15 +793,51 @@ async fn serve_rpc_peer_connection(
         idle_timeout_ms: duration_ms(context.config.idle_timeout),
         max_session_ms: duration_ms(context.config.max_session),
     };
-    let tunnel = match context.discovery.open_shard_rpc_tunnel(peer, open).await {
-        Ok(tunnel) => tunnel,
-        Err(error) => {
-            // Dropping `local` fails `llama-server`'s RPC handshake. Signal
-            // `attach_failures` immediately so startup aborts before
-            // `llama-server` shifts `--tensor-split` onto surviving helpers.
-            tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
-            record_attach_failure(context, generation);
-            return;
+    let want_dedup = context
+        .hydrated_hashes
+        .as_ref()
+        .is_some_and(|set| !set.is_empty());
+    let (tunnel, use_dedup) = if want_dedup {
+        match context
+            .discovery
+            .open_shard_rpc_dedup_tunnel(peer, open.clone())
+            .await
+        {
+            Ok(tunnel) => {
+                tracing::info!(
+                    %peer,
+                    hydrated_tensors = context.hydrated_hashes.as_ref().map_or(0, |s| s.len()),
+                    "opened wire-dedup /phase/shard-rpc/2.0.0 tunnel"
+                );
+                (tunnel, true)
+            }
+            Err(dedup_err) => {
+                tracing::debug!(
+                    %peer,
+                    error = %format!("{dedup_err:#}"),
+                    "peer did not accept /phase/shard-rpc/2.0.0; falling back to v1"
+                );
+                match context.discovery.open_shard_rpc_tunnel(peer, open).await {
+                    Ok(tunnel) => (tunnel, false),
+                    Err(error) => {
+                        tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
+                        record_attach_failure(context, generation);
+                        return;
+                    }
+                }
+            }
+        }
+    } else {
+        match context.discovery.open_shard_rpc_tunnel(peer, open).await {
+            Ok(tunnel) => (tunnel, false),
+            Err(error) => {
+                // Dropping `local` fails `llama-server`'s RPC handshake. Signal
+                // `attach_failures` immediately so startup aborts before
+                // `llama-server` shifts `--tensor-split` onto surviving helpers.
+                tracing::warn!(%peer, error = %format!("{error:#}"), "trusted-circle RPC tunnel was not established");
+                record_attach_failure(context, generation);
+                return;
+            }
         }
     };
     // The opt-in may have been withdrawn while the tunnel was negotiated.
@@ -728,6 +849,7 @@ async fn serve_rpc_peer_connection(
     let (responded, mut first_response) = oneshot::channel();
     let mut attached = None;
     let mut active_traffic = None;
+    let mut dedup_pump_task: Option<JoinHandle<()>> = None;
     let report = {
         let traffic_counters = context.traffic.as_ref().map(|slot| slot.counters.clone());
 
@@ -745,24 +867,72 @@ async fn serve_rpc_peer_connection(
                 let _ = responded.send(());
             }),
         };
-        let local = tokio::io::join(std::io::Cursor::new(header).chain(reader), writer);
-        let splice = tunnel.splice_with_counters(
-            local,
-            Some(Box::pin(gate_closed(context.gate.clone()))),
-            traffic_counters,
-        );
-        tokio::pin!(splice);
-        tokio::select! {
-            biased;
-            report = &mut splice => report,
-            Ok(()) = &mut first_response => splice.await,
-            () = tokio::time::sleep(context.config.first_response_timeout) => {
-                tracing::warn!(%peer, "trusted-circle RPC helper did not respond before the startup deadline");
-                record_attach_failure(context, generation);
-                return;
+        let chained_reader = std::io::Cursor::new(header).chain(reader);
+        if use_dedup {
+            let (mut dedup_writer, dedup_reader) = tokio::io::duplex(256 * 1024);
+            let hashes = context
+                .hydrated_hashes
+                .clone()
+                .unwrap_or_else(|| Arc::new(HashSet::new()));
+            let dedup_hits = context.traffic.as_ref().map(|s| s.dedup_hits.clone());
+            let dedup_saved = context
+                .traffic
+                .as_ref()
+                .map(|s| s.dedup_saved_bytes.clone());
+            dedup_pump_task = Some(tokio::spawn(async move {
+                let _ = pump_coordinator_to_dedup_tunnel(
+                    chained_reader,
+                    &mut dedup_writer,
+                    &hashes,
+                    dedup_hits.as_deref(),
+                    dedup_saved.as_deref(),
+                )
+                .await;
+                let _ = dedup_writer.shutdown().await;
+            }));
+            let local = tokio::io::join(dedup_reader, writer);
+            let splice = tunnel.splice_with_counters(
+                local,
+                Some(Box::pin(gate_closed(context.gate.clone()))),
+                traffic_counters,
+            );
+            tokio::pin!(splice);
+            tokio::select! {
+                biased;
+                report = &mut splice => report,
+                Ok(()) = &mut first_response => splice.await,
+                () = tokio::time::sleep(context.config.first_response_timeout) => {
+                    tracing::warn!(%peer, "trusted-circle RPC helper did not respond before the startup deadline");
+                    if let Some(task) = dedup_pump_task.take() {
+                        task.abort();
+                    }
+                    record_attach_failure(context, generation);
+                    return;
+                }
+            }
+        } else {
+            let local = tokio::io::join(chained_reader, writer);
+            let splice = tunnel.splice_with_counters(
+                local,
+                Some(Box::pin(gate_closed(context.gate.clone()))),
+                traffic_counters,
+            );
+            tokio::pin!(splice);
+            tokio::select! {
+                biased;
+                report = &mut splice => report,
+                Ok(()) = &mut first_response => splice.await,
+                () = tokio::time::sleep(context.config.first_response_timeout) => {
+                    tracing::warn!(%peer, "trusted-circle RPC helper did not respond before the startup deadline");
+                    record_attach_failure(context, generation);
+                    return;
+                }
             }
         }
     };
+    if let Some(task) = dedup_pump_task.take() {
+        task.abort();
+    }
     if attached.is_none() && report.end != ShardRpcSessionEnd::LocalClosed {
         tracing::warn!(%peer, ?report, "trusted-circle RPC helper closed before responding");
         record_attach_failure(context, generation);
@@ -825,6 +995,203 @@ fn random_session_id() -> Option<[u8; 32]> {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Coordinator-side wire-dedup pump: reads framed `ggml-rpc` requests from
+/// local `llama-server`, replaces any `RPC_CMD_SET_TENSOR` whose payload
+/// SHA-256 is confirmed hydrated on the helper with a 354-byte
+/// `LUCID_RPC_CMD_SET_TENSOR_HYDRATED` reference, and streams all other
+/// frames verbatim.
+pub async fn pump_coordinator_to_dedup_tunnel<R, W>(
+    mut reader: R,
+    mut writer: W,
+    hydrated_hashes: &HashSet<[u8; 32]>,
+    dedup_hits: Option<&AtomicU64>,
+    dedup_saved_bytes: Option<&AtomicU64>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut frame_hdr = [0_u8; GGML_RPC_FRAME_HEADER_BYTES];
+    let mut copy_buf = vec![0_u8; 64 * 1024];
+    loop {
+        match reader.read_exact(&mut frame_hdr).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let cmd = frame_hdr[0];
+        let mut size_bytes = [0_u8; 8];
+        size_bytes.copy_from_slice(&frame_hdr[1..9]);
+        let req_size = u64::from_le_bytes(size_bytes);
+
+        let payload_len = req_size.saturating_sub(GGML_RPC_SET_TENSOR_HEADER_BYTES as u64);
+        let eligible_dedup = cmd == GGML_RPC_CMD_SET_TENSOR
+            && !hydrated_hashes.is_empty()
+            && req_size > GGML_RPC_SET_TENSOR_HEADER_BYTES as u64
+            && payload_len >= LUCID_RPC_DEDUP_MIN_PAYLOAD_BYTES as u64
+            && payload_len <= LUCID_RPC_DEDUP_MAX_PAYLOAD_BYTES as u64;
+
+        if eligible_dedup {
+            let mut set_hdr = [0_u8; GGML_RPC_SET_TENSOR_HEADER_BYTES];
+            reader.read_exact(&mut set_hdr).await?;
+            let payload_usize = usize::try_from(payload_len).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "payload overflow")
+            })?;
+            let mut payload = vec![0_u8; payload_usize];
+            reader.read_exact(&mut payload).await?;
+            let digest: [u8; 32] = Sha256::digest(&payload).into();
+            if hydrated_hashes.contains(&digest) {
+                let mut ref_frame = Vec::with_capacity(
+                    GGML_RPC_FRAME_HEADER_BYTES + LUCID_RPC_HYDRATED_REF_BODY_BYTES as usize,
+                );
+                ref_frame.push(LUCID_RPC_CMD_SET_TENSOR_HYDRATED);
+                ref_frame.extend_from_slice(&LUCID_RPC_HYDRATED_REF_BODY_BYTES.to_le_bytes());
+                ref_frame.extend_from_slice(&set_hdr);
+                ref_frame.extend_from_slice(&digest);
+                ref_frame.extend_from_slice(&payload_len.to_le_bytes());
+                writer.write_all(&ref_frame).await?;
+                writer.flush().await?;
+                if let Some(hits) = dedup_hits {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(saved) = dedup_saved_bytes {
+                    saved.fetch_add(payload_len.saturating_sub(40), Ordering::Relaxed);
+                }
+            } else {
+                writer.write_all(&frame_hdr).await?;
+                writer.write_all(&set_hdr).await?;
+                writer.write_all(&payload).await?;
+                writer.flush().await?;
+            }
+            continue;
+        }
+
+        // Passthrough for all non-dedup frames (HELLO, GRAPH_COMPUTE, small tensors, etc.)
+        writer.write_all(&frame_hdr).await?;
+        let mut remaining = req_size;
+        while remaining > 0 {
+            let to_read =
+                usize::try_from(remaining.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
+            let n = reader.read(&mut copy_buf[..to_read]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated ggml-rpc request frame",
+                ));
+            }
+            writer.write_all(&copy_buf[..n]).await?;
+            remaining -= n as u64;
+        }
+        writer.flush().await?;
+    }
+}
+
+/// Helper-side wire-dedup pump: reads framed requests from `/phase/shard-rpc/2.0.0`,
+/// expands any `LUCID_RPC_CMD_SET_TENSOR_HYDRATED` reference from `<slice_cache_dir>/<sha256>`
+/// into a standard `RPC_CMD_SET_TENSOR` frame for local `ggml-rpc-server`, and streams
+/// all other frames verbatim. Fails closed on missing or size-mismatched cache files.
+pub async fn pump_dedup_tunnel_to_rpc_server<R, W>(
+    mut reader: R,
+    mut writer: W,
+    slice_cache_dir: PathBuf,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut frame_hdr = [0_u8; GGML_RPC_FRAME_HEADER_BYTES];
+    let mut copy_buf = vec![0_u8; 64 * 1024];
+    loop {
+        match reader.read_exact(&mut frame_hdr).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let cmd = frame_hdr[0];
+        let mut size_bytes = [0_u8; 8];
+        size_bytes.copy_from_slice(&frame_hdr[1..9]);
+        let req_size = u64::from_le_bytes(size_bytes);
+
+        if cmd == LUCID_RPC_CMD_SET_TENSOR_HYDRATED && req_size == LUCID_RPC_HYDRATED_REF_BODY_BYTES
+        {
+            let mut set_hdr = [0_u8; GGML_RPC_SET_TENSOR_HEADER_BYTES];
+            let mut digest = [0_u8; 32];
+            let mut len_bytes = [0_u8; 8];
+            reader.read_exact(&mut set_hdr).await?;
+            reader.read_exact(&mut digest).await?;
+            reader.read_exact(&mut len_bytes).await?;
+            let expected_len = u64::from_le_bytes(len_bytes);
+            if expected_len > LUCID_RPC_DEDUP_MAX_PAYLOAD_BYTES as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "hydrated tensor length exceeds ceiling",
+                ));
+            }
+            let digest_hex = hex::encode(digest);
+            let cache_path = slice_cache_dir.join(&digest_hex);
+            let mut file = tokio::fs::File::open(&cache_path).await.map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("hydrated slice {digest_hex} missing on helper: {err}"),
+                )
+            })?;
+            let actual_len = file.metadata().await?.len();
+            if actual_len != expected_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "hydrated slice {digest_hex} size mismatch: expected {expected_len}, got {actual_len}"
+                    ),
+                ));
+            }
+            let total_size = (GGML_RPC_SET_TENSOR_HEADER_BYTES as u64)
+                .checked_add(expected_len)
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "frame size overflow")
+                })?;
+            let mut out_hdr = [0_u8; GGML_RPC_FRAME_HEADER_BYTES];
+            out_hdr[0] = GGML_RPC_CMD_SET_TENSOR;
+            out_hdr[1..9].copy_from_slice(&total_size.to_le_bytes());
+            writer.write_all(&out_hdr).await?;
+            writer.write_all(&set_hdr).await?;
+            let mut remaining = expected_len;
+            while remaining > 0 {
+                let to_read =
+                    usize::try_from(remaining.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
+                let n = file.read(&mut copy_buf[..to_read]).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "hydrated slice file truncated during replay",
+                    ));
+                }
+                writer.write_all(&copy_buf[..n]).await?;
+                remaining -= n as u64;
+            }
+            writer.flush().await?;
+            continue;
+        }
+
+        // Passthrough
+        writer.write_all(&frame_hdr).await?;
+        let mut remaining = req_size;
+        while remaining > 0 {
+            let to_read =
+                usize::try_from(remaining.min(copy_buf.len() as u64)).unwrap_or(copy_buf.len());
+            let n = reader.read(&mut copy_buf[..to_read]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated ggml-rpc request frame on helper",
+                ));
+            }
+            writer.write_all(&copy_buf[..n]).await?;
+            remaining -= n as u64;
+        }
+        writer.flush().await?;
+    }
 }
 
 #[cfg(test)]
@@ -1429,5 +1796,84 @@ mod tests {
             assert!(closed_within(&mut stream, Duration::from_secs(3)).await);
         }
         assert!(wait_until(Duration::from_secs(3), || proxies.live_connections() == 1).await);
+    }
+
+    #[tokio::test]
+    async fn wire_dedup_round_trips_set_tensor_and_saves_bandwidth() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        // 256 KiB tensor payload (well below ggml-rpc's 10 MiB threshold!)
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let digest_hex = hex::encode(digest);
+        std::fs::write(cache_dir.path().join(&digest_hex), &payload).unwrap();
+
+        // Build HELLO + SET_TENSOR (hit) + SET_TENSOR (miss) stream
+        let mut original = Vec::new();
+        original.extend_from_slice(&hello());
+
+        let set_hdr = [0x42_u8; GGML_RPC_SET_TENSOR_HEADER_BYTES];
+        let hit_total = (set_hdr.len() + payload.len()) as u64;
+        original.push(GGML_RPC_CMD_SET_TENSOR);
+        original.extend_from_slice(&hit_total.to_le_bytes());
+        original.extend_from_slice(&set_hdr);
+        original.extend_from_slice(&payload);
+
+        let miss_payload = vec![0x99_u8; 128 * 1024];
+        let miss_total = (set_hdr.len() + miss_payload.len()) as u64;
+        original.push(GGML_RPC_CMD_SET_TENSOR);
+        original.extend_from_slice(&miss_total.to_le_bytes());
+        original.extend_from_slice(&set_hdr);
+        original.extend_from_slice(&miss_payload);
+
+        let mut hydrated = HashSet::new();
+        hydrated.insert(digest);
+        let hits = AtomicU64::new(0);
+        let saved = AtomicU64::new(0);
+
+        let mut wire = Vec::new();
+        pump_coordinator_to_dedup_tunnel(
+            std::io::Cursor::new(&original),
+            &mut wire,
+            &hydrated,
+            Some(&hits),
+            Some(&saved),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(saved.load(Ordering::Relaxed) >= 256 * 1024 - 64);
+        assert!(
+            wire.len() + 250_000 < original.len(),
+            "wire bytes ({}) must save >250 KB over original ({})",
+            wire.len(),
+            original.len()
+        );
+
+        let mut replayed = Vec::new();
+        pump_dedup_tunnel_to_rpc_server(
+            std::io::Cursor::new(&wire),
+            &mut replayed,
+            cache_dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            replayed, original,
+            "helper replay must reconstruct the exact ggml-rpc stream byte-for-byte"
+        );
+
+        // Removing the cached file must fail closed on replay.
+        std::fs::remove_file(cache_dir.path().join(&digest_hex)).unwrap();
+        let mut failed_replay = Vec::new();
+        let err = pump_dedup_tunnel_to_rpc_server(
+            std::io::Cursor::new(&wire),
+            &mut failed_replay,
+            cache_dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }

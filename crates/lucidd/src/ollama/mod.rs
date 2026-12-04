@@ -304,6 +304,8 @@ pub enum ModelActivationOp {
     /// Unload idle warm generation models (used when switching Chat to a
     /// remote peer's model so local/helper GPU memory is released).
     UnloadIdle,
+    /// Abort any in-flight cold model load or helper slice hydration cleanly.
+    Cancel,
 }
 
 /// Hook backed by the local GPU worker (when present) to pre-warm or switch
@@ -467,6 +469,14 @@ impl AppState {
     }
 }
 
+/// Tracks a single in-flight `/api/lucid/models/activate` so duplicate calls
+/// for the same model coalesce (preventing duplicate `LOADING` rows) while a
+/// switch to a different model immediately cancels the abandoned activation.
+struct InFlightActivation {
+    model_cid: String,
+    done_rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+}
+
 /// Strictly metadata-only live telemetry state shared via Axum `Extension`.
 /// Never records prompt/response text, IP addresses, hostnames, paths, or
 /// PeerIds in exported snapshots.
@@ -479,6 +489,8 @@ struct MonitorState {
     queue: Option<Arc<SlotQueue>>,
     /// Optional local GPU worker hook for explicit model switching/pre-warming.
     model_activator: Option<ModelActivator>,
+    /// Single-flight coordinator for `/api/lucid/models/activate`.
+    in_flight_activation: Arc<tokio::sync::Mutex<Option<InFlightActivation>>>,
 }
 
 const MAX_RECENT_TELEMETRY_REQUESTS: usize = 16;
@@ -1162,6 +1174,7 @@ fn build_router(
         resident_models: resident_models_provider.clone(),
         queue: state.router.slot_queue().cloned(),
         model_activator,
+        in_flight_activation: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let app = Router::new()
         .route("/api/chat", post(handle_chat))
@@ -1196,6 +1209,10 @@ fn build_router(
         .route(
             "/api/lucid/models/activate",
             post(handle_control_activate_model).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/api/lucid/models/cancel",
+            post(handle_control_cancel_model).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/lucid/provide",
@@ -1877,9 +1894,14 @@ async fn handle_control_telemetry(
                 "active_tunnels": row.active_tunnels,
                 "tx_bytes": row.tx_bytes,
                 "rx_bytes": row.rx_bytes,
+                "dedup_hits": row.dedup_hits,
+                "dedup_saved_bytes": row.dedup_saved_bytes,
             });
             if let Some(slices) = slices {
                 helper["slices"] = serde_json::json!(slices);
+            }
+            if let Some(ref hydration) = row.hydration {
+                helper["hydration"] = serde_json::json!(hydration);
             }
             helper
         })
@@ -2501,15 +2523,107 @@ async fn handle_control_activate_model(
                 );
             };
 
+            // Deduplicate / supersede concurrent `/api/lucid/models/activate` calls:
+            // - Same `model_cid` already loading -> coalesce onto its result without
+            //   opening a duplicate `LOADING` telemetry row.
+            // - Different `model_cid` loading -> cancel the abandoned load immediately.
+            let mut coalesce_rx: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>> =
+                None;
+            let mut supersede_rx: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>> =
+                None;
+            let mut owner_tx: Option<tokio::sync::watch::Sender<Option<Result<(), String>>>> = None;
+            {
+                let mut slot = monitor.in_flight_activation.lock().await;
+                if let Some(existing) = slot.as_ref() {
+                    if existing.model_cid == cid_hex {
+                        coalesce_rx = Some(existing.done_rx.clone());
+                    } else {
+                        supersede_rx = Some(existing.done_rx.clone());
+                    }
+                }
+                if coalesce_rx.is_none() && supersede_rx.is_none() {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    *slot = Some(InFlightActivation {
+                        model_cid: cid_hex.clone(),
+                        done_rx: rx,
+                    });
+                    owner_tx = Some(tx);
+                }
+            }
+
+            if let Some(mut rx) = coalesce_rx {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                let outcome = rx.borrow().clone().unwrap_or(Ok(()));
+                return match outcome {
+                    Ok(()) => {
+                        let resident_models = resident_names.await;
+                        control_response(
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "status": "loaded",
+                                "model": display_model,
+                                "route": route_str,
+                                "resident_models": resident_models,
+                            }),
+                        )
+                    }
+                    Err(msg) if msg == crate::worker_llama::MODEL_LOAD_CANCELLED_MSG => {
+                        control_response(
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "status": "cancelled",
+                                "model": display_model,
+                            }),
+                        )
+                    }
+                    Err(msg) => control_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::json!({"error": msg}),
+                    ),
+                };
+            }
+
+            if let Some(mut prev_rx) = supersede_rx {
+                let _ = activator(ModelActivationOp::Cancel).await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    prev_rx.wait_for(|v| v.is_some()),
+                )
+                .await;
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let mut slot = monitor.in_flight_activation.lock().await;
+                *slot = Some(InFlightActivation {
+                    model_cid: cid_hex.clone(),
+                    done_rx: rx,
+                });
+                owner_tx = Some(tx);
+            }
+
             let telemetry_guard = monitor.telemetry.begin("activate", &display_model);
             telemetry_guard.set_routed(&display_model, Some(route_str), Some(route_str));
-            match activator(ModelActivationOp::Activate {
-                model_cid: cid_hex,
+            let activation_result = activator(ModelActivationOp::Activate {
+                model_cid: cid_hex.clone(),
                 local_only: req.local_only,
                 unload_others: req.unload_others,
             })
-            .await
+            .await;
+
+            // Release single-flight slot & wake any coalesced callers.
             {
+                let mut slot = monitor.in_flight_activation.lock().await;
+                if slot.as_ref().is_some_and(|cur| cur.model_cid == cid_hex) {
+                    *slot = None;
+                }
+            }
+            if let Some(tx) = owner_tx {
+                let summary = match &activation_result {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = tx.send(Some(summary));
+            }
+
+            match activation_result {
                 Ok(()) => {
                     telemetry_guard.finish("activated", Some(route_str), Some(0));
                     let resident_models = resident_names.await;
@@ -2520,6 +2634,16 @@ async fn handle_control_activate_model(
                             "model": display_model,
                             "route": route_str,
                             "resident_models": resident_models,
+                        }),
+                    )
+                }
+                Err(err) if err.to_string() == crate::worker_llama::MODEL_LOAD_CANCELLED_MSG => {
+                    telemetry_guard.fail("cancelled");
+                    control_response(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "status": "cancelled",
+                            "model": display_model,
                         }),
                     )
                 }
@@ -2540,6 +2664,30 @@ async fn handle_control_activate_model(
             }
         }
     }
+}
+
+/// `POST /api/lucid/models/cancel`: abort any in-flight model cold load,
+/// activation prewarm, or helper slice hydration cleanly.
+async fn handle_control_cancel_model(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    if let Some(activator) = monitor.model_activator.as_ref() {
+        let _ = activator(ModelActivationOp::Cancel).await;
+    }
+    if let Some(rpc_traffic) = monitor.rpc_traffic.as_ref() {
+        rpc_traffic.clear_all_hydration();
+    }
+    control_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "status": "cancelled",
+        }),
+    )
 }
 
 #[derive(Deserialize)]

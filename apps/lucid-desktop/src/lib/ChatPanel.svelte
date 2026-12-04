@@ -127,6 +127,8 @@
   let destroyed = false;
   let telemetry = $state<TelemetryPayload | null>(null);
   let activatingModel = $state<string | null>(null);
+  let cancellingActivation = $state(false);
+  let telemetryPollTimer: ReturnType<typeof setTimeout> | null = null;
   let activationSeq = 0;
   let activationTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -665,6 +667,7 @@
       if (destroyed || seq !== activationSeq) return;
       activatingModel = model;
       error = null;
+      scheduleTelemetryPoll();
       try {
         await lucidApi.activateChatModel(model, localOnly, true);
         if (destroyed || seq !== activationSeq) return;
@@ -685,6 +688,21 @@
         activationTimer = null;
         void run();
       }, 250);
+    }
+  }
+
+  async function cancelActivation() {
+    if (cancellingActivation) return;
+    cancellingActivation = true;
+    activationSeq += 1;
+    try {
+      await lucidApi.cancelModelActivation();
+    } catch {
+      // Best-effort cancel.
+    } finally {
+      activatingModel = null;
+      cancellingActivation = false;
+      await refreshTelemetry();
     }
   }
 
@@ -1269,8 +1287,77 @@
   );
   const effectiveTorLocked = $derived(torActive || historyConfig.tor_locked);
 
+  const networkReadiness = $derived.by<{
+    ready: boolean;
+    label: string | null;
+    cancellable: boolean;
+  }>(() => {
+    if (!telemetry) {
+      return {
+        ready: false,
+        label: "Connecting to LUCID network…",
+        cancellable: false,
+      };
+    }
+    const shortName = selectedModel ? formatShortModelName(selectedModel) : "model";
+    const hydratingHelper = telemetry.cluster.helpers.find(
+      (h) => h.hydration?.state === "hydrating",
+    );
+    if (hydratingHelper?.hydration) {
+      const h = hydratingHelper.hydration;
+      return {
+        ready: false,
+        label: `Hydrating ${shortName} on helpers (${h.ready_tensors}/${h.total_tensors})…`,
+        cancellable: true,
+      };
+    }
+    const activeWarm = telemetry.active_requests.find(
+      (req) =>
+        req.total_ms === null &&
+        (req.endpoint === "activate" ||
+          req.phase === "loading" ||
+          req.phase === "hydrating"),
+    );
+    if ((activatingModel && activatingModel === selectedModel) || activeWarm) {
+      const targetName = activeWarm?.model
+        ? formatShortModelName(activeWarm.model)
+        : shortName;
+      return {
+        ready: false,
+        label: `Loading ${targetName} on cluster…`,
+        cancellable: true,
+      };
+    }
+    const quorum = telemetry.cluster.quorum ?? telemetry.quorum ?? null;
+    if (
+      !localOnly &&
+      telemetry.cluster.cluster_enabled &&
+      quorum &&
+      (quorum.state === "waiting" || quorum.state === "blocked")
+    ) {
+      return {
+        ready: false,
+        label: `Waiting for cluster network (${quorum.online}/${quorum.required} slices)…`,
+        cancellable: false,
+      };
+    }
+    return { ready: true, label: null, cancellable: false };
+  });
+
+  function scheduleTelemetryPoll() {
+    if (destroyed) return;
+    if (telemetryPollTimer) clearTimeout(telemetryPollTimer);
+    const delayMs = !networkReadiness.ready || Boolean(activatingModel) ? 1000 : 4000;
+    telemetryPollTimer = setTimeout(async () => {
+      telemetryPollTimer = null;
+      if (destroyed) return;
+      await refreshTelemetry();
+      scheduleTelemetryPoll();
+    }, delayMs);
+  }
+
   onMount(() => {
-    void refreshTelemetry();
+    void refreshTelemetry().then(() => scheduleTelemetryPoll());
     void refreshHistory();
     void refreshToolsHub();
 
@@ -1355,6 +1442,7 @@
     if (searchTimer) clearTimeout(searchTimer);
     if (copiedTimer) clearTimeout(copiedTimer);
     if (activationTimer) clearTimeout(activationTimer);
+    if (telemetryPollTimer) clearTimeout(telemetryPollTimer);
     if (pendingApproval) {
       pendingApproval.resolve("deny");
       pendingApproval = null;
@@ -1695,7 +1783,7 @@
       return;
     }
     const rawContent = draft.trim() || (attached.length > 0 ? "Analyze this image." : "");
-    if (!rawContent || !selectedModel || busy) return;
+    if (!rawContent || !selectedModel || busy || !networkReadiness.ready) return;
     if (attached.length > 0 && !selectedSupportsVision) {
       error = firstVisionModel
         ? `Selected model is text-only. Switch to ${firstVisionModel} to analyze images.`
@@ -1975,6 +2063,7 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
+      if (!networkReadiness.ready) return;
       void send();
     }
   }
@@ -2089,16 +2178,18 @@
         bind:this={textareaEl}
         aria-label="Message"
         rows="1"
-        placeholder={selectedModel
-          ? selectedSupportsVision
-            ? `Message ${formatShortModelName(selectedModel)} or drop a screenshot…`
-            : `Message ${formatShortModelName(selectedModel)}…`
-          : "Select a model to start chatting…"}
+        placeholder={!networkReadiness.ready && networkReadiness.label
+          ? networkReadiness.label
+          : selectedModel
+            ? selectedSupportsVision
+              ? `Message ${formatShortModelName(selectedModel)} or drop a screenshot…`
+              : `Message ${formatShortModelName(selectedModel)}…`
+            : "Select a model to start chatting…"}
         bind:value={draft}
         oninput={resizeComposer}
         onkeydown={handleKeydown}
         onpaste={handlePaste}
-        disabled={busy || !selectedModel}
+        disabled={busy || !selectedModel || !networkReadiness.ready}
       ></textarea>
 
       <div class="composer-right">
@@ -2115,19 +2206,34 @@
               <rect x="5.5" y="5.5" width="9" height="9" rx="2" />
             </svg>
           </button>
+        {:else if !networkReadiness.ready && networkReadiness.cancellable}
+          <button
+            type="button"
+            class="send-circle-btn stop-mode"
+            onclick={cancelActivation}
+            disabled={cancellingActivation}
+            aria-label={cancellingActivation ? "Cancelling model load" : "Cancel model load"}
+            title={cancellingActivation ? "Cancelling…" : "Cancel model load"}
+          >
+            <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <rect x="5.5" y="5.5" width="9" height="9" rx="2" />
+            </svg>
+          </button>
         {:else}
           <button
             type="button"
             class="send-circle-btn"
-            class:ready={(draft.trim().length > 0 || pendingImages.length > 0) &&
+            class:ready={networkReadiness.ready &&
+              (draft.trim().length > 0 || pendingImages.length > 0) &&
               Boolean(selectedModel) &&
               (pendingImages.length === 0 || selectedSupportsVision)}
             onclick={send}
-            disabled={(!draft.trim() && pendingImages.length === 0) ||
+            disabled={!networkReadiness.ready ||
+              (!draft.trim() && pendingImages.length === 0) ||
               !selectedModel ||
               (pendingImages.length > 0 && !selectedSupportsVision)}
-            aria-label="Send message"
-            title="Send message (Enter)"
+            aria-label={networkReadiness.ready ? "Send message" : (networkReadiness.label ?? "Waiting for network")}
+            title={networkReadiness.ready ? "Send message (Enter)" : (networkReadiness.label ?? "Waiting for network")}
           >
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M10 15.5V4.5M5.5 9l4.5-4.5L14.5 9" />
@@ -2842,6 +2948,7 @@
               <button
                 type="button"
                 class="starter-pill"
+                disabled={!networkReadiness.ready || busy}
                 onclick={() => {
                   draft = "/chart ";
                   requestAnimationFrame(() => textareaEl?.focus());
@@ -2852,6 +2959,7 @@
               <button
                 type="button"
                 class="starter-pill"
+                disabled={!networkReadiness.ready || busy}
                 onclick={() => {
                   draft = "/diagram ";
                   requestAnimationFrame(() => textareaEl?.focus());
@@ -2862,6 +2970,7 @@
               <button
                 type="button"
                 class="starter-pill"
+                disabled={!networkReadiness.ready || busy}
                 onclick={() => {
                   draft = "/research ";
                   requestAnimationFrame(() => textareaEl?.focus());
@@ -2872,6 +2981,7 @@
               <button
                 type="button"
                 class="starter-pill"
+                disabled={!networkReadiness.ready || busy}
                 onclick={() => {
                   draft = "/concise ";
                   requestAnimationFrame(() => textareaEl?.focus());
@@ -2883,6 +2993,7 @@
                 <button
                   type="button"
                   class="starter-pill vision"
+                  disabled={!networkReadiness.ready || busy}
                   onclick={() => imageInputEl?.click()}
                 >
                   Analyze image
@@ -4865,10 +4976,15 @@
     transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
   }
 
-  .starter-pill:hover {
+  .starter-pill:hover:not(:disabled) {
     background: var(--bg-elevated);
     border-color: var(--text-secondary);
     color: var(--text);
+  }
+
+  .starter-pill:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .starter-pill.vision {
@@ -4876,7 +4992,7 @@
     border-color: rgba(139, 92, 246, 0.3);
   }
 
-  .starter-pill.vision:hover {
+  .starter-pill.vision:hover:not(:disabled) {
     background: rgba(139, 92, 246, 0.08);
     border-color: rgba(139, 92, 246, 0.6);
   }

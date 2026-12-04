@@ -271,6 +271,16 @@ export interface TelemetryRequest {
   quorum?: TelemetryQuorum | null;
 }
 
+export interface TelemetryHelperHydration {
+  state: "hydrating" | "ready" | "partial" | "error" | string;
+  ready_tensors: number;
+  total_tensors: number;
+  ready_bytes: number;
+  total_bytes: number;
+  bytes_per_sec: number;
+  error?: string | null;
+}
+
 export interface TelemetryHelper {
   label: string;
   slice_pct: number | null;
@@ -281,6 +291,9 @@ export interface TelemetryHelper {
   active_tunnels: number;
   tx_bytes: number;
   rx_bytes: number;
+  dedup_hits?: number;
+  dedup_saved_bytes?: number;
+  hydration?: TelemetryHelperHydration | null;
 }
 
 export interface TelemetryCirclePeer {
@@ -382,15 +395,17 @@ export const lucidApi = {
     }),
   activateChatModel: (model: string, localOnly: boolean, unloadOthers = true) =>
     invoke<{
-      status: "loaded" | "remote" | "ready" | string;
+      status: "loaded" | "remote" | "ready" | "cancelled" | string;
       model: string;
-      route: string;
-      resident_models: string[];
+      route?: string;
+      resident_models?: string[];
     }>("activate_chat_model", {
       model,
       localOnly,
       unloadOthers,
     }),
+  cancelModelActivation: () =>
+    invoke<{ status: string }>("cancel_model_activation"),
   setupRuntime: (action: "pin_detected" | "download_pinned", confirmPermission: boolean) =>
     invoke<{ detail: string; runtime: RuntimeBinaryStatus }>("setup_runtime", {
       action,

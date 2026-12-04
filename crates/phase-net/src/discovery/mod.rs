@@ -62,16 +62,28 @@ use crate::protocol::{
     CapacityOfferRequestFrame, CapacityOfferResponseFrame, CapacityOfferResponseKind, JobOffer,
     JobRelayRequest, JobRelayResponse, JobRelayStreamControl, JobRelayStreamControlKind,
     JobRelayStreamFrame, JobRelayStreamFrameKind, JobRelayStreamOpen, JobRelayStreamValidator,
-    JobResponse, RejectionReason, ShardRpcDecision, ShardRpcDecisionKind, ShardRpcOpen,
+    JobResponse, RejectionReason, ShardHydrateRequestFrame, ShardHydrateResponseFrame,
+    ShardHydrateResponseKind, ShardRpcDecision, ShardRpcDecisionKind, ShardRpcOpen,
     ShardStageRequest, ShardStageResponse, ShardStageResponseKind, BLOB_STREAM_MAX_CHUNK_BYTES,
     BLOB_STREAM_MAX_METADATA_BYTES, BLOB_STREAM_PROTOCOL, CAPACITY_OFFER_MAX_FRAME_BYTES,
     CAPACITY_OFFER_MAX_PAYLOAD_BYTES, CAPACITY_OFFER_MAX_REQUEST_BYTES, CAPACITY_OFFER_PROTOCOL,
     JOB_RELAY_STREAM_DEFAULT_IDLE_TIMEOUT_MS, JOB_RELAY_STREAM_MAX_EVENT_BYTES,
     JOB_RELAY_STREAM_MAX_OPEN_BYTES, JOB_RELAY_STREAM_PROTOCOL, JOB_RELAY_STREAM_SCHEMA_VERSION,
+    SHARD_HYDRATE_MAX_PAYLOAD_BYTES, SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES,
+    SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES, SHARD_HYDRATE_PROTOCOL, SHARD_RPC_DEDUP_PROTOCOL,
     SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL, SHARD_STAGE_MAX_PAYLOAD_BYTES,
     SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES, SHARD_STAGE_PROTOCOL,
     SHARD_STAGE_SCHEMA_VERSION,
 };
+
+/// Concurrent inbound shard-hydrate control exchanges, across all peers and per peer.
+const MAX_INBOUND_SHARD_HYDRATE: usize = 16;
+const MAX_INBOUND_SHARD_HYDRATE_PER_PEER: usize = 4;
+const MAX_OUTBOUND_SHARD_HYDRATE: usize = 8;
+const SHARD_HYDRATE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const SHARD_HYDRATE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SHARD_HYDRATE_HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
+const SHARD_HYDRATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Concurrent inbound capacity-offer exchanges, across all peers and per peer.
 const MAX_INBOUND_CAPACITY_OFFERS: usize = 16;
@@ -357,6 +369,64 @@ impl CapacityOfferHandler {
 impl std::fmt::Debug for CapacityOfferHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CapacityOfferHandler")
+            .field("peer_filter", &self.peer_filter.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+type ShardHydrateRespond = Arc<
+    dyn Fn(PeerId, Vec<u8>) -> Pin<Box<dyn Future<Output = ShardHydrateReply> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a [`ShardHydrateHandler`] answers for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShardHydrateReply {
+    Ok(Vec<u8>),
+    Refused(String),
+}
+
+/// Workload-neutral responder for [`SHARD_HYDRATE_PROTOCOL`].
+#[derive(Clone)]
+pub struct ShardHydrateHandler {
+    respond_fn: ShardHydrateRespond,
+    peer_filter: Option<ShardRpcPeerFilter>,
+}
+
+impl ShardHydrateHandler {
+    pub fn new<F, Fut>(respond: F) -> Self
+    where
+        F: Fn(PeerId, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ShardHydrateReply> + Send + 'static,
+    {
+        Self {
+            respond_fn: Arc::new(move |peer, request| Box::pin(respond(peer, request))),
+            peer_filter: None,
+        }
+    }
+
+    pub fn with_peer_filter(
+        mut self,
+        filter: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.peer_filter = Some(Arc::new(filter));
+        self
+    }
+
+    pub fn accepts_peer(&self, peer: &PeerId) -> bool {
+        self.peer_filter.as_ref().is_none_or(|filter| filter(peer))
+    }
+
+    pub async fn respond(&self, peer: PeerId, request: Vec<u8>) -> ShardHydrateReply {
+        (self.respond_fn)(peer, request).await
+    }
+}
+
+impl std::fmt::Debug for ShardHydrateHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardHydrateHandler")
             .field("peer_filter", &self.peer_filter.is_some())
             .finish_non_exhaustive()
     }
@@ -1263,14 +1333,18 @@ pub struct Discovery {
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
     shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
+    shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
     /// Bumped whenever the shard-rpc handler is replaced or cleared. Every
     /// inbound session watches it, so withdrawing the handler tears down the
     /// sessions it admitted; dropping `Discovery` closes the channel and has
     /// the same effect.
     shard_rpc_generation: tokio::sync::watch::Sender<u64>,
+    shard_rpc_dedup_generation: tokio::sync::watch::Sender<u64>,
     outbound_shard_rpc_sessions: Arc<Semaphore>,
     capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>>,
     outbound_capacity_offers: Arc<Semaphore>,
+    shard_hydrate_handler: Arc<RwLock<Option<ShardHydrateHandler>>>,
+    outbound_shard_hydrate: Arc<Semaphore>,
     #[cfg(test)]
     shard_rpc_sessions: Arc<InboundStreamAdmission>,
     /// Background driver task. `run()` takes this to await shutdown; if the
@@ -1508,9 +1582,15 @@ impl Discovery {
         let incoming_shard_rpc_streams = job_relay_stream_control
             .accept(StreamProtocol::new(SHARD_RPC_PROTOCOL))
             .context("register shard rpc protocol")?;
+        let incoming_shard_rpc_dedup_streams = job_relay_stream_control
+            .accept(StreamProtocol::new(SHARD_RPC_DEDUP_PROTOCOL))
+            .context("register shard rpc dedup protocol")?;
         let incoming_capacity_offer_streams = job_relay_stream_control
             .accept(StreamProtocol::new(CAPACITY_OFFER_PROTOCOL))
             .context("register capacity offer protocol")?;
+        let incoming_shard_hydrate_streams = job_relay_stream_control
+            .accept(StreamProtocol::new(SHARD_HYDRATE_PROTOCOL))
+            .context("register shard hydrate protocol")?;
         let capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>> =
             Arc::new(RwLock::new(None));
         tokio::spawn(run_incoming_capacity_offer_streams(
@@ -1521,6 +1601,16 @@ impl Discovery {
                 MAX_INBOUND_CAPACITY_OFFERS_PER_PEER,
             ),
             CapacityOfferRateLimiter::new(CAPACITY_OFFER_MIN_INTERVAL),
+        ));
+        let shard_hydrate_handler: Arc<RwLock<Option<ShardHydrateHandler>>> =
+            Arc::new(RwLock::new(None));
+        tokio::spawn(run_incoming_shard_hydrate_streams(
+            incoming_shard_hydrate_streams,
+            shard_hydrate_handler.clone(),
+            InboundStreamAdmission::new(
+                MAX_INBOUND_SHARD_HYDRATE,
+                MAX_INBOUND_SHARD_HYDRATE_PER_PEER,
+            ),
         ));
         let job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>> =
             Arc::new(RwLock::new(None));
@@ -1547,6 +1637,10 @@ impl Discovery {
         ));
         let shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>> = Arc::new(RwLock::new(None));
         let (shard_rpc_generation, shard_rpc_generation_rx) = tokio::sync::watch::channel(0_u64);
+        let shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>> =
+            Arc::new(RwLock::new(None));
+        let (shard_rpc_dedup_generation, shard_rpc_dedup_generation_rx) =
+            tokio::sync::watch::channel(0_u64);
         let shard_rpc_sessions = InboundStreamAdmission::new(
             MAX_INBOUND_SHARD_RPC_SESSIONS,
             MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
@@ -1562,6 +1656,18 @@ impl Discovery {
                 sessions: shard_rpc_sessions.clone(),
             },
             shard_rpc_generation_rx,
+        ));
+        tokio::spawn(run_incoming_shard_rpc_streams(
+            incoming_shard_rpc_dedup_streams,
+            shard_rpc_dedup_handler.clone(),
+            ShardRpcAdmissionPools {
+                handshakes: InboundStreamAdmission::new(
+                    MAX_PENDING_SHARD_RPC_HANDSHAKES,
+                    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+                ),
+                sessions: shard_rpc_sessions.clone(),
+            },
+            shard_rpc_dedup_generation_rx,
         ));
 
         // Wire up bootstrap peers. Format expected:
@@ -1657,10 +1763,14 @@ impl Discovery {
             blob_stream_handler,
             shard_stage_handler,
             shard_rpc_handler,
+            shard_rpc_dedup_handler,
             shard_rpc_generation,
+            shard_rpc_dedup_generation,
             outbound_shard_rpc_sessions: Arc::new(Semaphore::new(MAX_OUTBOUND_SHARD_RPC_SESSIONS)),
             capacity_offer_handler,
             outbound_capacity_offers: Arc::new(Semaphore::new(MAX_OUTBOUND_CAPACITY_OFFERS)),
+            shard_hydrate_handler,
+            outbound_shard_hydrate: Arc::new(Semaphore::new(MAX_OUTBOUND_SHARD_HYDRATE)),
             #[cfg(test)]
             shard_rpc_sessions,
             driver: Some(driver),
@@ -2202,6 +2312,26 @@ impl Discovery {
         peer: PeerId,
         open: ShardRpcOpen,
     ) -> Result<ShardRpcTunnel> {
+        self.open_shard_rpc_tunnel_on(peer, SHARD_RPC_PROTOCOL, open)
+            .await
+    }
+
+    /// Open a wire-deduplicated shard-rpc tunnel over [`SHARD_RPC_DEDUP_PROTOCOL`].
+    pub async fn open_shard_rpc_dedup_tunnel(
+        &self,
+        peer: PeerId,
+        open: ShardRpcOpen,
+    ) -> Result<ShardRpcTunnel> {
+        self.open_shard_rpc_tunnel_on(peer, SHARD_RPC_DEDUP_PROTOCOL, open)
+            .await
+    }
+
+    async fn open_shard_rpc_tunnel_on(
+        &self,
+        peer: PeerId,
+        protocol: &'static str,
+        open: ShardRpcOpen,
+    ) -> Result<ShardRpcTunnel> {
         open.validate().map_err(anyhow::Error::new)?;
         let permit = self
             .outbound_shard_rpc_sessions
@@ -2214,7 +2344,7 @@ impl Discovery {
         let mut control = self.job_relay_stream_control.clone();
         let mut stream = tokio::time::timeout_at(
             negotiation_deadline,
-            control.open_stream(peer, StreamProtocol::new(SHARD_RPC_PROTOCOL)),
+            control.open_stream(peer, StreamProtocol::new(protocol)),
         )
         .await
         .map_err(|_| anyhow!("shard rpc negotiation timed out"))?
@@ -2331,6 +2461,76 @@ impl Discovery {
         *slot = handler;
         self.shard_rpc_generation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Install or clear the inbound wire-dedup shard-rpc admission callback.
+    pub fn set_shard_rpc_dedup_handler(&self, handler: Option<ShardRpcHandler>) -> Result<()> {
+        let mut slot = self
+            .shard_rpc_dedup_handler
+            .write()
+            .map_err(|_| anyhow!("shard rpc dedup handler lock poisoned"))?;
+        *slot = handler;
+        self.shard_rpc_dedup_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Send a shard hydration control request (`Start`/`Poll`/`Cancel`) over
+    /// [`SHARD_HYDRATE_PROTOCOL`].
+    pub async fn request_shard_hydrate(
+        &self,
+        peer: PeerId,
+        request: Vec<u8>,
+    ) -> Result<ShardHydrateReply> {
+        let frame = ShardHydrateRequestFrame::new(request);
+        frame.validate().map_err(anyhow::Error::new)?;
+        let _permit = self
+            .outbound_shard_hydrate
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("outbound shard hydrate request limit reached"))?;
+        let deadline = tokio::time::Instant::now() + SHARD_HYDRATE_REQUEST_TIMEOUT;
+
+        let mut control = self.job_relay_stream_control.clone();
+        let mut stream = tokio::time::timeout_at(
+            deadline,
+            control.open_stream(peer, StreamProtocol::new(SHARD_HYDRATE_PROTOCOL)),
+        )
+        .await
+        .map_err(|_| anyhow!("shard hydrate negotiation timed out"))?
+        .map_err(|error| anyhow!("open shard hydrate stream to {peer}: {error}"))?;
+        drop(control);
+
+        tokio::time::timeout_at(
+            deadline,
+            write_postcard_frame(&mut stream, &frame, SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("shard hydrate request write timed out"))?
+        .context("write shard hydrate request")?;
+        let response: ShardHydrateResponseFrame = tokio::time::timeout_at(
+            deadline,
+            read_postcard_frame(&mut stream, SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("shard hydrate response timed out"))?
+        .context("read shard hydrate response")?;
+        response.validate().map_err(anyhow::Error::new)?;
+        let _ = tokio::time::timeout(SHARD_RPC_TEARDOWN_TIMEOUT, stream.close()).await;
+        Ok(match response.kind {
+            ShardHydrateResponseKind::Ok { payload } => ShardHydrateReply::Ok(payload),
+            ShardHydrateResponseKind::Refused { reason } => ShardHydrateReply::Refused(reason),
+        })
+    }
+
+    /// Install or clear the inbound shard-hydrate responder.
+    pub fn set_shard_hydrate_handler(&self, handler: Option<ShardHydrateHandler>) -> Result<()> {
+        let mut slot = self
+            .shard_hydrate_handler
+            .write()
+            .map_err(|_| anyhow!("shard hydrate handler lock poisoned"))?;
+        *slot = handler;
         Ok(())
     }
 
@@ -3140,6 +3340,81 @@ async fn respond_to_capacity_offer(
             Err(_) => CapacityOfferResponseFrame::refused("capacity offer timed out"),
         }
     }
+}
+
+async fn run_incoming_shard_hydrate_streams(
+    mut incoming: libp2p_stream::IncomingStreams,
+    handler_slot: Arc<RwLock<Option<ShardHydrateHandler>>>,
+    admission: Arc<InboundStreamAdmission>,
+) {
+    while let Some((peer, stream)) = incoming.next().await {
+        let handler = handler_slot
+            .read()
+            .ok()
+            .and_then(|handler| handler.as_ref().filter(|h| h.accepts_peer(&peer)).cloned());
+        let Some(handler) = handler else {
+            debug!(peer = %peer, "dropping inbound shard hydrate stream");
+            drop(stream);
+            continue;
+        };
+        let Some(permit) = admission.try_acquire(peer) else {
+            warn!(peer = %peer, "dropping inbound shard hydrate stream at concurrency limit");
+            drop(stream);
+            continue;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = serve_incoming_shard_hydrate_stream(peer, stream, handler).await {
+                debug!(peer = %peer, error = %error, "shard hydrate inbound stream failed");
+            }
+        });
+    }
+}
+
+async fn serve_incoming_shard_hydrate_stream(
+    peer: PeerId,
+    mut stream: libp2p::swarm::Stream,
+    handler: ShardHydrateHandler,
+) -> Result<()> {
+    let request: ShardHydrateRequestFrame = tokio::time::timeout(
+        SHARD_HYDRATE_READ_TIMEOUT,
+        read_postcard_frame(&mut stream, SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES),
+    )
+    .await
+    .map_err(|_| anyhow!("shard hydrate request timed out"))?
+    .context("read shard hydrate request")?;
+    let response = if let Err(error) = request.validate() {
+        ShardHydrateResponseFrame::refused(format!("invalid shard hydrate request: {error}"))
+    } else {
+        match tokio::time::timeout(
+            SHARD_HYDRATE_HANDLER_TIMEOUT,
+            handler.respond(peer, request.payload),
+        )
+        .await
+        {
+            Ok(ShardHydrateReply::Ok(payload))
+                if !payload.is_empty() && payload.len() <= SHARD_HYDRATE_MAX_PAYLOAD_BYTES =>
+            {
+                ShardHydrateResponseFrame::ok(payload)
+            }
+            Ok(ShardHydrateReply::Ok(_)) => {
+                ShardHydrateResponseFrame::refused("shard hydrate response exceeds size limit")
+            }
+            Ok(ShardHydrateReply::Refused(reason)) => ShardHydrateResponseFrame::refused(reason),
+            Err(_) => ShardHydrateResponseFrame::refused("shard hydrate handler timed out"),
+        }
+    };
+    tokio::time::timeout(SHARD_HYDRATE_WRITE_TIMEOUT, async {
+        write_postcard_frame(
+            &mut stream,
+            &response,
+            SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES,
+        )
+        .await?;
+        stream.close().await.context("close shard hydrate stream")
+    })
+    .await
+    .map_err(|_| anyhow!("shard hydrate response write timed out"))?
 }
 
 async fn reject_shard_rpc_open(

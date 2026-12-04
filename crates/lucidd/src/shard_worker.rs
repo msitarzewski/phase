@@ -34,20 +34,23 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use phase_identity::NodeIdentity;
 use phase_net::{
-    CapacityOfferHandler, CapacityOfferReply, Discovery, PeerId, ShardRpcAdmission,
-    ShardRpcHandler, ShardRpcLocalEndpoint, ShardStageHandler, ShardStageRequest,
-    ShardStageResponse, ShardStageResponseKind, SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS,
-    SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_SCHEMA_VERSION,
+    CapacityOfferHandler, CapacityOfferReply, Discovery, PeerId, ShardHydrateHandler,
+    ShardHydrateReply, ShardRpcAdmission, ShardRpcHandler, ShardRpcLocalEndpoint,
+    ShardStageHandler, ShardStageRequest, ShardStageResponse, ShardStageResponseKind,
+    SHARD_STAGE_DEFAULT_IDLE_TIMEOUT_MS, SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_SCHEMA_VERSION,
 };
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 
 use crate::node_config::NodeConfigStore;
 use crate::policy::{PolicyDecision, PolicyEngine};
 use crate::shard_plan::{
-    sign_stage_receipt, verify_composite_shard_chain, verify_shard_plan,
-    CompositeShardVerification, ShardStageAssignment, ShardStageReceiptBody, ShardTrustTier,
-    SignedShardPartitionPlan, SignedShardStageReceipt, SHARD_PLAN_SCHEMA_VERSION,
+    is_public_ip, sign_stage_receipt, validate_trusted_hydration_url, verify_composite_shard_chain,
+    verify_shard_plan, verify_slice_hydration_manifest, CompositeShardVerification,
+    ShardStageAssignment, ShardStageReceiptBody, ShardTrustTier, SignedShardPartitionPlan,
+    SignedShardStageReceipt, SignedSliceHydrationManifest, SliceTensorEntry,
+    SHARD_PLAN_SCHEMA_VERSION,
 };
 
 /// Context supplied to a local stage backend when executing one slice of a
@@ -512,6 +515,887 @@ pub fn make_opt_in_inbound_shard_rpc_handler(
         }
     });
     Ok(handler.with_peer_filter(move |peer| is_enrolled_shard_rpc_peer(&filter_policy, peer)))
+}
+
+/// Derive the content-addressed `slice-cache` directory as a sibling of the
+/// managed `ggml-rpc-cache` directory (`<cache_dir>/lucidd/slice-cache`).
+pub fn slice_cache_dir_for_rpc_cache(rpc_cache_dir: &Path) -> PathBuf {
+    rpc_cache_dir
+        .parent()
+        .unwrap_or(rpc_cache_dir)
+        .join("slice-cache")
+}
+
+/// Default content-addressed slice cache directory for this OS user.
+pub fn default_slice_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("lucidd")
+        .join("slice-cache")
+}
+
+/// Default `ggml-rpc-server -c` FNV-1a-64 hash cache directory (`LLAMA_CACHE/rpc`).
+pub fn default_rpc_hash_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("lucidd")
+        .join("ggml-rpc-cache")
+        .join("rpc")
+}
+
+/// Build the inbound `/phase/shard-rpc/2.0.0` wire-deduplicated admission handler.
+/// Applies the exact same enrollment, `cluster_enabled`, pause, and live-revocation
+/// boundary as [`make_opt_in_inbound_shard_rpc_handler`], while expanding any
+/// `LUCID_RPC_CMD_SET_TENSOR_HYDRATED` references from `slice_cache_dir` straight
+/// into the loopback `ggml-rpc-server`.
+pub fn make_opt_in_inbound_shard_rpc_dedup_handler(
+    policy: Arc<PolicyEngine>,
+    node_config: Arc<NodeConfigStore>,
+    bridge_port: u16,
+    slice_cache_dir: PathBuf,
+) -> Result<ShardRpcHandler> {
+    if bridge_port == 0 {
+        bail!("shard rpc dedup bridge port must be non-zero");
+    }
+    let filter_policy = policy.clone();
+    let handler = ShardRpcHandler::new(move |caller: PeerId, _open| {
+        let policy = policy.clone();
+        let node_config = node_config.clone();
+        let slice_cache_dir = slice_cache_dir.clone();
+        async move {
+            if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
+                tracing::info!(peer = %caller, reason, "refusing shard rpc dedup tunnel");
+                return ShardRpcAdmission::reject(reason);
+            }
+            let connect = tokio::time::timeout(
+                SHARD_RPC_BRIDGE_CONNECT_TIMEOUT,
+                tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, bridge_port)),
+            )
+            .await;
+            let bridge = match connect {
+                Ok(Ok(bridge)) => bridge,
+                Ok(Err(error)) => {
+                    tracing::warn!(peer = %caller, bridge_port, %error, "shard rpc dedup loopback bridge is unreachable");
+                    return ShardRpcAdmission::reject("local shard rpc backend is unavailable");
+                }
+                Err(_) => {
+                    tracing::warn!(peer = %caller, bridge_port, "shard rpc dedup loopback bridge connect timed out");
+                    return ShardRpcAdmission::reject("local shard rpc backend is unavailable");
+                }
+            };
+            let _ = bridge.set_nodelay(true);
+            if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
+                return ShardRpcAdmission::reject(reason);
+            }
+            let (bridge_read, mut bridge_write) = bridge.into_split();
+            // `tunnel_to_decoder` receives bytes from the remote coordinator via
+            // `ShardRpcLocalEndpoint`'s write half; the background task decodes
+            // hydrated refs and writes standard `ggml-rpc` frames to `bridge_write`.
+            let (tunnel_writer, decoder_reader) = tokio::io::duplex(256 * 1024);
+            tokio::spawn(async move {
+                if let Err(error) = crate::worker_llama::rpc_peers::pump_dedup_tunnel_to_rpc_server(
+                    decoder_reader,
+                    &mut bridge_write,
+                    slice_cache_dir,
+                )
+                .await
+                {
+                    tracing::debug!(%error, "shard rpc dedup helper decoder ended");
+                }
+                let _ = bridge_write.shutdown().await;
+            });
+            let endpoint_io = tokio::io::join(bridge_read, tunnel_writer);
+            tracing::info!(peer = %caller, bridge_port, "admitted wire-dedup shard rpc v2 tunnel");
+            let revoked = shard_rpc_authorization_revoked(policy, node_config, caller);
+            ShardRpcAdmission::Accept(
+                ShardRpcLocalEndpoint::new(endpoint_io).with_revocation(revoked),
+            )
+        }
+    });
+    Ok(handler.with_peer_filter(move |peer| is_enrolled_shard_rpc_peer(&filter_policy, peer)))
+}
+
+// ---------------------------------------------------------------------------
+// Trusted-Source Slice Hydration Engine (/phase/shard-hydrate/1.0.0)
+// ---------------------------------------------------------------------------
+
+/// Default helper slice-cache disk ceiling when `disk_budget_bytes` is unset (64 GiB).
+const DEFAULT_SLICE_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Concurrent HTTP Range tensor downloads per hydration job.
+const HYDRATION_HTTP_CONCURRENCY: usize = 4;
+
+/// Enrolled control message sent over `/phase/shard-hydrate/1.0.0`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ShardHydrateControlRequest {
+    Start {
+        signed_manifest: SignedSliceHydrationManifest,
+    },
+    Poll {
+        model_cid_hex: String,
+    },
+    Cancel {
+        model_cid_hex: String,
+    },
+}
+
+/// Helper response carried over `/phase/shard-hydrate/1.0.0`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ShardHydrateControlResponse {
+    pub model_cid_hex: String,
+    /// `"ready"`, `"hydrating"`, `"partial"`, `"cancelled"`, or `"error"`
+    pub state: String,
+    pub ready_tensors: u32,
+    pub total_tensors: u32,
+    pub ready_bytes: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: u64,
+    /// Lowercase 64-hex SHA-256 digests currently verified on disk in `slice-cache`.
+    pub ready_sha256s: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+struct HydrationJobState {
+    model_cid_hex: String,
+    state: String,
+    total_tensors: u32,
+    total_bytes: u64,
+    ready_bytes: u64,
+    started_at: std::time::Instant,
+    downloaded_bytes: u64,
+    ready_sha256s: std::collections::HashSet<String>,
+    error: Option<String>,
+    cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl HydrationJobState {
+    fn to_response(&self) -> ShardHydrateControlResponse {
+        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        let bytes_per_sec = if self.downloaded_bytes > 0 && elapsed_secs > 0.05 {
+            (self.downloaded_bytes as f64 / elapsed_secs) as u64
+        } else {
+            0
+        };
+        let mut ready_sha256s: Vec<String> = self.ready_sha256s.iter().cloned().collect();
+        ready_sha256s.sort_unstable();
+        ShardHydrateControlResponse {
+            model_cid_hex: self.model_cid_hex.clone(),
+            state: self.state.clone(),
+            ready_tensors: ready_sha256s.len() as u32,
+            total_tensors: self.total_tensors,
+            ready_bytes: self.ready_bytes,
+            total_bytes: self.total_bytes,
+            bytes_per_sec,
+            ready_sha256s,
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// Helper-side engine that hydrates assigned layer tensors from local verified
+/// GGUFs or allowlisted HTTPS Range sources with fail-closed SHA-256 verification.
+pub struct ShardHydrationEngine {
+    local_peer: PeerId,
+    slice_cache_dir: PathBuf,
+    rpc_hash_cache_dir: PathBuf,
+    verified_models_dir: Option<PathBuf>,
+    tor_mode: bool,
+    jobs: Arc<std::sync::Mutex<std::collections::HashMap<String, HydrationJobState>>>,
+}
+
+impl ShardHydrationEngine {
+    pub fn new(
+        local_peer: PeerId,
+        slice_cache_dir: PathBuf,
+        rpc_hash_cache_dir: PathBuf,
+        verified_models_dir: Option<PathBuf>,
+        tor_mode: bool,
+    ) -> Self {
+        Self {
+            local_peer,
+            slice_cache_dir,
+            rpc_hash_cache_dir,
+            verified_models_dir,
+            tor_mode,
+            jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    pub async fn handle_request(
+        self: &Arc<Self>,
+        caller: PeerId,
+        request: ShardHydrateControlRequest,
+        disk_budget_bytes: u64,
+    ) -> Result<ShardHydrateControlResponse> {
+        match request {
+            ShardHydrateControlRequest::Poll { model_cid_hex } => {
+                let key = model_cid_hex.to_ascii_lowercase();
+                let jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow!("hydration state lock poisoned"))?;
+                if let Some(job) = jobs.get(&key) {
+                    Ok(job.to_response())
+                } else {
+                    Ok(ShardHydrateControlResponse {
+                        model_cid_hex: key,
+                        state: "idle".to_string(),
+                        ready_tensors: 0,
+                        total_tensors: 0,
+                        ready_bytes: 0,
+                        total_bytes: 0,
+                        bytes_per_sec: 0,
+                        ready_sha256s: Vec::new(),
+                        error: None,
+                    })
+                }
+            }
+            ShardHydrateControlRequest::Cancel { model_cid_hex } => {
+                let key = model_cid_hex.to_ascii_lowercase();
+                let mut jobs = self
+                    .jobs
+                    .lock()
+                    .map_err(|_| anyhow!("hydration state lock poisoned"))?;
+                if let Some(job) = jobs.get_mut(&key) {
+                    if let Some(tx) = job.cancel_tx.take() {
+                        let _ = tx.send(true);
+                    }
+                    if job.state == "hydrating" {
+                        job.state = "cancelled".to_string();
+                    }
+                    Ok(job.to_response())
+                } else {
+                    Ok(ShardHydrateControlResponse {
+                        model_cid_hex: key,
+                        state: "cancelled".to_string(),
+                        ready_tensors: 0,
+                        total_tensors: 0,
+                        ready_bytes: 0,
+                        total_bytes: 0,
+                        bytes_per_sec: 0,
+                        ready_sha256s: Vec::new(),
+                        error: None,
+                    })
+                }
+            }
+            ShardHydrateControlRequest::Start { signed_manifest } => {
+                verify_slice_hydration_manifest(
+                    &signed_manifest,
+                    &caller,
+                    &self.local_peer,
+                    unix_time_ms(),
+                )?;
+                let manifest = signed_manifest.manifest;
+                let model_cid = manifest.model_cid_hex.clone();
+                let total_tensors = manifest.tensors.len() as u32;
+                let total_bytes = manifest.total_bytes()?;
+
+                let _ = std::fs::create_dir_all(&self.slice_cache_dir);
+                let _ = std::fs::create_dir_all(&self.rpc_hash_cache_dir);
+
+                // 1. Check what is already verified in local slice-cache.
+                let mut ready_sha256s = std::collections::HashSet::new();
+                let mut ready_bytes = 0_u64;
+                let mut missing: Vec<SliceTensorEntry> = Vec::new();
+                for entry in &manifest.tensors {
+                    let slice_path = self.slice_cache_dir.join(&entry.sha256_hex);
+                    let cached_ok = std::fs::metadata(&slice_path)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == entry.size);
+                    if cached_ok {
+                        ensure_rpc_hash_cache_link(
+                            &slice_path,
+                            &self.rpc_hash_cache_dir,
+                            entry.fnv64_hex.as_deref(),
+                            entry.size,
+                        );
+                        ready_sha256s.insert(entry.sha256_hex.clone());
+                        ready_bytes = ready_bytes.saturating_add(entry.size);
+                    } else {
+                        missing.push(entry.clone());
+                    }
+                }
+
+                // 2. Fast-path: if everything is already cached, return ready immediately!
+                if missing.is_empty() {
+                    let resp = ShardHydrateControlResponse {
+                        model_cid_hex: model_cid.clone(),
+                        state: "ready".to_string(),
+                        ready_tensors: ready_sha256s.len() as u32,
+                        total_tensors,
+                        ready_bytes,
+                        total_bytes,
+                        bytes_per_sec: 0,
+                        ready_sha256s: {
+                            let mut v: Vec<String> = ready_sha256s.into_iter().collect();
+                            v.sort_unstable();
+                            v
+                        },
+                        error: None,
+                    };
+                    if let Ok(mut jobs) = self.jobs.lock() {
+                        jobs.insert(
+                            model_cid,
+                            HydrationJobState {
+                                model_cid_hex: resp.model_cid_hex.clone(),
+                                state: resp.state.clone(),
+                                total_tensors,
+                                total_bytes,
+                                ready_bytes,
+                                started_at: std::time::Instant::now(),
+                                downloaded_bytes: 0,
+                                ready_sha256s: resp.ready_sha256s.iter().cloned().collect(),
+                                error: None,
+                                cancel_tx: None,
+                            },
+                        );
+                    }
+                    return Ok(resp);
+                }
+
+                // Cancel any prior in-flight job for this model CID before spawning a fresh one.
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                let initial_resp = {
+                    let mut jobs = self
+                        .jobs
+                        .lock()
+                        .map_err(|_| anyhow!("hydration state lock poisoned"))?;
+                    if let Some(prev) = jobs.get_mut(&model_cid) {
+                        if let Some(tx) = prev.cancel_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                    let job = HydrationJobState {
+                        model_cid_hex: model_cid.clone(),
+                        state: "hydrating".to_string(),
+                        total_tensors,
+                        total_bytes,
+                        ready_bytes,
+                        started_at: std::time::Instant::now(),
+                        downloaded_bytes: 0,
+                        ready_sha256s,
+                        error: None,
+                        cancel_tx: Some(cancel_tx),
+                    };
+                    let resp = job.to_response();
+                    jobs.insert(model_cid.clone(), job);
+                    resp
+                };
+
+                let engine = Arc::clone(self);
+                let source_url = manifest.source_url.clone();
+                let keep_set: std::collections::HashSet<String> = manifest
+                    .tensors
+                    .iter()
+                    .map(|t| t.sha256_hex.clone())
+                    .collect();
+                let budget = if disk_budget_bytes > 0 {
+                    disk_budget_bytes
+                } else {
+                    DEFAULT_SLICE_CACHE_BUDGET_BYTES
+                };
+
+                tokio::spawn(async move {
+                    engine
+                        .run_background_hydration(
+                            model_cid, missing, source_url, keep_set, budget, cancel_rx,
+                        )
+                        .await;
+                });
+
+                Ok(initial_resp)
+            }
+        }
+    }
+
+    async fn run_background_hydration(
+        self: Arc<Self>,
+        model_cid: String,
+        mut missing: Vec<SliceTensorEntry>,
+        source_url: Option<String>,
+        keep_set: std::collections::HashSet<String>,
+        disk_budget_bytes: u64,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        // Evict oldest unused slice-cache entries before pulling new bytes.
+        let needed_bytes: u64 = missing.iter().map(|t| t.size).sum();
+        let _ = evict_slice_cache_lru(
+            &self.slice_cache_dir,
+            &keep_set,
+            disk_budget_bytes.saturating_sub(needed_bytes),
+        );
+
+        // 1. Local verified GGUF fast-path (zero network!).
+        if let Some(ref models_dir) = self.verified_models_dir {
+            let local_gguf = models_dir.join(format!("{model_cid}.gguf"));
+            if local_gguf.is_file() {
+                let mut still_missing = Vec::new();
+                for entry in missing {
+                    if *cancel_rx.borrow() {
+                        self.mark_job_state(&model_cid, "cancelled", None);
+                        return;
+                    }
+                    let gguf_clone = local_gguf.clone();
+                    let slice_dir = self.slice_cache_dir.clone();
+                    let rpc_dir = self.rpc_hash_cache_dir.clone();
+                    let entry_clone = entry.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        hydrate_tensor_from_local_file(
+                            &gguf_clone,
+                            &entry_clone,
+                            &slice_dir,
+                            &rpc_dir,
+                        )
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => self.record_tensor_ready(
+                            &model_cid,
+                            &entry.sha256_hex,
+                            entry.size,
+                            false,
+                        ),
+                        _ => still_missing.push(entry),
+                    }
+                }
+                missing = still_missing;
+            }
+        }
+
+        if missing.is_empty() {
+            self.mark_job_state(&model_cid, "ready", None);
+            return;
+        }
+
+        // 2. Direct HTTPS Range hydration (hard-blocked in Tor mode!).
+        if self.tor_mode {
+            self.mark_job_state(
+                &model_cid,
+                "partial",
+                Some("external HTTPS slice hydration is disabled in Tor mode".to_string()),
+            );
+            return;
+        }
+        let Some(url_str) = source_url else {
+            self.mark_job_state(
+                &model_cid,
+                "partial",
+                Some("no trusted HTTPS source URL available for uncached slices".to_string()),
+            );
+            return;
+        };
+        let validated_url = match validate_trusted_hydration_url(&url_str) {
+            Ok(u) => u,
+            Err(err) => {
+                self.mark_job_state(&model_cid, "error", Some(err.to_string()));
+                return;
+            }
+        };
+
+        let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .user_agent(concat!("lucidd/", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                self.mark_job_state(&model_cid, "error", Some(err.to_string()));
+                return;
+            }
+        };
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(HYDRATION_HTTP_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+        for entry in missing {
+            let permit = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        join_set.abort_all();
+                        self.mark_job_state(&model_cid, "cancelled", None);
+                        return;
+                    }
+                    continue;
+                }
+                p = sem.clone().acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            };
+            let engine = Arc::clone(&self);
+            let client = client.clone();
+            let url = validated_url.clone();
+            let cid = model_cid.clone();
+            let cancel_clone = cancel_rx.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                if *cancel_clone.borrow() {
+                    return Ok(());
+                }
+                hydrate_tensor_from_https_range(
+                    &client,
+                    &url,
+                    &entry,
+                    &engine.slice_cache_dir,
+                    &engine.rpc_hash_cache_dir,
+                    cancel_clone,
+                )
+                .await?;
+                engine.record_tensor_ready(&cid, &entry.sha256_hex, entry.size, true);
+                Ok::<(), anyhow::Error>(())
+            });
+        }
+
+        let mut first_error: Option<String> = None;
+        while let Some(res) = join_set.join_next().await {
+            if *cancel_rx.borrow() {
+                join_set.abort_all();
+                self.mark_job_state(&model_cid, "cancelled", None);
+                return;
+            }
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
+                }
+                Err(join_err) => {
+                    if first_error.is_none() {
+                        first_error = Some(join_err.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_error {
+            tracing::warn!(model_cid = %model_cid, error = %err, "helper slice hydration finished with errors");
+            self.mark_job_state(&model_cid, "partial", Some(err));
+        } else {
+            self.mark_job_state(&model_cid, "ready", None);
+        }
+    }
+
+    fn record_tensor_ready(&self, model_cid: &str, sha256_hex: &str, size: u64, downloaded: bool) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.get_mut(model_cid) {
+                if job.ready_sha256s.insert(sha256_hex.to_string()) {
+                    job.ready_bytes = job.ready_bytes.saturating_add(size);
+                    if downloaded {
+                        job.downloaded_bytes = job.downloaded_bytes.saturating_add(size);
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_job_state(&self, model_cid: &str, state: &str, error: Option<String>) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.get_mut(model_cid) {
+                job.state = state.to_string();
+                job.error = error;
+                if state != "hydrating" {
+                    job.cancel_tx = None;
+                }
+            }
+        }
+    }
+}
+
+/// Build the helper's `/phase/shard-hydrate/1.0.0` responder, enforcing the
+/// same enrolled-peer + `cluster_enabled` + pause boundary as `/phase/shard-rpc`.
+pub fn make_shard_hydrate_handler(
+    policy: Arc<PolicyEngine>,
+    node_config: Arc<NodeConfigStore>,
+    engine: Arc<ShardHydrationEngine>,
+) -> ShardHydrateHandler {
+    let filter_policy = policy.clone();
+    ShardHydrateHandler::new(move |caller: PeerId, request_bytes: Vec<u8>| {
+        let policy = policy.clone();
+        let node_config = node_config.clone();
+        let engine = engine.clone();
+        async move {
+            if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
+                return ShardHydrateReply::Refused(reason.to_string());
+            }
+            let req: ShardHydrateControlRequest = match serde_json::from_slice(&request_bytes) {
+                Ok(r) => r,
+                Err(err) => {
+                    return ShardHydrateReply::Refused(format!(
+                        "invalid shard hydrate request: {err}"
+                    ));
+                }
+            };
+            let budget = node_config
+                .snapshot()
+                .disk_budget_bytes
+                .unwrap_or(DEFAULT_SLICE_CACHE_BUDGET_BYTES);
+            match engine.handle_request(caller, req, budget).await {
+                Ok(resp) => match serde_json::to_vec(&resp) {
+                    Ok(bytes) => ShardHydrateReply::Ok(bytes),
+                    Err(err) => ShardHydrateReply::Refused(format!(
+                        "failed to serialize shard hydrate response: {err}"
+                    )),
+                },
+                Err(err) => ShardHydrateReply::Refused(err.to_string()),
+            }
+        }
+    })
+    .with_peer_filter(move |peer| is_enrolled_shard_rpc_peer(&filter_policy, peer))
+}
+
+fn ensure_rpc_hash_cache_link(
+    slice_path: &Path,
+    rpc_hash_cache_dir: &Path,
+    fnv64_hex: Option<&str>,
+    expected_size: u64,
+) {
+    let Some(fnv) = fnv64_hex else {
+        return;
+    };
+    let dst = rpc_hash_cache_dir.join(fnv);
+    if std::fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == expected_size) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(rpc_hash_cache_dir);
+    if std::fs::hard_link(slice_path, &dst).is_err() {
+        let tmp = dst.with_extension("tmp");
+        if std::fs::copy(slice_path, &tmp).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
+fn hydrate_tensor_from_local_file(
+    gguf_path: &Path,
+    entry: &SliceTensorEntry,
+    slice_cache_dir: &Path,
+    rpc_hash_cache_dir: &Path,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut src = std::fs::File::open(gguf_path)?;
+    src.seek(SeekFrom::Start(entry.offset))?;
+    let dst = slice_cache_dir.join(&entry.sha256_hex);
+    let tmp = slice_cache_dir.join(format!(".{}.{}.tmp", entry.sha256_hex, std::process::id()));
+    let mut out = std::fs::File::create(&tmp)?;
+    let mut sha = Sha256::new();
+    let mut buf = vec![0_u8; 4 * 1024 * 1024];
+    let mut remaining = entry.size;
+    while remaining > 0 {
+        let chunk = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        src.read_exact(&mut buf[..chunk])?;
+        sha.update(&buf[..chunk]);
+        out.write_all(&buf[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    out.flush()?;
+    drop(out);
+    let actual_hex = hex::encode(sha.finalize());
+    if actual_hex != entry.sha256_hex {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("local GGUF slice SHA-256 mismatch for {}", entry.name);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &dst)?;
+    ensure_rpc_hash_cache_link(
+        &dst,
+        rpc_hash_cache_dir,
+        entry.fnv64_hex.as_deref(),
+        entry.size,
+    );
+    Ok(())
+}
+
+async fn check_host_public_dns(url: &reqwest::Url) -> Result<()> {
+    let host = url.host_str().context("URL missing host")?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for {host}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_public_ip(addr.ip()) {
+            bail!("SSRF guard blocked non-public IP for hydration host {host}");
+        }
+    }
+    if !saw_any {
+        bail!("DNS returned no addresses for hydration host {host}");
+    }
+    Ok(())
+}
+
+async fn hydrate_tensor_from_https_range(
+    client: &reqwest::Client,
+    initial_url: &reqwest::Url,
+    entry: &SliceTensorEntry,
+    slice_cache_dir: &Path,
+    rpc_hash_cache_dir: &Path,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    use futures_util::StreamExt as _;
+
+    let range_end = entry
+        .offset
+        .checked_add(entry.size)
+        .and_then(|end| end.checked_sub(1))
+        .context("tensor byte range overflow")?;
+    let range_header = format!("bytes={}-{range_end}", entry.offset);
+
+    // Manually follow up to 5 redirects, re-validating host allowlist + public DNS at every hop!
+    let mut current_url = initial_url.clone();
+    let response = {
+        let mut hops = 0_u8;
+        loop {
+            validate_trusted_hydration_url(current_url.as_str())?;
+            check_host_public_dns(&current_url).await?;
+            let resp = client
+                .get(current_url.clone())
+                .header(reqwest::header::RANGE, &range_header)
+                .send()
+                .await
+                .with_context(|| format!("HTTPS Range request failed for {}", entry.name))?;
+            if resp.status().is_redirection() {
+                hops += 1;
+                if hops > 5 {
+                    bail!("too many redirects hydrating {}", entry.name);
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .context("redirect missing Location header")?;
+                current_url = current_url.join(loc).context("invalid redirect URL")?;
+                continue;
+            }
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                bail!(
+                    "expected HTTP 206 Partial Content for {}, got {}",
+                    entry.name,
+                    resp.status()
+                );
+            }
+            break resp;
+        }
+    };
+
+    let dst = slice_cache_dir.join(&entry.sha256_hex);
+    let tmp = slice_cache_dir.join(format!(".{}.{}.tmp", entry.sha256_hex, std::process::id()));
+    let mut out = tokio::fs::File::create(&tmp).await?;
+    let mut sha = Sha256::new();
+    let mut received = 0_u64;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if *cancel_rx.borrow() {
+            drop(out);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("hydration cancelled");
+        }
+        let chunk = chunk?;
+        received = received.saturating_add(chunk.len() as u64);
+        if received > entry.size {
+            drop(out);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!(
+                "HTTPS Range response exceeded expected byte length for {}",
+                entry.name
+            );
+        }
+        sha.update(&chunk);
+        out.write_all(&chunk).await?;
+    }
+    out.flush().await?;
+    drop(out);
+
+    if received != entry.size {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!(
+            "HTTPS Range truncated for {}: expected {} bytes, got {}",
+            entry.name,
+            entry.size,
+            received
+        );
+    }
+    let actual_hex = hex::encode(sha.finalize());
+    if actual_hex != entry.sha256_hex {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        bail!(
+            "SHA-256 verification failed for hydrated slice {} (fail-closed)",
+            entry.name
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    tokio::fs::rename(&tmp, &dst).await?;
+    ensure_rpc_hash_cache_link(
+        &dst,
+        rpc_hash_cache_dir,
+        entry.fnv64_hex.as_deref(),
+        entry.size,
+    );
+    Ok(())
+}
+
+/// Evict oldest-mtime files from `slice_cache_dir` (skipping digests in `keep`)
+/// until total directory size is at or below `max_bytes`.
+pub fn evict_slice_cache_lru(
+    slice_cache_dir: &Path,
+    keep: &std::collections::HashSet<String>,
+    max_bytes: u64,
+) -> Result<u64> {
+    let Ok(entries) = std::fs::read_dir(slice_cache_dir) else {
+        return Ok(0);
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf, bool)> = Vec::new();
+    let mut total_bytes = 0_u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((mtime, len, path, keep.contains(&name)));
+    }
+    if total_bytes <= max_bytes {
+        return Ok(0);
+    }
+    files.sort_by_key(|(mtime, _, _, _)| *mtime);
+    let mut evicted = 0_u64;
+    for (_, len, path, protected) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if protected {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            evicted = evicted.saturating_add(len);
+        }
+    }
+    Ok(evicted)
 }
 
 /// Live inputs the capacity-offer responder reads on every request.
@@ -1152,21 +2036,33 @@ impl RpcServerManager {
                 }
             };
             let port = server.port;
+            let slice_cache_dir = slice_cache_dir_for_rpc_cache(&self.config.cache_dir);
             let installed = make_opt_in_inbound_shard_rpc_handler(
                 self.policy.clone(),
                 self.node_config.clone(),
                 port,
             )
-            .and_then(|handler| self.discovery.set_shard_rpc_handler(Some(handler)));
+            .and_then(|handler| self.discovery.set_shard_rpc_handler(Some(handler)))
+            .and_then(|()| {
+                make_opt_in_inbound_shard_rpc_dedup_handler(
+                    self.policy.clone(),
+                    self.node_config.clone(),
+                    port,
+                    slice_cache_dir,
+                )
+            })
+            .and_then(|dedup| self.discovery.set_shard_rpc_dedup_handler(Some(dedup)));
             if let Err(error) = installed {
                 tracing::error!(error = %format!("{error:#}"), "cannot register the shard rpc bridge; stopping the auto-managed ggml-rpc-server");
+                let _ = self.discovery.set_shard_rpc_handler(None);
+                let _ = self.discovery.set_shard_rpc_dedup_handler(None);
                 reap_managed_rpc_server(&mut server).await;
                 return;
             }
             self.serving.send_replace(Some(port));
             tracing::info!(
                 loopback_port = port,
-                "auto-managed ggml-rpc-server is bridged to enrolled peers over /phase/shard-rpc/1.0.0"
+                "auto-managed ggml-rpc-server is bridged to enrolled peers over /phase/shard-rpc/1.0.0 and /2.0.0"
             );
 
             let end = tokio::select! {
@@ -1179,6 +2075,9 @@ impl RpcServerManager {
             // every live session the handler admitted drops now.
             if let Err(error) = self.discovery.set_shard_rpc_handler(None) {
                 tracing::error!(error = %format!("{error:#}"), "cannot withdraw the shard rpc bridge");
+            }
+            if let Err(error) = self.discovery.set_shard_rpc_dedup_handler(None) {
+                tracing::error!(error = %format!("{error:#}"), "cannot withdraw the shard rpc dedup bridge");
             }
             reap_managed_rpc_server(&mut server).await;
             self.serving.send_replace(None);
@@ -3265,5 +4164,178 @@ mod capacity_offer_tests {
             reason.starts_with("invalid capacity offer request"),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn slice_cache_lru_eviction_respects_budget_and_keep_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep_digest = "a".repeat(64);
+        let old_digest = "b".repeat(64);
+        let newer_digest = "c".repeat(64);
+        std::fs::write(dir.path().join(&old_digest), vec![1_u8; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.path().join(&keep_digest), vec![2_u8; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.path().join(&newer_digest), vec![3_u8; 4096]).unwrap();
+
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(keep_digest.clone());
+        let evicted = evict_slice_cache_lru(dir.path(), &keep, 8192).unwrap();
+        assert_eq!(evicted, 4096);
+        assert!(
+            !dir.path().join(&old_digest).exists(),
+            "oldest unused file evicted"
+        );
+        assert!(
+            dir.path().join(&keep_digest).exists(),
+            "protected keep file preserved"
+        );
+        assert!(
+            dir.path().join(&newer_digest).exists(),
+            "newer file preserved within budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydration_engine_uses_local_gguf_fast_path_and_blocks_https_in_tor_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice_dir = dir.path().join("slice-cache");
+        let rpc_dir = dir.path().join("rpc-cache");
+        let models_dir = dir.path().join("verified-models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let coord = NodeIdentity::generate();
+        let helper = NodeIdentity::generate();
+        let coord_peer = peer_id_of(&coord);
+        let helper_peer = peer_id_of(&helper);
+        let model_cid = "e".repeat(64);
+
+        let tensor_bytes = vec![0x5a_u8; 128 * 1024];
+        let tensor_sha = hex::encode(Sha256::digest(&tensor_bytes));
+        let mut fake_gguf = vec![0_u8; 4096];
+        fake_gguf.extend_from_slice(&tensor_bytes);
+        std::fs::write(models_dir.join(format!("{model_cid}.gguf")), &fake_gguf).unwrap();
+
+        let manifest = crate::shard_plan::SliceHydrationManifest {
+            schema_version: crate::shard_plan::SLICE_HYDRATION_SCHEMA_VERSION,
+            model_cid_hex: model_cid.clone(),
+            coordinator_peer_id: coord_peer.to_string(),
+            helper_peer_id: helper_peer.to_string(),
+            source_url: Some(
+                "https://huggingface.co/ggml-org/demo/resolve/deadbeef/demo.gguf".into(),
+            ),
+            issued_at_ms: unix_time_ms(),
+            expires_at_ms: unix_time_ms() + 60_000,
+            tensors: vec![SliceTensorEntry {
+                name: "blk.0.attn_q.weight".into(),
+                layer: 0,
+                offset: 4096,
+                size: tensor_bytes.len() as u64,
+                sha256_hex: tensor_sha.clone(),
+                fnv64_hex: None,
+            }],
+        };
+        let signed = crate::shard_plan::sign_slice_hydration_manifest(&coord, manifest).unwrap();
+
+        // 1. Local GGUF fast-path hydrates with zero network even in Tor mode!
+        let engine = Arc::new(ShardHydrationEngine::new(
+            helper_peer,
+            slice_dir.clone(),
+            rpc_dir.clone(),
+            Some(models_dir),
+            true,
+        ));
+        let _ = engine
+            .handle_request(
+                coord_peer,
+                ShardHydrateControlRequest::Start {
+                    signed_manifest: signed,
+                },
+                64 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        let mut done = None;
+        for _ in 0..40 {
+            let poll = engine
+                .handle_request(
+                    coord_peer,
+                    ShardHydrateControlRequest::Poll {
+                        model_cid_hex: model_cid.clone(),
+                    },
+                    64 * 1024 * 1024,
+                )
+                .await
+                .unwrap();
+            if poll.state != "hydrating" {
+                done = Some(poll);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let resp = done.expect("local hydration must finish quickly");
+        assert_eq!(resp.state, "ready");
+        assert_eq!(resp.ready_sha256s, vec![tensor_sha.clone()]);
+        assert!(slice_dir.join(&tensor_sha).is_file());
+
+        // 2. Without local GGUF, Tor mode blocks direct HTTPS fetch cleanly.
+        let tor_engine = Arc::new(ShardHydrationEngine::new(
+            helper_peer,
+            dir.path().join("tor-slice-cache"),
+            dir.path().join("tor-rpc-cache"),
+            None,
+            true,
+        ));
+        let manifest2 = crate::shard_plan::SliceHydrationManifest {
+            schema_version: crate::shard_plan::SLICE_HYDRATION_SCHEMA_VERSION,
+            model_cid_hex: "f".repeat(64),
+            coordinator_peer_id: coord_peer.to_string(),
+            helper_peer_id: helper_peer.to_string(),
+            source_url: Some(
+                "https://huggingface.co/ggml-org/demo/resolve/deadbeef/demo.gguf".into(),
+            ),
+            issued_at_ms: unix_time_ms(),
+            expires_at_ms: unix_time_ms() + 60_000,
+            tensors: vec![SliceTensorEntry {
+                name: "blk.0.attn_q.weight".into(),
+                layer: 0,
+                offset: 4096,
+                size: 128 * 1024,
+                sha256_hex: "1".repeat(64),
+                fnv64_hex: None,
+            }],
+        };
+        let signed2 = crate::shard_plan::sign_slice_hydration_manifest(&coord, manifest2).unwrap();
+        let _ = tor_engine
+            .handle_request(
+                coord_peer,
+                ShardHydrateControlRequest::Start {
+                    signed_manifest: signed2,
+                },
+                64 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        let mut tor_done = None;
+        for _ in 0..40 {
+            let poll = tor_engine
+                .handle_request(
+                    coord_peer,
+                    ShardHydrateControlRequest::Poll {
+                        model_cid_hex: "f".repeat(64),
+                    },
+                    64 * 1024 * 1024,
+                )
+                .await
+                .unwrap();
+            if poll.state != "hydrating" {
+                tor_done = Some(poll);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let tor_resp = tor_done.expect("Tor mode refusal must settle quickly");
+        assert_eq!(tor_resp.state, "partial");
+        assert!(tor_resp.error.unwrap_or_default().contains("Tor"));
     }
 }

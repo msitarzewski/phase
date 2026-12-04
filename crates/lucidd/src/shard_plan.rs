@@ -2629,6 +2629,461 @@ fn normalized_digest_hex(raw: &str) -> Result<String> {
     Ok(raw.to_ascii_lowercase())
 }
 
+// ---------------------------------------------------------------------------
+// Trusted-Source Slice Hydration Manifest (v0.2.0-rc30)
+// ---------------------------------------------------------------------------
+
+/// Schema version for [`SliceHydrationManifest`] and [`CachedModelTensorIndex`].
+pub const SLICE_HYDRATION_SCHEMA_VERSION: u16 = 1;
+/// Minimum tensor size included in slice hydration manifests (100 KiB).
+/// Covers >99.9% of transformer/MoE layer weights while keeping manifest sizes tiny.
+pub const SLICE_HYDRATION_MIN_TENSOR_BYTES: u64 = 100 * 1024;
+/// Upstream `ggml-rpc` `HASH_THRESHOLD` (10 MiB) above which `ggml-rpc-server -c`
+/// also probes its FNV-1a-64 on-disk cache.
+pub const GGML_RPC_HASH_CACHE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+/// Upper bound on tensors in a single helper hydration manifest.
+pub const SLICE_HYDRATION_MAX_TENSORS: usize = 4096;
+/// Upper bound on total bytes in a single helper hydration manifest (256 GiB).
+pub const SLICE_HYDRATION_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+/// Maximum TTL for a coordinator-signed hydration manifest (10 minutes).
+pub const SLICE_HYDRATION_MAX_TTL_MS: u64 = 10 * 60 * 1000;
+/// Clock skew tolerated between coordinator and helper when verifying a manifest.
+pub const SLICE_HYDRATION_MAX_CLOCK_SKEW_MS: u64 = 15_000;
+const SLICE_HYDRATION_DOMAIN: &str = "phase/lucid-slice-hydration/v1";
+
+/// Strict HTTPS host allowlist for direct helper HTTP Range slice hydration.
+pub const TRUSTED_HYDRATION_HOSTS: &[&str] = &[
+    "huggingface.co",
+    "hf.co",
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs-us-1.huggingface.co",
+    "cdn-lfs-eu-1.huggingface.co",
+    "cas-bridge.xethub.hf.co",
+];
+
+/// Standard FNV-1a 64-bit initial offset basis (`ggml-rpc.cpp:fnv_hash`).
+pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// Standard FNV-1a 64-bit prime (`ggml-rpc.cpp:fnv_hash`).
+pub const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Incrementally update an FNV-1a 64-bit hash over `bytes`, matching `ggml-rpc`.
+#[inline]
+pub fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+/// Compute the full FNV-1a 64-bit hash of `bytes`, matching `ggml-rpc`.
+#[inline]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
+}
+
+/// One layer tensor eligible for zero-push trusted-source hydration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceTensorEntry {
+    pub name: String,
+    pub layer: u32,
+    /// Exact byte offset from the start of the GGUF file.
+    pub offset: u64,
+    /// Exact tensor payload length in bytes.
+    pub size: u64,
+    /// Lowercase 64-hex SHA-256 of the raw tensor bytes (fail-closed verification).
+    pub sha256_hex: String,
+    /// Lowercase 16-hex FNV-1a-64 of the raw tensor bytes when `size > 10 MiB`
+    /// so helpers also warm `ggml-rpc-server -c`'s native cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fnv64_hex: Option<String>,
+}
+
+/// Local coordinator cache of per-tensor digests for a verified GGUF file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedModelTensorIndex {
+    pub schema_version: u16,
+    pub model_cid_hex: String,
+    pub file_size_bytes: u64,
+    pub total_layers: u32,
+    pub tensors: Vec<SliceTensorEntry>,
+}
+
+/// Coordinator-issued hydration manifest scoped to one enrolled helper's
+/// assigned layer slice (`layer_start..layer_end`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SliceHydrationManifest {
+    pub schema_version: u16,
+    pub model_cid_hex: String,
+    pub coordinator_peer_id: String,
+    pub helper_peer_id: String,
+    /// Optional immutable HTTPS source URL (strictly allowlisted + SSRF guarded).
+    /// When `None`, helpers still check their local verified GGUF catalog and slice cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub tensors: Vec<SliceTensorEntry>,
+}
+
+impl SliceHydrationManifest {
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        domain_digest(SLICE_HYDRATION_DOMAIN, self)
+    }
+
+    pub fn total_bytes(&self) -> Result<u64> {
+        self.tensors
+            .iter()
+            .try_fold(0_u64, |acc, t| acc.checked_add(t.size))
+            .context("slice hydration manifest byte count overflow")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != SLICE_HYDRATION_SCHEMA_VERSION {
+            bail!(
+                "unsupported slice hydration manifest schema {}",
+                self.schema_version
+            );
+        }
+        if normalized_digest_hex(&self.model_cid_hex)? != self.model_cid_hex {
+            bail!("slice hydration model_cid_hex must be lowercase 64-hex");
+        }
+        if self.coordinator_peer_id.trim().is_empty() || self.helper_peer_id.trim().is_empty() {
+            bail!("slice hydration peer IDs must be non-empty");
+        }
+        if self.expires_at_ms <= self.issued_at_ms
+            || self.expires_at_ms - self.issued_at_ms > SLICE_HYDRATION_MAX_TTL_MS
+        {
+            bail!("slice hydration manifest TTL is out of bounds");
+        }
+        if let Some(url) = self.source_url.as_deref() {
+            validate_trusted_hydration_url(url)?;
+        }
+        if self.tensors.is_empty() || self.tensors.len() > SLICE_HYDRATION_MAX_TENSORS {
+            bail!(
+                "slice hydration tensor count {} is outside 1..={}",
+                self.tensors.len(),
+                SLICE_HYDRATION_MAX_TENSORS
+            );
+        }
+        let mut seen_names = HashSet::with_capacity(self.tensors.len());
+        let mut total_bytes = 0_u64;
+        for entry in &self.tensors {
+            if entry.name.is_empty() || entry.name.len() >= GGML_MAX_NAME_BYTES {
+                bail!("invalid tensor name in slice hydration manifest");
+            }
+            if !seen_names.insert(entry.name.as_str()) {
+                bail!("duplicate tensor name in slice hydration manifest");
+            }
+            if entry.size < SLICE_HYDRATION_MIN_TENSOR_BYTES
+                || entry.size > crate::registry::MAX_MODEL_SIZE_BYTES
+            {
+                bail!("slice hydration tensor size out of bounds");
+            }
+            if entry.offset.checked_add(entry.size).is_none() {
+                bail!("slice hydration tensor range overflow");
+            }
+            if normalized_digest_hex(&entry.sha256_hex)? != entry.sha256_hex {
+                bail!("slice hydration tensor sha256_hex must be lowercase 64-hex");
+            }
+            if let Some(fnv) = entry.fnv64_hex.as_deref() {
+                if fnv.len() != 16
+                    || !fnv
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    bail!("slice hydration tensor fnv64_hex must be lowercase 16-hex");
+                }
+            }
+            total_bytes = total_bytes
+                .checked_add(entry.size)
+                .context("slice hydration total byte count overflow")?;
+        }
+        if total_bytes > SLICE_HYDRATION_MAX_TOTAL_BYTES {
+            bail!("slice hydration manifest exceeds total byte ceiling");
+        }
+        Ok(())
+    }
+}
+
+/// Coordinator-signed hydration manifest sent over `/phase/shard-hydrate/1.0.0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSliceHydrationManifest {
+    pub manifest: SliceHydrationManifest,
+    pub signer_pubkey_hex: String,
+    pub signature_hex: String,
+}
+
+/// Validate that a hydration URL uses HTTPS on a strictly allowlisted host
+/// (rejecting credentials, non-443 ports, raw IPs, and private/local domains).
+pub fn validate_trusted_hydration_url(raw: &str) -> Result<reqwest::Url> {
+    if raw.len() > 2048 {
+        bail!("hydration source URL exceeds maximum length");
+    }
+    let url = reqwest::Url::parse(raw).context("invalid hydration source URL")?;
+    if url.scheme() != "https" {
+        bail!("hydration source URL must use https");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("hydration source URL must not embed credentials");
+    }
+    if let Some(port) = url.port() {
+        if port != 443 {
+            bail!("hydration source URL must use standard HTTPS port 443");
+        }
+    }
+    let host = url
+        .host_str()
+        .context("hydration source URL missing host")?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        bail!("hydration source host is not a public allowlisted domain");
+    }
+    let allowed = TRUSTED_HYDRATION_HOSTS.iter().any(|allowed_host| {
+        host == *allowed_host
+            || (allowed_host == &"hf.co" && host.ends_with(".hf.co"))
+            || (allowed_host == &"huggingface.co" && host.ends_with(".huggingface.co"))
+    });
+    if !allowed {
+        bail!("hydration source host is not in the trusted allowlist");
+    }
+    Ok(url)
+}
+
+/// True only for globally routable public IP addresses (SSRF guard for helper
+/// HTTPS range fetches and redirects).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
+            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            let is_reserved_0 = octets[0] == 0;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !is_cgnat
+                && !is_benchmark
+                && !is_reserved_0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+        }
+    }
+}
+
+/// Build (or load from `<cache_dir>/slice-manifests/<model_cid>.json`) the
+/// per-tensor SHA-256 + FNV-1a-64 index for every `blk.<layer>.*` tensor
+/// `>= SLICE_HYDRATION_MIN_TENSOR_BYTES`.
+pub fn build_or_load_tensor_index(
+    gguf_path: &Path,
+    model_cid_hex: &str,
+    cache_dir: Option<&Path>,
+) -> Result<CachedModelTensorIndex> {
+    let model_cid_hex = normalized_digest_hex(model_cid_hex)?;
+    let (mut file, file_size_bytes) = open_gguf_file(gguf_path)?;
+
+    let cache_path = cache_dir.map(|dir| {
+        dir.join("slice-manifests")
+            .join(format!("{model_cid_hex}.json"))
+    });
+    if let Some(ref path) = cache_path {
+        if let Ok(raw) = std::fs::read(path) {
+            if let Ok(cached) = serde_json::from_slice::<CachedModelTensorIndex>(&raw) {
+                if cached.schema_version == SLICE_HYDRATION_SCHEMA_VERSION
+                    && cached.model_cid_hex == model_cid_hex
+                    && cached.file_size_bytes == file_size_bytes
+                    && !cached.tensors.is_empty()
+                {
+                    return Ok(cached);
+                }
+            }
+        }
+    }
+
+    let inspected = read_gguf_header(&mut GgufHeaderReader::new(
+        &mut file,
+        file_size_bytes,
+        false,
+    ))?;
+    let total_layers = inspected.metadata.block_count;
+    let data_offset = inspected.data_offset;
+    let mut entries = Vec::new();
+    let mut buf = vec![0_u8; 4 * 1024 * 1024];
+
+    for tensor in inspected.tensors {
+        let Some(layer) = tensor.layer else {
+            continue;
+        };
+        if tensor.bytes < SLICE_HYDRATION_MIN_TENSOR_BYTES {
+            continue;
+        }
+        let abs_offset = data_offset
+            .checked_add(tensor.offset)
+            .context("GGUF tensor file offset overflow")?;
+        file.seek(SeekFrom::Start(abs_offset))
+            .context("seek to GGUF tensor payload failed")?;
+        let mut remaining = tensor.bytes;
+        let mut sha = Sha256::new();
+        let compute_fnv = tensor.bytes > GGML_RPC_HASH_CACHE_THRESHOLD_BYTES;
+        let mut fnv = FNV1A_64_OFFSET_BASIS;
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            file.read_exact(&mut buf[..chunk])
+                .context("unexpected EOF reading GGUF tensor payload")?;
+            sha.update(&buf[..chunk]);
+            if compute_fnv {
+                fnv = fnv1a_64_update(fnv, &buf[..chunk]);
+            }
+            remaining -= chunk as u64;
+        }
+        entries.push(SliceTensorEntry {
+            name: tensor.name,
+            layer,
+            offset: abs_offset,
+            size: tensor.bytes,
+            sha256_hex: hex::encode(sha.finalize()),
+            fnv64_hex: compute_fnv.then(|| format!("{fnv:016x}")),
+        });
+    }
+
+    let index = CachedModelTensorIndex {
+        schema_version: SLICE_HYDRATION_SCHEMA_VERSION,
+        model_cid_hex,
+        file_size_bytes,
+        total_layers,
+        tensors: entries,
+    };
+
+    if let Some(ref path) = cache_path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(encoded) = serde_json::to_vec(&index) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &encoded).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    Ok(index)
+}
+
+/// Filter a [`CachedModelTensorIndex`] down to one helper's assigned layer range.
+pub fn build_slice_hydration_manifest(
+    index: &CachedModelTensorIndex,
+    coordinator_peer_id: &str,
+    helper_peer_id: &str,
+    layer_start: u32,
+    layer_end: u32,
+    source_url: Option<String>,
+    now_ms: u64,
+) -> Result<SliceHydrationManifest> {
+    if layer_start >= layer_end || layer_end > index.total_layers {
+        bail!("invalid layer range {layer_start}..{layer_end} for hydration manifest");
+    }
+    let tensors: Vec<SliceTensorEntry> = index
+        .tensors
+        .iter()
+        .filter(|entry| entry.layer >= layer_start && entry.layer < layer_end)
+        .cloned()
+        .collect();
+    let manifest = SliceHydrationManifest {
+        schema_version: SLICE_HYDRATION_SCHEMA_VERSION,
+        model_cid_hex: index.model_cid_hex.clone(),
+        coordinator_peer_id: coordinator_peer_id.to_string(),
+        helper_peer_id: helper_peer_id.to_string(),
+        source_url,
+        issued_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(SLICE_HYDRATION_MAX_TTL_MS),
+        tensors,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// Sign a [`SliceHydrationManifest`] with the coordinator's Ed25519 identity.
+pub fn sign_slice_hydration_manifest(
+    signer: &NodeIdentity,
+    manifest: SliceHydrationManifest,
+) -> Result<SignedSliceHydrationManifest> {
+    manifest.validate()?;
+    let signature = signer.signing_key().sign(&manifest.digest()?);
+    Ok(SignedSliceHydrationManifest {
+        manifest,
+        signer_pubkey_hex: hex::encode(signer.verifying_key().to_bytes()),
+        signature_hex: hex::encode(signature.to_bytes()),
+    })
+}
+
+/// Verify a coordinator-signed [`SignedSliceHydrationManifest`] on the helper.
+/// Strictly checks Ed25519 signature -> coordinator `PeerId`, audience `helper_peer`,
+/// expiry window, allowlisted HTTPS source URL, and tensor bounds.
+pub fn verify_slice_hydration_manifest(
+    signed: &SignedSliceHydrationManifest,
+    expected_coordinator: &phase_net::PeerId,
+    expected_helper: &phase_net::PeerId,
+    now_ms: u64,
+) -> Result<()> {
+    let manifest = &signed.manifest;
+    manifest.validate()?;
+    if manifest.coordinator_peer_id != expected_coordinator.to_string() {
+        bail!("slice hydration manifest coordinator PeerId mismatch");
+    }
+    if manifest.helper_peer_id != expected_helper.to_string() {
+        bail!("slice hydration manifest helper PeerId mismatch");
+    }
+    if manifest.issued_at_ms > now_ms.saturating_add(SLICE_HYDRATION_MAX_CLOCK_SKEW_MS) {
+        bail!("slice hydration manifest is not yet valid");
+    }
+    if manifest.expires_at_ms <= now_ms {
+        bail!("slice hydration manifest has expired");
+    }
+    let key = parse_verifying_key_hex(&signed.signer_pubkey_hex)?;
+    let libp2p_pub =
+        phase_net::libp2p_identity::ed25519::PublicKey::try_from_bytes(&key.to_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid Ed25519 signer key"))?;
+    let derived_peer =
+        phase_net::PeerId::from(phase_net::libp2p_identity::PublicKey::from(libp2p_pub));
+    if &derived_peer != expected_coordinator {
+        bail!("slice hydration signer key does not match coordinator PeerId");
+    }
+    let signature = parse_signature_hex(&signed.signature_hex)?;
+    key.verify_strict(&manifest.digest()?, &signature)
+        .map_err(|_| anyhow::anyhow!("slice hydration manifest signature verification failed"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4283,5 +4738,122 @@ mod tests {
             .expect("qwen4exp GGUF should inspect cleanly");
         assert_eq!(spec.model.lm_head_bytes, 128);
         assert_eq!(spec.model.embedding_bytes, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn fnv1a_64_matches_standard_test_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn trusted_hydration_url_and_ssrf_guard_rejects_unsafe_targets() {
+        assert!(validate_trusted_hydration_url(
+            "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/deadbeef/model.gguf"
+        )
+        .is_ok());
+        assert!(validate_trusted_hydration_url(
+            "https://cas-bridge.xethub.hf.co/xet-bridge-us/blob"
+        )
+        .is_ok());
+        // Reject HTTP, non-443 ports, credentials, raw IPs, local & untrusted domains.
+        assert!(validate_trusted_hydration_url("http://huggingface.co/a/b").is_err());
+        assert!(validate_trusted_hydration_url("https://huggingface.co:8443/a/b").is_err());
+        assert!(validate_trusted_hydration_url("https://user:pass@huggingface.co/a/b").is_err());
+        assert!(validate_trusted_hydration_url("https://127.0.0.1/model.gguf").is_err());
+        assert!(validate_trusted_hydration_url("https://localhost/model.gguf").is_err());
+        assert!(validate_trusted_hydration_url("https://evil.example.com/model.gguf").is_err());
+
+        // SSRF IP classification
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("192.168.1.5".parse().unwrap()));
+        assert!(!is_public_ip("172.16.0.2".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn slice_hydration_manifest_signs_verifies_and_rejects_tampering() {
+        let coord = NodeIdentity::generate();
+        let helper = NodeIdentity::generate();
+        let other = NodeIdentity::generate();
+        let coord_peer = crate::cluster::offer::peer_id_of(&coord);
+        let helper_peer = crate::cluster::offer::peer_id_of(&helper);
+        let other_peer = crate::cluster::offer::peer_id_of(&other);
+
+        let now = 1_800_000_000_000_u64;
+        let index = CachedModelTensorIndex {
+            schema_version: SLICE_HYDRATION_SCHEMA_VERSION,
+            model_cid_hex: "a".repeat(64),
+            file_size_bytes: 2 * 1024 * 1024,
+            total_layers: 4,
+            tensors: vec![
+                SliceTensorEntry {
+                    name: "blk.0.attn_q.weight".into(),
+                    layer: 0,
+                    offset: 4096,
+                    size: 256 * 1024,
+                    sha256_hex: "b".repeat(64),
+                    fnv64_hex: None,
+                },
+                SliceTensorEntry {
+                    name: "blk.2.attn_q.weight".into(),
+                    layer: 2,
+                    offset: 512 * 1024,
+                    size: 256 * 1024,
+                    sha256_hex: "c".repeat(64),
+                    fnv64_hex: None,
+                },
+            ],
+        };
+        let manifest = build_slice_hydration_manifest(
+            &index,
+            &coord_peer.to_string(),
+            &helper_peer.to_string(),
+            0,
+            2,
+            Some("https://huggingface.co/ggml-org/demo/resolve/abc/demo.gguf".into()),
+            now,
+        )
+        .unwrap();
+        assert_eq!(manifest.tensors.len(), 1);
+        assert_eq!(manifest.tensors[0].name, "blk.0.attn_q.weight");
+
+        let signed = sign_slice_hydration_manifest(&coord, manifest).unwrap();
+        assert!(
+            verify_slice_hydration_manifest(&signed, &coord_peer, &helper_peer, now + 1000).is_ok()
+        );
+
+        // Wrong coordinator or helper peer rejected
+        assert!(
+            verify_slice_hydration_manifest(&signed, &other_peer, &helper_peer, now + 1000)
+                .is_err()
+        );
+        assert!(
+            verify_slice_hydration_manifest(&signed, &coord_peer, &other_peer, now + 1000).is_err()
+        );
+
+        // Expired manifest rejected
+        assert!(verify_slice_hydration_manifest(
+            &signed,
+            &coord_peer,
+            &helper_peer,
+            now + SLICE_HYDRATION_MAX_TTL_MS + 1
+        )
+        .is_err());
+
+        // Tampered tensor digest rejected
+        let mut tampered = signed.clone();
+        tampered.manifest.tensors[0].sha256_hex = "d".repeat(64);
+        assert!(
+            verify_slice_hydration_manifest(&tampered, &coord_peer, &helper_peer, now + 1000)
+                .is_err()
+        );
     }
 }

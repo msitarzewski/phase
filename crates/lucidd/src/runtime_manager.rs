@@ -147,13 +147,33 @@ pub const PINNED_GGML_RPC_SERVER_SHA256S: &[&str] = &[
     "a98d828473998efac984bc7fbf510e9e6f5cf931ddde9a32fb04976ada6ca186",
 ];
 
-/// Returns true when two `ggml-rpc-server` binary digests represent the same
+/// Tag-scoped runtime fingerprint advertised in helper capacity offers so
+/// future `llama.cpp` protocol bumps (`libggml-rpc.so` changes where the tiny
+/// `ggml-rpc-server` wrapper binary stays byte-identical on Linux) always
+/// produce a distinct digest.
+pub fn rpc_runtime_tag_digest(binary_sha256: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PINNED_LLAMA_CPP_TAG.as_bytes());
+    hasher.update(b":");
+    hasher.update(binary_sha256.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Returns true when `digest` matches any pinned [`PINNED_LLAMA_CPP_TAG`]
+/// platform binary (either its raw SHA-256 or its tag-scoped digest).
+fn is_pinned_rpc_runtime_digest(digest: &str) -> bool {
+    PINNED_GGML_RPC_SERVER_SHA256S
+        .iter()
+        .any(|pinned| *pinned == digest || rpc_runtime_tag_digest(pinned) == digest)
+}
+
+/// Returns true when two `ggml-rpc-server` digests represent the same
 /// wire-compatible `llama.cpp` runtime build: either an exact match (homogeneous
 /// OS/dev binaries) or two pinned [`PINNED_LLAMA_CPP_TAG`] platform binaries.
 pub fn rpc_runtimes_compatible(local_sha256: &str, helper_sha256: &str) -> bool {
     local_sha256 == helper_sha256
-        || (PINNED_GGML_RPC_SERVER_SHA256S.contains(&local_sha256)
-            && PINNED_GGML_RPC_SERVER_SHA256S.contains(&helper_sha256))
+        || (is_pinned_rpc_runtime_digest(local_sha256)
+            && is_pinned_rpc_runtime_digest(helper_sha256))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2111,5 +2131,24 @@ mod tests {
         let text = found.iter().find(|m| m.name == "llama-8b-Q4_K_M").unwrap();
         assert!(!text.supports_vision);
         assert!(text.mmproj_path.is_none());
+    }
+
+    #[test]
+    fn rpc_runtimes_compatible_accepts_tag_scoped_digests_and_rejects_other_tags() {
+        let mac_raw = PINNED_GGML_RPC_SERVER_SHA256S[0];
+        let linux_raw = PINNED_GGML_RPC_SERVER_SHA256S[1];
+        let mac_tagged = rpc_runtime_tag_digest(mac_raw);
+        let linux_tagged = rpc_runtime_tag_digest(linux_raw);
+
+        assert!(rpc_runtimes_compatible(&mac_tagged, &linux_tagged));
+        assert!(rpc_runtimes_compatible(&mac_tagged, linux_raw));
+        assert!(rpc_runtimes_compatible(mac_raw, &linux_tagged));
+
+        // Simulate an older tag hashing the identical Linux wrapper binary.
+        let mut old_hasher = Sha256::new();
+        old_hasher.update(b"b12651:");
+        old_hasher.update(linux_raw.as_bytes());
+        let stale_tag_digest = hex::encode(old_hasher.finalize());
+        assert!(!rpc_runtimes_compatible(&mac_tagged, &stale_tag_digest));
     }
 }

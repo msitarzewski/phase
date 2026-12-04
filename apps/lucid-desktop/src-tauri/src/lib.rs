@@ -1469,6 +1469,25 @@ async fn activate_chat_model(
 }
 
 #[tauri::command]
+async fn cancel_model_activation(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main" && window.label() != "monitor" {
+        return Err("Unauthorized window".to_string());
+    }
+    ctrl.api_post(
+        &app,
+        "/api/lucid/models/cancel",
+        serde_json::json!({}),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn setup_runtime(
     window: tauri::WebviewWindow,
     app: AppHandle,
@@ -3056,6 +3075,7 @@ pub fn run() {
             set_provide_permission,
             pull_model,
             activate_chat_model,
+            cancel_model_activation,
             setup_runtime,
             add_model_folder,
             remove_model_folder,

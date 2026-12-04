@@ -939,6 +939,12 @@ fn validate_shard_stage_schema(schema_version: u16) -> Result<(), ShardStageErro
 /// layer decides who may open a tunnel and what local endpoint it reaches.
 pub const SHARD_RPC_PROTOCOL: &str = "/phase/shard-rpc/1.0.0";
 
+/// Protocol identifier for the wire-deduplicated shard-rpc byte tunnel.
+/// Uses the exact same [`ShardRpcOpen`] / [`ShardRpcDecision`] handshake as
+/// [`SHARD_RPC_PROTOCOL`], negotiated via libp2p multistream-select so older
+/// peers keep speaking v1 without breakage.
+pub const SHARD_RPC_DEDUP_PROTOCOL: &str = "/phase/shard-rpc/2.0.0";
+
 /// Schema version carried in every shard-rpc handshake envelope.
 pub const SHARD_RPC_SCHEMA_VERSION: u16 = 1;
 
@@ -1232,6 +1238,134 @@ fn validate_capacity_offer_schema(schema_version: u16) -> Result<(), CapacityOff
             expected: CAPACITY_OFFER_SCHEMA_VERSION,
         })
     }
+}
+
+/// Protocol identifier for enrolled trusted-circle slice hydration control
+/// requests (`Start` / `Poll` / `Cancel`). Payloads are opaque workload bytes
+/// carried over the Noise-authenticated stream.
+pub const SHARD_HYDRATE_PROTOCOL: &str = "/phase/shard-hydrate/1.0.0";
+pub const SHARD_HYDRATE_SCHEMA_VERSION: u16 = 1;
+/// Largest request payload a helper reads (signed manifest for assigned layers).
+pub const SHARD_HYDRATE_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Largest response payload a coordinator accepts (status + ready SHA-256 list).
+pub const SHARD_HYDRATE_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+/// Largest refusal reason.
+pub const SHARD_HYDRATE_MAX_REASON_BYTES: usize = 512;
+/// Wire bound for one encoded request/response frame (payload plus envelope).
+pub const SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES: usize = SHARD_HYDRATE_MAX_REQUEST_BYTES + 256;
+pub const SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES: usize = SHARD_HYDRATE_MAX_PAYLOAD_BYTES + 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardHydrateRequestFrame {
+    pub schema_version: u16,
+    #[serde(with = "serde_bytes")]
+    pub payload: Vec<u8>,
+}
+
+impl ShardHydrateRequestFrame {
+    pub fn new(payload: Vec<u8>) -> Self {
+        Self {
+            schema_version: SHARD_HYDRATE_SCHEMA_VERSION,
+            payload,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ShardHydrateError> {
+        if self.schema_version != SHARD_HYDRATE_SCHEMA_VERSION {
+            return Err(ShardHydrateError::UnsupportedSchema {
+                actual: self.schema_version,
+                expected: SHARD_HYDRATE_SCHEMA_VERSION,
+            });
+        }
+        if self.payload.is_empty() || self.payload.len() > SHARD_HYDRATE_MAX_REQUEST_BYTES {
+            return Err(ShardHydrateError::InvalidRequestSize {
+                actual: self.payload.len(),
+                maximum: SHARD_HYDRATE_MAX_REQUEST_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardHydrateResponseFrame {
+    pub schema_version: u16,
+    pub kind: ShardHydrateResponseKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShardHydrateResponseKind {
+    Ok {
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+impl ShardHydrateResponseFrame {
+    pub fn ok(payload: Vec<u8>) -> Self {
+        Self {
+            schema_version: SHARD_HYDRATE_SCHEMA_VERSION,
+            kind: ShardHydrateResponseKind::Ok { payload },
+        }
+    }
+
+    pub fn refused(reason: impl Into<String>) -> Self {
+        let mut reason = reason.into();
+        if reason.len() > SHARD_HYDRATE_MAX_REASON_BYTES {
+            let mut end = SHARD_HYDRATE_MAX_REASON_BYTES;
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            reason.truncate(end);
+        }
+        if reason.is_empty() {
+            reason.push_str("refused");
+        }
+        Self {
+            schema_version: SHARD_HYDRATE_SCHEMA_VERSION,
+            kind: ShardHydrateResponseKind::Refused { reason },
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ShardHydrateError> {
+        if self.schema_version != SHARD_HYDRATE_SCHEMA_VERSION {
+            return Err(ShardHydrateError::UnsupportedSchema {
+                actual: self.schema_version,
+                expected: SHARD_HYDRATE_SCHEMA_VERSION,
+            });
+        }
+        match &self.kind {
+            ShardHydrateResponseKind::Ok { payload } => {
+                if payload.is_empty() || payload.len() > SHARD_HYDRATE_MAX_PAYLOAD_BYTES {
+                    return Err(ShardHydrateError::InvalidPayloadSize {
+                        actual: payload.len(),
+                        maximum: SHARD_HYDRATE_MAX_PAYLOAD_BYTES,
+                    });
+                }
+            }
+            ShardHydrateResponseKind::Refused { reason } => {
+                if reason.is_empty() || reason.len() > SHARD_HYDRATE_MAX_REASON_BYTES {
+                    return Err(ShardHydrateError::InvalidReason);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ShardHydrateError {
+    #[error("unsupported shard hydrate schema {actual}; expected {expected}")]
+    UnsupportedSchema { actual: u16, expected: u16 },
+    #[error("shard hydrate request size {actual} is outside 1..={maximum}")]
+    InvalidRequestSize { actual: usize, maximum: usize },
+    #[error("shard hydrate payload size {actual} is outside 1..={maximum}")]
+    InvalidPayloadSize { actual: usize, maximum: usize },
+    #[error("shard hydrate refusal reason is empty or exceeds its size limit")]
+    InvalidReason,
 }
 
 /// Job offer from client to node

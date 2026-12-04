@@ -1919,6 +1919,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tensor_split: effective_tensor_split.clone(),
                     kv_cache_q8: cli.llama_kv_cache_q8,
                     cluster_quorum: cluster_quorum.clone(),
+                    slice_hydration: Some(lucidd::worker_llama::SliceHydrationContext {
+                        cache_dir: cli
+                            .artifact_dir
+                            .clone()
+                            .unwrap_or_else(lucidd::shard_worker::default_slice_cache_dir),
+                        node_config: node_config_store.clone(),
+                        tor_mode: tor_socks5_active,
+                    }),
                     // Layer offload ships prompt-derived activations to RPC
                     // peers, so it follows the live `cluster_enabled` opt-in.
                     rpc_cluster_gate: Some(lucidd::worker_llama::RpcClusterGate::from_node_config(
@@ -1948,6 +1956,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             ModelActivationOp::UnloadIdle => {
                                 worker.unload_idle_other_models(None).await;
+                                Ok(())
+                            }
+                            ModelActivationOp::Cancel => {
+                                worker.cancel_current_load();
                                 Ok(())
                             }
                         }
@@ -2115,10 +2127,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bridge_port,
         )?;
         discovery.set_shard_rpc_handler(Some(shard_rpc_handler))?;
+        let dedup_handler = lucidd::shard_worker::make_opt_in_inbound_shard_rpc_dedup_handler(
+            policy.clone(),
+            node_config_store.clone(),
+            bridge_port,
+            lucidd::shard_worker::default_slice_cache_dir(),
+        )?;
+        discovery.set_shard_rpc_dedup_handler(Some(dedup_handler))?;
         tracing::info!(
             loopback_port = bridge_port,
             cluster_enabled = node_config_store.snapshot().cluster_enabled,
-            "registered opt-in Tier-1 Trusted-Circle shard rpc bridge"
+            "registered opt-in Tier-1 Trusted-Circle shard rpc v1/v2 bridge"
         );
         None
     } else {
@@ -2133,7 +2152,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cluster_enabled = node_cfg.cluster_enabled,
                     "armed auto-managed ggml-rpc-server: it runs on 127.0.0.1 only while cluster_enabled is on"
                 );
-                managed_rpc_sha256 = Some(config.binary.sha256().to_string());
+                let offer_digest = if lucidd::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S
+                    .contains(&config.binary.sha256())
+                {
+                    lucidd::runtime_manager::rpc_runtime_tag_digest(config.binary.sha256())
+                } else {
+                    config.binary.sha256().to_string()
+                };
+                managed_rpc_sha256 = Some(offer_digest);
                 Some(lucidd::shard_worker::ManagedShardRpcProvider::start(
                     discovery.clone(),
                     policy.clone(),
@@ -2313,6 +2339,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy.clone(),
                 node_config_store.clone(),
                 source,
+            ),
+        ))?;
+        let hydration_engine = Arc::new(lucidd::shard_worker::ShardHydrationEngine::new(
+            *discovery.local_peer_id(),
+            lucidd::shard_worker::default_slice_cache_dir(),
+            lucidd::shard_worker::default_rpc_hash_cache_dir(),
+            content_storage.as_ref().map(|(v, _)| v.clone()),
+            tor_socks5_active,
+        ));
+        discovery.set_shard_hydrate_handler(Some(
+            lucidd::shard_worker::make_shard_hydrate_handler(
+                policy.clone(),
+                node_config_store.clone(),
+                hydration_engine,
             ),
         ))?;
     }

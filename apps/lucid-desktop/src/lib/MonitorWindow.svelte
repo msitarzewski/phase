@@ -4,6 +4,7 @@
     lucidApi,
     type TelemetryCirclePeer,
     type TelemetryHelper,
+    type TelemetryHelperHydration,
     type TelemetryPayload,
     type TelemetryRequest,
   } from "./api";
@@ -24,6 +25,9 @@
     rxRate: number;
     txTotal: number;
     rxTotal: number;
+    dedupHits: number;
+    dedupSavedBytes: number;
+    hydration: TelemetryHelperHydration | null;
     txHistory: number[];
     rxHistory: number[];
   }
@@ -33,6 +37,7 @@
   let viewMode = $state<"metrics" | "flow">("flow");
   let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
   let helperSeries = $state<HelperSeries[]>([]);
+  let cancellingLoad = $state(false);
 
   let prevSampleMs: number | null = null;
   let prevHelperBytes = new Map<string, { tx: number; rx: number }>();
@@ -162,6 +167,9 @@
           rxRate,
           txTotal: helper.tx_bytes,
           rxTotal: helper.rx_bytes,
+          dedupHits: helper.dedup_hits ?? 0,
+          dedupSavedBytes: helper.dedup_saved_bytes ?? 0,
+          hydration: helper.hydration ?? null,
           txHistory: pushSample(existing?.txHistory ?? Array(HISTORY_LEN).fill(0), txRate),
           rxHistory: pushSample(existing?.rxHistory ?? Array(HISTORY_LEN).fill(0), rxRate),
         };
@@ -170,6 +178,19 @@
       error = err instanceof Error ? err.message : String(err);
     } finally {
       inFlightPoll = false;
+    }
+  }
+
+  async function cancelActiveLoad() {
+    if (cancellingLoad) return;
+    cancellingLoad = true;
+    try {
+      await lucidApi.cancelModelActivation();
+      await pollOnce();
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      cancellingLoad = false;
     }
   }
 
@@ -185,6 +206,21 @@
   });
 
   let activeReq = $derived<TelemetryRequest | null>(telemetry?.active_requests[0] ?? null);
+  let anyHelperHydrating = $derived(
+    helperSeries.some((h) => h.hydration?.state === "hydrating"),
+  );
+  let hasCancellableLoad = $derived(
+    anyHelperHydrating ||
+      Boolean(
+        telemetry?.active_requests.some(
+          (req) =>
+            req.total_ms === null &&
+            (req.endpoint === "activate" ||
+              req.phase === "loading" ||
+              req.phase === "hydrating"),
+        ),
+      ),
+  );
   let latestReq = $derived<TelemetryRequest | null>(
     activeReq ?? telemetry?.recent_requests[0] ?? null,
   );
@@ -293,6 +329,9 @@
     rxRate: number;
     txTotal: number;
     rxTotal: number;
+    dedupHits: number;
+    dedupSavedBytes: number;
+    hydration: TelemetryHelperHydration | null;
     x: number;
     width: number;
   }
@@ -321,6 +360,9 @@
               rxRate: h.rxRate,
               txTotal: h.txTotal,
               rxTotal: h.rxTotal,
+              dedupHits: h.dedupHits,
+              dedupSavedBytes: h.dedupSavedBytes,
+              hydration: h.hydration,
             };
           })
         : circlePeers.map((peer, idx) => ({
@@ -340,6 +382,9 @@
             rxRate: 0,
             txTotal: 0,
             rxTotal: 0,
+            dedupHits: 0,
+            dedupSavedBytes: 0,
+            hydration: null,
           }));
     const items: Omit<FlowNode, "x" | "width">[] = [
       ...remoteItems,
@@ -366,6 +411,9 @@
         rxRate: 0,
         txTotal: 0,
         rxTotal: 0,
+        dedupHits: 0,
+        dedupSavedBytes: 0,
+        hydration: null,
       },
     ];
     const totalWidth = 420;
@@ -490,13 +538,26 @@
     <section class="panel flow-panel">
       <div class="panel-head">
         <span class="panel-label">Status Topology Flowchart</span>
-        {#if latestReq}
-          <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
-            {routeBadge(latestReq.route, activeHelperCount)}
-          </span>
-        {:else}
-          <span class="pill idle">Idle · Ready</span>
-        {/if}
+        <div class="panel-head-actions" data-tauri-drag-region="false">
+          {#if hasCancellableLoad}
+            <button
+              type="button"
+              class="cancel-load-btn"
+              onclick={cancelActiveLoad}
+              disabled={cancellingLoad}
+              title="Abort in-flight model load or slice hydration"
+            >
+              {cancellingLoad ? "Cancelling…" : "Cancel load"}
+            </button>
+          {/if}
+          {#if latestReq}
+            <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
+              {routeBadge(latestReq.route, activeHelperCount)}
+            </span>
+          {:else}
+            <span class="pill idle">Idle · Ready</span>
+          {/if}
+        </div>
       </div>
 
       <svg
@@ -777,6 +838,23 @@
               <text x={left + 10} y="310" class="flow-node-sub">
                 {node.online ? pathBadge(node.path) : "Not connected"}
               </text>
+            {:else if node.hydration && node.hydration.state === "hydrating"}
+              <text x={left + 10} y="292" class="flow-node-mono tx-fill">
+                Hydrating {node.hydration.ready_tensors}/{node.hydration.total_tensors}
+              </text>
+              <text x={left + 10} y="305" class="flow-node-mono rx-fill">
+                {node.hydration.bytes_per_sec > 0 ? formatRate(node.hydration.bytes_per_sec) : "Verifying…"}
+              </text>
+              <text x={left + 10} y="319" class="flow-node-sub">
+                {formatBytes(node.hydration.ready_bytes, true)} / {formatBytes(node.hydration.total_bytes, true)}
+              </text>
+            {:else if node.slices === 0}
+              <text x={left + 10} y="292" class="flow-node-mono">
+                Standby
+              </text>
+              <text x={left + 10} y="310" class="flow-node-sub">
+                {node.online ? "Idle / offer pending" : "Offline"}
+              </text>
             {:else}
               <text x={left + 10} y="292" class="flow-node-mono tx-fill">
                 ↑ {formatRate(node.txRate)}
@@ -785,7 +863,11 @@
                 ↓ {formatRate(node.rxRate)}
               </text>
               <text x={left + 10} y="319" class="flow-node-sub">
-                Σ ↑{formatBytes(node.txTotal, true)} ↓{formatBytes(node.rxTotal, true)}
+                {#if node.dedupSavedBytes > 0}
+                  Dedup {formatBytes(node.dedupSavedBytes, true)} · ↑{formatBytes(node.txTotal, true)}
+                {:else}
+                  Σ ↑{formatBytes(node.txTotal, true)} ↓{formatBytes(node.rxTotal, true)}
+                {/if}
               </text>
             {/if}
           </g>
@@ -1057,12 +1139,21 @@
     {:else}
       <div class="rt-list" data-tauri-drag-region="false">
         {#each [...telemetry.active_requests, ...telemetry.recent_requests].slice(0, 8) as req (req.id)}
+          {@const rowCancellable =
+            req.total_ms === null &&
+            (req.endpoint === "activate" ||
+              req.phase === "loading" ||
+              req.phase === "hydrating")}
           <div class="rt-row" class:live={req.total_ms === null}>
-            <span class="rt-model mono truncate" title={req.model}>{req.model}</span>
+            <span class="rt-model mono truncate" title={`${req.model} (${req.endpoint})`}>
+              {req.model}
+            </span>
             <span class="rt-route">
-              {req.endpoint === "circle"
-                ? `Circle · ${routeBadge(req.route, activeHelperCount)}`
-                : routeBadge(req.route, activeHelperCount)}
+              {req.endpoint === "activate"
+                ? `Warm · ${routeBadge(req.route, activeHelperCount)}`
+                : req.endpoint === "circle"
+                  ? `Circle · ${routeBadge(req.route, activeHelperCount)}`
+                  : routeBadge(req.route, activeHelperCount)}
             </span>
             <span class="mono">{formatMs(req.ttft_ms)}</span>
             <span class="mono accent">
@@ -1076,10 +1167,20 @@
               class:live={req.total_ms === null}
               class:err={req.phase === "error"}
             >
-              {#if req.total_ms === null}
+              {#if rowCancellable}
+                <button
+                  type="button"
+                  class="rt-cancel-btn"
+                  onclick={cancelActiveLoad}
+                  disabled={cancellingLoad}
+                  title="Cancel this in-flight load"
+                >
+                  {cancellingLoad ? "…" : "Cancel"}
+                </button>
+              {:else if req.total_ms === null}
                 {req.phase}
               {:else if req.phase === "error"}
-                err
+                {req.done_reason === "cancelled" ? "cancel" : "err"}
               {:else if req.done_reason === "length"}
                 max
               {:else}
@@ -1808,7 +1909,7 @@
 
   .rt-row {
     display: grid;
-    grid-template-columns: 1.25fr 1.35fr 0.6fr 0.55fr 0.45fr 0.6fr 0.4fr;
+    grid-template-columns: 1.2fr 1.35fr 0.55fr 0.5fr 0.4fr 0.6fr 0.55fr;
     align-items: center;
     gap: 5px;
     padding: 5px 6px;
@@ -1816,6 +1917,55 @@
     background: var(--hud-row-bg);
     border: 1px solid var(--hud-row-border);
     font-size: 10.5px;
+  }
+
+  .panel-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .cancel-load-btn {
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    background: rgba(239, 68, 68, 0.12);
+    color: var(--hud-accent-text);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .cancel-load-btn:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.75);
+  }
+
+  .cancel-load-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .rt-cancel-btn {
+    border: 1px solid rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.14);
+    color: var(--hud-accent-text);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 9.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+
+  .rt-cancel-btn:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.28);
+  }
+
+  .rt-cancel-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .rt-row.live {
