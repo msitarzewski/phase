@@ -1583,18 +1583,21 @@ impl ModelRegistry {
                 // a partial refresh cannot drop healthy peers' models. Only
                 // publishers that reported (their list is authoritative) or
                 // are no longer queried are replaced or removed.
+                let now = unix_ms_now();
                 let retained = cache
                     .models
                     .iter()
                     .filter(|entry| {
-                        !reported.contains(&entry.publisher) && queried.contains(&entry.publisher)
+                        entry.expires_at > now
+                            && !reported.contains(&entry.publisher)
+                            && queried.contains(&entry.publisher)
                     })
                     .cloned()
                     .collect::<Vec<_>>();
                 let mut merged = models;
                 merged.extend(retained);
                 cache.models = merged;
-                Ok(merge_catalog_models(&cache.models, unix_ms_now()))
+                Ok(merge_catalog_models(&cache.models, now))
             }
             Err(error) if cache.models.is_empty() => Err(error),
             Err(_) => Ok(merge_catalog_models(&cache.models, unix_ms_now())),
