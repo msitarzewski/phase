@@ -216,6 +216,19 @@ export interface ExternalMcpCandidate {
   headers?: Record<string, string>;
 }
 
+export interface DetectedChromiumBrowser {
+  id: string;
+  name: string;
+  executable_path: string;
+  supports_auto_connect: boolean;
+}
+
+export interface ChromiumBrowsersInfo {
+  browsers: DetectedChromiumBrowser[];
+  persistent_profile_dir: string;
+  platform: string;
+}
+
 export interface ToolExecutionResult {
   ok: boolean;
   output: string;
@@ -338,6 +351,7 @@ export const toolsHubApi = {
     invoke<ToolsHubSnapshot>("save_mcp_server", { server }),
   deleteMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("delete_mcp_server", { serverId }),
   testMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("test_mcp_server", { serverId }),
+  detectChromiumBrowsers: () => invoke<ChromiumBrowsersInfo>("detect_chromium_browsers"),
   discoverExternalMcp: () => invoke<ExternalMcpCandidate[]>("discover_external_mcp_servers"),
   executeTool: (toolName: string, argumentsObj: unknown) =>
     invoke<ToolExecutionResult>("execute_chat_tool", { toolName, arguments: argumentsObj }),

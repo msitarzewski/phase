@@ -3198,6 +3198,7 @@ pub fn run() {
             tools_hub::save_mcp_server,
             tools_hub::delete_mcp_server,
             tools_hub::test_mcp_server,
+            tools_hub::detect_chromium_browsers,
             tools_hub::discover_external_mcp_servers,
             tools_hub::execute_chat_tool,
             restart_daemon,

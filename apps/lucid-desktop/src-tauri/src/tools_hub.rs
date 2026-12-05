@@ -255,6 +255,21 @@ pub struct ToolExecutionResult {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedChromiumBrowser {
+    pub id: String,
+    pub name: String,
+    pub executable_path: String,
+    pub supports_auto_connect: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromiumBrowsersInfo {
+    pub browsers: Vec<DetectedChromiumBrowser>,
+    pub persistent_profile_dir: String,
+    pub platform: &'static str,
+}
+
 fn default_starter_skills() -> Vec<SkillDefinition> {
     vec![
         SkillDefinition {
@@ -3204,6 +3219,7 @@ pub async fn save_mcp_server(
             if server.command.trim().is_empty() {
                 return Err("Server command is required for stdio MCP servers.".to_string());
             }
+            normalize_browser_executable_args(&mut server.args);
         }
         McpTransport::Http => {
             validate_mcp_http_url(&server.url).map_err(|e| e.to_string())?;
@@ -3304,6 +3320,216 @@ pub async fn test_mcp_server(
             Err(err.to_string())
         }
     }
+}
+
+fn detect_installed_chromium_browsers() -> Vec<DetectedChromiumBrowser> {
+    let mut found = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    let mut try_add = |id: &str, name: &str, path: PathBuf, supports_auto_connect: bool| {
+        if !seen_ids.contains(id) && path.is_file() {
+            seen_ids.insert(id.to_string());
+            found.push(DetectedChromiumBrowser {
+                id: id.to_string(),
+                name: name.to_string(),
+                executable_path: path.to_string_lossy().into_owned(),
+                supports_auto_connect,
+            });
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut app_roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = dirs::home_dir() {
+            app_roots.push(home.join("Applications"));
+        }
+        let specs = [
+            (
+                "chrome",
+                "Google Chrome",
+                "Google Chrome.app/Contents/MacOS/Google Chrome",
+                true,
+            ),
+            (
+                "edge",
+                "Microsoft Edge",
+                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                false,
+            ),
+            (
+                "brave",
+                "Brave",
+                "Brave Browser.app/Contents/MacOS/Brave Browser",
+                false,
+            ),
+            (
+                "vivaldi",
+                "Vivaldi",
+                "Vivaldi.app/Contents/MacOS/Vivaldi",
+                false,
+            ),
+            (
+                "chromium",
+                "Chromium",
+                "Chromium.app/Contents/MacOS/Chromium",
+                false,
+            ),
+            (
+                "chrome-beta",
+                "Chrome Beta",
+                "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+                true,
+            ),
+            (
+                "chrome-canary",
+                "Chrome Canary",
+                "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+                true,
+            ),
+        ];
+        for (id, name, rel, auto_connect) in specs {
+            for root in &app_roots {
+                try_add(id, name, root.join(rel), auto_connect);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(val) = std::env::var_os(key) {
+                roots.push(PathBuf::from(val));
+            }
+        }
+        let specs = [
+            (
+                "chrome",
+                "Google Chrome",
+                r"Google\Chrome\Application\chrome.exe",
+                true,
+            ),
+            (
+                "edge",
+                "Microsoft Edge",
+                r"Microsoft\Edge\Application\msedge.exe",
+                false,
+            ),
+            (
+                "brave",
+                "Brave",
+                r"BraveSoftware\Brave-Browser\Application\brave.exe",
+                false,
+            ),
+            (
+                "vivaldi",
+                "Vivaldi",
+                r"Vivaldi\Application\vivaldi.exe",
+                false,
+            ),
+            (
+                "chromium",
+                "Chromium",
+                r"Chromium\Application\chrome.exe",
+                false,
+            ),
+        ];
+        for (id, name, rel, auto_connect) in specs {
+            for root in &roots {
+                try_add(id, name, root.join(rel), auto_connect);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        for extra in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
+            let pb = PathBuf::from(extra);
+            if !search_dirs.contains(&pb) {
+                search_dirs.push(pb);
+            }
+        }
+        let specs: &[(&str, &str, &[&str], bool)] = &[
+            (
+                "chrome",
+                "Google Chrome",
+                &["google-chrome", "google-chrome-stable"],
+                true,
+            ),
+            (
+                "edge",
+                "Microsoft Edge",
+                &["microsoft-edge", "microsoft-edge-stable"],
+                false,
+            ),
+            (
+                "brave",
+                "Brave",
+                &["brave-browser", "brave-browser-stable", "brave"],
+                false,
+            ),
+            ("vivaldi", "Vivaldi", &["vivaldi", "vivaldi-stable"], false),
+            (
+                "chromium",
+                "Chromium",
+                &["chromium", "chromium-browser"],
+                false,
+            ),
+        ];
+        for &(id, name, bins, auto_connect) in specs {
+            for bin in bins {
+                for dir in &search_dirs {
+                    try_add(id, name, dir.join(bin), auto_connect);
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// On macOS, if a user selects a `.app` bundle for `--executablePath`, resolve
+/// it to the inner `Contents/MacOS/<binary>` executable so Chrome DevTools MCP
+/// can spawn it directly.
+fn normalize_browser_executable_args(args: &mut [String]) {
+    #[cfg(target_os = "macos")]
+    {
+        for idx in 0..args.len() {
+            if (args[idx] == "--executablePath" || args[idx] == "-e") && idx + 1 < args.len() {
+                let raw = PathBuf::from(args[idx + 1].trim());
+                if raw.is_dir() && raw.extension().and_then(|e| e.to_str()) == Some("app") {
+                    if let Some(stem) = raw.file_stem().and_then(|s| s.to_str()) {
+                        let candidate = raw.join("Contents").join("MacOS").join(stem);
+                        if candidate.is_file() {
+                            args[idx + 1] = candidate.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = args;
+    }
+}
+
+#[tauri::command]
+pub async fn detect_chromium_browsers(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<ChromiumBrowsersInfo, String> {
+    require_main_window(&window)?;
+    let profile_dir = ctrl.state_dir.join("browser-profile");
+    Ok(ChromiumBrowsersInfo {
+        browsers: detect_installed_chromium_browsers(),
+        persistent_profile_dir: profile_dir.to_string_lossy().into_owned(),
+        platform: std::env::consts::OS,
+    })
 }
 
 #[tauri::command]
@@ -3649,6 +3875,20 @@ mod tests {
 
         let for_32k = truncate_output_for_context(&huge, 32_768);
         assert_eq!(for_32k.len(), 20_000);
+    }
+
+    #[test]
+    fn detect_chromium_browsers_returns_unique_ids_with_existing_files() {
+        let found = detect_installed_chromium_browsers();
+        let mut seen = std::collections::HashSet::new();
+        for b in &found {
+            assert!(seen.insert(b.id.clone()), "duplicate browser id: {}", b.id);
+            assert!(
+                Path::new(&b.executable_path).is_file(),
+                "detected path must exist: {}",
+                b.executable_path
+            );
+        }
     }
 
     #[tokio::test]

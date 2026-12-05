@@ -3,6 +3,7 @@
   import {
     toolsHubApi,
     type BuiltinToolsConfig,
+    type DetectedChromiumBrowser,
     type ExternalMcpCandidate,
     type McpServerConfig,
     type McpTransport,
@@ -82,9 +83,10 @@
   let testingServerId = $state<string | null>(null);
 
   type ChromeDevToolsLevel = "slim" | "basic" | "all" | "custom";
-  type ChromeBrowserMode = "visible" | "attach" | "headless";
+  type ChromeBrowserMode = "visible" | "persistent" | "attach" | "headless";
 
   const CHROME_DEVTOOLS_PRESET_ID = "preset-chrome-devtools";
+  const DEFAULT_CDP_URL = "http://127.0.0.1:9222";
   const CHROME_BASIC_TOOLS = new Set([
     "list_pages",
     "new_page",
@@ -102,6 +104,42 @@
 
   let chromeCustomOpen = $state(false);
   let chromeToolFilter = $state("");
+  let detectedBrowsers = $state<DetectedChromiumBrowser[]>([]);
+  let persistentProfileDir = $state("");
+  let hostPlatform = $state("macos");
+  let customBrowserOpen = $state(false);
+  let customBrowserPathDraft = $state("");
+  let lastSelectedBrowserPath = $state("");
+  let cdpUrlDraft = $state(DEFAULT_CDP_URL);
+  let browsersLoaded = false;
+
+  $effect(() => {
+    if (!browsersLoaded) {
+      browsersLoaded = true;
+      void toolsHubApi
+        .detectChromiumBrowsers()
+        .then((info) => {
+          detectedBrowsers = info.browsers;
+          persistentProfileDir = info.persistent_profile_dir;
+          hostPlatform = info.platform;
+        })
+        .catch(() => {});
+    }
+  });
+
+  function getArgFlagValue(args: string[], flag: string): string {
+    const eqPrefix = `${flag}=`;
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === flag && i + 1 < args.length) {
+        return args[i + 1].trim();
+      }
+      if (arg.startsWith(eqPrefix)) {
+        return arg.slice(eqPrefix.length).trim();
+      }
+    }
+    return "";
+  }
 
   const alwaysAllowedList = $derived(snapshot.state.always_allowed_tools ?? []);
   const chromeDevToolsServer = $derived(
@@ -122,10 +160,45 @@
   const chromeDevToolsTotalCount = $derived(
     chromeDevToolsServer ? chromeDevToolsServer.discovered_tools.length : 0,
   );
+  const chromeExecutablePath = $derived(
+    getArgFlagValue(chromeDevToolsServer?.args ?? [], "--executablePath") ||
+      getArgFlagValue(chromeDevToolsServer?.args ?? [], "-e") ||
+      lastSelectedBrowserPath,
+  );
+  const chromeMatchedBrowser = $derived(
+    detectedBrowsers.find((b) => b.executable_path === chromeExecutablePath) ?? null,
+  );
+  const chromeBrowserSelectValue = $derived.by(() => {
+    if (customBrowserOpen) return "__custom__";
+    if (!chromeExecutablePath) return "";
+    if (chromeMatchedBrowser) return chromeMatchedBrowser.executable_path;
+    return "__custom__";
+  });
+  const chromeBrowserDisplayName = $derived.by(() => {
+    if (chromeMatchedBrowser) return chromeMatchedBrowser.name;
+    if (!chromeExecutablePath) return "Chrome";
+    const seg = chromeExecutablePath.split(/[/\\]/).filter(Boolean).pop() ?? "Custom";
+    return seg.replace(/\.exe$/i, "");
+  });
+  const chromeSupportsAutoConnect = $derived(
+    !chromeExecutablePath || Boolean(chromeMatchedBrowser?.supports_auto_connect),
+  );
+  const chromeCurrentCdpUrl = $derived(
+    getArgFlagValue(chromeDevToolsServer?.args ?? [], "--browserUrl") ||
+      getArgFlagValue(chromeDevToolsServer?.args ?? [], "-u") ||
+      DEFAULT_CDP_URL,
+  );
   const chromeBrowserMode = $derived.by<ChromeBrowserMode>(() => {
     const args = chromeDevToolsServer?.args ?? [];
-    if (args.includes("--auto-connect")) return "attach";
+    if (
+      args.includes("--auto-connect") ||
+      args.includes("--autoConnect") ||
+      Boolean(getArgFlagValue(args, "--browserUrl") || getArgFlagValue(args, "-u"))
+    ) {
+      return "attach";
+    }
     if (args.includes("--headless")) return "headless";
+    if (Boolean(getArgFlagValue(args, "--userDataDir"))) return "persistent";
     return "visible";
   });
   const chromeLevel = $derived.by<ChromeDevToolsLevel>(() => {
@@ -154,9 +227,20 @@
     );
   });
 
+  $effect(() => {
+    if (chromeExecutablePath && !chromeMatchedBrowser) {
+      customBrowserPathDraft = chromeExecutablePath;
+    }
+  });
+  $effect(() => {
+    cdpUrlDraft = chromeCurrentCdpUrl;
+  });
+
   function buildChromeDevToolsArgs(
     level: ChromeDevToolsLevel,
     mode: ChromeBrowserMode,
+    executablePath = chromeExecutablePath,
+    cdpUrl = chromeCurrentCdpUrl,
   ): string[] {
     const args = [
       "-y",
@@ -164,12 +248,36 @@
       "--no-usage-statistics",
       "--no-performance-crux",
     ];
+    const cleanExec = executablePath.trim();
+    const matched = detectedBrowsers.find((b) => b.executable_path === cleanExec) ?? null;
+    const canAutoConnect = !cleanExec || Boolean(matched?.supports_auto_connect);
+
     if (mode === "attach") {
-      args.push("--auto-connect");
+      if (canAutoConnect) {
+        args.push("--auto-connect");
+      } else {
+        args.push("--browserUrl", cdpUrl.trim() || DEFAULT_CDP_URL);
+      }
+      // Preserve selected browser executable path so UI remembers Edge/Brave
+      // even while in Attach mode (chrome-devtools-mcp ignores it when --browserUrl is set,
+      // wait: keep --executablePath ONLY for launched modes to avoid CLI conflict).
+    } else if (mode === "persistent") {
+      if (persistentProfileDir) {
+        args.push("--userDataDir", persistentProfileDir);
+      }
+      if (cleanExec) {
+        args.push("--executablePath", cleanExec);
+      }
     } else if (mode === "headless") {
       args.push("--isolated", "--headless");
+      if (cleanExec) {
+        args.push("--executablePath", cleanExec);
+      }
     } else {
       args.push("--isolated");
+      if (cleanExec) {
+        args.push("--executablePath", cleanExec);
+      }
     }
     if (level === "slim") {
       args.push("--slim");
@@ -391,7 +499,12 @@
     clearFeedback();
     busy = true;
     try {
-      const updatedArgs = buildChromeDevToolsArgs(chromeLevel, nextMode);
+      const updatedArgs = buildChromeDevToolsArgs(
+        chromeLevel,
+        nextMode,
+        chromeExecutablePath,
+        cdpUrlDraft,
+      );
       const next = await toolsHubApi.saveMcpServer({
         ...srv,
         args: updatedArgs,
@@ -399,10 +512,107 @@
       onUpdate(next);
       statusNotice =
         nextMode === "attach"
-          ? "Browser mode set to Attach (connects to your running Chrome 144+ tabs)."
-          : nextMode === "headless"
-            ? "Browser mode set to Headless (runs silently in the background)."
-            : "Browser mode set to Visible (opens an isolated Chrome window you can log into).";
+          ? chromeSupportsAutoConnect
+            ? "Browser mode set to Attach (connects to your running Chrome 144+ tabs)."
+            : `Browser mode set to Attach via CDP (${cdpUrlDraft.trim() || DEFAULT_CDP_URL}).`
+          : nextMode === "persistent"
+            ? `Browser mode set to Persistent (${chromeBrowserDisplayName} keeps logins in LUCID's dedicated profile).`
+            : nextMode === "headless"
+              ? `Browser mode set to Headless (${chromeBrowserDisplayName} runs silently in the background).`
+              : `Browser mode set to Visible (${chromeBrowserDisplayName} opens an isolated window).`;
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function selectChromiumBrowser(value: string) {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy) return;
+    if (value === "__custom__") {
+      customBrowserOpen = true;
+      customBrowserPathDraft = chromeExecutablePath;
+      return;
+    }
+    customBrowserOpen = false;
+    await applyChromiumExecutable(value);
+  }
+
+  async function applyChromiumExecutable(execPath: string) {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy) return;
+    clearFeedback();
+    busy = true;
+    try {
+      const cleanPath = execPath.trim();
+      lastSelectedBrowserPath = cleanPath;
+      const updatedArgs = buildChromeDevToolsArgs(
+        chromeLevel,
+        chromeBrowserMode,
+        cleanPath,
+        cdpUrlDraft,
+      );
+      const next = await toolsHubApi.saveMcpServer({
+        ...srv,
+        args: updatedArgs,
+      });
+      onUpdate(next);
+      const matched = detectedBrowsers.find((b) => b.executable_path === cleanPath);
+      const label = matched?.name ?? (cleanPath ? cleanPath : "Default Chrome");
+      statusNotice = `Browser set to ${label}. Next browser tool call will use it.`;
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function browseCustomBrowserBinary() {
+    clearFeedback();
+    const chosen = await open({
+      directory: false,
+      multiple: false,
+      title: "Select Chromium browser executable (Chrome, Edge, Brave, Chromium…)",
+    });
+    if (typeof chosen !== "string" || !chosen.trim()) return;
+    customBrowserPathDraft = chosen;
+    await applyChromiumExecutable(chosen);
+  }
+
+  async function applyCdpEndpoint() {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy) return;
+    clearFeedback();
+    const raw = cdpUrlDraft.trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      statusError = "Enter a valid loopback CDP URL such as http://127.0.0.1:9222.";
+      return;
+    }
+    const isLoopback =
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1");
+    if (!isLoopback) {
+      statusError = "For safety, Attach CDP URL must target loopback (127.0.0.1 or localhost).";
+      return;
+    }
+    busy = true;
+    try {
+      const args = [
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--no-usage-statistics",
+        "--no-performance-crux",
+        "--browserUrl",
+        raw,
+      ];
+      if (chromeLevel === "slim") args.push("--slim");
+      const next = await toolsHubApi.saveMcpServer({ ...srv, args });
+      onUpdate(next);
+      statusNotice = `Attach endpoint set to ${raw}.`;
     } catch (err) {
       statusError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -971,11 +1181,13 @@
                     <span class="mini-pill">Connecting…</span>
                   {:else if chromeDevToolsEnabled && chromeDevToolsTotalCount > 0}
                     <span class="mini-pill">
-                      {chromeDevToolsToolCount}/{chromeDevToolsTotalCount} tools · {chromeBrowserMode === "attach"
+                      {chromeDevToolsToolCount}/{chromeDevToolsTotalCount} tools · {chromeBrowserDisplayName} · {chromeBrowserMode === "attach"
                         ? "Attach"
-                        : chromeBrowserMode === "headless"
-                          ? "Headless"
-                          : "Visible"}
+                        : chromeBrowserMode === "persistent"
+                          ? "Persistent"
+                          : chromeBrowserMode === "headless"
+                            ? "Headless"
+                            : "Visible"}
                     </span>
                     {#if chromeDevToolsServer?.protocol_version}
                       <span class="mini-pill">MCP {chromeDevToolsServer.protocol_version}</span>
@@ -986,9 +1198,9 @@
                 </div>
                 <span class="tool-desc">
                   {#if snapshot.mcp_locked_by_tor}
-                    Disabled in Tor / TailsOS mode because external Chrome processes cannot be enforced through SOCKS5h.
+                    Disabled in Tor / TailsOS mode because external browser processes cannot be enforced through SOCKS5h.
                   {:else}
-                    Gives LUCID a real Chrome browser for live JS-rendered and logged-in web pages via Chrome DevTools MCP. Zero telemetry; requires Node.js (npx) and Chrome.
+                    Gives LUCID a real Chromium browser (Chrome, Edge, Brave, Vivaldi, or Chromium) for live JS-rendered and logged-in web pages via Chrome DevTools MCP. Zero telemetry; requires Node.js (npx).
                   {/if}
                 </span>
               </div>
@@ -1005,6 +1217,35 @@
             {#if chromeDevToolsEnabled && chromeDevToolsServer}
               <div class="chrome-drawer">
                 <div class="chrome-controls-row">
+                  <div class="chrome-control-group">
+                    <span class="chrome-control-label">Browser</span>
+                    <div class="browser-picker-row">
+                      <select
+                        class="chrome-browser-select"
+                        value={chromeBrowserSelectValue}
+                        disabled={busy}
+                        aria-label="Chromium browser executable"
+                        onchange={(e) => void selectChromiumBrowser(e.currentTarget.value)}
+                      >
+                        <option value="">Default (Google Chrome)</option>
+                        {#each detectedBrowsers as b (b.id)}
+                          <option value={b.executable_path}>{b.name}</option>
+                        {/each}
+                        <option value="__custom__">Custom browser binary…</option>
+                      </select>
+                      {#if chromeBrowserSelectValue === "__custom__"}
+                        <button
+                          type="button"
+                          class="ghost small"
+                          disabled={busy}
+                          onclick={() => void browseCustomBrowserBinary()}
+                        >
+                          Browse…
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+
                   <div class="chrome-control-group">
                     <span class="chrome-control-label">Tools Level</span>
                     <div class="seg-group" role="group" aria-label="Chrome DevTools tool level">
@@ -1046,10 +1287,32 @@
                       </button>
                     </div>
                   </div>
+                </div>
 
+                {#if chromeBrowserSelectValue === "__custom__"}
+                  <div class="chrome-inline-input-row">
+                    <input
+                      type="text"
+                      class="chrome-tool-search mono"
+                      placeholder="/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+                      bind:value={customBrowserPathDraft}
+                      disabled={busy}
+                    />
+                    <button
+                      type="button"
+                      class="primary small"
+                      disabled={busy || !customBrowserPathDraft.trim()}
+                      onclick={() => void applyChromiumExecutable(customBrowserPathDraft)}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                {/if}
+
+                <div class="chrome-controls-row">
                   <div class="chrome-control-group">
-                    <span class="chrome-control-label">Browser Mode</span>
-                    <div class="seg-group" role="group" aria-label="Chrome browser visibility mode">
+                    <span class="chrome-control-label">Session Mode</span>
+                    <div class="seg-group" role="group" aria-label="Browser session mode">
                       <button
                         type="button"
                         class="seg-btn"
@@ -1058,6 +1321,15 @@
                         onclick={() => void setChromeBrowserMode("visible")}
                       >
                         Visible
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeBrowserMode === "persistent"}
+                        disabled={busy}
+                        onclick={() => void setChromeBrowserMode("persistent")}
+                      >
+                        Persistent
                       </button>
                       <button
                         type="button"
@@ -1081,13 +1353,46 @@
                   </div>
                 </div>
 
+                {#if chromeBrowserMode === "attach" && (!chromeSupportsAutoConnect || Boolean(getArgFlagValue(chromeDevToolsServer.args, "--browserUrl")))}
+                  <div class="chrome-inline-input-row">
+                    <input
+                      type="text"
+                      class="chrome-tool-search mono"
+                      placeholder={DEFAULT_CDP_URL}
+                      bind:value={cdpUrlDraft}
+                      disabled={busy}
+                      aria-label="Loopback CDP endpoint URL"
+                    />
+                    <button
+                      type="button"
+                      class="primary small"
+                      disabled={busy || !cdpUrlDraft.trim()}
+                      onclick={() => void applyCdpEndpoint()}
+                    >
+                      Save URL
+                    </button>
+                  </div>
+                {/if}
+
                 <div class="chrome-mode-hint">
                   {#if chromeBrowserMode === "attach"}
-                    Connects directly to your running Chrome browser so LUCID can see your already logged-in tabs. Enable remote debugging at <code>chrome://inspect/#remote-debugging</code> (Chrome 144+).
+                    {#if chromeSupportsAutoConnect && !getArgFlagValue(chromeDevToolsServer.args, "--browserUrl")}
+                      Connects directly to your running Chrome browser so LUCID can see your already logged-in tabs. Enable remote debugging at <code>chrome://inspect/#remote-debugging</code> (Chrome 144+).
+                    {:else}
+                      Attaches to a running Chromium browser (Edge, Brave, etc.) via loopback CDP. Launch it with
+                      {#if hostPlatform === "macos"}
+                        <code>open -a "{chromeBrowserDisplayName}" --args --remote-debugging-port=9222</code>
+                      {:else}
+                        <code>--remote-debugging-port=9222</code>
+                      {/if}
+                      (or use <strong>Persistent</strong> to keep a dedicated logged-in window with zero flags).
+                    {/if}
+                  {:else if chromeBrowserMode === "persistent"}
+                    Opens a visible <strong>{chromeBrowserDisplayName}</strong> window using a dedicated LUCID profile so sites you sign into stay logged in across restarts without touching your personal browser profile.
                   {:else if chromeBrowserMode === "headless"}
-                    Runs an isolated Chrome profile silently in the background with no window popup (not logged into your sites).
+                    Runs an isolated <strong>{chromeBrowserDisplayName}</strong> profile silently in the background with no window popup (not logged into your sites).
                   {:else}
-                    Opens a visible isolated Chrome window so you can watch LUCID browse or sign into sites during the session. Wiped on disable or exit.
+                    Opens a visible isolated <strong>{chromeBrowserDisplayName}</strong> window so you can watch LUCID browse or sign into sites for this session. Wiped on disable or exit.
                   {/if}
                 </div>
 
@@ -1976,6 +2281,25 @@
     color: var(--text-secondary);
     text-transform: uppercase;
     letter-spacing: 0.03em;
+  }
+
+  .browser-picker-row,
+  .chrome-inline-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .chrome-browser-select {
+    padding: 5px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    min-width: 175px;
   }
 
   .seg-group {
