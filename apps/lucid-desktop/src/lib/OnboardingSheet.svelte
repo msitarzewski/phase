@@ -188,7 +188,7 @@
           <div class="ticks">
             <span>0 GB</span>
             <span>{Math.round(maxMemGb / 3)} GB</span>
-            <span class:active={isRecommendedMem}>{recommendedMemGb} GB</span>
+            <span class:active={isRecommendedMem}>{Math.round((maxMemGb * 2) / 3)} GB</span>
             <span>{maxMemGb} GB max</span>
           </div>
         </div>
@@ -235,8 +235,8 @@
           <div class="ticks">
             <span>0 GB</span>
             {#if maxDiskGb >= 50}
-              <span>{Math.round(maxDiskGb * 0.2)} GB</span>
-              <span>{Math.min(maxDiskGb, 100)} GB</span>
+              <span>{formatGb(Math.round(maxDiskGb / 3))}</span>
+              <span>{formatGb(Math.round((maxDiskGb * 2) / 3))}</span>
             {/if}
             <span>{formatGb(maxDiskGb)}</span>
           </div>

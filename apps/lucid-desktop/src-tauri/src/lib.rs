@@ -241,6 +241,69 @@ struct AppController {
     updating: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct BootStagePayload {
+    pct: u8,
+    label: String,
+    detail: String,
+}
+
+fn emit_boot_stage(app: &AppHandle, pct: u8, label: &str, detail: &str) {
+    let _ = app.emit(
+        "lucid-boot-stage",
+        BootStagePayload {
+            pct,
+            label: label.to_string(),
+            detail: detail.to_string(),
+        },
+    );
+}
+
+/// Map newly appended `lucidd.log` milestones to static, PII-free boot stage
+/// descriptions without ever surfacing raw log lines, PeerIds, or IP addresses.
+fn classify_boot_log_stage(tail: &str) -> Option<(u8, &'static str, &'static str)> {
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("cluster")
+        || lower.contains("quorum")
+        || lower.contains("shard")
+        || lower.contains("slice")
+    {
+        Some((
+            62,
+            "Initializing cluster",
+            "Loading GPU pool and slice planner",
+        ))
+    } else if lower.contains("listen")
+        || lower.contains("mdns")
+        || lower.contains("relay")
+        || lower.contains("swarm")
+    {
+        Some((
+            54,
+            "Opening encrypted transport",
+            "Binding Noise P2P and LAN discovery",
+        ))
+    } else if lower.contains("gguf")
+        || lower.contains("model")
+        || lower.contains("artifact")
+        || lower.contains("catalog")
+    {
+        Some((
+            44,
+            "Verifying local models",
+            "Indexing GGUF weights and manifests",
+        ))
+    } else if lower.contains("policy") || lower.contains("identity") {
+        Some((
+            34,
+            "Loading identity & policy",
+            "Checking node key and serving rules",
+        ))
+    } else {
+        None
+    }
+}
+
 impl AppController {
     fn new(state_dir: PathBuf) -> Result<Self> {
         ensure_private_dir(&state_dir)?;
@@ -295,6 +358,12 @@ impl AppController {
             *guard = None;
         }
 
+        emit_boot_stage(
+            app,
+            12,
+            "Verifying local engine",
+            "Checking SHA-256 digest of lucidd",
+        );
         let prefs = self.prefs.lock().await.clone();
         let port = choose_available_loopback_port(prefs.api_port)?;
         let binary = resolve_sidecar_binary(app)?;
@@ -377,16 +446,25 @@ impl AppController {
             }
         }
 
+        let log_path = self.state_dir.join("lucidd.log");
+        let log_start_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         let log_file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.state_dir.join("lucidd.log"))
+            .open(&log_path)
             .context("failed to open private daemon log")?;
         let err_file = log_file.try_clone()?;
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::from(log_file));
         cmd.stderr(Stdio::from(err_file));
         cmd.kill_on_drop(true);
+
+        emit_boot_stage(
+            app,
+            24,
+            "Starting local engine",
+            "Initializing identity, policy, and Noise transport",
+        );
 
         let mut child = cmd
             .spawn()
@@ -406,9 +484,9 @@ impl AppController {
         // UI polls wait cleanly instead of racing an unready socket. Allow up
         // to 120s because initial startup may SHA-256 verify multi-GB local
         // GGUF models before binding HTTP, while failing fast if the child exits.
-        let log_path = self.state_dir.join("lucidd.log");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         let health_url = format!("http://127.0.0.1:{port}/api/version");
+        let mut last_stage_pct: u8 = 24;
         while tokio::time::Instant::now() < deadline {
             if let Some(d) = guard.as_mut() {
                 if let Some(status) = d.child.try_wait()? {
@@ -420,8 +498,28 @@ impl AppController {
                     );
                 }
             }
+            if let Ok(mut file) = fs::File::open(&log_path) {
+                use std::io::{Read, Seek, SeekFrom};
+                if file.seek(SeekFrom::Start(log_start_offset)).is_ok() {
+                    let mut buf = Vec::new();
+                    let _ = file.take(16 * 1024).read_to_end(&mut buf);
+                    let tail = String::from_utf8_lossy(&buf);
+                    if let Some((pct, label, detail)) = classify_boot_log_stage(&tail) {
+                        if pct > last_stage_pct {
+                            last_stage_pct = pct;
+                            emit_boot_stage(app, pct, label, detail);
+                        }
+                    }
+                }
+            }
             if let Ok(resp) = self.http.get(&health_url).send().await {
                 if resp.status().is_success() {
+                    emit_boot_stage(
+                        app,
+                        72,
+                        "Engine ready",
+                        "Probing GPU, models, and Trusted Circle",
+                    );
                     return Ok((port, token));
                 }
             }
@@ -3122,7 +3220,10 @@ pub fn run() {
 
     app.run(move |handle, event| match event {
         tauri::RunEvent::Exit => {
-            tauri::async_runtime::block_on(ctrl_for_exit.stop_daemon());
+            tauri::async_runtime::block_on(async {
+                tools_hub::shutdown_all_mcp_sessions().await;
+                ctrl_for_exit.stop_daemon().await;
+            });
         }
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {

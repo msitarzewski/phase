@@ -138,22 +138,41 @@ export interface SkillDefinition {
   attached_tools: string[];
 }
 
+export type McpTransport = "stdio" | "http";
+
+export interface McpToolAnnotations {
+  title?: string | null;
+  readOnlyHint?: boolean | null;
+  destructiveHint?: boolean | null;
+  idempotentHint?: boolean | null;
+  openWorldHint?: boolean | null;
+}
+
 export interface McpDiscoveredTool {
   name: string;
+  title?: string | null;
   description: string;
   input_schema: unknown;
+  output_schema?: unknown;
+  annotations?: McpToolAnnotations | null;
   enabled: boolean;
 }
 
 export interface McpServerConfig {
   id: string;
   name: string;
+  transport?: McpTransport;
   command: string;
   args: string[];
   env: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
   enabled: boolean;
   discovered_tools: McpDiscoveredTool[];
   last_status: string | null;
+  protocol_version?: string | null;
+  server_instructions?: string | null;
+  tools_cache_ttl_ms?: number | null;
 }
 
 export interface ActiveToolSpec {
@@ -188,10 +207,13 @@ export interface ToolApprovalsPatch {
 export interface ExternalMcpCandidate {
   source_app: string;
   name: string;
+  transport?: McpTransport;
   command: string;
   args: string[];
   env_keys: string[];
   env: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
 }
 
 export interface ToolExecutionResult {

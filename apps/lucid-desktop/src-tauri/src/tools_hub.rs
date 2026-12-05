@@ -40,7 +40,27 @@ const TOOLS_STATE_FILE: &str = "tools-hub.json";
 const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
 const MAX_FETCH_BODY_BYTES: usize = 256 * 1024;
 const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
-const MCP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Startup / `tools/list` timeout allows cold `npx -y` package download on
+/// first enable (e.g. Google's `chrome-devtools-mcp`).
+const MCP_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_PROTOCOL_VERSION_LATEST: &str = "2026-07-28";
+const MCP_PROTOCOL_VERSION_LEGACY_DEFAULT: &str = "2025-11-25";
+const MCP_SUPPORTED_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+const MCP_ERR_HEADER_MISMATCH: i64 = -32020;
+const MCP_ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+const MCP_CLIENT_NAME: &str = "LUCID Desktop";
+const MCP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MCP_MAX_DISCOVERED_TOOLS: usize = 128;
+const MCP_MAX_LIST_PAGES: usize = 16;
+const MCP_MAX_SERVER_INSTRUCTIONS_CHARS: usize = 2_048;
+const MCP_MAX_STDERR_CAPTURE_BYTES: usize = 2_048;
 const WEB_TIMEOUT: Duration = Duration::from_secs(20);
 const DDG_ONION_HTML_URL: &str =
     "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/html/";
@@ -96,13 +116,41 @@ pub struct SkillDefinition {
     pub attached_tools: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToolAnnotations {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, rename = "readOnlyHint")]
+    pub read_only_hint: Option<bool>,
+    #[serde(default, rename = "destructiveHint")]
+    pub destructive_hint: Option<bool>,
+    #[serde(default, rename = "idempotentHint")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(default, rename = "openWorldHint")]
+    pub open_world_hint: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpDiscoveredTool {
     pub name: String,
     #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default = "default_object_schema")]
     pub input_schema: serde_json::Value,
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub annotations: Option<McpToolAnnotations>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -115,17 +163,30 @@ fn default_object_schema() -> serde_json::Value {
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub discovered_tools: Vec<McpDiscoveredTool>,
     #[serde(default)]
     pub last_status: Option<String>,
+    #[serde(default)]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub server_instructions: Option<String>,
+    #[serde(default)]
+    pub tools_cache_ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,10 +239,13 @@ pub struct ActiveToolSpec {
 pub struct ExternalMcpCandidate {
     pub source_app: String,
     pub name: String,
+    pub transport: McpTransport,
     pub command: String,
     pub args: Vec<String>,
     pub env_keys: Vec<String>,
     pub env: HashMap<String, String>,
+    pub url: String,
+    pub headers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -481,9 +545,18 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
                 } else {
                     default_object_schema()
                 };
+                let label = tool
+                    .title
+                    .as_deref()
+                    .or_else(|| tool.annotations.as_ref().and_then(|a| a.title.as_deref()))
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(&tool.name);
+                // Per MCP 2026-07-28, ToolAnnotations (e.g. readOnlyHint) are
+                // untrusted hints unless from a trusted server; keep approval
+                // enabled unless the user explicitly clicks "Always".
                 tools.push(ActiveToolSpec {
                     name: wire_name.clone(),
-                    display_name: format!("{} ({})", tool.name, server.name),
+                    display_name: format!("{label} ({})", server.name),
                     source: format!("MCP · {}", server.name),
                     safe_auto_approve: false,
                     definition: serde_json::json!({
@@ -1341,32 +1414,306 @@ fn run_read_local_file(
 }
 
 // ---------------------------------------------------------------------------
-// Stdio MCP JSON-RPC 2.0 Client (zero external MCP dependencies)
+// Dual-Era MCP 2026-07-28 + Legacy JSON-RPC 2.0 Client (Stdio & Streamable HTTP)
 // ---------------------------------------------------------------------------
 
-async fn mcp_jsonrpc_exchange(
-    server: &McpServerConfig,
-    method: &str,
-    params: serde_json::Value,
-) -> Result<serde_json::Value> {
-    if server.command.trim().is_empty() {
+#[derive(Debug, Clone)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+    data: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for JsonRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for JsonRpcError {}
+
+struct PersistentMcpSession {
+    fingerprint: String,
+    protocol_version: String,
+    instructions: Option<String>,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<tokio::process::ChildStdout>,
+    stderr_tail: Arc<tokio::sync::Mutex<String>>,
+    next_id: u64,
+}
+
+impl PersistentMcpSession {
+    async fn shutdown(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn stderr_snippet(&self) -> String {
+        self.stderr_tail.lock().await.trim().to_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HttpMcpNegotiation {
+    fingerprint: String,
+    protocol_version: String,
+    session_id: Option<String>,
+    instructions: Option<String>,
+    next_id: u64,
+}
+
+struct McpProbeResult {
+    tools: Vec<McpDiscoveredTool>,
+    protocol_version: String,
+    server_instructions: Option<String>,
+    cache_ttl_ms: Option<u64>,
+}
+
+fn mcp_session_pool() -> &'static tokio::sync::Mutex<HashMap<String, PersistentMcpSession>> {
+    static POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, PersistentMcpSession>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn mcp_http_pool() -> &'static tokio::sync::Mutex<HashMap<String, HttpMcpNegotiation>> {
+    static HTTP_POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, HttpMcpNegotiation>>> =
+        std::sync::OnceLock::new();
+    HTTP_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn is_modern_mcp_version(version: &str) -> bool {
+    version >= MCP_PROTOCOL_VERSION_LATEST
+}
+
+fn mcp_meta_envelope(protocol_version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": protocol_version,
+        "io.modelcontextprotocol/clientInfo": {
+            "name": MCP_CLIENT_NAME,
+            "version": MCP_CLIENT_VERSION,
+        },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    })
+}
+
+/// Inject mandatory MCP `2026-07-28` self-describing `_meta` envelope into
+/// `params` for modern servers; leave `params` untouched for legacy `<= 2025-11-25`.
+fn attach_mcp_meta(params: serde_json::Value, protocol_version: &str) -> serde_json::Value {
+    if !is_modern_mcp_version(protocol_version) {
+        return params;
+    }
+    let mut obj = match params {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut meta = match obj.remove("_meta") {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if let serde_json::Value::Object(defaults) = mcp_meta_envelope(protocol_version) {
+        for (k, v) in defaults {
+            meta.entry(k).or_insert(v);
+        }
+    }
+    obj.insert("_meta".to_string(), serde_json::Value::Object(meta));
+    serde_json::Value::Object(obj)
+}
+
+/// Choose the highest mutually supported MCP protocol version from a server's
+/// advertised list (`DiscoverResult.supportedVersions` or `-32022` `data.supported`).
+fn select_supported_protocol_version(server_versions: &[String]) -> Option<String> {
+    for &supported in MCP_SUPPORTED_VERSIONS {
+        if server_versions.iter().any(|v| v.trim() == supported) {
+            return Some(supported.to_string());
+        }
+    }
+    None
+}
+
+fn extract_supported_versions_from_error(err: &JsonRpcError) -> Vec<String> {
+    if err.code != MCP_ERR_UNSUPPORTED_PROTOCOL_VERSION {
+        return Vec::new();
+    }
+    let Some(data) = err.data.as_ref() else {
+        return Vec::new();
+    };
+    let list = data
+        .get("supported")
+        .or_else(|| data.get("supportedVersions"))
+        .and_then(serde_json::Value::as_array);
+    list.map(|arr| {
+        arr.iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(ToString::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn bounded_instructions(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MCP_MAX_SERVER_INSTRUCTIONS_CHARS {
+        return Some(trimmed.to_string());
+    }
+    let truncated: String = trimmed
+        .chars()
+        .take(MCP_MAX_SERVER_INSTRUCTIONS_CHARS)
+        .collect();
+    Some(truncated)
+}
+
+fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
+    let mut env_pairs: Vec<(&String, &String)> = server.env.iter().collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let mut header_pairs: Vec<(&String, &String)> = server.headers.iter().collect();
+    header_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    serde_json::json!({
+        "transport": server.transport,
+        "command": server.command.trim(),
+        "args": server.args,
+        "env": env_pairs,
+        "url": server.url.trim(),
+        "headers": header_pairs,
+    })
+    .to_string()
+}
+
+fn validate_mcp_http_url(raw: &str) -> Result<Url> {
+    let parsed = Url::parse(raw.trim()).context("MCP Streamable HTTP URL is invalid.")?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => bail!("MCP HTTP endpoint must use http:// or https:// (got '{other}')."),
+    }
+    if parsed.host_str().unwrap_or_default().is_empty() {
+        bail!("MCP HTTP endpoint must include a host.");
+    }
+    Ok(parsed)
+}
+
+/// Build an augmented `PATH` so GUI-launched `.app` bundles on macOS/Linux
+/// still discover Homebrew, Volta, fnm, nvm, and user-local Node/`npx` binaries.
+fn augmented_mcp_path() -> Option<std::ffi::OsString> {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&existing).collect();
+    let mut extras: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        extras.push(PathBuf::from("/opt/homebrew/bin"));
+        extras.push(PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extras.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        extras.push(home.join(".volta").join("bin"));
+        extras.push(home.join(".local").join("bin"));
+        extras.push(home.join(".npm-global").join("bin"));
+        // Include newest nvm Node version if installed.
+        let nvm_versions = home.join(".nvm").join("versions").join("node");
+        if let Ok(read_dir) = fs::read_dir(&nvm_versions) {
+            let mut dirs_found: Vec<PathBuf> = read_dir
+                .filter_map(|e| e.ok().map(|entry| entry.path().join("bin")))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs_found.sort();
+            if let Some(newest) = dirs_found.pop() {
+                extras.push(newest);
+            }
+        }
+    }
+    for dir in extras {
+        if dir.is_dir() && !entries.iter().any(|existing_dir| existing_dir == &dir) {
+            entries.push(dir);
+        }
+    }
+    std::env::join_paths(entries).ok()
+}
+
+/// Close and terminate a persistent MCP server session if running (e.g. when
+/// the user disables or removes the server, closing isolated browser profiles).
+pub async fn close_mcp_session(server_id: &str) {
+    let removed = {
+        let mut pool = mcp_session_pool().lock().await;
+        pool.remove(server_id)
+    };
+    if let Some(session) = removed {
+        session.shutdown().await;
+    }
+    let mut http_pool = mcp_http_pool().lock().await;
+    http_pool.remove(server_id);
+}
+
+/// Terminate every running MCP child process cleanly on app exit.
+pub async fn shutdown_all_mcp_sessions() {
+    let drained: Vec<PersistentMcpSession> = {
+        let mut pool = mcp_session_pool().lock().await;
+        pool.drain().map(|(_, s)| s).collect()
+    };
+    for session in drained {
+        session.shutdown().await;
+    }
+    let mut http_pool = mcp_http_pool().lock().await;
+    http_pool.clear();
+}
+
+struct RawStdioChild {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<tokio::process::ChildStdout>,
+    stderr_tail: Arc<tokio::sync::Mutex<String>>,
+}
+
+fn spawn_raw_stdio_child(server: &McpServerConfig) -> Result<RawStdioChild> {
+    let raw_cmd = server.command.trim();
+    if raw_cmd.is_empty() {
         bail!("MCP server command is empty.");
     }
-    let mut cmd = Command::new(server.command.trim());
+    #[cfg(windows)]
+    let effective_cmd = if raw_cmd.eq_ignore_ascii_case("npx") {
+        "npx.cmd"
+    } else if raw_cmd.eq_ignore_ascii_case("npm") {
+        "npm.cmd"
+    } else {
+        raw_cmd
+    };
+    #[cfg(not(windows))]
+    let effective_cmd = raw_cmd;
+
+    let mut cmd = Command::new(effective_cmd);
     cmd.args(&server.args)
         .envs(&server.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if !server.env.contains_key("PATH") {
+        if let Some(path) = augmented_mcp_path() {
+            cmd.env("PATH", path);
+        }
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to launch MCP server '{}'", server.command))?;
+    let mut child = cmd.spawn().with_context(|| {
+        if raw_cmd.eq_ignore_ascii_case("npx") {
+            format!(
+                "Failed to launch '{raw_cmd}'. Install Node.js (which includes npx) and try again."
+            )
+        } else {
+            format!("Failed to launch MCP server '{raw_cmd}'")
+        }
+    })?;
 
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow!("MCP server stdin unavailable"))?;
@@ -1374,48 +1721,789 @@ async fn mcp_jsonrpc_exchange(
         .stdout
         .take()
         .ok_or_else(|| anyhow!("MCP server stdout unavailable"))?;
-    let mut reader = BufReader::new(stdout);
-
-    let result = timeout(MCP_TIMEOUT, async {
-        // 1. Initialize handshake
-        let init_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "LUCID Desktop", "version": "0.2.0" }
+    let stderr_tail = Arc::new(tokio::sync::Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let sink = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut err_reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = err_reader.read_line(&mut line).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = sink.lock().await;
+                guard.push_str(&line);
+                if guard.len() > MCP_MAX_STDERR_CAPTURE_BYTES {
+                    let excess = guard.len() - MCP_MAX_STDERR_CAPTURE_BYTES;
+                    let mut cut = excess;
+                    while cut < guard.len() && !guard.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    guard.drain(..cut);
+                }
+                line.clear();
             }
         });
-        write_jsonrpc_line(&mut stdin, &init_req).await?;
-        let _init_resp = read_jsonrpc_response(&mut reader, 1).await?;
+    }
 
-        // 2. Initialized notification
-        let notif = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        });
-        write_jsonrpc_line(&mut stdin, &notif).await?;
+    Ok(RawStdioChild {
+        child,
+        stdin,
+        reader: BufReader::new(stdout),
+        stderr_tail,
+    })
+}
 
-        // 3. Actual request (tools/list or tools/call)
-        let req = serde_json::json!({
+async fn run_legacy_stdio_initialize(
+    stdin: &mut tokio::process::ChildStdin,
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    req_id: u64,
+    requested_version: &str,
+) -> Result<(String, Option<String>)> {
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": requested_version,
+            "capabilities": {},
+            "clientInfo": {
+                "name": MCP_CLIENT_NAME,
+                "version": MCP_CLIENT_VERSION,
+            }
+        }
+    });
+    write_jsonrpc_line(stdin, &init_req).await?;
+    let init_resp = read_jsonrpc_response(stdin, reader, req_id).await?;
+    let negotiated = init_resp
+        .get("protocolVersion")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(requested_version)
+        .to_string();
+    let instructions = bounded_instructions(
+        init_resp
+            .get("instructions")
+            .and_then(serde_json::Value::as_str),
+    );
+    let notif = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    write_jsonrpc_line(stdin, &notif).await?;
+    Ok((negotiated, instructions))
+}
+
+async fn spawn_mcp_session(server: &McpServerConfig) -> Result<PersistentMcpSession> {
+    let RawStdioChild {
+        mut child,
+        mut stdin,
+        mut reader,
+        stderr_tail,
+    } = spawn_raw_stdio_child(server)?;
+
+    // MCP 2026-07-28 dual-era startup: try stateless `server/discover` first.
+    // Modern 2026-07-28 servers return `DiscoverResult` in 1 round trip with no
+    // handshake; legacy servers (`<= 2025-11-25`) return `-32022` or `-32601`
+    // (or reject pre-init calls), in which case we fall back cleanly to the
+    // legacy `initialize` + `notifications/initialized` handshake.
+    let discover_res = timeout(MCP_STARTUP_TIMEOUT, async {
+        let discover_req = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 2,
-            "method": method,
-            "params": params
+            "id": 1,
+            "method": "server/discover",
+            "params": attach_mcp_meta(serde_json::json!({}), MCP_PROTOCOL_VERSION_LATEST),
         });
-        write_jsonrpc_line(&mut stdin, &req).await?;
-        read_jsonrpc_response(&mut reader, 2).await
+        write_jsonrpc_line(&mut stdin, &discover_req).await?;
+        read_jsonrpc_response(&mut stdin, &mut reader, 1).await
     })
     .await;
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    match discover_res {
+        Ok(Ok(discover)) => {
+            let advertised: Vec<String> = discover
+                .get("supportedVersions")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let negotiated = select_supported_protocol_version(&advertised)
+                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_LATEST.to_string());
+            let instructions = bounded_instructions(
+                discover
+                    .get("instructions")
+                    .and_then(serde_json::Value::as_str),
+            );
+            Ok(PersistentMcpSession {
+                fingerprint: mcp_server_fingerprint(server),
+                protocol_version: negotiated,
+                instructions,
+                child,
+                stdin,
+                reader,
+                stderr_tail,
+                next_id: 2,
+            })
+        }
+        Ok(Err(err)) => {
+            // Check whether server advertised a supported legacy version via -32022.
+            let legacy_version = err
+                .downcast_ref::<JsonRpcError>()
+                .and_then(|rpc_err| {
+                    let advertised = extract_supported_versions_from_error(rpc_err);
+                    select_supported_protocol_version(&advertised)
+                })
+                .filter(|v| !is_modern_mcp_version(v))
+                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_LEGACY_DEFAULT.to_string());
 
-    match result {
-        Ok(inner) => inner,
-        Err(_) => bail!("MCP server '{}' timed out after 20s.", server.name),
+            // If the child stayed alive after refusing `server/discover`, run
+            // legacy `initialize` on the same pipe; if it closed stdout/exited
+            // on pre-init methods, respawn once directly into legacy `initialize`.
+            let child_alive = matches!(child.try_wait(), Ok(None));
+            let legacy_attempt = if child_alive {
+                timeout(
+                    MCP_STARTUP_TIMEOUT,
+                    run_legacy_stdio_initialize(&mut stdin, &mut reader, 2, &legacy_version),
+                )
+                .await
+            } else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let RawStdioChild {
+                    child: c2,
+                    stdin: mut s2,
+                    reader: mut r2,
+                    stderr_tail: e2,
+                } = spawn_raw_stdio_child(server)?;
+                let res = timeout(
+                    MCP_STARTUP_TIMEOUT,
+                    run_legacy_stdio_initialize(&mut s2, &mut r2, 1, &legacy_version),
+                )
+                .await;
+                child = c2;
+                stdin = s2;
+                reader = r2;
+                match res {
+                    Ok(Ok((negotiated, instructions))) => {
+                        return Ok(PersistentMcpSession {
+                            fingerprint: mcp_server_fingerprint(server),
+                            protocol_version: negotiated,
+                            instructions,
+                            child,
+                            stdin,
+                            reader,
+                            stderr_tail: e2,
+                            next_id: 2,
+                        });
+                    }
+                    Ok(Err(init_err)) => {
+                        let snippet = e2.lock().await.trim().to_string();
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        if snippet.is_empty() {
+                            return Err(init_err);
+                        }
+                        bail!("{init_err} ({snippet})");
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        bail!(
+                            "MCP server '{}' timed out starting after {}s.",
+                            server.name,
+                            MCP_STARTUP_TIMEOUT.as_secs()
+                        );
+                    }
+                }
+            };
+
+            match legacy_attempt {
+                Ok(Ok((negotiated, instructions))) => Ok(PersistentMcpSession {
+                    fingerprint: mcp_server_fingerprint(server),
+                    protocol_version: negotiated,
+                    instructions,
+                    child,
+                    stdin,
+                    reader,
+                    stderr_tail,
+                    next_id: 3,
+                }),
+                Ok(Err(init_err)) => {
+                    let snippet = stderr_tail.lock().await.trim().to_string();
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if snippet.is_empty() {
+                        Err(init_err)
+                    } else {
+                        bail!("{init_err} ({snippet})")
+                    }
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    bail!(
+                        "MCP server '{}' timed out starting after {}s.",
+                        server.name,
+                        MCP_STARTUP_TIMEOUT.as_secs()
+                    )
+                }
+            }
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!(
+                "MCP server '{}' timed out starting after {}s.",
+                server.name,
+                MCP_STARTUP_TIMEOUT.as_secs()
+            )
+        }
+    }
+}
+
+async fn mcp_stdio_exchange(
+    server: &McpServerConfig,
+    method: &str,
+    params: serde_json::Value,
+    request_timeout: Duration,
+) -> Result<(serde_json::Value, String, Option<String>)> {
+    let server_key = if server.id.trim().is_empty() {
+        format!("ephemeral:{}", server.name)
+    } else {
+        server.id.clone()
+    };
+    let fingerprint = mcp_server_fingerprint(server);
+
+    for attempt in 0..2 {
+        let existing = {
+            let mut pool = mcp_session_pool().lock().await;
+            pool.remove(&server_key)
+        };
+        let mut session = if let Some(mut s) = existing {
+            if s.fingerprint == fingerprint && s.is_alive() {
+                s
+            } else {
+                s.shutdown().await;
+                spawn_mcp_session(server).await?
+            }
+        } else {
+            spawn_mcp_session(server).await?
+        };
+
+        let id = session.next_id;
+        session.next_id = session.next_id.saturating_add(1);
+        let req_params = attach_mcp_meta(params.clone(), &session.protocol_version);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": req_params,
+        });
+
+        let exchange = timeout(request_timeout, async {
+            write_jsonrpc_line(&mut session.stdin, &req).await?;
+            read_jsonrpc_response(&mut session.stdin, &mut session.reader, id).await
+        })
+        .await;
+
+        match exchange {
+            Ok(Ok(value)) => {
+                let version = session.protocol_version.clone();
+                let instructions = session.instructions.clone();
+                let mut pool = mcp_session_pool().lock().await;
+                if let Some(old) = pool.insert(server_key, session) {
+                    drop(pool);
+                    old.shutdown().await;
+                }
+                return Ok((value, version, instructions));
+            }
+            Ok(Err(err)) => {
+                // Handle runtime -32022 UnsupportedProtocolVersion cleanly by
+                // updating negotiated version and retrying once.
+                if let Some(rpc_err) = err.downcast_ref::<JsonRpcError>() {
+                    let advertised = extract_supported_versions_from_error(rpc_err);
+                    if let Some(next_ver) = select_supported_protocol_version(&advertised) {
+                        if next_ver != session.protocol_version && attempt == 0 {
+                            session.protocol_version = next_ver;
+                            let mut pool = mcp_session_pool().lock().await;
+                            pool.insert(server_key.clone(), session);
+                            continue;
+                        }
+                    }
+                }
+                let alive = session.is_alive();
+                if alive {
+                    // Server returned a JSON-RPC error cleanly; keep session alive.
+                    let mut pool = mcp_session_pool().lock().await;
+                    pool.insert(server_key, session);
+                    return Err(err);
+                }
+                let snippet = session.stderr_snippet().await;
+                session.shutdown().await;
+                // Process died mid-session (e.g. user closed browser); retry once on fresh spawn.
+                if attempt == 0 {
+                    continue;
+                }
+                if snippet.is_empty() {
+                    return Err(err);
+                }
+                bail!("{err} ({snippet})");
+            }
+            Err(_) => {
+                session.shutdown().await;
+                bail!(
+                    "MCP server '{}' timed out after {}s.",
+                    server.name,
+                    request_timeout.as_secs()
+                );
+            }
+        }
+    }
+
+    bail!("MCP server '{}' failed after reconnect retry.", server.name)
+}
+
+/// Extract a JSON-RPC response matching `expected_id` from a Streamable HTTP
+/// `text/event-stream` response body.
+fn parse_mcp_sse_jsonrpc(body: &str, expected_id: u64) -> Result<serde_json::Value> {
+    let mut data_lines: Vec<&str> = Vec::new();
+    let flush = |lines: &mut Vec<&str>| -> Option<Result<serde_json::Value>> {
+        if lines.is_empty() {
+            return None;
+        }
+        let payload = lines.join("\n");
+        lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return None;
+        };
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(expected_id) {
+            return Some(extract_jsonrpc_result(value));
+        }
+        None
+    };
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(found) = flush(&mut data_lines) {
+                return found;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if let Some(found) = flush(&mut data_lines) {
+        return found;
+    }
+    bail!("MCP Streamable HTTP SSE stream ended without a matching JSON-RPC response.")
+}
+
+fn extract_jsonrpc_result(value: serde_json::Value) -> Result<serde_json::Value> {
+    if let Some(err) = value.get("error") {
+        let code = err
+            .get("code")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-32000);
+        let message = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("MCP server returned an error")
+            .to_string();
+        let data = err.get("data").cloned();
+        return Err(JsonRpcError {
+            code,
+            message,
+            data,
+        }
+        .into());
+    }
+    Ok(value
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+struct McpHttpRequest<'a> {
+    url: &'a Url,
+    server_headers: &'a HashMap<String, String>,
+    protocol_version: &'a str,
+    session_id: Option<&'a str>,
+    method: &'a str,
+    params: &'a serde_json::Value,
+    req_id: Option<u64>,
+    request_timeout: Duration,
+}
+
+async fn send_mcp_http_post(
+    client: &reqwest::Client,
+    spec: McpHttpRequest<'_>,
+) -> Result<(Option<serde_json::Value>, Option<String>)> {
+    let McpHttpRequest {
+        url,
+        server_headers,
+        protocol_version,
+        session_id,
+        method,
+        params,
+        req_id,
+        request_timeout,
+    } = spec;
+    let mut body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": method,
+    });
+    if let Some(id) = req_id {
+        body["id"] = serde_json::json!(id);
+    }
+    if !params.is_null() {
+        body["params"] = params.clone();
+    }
+
+    let mut req = client
+        .post(url.clone())
+        .timeout(request_timeout)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", protocol_version)
+        .header("Mcp-Method", method);
+
+    // MCP 2026-07-28 Header Mirroring: mirror `params.name` into `Mcp-Name`
+    // whenever present (e.g. `tools/call`, `prompts/get`) so gateways can route
+    // without body parsing and servers validate strictly (-32020 HeaderMismatch).
+    if let Some(target_name) = params
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        req = req.header("Mcp-Name", target_name);
+    }
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    for (k, v) in server_headers {
+        let key = k.trim();
+        if key.is_empty()
+            || key.eq_ignore_ascii_case("content-type")
+            || key.eq_ignore_ascii_case("accept")
+            || key.eq_ignore_ascii_case("mcp-protocol-version")
+            || key.eq_ignore_ascii_case("mcp-method")
+            || key.eq_ignore_ascii_case("mcp-name")
+        {
+            continue;
+        }
+        req = req.header(key, v.trim());
+    }
+
+    let resp = req.json(&body).send().await.with_context(|| {
+        format!(
+            "Failed to reach MCP Streamable HTTP endpoint '{}'",
+            url.as_str()
+        )
+    })?;
+
+    let status = resp.status();
+    let returned_session = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let www_auth = resp
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    let text = resp.text().await.unwrap_or_default();
+
+    if status == reqwest::StatusCode::ACCEPTED || (req_id.is_none() && status.is_success()) {
+        return Ok((None, returned_session));
+    }
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        let hint = www_auth.map(|h| format!(" ({h})")).unwrap_or_default();
+        bail!(
+            "MCP HTTP server returned {} — add an Authorization header in server settings{hint}.",
+            status
+        );
+    }
+
+    // Even on HTTP 400 (e.g. -32020 HeaderMismatch or -32022 UnsupportedProtocolVersion),
+    // parse a JSON-RPC error payload if present before falling back to raw HTTP error.
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+        if parsed.get("error").is_some() {
+            let err = extract_jsonrpc_result(parsed).unwrap_err();
+            if let Some(rpc_err) = err.downcast_ref::<JsonRpcError>() {
+                if rpc_err.code == MCP_ERR_HEADER_MISMATCH {
+                    bail!("MCP HTTP header mismatch (-32020): {}", rpc_err.message);
+                }
+            }
+            return Err(err);
+        }
+        if status.is_success() {
+            return Ok((Some(extract_jsonrpc_result(parsed)?), returned_session));
+        }
+    }
+
+    if !status.is_success() {
+        let preview: String = text.trim().chars().take(240).collect();
+        bail!("MCP HTTP server returned {status}: {preview}");
+    }
+
+    if content_type.contains("text/event-stream") {
+        let expected_id =
+            req_id.ok_or_else(|| anyhow!("Unexpected SSE stream for notification"))?;
+        let val = parse_mcp_sse_jsonrpc(&text, expected_id)?;
+        return Ok((Some(val), returned_session));
+    }
+
+    bail!("MCP HTTP server returned unsupported Content-Type '{content_type}'.")
+}
+
+async fn negotiate_mcp_http(
+    client: &reqwest::Client,
+    url: &Url,
+    server: &McpServerConfig,
+    request_timeout: Duration,
+) -> Result<HttpMcpNegotiation> {
+    let fingerprint = mcp_server_fingerprint(server);
+    let discover_params = attach_mcp_meta(serde_json::json!({}), MCP_PROTOCOL_VERSION_LATEST);
+    match send_mcp_http_post(
+        client,
+        McpHttpRequest {
+            url,
+            server_headers: &server.headers,
+            protocol_version: MCP_PROTOCOL_VERSION_LATEST,
+            session_id: None,
+            method: "server/discover",
+            params: &discover_params,
+            req_id: Some(1),
+            request_timeout,
+        },
+    )
+    .await
+    {
+        Ok((Some(discover), session_id)) => {
+            let advertised: Vec<String> = discover
+                .get("supportedVersions")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let negotiated = select_supported_protocol_version(&advertised)
+                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_LATEST.to_string());
+            let instructions = bounded_instructions(
+                discover
+                    .get("instructions")
+                    .and_then(serde_json::Value::as_str),
+            );
+            Ok(HttpMcpNegotiation {
+                fingerprint,
+                protocol_version: negotiated,
+                session_id,
+                instructions,
+                next_id: 2,
+            })
+        }
+        Ok((None, session_id)) => Ok(HttpMcpNegotiation {
+            fingerprint,
+            protocol_version: MCP_PROTOCOL_VERSION_LATEST.to_string(),
+            session_id,
+            instructions: None,
+            next_id: 2,
+        }),
+        Err(err) => {
+            // Fall back to legacy Streamable HTTP `initialize` (`<= 2025-11-25`)
+            // when the server returns -32022 or doesn't implement `server/discover`.
+            let legacy_version = err
+                .downcast_ref::<JsonRpcError>()
+                .and_then(|rpc_err| {
+                    let advertised = extract_supported_versions_from_error(rpc_err);
+                    select_supported_protocol_version(&advertised)
+                })
+                .filter(|v| !is_modern_mcp_version(v))
+                .unwrap_or_else(|| MCP_PROTOCOL_VERSION_LEGACY_DEFAULT.to_string());
+
+            let init_params = serde_json::json!({
+                "protocolVersion": legacy_version,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": MCP_CLIENT_NAME,
+                    "version": MCP_CLIENT_VERSION,
+                }
+            });
+            let (init_val, session_id) = send_mcp_http_post(
+                client,
+                McpHttpRequest {
+                    url,
+                    server_headers: &server.headers,
+                    protocol_version: &legacy_version,
+                    session_id: None,
+                    method: "initialize",
+                    params: &init_params,
+                    req_id: Some(1),
+                    request_timeout,
+                },
+            )
+            .await?;
+            let negotiated = init_val
+                .as_ref()
+                .and_then(|v| v.get("protocolVersion"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&legacy_version)
+                .to_string();
+            let instructions = bounded_instructions(
+                init_val
+                    .as_ref()
+                    .and_then(|v| v.get("instructions"))
+                    .and_then(serde_json::Value::as_str),
+            );
+            let _ = send_mcp_http_post(
+                client,
+                McpHttpRequest {
+                    url,
+                    server_headers: &server.headers,
+                    protocol_version: &negotiated,
+                    session_id: session_id.as_deref(),
+                    method: "notifications/initialized",
+                    params: &serde_json::json!({}),
+                    req_id: None,
+                    request_timeout,
+                },
+            )
+            .await;
+
+            Ok(HttpMcpNegotiation {
+                fingerprint,
+                protocol_version: negotiated,
+                session_id,
+                instructions,
+                next_id: 2,
+            })
+        }
+    }
+}
+
+async fn mcp_http_exchange(
+    server: &McpServerConfig,
+    method: &str,
+    params: serde_json::Value,
+    request_timeout: Duration,
+) -> Result<(serde_json::Value, String, Option<String>)> {
+    let url = validate_mcp_http_url(&server.url)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .context("build MCP HTTP client")?;
+    let server_key = if server.id.trim().is_empty() {
+        format!("ephemeral:{}", server.name)
+    } else {
+        server.id.clone()
+    };
+    let fingerprint = mcp_server_fingerprint(server);
+
+    for attempt in 0..2 {
+        let cached = {
+            let mut pool = mcp_http_pool().lock().await;
+            pool.remove(&server_key)
+        };
+        let mut state = match cached {
+            Some(s) if s.fingerprint == fingerprint => s,
+            _ => negotiate_mcp_http(&client, &url, server, request_timeout).await?,
+        };
+
+        let id = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        let req_params = attach_mcp_meta(params.clone(), &state.protocol_version);
+
+        match send_mcp_http_post(
+            &client,
+            McpHttpRequest {
+                url: &url,
+                server_headers: &server.headers,
+                protocol_version: &state.protocol_version,
+                session_id: state.session_id.as_deref(),
+                method,
+                params: &req_params,
+                req_id: Some(id),
+                request_timeout,
+            },
+        )
+        .await
+        {
+            Ok((Some(val), returned_sid)) => {
+                if let Some(sid) = returned_sid {
+                    state.session_id = Some(sid);
+                }
+                let version = state.protocol_version.clone();
+                let instructions = state.instructions.clone();
+                let mut pool = mcp_http_pool().lock().await;
+                pool.insert(server_key, state);
+                return Ok((val, version, instructions));
+            }
+            Ok((None, returned_sid)) => {
+                if let Some(sid) = returned_sid {
+                    state.session_id = Some(sid);
+                }
+                let version = state.protocol_version.clone();
+                let instructions = state.instructions.clone();
+                let mut pool = mcp_http_pool().lock().await;
+                pool.insert(server_key, state);
+                return Ok((serde_json::Value::Null, version, instructions));
+            }
+            Err(err) => {
+                if let Some(rpc_err) = err.downcast_ref::<JsonRpcError>() {
+                    let advertised = extract_supported_versions_from_error(rpc_err);
+                    if let Some(next_ver) = select_supported_protocol_version(&advertised) {
+                        if next_ver != state.protocol_version && attempt == 0 {
+                            state.protocol_version = next_ver;
+                            let mut pool = mcp_http_pool().lock().await;
+                            pool.insert(server_key.clone(), state);
+                            continue;
+                        }
+                    }
+                }
+                // If a legacy session expired on the server (HTTP 404/410), re-negotiate once.
+                if attempt == 0 && state.session_id.is_some() {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    bail!("MCP HTTP server '{}' failed after retry.", server.name)
+}
+
+async fn mcp_jsonrpc_exchange(
+    server: &McpServerConfig,
+    method: &str,
+    params: serde_json::Value,
+    request_timeout: Duration,
+) -> Result<(serde_json::Value, String, Option<String>)> {
+    match server.transport {
+        McpTransport::Stdio => mcp_stdio_exchange(server, method, params, request_timeout).await,
+        McpTransport::Http => mcp_http_exchange(server, method, params, request_timeout).await,
     }
 }
 
@@ -1431,11 +2519,12 @@ async fn write_jsonrpc_line(
 }
 
 async fn read_jsonrpc_response(
+    stdin: &mut tokio::process::ChildStdin,
     reader: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: u64,
 ) -> Result<serde_json::Value> {
     let mut line = String::new();
-    for _ in 0..128 {
+    for _ in 0..2048 {
         line.clear();
         let n = reader.read_line(&mut line).await?;
         if n == 0 {
@@ -1448,52 +2537,242 @@ async fn read_jsonrpc_response(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        if value.get("id").and_then(serde_json::Value::as_u64) == Some(expected_id) {
-            if let Some(err) = value.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("MCP server returned an error");
-                bail!("{msg}");
+        // Respond to server-initiated keepalive `ping` requests per MCP spec.
+        if value.get("method").and_then(serde_json::Value::as_str) == Some("ping") {
+            if let Some(ping_id) = value.get("id") {
+                let pong = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": ping_id,
+                    "result": {},
+                });
+                let _ = write_jsonrpc_line(stdin, &pong).await;
             }
-            return Ok(value
-                .get("result")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null));
+            continue;
+        }
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(expected_id) {
+            return extract_jsonrpc_result(value);
         }
     }
     bail!("MCP server did not return a matching JSON-RPC response.");
 }
 
-async fn probe_mcp_server_tools(server: &McpServerConfig) -> Result<Vec<McpDiscoveredTool>> {
-    let result = mcp_jsonrpc_exchange(server, "tools/list", serde_json::json!({})).await?;
-    let list = result
-        .get("tools")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow!("MCP server did not return a tools array."))?;
+async fn probe_mcp_server_tools(server: &McpServerConfig) -> Result<McpProbeResult> {
     let mut out = Vec::new();
-    for item in list.iter().take(64) {
-        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
-            continue;
+    let mut cursor: Option<String> = None;
+    let mut negotiated_version = MCP_PROTOCOL_VERSION_LATEST.to_string();
+    let mut server_instructions: Option<String> = None;
+    let mut cache_ttl_ms: Option<u64> = None;
+
+    for _page in 0..MCP_MAX_LIST_PAGES {
+        let params = match cursor.as_deref() {
+            Some(c) => serde_json::json!({ "cursor": c }),
+            None => serde_json::json!({}),
         };
-        let description = item
-            .get("description")
+        let (result, version, instructions) =
+            mcp_jsonrpc_exchange(server, "tools/list", params, MCP_STARTUP_TIMEOUT).await?;
+        negotiated_version = version;
+        if server_instructions.is_none() {
+            server_instructions = instructions;
+        }
+        if cache_ttl_ms.is_none() {
+            cache_ttl_ms = result.get("ttlMs").and_then(serde_json::Value::as_u64);
+        }
+
+        let list = result
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow!("MCP server did not return a tools array."))?;
+        for item in list {
+            if out.len() >= MCP_MAX_DISCOVERED_TOOLS {
+                break;
+            }
+            let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            let description = item
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let input_schema = item
+                .get("inputSchema")
+                .or_else(|| item.get("input_schema"))
+                .cloned()
+                .unwrap_or_else(default_object_schema);
+            let output_schema = item
+                .get("outputSchema")
+                .or_else(|| item.get("output_schema"))
+                .cloned();
+            let annotations = item
+                .get("annotations")
+                .and_then(|v| serde_json::from_value::<McpToolAnnotations>(v.clone()).ok());
+            out.push(McpDiscoveredTool {
+                name: name.to_string(),
+                title,
+                description,
+                input_schema,
+                output_schema,
+                annotations,
+                enabled: true,
+            });
+        }
+
+        if out.len() >= MCP_MAX_DISCOVERED_TOOLS {
+            break;
+        }
+        let next = result
+            .get("nextCursor")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let input_schema = item
-            .get("inputSchema")
-            .or_else(|| item.get("input_schema"))
-            .cloned()
-            .unwrap_or_else(default_object_schema);
-        out.push(McpDiscoveredTool {
-            name: name.to_string(),
-            description,
-            input_schema,
-            enabled: true,
-        });
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if next.is_none() || next == cursor {
+            break;
+        }
+        cursor = next;
     }
-    Ok(out)
+
+    Ok(McpProbeResult {
+        tools: out,
+        protocol_version: negotiated_version,
+        server_instructions,
+        cache_ttl_ms,
+    })
+}
+
+/// Format an MCP `2026-07-28` / legacy `CallToolResult` into concise text for
+/// the chat model across all spec content block types (`text`, `image`,
+/// `audio`, `resource_link`, embedded `resource`), `structuredContent`, and
+/// `2026-07-28` MRTR `resultType: "input_required"`.
+fn format_mcp_tool_result(result: &serde_json::Value) -> (bool, String) {
+    let is_error = result
+        .get("isError")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    if result.get("resultType").and_then(serde_json::Value::as_str) == Some("input_required") {
+        let reqs = result
+            .get("inputRequests")
+            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+            .unwrap_or_else(|| "{}".to_string());
+        return (
+            false,
+            format!("[MCP server requested additional user input (input_required)]\n{reqs}"),
+        );
+    }
+
+    let mut parts = Vec::new();
+    if let Some(items) = result.get("content").and_then(serde_json::Value::as_array) {
+        for item in items {
+            let block_type = item
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("text");
+            match block_type {
+                "text" => {
+                    if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                        parts.push(text.to_string());
+                    }
+                }
+                "image" => {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("image/png");
+                    let b64_len = item
+                        .get("data")
+                        .and_then(serde_json::Value::as_str)
+                        .map_or(0, str::len);
+                    parts.push(format!(
+                        "[image captured: {mime}, ~{} KiB]",
+                        (b64_len * 3 / 4) / 1024
+                    ));
+                }
+                "audio" => {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("audio/wav");
+                    let b64_len = item
+                        .get("data")
+                        .and_then(serde_json::Value::as_str)
+                        .map_or(0, str::len);
+                    parts.push(format!(
+                        "[audio captured: {mime}, ~{} KiB]",
+                        (b64_len * 3 / 4) / 1024
+                    ));
+                }
+                "resource_link" => {
+                    let uri = item
+                        .get("uri")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let label = item
+                        .get("title")
+                        .or_else(|| item.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(uri);
+                    let desc = item
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    if let Some(d) = desc {
+                        parts.push(format!("[resource link: {label} ({uri})] {d}"));
+                    } else {
+                        parts.push(format!("[resource link: {label} ({uri})]"));
+                    }
+                }
+                "resource" => {
+                    if let Some(res) = item.get("resource") {
+                        let uri = res
+                            .get("uri")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("embedded");
+                        if let Some(text) = res.get("text").and_then(serde_json::Value::as_str) {
+                            parts.push(format!("[resource: {uri}]\n{text}"));
+                        } else if let Some(blob) =
+                            res.get("blob").and_then(serde_json::Value::as_str)
+                        {
+                            let mime = res
+                                .get("mimeType")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("application/octet-stream");
+                            parts.push(format!(
+                                "[embedded resource: {uri} ({mime}, ~{} KiB)]",
+                                (blob.len() * 3 / 4) / 1024
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+                        parts.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        if let Ok(pretty) = serde_json::to_string_pretty(structured) {
+            if parts.is_empty() {
+                parts.push(pretty);
+            } else {
+                parts.push(format!("[structuredContent]\n{pretty}"));
+            }
+        }
+    }
+
+    let output = if !parts.is_empty() {
+        parts.join("\n")
+    } else {
+        serde_json::to_string_pretty(result).unwrap_or_default()
+    };
+    (!is_error, output)
 }
 
 async fn call_mcp_server_tool(
@@ -1510,27 +2789,11 @@ async fn call_mcp_server_tool(
             serde_json::json!({})
         }
     });
-    match mcp_jsonrpc_exchange(server, "tools/call", params).await {
-        Ok(result) => {
-            let is_error = result
-                .get("isError")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let mut text_parts = Vec::new();
-            if let Some(items) = result.get("content").and_then(serde_json::Value::as_array) {
-                for item in items {
-                    if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
-                        text_parts.push(text.to_string());
-                    }
-                }
-            }
-            let output = if !text_parts.is_empty() {
-                text_parts.join("\n")
-            } else {
-                serde_json::to_string_pretty(&result).unwrap_or_default()
-            };
+    match mcp_jsonrpc_exchange(server, "tools/call", params, MCP_CALL_TIMEOUT).await {
+        Ok((result, _, _)) => {
+            let (ok, output) = format_mcp_tool_result(&result);
             ToolExecutionResult {
-                ok: !is_error,
+                ok,
                 output: truncate_output(&output),
                 source,
             }
@@ -1599,6 +2862,33 @@ fn parse_external_mcp_file(source_app: &str, path: &Path) -> Vec<ExternalMcpCand
     };
     let mut out = Vec::new();
     for (name, cfg) in servers {
+        if let Some(url) = cfg
+            .get("url")
+            .or_else(|| cfg.get("serverUrl"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            let mut headers = HashMap::new();
+            if let Some(obj) = cfg.get("headers").and_then(serde_json::Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            out.push(ExternalMcpCandidate {
+                source_app: source_app.to_string(),
+                name: name.clone(),
+                transport: McpTransport::Http,
+                command: String::new(),
+                args: Vec::new(),
+                env_keys: Vec::new(),
+                env: HashMap::new(),
+                url: url.to_string(),
+                headers,
+            });
+            continue;
+        }
         let Some(command) = cfg.get("command").and_then(serde_json::Value::as_str) else {
             continue;
         };
@@ -1625,10 +2915,13 @@ fn parse_external_mcp_file(source_app: &str, path: &Path) -> Vec<ExternalMcpCand
         out.push(ExternalMcpCandidate {
             source_app: source_app.to_string(),
             name: name.clone(),
+            transport: McpTransport::Stdio,
             command: command.to_string(),
             args,
             env_keys,
             env,
+            url: String::new(),
+            headers: HashMap::new(),
         });
     }
     out
@@ -1882,19 +3175,41 @@ pub async fn save_mcp_server(
     mut server: McpServerConfig,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
-    if server.name.trim().is_empty() || server.command.trim().is_empty() {
-        return Err("Server name and command are required.".to_string());
+    if server.name.trim().is_empty() {
+        return Err("Server name is required.".to_string());
+    }
+    match server.transport {
+        McpTransport::Stdio => {
+            if server.command.trim().is_empty() {
+                return Err("Server command is required for stdio MCP servers.".to_string());
+            }
+        }
+        McpTransport::Http => {
+            validate_mcp_http_url(&server.url).map_err(|e| e.to_string())?;
+        }
     }
     if server.id.trim().is_empty() {
         server.id = Uuid::new_v4().to_string();
     }
+    let server_id = server.id.clone();
+    let new_fingerprint = mcp_server_fingerprint(&server);
     let mut state = load_tools_state(&ctrl.state_dir);
+    let config_changed = state
+        .mcp_servers
+        .iter()
+        .find(|s| s.id == server.id)
+        .map(|existing| mcp_server_fingerprint(existing) != new_fingerprint)
+        .unwrap_or(false);
+    let should_close = !server.enabled || config_changed;
     if let Some(existing) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
         *existing = server;
     } else {
         state.mcp_servers.push(server);
     }
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    if should_close {
+        close_mcp_session(&server_id).await;
+    }
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
 
@@ -1908,6 +3223,7 @@ pub async fn delete_mcp_server(
     let mut state = load_tools_state(&ctrl.state_dir);
     state.mcp_servers.retain(|s| s.id != server_id);
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    close_mcp_session(&server_id).await;
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
 
@@ -1932,13 +3248,14 @@ pub async fn test_mcp_server(
         .ok_or_else(|| "MCP server not found.".to_string())?;
     let target = state.mcp_servers[idx].clone();
     match probe_mcp_server_tools(&target).await {
-        Ok(tools) => {
+        Ok(probe) => {
             let prev_disabled: HashMap<String, bool> = target
                 .discovered_tools
                 .iter()
                 .map(|t| (t.name.clone(), t.enabled))
                 .collect();
-            let merged: Vec<McpDiscoveredTool> = tools
+            let merged: Vec<McpDiscoveredTool> = probe
+                .tools
                 .into_iter()
                 .map(|mut t| {
                     if let Some(&was_enabled) = prev_disabled.get(&t.name) {
@@ -1947,8 +3264,15 @@ pub async fn test_mcp_server(
                     t
                 })
                 .collect();
-            state.mcp_servers[idx].last_status =
-                Some(format!("Connected · {} tools", merged.len()));
+            let enabled_count = merged.iter().filter(|t| t.enabled).count();
+            state.mcp_servers[idx].last_status = Some(format!(
+                "Connected · {enabled_count}/{} tools · MCP {}",
+                merged.len(),
+                probe.protocol_version
+            ));
+            state.mcp_servers[idx].protocol_version = Some(probe.protocol_version);
+            state.mcp_servers[idx].server_instructions = probe.server_instructions;
+            state.mcp_servers[idx].tools_cache_ttl_ms = probe.cache_ttl_ms;
             state.mcp_servers[idx].discovered_tools = merged;
             save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
             snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
@@ -2134,5 +3458,336 @@ mod tests {
         );
         assert!(state.always_allowed_tools.is_empty());
         assert!(!state.always_allow_all_tools);
+    }
+
+    #[test]
+    fn mcp_server_fingerprint_is_env_order_independent_and_detects_arg_changes() {
+        let mut env_a = HashMap::new();
+        env_a.insert("B".to_string(), "2".to_string());
+        env_a.insert("A".to_string(), "1".to_string());
+        let mut env_b = HashMap::new();
+        env_b.insert("A".to_string(), "1".to_string());
+        env_b.insert("B".to_string(), "2".to_string());
+
+        let base = McpServerConfig {
+            id: "preset-chrome-devtools".to_string(),
+            name: "Chrome DevTools".to_string(),
+            transport: McpTransport::Stdio,
+            command: "npx".to_string(),
+            args: vec![
+                "-y".into(),
+                "chrome-devtools-mcp@latest".into(),
+                "--isolated".into(),
+            ],
+            env: env_a,
+            url: String::new(),
+            headers: HashMap::new(),
+            enabled: true,
+            discovered_tools: Vec::new(),
+            last_status: None,
+            protocol_version: None,
+            server_instructions: None,
+            tools_cache_ttl_ms: None,
+        };
+        let reordered_env = McpServerConfig {
+            env: env_b,
+            ..base.clone()
+        };
+        let modified_args = McpServerConfig {
+            args: vec!["-y".into(), "chrome-devtools-mcp@latest".into()],
+            ..base.clone()
+        };
+
+        assert_eq!(
+            mcp_server_fingerprint(&base),
+            mcp_server_fingerprint(&reordered_env)
+        );
+        assert_ne!(
+            mcp_server_fingerprint(&base),
+            mcp_server_fingerprint(&modified_args)
+        );
+    }
+
+    #[test]
+    fn mcp_2026_meta_envelope_and_version_negotiation_follow_spec() {
+        let modern = attach_mcp_meta(
+            serde_json::json!({ "name": "navigate_page" }),
+            MCP_PROTOCOL_VERSION_LATEST,
+        );
+        assert_eq!(modern["name"], "navigate_page");
+        assert_eq!(
+            modern["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            modern["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+            MCP_CLIENT_NAME
+        );
+        assert!(modern["_meta"]["io.modelcontextprotocol/clientCapabilities"].is_object());
+
+        // Legacy protocol versions must not inject 2026-07-28 `_meta` fields.
+        let legacy = attach_mcp_meta(serde_json::json!({ "name": "search" }), "2025-11-25");
+        assert!(legacy.get("_meta").is_none());
+
+        // -32022 UnsupportedProtocolVersion extracts highest mutually supported version.
+        let err = JsonRpcError {
+            code: MCP_ERR_UNSUPPORTED_PROTOCOL_VERSION,
+            message: "Unsupported protocol version".to_string(),
+            data: Some(serde_json::json!({
+                "supported": ["2024-11-05", "2025-11-25"],
+                "requested": "2026-07-28",
+            })),
+        };
+        let advertised = extract_supported_versions_from_error(&err);
+        assert_eq!(
+            select_supported_protocol_version(&advertised).as_deref(),
+            Some("2025-11-25")
+        );
+    }
+
+    #[test]
+    fn mcp_2026_call_tool_result_formats_all_content_types_and_mrtr() {
+        let res = serde_json::json!({
+            "resultType": "complete",
+            "isError": false,
+            "content": [
+                { "type": "text", "text": "Loaded page title: Example" },
+                { "type": "image", "mimeType": "image/png", "data": "AAAA" },
+                { "type": "audio", "mimeType": "audio/wav", "data": "BBBB" },
+                { "type": "resource_link", "uri": "https://example.com/spec", "title": "Spec", "description": "API docs" },
+                { "type": "resource", "resource": { "uri": "memo://notes", "text": "Inline text" } }
+            ],
+            "structuredContent": { "status": 200, "ok": true }
+        });
+        let (ok, output) = format_mcp_tool_result(&res);
+        assert!(ok);
+        assert!(output.contains("Loaded page title: Example"));
+        assert!(output.contains("[image captured: image/png"));
+        assert!(output.contains("[audio captured: audio/wav"));
+        assert!(output.contains("[resource link: Spec (https://example.com/spec)] API docs"));
+        assert!(output.contains("[resource: memo://notes]\nInline text"));
+        assert!(output.contains("[structuredContent]"));
+        assert!(output.contains("\"status\": 200"));
+
+        let mrtr = serde_json::json!({
+            "resultType": "input_required",
+            "inputRequests": { "confirm": { "type": "boolean" } }
+        });
+        let (mrtr_ok, mrtr_out) = format_mcp_tool_result(&mrtr);
+        assert!(!mrtr_ok);
+        assert!(mrtr_out.contains("input_required"));
+        assert!(mrtr_out.contains("confirm"));
+    }
+
+    #[test]
+    fn mcp_sse_parser_extracts_matching_jsonrpc_response() {
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[]}}\n\n";
+        let val = parse_mcp_sse_jsonrpc(sse, 7).expect("sse jsonrpc result");
+        assert!(val["tools"].is_array());
+    }
+
+    #[test]
+    fn legacy_mcp_server_json_deserializes_with_2026_defaults() {
+        let legacy_json = r#"{
+            "id": "srv-1",
+            "name": "Legacy",
+            "command": "npx",
+            "args": ["-y", "demo"],
+            "env": {},
+            "enabled": true,
+            "discovered_tools": [{"name": "ping", "description": "d", "input_schema": {}, "enabled": true}],
+            "last_status": null
+        }"#;
+        let srv: McpServerConfig = serde_json::from_str(legacy_json).expect("legacy deserializes");
+        assert_eq!(srv.transport, McpTransport::Stdio);
+        assert!(srv.url.is_empty());
+        assert!(srv.headers.is_empty());
+        assert!(srv.protocol_version.is_none());
+        assert!(srv.discovered_tools[0].annotations.is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_2026_streamable_http_verifies_header_mirroring_pagination_and_sse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock mcp http listener");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let lower_head = head.to_ascii_lowercase();
+                assert!(
+                    lower_head.contains("mcp-protocol-version: 2026-07-28"),
+                    "missing MCP-Protocol-Version header: {head}"
+                );
+                assert!(
+                    lower_head.contains("accept: application/json, text/event-stream"),
+                    "missing Accept header: {head}"
+                );
+                let req: serde_json::Value =
+                    serde_json::from_str(body.trim()).expect("valid jsonrpc body");
+                let id = req["id"].as_u64().unwrap_or(1);
+                let method = req["method"].as_str().unwrap_or_default();
+                assert!(
+                    lower_head.contains(&format!("mcp-method: {}", method.to_ascii_lowercase())),
+                    "missing Mcp-Method header for {method}: {head}"
+                );
+                assert_eq!(
+                    req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                    "2026-07-28"
+                );
+
+                let (content_type, resp_body) = match method {
+                    "server/discover" => (
+                        "application/json",
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": { "tools": {} },
+                                "instructions": "Use echo for diagnostics.",
+                                "ttlMs": 60000
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "tools/list" => {
+                        let cursor = req["params"].get("cursor").and_then(|v| v.as_str());
+                        if cursor.is_none() {
+                            (
+                                "application/json",
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "echo",
+                                            "title": "Echo Tool",
+                                            "description": "Echoes input",
+                                            "inputSchema": { "type": "object", "properties": {} },
+                                            "annotations": { "readOnlyHint": true }
+                                        }],
+                                        "nextCursor": "page-2",
+                                        "ttlMs": 120000
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "application/json",
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "ping_tool",
+                                            "description": "Second page tool",
+                                            "inputSchema": { "type": "object", "properties": {} }
+                                        }]
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    "tools/call" => {
+                        assert!(
+                            lower_head.contains("mcp-name: echo"),
+                            "missing Mcp-Name header on tools/call: {head}"
+                        );
+                        let payload = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "isError": false,
+                                "content": [{ "type": "text", "text": "hello-2026" }],
+                                "structuredContent": { "echoed": true }
+                            }
+                        });
+                        (
+                            "text/event-stream",
+                            format!("event: message\ndata: {payload}\n\n"),
+                        )
+                    }
+                    _ => (
+                        "application/json",
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })
+                        .to_string(),
+                    ),
+                };
+
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let server = McpServerConfig {
+            id: "test-http-2026".to_string(),
+            name: "Mock 2026 HTTP".to_string(),
+            transport: McpTransport::Http,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: format!("http://{addr}/mcp"),
+            headers: HashMap::new(),
+            enabled: true,
+            discovered_tools: Vec::new(),
+            last_status: None,
+            protocol_version: None,
+            server_instructions: None,
+            tools_cache_ttl_ms: None,
+        };
+
+        let probe = probe_mcp_server_tools(&server)
+            .await
+            .expect("probe 2026 http mcp");
+        assert_eq!(probe.protocol_version, "2026-07-28");
+        assert_eq!(
+            probe.server_instructions.as_deref(),
+            Some("Use echo for diagnostics.")
+        );
+        assert_eq!(probe.cache_ttl_ms, Some(120000));
+        assert_eq!(probe.tools.len(), 2);
+        assert_eq!(probe.tools[0].name, "echo");
+        assert_eq!(probe.tools[0].title.as_deref(), Some("Echo Tool"));
+        assert_eq!(
+            probe.tools[0]
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+        assert_eq!(probe.tools[1].name, "ping_tool");
+
+        let call_res = call_mcp_server_tool(&server, "echo", &serde_json::json!({})).await;
+        assert!(call_res.ok, "call failed: {}", call_res.output);
+        assert!(call_res.output.contains("hello-2026"));
+        assert!(call_res.output.contains("\"echoed\": true"));
+
+        close_mcp_session(&server.id).await;
+        let _ = server_task.await;
     }
 }

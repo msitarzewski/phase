@@ -489,6 +489,10 @@ struct ModelEntry {
     active: Option<ActiveSlicePlan>,
     loading: Option<[u8; 32]>,
     last_used: Instant,
+    /// True once this model has actually been loaded or generated against since
+    /// startup; unused models can repack onto newly-online Spread LAN helpers
+    /// immediately instead of sitting on a boot-time local plan for 10 minutes.
+    used: bool,
     advertised: Option<bool>,
     /// A failed load no helper could be blamed for holds the model back.
     retry_after: Option<Instant>,
@@ -522,6 +526,7 @@ impl Drop for GenerationGuard {
         }
         if let Some(entry) = state.models.get_mut(&self.model_cid) {
             entry.last_used = Instant::now();
+            entry.used = true;
         }
     }
 }
@@ -908,6 +913,7 @@ impl QuorumHandle {
         *state.in_flight.entry(model_cid.to_string()).or_insert(0) += 1;
         if let Some(entry) = state.models.get_mut(model_cid) {
             entry.last_used = Instant::now();
+            entry.used = true;
         }
         drop(state);
         GenerationGuard {
@@ -926,6 +932,7 @@ impl QuorumHandle {
     pub fn report_used(&self, model_cid: &str) {
         if let Some(entry) = self.lock().models.get_mut(model_cid) {
             entry.last_used = Instant::now();
+            entry.used = true;
         }
     }
 
@@ -934,6 +941,7 @@ impl QuorumHandle {
         if let Some(entry) = self.lock().models.get_mut(model_cid) {
             entry.loading = Some(fingerprint);
             entry.last_used = Instant::now();
+            entry.used = true;
         }
         self.publish();
     }
@@ -1200,6 +1208,9 @@ fn reevaluate(
                 // Never idle while a generation is still streaming.
                 let idle = !in_flight.contains_key(cid)
                     && now.duration_since(entry.last_used) >= IDLE_REPACK_AFTER;
+                let unused_spread_repack = !in_flight.contains_key(cid)
+                    && !entry.used
+                    && spread_mode == ClusterSpreadMode::Spread;
                 let candidate = ready_plan(cid, plan);
                 let fewer = candidate
                     .as_ref()
@@ -1208,7 +1219,12 @@ fn reevaluate(
                     && candidate
                         .as_ref()
                         .is_some_and(|next| next.helpers.len() > active.helpers.len());
-                if !helpers_ok || reshaped || force || (idle && (fewer || spread_gained_helpers)) {
+                if !helpers_ok
+                    || reshaped
+                    || force
+                    || (idle && (fewer || spread_gained_helpers))
+                    || (unused_spread_repack && spread_gained_helpers)
+                {
                     candidate
                 } else {
                     Some(active.clone())
@@ -1536,6 +1552,7 @@ impl QuorumEngine {
                         active: None,
                         loading: None,
                         last_used: polled_at,
+                        used: false,
                         advertised: None,
                         retry_after: None,
                     },

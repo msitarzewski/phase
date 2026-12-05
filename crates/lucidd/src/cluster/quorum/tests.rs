@@ -1045,3 +1045,22 @@ async fn spread_mode_skips_wan_helpers_when_model_fits_locally_but_uses_them_whe
         "single transient wake spike must not classify a home LAN helper as WAN"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn spread_mode_repacks_unused_model_immediately_when_lan_helper_warms_up() {
+    // Coordinator starts in Spread mode before helper finishes warming up (2 polls).
+    let cluster = cluster(CID, 10, &[8]);
+    cluster.handle.set_spread_mode(ClusterSpreadMode::Spread);
+    cluster.poll().await;
+    // After 1st poll: helper is warming (not counted), so model starts Local-only.
+    assert!(!ready_plan_of(&cluster).uses_helpers());
+
+    // After 2nd poll: helper becomes counted on LAN. Because the model has not
+    // been used yet since boot, Spread repacks onto Local + Helper immediately
+    // without waiting 10 minutes for IDLE_REPACK_AFTER.
+    cluster.poll().await;
+    assert!(
+        ready_plan_of(&cluster).uses_helpers(),
+        "unused model in Spread mode must repack onto newly-online LAN helper immediately"
+    );
+}

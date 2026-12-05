@@ -5,6 +5,7 @@
     type BuiltinToolsConfig,
     type ExternalMcpCandidate,
     type McpServerConfig,
+    type McpTransport,
     type SkillDefinition,
     type ToolApprovalsPatch,
     type ToolsHubSnapshot,
@@ -69,15 +70,130 @@
   let editingServer = $state<{
     id: string;
     name: string;
+    transport: McpTransport;
     command: string;
     argsText: string;
     envLines: string;
+    url: string;
+    headersLines: string;
     enabled: boolean;
   } | null>(null);
   let discoveredExternal = $state<ExternalMcpCandidate[] | null>(null);
   let testingServerId = $state<string | null>(null);
 
+  type ChromeDevToolsLevel = "slim" | "basic" | "all" | "custom";
+  type ChromeBrowserMode = "visible" | "attach" | "headless";
+
+  const CHROME_DEVTOOLS_PRESET_ID = "preset-chrome-devtools";
+  const CHROME_BASIC_TOOLS = new Set([
+    "list_pages",
+    "new_page",
+    "select_page",
+    "close_page",
+    "navigate_page",
+    "wait_for",
+    "take_snapshot",
+    "evaluate_script",
+    "take_screenshot",
+    "click",
+    "fill",
+    "press_key",
+  ]);
+
+  let chromeCustomOpen = $state(false);
+  let chromeToolFilter = $state("");
+
   const alwaysAllowedList = $derived(snapshot.state.always_allowed_tools ?? []);
+  const chromeDevToolsServer = $derived(
+    snapshot.state.mcp_servers.find(
+      (s) =>
+        s.id === CHROME_DEVTOOLS_PRESET_ID ||
+        s.args.some((a) => a.includes("chrome-devtools-mcp")),
+    ) ?? null,
+  );
+  const chromeDevToolsEnabled = $derived(
+    Boolean(!snapshot.mcp_locked_by_tor && chromeDevToolsServer?.enabled),
+  );
+  const chromeDevToolsToolCount = $derived(
+    chromeDevToolsServer
+      ? chromeDevToolsServer.discovered_tools.filter((t) => t.enabled).length
+      : 0,
+  );
+  const chromeDevToolsTotalCount = $derived(
+    chromeDevToolsServer ? chromeDevToolsServer.discovered_tools.length : 0,
+  );
+  const chromeBrowserMode = $derived.by<ChromeBrowserMode>(() => {
+    const args = chromeDevToolsServer?.args ?? [];
+    if (args.includes("--auto-connect")) return "attach";
+    if (args.includes("--headless")) return "headless";
+    return "visible";
+  });
+  const chromeLevel = $derived.by<ChromeDevToolsLevel>(() => {
+    if (chromeCustomOpen) return "custom";
+    const srv = chromeDevToolsServer;
+    if (!srv) return "basic";
+    if (srv.args.includes("--slim")) return "slim";
+    const tools = srv.discovered_tools;
+    if (tools.length === 0) return "basic";
+    const enabled = tools.filter((t) => t.enabled);
+    if (enabled.length === tools.length) return "all";
+    const basicMatches =
+      enabled.length > 0 &&
+      tools.every((t) => t.enabled === CHROME_BASIC_TOOLS.has(t.name));
+    if (basicMatches) return "basic";
+    return "custom";
+  });
+  const chromeFilteredTools = $derived.by(() => {
+    const tools = chromeDevToolsServer?.discovered_tools ?? [];
+    const q = chromeToolFilter.trim().toLowerCase();
+    if (!q) return tools;
+    return tools.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        (t.description ?? "").toLowerCase().includes(q),
+    );
+  });
+
+  function buildChromeDevToolsArgs(
+    level: ChromeDevToolsLevel,
+    mode: ChromeBrowserMode,
+  ): string[] {
+    const args = [
+      "-y",
+      "chrome-devtools-mcp@latest",
+      "--no-usage-statistics",
+      "--no-performance-crux",
+    ];
+    if (mode === "attach") {
+      args.push("--auto-connect");
+    } else if (mode === "headless") {
+      args.push("--isolated", "--headless");
+    } else {
+      args.push("--isolated");
+    }
+    if (level === "slim") {
+      args.push("--slim");
+    }
+    return args;
+  }
+
+  function applyToolSetFilter(
+    server: McpServerConfig,
+    mode: "basic" | "all" | "none",
+  ): McpServerConfig {
+    return {
+      ...server,
+      discovered_tools: server.discovered_tools.map((t) => ({
+        ...t,
+        enabled:
+          mode === "all"
+            ? true
+            : mode === "none"
+              ? false
+              : CHROME_BASIC_TOOLS.has(t.name),
+      })),
+    };
+  }
 
   function toolDisplayName(wireName: string): string {
     const match = snapshot.active_tool_definitions.find((t) => t.name === wireName);
@@ -123,6 +239,184 @@
         ...snapshot.state.builtins,
         ...patch,
       });
+      onUpdate(next);
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleChromeDevTools(enable: boolean) {
+    clearFeedback();
+    if (snapshot.mcp_locked_by_tor) {
+      statusError = "Chrome DevTools MCP is disabled in Tor / TailsOS mode.";
+      return;
+    }
+    const existing = chromeDevToolsServer;
+    const isFresh = !existing || existing.discovered_tools.length === 0;
+    const serverId = existing?.id ?? CHROME_DEVTOOLS_PRESET_ID;
+    const serverConfig: McpServerConfig = existing
+      ? { ...existing, enabled: enable }
+      : {
+          id: serverId,
+          name: "Chrome DevTools",
+          transport: "stdio",
+          command: "npx",
+          args: buildChromeDevToolsArgs("basic", "visible"),
+          env: {},
+          url: "",
+          headers: {},
+          enabled: enable,
+          discovered_tools: [],
+          last_status: null,
+        };
+
+    busy = true;
+    if (enable) {
+      testingServerId = serverId;
+      statusNotice = !isFresh
+        ? "Enabling Chrome DevTools MCP…"
+        : "Connecting to Chrome DevTools MCP (first run downloads chrome-devtools-mcp via npx)…";
+    }
+    try {
+      let next = await toolsHubApi.saveMcpServer(serverConfig);
+      onUpdate(next);
+      if (enable && isFresh) {
+        try {
+          next = await toolsHubApi.testMcpServer(serverId);
+          // Default fresh Chrome DevTools setup to Basic (12 browsing tools)
+          // so prompt overhead stays lean while full All / Custom stay 1 click away.
+          const probed = next.state.mcp_servers.find((s) => s.id === serverId);
+          if (probed && !probed.args.includes("--slim") && probed.discovered_tools.length > 0) {
+            next = await toolsHubApi.saveMcpServer(applyToolSetFilter(probed, "basic"));
+          }
+          onUpdate(next);
+          statusNotice =
+            "Chrome DevTools connected (Basic browsing tools · Visible Chrome).";
+        } catch (err) {
+          // Roll back enabled state so checkbox stays honest if npx / Chrome failed.
+          const rolledBack = await toolsHubApi.saveMcpServer({
+            ...serverConfig,
+            enabled: false,
+            last_status: `Error: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          onUpdate(rolledBack);
+          statusNotice = null;
+          statusError = err instanceof Error ? err.message : String(err);
+        }
+      } else if (!enable) {
+        chromeCustomOpen = false;
+        statusNotice = "Chrome DevTools disabled and browser session closed.";
+      } else {
+        statusNotice = "Chrome DevTools enabled.";
+      }
+    } catch (err) {
+      statusNotice = null;
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      testingServerId = null;
+      busy = false;
+    }
+  }
+
+  async function setChromeLevel(nextLevel: ChromeDevToolsLevel) {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy) return;
+    clearFeedback();
+
+    const currentlySlim = srv.args.includes("--slim");
+    const wantsSlim = nextLevel === "slim";
+
+    if (nextLevel === "custom") {
+      chromeCustomOpen = true;
+      if (!currentlySlim && srv.discovered_tools.length > 3) {
+        return;
+      }
+    } else {
+      chromeCustomOpen = false;
+    }
+
+    busy = true;
+    const needsReprobe = currentlySlim !== wantsSlim || srv.discovered_tools.length === 0;
+    if (needsReprobe) {
+      testingServerId = srv.id;
+      statusNotice = wantsSlim
+        ? "Switching Chrome DevTools to Slim (3 tools)…"
+        : "Loading full Chrome DevTools toolset…";
+    }
+    try {
+      const updatedArgs = buildChromeDevToolsArgs(nextLevel, chromeBrowserMode);
+      let next = await toolsHubApi.saveMcpServer({
+        ...srv,
+        args: updatedArgs,
+      });
+      onUpdate(next);
+
+      if (needsReprobe) {
+        next = await toolsHubApi.testMcpServer(srv.id);
+        onUpdate(next);
+      }
+
+      const latest = next.state.mcp_servers.find((s) => s.id === srv.id);
+      if (latest && !wantsSlim) {
+        if (nextLevel === "basic") {
+          next = await toolsHubApi.saveMcpServer(applyToolSetFilter(latest, "basic"));
+          onUpdate(next);
+        } else if (nextLevel === "all") {
+          next = await toolsHubApi.saveMcpServer(applyToolSetFilter(latest, "all"));
+          onUpdate(next);
+        }
+      }
+      statusNotice =
+        nextLevel === "slim"
+          ? "Chrome DevTools set to Slim (navigate, evaluate, screenshot)."
+          : nextLevel === "basic"
+            ? "Chrome DevTools set to Basic (12 browsing & snapshot tools)."
+            : nextLevel === "all"
+              ? `Chrome DevTools set to All (${latest?.discovered_tools.length ?? 0} tools).`
+              : "Custom mode active — toggle any Chrome DevTools tool below.";
+    } catch (err) {
+      statusNotice = null;
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      testingServerId = null;
+      busy = false;
+    }
+  }
+
+  async function setChromeBrowserMode(nextMode: ChromeBrowserMode) {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy || chromeBrowserMode === nextMode) return;
+    clearFeedback();
+    busy = true;
+    try {
+      const updatedArgs = buildChromeDevToolsArgs(chromeLevel, nextMode);
+      const next = await toolsHubApi.saveMcpServer({
+        ...srv,
+        args: updatedArgs,
+      });
+      onUpdate(next);
+      statusNotice =
+        nextMode === "attach"
+          ? "Browser mode set to Attach (connects to your running Chrome 144+ tabs)."
+          : nextMode === "headless"
+            ? "Browser mode set to Headless (runs silently in the background)."
+            : "Browser mode set to Visible (opens an isolated Chrome window you can log into).";
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function setChromeCustomPreset(mode: "basic" | "all" | "none") {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy) return;
+    clearFeedback();
+    busy = true;
+    try {
+      const next = await toolsHubApi.saveMcpServer(applyToolSetFilter(srv, mode));
       onUpdate(next);
     } catch (err) {
       statusError = err instanceof Error ? err.message : String(err);
@@ -231,9 +525,12 @@
     editingServer = {
       id: "",
       name: "",
+      transport: "stdio",
       command: "npx",
       argsText: "",
       envLines: "",
+      url: "",
+      headersLines: "",
       enabled: true,
     };
   }
@@ -243,10 +540,15 @@
     editingServer = {
       id: server.id,
       name: server.name,
+      transport: server.transport ?? "stdio",
       command: server.command,
       argsText: server.args.join(" "),
       envLines: Object.entries(server.env)
         .map(([k, v]) => `${k}=${v}`)
+        .join("\n"),
+      url: server.url ?? "",
+      headersLines: Object.entries(server.headers ?? {})
+        .map(([k, v]) => `${k}: ${v}`)
         .join("\n"),
       enabled: server.enabled,
     };
@@ -288,21 +590,43 @@
     return env;
   }
 
+  function parseHeaderLines(raw: string): Record<string, string> {
+    const headers: Record<string, string> = {};
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const colon = trimmed.indexOf(":");
+      const eq = trimmed.indexOf("=");
+      const sep = colon > 0 ? colon : eq;
+      if (sep > 0) {
+        headers[trimmed.slice(0, sep).trim()] = trimmed.slice(sep + 1).trim();
+      }
+    }
+    return headers;
+  }
+
   async function submitMcpServer() {
     if (!editingServer) return;
     clearFeedback();
     busy = true;
     try {
       const existing = snapshot.state.mcp_servers.find((s) => s.id === editingServer?.id);
+      const isHttp = editingServer.transport === "http";
       const next = await toolsHubApi.saveMcpServer({
         id: editingServer.id,
         name: editingServer.name.trim(),
-        command: editingServer.command.trim(),
-        args: splitArgs(editingServer.argsText),
-        env: parseEnvLines(editingServer.envLines),
+        transport: editingServer.transport,
+        command: isHttp ? "" : editingServer.command.trim(),
+        args: isHttp ? [] : splitArgs(editingServer.argsText),
+        env: isHttp ? {} : parseEnvLines(editingServer.envLines),
+        url: isHttp ? editingServer.url.trim() : "",
+        headers: isHttp ? parseHeaderLines(editingServer.headersLines) : {},
         enabled: editingServer.enabled,
         discovered_tools: existing?.discovered_tools ?? [],
         last_status: existing?.last_status ?? null,
+        protocol_version: existing?.protocol_version ?? null,
+        server_instructions: existing?.server_instructions ?? null,
+        tools_cache_ttl_ms: existing?.tools_cache_ttl_ms ?? null,
       });
       onUpdate(next);
       editingServer = null;
@@ -399,9 +723,12 @@
       const next = await toolsHubApi.saveMcpServer({
         id: "",
         name: candidate.name,
+        transport: candidate.transport ?? "stdio",
         command: candidate.command,
         args: candidate.args,
         env: candidate.env,
+        url: candidate.url ?? "",
+        headers: candidate.headers ?? {},
         enabled: true,
         discovered_tools: [],
         last_status: `Imported from ${candidate.source_app}`,
@@ -637,6 +964,200 @@
             <div class="tool-row">
               <div class="tool-info">
                 <div class="tool-title">
+                  <strong>Chrome DevTools</strong>
+                  {#if snapshot.mcp_locked_by_tor}
+                    <span class="mini-pill tor">Locked by Tor</span>
+                  {:else if testingServerId === (chromeDevToolsServer?.id ?? CHROME_DEVTOOLS_PRESET_ID)}
+                    <span class="mini-pill">Connecting…</span>
+                  {:else if chromeDevToolsEnabled && chromeDevToolsTotalCount > 0}
+                    <span class="mini-pill">
+                      {chromeDevToolsToolCount}/{chromeDevToolsTotalCount} tools · {chromeBrowserMode === "attach"
+                        ? "Attach"
+                        : chromeBrowserMode === "headless"
+                          ? "Headless"
+                          : "Visible"}
+                    </span>
+                    {#if chromeDevToolsServer?.protocol_version}
+                      <span class="mini-pill">MCP {chromeDevToolsServer.protocol_version}</span>
+                    {/if}
+                  {:else}
+                    <span class="mini-pill">Browser · MCP</span>
+                  {/if}
+                </div>
+                <span class="tool-desc">
+                  {#if snapshot.mcp_locked_by_tor}
+                    Disabled in Tor / TailsOS mode because external Chrome processes cannot be enforced through SOCKS5h.
+                  {:else}
+                    Gives LUCID a real Chrome browser for live JS-rendered and logged-in web pages via Chrome DevTools MCP. Zero telemetry; requires Node.js (npx) and Chrome.
+                  {/if}
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={chromeDevToolsEnabled}
+                disabled={busy ||
+                  testingServerId === (chromeDevToolsServer?.id ?? CHROME_DEVTOOLS_PRESET_ID) ||
+                  snapshot.mcp_locked_by_tor}
+                onchange={(e) => void toggleChromeDevTools(e.currentTarget.checked)}
+              />
+            </div>
+
+            {#if chromeDevToolsEnabled && chromeDevToolsServer}
+              <div class="chrome-drawer">
+                <div class="chrome-controls-row">
+                  <div class="chrome-control-group">
+                    <span class="chrome-control-label">Tools Level</span>
+                    <div class="seg-group" role="group" aria-label="Chrome DevTools tool level">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeLevel === "slim"}
+                        disabled={busy || testingServerId === chromeDevToolsServer.id}
+                        onclick={() => void setChromeLevel("slim")}
+                      >
+                        Slim (3)
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeLevel === "basic"}
+                        disabled={busy || testingServerId === chromeDevToolsServer.id}
+                        onclick={() => void setChromeLevel("basic")}
+                      >
+                        Basic (12)
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeLevel === "all"}
+                        disabled={busy || testingServerId === chromeDevToolsServer.id}
+                        onclick={() => void setChromeLevel("all")}
+                      >
+                        All ({chromeDevToolsTotalCount > 3 ? chromeDevToolsTotalCount : 33})
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeLevel === "custom"}
+                        disabled={busy || testingServerId === chromeDevToolsServer.id}
+                        onclick={() => void setChromeLevel("custom")}
+                      >
+                        Custom
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="chrome-control-group">
+                    <span class="chrome-control-label">Browser Mode</span>
+                    <div class="seg-group" role="group" aria-label="Chrome browser visibility mode">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeBrowserMode === "visible"}
+                        disabled={busy}
+                        onclick={() => void setChromeBrowserMode("visible")}
+                      >
+                        Visible
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeBrowserMode === "attach"}
+                        disabled={busy}
+                        onclick={() => void setChromeBrowserMode("attach")}
+                      >
+                        Attach
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        class:active={chromeBrowserMode === "headless"}
+                        disabled={busy}
+                        onclick={() => void setChromeBrowserMode("headless")}
+                      >
+                        Headless
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="chrome-mode-hint">
+                  {#if chromeBrowserMode === "attach"}
+                    Connects directly to your running Chrome browser so LUCID can see your already logged-in tabs. Enable remote debugging at <code>chrome://inspect/#remote-debugging</code> (Chrome 144+).
+                  {:else if chromeBrowserMode === "headless"}
+                    Runs an isolated Chrome profile silently in the background with no window popup (not logged into your sites).
+                  {:else}
+                    Opens a visible isolated Chrome window so you can watch LUCID browse or sign into sites during the session. Wiped on disable or exit.
+                  {/if}
+                </div>
+
+                {#if chromeLevel === "custom" && chromeDevToolsServer.discovered_tools.length > 0}
+                  <div class="chrome-custom-picker">
+                    <div class="chrome-custom-head">
+                      <input
+                        type="search"
+                        class="chrome-tool-search"
+                        placeholder="Filter Chrome DevTools tools…"
+                        bind:value={chromeToolFilter}
+                      />
+                      <div class="chrome-custom-actions">
+                        <button
+                          type="button"
+                          class="ghost small"
+                          disabled={busy}
+                          onclick={() => void setChromeCustomPreset("basic")}
+                        >
+                          Basic
+                        </button>
+                        <button
+                          type="button"
+                          class="ghost small"
+                          disabled={busy}
+                          onclick={() => void setChromeCustomPreset("all")}
+                        >
+                          All
+                        </button>
+                        <button
+                          type="button"
+                          class="ghost small"
+                          disabled={busy}
+                          onclick={() => void setChromeCustomPreset("none")}
+                        >
+                          None
+                        </button>
+                      </div>
+                    </div>
+                    <div class="chrome-custom-grid">
+                      {#each chromeFilteredTools as tool (tool.name)}
+                        <label
+                          class="chrome-tool-row"
+                          title={tool.description || tool.name}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={tool.enabled}
+                            disabled={busy}
+                            onchange={() => void toggleMcpTool(chromeDevToolsServer, tool.name)}
+                          />
+                          <span class="mono truncate">{tool.name}</span>
+                          {#if tool.annotations?.readOnlyHint}
+                            <span class="tool-hint-badge">RO</span>
+                          {:else if tool.annotations?.destructiveHint}
+                            <span class="tool-hint-badge warn">Mutate</span>
+                          {/if}
+                        </label>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          <div class="tool-card column">
+            <div class="tool-row">
+              <div class="tool-info">
+                <div class="tool-title">
                   <strong>Local Folder Reader</strong>
                   <span class="mini-pill">Read-only</span>
                 </div>
@@ -831,7 +1352,7 @@
 
         <div class="section-bar">
           <span class="tool-desc">
-            Connect local stdio MCP servers visually—no config files to hand-edit.
+            MCP 2026-07-28 engine (local stdio &amp; Streamable HTTP, automatic fallback to legacy MCP servers).
           </span>
           <div class="bar-actions">
             <button
@@ -864,9 +1385,14 @@
                     <div class="tool-title">
                       <strong>{cand.name}</strong>
                       <span class="mini-pill">{cand.source_app}</span>
+                      <span class="mini-pill">{cand.transport === "http" ? "HTTP" : "Stdio"}</span>
                     </div>
                     <span class="tool-desc mono">
-                      {cand.command} {cand.args.join(" ")}
+                      {#if cand.transport === "http"}
+                        {cand.url}
+                      {:else}
+                        {cand.command} {cand.args.join(" ")}
+                      {/if}
                     </span>
                   </div>
                   <button class="primary small" onclick={() => importExternalMcp(cand)} disabled={busy}>
@@ -885,26 +1411,70 @@
                 <span>Server Name</span>
                 <input bind:value={editingServer.name} placeholder="e.g. GitHub or Filesystem" />
               </label>
+              <div class="chrome-control-group">
+                <span class="chrome-control-label">Transport</span>
+                <div class="seg-group" role="group" aria-label="MCP transport">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={editingServer.transport === "stdio"}
+                    onclick={() => {
+                      if (editingServer) editingServer.transport = "stdio";
+                    }}
+                  >
+                    Stdio (Local)
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={editingServer.transport === "http"}
+                    onclick={() => {
+                      if (editingServer) editingServer.transport = "http";
+                    }}
+                  >
+                    Streamable HTTP
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {#if editingServer.transport === "http"}
+              <label>
+                <span>Streamable HTTP Endpoint URL</span>
+                <input
+                  bind:value={editingServer.url}
+                  placeholder="https://mcp.example.com/mcp"
+                />
+              </label>
+              <label>
+                <span>HTTP Headers (optional, Header-Name: value per line)</span>
+                <textarea
+                  rows="3"
+                  bind:value={editingServer.headersLines}
+                  placeholder="Authorization: Bearer ..."
+                ></textarea>
+              </label>
+            {:else}
               <label>
                 <span>Command</span>
                 <input bind:value={editingServer.command} placeholder="e.g. npx, uvx, or binary path" />
               </label>
-            </div>
-            <label>
-              <span>Arguments</span>
-              <input
-                bind:value={editingServer.argsText}
-                placeholder="e.g. -y @modelcontextprotocol/server-filesystem /path/to/folder"
-              />
-            </label>
-            <label>
-              <span>Environment Variables (optional, KEY=VALUE per line)</span>
-              <textarea
-                rows="3"
-                bind:value={editingServer.envLines}
-                placeholder="GITHUB_TOKEN=..."
-              ></textarea>
-            </label>
+              <label>
+                <span>Arguments</span>
+                <input
+                  bind:value={editingServer.argsText}
+                  placeholder="e.g. -y @modelcontextprotocol/server-filesystem /path/to/folder"
+                />
+              </label>
+              <label>
+                <span>Environment Variables (optional, KEY=VALUE per line)</span>
+                <textarea
+                  rows="3"
+                  bind:value={editingServer.envLines}
+                  placeholder="GITHUB_TOKEN=..."
+                ></textarea>
+              </label>
+            {/if}
             <div class="editor-actions">
               <button class="ghost small" onclick={() => (editingServer = null)}>Cancel</button>
               <button class="primary small" onclick={submitMcpServer} disabled={busy}>Save Server</button>
@@ -919,12 +1489,20 @@
                 <div class="tool-info">
                   <div class="tool-title">
                     <strong>{server.name}</strong>
+                    <span class="mini-pill">{server.transport === "http" ? "HTTP" : "Stdio"}</span>
+                    {#if server.protocol_version}
+                      <span class="mini-pill">MCP {server.protocol_version}</span>
+                    {/if}
                     {#if server.last_status}
                       <span class="mini-pill">{server.last_status}</span>
                     {/if}
                   </div>
                   <span class="tool-desc mono">
-                    {server.command} {server.args.join(" ")}
+                    {#if server.transport === "http"}
+                      {server.url}
+                    {:else}
+                      {server.command} {server.args.join(" ")}
+                    {/if}
                   </span>
                 </div>
                 <div class="card-controls">
@@ -1367,5 +1945,157 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .chrome-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 10px;
+    margin-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+
+  .chrome-controls-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .chrome-control-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .chrome-control-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .seg-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .seg-btn:hover:not(:disabled) {
+    color: var(--text);
+  }
+
+  .seg-btn.active {
+    background: var(--bg-elevated);
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .chrome-mode-hint {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .chrome-mode-hint code {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+  }
+
+  .chrome-custom-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px;
+    border-radius: 9px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+  }
+
+  .chrome-custom-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .chrome-tool-search {
+    flex: 1;
+    min-width: 160px;
+    padding: 5px 9px;
+    font-size: 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text);
+  }
+
+  .chrome-custom-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .chrome-custom-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    gap: 5px;
+    max-height: 196px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .chrome-tool-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 7px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    font-size: 11.5px;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .tool-hint-badge {
+    margin-left: auto;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 600;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .tool-hint-badge.warn {
+    color: var(--red);
+    border-color: rgba(220, 38, 38, 0.3);
   }
 </style>

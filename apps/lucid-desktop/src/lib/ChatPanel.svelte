@@ -1101,8 +1101,10 @@
       .replace(/[-:_](?:i?q[1-8](?:_[0-9a-z]+)*|fp16|bf16|f16|f32|int[48]|mxfp4)\b/gi, "")
       .replace(/[-:_]a\d+(?:\.\d+)?b\b/gi, "")
       .replace(/[-:_]\d{4}\b/g, "");
-    // Insert space between brand and version (e.g. "Qwen3.8" -> "Qwen 3.8")
-    clean = clean.replace(/([a-zA-Z])(\d+(?:\.\d+)?)/g, "$1 $2");
+    // Insert space between multi-letter brand names and version numbers
+    // (e.g. "Qwen3.8" -> "Qwen 3.8"), while keeping single-letter version
+    // prefixes like "V4.1" or "R1" intact.
+    clean = clean.replace(/([a-zA-Z]{2,})(\d+(?:\.\d+)?)/g, "$1 $2");
     const tokens = clean
       .split(/[-_:\s]+/)
       .filter(Boolean)
@@ -1118,7 +1120,15 @@
         return tok.charAt(0).toUpperCase() + tok.slice(1);
       });
     const result = tokens.join(" ").trim() || model;
-    return result.length > 24 ? `${result.slice(0, 22).trimEnd()}…` : result;
+    if (result.length <= 24) return result;
+    // Preserve trailing parameter size (e.g. "9B", "70B") when shortening long
+    // distill names so a 9B distill is never misread as the full flagship model.
+    const sizeTok = [...tokens].reverse().find((t) => /^\d+(?:\.\d+)?[BM]$/.test(t));
+    if (sizeTok && !result.slice(0, 22).includes(sizeTok)) {
+      const budget = Math.max(8, 22 - sizeTok.length - 2);
+      return `${result.slice(0, budget).trimEnd()}… ${sizeTok}`;
+    }
+    return `${result.slice(0, 22).trimEnd()}…`;
   }
 
   function resizeComposer() {
@@ -1153,7 +1163,9 @@
       if (m) return `${prefix} · ${m[1]}`;
       return `${prefix} · Sharded`;
     }
-    if (message.evidence?.routed_via === "local") return `${prefix} · Local`;
+    if (message.evidence?.routed_via === "local") {
+      return prefix === "Local" ? "Local GPU" : `${prefix} · Local`;
+    }
     return prefix;
   }
 
@@ -1743,11 +1755,22 @@
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
 
+    const hasChromeDevTools = (hub?.state.mcp_servers ?? []).some(
+      (s) =>
+        s.enabled &&
+        (s.id === "preset-chrome-devtools" ||
+          s.args.some((a) => a.includes("chrome-devtools-mcp"))) &&
+        s.discovered_tools.some((t) => t.enabled),
+    );
+
     const temporalGrounding = [
       `Current local date and time: ${formattedDate} (${tz}).`,
       `Treat ${currentYear} and today's date above as the present—never assume your training cutoff is today.`,
       hasWebSearch
         ? `When asked about current events, news, market prices, recent releases, or anything time-sensitive, use your web search tools anchored to ${currentYear} / today's date rather than guessing from older training data.`
+        : "",
+      hasChromeDevTools
+        ? "You have Chrome DevTools browser tools enabled for live JavaScript-rendered and logged-in web pages. Prefer browser navigation and snapshot/script tools over raw web_fetch when a page relies on client-side rendering, interactive state, or an active login."
         : "",
     ]
       .filter(Boolean)
@@ -1760,11 +1783,18 @@
     const skillBlocks = activeSkills.map(
       (s) => `[Skill: ${s.name}]\n${s.instructions.trim()}`,
     );
+    const mcpInstructionBlocks = (hub?.state.mcp_servers ?? [])
+      .filter((s) => s.enabled && (s.server_instructions ?? "").trim().length > 0)
+      .map(
+        (s) =>
+          `[MCP Server Instructions: ${s.name}]\n${(s.server_instructions ?? "").trim()}`,
+      );
     const systemPrompt = [
       temporalGrounding,
       uiRenderingHint,
       customSystemPrompt ? `[User System Instructions]\n${customSystemPrompt}` : "",
       ...skillBlocks,
+      ...mcpInstructionBlocks,
     ]
       .filter(Boolean)
       .join("\n\n");

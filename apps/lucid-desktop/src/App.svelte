@@ -199,9 +199,129 @@
   let installingUpdate = $state(false);
   let updateNotice = $state<string | null>(null);
 
+  interface BootStageEvent {
+    pct: number;
+    label: string;
+    detail: string;
+  }
+
+  const SETUP_COMPLETE_STORAGE_KEY = "lucid:setup_complete";
+  let previouslySetUp = $state<boolean>(
+    (() => {
+      try {
+        return typeof localStorage !== "undefined" &&
+          localStorage.getItem(SETUP_COMPLETE_STORAGE_KEY) === "1";
+      } catch {
+        return false;
+      }
+    })(),
+  );
+  let bootSyncExpired = $state(false);
+  let bootPollTimer: ReturnType<typeof setInterval> | null = null;
+  let bootGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  let liveBootStage = $state<BootStageEvent | null>(null);
+  let bootStageHistory = $state<string[]>([]);
+  let unlistenBootStage: (() => void) | null = null;
+
+  let isAlreadySetUp = $derived(
+    previouslySetUp ||
+      Boolean(overview?.status.onboarding_completed) ||
+      trustedCircleDevices.length > 0 ||
+      (overview?.models.length ?? 0) > 0,
+  );
+  let showBootLoading = $derived.by(() => {
+    if (chatModels.length > 0) return false;
+    if (loading || !overview) return true;
+    if (!bootSyncExpired && isAlreadySetUp && trustedCircleDevices.length > 0) {
+      return true;
+    }
+    return false;
+  });
+  let bootProgress = $derived.by(() => {
+    if (loading || !overview) {
+      if (liveBootStage) {
+        return {
+          pct: liveBootStage.pct,
+          step: liveBootStage.label,
+          detail: liveBootStage.detail,
+        };
+      }
+      return {
+        pct: 18,
+        step: "Initializing local engine",
+        detail: "Starting lucidd, checking identity and policy…",
+      };
+    }
+    const activeQuorum = clusterQuorum.find(
+      (q) => q.state === "loading" || q.state === "waiting",
+    );
+    if (activeQuorum) {
+      return {
+        pct: 88,
+        step: "Loading slices",
+        detail: `${activeQuorum.model} · ${activeQuorum.online_slices}/${activeQuorum.required_slices} slices online`,
+      };
+    }
+    if (overview.status.state !== "connected" && trustedCircleDevices.length > 0) {
+      return {
+        pct: 78,
+        step: "Connecting to Trusted Circle",
+        detail: `Reaching ${trustedCircleDevices.length} ${trustedCircleDevices.length === 1 ? "paired device" : "paired devices"}…`,
+      };
+    }
+    const onlineCount = trustedCircleDevices.filter((d) => d.online).length;
+    return {
+      pct: 86,
+      step: "Syncing models & slices",
+      detail:
+        onlineCount > 0
+          ? `Checking ready models across ${onlineCount} online ${onlineCount === 1 ? "device" : "devices"}…`
+          : `Waiting for ${trustedCircleDevices.length} ${trustedCircleDevices.length === 1 ? "paired device" : "paired devices"}…`,
+    };
+  });
+
+  function recordBootMilestone(text: string) {
+    if (!text.trim()) return;
+    if (bootStageHistory[bootStageHistory.length - 1] === text) return;
+    bootStageHistory = [...bootStageHistory.slice(-3), text];
+  }
+
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlistenDeepLink: (() => void) | null = null;
   let unlistenPopoverAction: (() => void) | null = null;
+
+  $effect(() => {
+    if (
+      overview &&
+      (overview.status.onboarding_completed ||
+        overview.models.length > 0 ||
+        trustedCircleDevices.length > 0)
+    ) {
+      if (!previouslySetUp) previouslySetUp = true;
+      try {
+        localStorage.setItem(SETUP_COMPLETE_STORAGE_KEY, "1");
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+  });
+
+  $effect(() => {
+    if (showBootLoading && !loading) {
+      if (!bootPollTimer) {
+        bootPollTimer = setInterval(() => {
+          if (document.hidden) return;
+          void refresh(true);
+          if (overview?.status.cluster_enabled) {
+            void loadClusterStatus(true);
+          }
+        }, 1500);
+      }
+    } else if (bootPollTimer) {
+      clearInterval(bootPollTimer);
+      bootPollTimer = null;
+    }
+  });
 
   function showToast(msg: string) {
     toast = msg;
@@ -275,6 +395,17 @@
         applyDocumentTheme(t);
       })
       .catch(() => {});
+    unlistenBootStage = await listen<BootStageEvent>("lucid-boot-stage", (event) => {
+      const payload = event.payload;
+      if (!payload || typeof payload.label !== "string") return;
+      if (liveBootStage?.label) {
+        recordBootMilestone(liveBootStage.label);
+      }
+      liveBootStage = payload;
+    });
+    bootGraceTimer = setTimeout(() => {
+      bootSyncExpired = true;
+    }, 18000);
     await refresh();
     if (!overview?.status.tor_socks5_active) {
       void handleCheckForUpdate(true);
@@ -315,6 +446,9 @@
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
+    if (bootPollTimer) clearInterval(bootPollTimer);
+    if (bootGraceTimer) clearTimeout(bootGraceTimer);
+    if (unlistenBootStage) unlistenBootStage();
     if (unlistenDeepLink) unlistenDeepLink();
     if (unlistenPopoverAction) unlistenPopoverAction();
   });
@@ -1528,6 +1662,51 @@
         consumerMode={consumerView}
         torActive={Boolean(overview?.status.tor_socks5_active)}
       />
+    {:else if showBootLoading}
+      <div class="welcome-stage">
+        <div class="welcome-topbar">
+          {@render appMenuDropdown()}
+        </div>
+        <div class="consumer-empty">
+          <div
+            class="consumer-card welcome-hero-card boot-progress-card"
+            role="status"
+            aria-live="polite"
+            aria-busy="true"
+          >
+            <div class="welcome-logo-tile" aria-hidden="true">
+              <img src={lucidLogo} alt="" width="48" height="48" />
+            </div>
+            <h1>Welcome to LUCID</h1>
+            <p class="subtitle">
+              Private, verifiable AI powered by your own devices and Trusted Circle.
+            </p>
+            <div class="boot-sequence">
+              <div
+                class="boot-progress-track"
+                role="progressbar"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow={bootProgress.pct}
+                aria-label={bootProgress.step}
+              >
+                <div class="boot-progress-fill" style={`width: ${bootProgress.pct}%`}></div>
+              </div>
+              <div class="boot-status-line mono">
+                <span class="boot-status-prefix">Loading:</span>
+                <span>{bootProgress.step.toLowerCase()} — {bootProgress.detail}</span>
+              </div>
+              {#if bootStageHistory.length > 0}
+                <div class="boot-history mono">
+                  {#each bootStageHistory as completed}
+                    <span class="boot-history-item">{completed}</span>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          </div>
+        </div>
+      </div>
     {:else}
       <div class="welcome-stage">
         <div class="welcome-topbar">
@@ -3465,6 +3644,81 @@
     height: 100%;
     object-fit: contain;
     display: block;
+  }
+
+  .boot-progress-card {
+    max-width: 460px;
+    gap: 10px;
+  }
+
+  .boot-sequence {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .boot-status-line {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    text-align: center;
+  }
+
+  .boot-status-prefix {
+    color: var(--text);
+    font-weight: 600;
+    margin-right: 4px;
+  }
+
+  .boot-history {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 5px;
+  }
+
+  .boot-history-item {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+
+  .boot-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .boot-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      var(--accent) 0%,
+      color-mix(in srgb, var(--accent) 65%, #ffffff) 50%,
+      var(--accent) 100%
+    );
+    background-size: 200% 100%;
+    transition: width 0.35s ease;
+    animation: boot-shimmer 1.6s linear infinite;
+  }
+
+  @keyframes boot-shimmer {
+    from {
+      background-position: 200% 0;
+    }
+    to {
+      background-position: -200% 0;
+    }
   }
 
   .modal.models-modal {
