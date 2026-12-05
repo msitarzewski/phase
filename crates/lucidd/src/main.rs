@@ -1615,6 +1615,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
     // on first run with a fully-commented default.
     let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
+    match policy.reconcile_approved_provide_models(
+        node_cfg.providing_enabled,
+        &node_cfg.approved_provide_models,
+    ) {
+        Ok(added) if added > 0 => {
+            tracing::info!(
+                added,
+                "reconciled approved_provide_models into policy.toml serve_models"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not persist reconciled serve_models to policy.toml"
+            );
+        }
+    }
     let consumer = lucidd::consumer::ConsumerControl::open(
         node_identity.clone(),
         transport,

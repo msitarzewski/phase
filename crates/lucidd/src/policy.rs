@@ -270,7 +270,7 @@ impl CompiledPolicy {
         let serve_globs = config
             .serve_models
             .iter()
-            .filter_map(|pattern| glob::Pattern::new(pattern).ok())
+            .filter_map(|pattern| glob::Pattern::new(strip_latest_tag(pattern)).ok())
             .collect();
         Self {
             config,
@@ -283,9 +283,20 @@ impl CompiledPolicy {
             case_sensitive: false,
             ..Default::default()
         };
+        let bare = strip_latest_tag(model_id);
         self.serve_globs
             .iter()
-            .any(|pat| pat.matches_with(model_id, options))
+            .any(|pat| pat.matches_with(model_id, options) || pat.matches_with(bare, options))
+    }
+}
+
+fn strip_latest_tag(name: &str) -> &str {
+    if name.len() > ":latest".len()
+        && name[name.len() - ":latest".len()..].eq_ignore_ascii_case(":latest")
+    {
+        &name[..name.len() - ":latest".len()]
+    } else {
+        name
     }
 }
 
@@ -507,6 +518,51 @@ impl PolicyEngine {
         Ok(updated)
     }
 
+    /// Reconcile `policy.toml` `serve_models` with `node.toml`
+    /// `approved_provide_models` on startup so a node never advertises an
+    /// approved model to Trusted Circle peers and then rejects inbound relay
+    /// requests for it as "not in operator allowlist".
+    ///
+    /// - No-op when `providing_enabled` is false or `approved_models` is empty
+    ///   (preserving headless CLI custom `serve_models` globs).
+    /// - No-op when every approved model is already matched (including `["*"]`
+    ///   wildcards or case/`:latest`-equivalent entries).
+    pub fn reconcile_approved_provide_models(
+        &self,
+        providing_enabled: bool,
+        approved_models: &[String],
+    ) -> Result<usize> {
+        if !providing_enabled || approved_models.is_empty() {
+            return Ok(0);
+        }
+        let missing: Vec<String> = {
+            let compiled = self
+                .policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            approved_models
+                .iter()
+                .filter(|model| !compiled.matches_model(model))
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let added = missing.len();
+        self.update_config(|pol| {
+            for model in missing {
+                if !pol.serve_models.iter().any(|existing| {
+                    strip_latest_tag(existing).eq_ignore_ascii_case(strip_latest_tag(&model))
+                }) {
+                    pol.serve_models.push(model);
+                }
+            }
+        })?;
+        Ok(added)
+    }
+
     /// Force a re-read of the config file. Used by the SIGHUP handler and
     /// available to admin code paths that prefer not to wait for the
     /// filesystem watcher. `async` because the I/O happens on a blocking
@@ -663,9 +719,10 @@ fn matches_any_glob(patterns: &[String], model_id: &str) -> bool {
         case_sensitive: false,
         ..Default::default()
     };
+    let bare = strip_latest_tag(model_id);
     patterns.iter().any(|p| {
-        glob::Pattern::new(p)
-            .map(|pat| pat.matches_with(model_id, options))
+        glob::Pattern::new(strip_latest_tag(p))
+            .map(|pat| pat.matches_with(model_id, options) || pat.matches_with(bare, options))
             .unwrap_or(false)
     })
 }
@@ -1468,6 +1525,86 @@ mod tests {
                 reason: PauseReason::ModelNotInAllowlist { .. }
             }
         ));
+    }
+
+    #[test]
+    fn serve_models_matches_bare_and_latest_tags_interchangeably() {
+        let mut c = cfg();
+        c.serve_models = vec![
+            "Qwen4-35B-A3B-Q4_K_M".to_string(),
+            "deepseek-v4.1-flash:latest".to_string(),
+        ];
+        assert_eq!(
+            decide(&c, &st(), "qwen4-35b-a3b-q4_k_m:latest", 0),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decide(&c, &st(), "deepseek-v4.1-flash", 0),
+            PolicyDecision::Allow
+        );
+        let engine = PolicyEngine::new_for_tests(c, st());
+        assert_eq!(
+            engine.should_serve("qwen4-35b-a3b-q4_k_m:latest", 0),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.should_serve("DEEPSEEK-V4.1-FLASH", 0),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn reconcile_approved_provide_models_backfills_missing_without_clobbering_wildcard() {
+        // Explicit allowlist drifted behind node.toml approved_provide_models -> backfilled.
+        let mut c = cfg();
+        c.serve_models = vec!["Qwen4-35B-A3B-Q4_K_M".to_string()];
+        let engine = PolicyEngine::new_for_tests(c, st());
+        let approved = vec![
+            "Qwen4-35B-A3B-Q4_K_M".to_string(),
+            "DeepSeek-V4.1-Flash-1017-Distill-Qwen-9B-Q8_0".to_string(),
+        ];
+        assert_eq!(
+            engine
+                .reconcile_approved_provide_models(true, &approved)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            engine.should_serve("deepseek-v4.1-flash-1017-distill-qwen-9b-q8_0", 0),
+            PolicyDecision::Allow
+        );
+        // Second call is idempotent.
+        assert_eq!(
+            engine
+                .reconcile_approved_provide_models(true, &approved)
+                .unwrap(),
+            0
+        );
+
+        // Wildcard ["*"] stays untouched.
+        let wildcard_engine = PolicyEngine::new_for_tests(cfg(), st());
+        assert_eq!(
+            wildcard_engine
+                .reconcile_approved_provide_models(true, &approved)
+                .unwrap(),
+            0
+        );
+        assert_eq!(wildcard_engine.config().serve_models, vec!["*".to_string()]);
+
+        // Disabled providing never widens serve_models.
+        let mut restricted = cfg();
+        restricted.serve_models = vec!["only-one".to_string()];
+        let disabled_engine = PolicyEngine::new_for_tests(restricted, st());
+        assert_eq!(
+            disabled_engine
+                .reconcile_approved_provide_models(false, &approved)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            disabled_engine.config().serve_models,
+            vec!["only-one".to_string()]
+        );
     }
 
     // --- TimeWindow --------------------------------------------------------
