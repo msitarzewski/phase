@@ -111,18 +111,28 @@
   let lastSelectedBrowserPath = $state("");
   let cdpUrlDraft = $state(DEFAULT_CDP_URL);
   let launchingBrowser = $state(false);
+  let browsersReady = $state(false);
   let browsersLoaded = false;
+
+  async function ensureBrowsersDetected(): Promise<DetectedChromiumBrowser[]> {
+    if (browsersReady) return detectedBrowsers;
+    try {
+      const info = await toolsHubApi.detectChromiumBrowsers();
+      detectedBrowsers = info.browsers;
+      persistentProfileDir = info.persistent_profile_dir;
+    } catch {
+      // keep empty list if detection failed
+    } finally {
+      browsersLoaded = true;
+      browsersReady = true;
+    }
+    return detectedBrowsers;
+  }
 
   $effect(() => {
     if (!browsersLoaded) {
       browsersLoaded = true;
-      void toolsHubApi
-        .detectChromiumBrowsers()
-        .then((info) => {
-          detectedBrowsers = info.browsers;
-          persistentProfileDir = info.persistent_profile_dir;
-        })
-        .catch(() => {});
+      void ensureBrowsersDetected();
     }
   });
 
@@ -161,6 +171,8 @@
   const chromeDevToolsTotalCount = $derived(
     chromeDevToolsServer ? chromeDevToolsServer.discovered_tools.length : 0,
   );
+  const hasGoogleChrome = $derived(detectedBrowsers.some((b) => b.id === "chrome"));
+  const defaultDetectedBrowser = $derived(detectedBrowsers[0] ?? null);
   const chromeExecutablePath = $derived(
     getArgFlagValue(chromeDevToolsServer?.args ?? [], "--executablePath") ||
       getArgFlagValue(chromeDevToolsServer?.args ?? [], "-e") ||
@@ -172,18 +184,23 @@
   );
   const chromeBrowserSelectValue = $derived.by(() => {
     if (customBrowserOpen) return "__custom__";
-    if (!chromeExecutablePath) return "";
+    if (!chromeExecutablePath) {
+      if (hasGoogleChrome) return "";
+      return defaultDetectedBrowser?.executable_path ?? "";
+    }
     if (chromeMatchedBrowser) return chromeMatchedBrowser.executable_path;
     return "__custom__";
   });
   const chromeBrowserDisplayName = $derived.by(() => {
     if (chromeMatchedBrowser) return chromeMatchedBrowser.name;
-    if (!chromeExecutablePath) return "Chrome";
+    if (!chromeExecutablePath) {
+      return hasGoogleChrome ? "Google Chrome" : (defaultDetectedBrowser?.name ?? "Chromium");
+    }
     const seg = chromeExecutablePath.split(/[/\\]/).filter(Boolean).pop() ?? "Custom";
     return seg.replace(/\.exe$/i, "");
   });
   const chromeSupportsAutoConnect = $derived(
-    !chromeExecutablePath || Boolean(chromeMatchedBrowser?.supports_auto_connect),
+    Boolean(chromeMatchedBrowser?.supports_auto_connect || (!chromeExecutablePath && hasGoogleChrome)),
   );
   const chromeCurrentCdpUrl = $derived(
     getArgFlagValue(chromeDevToolsServer?.args ?? [], "--browserUrl") ||
@@ -252,7 +269,9 @@
     ];
     const cleanExec = executablePath.trim();
     const matched = detectedBrowsers.find((b) => b.executable_path === cleanExec) ?? null;
-    const canAutoConnect = !cleanExec || Boolean(matched?.supports_auto_connect);
+    const canAutoConnect = Boolean(
+      matched?.supports_auto_connect || (!cleanExec && hasGoogleChrome),
+    );
 
     if (mode === "attach") {
       if (canAutoConnect) {
@@ -268,17 +287,32 @@
         args.push("--userDataDir", persistentProfileDir);
       }
       if (cleanExec) {
-        args.push("--executablePath", cleanExec);
+        args.push(
+          "--executablePath",
+          cleanExec,
+          "--chromeArg=--no-first-run",
+          "--chromeArg=--disable-background-mode",
+        );
       }
     } else if (mode === "headless") {
       args.push("--isolated", "--headless");
       if (cleanExec) {
-        args.push("--executablePath", cleanExec);
+        args.push(
+          "--executablePath",
+          cleanExec,
+          "--chromeArg=--no-first-run",
+          "--chromeArg=--disable-background-mode",
+        );
       }
     } else {
       args.push("--isolated");
       if (cleanExec) {
-        args.push("--executablePath", cleanExec);
+        args.push(
+          "--executablePath",
+          cleanExec,
+          "--chromeArg=--no-first-run",
+          "--chromeArg=--disable-background-mode",
+        );
       }
     }
     if (level === "slim") {
@@ -411,34 +445,74 @@
   async function toggleChromeDevTools(enable: boolean) {
     clearFeedback();
     if (snapshot.mcp_locked_by_tor) {
-      statusError = "Chrome DevTools MCP is disabled in Tor / TailsOS mode.";
+      statusError = "Browser automation MCP is disabled in Tor / TailsOS mode.";
       return;
     }
+    const browsers = enable ? await ensureBrowsersDetected() : detectedBrowsers;
+    const chromeInstalled = browsers.some((b) => b.id === "chrome");
+    const preferredFallback = browsers[0] ?? null;
+
     const existing = chromeDevToolsServer;
+    const existingExec = existing
+      ? getArgFlagValue(existing.args, "--executablePath") ||
+        getArgFlagValue(existing.args, "-e") ||
+        (existing.preferred_browser_executable ?? "").trim()
+      : "";
+    if (enable && !existingExec && !chromeInstalled && !preferredFallback) {
+      statusError =
+        "No Chromium browser (Microsoft Edge, Google Chrome, Brave, Vivaldi, or Chromium) was found on this device. Install one and try again.";
+      return;
+    }
+
+    const chosenExec =
+      existingExec || (chromeInstalled ? "" : (preferredFallback?.executable_path ?? ""));
+    const chosenBrowserName =
+      browsers.find((b) => b.executable_path === chosenExec)?.name ??
+      (chromeInstalled ? "Google Chrome" : (preferredFallback?.name ?? "Chromium"));
+    const chosenIsEdgeOrNonChrome =
+      Boolean(chosenExec) && !browsers.find((b) => b.executable_path === chosenExec)?.supports_auto_connect;
+    // Non-Chrome Chromium browsers (especially Microsoft Edge on Windows 11)
+    // work far more reliably via LUCID's native loopback CDP auto-launcher
+    // (`--browserUrl`) than Puppeteer's `--remote-debugging-pipe` spawn.
+    const defaultFreshMode: ChromeBrowserMode = chosenIsEdgeOrNonChrome ? "attach" : "visible";
+
     const isFresh = !existing || existing.discovered_tools.length === 0;
     const serverId = existing?.id ?? CHROME_DEVTOOLS_PRESET_ID;
+    const upgradedArgs =
+      existing && !existingExec && chosenExec
+        ? buildChromeDevToolsArgs(chromeLevel, defaultFreshMode, chosenExec)
+        : existing
+          ? existing.args
+          : buildChromeDevToolsArgs("basic", defaultFreshMode, chosenExec);
+
     const serverConfig: McpServerConfig = existing
-      ? { ...existing, enabled: enable }
+      ? {
+          ...existing,
+          args: upgradedArgs,
+          preferred_browser_executable: chosenExec || existing.preferred_browser_executable || null,
+          enabled: enable,
+        }
       : {
           id: serverId,
           name: "Chrome DevTools",
           transport: "stdio",
           command: "npx",
-          args: buildChromeDevToolsArgs("basic", "visible"),
+          args: upgradedArgs,
           env: {},
           url: "",
           headers: {},
           enabled: enable,
           discovered_tools: [],
           last_status: null,
+          preferred_browser_executable: chosenExec || null,
         };
 
     busy = true;
     if (enable) {
       testingServerId = serverId;
       statusNotice = !isFresh
-        ? "Enabling Chrome DevTools MCP…"
-        : "Connecting to Chrome DevTools MCP (first run downloads chrome-devtools-mcp via npx)…";
+        ? `Enabling ${chosenBrowserName} DevTools MCP…`
+        : `Connecting to ${chosenBrowserName} via DevTools MCP (first run downloads chrome-devtools-mcp via npx)…`;
     }
     try {
       let next = await toolsHubApi.saveMcpServer(serverConfig);
@@ -446,7 +520,7 @@
       if (enable && isFresh) {
         try {
           next = await toolsHubApi.testMcpServer(serverId);
-          // Default fresh Chrome DevTools setup to Basic (12 browsing tools)
+          // Default fresh setup to Basic (12 browsing tools)
           // so prompt overhead stays lean while full All / Custom stay 1 click away.
           const probed = next.state.mcp_servers.find((s) => s.id === serverId);
           if (probed && !probed.args.includes("--slim") && probed.discovered_tools.length > 0) {
@@ -454,9 +528,11 @@
           }
           onUpdate(next);
           statusNotice =
-            "Chrome DevTools connected (Basic browsing tools · Visible Chrome).";
+            defaultFreshMode === "attach"
+              ? `Browser connected (Basic browsing tools · Auto-launch ${chosenBrowserName} CDP).`
+              : `Browser connected (Basic browsing tools · Visible ${chosenBrowserName}).`;
         } catch (err) {
-          // Roll back enabled state so checkbox stays honest if npx / Chrome failed.
+          // Roll back enabled state so checkbox stays honest if npx / browser failed.
           const rolledBack = await toolsHubApi.saveMcpServer({
             ...serverConfig,
             enabled: false,
@@ -468,9 +544,9 @@
         }
       } else if (!enable) {
         chromeCustomOpen = false;
-        statusNotice = "Chrome DevTools disabled and browser session closed.";
+        statusNotice = "Browser automation disabled and session closed.";
       } else {
-        statusNotice = "Chrome DevTools enabled.";
+        statusNotice = `${chosenBrowserName} browser tools enabled.`;
       }
     } catch (err) {
       statusNotice = null;
@@ -1273,7 +1349,7 @@
             <div class="tool-row">
               <div class="tool-info">
                 <div class="tool-title">
-                  <strong>Chrome DevTools</strong>
+                  <strong>Web Browser</strong>
                   {#if snapshot.mcp_locked_by_tor}
                     <span class="mini-pill tor">Locked by Tor</span>
                   {:else if testingServerId === (chromeDevToolsServer?.id ?? CHROME_DEVTOOLS_PRESET_ID)}
@@ -1291,6 +1367,10 @@
                     {#if chromeDevToolsServer?.protocol_version}
                       <span class="mini-pill">MCP {chromeDevToolsServer.protocol_version}</span>
                     {/if}
+                  {:else if browsersReady && detectedBrowsers.length === 0 && !chromeExecutablePath}
+                    <span class="mini-pill">No Chromium browser found</span>
+                  {:else if defaultDetectedBrowser}
+                    <span class="mini-pill">{defaultDetectedBrowser.name} · MCP</span>
                   {:else}
                     <span class="mini-pill">Browser · MCP</span>
                   {/if}
@@ -1366,7 +1446,11 @@
                         aria-label="Chromium browser executable"
                         onchange={(e) => void selectChromiumBrowser(e.currentTarget.value)}
                       >
-                        <option value="">Default (Google Chrome)</option>
+                        {#if hasGoogleChrome || detectedBrowsers.length === 0}
+                          <option value="">
+                            {hasGoogleChrome ? "Default (Google Chrome)" : "Auto-detect Chromium"}
+                          </option>
+                        {/if}
                         {#each detectedBrowsers as b (b.id)}
                           <option value={b.executable_path}>{b.name}</option>
                         {/each}

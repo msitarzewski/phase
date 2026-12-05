@@ -1933,6 +1933,43 @@ struct RawStdioChild {
     stderr_tail: Arc<tokio::sync::Mutex<String>>,
 }
 
+/// When launching `chrome-devtools-mcp` without an explicit `--executablePath`
+/// (and outside CDP Attach mode), automatically point it at an installed
+/// Chromium browser (e.g. Microsoft Edge on a chromeless Windows 11 PC) if
+/// Google Chrome is not present.
+fn ensure_chromium_fallback_arg(
+    args: &mut Vec<String>,
+    preferred_executable: Option<&str>,
+    detected: &[DetectedChromiumBrowser],
+) {
+    if !args.iter().any(|a| a.contains("chrome-devtools-mcp")) {
+        return;
+    }
+    let has_exec = get_arg_flag_value(args, "--executablePath").is_some()
+        || get_arg_flag_value(args, "-e").is_some();
+    let is_attach = get_arg_flag_value(args, "--browserUrl").is_some()
+        || get_arg_flag_value(args, "-u").is_some()
+        || args
+            .iter()
+            .any(|a| a == "--auto-connect" || a == "--autoConnect");
+    if has_exec || is_attach {
+        return;
+    }
+    let has_google_chrome = detected.iter().any(|b| b.id == "chrome");
+    if has_google_chrome {
+        return;
+    }
+    let fallback = preferred_executable
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && Path::new(p).is_file())
+        .map(ToString::to_string)
+        .or_else(|| detected.first().map(|b| b.executable_path.clone()));
+    if let Some(exec_path) = fallback {
+        args.push("--executablePath".to_string());
+        args.push(exec_path);
+    }
+}
+
 fn spawn_raw_stdio_child(
     server: &McpServerConfig,
     state_dir: Option<&Path>,
@@ -1941,9 +1978,21 @@ fn spawn_raw_stdio_child(
     if raw_cmd.is_empty() {
         bail!("MCP server command is empty.");
     }
+    let mut effective_args = server.args.clone();
+    if effective_args
+        .iter()
+        .any(|a| a.contains("chrome-devtools-mcp"))
+    {
+        let detected = detect_installed_chromium_browsers();
+        ensure_chromium_fallback_arg(
+            &mut effective_args,
+            server.preferred_browser_executable.as_deref(),
+            &detected,
+        );
+    }
     let search_dirs = augmented_mcp_search_dirs(state_dir);
     let (resolved_program, resolved_args) =
-        resolve_stdio_command_in_dirs(raw_cmd, &server.args, &search_dirs, cfg!(windows));
+        resolve_stdio_command_in_dirs(raw_cmd, &effective_args, &search_dirs, cfg!(windows));
 
     let mut cmd = Command::new(&resolved_program);
     cmd.args(&resolved_args)
@@ -3858,6 +3907,7 @@ fn chromium_launch_args(port: u16, profile_dir: &Path) -> Vec<String> {
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-sync".to_string(),
+        "--disable-background-mode".to_string(),
         "--hide-crash-restore-bubble".to_string(),
         "--disable-session-crashed-bubble".to_string(),
         "--disable-features=EdgeSyncSettings".to_string(),
@@ -4646,19 +4696,28 @@ pub async fn execute_chat_tool(
                                                     server.args.get(i + 1).map(String::as_str)
                                                 })
                                         });
-                                    if let Err(err) = ensure_chromium_cdp_browser_running(
+                                    match ensure_chromium_cdp_browser_running(
                                         &ctrl.state_dir,
                                         pref,
                                         &cdp_url,
                                     )
                                     .await
                                     {
-                                        matched = Some(ToolExecutionResult {
-                                            ok: false,
-                                            output: err.to_string(),
-                                            source: format!("MCP · {}", server.name),
-                                        });
-                                        break;
+                                        Ok(outcome) => {
+                                            if !outcome.already_running {
+                                                // Reset any cached MCP session so chrome-devtools-mcp
+                                                // connects fresh to the newly launched browser.
+                                                close_mcp_session(&server.id).await;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            matched = Some(ToolExecutionResult {
+                                                ok: false,
+                                                output: err.to_string(),
+                                                source: format!("MCP · {}", server.name),
+                                            });
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -5366,5 +5425,46 @@ mod tests {
         .expect("write receipt");
         let fresh = detect_node_runtime_status(tmp.path());
         assert!(!fresh.update_available);
+    }
+
+    #[test]
+    fn chrome_devtools_fallback_injects_detected_browser_when_chrome_is_missing() {
+        let edge_only = vec![DetectedChromiumBrowser {
+            id: "edge".to_string(),
+            name: "Microsoft Edge".to_string(),
+            executable_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+                .to_string(),
+            supports_auto_connect: false,
+        }];
+        let mut args = vec!["-y".to_string(), "chrome-devtools-mcp@latest".to_string()];
+        ensure_chromium_fallback_arg(&mut args, None, &edge_only);
+        assert_eq!(
+            get_arg_flag_value(&args, "--executablePath").as_deref(),
+            Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        );
+
+        // Attach mode (--browserUrl) must NOT receive --executablePath (CLI rejects combining both).
+        let mut attach_args = vec![
+            "-y".to_string(),
+            "chrome-devtools-mcp@latest".to_string(),
+            "--browserUrl".to_string(),
+            "http://127.0.0.1:9222".to_string(),
+        ];
+        ensure_chromium_fallback_arg(&mut attach_args, None, &edge_only);
+        assert!(get_arg_flag_value(&attach_args, "--executablePath").is_none());
+
+        // When Google Chrome IS installed, leave default args untouched.
+        let with_chrome = vec![
+            DetectedChromiumBrowser {
+                id: "chrome".to_string(),
+                name: "Google Chrome".to_string(),
+                executable_path: "/usr/bin/google-chrome".to_string(),
+                supports_auto_connect: true,
+            },
+            edge_only[0].clone(),
+        ];
+        let mut chrome_args = vec!["-y".to_string(), "chrome-devtools-mcp@latest".to_string()];
+        ensure_chromium_fallback_arg(&mut chrome_args, None, &with_chrome);
+        assert!(get_arg_flag_value(&chrome_args, "--executablePath").is_none());
     }
 }
