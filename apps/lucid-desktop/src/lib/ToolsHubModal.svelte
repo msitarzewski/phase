@@ -106,11 +106,11 @@
   let chromeToolFilter = $state("");
   let detectedBrowsers = $state<DetectedChromiumBrowser[]>([]);
   let persistentProfileDir = $state("");
-  let hostPlatform = $state("macos");
   let customBrowserOpen = $state(false);
   let customBrowserPathDraft = $state("");
   let lastSelectedBrowserPath = $state("");
   let cdpUrlDraft = $state(DEFAULT_CDP_URL);
+  let launchingBrowser = $state(false);
   let browsersLoaded = false;
 
   $effect(() => {
@@ -121,7 +121,6 @@
         .then((info) => {
           detectedBrowsers = info.browsers;
           persistentProfileDir = info.persistent_profile_dir;
-          hostPlatform = info.platform;
         })
         .catch(() => {});
     }
@@ -141,7 +140,9 @@
     return "";
   }
 
+  let nodeRuntimeBusy = $state(false);
   const alwaysAllowedList = $derived(snapshot.state.always_allowed_tools ?? []);
+  const nodeRuntime = $derived(snapshot.node_runtime);
   const chromeDevToolsServer = $derived(
     snapshot.state.mcp_servers.find(
       (s) =>
@@ -163,6 +164,7 @@
   const chromeExecutablePath = $derived(
     getArgFlagValue(chromeDevToolsServer?.args ?? [], "--executablePath") ||
       getArgFlagValue(chromeDevToolsServer?.args ?? [], "-e") ||
+      (chromeDevToolsServer?.preferred_browser_executable ?? "").trim() ||
       lastSelectedBrowserPath,
   );
   const chromeMatchedBrowser = $derived(
@@ -355,6 +357,57 @@
     }
   }
 
+  async function installOrUpdateNodeRuntime(enableChromeAfter = false) {
+    clearFeedback();
+    if (snapshot.mcp_locked_by_tor) {
+      statusError = "Managed Node.js runtime is disabled in Tor / TailsOS mode.";
+      return;
+    }
+    const updating = Boolean(nodeRuntime.managed_installed_version);
+    nodeRuntimeBusy = true;
+    busy = true;
+    statusNotice = updating
+      ? `Updating managed Node.js to v${nodeRuntime.managed_target_version} LTS (verifying SHA-256)…`
+      : `Installing portable Node.js v${nodeRuntime.managed_target_version} LTS from nodejs.org (verifying SHA-256)…`;
+    try {
+      const next = await toolsHubApi.installOrUpdateManagedNodeRuntime();
+      onUpdate(next);
+      statusNotice = updating
+        ? `Updated managed Node.js to v${next.node_runtime.managed_installed_version ?? next.node_runtime.managed_target_version} LTS (SHA-256 verified).`
+        : `Installed portable Node.js v${next.node_runtime.managed_installed_version ?? next.node_runtime.managed_target_version} LTS (SHA-256 verified).`;
+      if (enableChromeAfter) {
+        nodeRuntimeBusy = false;
+        busy = false;
+        await toggleChromeDevTools(true);
+        return;
+      }
+    } catch (err) {
+      statusNotice = null;
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      nodeRuntimeBusy = false;
+      busy = false;
+    }
+  }
+
+  async function removeManagedNodeRuntime() {
+    clearFeedback();
+    nodeRuntimeBusy = true;
+    busy = true;
+    statusNotice = "Removing LUCID's managed Node.js runtime…";
+    try {
+      const next = await toolsHubApi.removeManagedNodeRuntime();
+      onUpdate(next);
+      statusNotice = "Removed LUCID's managed Node.js runtime.";
+    } catch (err) {
+      statusNotice = null;
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      nodeRuntimeBusy = false;
+      busy = false;
+    }
+  }
+
   async function toggleChromeDevTools(enable: boolean) {
     clearFeedback();
     if (snapshot.mcp_locked_by_tor) {
@@ -508,6 +561,7 @@
       const next = await toolsHubApi.saveMcpServer({
         ...srv,
         args: updatedArgs,
+        preferred_browser_executable: chromeExecutablePath || null,
       });
       onUpdate(next);
       statusNotice =
@@ -556,6 +610,7 @@
       const next = await toolsHubApi.saveMcpServer({
         ...srv,
         args: updatedArgs,
+        preferred_browser_executable: cleanPath || null,
       });
       onUpdate(next);
       const matched = detectedBrowsers.find((b) => b.executable_path === cleanPath);
@@ -610,13 +665,57 @@
         raw,
       ];
       if (chromeLevel === "slim") args.push("--slim");
-      const next = await toolsHubApi.saveMcpServer({ ...srv, args });
+      const next = await toolsHubApi.saveMcpServer({
+        ...srv,
+        args,
+        preferred_browser_executable: chromeExecutablePath || null,
+      });
       onUpdate(next);
       statusNotice = `Attach endpoint set to ${raw}.`;
     } catch (err) {
       statusError = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function launchSelectedBrowser() {
+    const srv = chromeDevToolsServer;
+    if (!srv || busy || launchingBrowser) return;
+    clearFeedback();
+    launchingBrowser = true;
+    try {
+      const targetUrl = cdpUrlDraft.trim() || DEFAULT_CDP_URL;
+      const outcome = await toolsHubApi.launchChromiumBrowser(
+        chromeExecutablePath || null,
+        targetUrl,
+      );
+      // Ensure Attach mode points at this loopback CDP endpoint so next chat
+      // tool call attaches straight to the running window (works for Chrome, Edge, Brave).
+      if (chromeBrowserMode === "attach" && !getArgFlagValue(srv.args, "--browserUrl")) {
+        const args = [
+          "-y",
+          "chrome-devtools-mcp@latest",
+          "--no-usage-statistics",
+          "--no-performance-crux",
+          "--browserUrl",
+          outcome.cdp_url,
+        ];
+        if (chromeLevel === "slim") args.push("--slim");
+        const next = await toolsHubApi.saveMcpServer({
+          ...srv,
+          args,
+          preferred_browser_executable: chromeExecutablePath || null,
+        });
+        onUpdate(next);
+      }
+      statusNotice = outcome.already_running
+        ? `${outcome.browser_name} is already listening on ${outcome.cdp_url} — ready to attach.`
+        : `Launched ${outcome.browser_name} on ${outcome.cdp_url}. Sign into any sites you want LUCID to see.`;
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      launchingBrowser = false;
     }
   }
 
@@ -1214,6 +1313,46 @@
               />
             </div>
 
+            {#if !snapshot.mcp_locked_by_tor && !nodeRuntime.available && nodeRuntime.target_supported}
+              <div class="runtime-callout">
+                <div class="runtime-callout-text">
+                  <strong>Node.js runtime not found</strong>
+                  <span>
+                    Install LUCID’s private portable Node.js v{nodeRuntime.managed_target_version} LTS
+                    ({nodeRuntime.managed_codename}, SHA-256 verified, no admin required) to run Chrome DevTools and npx MCP servers.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="primary small"
+                  disabled={busy || nodeRuntimeBusy}
+                  onclick={() => void installOrUpdateNodeRuntime(true)}
+                >
+                  {nodeRuntimeBusy
+                    ? "Installing…"
+                    : `Install Node.js v${nodeRuntime.managed_target_version} & Enable`}
+                </button>
+              </div>
+            {:else if !snapshot.mcp_locked_by_tor && nodeRuntime.update_available && nodeRuntime.target_supported}
+              <div class="runtime-callout update">
+                <div class="runtime-callout-text">
+                  <strong>Managed Node.js update available</strong>
+                  <span>
+                    Upgrade LUCID’s portable Node.js runtime from v{nodeRuntime.managed_installed_version}
+                    to v{nodeRuntime.managed_target_version} LTS (SHA-256 verified).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="primary small"
+                  disabled={busy || nodeRuntimeBusy}
+                  onclick={() => void installOrUpdateNodeRuntime(false)}
+                >
+                  {nodeRuntimeBusy ? "Updating…" : `Update to v${nodeRuntime.managed_target_version}`}
+                </button>
+              </div>
+            {/if}
+
             {#if chromeDevToolsEnabled && chromeDevToolsServer}
               <div class="chrome-drawer">
                 <div class="chrome-controls-row">
@@ -1351,6 +1490,17 @@
                       </button>
                     </div>
                   </div>
+
+                  {#if chromeBrowserMode === "attach"}
+                    <button
+                      type="button"
+                      class="ghost small"
+                      disabled={busy || launchingBrowser}
+                      onclick={() => void launchSelectedBrowser()}
+                    >
+                      {launchingBrowser ? "Launching…" : `Launch ${chromeBrowserDisplayName}`}
+                    </button>
+                  {/if}
                 </div>
 
                 {#if chromeBrowserMode === "attach" && (!chromeSupportsAutoConnect || Boolean(getArgFlagValue(chromeDevToolsServer.args, "--browserUrl")))}
@@ -1377,15 +1527,9 @@
                 <div class="chrome-mode-hint">
                   {#if chromeBrowserMode === "attach"}
                     {#if chromeSupportsAutoConnect && !getArgFlagValue(chromeDevToolsServer.args, "--browserUrl")}
-                      Connects directly to your running Chrome browser so LUCID can see your already logged-in tabs. Enable remote debugging at <code>chrome://inspect/#remote-debugging</code> (Chrome 144+).
+                      Connects to your running Chrome via <code>chrome://inspect/#remote-debugging</code> (Chrome 144+), or click <strong>Launch {chromeBrowserDisplayName}</strong> to open a dedicated debuggable window automatically.
                     {:else}
-                      Attaches to a running Chromium browser (Edge, Brave, etc.) via loopback CDP. Launch it with
-                      {#if hostPlatform === "macos"}
-                        <code>open -a "{chromeBrowserDisplayName}" --args --remote-debugging-port=9222</code>
-                      {:else}
-                        <code>--remote-debugging-port=9222</code>
-                      {/if}
-                      (or use <strong>Persistent</strong> to keep a dedicated logged-in window with zero flags).
+                      Reuses any {chromeBrowserDisplayName} already listening on <code>{chromeCurrentCdpUrl}</code>, or auto-launches a dedicated logged-in window on macOS, Windows, and Linux if not running yet (zero terminal commands).
                     {/if}
                   {:else if chromeBrowserMode === "persistent"}
                     Opens a visible <strong>{chromeBrowserDisplayName}</strong> window using a dedicated LUCID profile so sites you sign into stay logged in across restarts without touching your personal browser profile.
@@ -1676,6 +1820,66 @@
             </button>
           </div>
         </div>
+
+        {#if !snapshot.mcp_locked_by_tor}
+          <div class="runtime-bar" class:update={nodeRuntime.update_available} class:missing={!nodeRuntime.available}>
+            <div class="runtime-callout-text">
+              {#if nodeRuntime.source === "managed"}
+                <strong>
+                  Managed Node.js v{nodeRuntime.managed_installed_version ?? nodeRuntime.managed_target_version} LTS
+                </strong>
+                <span>
+                  {#if nodeRuntime.update_available}
+                    Update available: v{nodeRuntime.managed_target_version} LTS ({nodeRuntime.managed_codename}) · SHA-256 verified
+                  {:else}
+                    Private portable runtime ({nodeRuntime.managed_codename} · LTS through {nodeRuntime.managed_eol}) · SHA-256 verified
+                  {/if}
+                </span>
+              {:else if nodeRuntime.source === "system"}
+                <strong>System Node.js detected</strong>
+                <span>
+                  Using installed npx for stdio MCP servers.
+                </span>
+              {:else}
+                <strong>Node.js runtime not found</strong>
+                <span>
+                  Install LUCID’s private portable Node.js v{nodeRuntime.managed_target_version} LTS (SHA-256 verified, no admin required) to run npx MCP servers.
+                </span>
+              {/if}
+            </div>
+            <div class="bar-actions">
+              {#if !nodeRuntime.available && nodeRuntime.target_supported}
+                <button
+                  type="button"
+                  class="primary small"
+                  disabled={busy || nodeRuntimeBusy}
+                  onclick={() => void installOrUpdateNodeRuntime(false)}
+                >
+                  {nodeRuntimeBusy ? "Installing…" : `Install Node.js v${nodeRuntime.managed_target_version}`}
+                </button>
+              {:else if nodeRuntime.source === "managed"}
+                {#if nodeRuntime.update_available && nodeRuntime.target_supported}
+                  <button
+                    type="button"
+                    class="primary small"
+                    disabled={busy || nodeRuntimeBusy}
+                    onclick={() => void installOrUpdateNodeRuntime(false)}
+                  >
+                    {nodeRuntimeBusy ? "Updating…" : `Update to v${nodeRuntime.managed_target_version}`}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="ghost small"
+                  disabled={busy || nodeRuntimeBusy}
+                  onclick={() => void removeManagedNodeRuntime()}
+                >
+                  Remove
+                </button>
+              {/if}
+            </div>
+          </div>
+        {/if}
 
         {#if discoveredExternal && discoveredExternal.length > 0}
           <div class="editor-card">
@@ -2421,5 +2625,49 @@
   .tool-hint-badge.warn {
     color: var(--red);
     border-color: rgba(220, 38, 38, 0.3);
+  }
+
+  .runtime-callout,
+  .runtime-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    flex-wrap: wrap;
+  }
+
+  .runtime-callout {
+    margin-top: 6px;
+  }
+
+  .runtime-callout.update,
+  .runtime-bar.update,
+  .runtime-bar.missing {
+    border-color: rgba(217, 119, 6, 0.35);
+    background: rgba(217, 119, 6, 0.08);
+  }
+
+  .runtime-callout-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+
+  .runtime-callout-text strong {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .runtime-callout-text span {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.4;
   }
 </style>

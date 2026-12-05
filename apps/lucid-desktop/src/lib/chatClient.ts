@@ -173,6 +173,7 @@ export interface McpServerConfig {
   protocol_version?: string | null;
   server_instructions?: string | null;
   tools_cache_ttl_ms?: number | null;
+  preferred_browser_executable?: string | null;
 }
 
 export interface ActiveToolSpec {
@@ -181,6 +182,18 @@ export interface ActiveToolSpec {
   source: string;
   safe_auto_approve: boolean;
   definition: unknown;
+}
+
+export interface NodeRuntimeStatus {
+  available: boolean;
+  source: "managed" | "system" | "none" | string;
+  managed_installed_version: string | null;
+  managed_target_version: string;
+  managed_codename: string;
+  managed_eol: string;
+  update_available: boolean;
+  target_supported: boolean;
+  active_npx_path: string | null;
 }
 
 export interface ToolsHubSnapshot {
@@ -195,6 +208,7 @@ export interface ToolsHubSnapshot {
   tor_active: boolean;
   mcp_locked_by_tor: boolean;
   active_tool_definitions: ActiveToolSpec[];
+  node_runtime: NodeRuntimeStatus;
 }
 
 export interface ToolApprovalsPatch {
@@ -227,6 +241,13 @@ export interface ChromiumBrowsersInfo {
   browsers: DetectedChromiumBrowser[];
   persistent_profile_dir: string;
   platform: string;
+}
+
+export interface BrowserLaunchOutcome {
+  already_running: boolean;
+  browser_name: string;
+  cdp_url: string;
+  profile_dir: string;
 }
 
 export interface ToolExecutionResult {
@@ -352,6 +373,14 @@ export const toolsHubApi = {
   deleteMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("delete_mcp_server", { serverId }),
   testMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("test_mcp_server", { serverId }),
   detectChromiumBrowsers: () => invoke<ChromiumBrowsersInfo>("detect_chromium_browsers"),
+  launchChromiumBrowser: (executablePath?: string | null, cdpUrl?: string | null) =>
+    invoke<BrowserLaunchOutcome>("launch_chromium_browser", {
+      executablePath: executablePath?.trim() || null,
+      cdpUrl: cdpUrl?.trim() || null,
+    }),
+  installOrUpdateManagedNodeRuntime: () =>
+    invoke<ToolsHubSnapshot>("install_or_update_managed_node_runtime"),
+  removeManagedNodeRuntime: () => invoke<ToolsHubSnapshot>("remove_managed_node_runtime"),
   discoverExternalMcp: () => invoke<ExternalMcpCandidate[]>("discover_external_mcp_servers"),
   executeTool: (toolName: string, argumentsObj: unknown) =>
     invoke<ToolExecutionResult>("execute_chat_tool", { toolName, arguments: argumentsObj }),

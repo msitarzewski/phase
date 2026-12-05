@@ -238,6 +238,7 @@ jobs:
 
       - name: Build lucidd sidecar and verify Tauri Rust tests & clippy
         run: |
+          python3 scripts/check-managed-runtimes.py --verify-local
           cargo build -p lucidd --locked
           bash apps/lucid-desktop/stage-sidecar.sh target/debug/lucidd
           cargo test --manifest-path apps/lucid-desktop/src-tauri/Cargo.toml

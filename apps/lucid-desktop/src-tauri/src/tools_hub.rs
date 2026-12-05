@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{State, WebviewWindow};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -37,6 +38,8 @@ use super::CREATE_NO_WINDOW;
 use super::{configured_tor_socks5_proxy, require_main_window, write_private_file, AppController};
 
 const TOOLS_STATE_FILE: &str = "tools-hub.json";
+const MANAGED_RUNTIMES_JSON: &str = include_str!("../managed-runtimes.json");
+const MAX_MANAGED_NODE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_CHARS: usize = 48_000;
 const MAX_FETCH_BODY_BYTES: usize = 256 * 1024;
 const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
@@ -187,6 +190,8 @@ pub struct McpServerConfig {
     pub server_instructions: Option<String>,
     #[serde(default)]
     pub tools_cache_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub preferred_browser_executable: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,11 +224,26 @@ impl Default for ToolsHubState {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct NodeRuntimeStatus {
+    pub available: bool,
+    /// `"managed"`, `"system"`, or `"none"`.
+    pub source: String,
+    pub managed_installed_version: Option<String>,
+    pub managed_target_version: String,
+    pub managed_codename: String,
+    pub managed_eol: String,
+    pub update_available: bool,
+    pub target_supported: bool,
+    pub active_npx_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolsHubSnapshot {
     pub state: ToolsHubState,
     pub tor_active: bool,
     pub mcp_locked_by_tor: bool,
     pub active_tool_definitions: Vec<ActiveToolSpec>,
+    pub node_runtime: NodeRuntimeStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -268,6 +288,14 @@ pub struct ChromiumBrowsersInfo {
     pub browsers: Vec<DetectedChromiumBrowser>,
     pub persistent_profile_dir: String,
     pub platform: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserLaunchOutcome {
+    pub already_running: bool,
+    pub browser_name: String,
+    pub cdp_url: String,
+    pub profile_dir: String,
 }
 
 fn default_starter_skills() -> Vec<SkillDefinition> {
@@ -620,11 +648,13 @@ fn snapshot_for(state_dir: &Path) -> Result<ToolsHubSnapshot> {
     let tor_active = tor_proxy_addr()?.is_some();
     let state = load_tools_state(state_dir);
     let active_tool_definitions = build_active_tool_specs(&state, tor_active);
+    let node_runtime = detect_node_runtime_status(state_dir);
     Ok(ToolsHubSnapshot {
         state,
         tor_active,
         mcp_locked_by_tor: tor_active,
         active_tool_definitions,
+        node_runtime,
     })
 }
 
@@ -1634,11 +1664,37 @@ fn validate_mcp_http_url(raw: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-/// Build an augmented `PATH` so GUI-launched `.app` bundles on macOS/Linux
-/// still discover Homebrew, Volta, fnm, nvm, and user-local Node/`npx` binaries.
-fn augmented_mcp_path() -> Option<std::ffi::OsString> {
+fn newest_child_subdir(parent: &Path, nested: Option<&str>) -> Option<PathBuf> {
+    let read_dir = fs::read_dir(parent).ok()?;
+    let mut dirs_found: Vec<PathBuf> = read_dir
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let candidate = match nested {
+                Some(sub) => path.join(sub),
+                None => path,
+            };
+            candidate.is_dir().then_some(candidate)
+        })
+        .collect();
+    dirs_found.sort();
+    dirs_found.pop()
+}
+
+/// Build ordered candidate search directories so GUI-launched apps on macOS,
+/// Linux, and Windows still discover LUCID's managed Node.js LTS runtime as
+/// well as Homebrew, official installers, winget, Volta, fnm, nvm/nvm-windows,
+/// Scoop, Chocolatey, and user-local bins without requiring an app restart.
+fn augmented_mcp_search_dirs(state_dir: Option<&Path>) -> Vec<PathBuf> {
     let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut entries: Vec<PathBuf> = std::env::split_paths(&existing).collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = state_dir.and_then(|root| managed_node_bin_dir(root, cfg!(windows))) {
+        entries.push(dir);
+    }
+    for dir in std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()) {
+        if !entries.iter().any(|existing_dir| existing_dir == &dir) {
+            entries.push(dir);
+        }
+    }
     let mut extras: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
     {
@@ -1649,21 +1705,78 @@ fn augmented_mcp_path() -> Option<std::ffi::OsString> {
     {
         extras.push(PathBuf::from("/usr/local/bin"));
     }
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                extras.push(PathBuf::from(base).join("nodejs"));
+            }
+        }
+        extras.push(PathBuf::from(r"C:\Program Files\nodejs"));
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let local_root = PathBuf::from(local_app_data);
+            extras.push(local_root.join("Programs").join("nodejs"));
+            extras.push(local_root.join("Volta").join("bin"));
+            let fnm_versions = local_root.join("fnm").join("node-versions");
+            if let Some(newest) = newest_child_subdir(&fnm_versions, Some("installation")) {
+                extras.push(newest);
+            }
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let roaming_root = PathBuf::from(app_data);
+            extras.push(roaming_root.join("npm"));
+            let fnm_versions = roaming_root.join("fnm").join("node-versions");
+            if let Some(newest) = newest_child_subdir(&fnm_versions, Some("installation")) {
+                extras.push(newest);
+            }
+            let nvm_dir = roaming_root.join("nvm");
+            if let Some(newest) = newest_child_subdir(&nvm_dir, None) {
+                extras.push(newest);
+            }
+        }
+        if let Some(nvm_symlink) = std::env::var_os("NVM_SYMLINK") {
+            extras.push(PathBuf::from(nvm_symlink));
+        }
+        if let Some(nvm_home) = std::env::var_os("NVM_HOME") {
+            if let Some(newest) = newest_child_subdir(&PathBuf::from(nvm_home), None) {
+                extras.push(newest);
+            }
+        }
+        if let Some(choco) = std::env::var_os("ChocolateyInstall") {
+            extras.push(PathBuf::from(choco).join("bin"));
+        } else {
+            extras.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        }
+    }
     if let Some(home) = dirs::home_dir() {
         extras.push(home.join(".volta").join("bin"));
         extras.push(home.join(".local").join("bin"));
         extras.push(home.join(".npm-global").join("bin"));
-        // Include newest nvm Node version if installed.
+        extras.push(home.join(".asdf").join("shims"));
+        extras.push(home.join(".mise").join("shims"));
+        #[cfg(windows)]
+        {
+            extras.push(home.join("scoop").join("shims"));
+            extras.push(
+                home.join("scoop")
+                    .join("apps")
+                    .join("nodejs")
+                    .join("current"),
+            );
+            extras.push(
+                home.join("scoop")
+                    .join("apps")
+                    .join("nodejs-lts")
+                    .join("current"),
+            );
+        }
         let nvm_versions = home.join(".nvm").join("versions").join("node");
-        if let Ok(read_dir) = fs::read_dir(&nvm_versions) {
-            let mut dirs_found: Vec<PathBuf> = read_dir
-                .filter_map(|e| e.ok().map(|entry| entry.path().join("bin")))
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs_found.sort();
-            if let Some(newest) = dirs_found.pop() {
-                extras.push(newest);
-            }
+        if let Some(newest) = newest_child_subdir(&nvm_versions, Some("bin")) {
+            extras.push(newest);
+        }
+        let fnm_versions = home.join(".fnm").join("node-versions");
+        if let Some(newest) = newest_child_subdir(&fnm_versions, Some("installation/bin")) {
+            extras.push(newest);
         }
     }
     for dir in extras {
@@ -1671,7 +1784,119 @@ fn augmented_mcp_path() -> Option<std::ffi::OsString> {
             entries.push(dir);
         }
     }
-    std::env::join_paths(entries).ok()
+    entries
+}
+
+fn direct_windows_node_cli(dir: &Path, cli_js: &str) -> Option<(PathBuf, PathBuf)> {
+    let node_exe = dir.join("node.exe");
+    let script = dir
+        .join("node_modules")
+        .join("npm")
+        .join("bin")
+        .join(cli_js);
+    if node_exe.is_file() && script.is_file() {
+        Some((node_exe, script))
+    } else {
+        None
+    }
+}
+
+/// Resolve an MCP stdio command to an absolute executable path across
+/// `search_dirs`. On Windows, upgrades `npx`/`npm` (and `.cmd` shims alongside
+/// `node.exe`) to launch `node.exe <npx-cli.js|npm-cli.js>` directly, avoiding
+/// `cmd.exe` quoting pitfalls (CVE-2024-24576), console flashes, and orphaned
+/// child processes while still supporting Volta (`npx.exe`) and Scoop shims.
+fn resolve_stdio_command_in_dirs(
+    raw_cmd: &str,
+    args: &[String],
+    search_dirs: &[PathBuf],
+    is_windows: bool,
+) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+    let passthrough_args: Vec<std::ffi::OsString> =
+        args.iter().map(std::ffi::OsString::from).collect();
+    let has_path_sep = raw_cmd.contains('/') || raw_cmd.contains('\\');
+
+    if has_path_sep {
+        if is_windows {
+            let path = Path::new(raw_cmd);
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let cli_js = match file_name.as_str() {
+                "npx" | "npx.cmd" => Some("npx-cli.js"),
+                "npm" | "npm.cmd" => Some("npm-cli.js"),
+                _ => None,
+            };
+            if let (Some(cli_js), Some(parent)) = (cli_js, path.parent()) {
+                if let Some((node_exe, script)) = direct_windows_node_cli(parent, cli_js) {
+                    let mut full_args = Vec::with_capacity(args.len() + 1);
+                    full_args.push(script.into_os_string());
+                    full_args.extend(passthrough_args);
+                    return (node_exe.into_os_string(), full_args);
+                }
+            }
+        }
+        return (std::ffi::OsString::from(raw_cmd), passthrough_args);
+    }
+
+    if is_windows {
+        let lower = raw_cmd.to_ascii_lowercase();
+        let node_cli_target = match lower.as_str() {
+            "npx" | "npx.cmd" => Some(("npx", "npx-cli.js")),
+            "npm" | "npm.cmd" => Some(("npm", "npm-cli.js")),
+            _ => None,
+        };
+
+        for dir in search_dirs {
+            if let Some((stem, cli_js)) = node_cli_target {
+                if let Some((node_exe, script)) = direct_windows_node_cli(dir, cli_js) {
+                    let mut full_args = Vec::with_capacity(args.len() + 1);
+                    full_args.push(script.into_os_string());
+                    full_args.extend(passthrough_args);
+                    return (node_exe.into_os_string(), full_args);
+                }
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let candidate = dir.join(format!("{stem}.{ext}"));
+                    if candidate.is_file() {
+                        return (candidate.into_os_string(), passthrough_args);
+                    }
+                }
+            } else {
+                let has_win_ext = lower.ends_with(".exe")
+                    || lower.ends_with(".cmd")
+                    || lower.ends_with(".bat")
+                    || lower.ends_with(".com");
+                if has_win_ext {
+                    let candidate = dir.join(raw_cmd);
+                    if candidate.is_file() {
+                        return (candidate.into_os_string(), passthrough_args);
+                    }
+                } else {
+                    for ext in ["exe", "cmd", "bat", "com"] {
+                        let candidate = dir.join(format!("{raw_cmd}.{ext}"));
+                        if candidate.is_file() {
+                            return (candidate.into_os_string(), passthrough_args);
+                        }
+                    }
+                    let exact = dir.join(raw_cmd);
+                    if exact.is_file() {
+                        return (exact.into_os_string(), passthrough_args);
+                    }
+                }
+            }
+        }
+        return (std::ffi::OsString::from(raw_cmd), passthrough_args);
+    }
+
+    for dir in search_dirs {
+        let candidate = dir.join(raw_cmd);
+        if candidate.is_file() {
+            return (candidate.into_os_string(), passthrough_args);
+        }
+    }
+    (std::ffi::OsString::from(raw_cmd), passthrough_args)
 }
 
 /// Close and terminate a persistent MCP server session if running (e.g. when
@@ -1708,44 +1933,54 @@ struct RawStdioChild {
     stderr_tail: Arc<tokio::sync::Mutex<String>>,
 }
 
-fn spawn_raw_stdio_child(server: &McpServerConfig) -> Result<RawStdioChild> {
+fn spawn_raw_stdio_child(
+    server: &McpServerConfig,
+    state_dir: Option<&Path>,
+) -> Result<RawStdioChild> {
     let raw_cmd = server.command.trim();
     if raw_cmd.is_empty() {
         bail!("MCP server command is empty.");
     }
-    #[cfg(windows)]
-    let effective_cmd = if raw_cmd.eq_ignore_ascii_case("npx") {
-        "npx.cmd"
-    } else if raw_cmd.eq_ignore_ascii_case("npm") {
-        "npm.cmd"
-    } else {
-        raw_cmd
-    };
-    #[cfg(not(windows))]
-    let effective_cmd = raw_cmd;
+    let search_dirs = augmented_mcp_search_dirs(state_dir);
+    let (resolved_program, resolved_args) =
+        resolve_stdio_command_in_dirs(raw_cmd, &server.args, &search_dirs, cfg!(windows));
 
-    let mut cmd = Command::new(effective_cmd);
-    cmd.args(&server.args)
+    let mut cmd = Command::new(&resolved_program);
+    cmd.args(&resolved_args)
         .envs(&server.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !server.env.contains_key("PATH") {
-        if let Some(path) = augmented_mcp_path() {
+    let has_custom_path = server.env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    if !has_custom_path {
+        if let Ok(path) = std::env::join_paths(&search_dirs) {
             cmd.env("PATH", path);
         }
     }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd.spawn().with_context(|| {
-        if raw_cmd.eq_ignore_ascii_case("npx") {
-            format!(
-                "Failed to launch '{raw_cmd}'. Install Node.js (which includes npx) and try again."
-            )
+    let mut child = cmd.spawn().map_err(|err| {
+        let is_npx = raw_cmd.eq_ignore_ascii_case("npx") || raw_cmd.eq_ignore_ascii_case("npx.cmd");
+        if is_npx && err.kind() == std::io::ErrorKind::NotFound {
+            #[cfg(windows)]
+            {
+                anyhow!(
+                    "Node.js (npx) was not found. Install Node.js LTS from https://nodejs.org (or run `winget install OpenJS.NodeJS.LTS`), then try again."
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                anyhow!(
+                    "Node.js (npx) was not found. Install Node.js (which includes npx) and try again."
+                )
+            }
         } else {
-            format!("Failed to launch MCP server '{raw_cmd}'")
+            anyhow!(
+                "Failed to launch MCP server '{raw_cmd}' ({}): {err}",
+                resolved_program.to_string_lossy()
+            )
         }
     })?;
 
@@ -1830,13 +2065,16 @@ async fn run_legacy_stdio_initialize(
     Ok((negotiated, instructions))
 }
 
-async fn spawn_mcp_session(server: &McpServerConfig) -> Result<PersistentMcpSession> {
+async fn spawn_mcp_session(
+    server: &McpServerConfig,
+    state_dir: Option<&Path>,
+) -> Result<PersistentMcpSession> {
     let RawStdioChild {
         mut child,
         mut stdin,
         mut reader,
         stderr_tail,
-    } = spawn_raw_stdio_child(server)?;
+    } = spawn_raw_stdio_child(server, state_dir)?;
 
     // MCP 2026-07-28 dual-era startup: try stateless `server/discover` first.
     // Modern 2026-07-28 servers return `DiscoverResult` in 1 round trip with no
@@ -1914,7 +2152,7 @@ async fn spawn_mcp_session(server: &McpServerConfig) -> Result<PersistentMcpSess
                     stdin: mut s2,
                     reader: mut r2,
                     stderr_tail: e2,
-                } = spawn_raw_stdio_child(server)?;
+                } = spawn_raw_stdio_child(server, state_dir)?;
                 let res = timeout(
                     MCP_STARTUP_TIMEOUT,
                     run_legacy_stdio_initialize(&mut s2, &mut r2, 1, &legacy_version),
@@ -2003,6 +2241,7 @@ async fn spawn_mcp_session(server: &McpServerConfig) -> Result<PersistentMcpSess
 
 async fn mcp_stdio_exchange(
     server: &McpServerConfig,
+    state_dir: Option<&Path>,
     method: &str,
     params: serde_json::Value,
     request_timeout: Duration,
@@ -2024,10 +2263,10 @@ async fn mcp_stdio_exchange(
                 s
             } else {
                 s.shutdown().await;
-                spawn_mcp_session(server).await?
+                spawn_mcp_session(server, state_dir).await?
             }
         } else {
-            spawn_mcp_session(server).await?
+            spawn_mcp_session(server, state_dir).await?
         };
 
         let id = session.next_id;
@@ -2533,12 +2772,15 @@ async fn mcp_http_exchange(
 
 async fn mcp_jsonrpc_exchange(
     server: &McpServerConfig,
+    state_dir: Option<&Path>,
     method: &str,
     params: serde_json::Value,
     request_timeout: Duration,
 ) -> Result<(serde_json::Value, String, Option<String>)> {
     match server.transport {
-        McpTransport::Stdio => mcp_stdio_exchange(server, method, params, request_timeout).await,
+        McpTransport::Stdio => {
+            mcp_stdio_exchange(server, state_dir, method, params, request_timeout).await
+        }
         McpTransport::Http => mcp_http_exchange(server, method, params, request_timeout).await,
     }
 }
@@ -2592,7 +2834,10 @@ async fn read_jsonrpc_response(
     bail!("MCP server did not return a matching JSON-RPC response.");
 }
 
-async fn probe_mcp_server_tools(server: &McpServerConfig) -> Result<McpProbeResult> {
+async fn probe_mcp_server_tools(
+    server: &McpServerConfig,
+    state_dir: Option<&Path>,
+) -> Result<McpProbeResult> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     let mut negotiated_version = MCP_PROTOCOL_VERSION_LATEST.to_string();
@@ -2605,7 +2850,8 @@ async fn probe_mcp_server_tools(server: &McpServerConfig) -> Result<McpProbeResu
             None => serde_json::json!({}),
         };
         let (result, version, instructions) =
-            mcp_jsonrpc_exchange(server, "tools/list", params, MCP_STARTUP_TIMEOUT).await?;
+            mcp_jsonrpc_exchange(server, state_dir, "tools/list", params, MCP_STARTUP_TIMEOUT)
+                .await?;
         negotiated_version = version;
         if server_instructions.is_none() {
             server_instructions = instructions;
@@ -2813,6 +3059,7 @@ fn format_mcp_tool_result(result: &serde_json::Value) -> (bool, String) {
 
 async fn call_mcp_server_tool(
     server: &McpServerConfig,
+    state_dir: Option<&Path>,
     tool_name: &str,
     arguments: &serde_json::Value,
 ) -> ToolExecutionResult {
@@ -2825,7 +3072,7 @@ async fn call_mcp_server_tool(
             serde_json::json!({})
         }
     });
-    match mcp_jsonrpc_exchange(server, "tools/call", params, MCP_CALL_TIMEOUT).await {
+    match mcp_jsonrpc_exchange(server, state_dir, "tools/call", params, MCP_CALL_TIMEOUT).await {
         Ok((result, _, _)) => {
             let (ok, output) = format_mcp_tool_result(&result);
             ToolExecutionResult {
@@ -3284,7 +3531,7 @@ pub async fn test_mcp_server(
         .position(|s| s.id == server_id)
         .ok_or_else(|| "MCP server not found.".to_string())?;
     let target = state.mcp_servers[idx].clone();
-    match probe_mcp_server_tools(&target).await {
+    match probe_mcp_server_tools(&target, Some(&ctrl.state_dir)).await {
         Ok(probe) => {
             let prev_disabled: HashMap<String, bool> = target
                 .discovered_tools
@@ -3518,6 +3765,310 @@ fn normalize_browser_executable_args(args: &mut [String]) {
     }
 }
 
+fn get_arg_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let eq_prefix = format!("{flag}=");
+    for (idx, arg) in args.iter().enumerate() {
+        if arg == flag {
+            if let Some(next) = args.get(idx + 1) {
+                let trimmed = next.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix(&eq_prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_loopback_cdp_port(cdp_url: &str) -> Result<(String, u16)> {
+    let trimmed = cdp_url.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed)
+        .context("CDP endpoint URL is invalid (expected e.g. http://127.0.0.1:9222).")?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        bail!("CDP endpoint must use http:// or https://.");
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    if !is_loopback {
+        bail!("For safety, CDP auto-launch only allows loopback URLs (127.0.0.1 or localhost).");
+    }
+    let port = parsed.port().unwrap_or(9222);
+    Ok((format!("{}://{}:{port}", parsed.scheme(), host), port))
+}
+
+async fn is_cdp_endpoint_ready(base_url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(800))
+        .build()
+    else {
+        return false;
+    };
+    let version_url = format!("{}/json/version", base_url.trim_end_matches('/'));
+    client
+        .get(&version_url)
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+fn browser_profile_slug(executable_path: &str) -> String {
+    let lower = executable_path.to_ascii_lowercase();
+    if lower.contains("edge") || lower.contains("msedge") {
+        "edge".to_string()
+    } else if lower.contains("brave") {
+        "brave".to_string()
+    } else if lower.contains("vivaldi") {
+        "vivaldi".to_string()
+    } else if lower.contains("canary") {
+        "chrome-canary".to_string()
+    } else if lower.contains("chrome") {
+        "chrome".to_string()
+    } else if lower.contains("chromium") {
+        "chromium".to_string()
+    } else {
+        let stem = Path::new(executable_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom");
+        let slug = slugify_name(stem);
+        if slug.is_empty() {
+            "custom".to_string()
+        } else {
+            slug
+        }
+    }
+}
+
+fn chromium_launch_args(port: u16, profile_dir: &Path) -> Vec<String> {
+    vec![
+        format!("--remote-debugging-port={port}"),
+        format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        "--remote-allow-origins=*".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-sync".to_string(),
+        "--hide-crash-restore-bubble".to_string(),
+        "--disable-session-crashed-bubble".to_string(),
+        "--disable-features=EdgeSyncSettings".to_string(),
+        "about:blank".to_string(),
+    ]
+}
+
+/// Clear Chromium's crash flag in `Default/Preferences` before launching an
+/// idle profile so a prior force-kill never pops up a "Restore pages?" bubble.
+fn mark_chromium_profile_clean_exit(profile_dir: &Path) {
+    let pref_path = profile_dir.join("Default").join("Preferences");
+    let Ok(raw) = fs::read_to_string(&pref_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+    let profile_entry = root
+        .entry("profile")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(profile_obj) = profile_entry.as_object_mut() {
+        profile_obj.insert("exit_type".to_string(), serde_json::json!("Normal"));
+        profile_obj.insert("exited_cleanly".to_string(), serde_json::json!(true));
+    }
+    if let Ok(encoded) = serde_json::to_vec(&val) {
+        let _ = write_private_file(&pref_path, &encoded);
+    }
+}
+
+fn resolve_macos_app_bundle(executable_path: &str) -> Option<PathBuf> {
+    let marker = ".app/Contents/MacOS/";
+    if let Some(idx) = executable_path.find(marker) {
+        let bundle = PathBuf::from(&executable_path[..idx + 4]);
+        if bundle.is_dir() {
+            return Some(bundle);
+        }
+    }
+    let path = PathBuf::from(executable_path);
+    if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
+        return Some(path);
+    }
+    None
+}
+
+async fn ensure_chromium_cdp_browser_running(
+    state_dir: &Path,
+    preferred_executable: Option<&str>,
+    cdp_url: &str,
+) -> Result<BrowserLaunchOutcome> {
+    let (base_url, port) = parse_loopback_cdp_port(cdp_url)?;
+    let detected = detect_installed_chromium_browsers();
+
+    let requested_exec = preferred_executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut effective_exec = requested_exec
+        .clone()
+        .or_else(|| detected.first().map(|b| b.executable_path.clone()));
+
+    if let Some(ref mut path) = effective_exec {
+        let mut pair = vec!["--executablePath".to_string(), path.clone()];
+        normalize_browser_executable_args(&mut pair);
+        *path = pair.remove(1);
+    }
+
+    let browser_name = effective_exec
+        .as_deref()
+        .and_then(|p| {
+            detected
+                .iter()
+                .find(|b| b.executable_path == p)
+                .map(|b| b.name.clone())
+        })
+        .or_else(|| {
+            effective_exec.as_deref().and_then(|p| {
+                Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+            })
+        })
+        .unwrap_or_else(|| "Chromium".to_string());
+
+    let slug = effective_exec
+        .as_deref()
+        .map(browser_profile_slug)
+        .unwrap_or_else(|| "chromium".to_string());
+    let profile_dir = state_dir.join("browser-profile").join(&slug);
+
+    // 1. Reuse any browser already listening on the target loopback CDP port.
+    if is_cdp_endpoint_ready(&base_url).await {
+        return Ok(BrowserLaunchOutcome {
+            already_running: true,
+            browser_name,
+            cdp_url: base_url,
+            profile_dir: profile_dir.to_string_lossy().into_owned(),
+        });
+    }
+
+    let exec_path = effective_exec.ok_or_else(|| {
+        anyhow!("No Chromium browser (Chrome, Edge, Brave, Vivaldi, or Chromium) was found. Install one or select a custom binary.")
+    })?;
+    if !Path::new(&exec_path).exists() {
+        bail!("Selected browser executable was not found: {exec_path}");
+    }
+
+    fs::create_dir_all(&profile_dir).with_context(|| {
+        format!(
+            "Failed to create dedicated browser profile directory '{}'",
+            profile_dir.display()
+        )
+    })?;
+    mark_chromium_profile_clean_exit(&profile_dir);
+
+    let launch_args = chromium_launch_args(port, &profile_dir);
+
+    // 2. Spawn detached per OS with zero unsafe code.
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = resolve_macos_app_bundle(&exec_path) {
+            std::process::Command::new("open")
+                .arg("-na")
+                .arg(&bundle)
+                .arg("--args")
+                .args(&launch_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("Failed to open '{}'", bundle.display()))?;
+        } else {
+            std::process::Command::new(&exec_path)
+                .args(&launch_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("Failed to launch '{exec_path}'"))?;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP (0x200) keeps the GUI browser window visible
+        // and independent of LUCID's console/process lifecycle.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::process::Command::new(&exec_path)
+            .args(&launch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .with_context(|| format!("Failed to launch '{exec_path}'"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new(&exec_path)
+            .args(&launch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Failed to launch '{exec_path}'"))?;
+    }
+
+    // 3. Wait up to 15s for the browser's loopback CDP endpoint to respond.
+    for _ in 0..42 {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        if is_cdp_endpoint_ready(&base_url).await {
+            return Ok(BrowserLaunchOutcome {
+                already_running: false,
+                browser_name,
+                cdp_url: base_url,
+                profile_dir: profile_dir.to_string_lossy().into_owned(),
+            });
+        }
+    }
+
+    bail!(
+        "{browser_name} launched, but its debug endpoint at {base_url} did not respond within 15s."
+    )
+}
+
+#[tauri::command]
+pub async fn launch_chromium_browser(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+    executable_path: Option<String>,
+    cdp_url: Option<String>,
+) -> Result<BrowserLaunchOutcome, String> {
+    require_main_window(&window)?;
+    if tor_proxy_addr().map_err(|e| e.to_string())?.is_some() {
+        return Err("External browser launch is disabled in Tor / TailsOS mode.".to_string());
+    }
+    let url = cdp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:9222");
+    ensure_chromium_cdp_browser_running(&ctrl.state_dir, executable_path.as_deref(), url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn detect_chromium_browsers(
     window: WebviewWindow,
@@ -3530,6 +4081,494 @@ pub async fn detect_chromium_browsers(
         persistent_profile_dir: profile_dir.to_string_lossy().into_owned(),
         platform: std::env::consts::OS,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Managed Portable Node.js LTS Runtime (SHA-256 Pinned + Atomic Updates)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManagedRuntimesManifest {
+    schema_version: u32,
+    node_lts: ManagedNodeLtsManifest,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManagedNodeLtsManifest {
+    track: String,
+    codename: String,
+    eol: String,
+    version: String,
+    released_at: String,
+    base_url: String,
+    artifacts: HashMap<String, ManagedRuntimeArtifact>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManagedRuntimeArtifact {
+    filename: String,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstalledNodeRuntimeReceipt {
+    version: String,
+    target: String,
+    sha256: String,
+    installed_at_unix: u64,
+}
+
+fn managed_node_install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn managed_runtimes_manifest() -> Result<ManagedRuntimesManifest> {
+    let manifest: ManagedRuntimesManifest = serde_json::from_str(MANAGED_RUNTIMES_JSON)
+        .context("parse embedded managed-runtimes.json")?;
+    if manifest.schema_version != 1 {
+        bail!(
+            "Unsupported managed-runtimes.json schema_version {}",
+            manifest.schema_version
+        );
+    }
+    if !manifest.node_lts.track.starts_with('v') || manifest.node_lts.released_at.len() != 10 {
+        bail!("Invalid managed-runtimes.json track or released_at metadata.");
+    }
+    Ok(manifest)
+}
+
+fn current_node_runtime_target() -> Option<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some("win-x64")
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some("win-arm64")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("darwin-arm64")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some("darwin-x64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some("linux-x64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some("linux-arm64")
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+fn managed_node_base_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("runtime").join("node")
+}
+
+fn managed_node_current_dir(state_dir: &Path) -> PathBuf {
+    managed_node_base_dir(state_dir).join("current")
+}
+
+fn managed_node_receipt_path(state_dir: &Path) -> PathBuf {
+    managed_node_base_dir(state_dir).join("installed.json")
+}
+
+fn managed_node_bin_dir(state_dir: &Path, is_windows: bool) -> Option<PathBuf> {
+    let current = managed_node_current_dir(state_dir);
+    if is_windows {
+        direct_windows_node_cli(&current, "npx-cli.js").map(|_| current)
+    } else {
+        let bin = current.join("bin");
+        if bin.join("node").is_file() && bin.join("npx").is_file() {
+            Some(bin)
+        } else {
+            None
+        }
+    }
+}
+
+fn load_installed_node_receipt(state_dir: &Path) -> Option<InstalledNodeRuntimeReceipt> {
+    let bytes = fs::read(managed_node_receipt_path(state_dir)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_safe_archive_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn detect_node_runtime_status(state_dir: &Path) -> NodeRuntimeStatus {
+    let manifest = managed_runtimes_manifest().ok();
+    let (target_version, codename, eol, target_supported) = match &manifest {
+        Some(m) => {
+            let supported =
+                current_node_runtime_target().is_some_and(|t| m.node_lts.artifacts.contains_key(t));
+            (
+                m.node_lts.version.clone(),
+                m.node_lts.codename.clone(),
+                m.node_lts.eol.clone(),
+                supported,
+            )
+        }
+        None => (String::new(), String::new(), String::new(), false),
+    };
+
+    if let Some(bin_dir) = managed_node_bin_dir(state_dir, cfg!(windows)) {
+        let receipt = load_installed_node_receipt(state_dir);
+        let installed_ver = receipt.map(|r| r.version);
+        let update_available =
+            !target_version.is_empty() && installed_ver.as_deref() != Some(target_version.as_str());
+        let (prog, _) = resolve_stdio_command_in_dirs(
+            "npx",
+            &[],
+            std::slice::from_ref(&bin_dir),
+            cfg!(windows),
+        );
+        return NodeRuntimeStatus {
+            available: true,
+            source: "managed".to_string(),
+            managed_installed_version: installed_ver,
+            managed_target_version: target_version,
+            managed_codename: codename,
+            managed_eol: eol,
+            update_available,
+            target_supported,
+            active_npx_path: Some(prog.to_string_lossy().into_owned()),
+        };
+    }
+
+    let system_dirs = augmented_mcp_search_dirs(None);
+    let (prog, _) = resolve_stdio_command_in_dirs("npx", &[], &system_dirs, cfg!(windows));
+    let prog_path = PathBuf::from(&prog);
+    if prog_path.is_file() {
+        return NodeRuntimeStatus {
+            available: true,
+            source: "system".to_string(),
+            managed_installed_version: None,
+            managed_target_version: target_version,
+            managed_codename: codename,
+            managed_eol: eol,
+            update_available: false,
+            target_supported,
+            active_npx_path: Some(prog_path.to_string_lossy().into_owned()),
+        };
+    }
+
+    NodeRuntimeStatus {
+        available: false,
+        source: "none".to_string(),
+        managed_installed_version: None,
+        managed_target_version: target_version,
+        managed_codename: codename,
+        managed_eol: eol,
+        update_available: false,
+        target_supported,
+        active_npx_path: None,
+    }
+}
+
+fn validate_managed_node_download_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).context("invalid Node.js download URL")?;
+    if url.scheme() != "https" {
+        bail!("Node.js runtime downloads require HTTPS.");
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host != "nodejs.org" && !host.ends_with(".nodejs.org") {
+        bail!("Refusing Node.js runtime download from unexpected host '{host}'.");
+    }
+    Ok(url)
+}
+
+async fn extract_managed_node_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
+    fs::create_dir_all(extract_dir).context("create managed Node.js extract directory")?;
+
+    #[cfg(windows)]
+    {
+        let system_tar = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\tar.exe"));
+        let tar_ok = if system_tar.is_file() {
+            let mut tar_cmd = Command::new(&system_tar);
+            tar_cmd
+                .arg("-xf")
+                .arg(archive_path)
+                .arg("-C")
+                .arg(extract_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW);
+            matches!(tar_cmd.status().await, Ok(s) if s.success())
+        } else {
+            false
+        };
+
+        if !tar_ok {
+            // Fallback to built-in PowerShell Expand-Archive, passing paths
+            // strictly via environment variables (zero shell quoting risk).
+            let mut ps = Command::new("powershell.exe");
+            ps.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Expand-Archive -LiteralPath $env:LUCID_NODE_ARCHIVE -DestinationPath $env:LUCID_NODE_DEST -Force",
+            ])
+            .env("LUCID_NODE_ARCHIVE", archive_path)
+            .env("LUCID_NODE_DEST", extract_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+            let out = ps
+                .output()
+                .await
+                .context("start PowerShell to extract Node.js archive")?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                bail!("Failed to extract Node.js archive: {}", err.trim());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("tar")
+            .arg("-xzf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(extract_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("start tar to extract Node.js archive")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("Failed to extract Node.js archive: {}", err.trim());
+        }
+        Ok(())
+    }
+}
+
+async fn install_or_update_managed_node_inner(state_dir: &Path) -> Result<()> {
+    let _guard = managed_node_install_lock().lock().await;
+    let manifest = managed_runtimes_manifest()?;
+    let target = current_node_runtime_target().ok_or_else(|| {
+        anyhow!(
+            "Managed portable Node.js runtime is not supported on {}-{}. Install Node.js manually.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    let artifact = manifest.node_lts.artifacts.get(target).ok_or_else(|| {
+        anyhow!("No pinned Node.js LTS artifact configured for target '{target}'.")
+    })?;
+    if !is_safe_archive_filename(&artifact.filename) {
+        bail!("Unsafe Node.js archive filename in manifest.");
+    }
+    if !is_valid_sha256_hex(&artifact.sha256) {
+        bail!("Invalid SHA-256 pin in managed-runtimes.json.");
+    }
+
+    let download_url = format!(
+        "{}/{}",
+        manifest.node_lts.base_url.trim_end_matches('/'),
+        artifact.filename
+    );
+    let verified_url = validate_managed_node_download_url(&download_url)?;
+
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        .user_agent("LUCID-Desktop/0.2")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 4 {
+                return attempt.error("too many redirects downloading Node.js runtime");
+            }
+            if validate_managed_node_download_url(attempt.url().as_str()).is_err() {
+                return attempt.error("refusing redirect outside https://nodejs.org");
+            }
+            attempt.follow()
+        }));
+    if let Some(tor_addr) = tor_proxy_addr()? {
+        let proxy = reqwest::Proxy::all(format!("socks5h://{tor_addr}"))
+            .context("configure Tor proxy for managed Node.js download")?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .context("build HTTP client for managed Node.js download")?;
+
+    let base_dir = managed_node_base_dir(state_dir);
+    fs::create_dir_all(&base_dir).context("create managed Node.js runtime directory")?;
+    let staging_dir = base_dir.join(format!(".staging-{}", Uuid::new_v4()));
+    fs::create_dir_all(&staging_dir).context("create managed Node.js staging directory")?;
+
+    let install_result: Result<()> = async {
+        let archive_path = staging_dir.join(&artifact.filename);
+        let mut resp = client
+            .get(verified_url)
+            .send()
+            .await
+            .context("download official Node.js LTS archive from nodejs.org")?;
+        if !resp.status().is_success() {
+            bail!(
+                "Node.js LTS download failed with HTTP {}.",
+                resp.status().as_u16()
+            );
+        }
+
+        let mut file = tokio::fs::File::create(&archive_path)
+            .await
+            .context("create temporary Node.js archive file")?;
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        while let Some(chunk) = resp.chunk().await.context("read Node.js archive stream")? {
+            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            if total_bytes > MAX_MANAGED_NODE_ARCHIVE_BYTES {
+                bail!("Node.js archive exceeded 128 MiB safety limit.");
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .context("write Node.js archive chunk")?;
+        }
+        file.flush().await.context("flush Node.js archive")?;
+        drop(file);
+
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if actual_sha256 != artifact.sha256 {
+            bail!(
+                "SHA-256 verification failed for {}: expected {}, got {}.",
+                artifact.filename,
+                artifact.sha256,
+                actual_sha256
+            );
+        }
+
+        let extract_dir = staging_dir.join("extract");
+        extract_managed_node_archive(&archive_path, &extract_dir).await?;
+
+        let expected_root_name = format!("node-v{}-{target}", manifest.node_lts.version);
+        let extracted_root = extract_dir.join(&expected_root_name);
+        if !extracted_root.is_dir() {
+            bail!(
+                "Extracted Node.js archive did not contain expected folder '{expected_root_name}'."
+            );
+        }
+
+        #[cfg(windows)]
+        let layout_valid = direct_windows_node_cli(&extracted_root, "npx-cli.js").is_some();
+        #[cfg(not(windows))]
+        let layout_valid = extracted_root.join("bin").join("node").is_file()
+            && extracted_root.join("bin").join("npx").is_file();
+        if !layout_valid {
+            bail!("Extracted Node.js archive is missing expected node/npx executables.");
+        }
+
+        // Release any running MCP child processes (crucial for Windows file locks).
+        shutdown_all_mcp_sessions().await;
+
+        let current_dir = managed_node_current_dir(state_dir);
+        let backup_dir = base_dir.join(format!(".old-{}", Uuid::new_v4()));
+        let had_previous = current_dir.exists();
+        if had_previous {
+            fs::rename(&current_dir, &backup_dir)
+                .context("move previous managed Node.js runtime aside before swap")?;
+        }
+
+        if let Err(swap_err) = fs::rename(&extracted_root, &current_dir) {
+            if had_previous {
+                let _ = fs::rename(&backup_dir, &current_dir);
+            }
+            return Err(swap_err).context("activate new managed Node.js runtime");
+        }
+
+        let receipt = InstalledNodeRuntimeReceipt {
+            version: manifest.node_lts.version.clone(),
+            target: target.to_string(),
+            sha256: artifact.sha256.clone(),
+            installed_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
+        write_private_file(&managed_node_receipt_path(state_dir), &receipt_bytes)?;
+
+        if had_previous {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    install_result
+}
+
+#[tauri::command]
+pub async fn install_or_update_managed_node_runtime(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<ToolsHubSnapshot, String> {
+    require_main_window(&window)?;
+    if tor_proxy_addr().map_err(|e| e.to_string())?.is_some() {
+        return Err(
+            "External MCP runtimes are locked off in Tor / TailsOS mode to prevent proxy bypass."
+                .to_string(),
+        );
+    }
+    install_or_update_managed_node_inner(&ctrl.state_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_managed_node_runtime(
+    window: WebviewWindow,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<ToolsHubSnapshot, String> {
+    require_main_window(&window)?;
+    let _guard = managed_node_install_lock().lock().await;
+    shutdown_all_mcp_sessions().await;
+    let current = managed_node_current_dir(&ctrl.state_dir);
+    if current.exists() {
+        fs::remove_dir_all(&current)
+            .map_err(|e| format!("Failed to remove managed Node.js runtime: {e}"))?;
+    }
+    let receipt = managed_node_receipt_path(&ctrl.state_dir);
+    if receipt.exists() {
+        let _ = fs::remove_file(&receipt);
+    }
+    snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3582,8 +4621,55 @@ pub async fn execute_chat_tool(
                     }
                     for tool in &server.discovered_tools {
                         if tool.enabled && mcp_tool_wire_name(server, &tool.name) == tool_name {
-                            matched =
-                                Some(call_mcp_server_tool(server, &tool.name, &arguments).await);
+                            // If this is Chrome DevTools MCP in CDP Attach mode
+                            // (`--browserUrl`), auto-launch the selected browser
+                            // if nothing is listening on the loopback CDP port yet.
+                            if server
+                                .args
+                                .iter()
+                                .any(|a| a.contains("chrome-devtools-mcp"))
+                            {
+                                if let Some(cdp_url) =
+                                    get_arg_flag_value(&server.args, "--browserUrl")
+                                        .or_else(|| get_arg_flag_value(&server.args, "-u"))
+                                {
+                                    let pref = server
+                                        .preferred_browser_executable
+                                        .as_deref()
+                                        .or_else(|| {
+                                            server
+                                                .args
+                                                .iter()
+                                                .position(|a| a == "--executablePath" || a == "-e")
+                                                .and_then(|i| {
+                                                    server.args.get(i + 1).map(String::as_str)
+                                                })
+                                        });
+                                    if let Err(err) = ensure_chromium_cdp_browser_running(
+                                        &ctrl.state_dir,
+                                        pref,
+                                        &cdp_url,
+                                    )
+                                    .await
+                                    {
+                                        matched = Some(ToolExecutionResult {
+                                            ok: false,
+                                            output: err.to_string(),
+                                            source: format!("MCP · {}", server.name),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            matched = Some(
+                                call_mcp_server_tool(
+                                    server,
+                                    Some(&ctrl.state_dir),
+                                    &tool.name,
+                                    &arguments,
+                                )
+                                .await,
+                            );
                             break;
                         }
                     }
@@ -3742,6 +4828,7 @@ mod tests {
             protocol_version: None,
             server_instructions: None,
             tools_cache_ttl_ms: None,
+            preferred_browser_executable: None,
         };
         let reordered_env = McpServerConfig {
             env: env_b,
@@ -3889,6 +4976,53 @@ mod tests {
                 b.executable_path
             );
         }
+    }
+
+    #[test]
+    fn cdp_loopback_validation_and_clean_exit_preferences_patch_work() {
+        let (base, port) = parse_loopback_cdp_port("http://127.0.0.1:9222/").unwrap();
+        assert_eq!(base, "http://127.0.0.1:9222");
+        assert_eq!(port, 9222);
+        assert_eq!(
+            parse_loopback_cdp_port("http://localhost:9223").unwrap().1,
+            9223
+        );
+        assert!(parse_loopback_cdp_port("http://example.com:9222").is_err());
+        assert!(parse_loopback_cdp_port("file:///tmp/x").is_err());
+
+        assert_eq!(
+            browser_profile_slug("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            "edge"
+        );
+        assert_eq!(
+            browser_profile_slug(
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
+            ),
+            "brave"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let default_dir = dir.path().join("Default");
+        fs::create_dir_all(&default_dir).unwrap();
+        let pref_path = default_dir.join("Preferences");
+        fs::write(
+            &pref_path,
+            r#"{"profile":{"exit_type":"Crashed","exited_cleanly":false,"name":"Test"}}"#,
+        )
+        .unwrap();
+
+        mark_chromium_profile_clean_exit(dir.path());
+        let patched: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&pref_path).unwrap()).unwrap();
+        assert_eq!(patched["profile"]["exit_type"], "Normal");
+        assert_eq!(patched["profile"]["exited_cleanly"], true);
+        assert_eq!(patched["profile"]["name"], "Test");
+
+        let args = chromium_launch_args(9222, dir.path());
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=9222"));
+        assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
+        assert!(args.iter().any(|a| a == "--disable-sync"));
+        assert!(args.iter().any(|a| a == "--hide-crash-restore-bubble"));
     }
 
     #[tokio::test]
@@ -4044,9 +5178,10 @@ mod tests {
             protocol_version: None,
             server_instructions: None,
             tools_cache_ttl_ms: None,
+            preferred_browser_executable: None,
         };
 
-        let probe = probe_mcp_server_tools(&server)
+        let probe = probe_mcp_server_tools(&server, None)
             .await
             .expect("probe 2026 http mcp");
         assert_eq!(probe.protocol_version, "2026-07-28");
@@ -4067,12 +5202,168 @@ mod tests {
         );
         assert_eq!(probe.tools[1].name, "ping_tool");
 
-        let call_res = call_mcp_server_tool(&server, "echo", &serde_json::json!({})).await;
+        let call_res = call_mcp_server_tool(&server, None, "echo", &serde_json::json!({})).await;
         assert!(call_res.ok, "call failed: {}", call_res.output);
         assert!(call_res.output.contains("hello-2026"));
         assert!(call_res.output.contains("\"echoed\": true"));
 
         close_mcp_session(&server.id).await;
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn stdio_command_resolution_handles_windows_node_cli_volta_cmd_and_unix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Official Windows Node.js layout: node.exe + node_modules/npm/bin/npx-cli.js
+        let win_node_dir = tmp.path().join("nodejs");
+        let npm_bin = win_node_dir.join("node_modules").join("npm").join("bin");
+        fs::create_dir_all(&npm_bin).expect("create npm bin");
+        let node_exe = win_node_dir.join("node.exe");
+        let npx_cli = npm_bin.join("npx-cli.js");
+        let npx_cmd = win_node_dir.join("npx.cmd");
+        fs::write(&node_exe, b"").expect("node.exe");
+        fs::write(&npx_cli, b"").expect("npx-cli.js");
+        fs::write(&npx_cmd, b"").expect("npx.cmd");
+
+        let args = vec!["-y".to_string(), "chrome-devtools-mcp@latest".to_string()];
+        let (prog, resolved_args) =
+            resolve_stdio_command_in_dirs("npx", &args, std::slice::from_ref(&win_node_dir), true);
+        assert_eq!(PathBuf::from(&prog), node_exe);
+        assert_eq!(resolved_args.len(), 3);
+        assert_eq!(PathBuf::from(&resolved_args[0]), npx_cli);
+        assert_eq!(resolved_args[1], "-y");
+        assert_eq!(resolved_args[2], "chrome-devtools-mcp@latest");
+
+        // Explicit path to npx.cmd next to node.exe also upgrades to node.exe + npx-cli.js.
+        let (explicit_prog, explicit_args) =
+            resolve_stdio_command_in_dirs(&npx_cmd.to_string_lossy(), &args, &[], true);
+        assert_eq!(PathBuf::from(&explicit_prog), node_exe);
+        assert_eq!(PathBuf::from(&explicit_args[0]), npx_cli);
+
+        // 2. Volta layout: npx.exe only (no node_modules/npm/bin/npx-cli.js).
+        let volta_dir = tmp.path().join("volta");
+        fs::create_dir_all(&volta_dir).expect("create volta");
+        let volta_npx = volta_dir.join("npx.exe");
+        fs::write(&volta_npx, b"").expect("npx.exe");
+        let (volta_prog, volta_args) =
+            resolve_stdio_command_in_dirs("npx", &args, std::slice::from_ref(&volta_dir), true);
+        assert_eq!(PathBuf::from(&volta_prog), volta_npx);
+        assert_eq!(volta_args.len(), 2);
+
+        // 3. Scoop/custom shim layout: npx.cmd only.
+        let scoop_dir = tmp.path().join("scoop");
+        fs::create_dir_all(&scoop_dir).expect("create scoop");
+        let scoop_cmd = scoop_dir.join("npx.cmd");
+        fs::write(&scoop_cmd, b"").expect("npx.cmd");
+        let (scoop_prog, scoop_args) =
+            resolve_stdio_command_in_dirs("npx", &args, std::slice::from_ref(&scoop_dir), true);
+        assert_eq!(PathBuf::from(&scoop_prog), scoop_cmd);
+        assert_eq!(scoop_args.len(), 2);
+
+        // 4. Unix layout: resolves absolute path inside search_dirs.
+        let unix_dir = tmp.path().join("unix-bin");
+        fs::create_dir_all(&unix_dir).expect("create unix bin");
+        let unix_npx = unix_dir.join("npx");
+        fs::write(&unix_npx, b"").expect("unix npx");
+        let (unix_prog, unix_args) =
+            resolve_stdio_command_in_dirs("npx", &args, std::slice::from_ref(&unix_dir), false);
+        assert_eq!(PathBuf::from(&unix_prog), unix_npx);
+        assert_eq!(unix_args.len(), 2);
+    }
+
+    #[test]
+    fn managed_node_manifest_and_update_detection_work() {
+        let manifest = managed_runtimes_manifest().expect("embedded manifest parses");
+        assert_eq!(manifest.schema_version, 1);
+        assert!(manifest
+            .node_lts
+            .base_url
+            .starts_with("https://nodejs.org/dist/v"));
+        for target in [
+            "win-x64",
+            "win-arm64",
+            "darwin-arm64",
+            "darwin-x64",
+            "linux-x64",
+            "linux-arm64",
+        ] {
+            let art = manifest
+                .node_lts
+                .artifacts
+                .get(target)
+                .unwrap_or_else(|| panic!("missing artifact for {target}"));
+            assert!(
+                is_safe_archive_filename(&art.filename),
+                "unsafe filename {}",
+                art.filename
+            );
+            assert!(
+                is_valid_sha256_hex(&art.sha256),
+                "invalid sha256 for {target}"
+            );
+            assert!(validate_managed_node_download_url(&format!(
+                "{}/{}",
+                manifest.node_lts.base_url, art.filename
+            ))
+            .is_ok());
+        }
+
+        // Download URL guard rejects non-HTTPS and non-nodejs.org hosts.
+        assert!(validate_managed_node_download_url("http://nodejs.org/dist/a.zip").is_err());
+        assert!(validate_managed_node_download_url("https://evil.example/dist/a.zip").is_err());
+
+        // Simulated managed installation detects outdated version -> update_available = true.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let current = managed_node_current_dir(tmp.path());
+        if cfg!(windows) {
+            let npm_bin = current.join("node_modules").join("npm").join("bin");
+            fs::create_dir_all(&npm_bin).expect("create npm bin");
+            fs::write(current.join("node.exe"), b"").expect("node.exe");
+            fs::write(npm_bin.join("npx-cli.js"), b"").expect("npx-cli.js");
+        } else {
+            let bin = current.join("bin");
+            fs::create_dir_all(&bin).expect("create bin");
+            fs::write(bin.join("node"), b"").expect("node");
+            fs::write(bin.join("npx"), b"").expect("npx");
+        }
+
+        let old_receipt = InstalledNodeRuntimeReceipt {
+            version: "24.0.0".to_string(),
+            target: current_node_runtime_target()
+                .unwrap_or("linux-x64")
+                .to_string(),
+            sha256: "0".repeat(64),
+            installed_at_unix: 1_700_000_000,
+        };
+        write_private_file(
+            &managed_node_receipt_path(tmp.path()),
+            &serde_json::to_vec(&old_receipt).expect("serialize receipt"),
+        )
+        .expect("write receipt");
+
+        let status = detect_node_runtime_status(tmp.path());
+        assert!(status.available);
+        assert_eq!(status.source, "managed");
+        assert_eq!(status.managed_installed_version.as_deref(), Some("24.0.0"));
+        assert!(status.update_available);
+
+        // Managed search dir takes priority at index 0.
+        let dirs = augmented_mcp_search_dirs(Some(tmp.path()));
+        let expected_bin = managed_node_bin_dir(tmp.path(), cfg!(windows)).expect("managed bin");
+        assert_eq!(dirs.first(), Some(&expected_bin));
+
+        // Receipt matching target clears update_available.
+        let current_receipt = InstalledNodeRuntimeReceipt {
+            version: manifest.node_lts.version.clone(),
+            ..old_receipt
+        };
+        write_private_file(
+            &managed_node_receipt_path(tmp.path()),
+            &serde_json::to_vec(&current_receipt).expect("serialize receipt"),
+        )
+        .expect("write receipt");
+        let fresh = detect_node_runtime_status(tmp.path());
+        assert!(!fresh.update_available);
     }
 }
