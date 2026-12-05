@@ -3202,7 +3202,8 @@ async fn retire_conflicting_rpc_models_pre_evicts_only_other_rpc_instances() {
 
     let (rpc_old, _tx1) = fake_instance(Some([1u8; 32]), 1, true);
     let (local_only, _tx2) = fake_instance(None, 2, false);
-    let (rpc_same, _tx3) = fake_instance(Some([2u8; 32]), 3, true);
+    let (rpc_unmanaged, _tx3) = fake_instance(None, 3, true);
+    let (rpc_same, _tx4) = fake_instance(Some([2u8; 32]), 4, true);
 
     worker
         .inner
@@ -3215,18 +3216,29 @@ async fn retire_conflicting_rpc_models_pre_evicts_only_other_rpc_instances() {
     worker
         .inner
         .loaded_models
+        .insert("model-unmanaged-rpc".to_string(), rpc_unmanaged.clone());
+    worker
+        .inner
+        .loaded_models
         .insert("model-incoming".to_string(), rpc_same.clone());
 
     let retired = retire_conflicting_rpc_models(&worker.inner, "model-incoming", "model-incoming");
     assert_eq!(retired, 1);
     assert!(
         !worker.inner.loaded_models.contains_key("model-old-rpc"),
-        "previous RPC model must be evicted before opening new helper RPC tunnels"
+        "previous slice-planned RPC model must be evicted before opening new helper RPC tunnels"
     );
     assert!(rpc_old.is_failed());
     assert!(
         worker.inner.loaded_models.contains_key("model-local"),
         "non-RPC local model must remain warm"
+    );
+    assert!(
+        worker
+            .inner
+            .loaded_models
+            .contains_key("model-unmanaged-rpc"),
+        "unmanaged static RPC model must stay governed by max_loaded_models"
     );
     assert!(worker.inner.loaded_models.contains_key("model-incoming"));
 }

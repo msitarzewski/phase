@@ -729,16 +729,22 @@ fn retire_stale_slice_plans(inner: &Inner, quorum: &QuorumHandle) {
     }
 }
 
-/// Retire any other loaded model that holds cluster `--rpc` helper tunnels
-/// before spawning a replacement RPC-offloaded model. `llama.cpp` `rpc-server`
-/// helpers serve one active client cleanly and keep VRAM pinned until the
-/// previous `llama-server` exits, so overlapping two RPC loads causes the
-/// incoming model to stall at the 5s RPC attachment deadline.
+/// Retire any other loaded slice-planned cluster RPC model before spawning a
+/// replacement slice-planned RPC model. Under `cluster_quorum`, helper
+/// `rpc-server` processes dedicate their shared VRAM budget and single active
+/// RPC session to the active slice-planned model, so overlapping two
+/// slice-planned RPC loads causes the incoming model to stall at the 5s helper
+/// attachment deadline. Unmanaged static `rpc_peer_offload` models
+/// (`plan_fingerprint.is_none()`) remain governed by `max_loaded_models`.
 fn retire_conflicting_rpc_models(inner: &Inner, incoming_key: &str, incoming_model: &str) -> usize {
     let conflicting: Vec<(String, u64)> = inner
         .loaded_models
         .iter()
-        .filter(|entry| entry.key() != incoming_key && entry.value().uses_rpc_offload)
+        .filter(|entry| {
+            entry.key() != incoming_key
+                && entry.value().uses_rpc_offload
+                && entry.value().plan_fingerprint.is_some()
+        })
         .map(|entry| (entry.key().clone(), entry.value().instance))
         .collect();
     let mut retired = 0usize;
@@ -748,7 +754,7 @@ fn retire_conflicting_rpc_models(inner: &Inner, incoming_key: &str, incoming_mod
             tracing::info!(
                 retired_model = %key,
                 incoming_model = %incoming_model,
-                "retiring previous cluster RPC model before loading replacement"
+                "retiring previous slice-planned cluster RPC model before loading replacement"
             );
         }
     }
@@ -1295,7 +1301,7 @@ impl LlamaCppWorker {
         }
         // Instances retired for a changed slice plan still hold device (and
         // helper) memory until their children stop: never overlap them.
-        if offloads {
+        if offloads && wanted_plan.is_some() {
             retire_conflicting_rpc_models(&self.inner, &load_key, model_id);
         }
         self.await_retired_teardown().await;
