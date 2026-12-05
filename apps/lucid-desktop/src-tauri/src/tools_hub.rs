@@ -3890,6 +3890,7 @@ fn mark_chromium_profile_clean_exit(profile_dir: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_macos_app_bundle(executable_path: &str) -> Option<PathBuf> {
     let marker = ".app/Contents/MacOS/";
     if let Some(idx) = executable_path.find(marker) {
