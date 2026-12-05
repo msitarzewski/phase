@@ -441,6 +441,10 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
     } else if body.starts_with("Access is not authorized.") {
         "This device doesn’t have access to the model. Ask its owner for a valid invitation."
     } else if status == StatusCode::INTERNAL_SERVER_ERROR
+        && body.starts_with("Remote cluster helper did not attach")
+    {
+        "A remote cluster helper didn’t attach in time while switching models. Try again in a moment."
+    } else if status == StatusCode::INTERNAL_SERVER_ERROR
         && body.starts_with("Cluster helper GPU ran out of memory")
     {
         "A cluster helper GPU ran out of memory while loading this model. Close other GPU apps on that helper or lower its share budget."

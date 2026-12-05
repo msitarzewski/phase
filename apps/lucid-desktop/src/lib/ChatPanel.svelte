@@ -5032,7 +5032,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 64px clamp(16px, 4vw, 40px) 156px;
+    padding: 64px clamp(16px, 4vw, 40px) 184px;
     user-select: text;
   }
 
@@ -5078,7 +5078,7 @@
     gap: 9px;
     color: var(--text-secondary);
     font-size: 13px;
-    padding: 4px 0;
+    padding: 6px 0 18px;
   }
 
   .thinking-dots {

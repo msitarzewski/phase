@@ -39,6 +39,17 @@
   let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
   let helperSeries = $state<HelperSeries[]>([]);
   let cancellingLoad = $state(false);
+  let alwaysOnTop = $state(false);
+
+  async function toggleAlwaysOnTop() {
+    const next = !alwaysOnTop;
+    alwaysOnTop = next;
+    try {
+      await lucidApi.setMonitorAlwaysOnTop(next);
+    } catch {
+      alwaysOnTop = !next;
+    }
+  }
 
   let prevSampleMs: number | null = null;
   let prevHelperBytes = new Map<string, { tx: number; rx: number }>();
@@ -553,12 +564,26 @@
         Metrics
       </button>
     </div>
-    <div class="header-trail" data-tauri-drag-region="deep">
+    <div class="header-trail" data-tauri-drag-region="false">
       {#if viewMode === "metrics"}
         <span class="privacy-tag" title="No prompts, replies, IPs, hostnames, or peer IDs are shown">
           Metadata only
         </span>
       {/if}
+      <button
+        type="button"
+        class="pin-btn"
+        class:active={alwaysOnTop}
+        onclick={toggleAlwaysOnTop}
+        aria-pressed={alwaysOnTop}
+        title={alwaysOnTop ? "Unpin window (stop keeping on top)" : "Pin Activity Monitor on top of other windows"}
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5.5 2.5h5l-.8 3.6 2.1 2.1v1.3H4.2V8.2l2.1-2.1-.8-3.6Z" />
+          <path d="M8 9.5V14" />
+        </svg>
+        <span class="pin-label">{alwaysOnTop ? "Pinned" : "Pin"}</span>
+      </button>
     </div>
   </header>
 
@@ -1286,8 +1311,36 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    min-width: 68px;
+    gap: 6px;
+    min-width: 56px;
     min-height: 24px;
+  }
+
+  .pin-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--hud-pill-border);
+    background: var(--hud-pill-bg);
+    color: var(--hud-text-muted);
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    white-space: nowrap;
+  }
+
+  .pin-btn:hover {
+    color: var(--hud-text);
+    border-color: var(--hud-text-muted);
+  }
+
+  .pin-btn.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: var(--hud-accent-text);
   }
 
   .privacy-tag {
@@ -2072,5 +2125,47 @@
     margin: 2px 0;
     font-size: 11px;
     line-height: 1.45;
+  }
+
+  /* Responsive compact layout for small / corner-tucked windows */
+  @media (max-width: 390px) {
+    .hud {
+      padding: 4px 8px 10px;
+      gap: 6px;
+    }
+
+    .panel {
+      padding: 8px;
+      gap: 6px;
+    }
+
+    .header-lead {
+      min-width: 48px;
+    }
+
+    .privacy-tag,
+    .pin-label {
+      display: none;
+    }
+
+    .flow-legend {
+      flex-wrap: wrap;
+      gap: 4px 8px;
+      justify-content: flex-start;
+    }
+  }
+
+  @media (max-width: 340px) {
+    .header-lead {
+      min-width: 0;
+    }
+
+    .hud-header {
+      grid-template-columns: auto 1fr auto;
+    }
+
+    .panel-label {
+      font-size: 10px;
+    }
   }
 </style>

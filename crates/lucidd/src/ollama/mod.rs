@@ -1368,6 +1368,9 @@ fn public_dispatch_error(error: &RouterError) -> &'static str {
         RouterError::Relay(detail) if detail.contains("not authorized") => {
             "Access is not authorized. Join with a valid network invitation."
         }
+        RouterError::Relay(detail) if detail.contains("trusted-circle RPC") => {
+            "Remote cluster helper did not attach in time while loading this model. Retry in a moment."
+        }
         RouterError::Relay(_) => "Network model request failed. Check your connection or retry.",
         RouterError::Worker(detail) => {
             let lower = detail.to_string().to_ascii_lowercase();

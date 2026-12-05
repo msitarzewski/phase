@@ -687,6 +687,8 @@ struct LoadedModel {
     /// Unique per spawned instance, so retiring one never removes a newer
     /// replacement stored under the same key.
     instance: u64,
+    /// True when this instance holds active cluster `--rpc` tunnels to helpers.
+    uses_rpc_offload: bool,
 }
 
 /// Clears a model's "loading" quorum state however the load ends.
@@ -725,6 +727,32 @@ fn retire_stale_slice_plans(inner: &Inner, quorum: &QuorumHandle) {
             tracing::info!(model = %key, "retired a model whose slice plan changed");
         }
     }
+}
+
+/// Retire any other loaded model that holds cluster `--rpc` helper tunnels
+/// before spawning a replacement RPC-offloaded model. `llama.cpp` `rpc-server`
+/// helpers serve one active client cleanly and keep VRAM pinned until the
+/// previous `llama-server` exits, so overlapping two RPC loads causes the
+/// incoming model to stall at the 5s RPC attachment deadline.
+fn retire_conflicting_rpc_models(inner: &Inner, incoming_key: &str, incoming_model: &str) -> usize {
+    let conflicting: Vec<(String, u64)> = inner
+        .loaded_models
+        .iter()
+        .filter(|entry| entry.key() != incoming_key && entry.value().uses_rpc_offload)
+        .map(|entry| (entry.key().clone(), entry.value().instance))
+        .collect();
+    let mut retired = 0usize;
+    for (key, instance) in conflicting {
+        if retire_instance(inner, &key, instance) {
+            retired += 1;
+            tracing::info!(
+                retired_model = %key,
+                incoming_model = %incoming_model,
+                "retiring previous cluster RPC model before loading replacement"
+            );
+        }
+    }
+    retired
 }
 
 /// Remove and shut down the instance `instance` stored under `key`, if that
@@ -1267,6 +1295,9 @@ impl LlamaCppWorker {
         }
         // Instances retired for a changed slice plan still hold device (and
         // helper) memory until their children stop: never overlap them.
+        if offloads {
+            retire_conflicting_rpc_models(&self.inner, &load_key, model_id);
+        }
         self.await_retired_teardown().await;
 
         // SEC-04: confine the resolved path to `model_dir`. Any traversal
@@ -1574,6 +1605,7 @@ impl LlamaCppWorker {
                 .inner
                 .next_instance
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            uses_rpc_offload: offloads,
         });
         drop(load_report);
         // `load_gate` makes this insert a single-flight commit. Keep the

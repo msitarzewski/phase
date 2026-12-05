@@ -796,12 +796,12 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     let mut builder =
         WebviewWindowBuilder::new(app, "monitor", WebviewUrl::App("index.html#monitor".into()))
             .title("LUCID Activity Monitor")
-            .inner_size(456.0, 560.0)
-            .min_inner_size(390.0, 420.0)
+            .inner_size(368.0, 448.0)
+            .min_inner_size(280.0, 320.0)
             .resizable(true)
-            .minimizable(false)
-            .maximizable(false)
-            .always_on_top(true);
+            .minimizable(true)
+            .maximizable(true)
+            .always_on_top(false);
     if let Some(native_theme) = theme.to_tauri_theme() {
         builder = builder.theme(Some(native_theme));
     }

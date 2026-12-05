@@ -21,6 +21,7 @@ fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
         plan_fingerprint: None,
         instance: 0,
+        uses_rpc_offload: false,
     })
 }
 
@@ -1100,6 +1101,7 @@ async fn closing_rpc_gate_at_runtime_kills_resident_rpc_backed_children() {
         )),
         plan_fingerprint: None,
         instance: 0,
+        uses_rpc_offload: true,
     });
     worker
         .inner
@@ -1139,6 +1141,7 @@ async fn shutdown_signals_supervisor_and_wait_stopped_observes_completion() {
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
         plan_fingerprint: None,
         instance: 0,
+        uses_rpc_offload: false,
     };
     assert!(!model.wait_stopped(Duration::from_millis(50)).await);
     model.shutdown();
@@ -2771,6 +2774,7 @@ fn fake_instance(
         )),
         plan_fingerprint: plan,
         instance,
+        uses_rpc_offload: offloads,
     });
     (model, stopped_tx)
 }
@@ -3129,6 +3133,7 @@ async fn unload_idle_other_models_preserves_target_busy_and_embeddings() {
             residency: Arc::new(Residency::healthy(model_id, emb, false, SystemTime::now())),
             plan_fingerprint: None,
             instance,
+            uses_rpc_offload: false,
         })
     };
 
@@ -3181,4 +3186,47 @@ async fn unload_idle_other_models_preserves_target_busy_and_embeddings() {
     assert!(!worker.inner.loaded_models.contains_key("model-b"));
     assert!(!worker.inner.loaded_models.contains_key("model-busy"));
     assert!(worker.inner.loaded_models.contains_key("model-a\u{0}emb"));
+}
+
+#[tokio::test]
+async fn retire_conflicting_rpc_models_pre_evicts_only_other_rpc_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            server_binary_path: test_llama_binary().to_path_buf(),
+            model_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        },
+    );
+
+    let (rpc_old, _tx1) = fake_instance(Some([1u8; 32]), 1, true);
+    let (local_only, _tx2) = fake_instance(None, 2, false);
+    let (rpc_same, _tx3) = fake_instance(Some([2u8; 32]), 3, true);
+
+    worker
+        .inner
+        .loaded_models
+        .insert("model-old-rpc".to_string(), rpc_old.clone());
+    worker
+        .inner
+        .loaded_models
+        .insert("model-local".to_string(), local_only.clone());
+    worker
+        .inner
+        .loaded_models
+        .insert("model-incoming".to_string(), rpc_same.clone());
+
+    let retired = retire_conflicting_rpc_models(&worker.inner, "model-incoming", "model-incoming");
+    assert_eq!(retired, 1);
+    assert!(
+        !worker.inner.loaded_models.contains_key("model-old-rpc"),
+        "previous RPC model must be evicted before opening new helper RPC tunnels"
+    );
+    assert!(rpc_old.is_failed());
+    assert!(
+        worker.inner.loaded_models.contains_key("model-local"),
+        "non-RPC local model must remain warm"
+    );
+    assert!(worker.inner.loaded_models.contains_key("model-incoming"));
 }
