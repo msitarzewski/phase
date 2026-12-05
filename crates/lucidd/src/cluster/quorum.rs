@@ -83,12 +83,13 @@ pub const QUORUM_REFUSAL_PREFIX: &str = "cluster quorum not met";
 /// Helpers one coordinator plans with (16 RPC devices minus itself).
 pub const MAX_QUORUM_HELPERS: usize = 15;
 /// Round-trip time ceiling (ms) considered LAN-fast for opportunistic `Spread`
-/// sharding and remote home-cluster delegation. Helpers above this threshold
-/// are treated as WAN peers (e.g. coffee shop <-> home over Tailscale/VPN):
+/// sharding and remote home-cluster delegation. Home Ethernet (1-5ms) and home
+/// Wi-Fi with capacity-offer signing (8-30ms) stay under this ceiling; coffee-
+/// shop / cellular WAN links (60-200ms+) sit well above it:
 /// - Locally-fitting models stay local instead of spilling onto WAN links.
 /// - Sharded models prefer delegating to an enrolled home coordinator over
 ///   `/phase/job-relay/2.0.0` when available.
-pub const WAN_RTT_THRESHOLD_MS: u32 = 15;
+pub const WAN_RTT_THRESHOLD_MS: u32 = 35;
 /// How often the engine wakes to check which helpers are due.
 const ENGINE_TICK: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_OFFER_REQUESTS: usize = phase_net::MAX_OUTBOUND_CAPACITY_OFFERS;
@@ -385,8 +386,11 @@ struct HelperRecord {
     status: HelperStatus,
     /// Latest observed live transport path (`"direct"`, `"dcutr"`, `"relayed"`, `"unknown"`).
     path: Option<String>,
-    /// Smoothed round-trip time (ms) measured across recent capacity-offer polls.
+    /// Windowed minimum round-trip time (ms) across the last 3 capacity-offer
+    /// polls (BBR-style RTprop filter: rejects transient Wi-Fi wake / QUIC
+    /// reconnect spikes while snapping down immediately upon returning to LAN).
     rtt_ms: Option<u32>,
+    rtt_samples: std::collections::VecDeque<u32>,
     excluded_until: Option<Instant>,
     last_polled: Option<Instant>,
 }
@@ -402,9 +406,23 @@ impl HelperRecord {
             status: HelperStatus::Stale,
             path: None,
             rtt_ms: None,
+            rtt_samples: std::collections::VecDeque::with_capacity(3),
             excluded_until: None,
             last_polled: None,
         }
+    }
+
+    fn record_rtt(&mut self, sample_rtt_ms: u32) {
+        if self.rtt_samples.len() >= 3 {
+            self.rtt_samples.pop_front();
+        }
+        self.rtt_samples.push_back(sample_rtt_ms);
+        self.rtt_ms = self.rtt_samples.iter().copied().min();
+    }
+
+    fn clear_rtt(&mut self) {
+        self.rtt_samples.clear();
+        self.rtt_ms = None;
     }
 
     fn excluded(&self, now: Instant) -> bool {
@@ -1186,7 +1204,11 @@ fn reevaluate(
                 let fewer = candidate
                     .as_ref()
                     .is_some_and(|next| next.helpers.len() < active.helpers.len());
-                if !helpers_ok || reshaped || force || (idle && fewer) {
+                let spread_gained_helpers = spread_mode == ClusterSpreadMode::Spread
+                    && candidate
+                        .as_ref()
+                        .is_some_and(|next| next.helpers.len() > active.helpers.len());
+                if !helpers_ok || reshaped || force || (idle && (fewer || spread_gained_helpers)) {
                     candidate
                 } else {
                     Some(active.clone())
@@ -1629,10 +1651,7 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
         PollOutcome::Offer(offer, sample_rtt_ms) if offer.offer().serving => {
             helper.missed = 0;
             helper.consecutive_ok = helper.consecutive_ok.saturating_add(1);
-            helper.rtt_ms = Some(match helper.rtt_ms {
-                Some(prev) => ((u64::from(prev) * 3 + u64::from(sample_rtt_ms)) / 4) as u32,
-                None => sample_rtt_ms,
-            });
+            helper.record_rtt(sample_rtt_ms);
             helper.offer = Some(offer);
             if helper.consecutive_ok >= STABLE_OFFERS_TO_COUNT {
                 helper.counted = true;
@@ -1646,16 +1665,18 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
         PollOutcome::Offer(offer, sample_rtt_ms) => {
             // The helper answers but its RPC server is down: it cannot hold
             // slices right now.
-            helper.rtt_ms = Some(sample_rtt_ms);
+            helper.record_rtt(sample_rtt_ms);
             helper.offer = Some(offer);
             helper.drop_now(HelperStatus::Stale);
         }
         PollOutcome::Refused => {
             helper.offer = None;
+            helper.clear_rtt();
             helper.drop_now(HelperStatus::Refused);
         }
         PollOutcome::UpdateRequired => {
             helper.offer = None;
+            helper.clear_rtt();
             helper.drop_now(HelperStatus::UpdateRequired);
         }
         PollOutcome::RateLimited => {}
@@ -1665,7 +1686,7 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             if helper.missed >= MISSED_POLLS_TO_DROP {
                 helper.counted = false;
                 helper.offer = None;
-                helper.rtt_ms = None;
+                helper.clear_rtt();
                 helper.status = HelperStatus::Stale;
             }
         }

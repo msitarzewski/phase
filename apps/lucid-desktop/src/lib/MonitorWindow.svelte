@@ -98,13 +98,13 @@
     switch (path) {
       case "direct":
         if (rttMs !== null) {
-          return rttMs > 15 ? `WAN · ${rttMs}ms` : `LAN · ${rttMs}ms`;
+          return rttMs > 35 ? `WAN ${rttMs}ms` : `LAN ${rttMs}ms`;
         }
         return "LAN";
       case "dcutr":
-        return rttMs !== null ? `DCUtR · ${rttMs}ms` : "DCUtR";
+        return rttMs !== null ? `DCUtR ${rttMs}ms` : "DCUtR";
       case "relayed":
-        return rttMs !== null ? `Relay · ${rttMs}ms` : "Relay";
+        return rttMs !== null ? `Relay ${rttMs}ms` : "Relay";
       default:
         return "Offline";
     }
@@ -230,6 +230,7 @@
     activeReq ?? telemetry?.recent_requests[0] ?? null,
   );
   let isCircleClient = $derived(latestReq?.endpoint === "circle");
+  let isRemoteDelegated = $derived(latestReq?.route === "peer");
   let activeStageIndex = $derived.by(() => {
     if (!latestReq) return -1;
     switch (latestReq.phase) {
@@ -277,12 +278,13 @@
   let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
   let localActive = $derived(Boolean(activeReq && activeReq.route !== "peer"));
   let localReady = $derived(
-    Boolean(
-      (localSlices ?? 0) > 0 ||
-        (telemetry?.cluster.resident_models.length ?? 0) > 0 ||
-        latestReq?.route === "local" ||
-        latestReq?.route === "trusted-circle-sharded",
-    ),
+    !isRemoteDelegated &&
+      Boolean(
+        (localSlices ?? 0) > 0 ||
+          (telemetry?.cluster.resident_models.length ?? 0) > 0 ||
+          latestReq?.route === "local" ||
+          latestReq?.route === "trusted-circle-sharded",
+      ),
   );
   let latestVerified = $derived(
     latestReq?.phase === "done" &&
@@ -342,8 +344,34 @@
   }
 
   let flowNodes = $derived.by<FlowNode[]>(() => {
-    const remoteItems: Omit<FlowNode, "x" | "width">[] =
-      helperSeries.length > 0
+    const remoteItems: Omit<FlowNode, "x" | "width">[] = isRemoteDelegated
+      ? [
+          {
+            key: "delegated-remote-peer",
+            label: "Remote Peer",
+            isLocal: false,
+            isCirclePeer: true,
+            online: true,
+            slicePct: null,
+            slices: null,
+            backend: null,
+            layers: null,
+            path: "direct",
+            pathText:
+              latestReq?.trust_label === "remote-receipt-verified"
+                ? "Trusted Circle · Verified"
+                : "Trusted Circle · Delegated",
+            activeTunnels: 1,
+            txRate: 0,
+            rxRate: 0,
+            txTotal: 0,
+            rxTotal: 0,
+            dedupHits: 0,
+            dedupSavedBytes: 0,
+            hydration: null,
+          },
+        ]
+      : helperSeries.length > 0
         ? helperSeries.map((h) => {
             const backendLabel = formatBackendName(h.backend);
             const pathLabel = flowPathBadge(h.path, h.rttMs);
@@ -654,10 +682,14 @@
         {/each}
 
         <!-- Protocol trunk badge positioned over remote helper / circle links -->
-        {#if helperCount > 0 || circlePeers.length > 0}
+        {#if isRemoteDelegated || helperCount > 0 || circlePeers.length > 0}
           <rect x="72" y="191" width="144" height="17" rx="8.5" class="flow-proto-pill" />
           <text x="144" y="203" text-anchor="middle" class="flow-proto-text">
-            {helperCount > 0 ? "Noise · /phase/shard-rpc" : "Noise · /phase/inference"}
+            {isRemoteDelegated
+              ? "Noise · /phase/job-relay"
+              : helperCount > 0
+                ? "Noise · /phase/shard-rpc"
+                : "Noise · /phase/inference"}
           </text>
         {/if}
 
@@ -763,7 +795,9 @@
         <!-- Bottom Compute Nodes: Helpers + Local GPU -->
         {#each flowNodes as node, idx (node.key)}
           {@const left = node.x - node.width / 2}
-          {@const idleHelper = !node.isLocal && node.slices === 0 && node.activeTunnels === 0}
+          {@const idleHelper = node.isLocal
+            ? isRemoteDelegated
+            : node.slices === 0 && node.activeTunnels === 0}
           <g class="flow-node" class:idle-helper-node={idleHelper}>
             <rect
               x={left}
@@ -821,15 +855,20 @@
               </text>
             {/if}
             <text x={left + 10} y="274" class="flow-node-sub">
-              {truncateLabel(node.pathText, node.width < 140 ? 22 : 30)}
+              {truncateLabel(node.pathText, node.width < 140 ? 26 : 34)}
             </text>
             {#if node.isLocal}
-              <text x={left + 10} y="292" class="flow-node-mono">
-                {currentTokS > 0 ? `${currentTokS.toFixed(1)} tok/s` : "Ready"}
-              </text>
-              <text x={left + 10} y="310" class="flow-node-sub">
-                {telemetry?.cluster.resident_models.length ? "Model resident" : "On-demand load"}
-              </text>
+              {#if isRemoteDelegated}
+                <text x={left + 10} y="292" class="flow-node-mono">Standby</text>
+                <text x={left + 10} y="310" class="flow-node-sub">Delegated to home peer</text>
+              {:else}
+                <text x={left + 10} y="292" class="flow-node-mono">
+                  {currentTokS > 0 ? `${currentTokS.toFixed(1)} tok/s` : "Ready"}
+                </text>
+                <text x={left + 10} y="310" class="flow-node-sub">
+                  {telemetry?.cluster.resident_models.length ? "Model resident" : "On-demand load"}
+                </text>
+              {/if}
             {:else if node.isCirclePeer}
               <text x={left + 10} y="292" class="flow-node-mono">
                 {node.online
@@ -837,11 +876,17 @@
                     ? currentTokS > 0
                       ? `${currentTokS.toFixed(1)} tok/s`
                       : "Streaming…"
-                    : "Circle ready"
+                    : latestReq?.route === "peer" && latestReq.tok_per_s > 0
+                      ? `${latestReq.tok_per_s.toFixed(1)} tok/s`
+                      : "Circle ready"
                   : "Offline"}
               </text>
               <text x={left + 10} y="310" class="flow-node-sub">
-                {node.online ? pathBadge(node.path) : "Not connected"}
+                {node.online
+                  ? isRemoteDelegated
+                    ? "Coordinated at home"
+                    : pathBadge(node.path)
+                  : "Not connected"}
               </text>
             {:else if node.hydration && node.hydration.state === "hydrating"}
               <text x={left + 10} y="292" class="flow-node-mono tx-fill">

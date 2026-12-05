@@ -1024,4 +1024,24 @@ async fn spread_mode_skips_wan_helpers_when_model_fits_locally_but_uses_them_whe
             max_helper_rtt_ms: Some(45),
         }
     );
+
+    // Returning home to LAN snaps windowed min-RTT immediately on the very next poll,
+    // and a single transient Wi-Fi wake spike (1500ms) does not kick it back to WAN.
+    cluster.poll().await;
+    assert!(
+        cluster.handle.pool_summary().online_helpers[0]
+            .rtt_ms
+            .is_some_and(|ms| ms <= WAN_RTT_THRESHOLD_MS),
+        "returning to home LAN must snap RTT below WAN threshold immediately"
+    );
+    {
+        let mut state = cluster.handle.lock();
+        state.helpers[0].record_rtt(1500);
+    }
+    assert!(
+        cluster.handle.pool_summary().online_helpers[0]
+            .rtt_ms
+            .is_some_and(|ms| ms <= WAN_RTT_THRESHOLD_MS),
+        "single transient wake spike must not classify a home LAN helper as WAN"
+    );
 }
