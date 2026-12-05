@@ -1770,7 +1770,7 @@
         ? `When asked about current events, news, market prices, recent releases, or anything time-sensitive, use your web search tools anchored to ${currentYear} / today's date rather than guessing from older training data.`
         : "",
       hasChromeDevTools
-        ? "You have Chrome DevTools browser tools enabled for live JavaScript-rendered and logged-in web pages. Prefer browser navigation and snapshot/script tools over raw web_fetch when a page relies on client-side rendering, interactive state, or an active login."
+        ? "You have Chrome DevTools browser tools enabled for live JavaScript-rendered and logged-in web pages. Prefer browser tools over raw web_fetch when a page relies on client-side rendering, interactive state, or an active login. After opening or navigating a page, use evaluate_script first to read rendered content cleanly in fewer tokens (for example reading main/article or document.body.innerText, headings, tables, or links). Reserve take_snapshot for when you need element UIDs to click, fill forms, or interact with page controls."
         : "",
     ]
       .filter(Boolean)

@@ -3909,47 +3909,56 @@ fn run_inference<D: SseFrameDecoder>(
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 let status = r.status();
-                match read_limited_body(r, MAX_BACKEND_ERROR_BODY_BYTES).await {
-                    Err(error) => {
-                        if matches!(error, BackendBodyReadError::TooLarge { .. }) {
-                            // A backend that violates its response envelope is
-                            // not safe to reuse. Dropping the response cancels
-                            // the request; shutdown also terminates the child.
-                            model.shutdown();
+                let structured_error_type =
+                    match read_limited_body(r, MAX_BACKEND_ERROR_BODY_BYTES).await {
+                        Err(error) => {
+                            if matches!(error, BackendBodyReadError::TooLarge { .. }) {
+                                // A backend that violates its response envelope is
+                                // not safe to reuse. Dropping the response cancels
+                                // the request; shutdown also terminates the child.
+                                model.shutdown();
+                            }
+                            tracing::warn!(
+                                port = model.port,
+                                endpoint,
+                                status = %status,
+                                error = %error,
+                                "llama-server returned non-success status with unreadable error body"
+                            );
+                            yield emit_final_error(
+                                &mut producer,
+                                &identity,
+                                manifest_hash,
+                                0,
+                                0,
+                                started_at,
+                                format!("llama-server returned {status}; {error}"),
+                            );
+                            return;
                         }
-                        tracing::warn!(
-                            port = model.port,
-                            endpoint,
-                            status = %status,
-                            error = %error,
-                            "llama-server returned non-success status with unreadable error body"
-                        );
-                        yield emit_final_error(
-                            &mut producer,
-                            &identity,
-                            manifest_hash,
-                            0,
-                            0,
-                            started_at,
-                            format!("llama-server returned {status}; {error}"),
-                        );
-                        return;
-                    }
-                    Ok(body_bytes) => {
-                        let error_type = extract_llama_error_type(&body_bytes);
-                        tracing::warn!(
-                            port = model.port,
-                            endpoint,
-                            status = %status,
-                            error_type = error_type.as_deref().unwrap_or("unknown"),
-                            body_bytes = body_bytes.len(),
-                            "llama-server returned non-success status"
-                        );
-                    }
-                }
+                        Ok(body_bytes) => {
+                            let error_type = extract_llama_error_type(&body_bytes);
+                            tracing::warn!(
+                                port = model.port,
+                                endpoint,
+                                status = %status,
+                                error_type = error_type.as_deref().unwrap_or("unknown"),
+                                body_bytes = body_bytes.len(),
+                                "llama-server returned non-success status"
+                            );
+                            error_type
+                        }
+                    };
                 // Do not echo raw backend error text into signed receipts or
                 // remote error responses: backend messages may quote prompt
-                // fragments or internal paths.
+                // fragments or internal paths. Only fixed static reason codes
+                // (such as `exceed_context_size_error`) are surfaced.
+                let final_reason =
+                    if structured_error_type.as_deref() == Some("exceed_context_size_error") {
+                        "context window exceeded (exceed_context_size_error)".to_string()
+                    } else {
+                        format!("llama-server returned {status}")
+                    };
                 yield emit_final_error(
                     &mut producer,
                     &identity,
@@ -3957,7 +3966,7 @@ fn run_inference<D: SseFrameDecoder>(
                     0,
                     0,
                     started_at,
-                    format!("llama-server returned {status}"),
+                    final_reason,
                 );
                 return;
             }

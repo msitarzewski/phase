@@ -6301,6 +6301,20 @@ fn execution_failure_reason(
     if queue_wait_timed_out(terminal) {
         return Some(QUEUE_WAIT_TIMEOUT_RESPONSE.to_string());
     }
+    if terminal
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("exceed_context_size_error"))
+    {
+        tracing::warn!(
+            reason = "context_window_exceeded",
+            "model execution exceeded active context window"
+        );
+        return Some(
+            "context window exceeded: prompt and tool output exceed the active context size"
+                .to_string(),
+        );
+    }
     if terminal.output_error.is_none() && terminal.error.is_some() {
         // SEC-10: worker/peer diagnostic text can quote prompts, tool
         // arguments or tool results; log a fixed reason code only.

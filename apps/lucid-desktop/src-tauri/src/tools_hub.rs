@@ -37,7 +37,7 @@ use super::CREATE_NO_WINDOW;
 use super::{configured_tor_socks5_proxy, require_main_window, write_private_file, AppController};
 
 const TOOLS_STATE_FILE: &str = "tools-hub.json";
-const MAX_TOOL_OUTPUT_CHARS: usize = 20_000;
+const MAX_TOOL_OUTPUT_CHARS: usize = 48_000;
 const MAX_FETCH_BODY_BYTES: usize = 256 * 1024;
 const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
 /// Startup / `tools/list` timeout allows cold `npx -y` package download on
@@ -350,12 +350,33 @@ fn mcp_tool_wire_name(server: &McpServerConfig, tool_name: &str) -> String {
     format!("mcp__{server_slug}__{clean_tool}")
 }
 
+fn tool_output_char_budget(ctx_size: u32) -> usize {
+    match ctx_size {
+        0..=8_192 => 7_500,
+        8_193..=16_384 => 15_000,
+        16_385..=32_768 => 26_000,
+        _ => 44_000,
+    }
+}
+
 fn truncate_output(text: &str) -> String {
     if text.chars().count() <= MAX_TOOL_OUTPUT_CHARS {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
-    out.push_str("\n\n[Output truncated to fit context budget]");
+    text.chars().take(MAX_TOOL_OUTPUT_CHARS).collect()
+}
+
+fn truncate_output_for_context(text: &str, ctx_size: u32) -> String {
+    let limit = tool_output_char_budget(ctx_size);
+    let total_chars = text.chars().count();
+    if total_chars <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    let ctx_k = (ctx_size.max(1024)) / 1024;
+    out.push_str(&format!(
+        "\n\n[Output truncated from {total_chars} to {limit} chars to fit the active {ctx_k}K context window. For heavy web pages, use evaluate_script with targeted DOM selectors to read specific sections, or increase Context Size in LUCID Settings.]"
+    ));
     out
 }
 
@@ -3307,47 +3328,54 @@ pub async fn execute_chat_tool(
     require_main_window(&window)?;
     let tor_proxy = tor_proxy_addr().map_err(|e| e.to_string())?;
     let state = load_tools_state(&ctrl.state_dir);
+    let ctx_size = ctrl.prefs.lock().await.llama_ctx_size;
 
-    match tool_name.as_str() {
-        "date_time" if state.builtins.date_time => Ok(run_date_time()),
-        "calculate" if state.builtins.calculate => Ok(run_calculate(&arguments)),
-        "web_search" if state.builtins.web_search => {
-            Ok(run_web_search(&arguments, tor_proxy).await)
+    let mut result = match tool_name.as_str() {
+        "date_time" if state.builtins.date_time => run_date_time(),
+        "calculate" if state.builtins.calculate => run_calculate(&arguments),
+        "web_search" if state.builtins.web_search => run_web_search(&arguments, tor_proxy).await,
+        "web_fetch" if state.builtins.web_fetch => run_web_fetch(&arguments, tor_proxy).await,
+        "list_local_folder" if state.builtins.local_files => {
+            run_list_local_folder(&arguments, &state.builtins.allowed_folders)
         }
-        "web_fetch" if state.builtins.web_fetch => Ok(run_web_fetch(&arguments, tor_proxy).await),
-        "list_local_folder" if state.builtins.local_files => Ok(run_list_local_folder(
-            &arguments,
-            &state.builtins.allowed_folders,
-        )),
-        "read_local_file" if state.builtins.local_files => Ok(run_read_local_file(
-            &arguments,
-            &state.builtins.allowed_folders,
-        )),
+        "read_local_file" if state.builtins.local_files => {
+            run_read_local_file(&arguments, &state.builtins.allowed_folders)
+        }
         _ => {
             if tor_proxy.is_some() {
-                return Ok(ToolExecutionResult {
+                ToolExecutionResult {
                     ok: false,
                     output: "External MCP tools are disabled in Tor / TailsOS mode.".to_string(),
                     source: "Security Gate".to_string(),
-                });
-            }
-            for server in &state.mcp_servers {
-                if !server.enabled {
-                    continue;
                 }
-                for tool in &server.discovered_tools {
-                    if tool.enabled && mcp_tool_wire_name(server, &tool.name) == tool_name {
-                        return Ok(call_mcp_server_tool(server, &tool.name, &arguments).await);
+            } else {
+                let mut matched = None;
+                for server in &state.mcp_servers {
+                    if !server.enabled {
+                        continue;
+                    }
+                    for tool in &server.discovered_tools {
+                        if tool.enabled && mcp_tool_wire_name(server, &tool.name) == tool_name {
+                            matched =
+                                Some(call_mcp_server_tool(server, &tool.name, &arguments).await);
+                            break;
+                        }
+                    }
+                    if matched.is_some() {
+                        break;
                     }
                 }
+                matched.unwrap_or_else(|| ToolExecutionResult {
+                    ok: false,
+                    output: format!("Tool '{tool_name}' is not enabled."),
+                    source: "Tools Hub".to_string(),
+                })
             }
-            Ok(ToolExecutionResult {
-                ok: false,
-                output: format!("Tool '{tool_name}' is not enabled."),
-                source: "Tools Hub".to_string(),
-            })
         }
-    }
+    };
+
+    result.output = truncate_output_for_context(&result.output, ctx_size);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -3604,6 +3632,23 @@ mod tests {
         assert!(srv.headers.is_empty());
         assert!(srv.protocol_version.is_none());
         assert!(srv.discovered_tools[0].annotations.is_none());
+    }
+
+    #[test]
+    fn tool_output_budget_scales_with_active_context_window() {
+        assert_eq!(tool_output_char_budget(8_192), 7_500);
+        assert_eq!(tool_output_char_budget(16_384), 15_000);
+        assert_eq!(tool_output_char_budget(32_768), 26_000);
+        assert_eq!(tool_output_char_budget(65_536), 44_000);
+
+        let huge = "a".repeat(20_000);
+        let for_8k = truncate_output_for_context(&huge, 8_192);
+        assert!(for_8k.len() < 8_100);
+        assert!(for_8k.contains("8K context window"));
+        assert!(for_8k.contains("evaluate_script"));
+
+        let for_32k = truncate_output_for_context(&huge, 32_768);
+        assert_eq!(for_32k.len(), 20_000);
     }
 
     #[tokio::test]

@@ -200,10 +200,17 @@
   let updateNotice = $state<string | null>(null);
 
   interface BootStageEvent {
+    step: "engine" | "gpu" | "models" | "circle" | "ready" | string;
     pct: number;
     label: string;
-    detail: string;
   }
+
+  const BOOT_STEPS = [
+    { id: "engine", label: "Engine" },
+    { id: "gpu", label: "GPU" },
+    { id: "models", label: "Models" },
+    { id: "circle", label: "Circle" },
+  ] as const;
 
   const SETUP_COMPLETE_STORAGE_KEY = "lucid:setup_complete";
   let previouslySetUp = $state<boolean>(
@@ -220,7 +227,6 @@
   let bootPollTimer: ReturnType<typeof setInterval> | null = null;
   let bootGraceTimer: ReturnType<typeof setTimeout> | null = null;
   let liveBootStage = $state<BootStageEvent | null>(null);
-  let bootStageHistory = $state<string[]>([]);
   let unlistenBootStage: (() => void) | null = null;
 
   let isAlreadySetUp = $derived(
@@ -241,15 +247,15 @@
     if (loading || !overview) {
       if (liveBootStage) {
         return {
+          stepId: liveBootStage.step,
           pct: liveBootStage.pct,
-          step: liveBootStage.label,
-          detail: liveBootStage.detail,
+          label: liveBootStage.label,
         };
       }
       return {
-        pct: 18,
-        step: "Initializing local engine",
-        detail: "Starting lucidd, checking identity and policy…",
+        stepId: "engine",
+        pct: 14,
+        label: "Starting local engine",
       };
     }
     const activeQuorum = clusterQuorum.find(
@@ -257,34 +263,33 @@
     );
     if (activeQuorum) {
       return {
-        pct: 88,
-        step: "Loading slices",
-        detail: `${activeQuorum.model} · ${activeQuorum.online_slices}/${activeQuorum.required_slices} slices online`,
+        stepId: "circle",
+        pct: 92,
+        label: `Loading slices (${activeQuorum.online_slices}/${activeQuorum.required_slices})`,
       };
     }
     if (overview.status.state !== "connected" && trustedCircleDevices.length > 0) {
       return {
-        pct: 78,
-        step: "Connecting to Trusted Circle",
-        detail: `Reaching ${trustedCircleDevices.length} ${trustedCircleDevices.length === 1 ? "paired device" : "paired devices"}…`,
+        stepId: "circle",
+        pct: 86,
+        label: "Connecting Trusted Circle",
       };
     }
     const onlineCount = trustedCircleDevices.filter((d) => d.online).length;
     return {
-      pct: 86,
-      step: "Syncing models & slices",
-      detail:
+      stepId: "circle",
+      pct: 92,
+      label:
         onlineCount > 0
-          ? `Checking ready models across ${onlineCount} online ${onlineCount === 1 ? "device" : "devices"}…`
-          : `Waiting for ${trustedCircleDevices.length} ${trustedCircleDevices.length === 1 ? "paired device" : "paired devices"}…`,
+          ? `Syncing models (${onlineCount} online)`
+          : "Syncing Trusted Circle",
     };
   });
-
-  function recordBootMilestone(text: string) {
-    if (!text.trim()) return;
-    if (bootStageHistory[bootStageHistory.length - 1] === text) return;
-    bootStageHistory = [...bootStageHistory.slice(-3), text];
-  }
+  let activeBootStepIndex = $derived.by(() => {
+    if (bootProgress.stepId === "ready") return BOOT_STEPS.length;
+    const idx = BOOT_STEPS.findIndex((s) => s.id === bootProgress.stepId);
+    return idx >= 0 ? idx : 0;
+  });
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlistenDeepLink: (() => void) | null = null;
@@ -398,10 +403,9 @@
     unlistenBootStage = await listen<BootStageEvent>("lucid-boot-stage", (event) => {
       const payload = event.payload;
       if (!payload || typeof payload.label !== "string") return;
-      if (liveBootStage?.label) {
-        recordBootMilestone(liveBootStage.label);
+      if (!liveBootStage || payload.pct >= liveBootStage.pct) {
+        liveBootStage = payload;
       }
-      liveBootStage = payload;
     });
     bootGraceTimer = setTimeout(() => {
       bootSyncExpired = true;
@@ -1688,21 +1692,31 @@
                 aria-valuemin="0"
                 aria-valuemax="100"
                 aria-valuenow={bootProgress.pct}
-                aria-label={bootProgress.step}
+                aria-label={bootProgress.label}
               >
                 <div class="boot-progress-fill" style={`width: ${bootProgress.pct}%`}></div>
               </div>
               <div class="boot-status-line mono">
                 <span class="boot-status-prefix">Loading:</span>
-                <span>{bootProgress.step.toLowerCase()} — {bootProgress.detail}</span>
+                <span>{bootProgress.label}…</span>
               </div>
-              {#if bootStageHistory.length > 0}
-                <div class="boot-history mono">
-                  {#each bootStageHistory as completed}
-                    <span class="boot-history-item">{completed}</span>
-                  {/each}
-                </div>
-              {/if}
+              <div class="boot-stepper" aria-hidden="true">
+                {#each BOOT_STEPS as step, idx (step.id)}
+                  {@const isDone = idx < activeBootStepIndex}
+                  {@const isActive = idx === activeBootStepIndex}
+                  <span
+                    class="boot-step"
+                    class:done={isDone}
+                    class:active={isActive}
+                  >
+                    <span class="boot-step-dot"></span>
+                    <span>{step.label}</span>
+                  </span>
+                  {#if idx < BOOT_STEPS.length - 1}
+                    <span class="boot-step-sep">·</span>
+                  {/if}
+                {/each}
+              </div>
             </div>
           </div>
         </div>
@@ -3672,20 +3686,55 @@
     margin-right: 4px;
   }
 
-  .boot-history {
+  .boot-stepper {
     display: flex;
-    flex-wrap: wrap;
+    align-items: center;
     justify-content: center;
-    gap: 5px;
+    gap: 7px;
+    margin-top: 2px;
+    flex-wrap: wrap;
   }
 
-  .boot-history-item {
-    font-size: 10.5px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border);
+  .boot-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
     color: var(--text-secondary);
+    opacity: 0.45;
+    transition: opacity 0.2s ease, color 0.2s ease;
+  }
+
+  .boot-step.active {
+    opacity: 1;
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .boot-step.done {
+    opacity: 0.85;
+    color: var(--text-secondary);
+  }
+
+  .boot-step-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--border);
+  }
+
+  .boot-step.active .boot-step-dot {
+    background: var(--accent);
+  }
+
+  .boot-step.done .boot-step-dot {
+    background: var(--green);
+  }
+
+  .boot-step-sep {
+    font-size: 11px;
+    color: var(--text-secondary);
+    opacity: 0.35;
   }
 
   .boot-progress-track {

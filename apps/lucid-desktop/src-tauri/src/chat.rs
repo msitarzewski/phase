@@ -34,6 +34,10 @@ const NO_LOCAL_MODEL: &str =
 const ROUTER_BUSY_PREFIX: &str = "router busy:";
 const ROUTER_BUSY: &str =
     "All model slots and the waiting queue are currently full. Try again in a moment.";
+/// Prefix lucidd uses when llama-server rejects a turn for exceeding `n_ctx`.
+const CONTEXT_EXCEEDED_PREFIX: &str = "context window exceeded:";
+const CONTEXT_EXCEEDED: &str =
+    "This turn exceeded the model’s active context window. Increase Context Size in Settings or start a new chat.";
 
 type ChatResult<T> = std::result::Result<T, &'static str>;
 
@@ -568,6 +572,12 @@ fn apply_frame_with_tools(
                 .is_some_and(|error| error.starts_with(ROUTER_BUSY_PREFIX))
             {
                 ROUTER_BUSY
+            } else if frame
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(CONTEXT_EXCEEDED_PREFIX))
+            {
+                CONTEXT_EXCEEDED
             } else if routed_via == Some("peer") {
                 "The remote reply couldn’t be completed or verified. Check the model’s device and try again."
             } else {
@@ -1175,5 +1185,12 @@ mod tests {
         })
         .await
         .expect("queue status test timed out");
+    }
+
+    #[test]
+    fn context_window_exceeded_terminal_frame_maps_cleanly() {
+        let frame = br#"{"done":true,"done_reason":"error","error":"context window exceeded: prompt and tool output exceed the active context size"}"#;
+        let err = apply_frame(frame, Some("local"), &mut |_, _, _| Ok(())).unwrap_err();
+        assert_eq!(err, CONTEXT_EXCEEDED);
     }
 }

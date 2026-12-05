@@ -239,66 +239,51 @@ struct AppController {
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
     updating: std::sync::atomic::AtomicBool,
+    initial_boot_emitted: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct BootStagePayload {
+    step: String,
     pct: u8,
     label: String,
-    detail: String,
 }
 
-fn emit_boot_stage(app: &AppHandle, pct: u8, label: &str, detail: &str) {
+fn emit_boot_stage(app: &AppHandle, step: &str, pct: u8, label: &str) {
     let _ = app.emit(
         "lucid-boot-stage",
         BootStagePayload {
+            step: step.to_string(),
             pct,
             label: label.to_string(),
-            detail: detail.to_string(),
         },
     );
 }
 
 /// Map newly appended `lucidd.log` milestones to static, PII-free boot stage
 /// descriptions without ever surfacing raw log lines, PeerIds, or IP addresses.
-fn classify_boot_log_stage(tail: &str) -> Option<(u8, &'static str, &'static str)> {
+fn classify_boot_log_stage(tail: &str) -> Option<(&'static str, u8, &'static str)> {
     let lower = tail.to_ascii_lowercase();
     if lower.contains("cluster")
         || lower.contains("quorum")
         || lower.contains("shard")
         || lower.contains("slice")
     {
-        Some((
-            62,
-            "Initializing cluster",
-            "Loading GPU pool and slice planner",
-        ))
+        Some(("engine", 56, "Preparing GPU cluster"))
     } else if lower.contains("listen")
         || lower.contains("mdns")
         || lower.contains("relay")
         || lower.contains("swarm")
     {
-        Some((
-            54,
-            "Opening encrypted transport",
-            "Binding Noise P2P and LAN discovery",
-        ))
+        Some(("engine", 48, "Binding Noise P2P transport"))
     } else if lower.contains("gguf")
         || lower.contains("model")
         || lower.contains("artifact")
         || lower.contains("catalog")
     {
-        Some((
-            44,
-            "Verifying local models",
-            "Indexing GGUF weights and manifests",
-        ))
+        Some(("engine", 40, "Verifying local GGUF weights"))
     } else if lower.contains("policy") || lower.contains("identity") {
-        Some((
-            34,
-            "Loading identity & policy",
-            "Checking node key and serving rules",
-        ))
+        Some(("engine", 32, "Loading node identity"))
     } else {
         None
     }
@@ -327,6 +312,7 @@ impl AppController {
             http,
             active_chat: Mutex::new(None),
             updating: std::sync::atomic::AtomicBool::new(false),
+            initial_boot_emitted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -358,12 +344,7 @@ impl AppController {
             *guard = None;
         }
 
-        emit_boot_stage(
-            app,
-            12,
-            "Verifying local engine",
-            "Checking SHA-256 digest of lucidd",
-        );
+        emit_boot_stage(app, "engine", 14, "Verifying local engine");
         let prefs = self.prefs.lock().await.clone();
         let port = choose_available_loopback_port(prefs.api_port)?;
         let binary = resolve_sidecar_binary(app)?;
@@ -459,12 +440,7 @@ impl AppController {
         cmd.stderr(Stdio::from(err_file));
         cmd.kill_on_drop(true);
 
-        emit_boot_stage(
-            app,
-            24,
-            "Starting local engine",
-            "Initializing identity, policy, and Noise transport",
-        );
+        emit_boot_stage(app, "engine", 24, "Starting local engine");
 
         let mut child = cmd
             .spawn()
@@ -504,22 +480,17 @@ impl AppController {
                     let mut buf = Vec::new();
                     let _ = file.take(16 * 1024).read_to_end(&mut buf);
                     let tail = String::from_utf8_lossy(&buf);
-                    if let Some((pct, label, detail)) = classify_boot_log_stage(&tail) {
+                    if let Some((step, pct, label)) = classify_boot_log_stage(&tail) {
                         if pct > last_stage_pct {
                             last_stage_pct = pct;
-                            emit_boot_stage(app, pct, label, detail);
+                            emit_boot_stage(app, step, pct, label);
                         }
                     }
                 }
             }
             if let Ok(resp) = self.http.get(&health_url).send().await {
                 if resp.status().is_success() {
-                    emit_boot_stage(
-                        app,
-                        72,
-                        "Engine ready",
-                        "Probing GPU, models, and Trusted Circle",
-                    );
+                    emit_boot_stage(app, "gpu", 64, "Probing GPU & runtime");
                     return Ok((port, token));
                 }
             }
@@ -1429,12 +1400,33 @@ async fn get_overview(
 async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_json::Value> {
     let (port, _token) = ctrl.ensure_started(app).await?;
     let prefs = ctrl.prefs.lock().await.clone();
+    let emit_steps = !ctrl
+        .initial_boot_emitted
+        .swap(true, std::sync::atomic::Ordering::AcqRel);
 
     let (status_res, probe_res, models_res, peers_res) = tokio::join!(
         ctrl.api_get(app, "/api/lucid/status"),
-        ctrl.api_get(app, "/api/lucid/probe"),
-        ctrl.api_get(app, "/api/lucid/models"),
-        ctrl.api_get(app, "/api/lucid/peers"),
+        async {
+            let res = ctrl.api_get(app, "/api/lucid/probe").await;
+            if emit_steps {
+                emit_boot_stage(app, "models", 76, "Indexing models");
+            }
+            res
+        },
+        async {
+            let res = ctrl.api_get(app, "/api/lucid/models").await;
+            if emit_steps {
+                emit_boot_stage(app, "circle", 88, "Syncing Trusted Circle");
+            }
+            res
+        },
+        async {
+            let res = ctrl.api_get(app, "/api/lucid/peers").await;
+            if emit_steps {
+                emit_boot_stage(app, "ready", 96, "Finalizing workspace");
+            }
+            res
+        },
     );
 
     let mut status = status_res?;
