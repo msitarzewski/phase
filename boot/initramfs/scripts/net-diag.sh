@@ -63,12 +63,25 @@ echo ""
 
 # DHCP status
 echo "=== DHCP Status ==="
-if [ -f /var/lib/dhcpcd/dhcpcd-*.lease ] 2>/dev/null; then
-    echo "DHCP lease files found"
-    ls -la /var/lib/dhcpcd/dhcpcd-*.lease 2>/dev/null
-elif [ -f /var/run/udhcpc.*.pid ] 2>/dev/null; then
-    echo "udhcpc running"
-else
+DHCP_FOUND=false
+for lease in /var/lib/dhcpcd/dhcpcd-*.lease; do
+    if [ -f "$lease" ]; then
+        echo "DHCP lease files found"
+        ls -la /var/lib/dhcpcd/dhcpcd-*.lease 2>/dev/null
+        DHCP_FOUND=true
+        break
+    fi
+done
+if [ "$DHCP_FOUND" = "false" ]; then
+    for pidfile in /var/run/udhcpc.*.pid; do
+        if [ -f "$pidfile" ]; then
+            echo "udhcpc running"
+            DHCP_FOUND=true
+            break
+        fi
+    done
+fi
+if [ "$DHCP_FOUND" = "false" ]; then
     echo "No DHCP lease information found"
 fi
 echo ""

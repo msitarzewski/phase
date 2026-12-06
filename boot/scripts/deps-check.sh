@@ -89,10 +89,10 @@ OPTIONAL_DEPS=(
     "xorriso|xorriso|ISO image creation"
 )
 
-# UEFI firmware files
+# UEFI firmware files (colon-separated candidate paths|package|description)
 FIRMWARE_PATHS=(
-    "/usr/share/ovmf/OVMF.fd|ovmf|UEFI firmware for x86_64 QEMU"
-    "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd|qemu-efi-aarch64|UEFI firmware for ARM64 QEMU"
+    "/usr/share/ovmf/OVMF.fd:/usr/share/OVMF/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_CODE.fd:/opt/homebrew/share/qemu/edk2-x86_64-code.fd:/usr/local/share/qemu/edk2-x86_64-code.fd|ovmf|UEFI firmware for x86_64 QEMU"
+    "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd:/usr/share/AAVMF/AAVMF_CODE.fd:/opt/homebrew/share/qemu/edk2-aarch64-code.fd:/usr/local/share/qemu/edk2-aarch64-code.fd|qemu-efi-aarch64|UEFI firmware for ARM64 QEMU"
     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi|systemd-boot|systemd-boot x86_64"
 )
 
@@ -126,18 +126,22 @@ check_command() {
 }
 
 check_file() {
-    local path=$1
+    local candidates=$1
     local pkg=$2
     local desc=$3
+    local path
 
-    if [[ -f "$path" ]]; then
-        [[ "$QUIET" == "false" ]] && ok "$path"
-        return 0
-    else
-        warn "$path - $desc"
-        MISSING_FIRMWARE+=("$pkg")
-        return 1
-    fi
+    IFS=':' read -ra paths <<< "$candidates"
+    for path in "${paths[@]}"; do
+        if [[ -f "$path" ]]; then
+            [[ "$QUIET" == "false" ]] && ok "$path - $desc"
+            return 0
+        fi
+    done
+
+    warn "${paths[0]} - $desc"
+    MISSING_FIRMWARE+=("$pkg")
+    return 1
 }
 
 #------------------------------------------------------------------------------
@@ -156,7 +160,7 @@ fi
 
 for dep in "${DEPS[@]}"; do
     IFS='|' read -r cmd pkg desc <<< "$dep"
-    check_command "$cmd" "$pkg" "$desc" true
+    check_command "$cmd" "$pkg" "$desc" true || true
 done
 
 echo ""
@@ -169,7 +173,7 @@ fi
 
 for dep in "${OPTIONAL_DEPS[@]}"; do
     IFS='|' read -r cmd pkg desc <<< "$dep"
-    check_command "$cmd" "$pkg" "$desc" false
+    check_command "$cmd" "$pkg" "$desc" false || true
 done
 
 echo ""
@@ -182,7 +186,7 @@ fi
 
 for fw in "${FIRMWARE_PATHS[@]}"; do
     IFS='|' read -r path pkg desc <<< "$fw"
-    check_file "$path" "$pkg" "$desc"
+    check_file "$path" "$pkg" "$desc" || true
 done
 
 #------------------------------------------------------------------------------
