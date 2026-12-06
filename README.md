@@ -4,8 +4,8 @@
 
 Phase is a workload-neutral, Apache-2.0 peer-to-peer substrate (`libp2p 0.57`, persistent Ed25519 identities, signed job manifests, streaming execution receipts, and content-addressed blob transfer) built with `#![deny(unsafe_code)]`, zero accounts, zero billing, and zero vendor lock-in.
 
-- **Website & Docs:** [msitarzewski.github.io/phase](https://msitarzewski.github.io/phase/) · **[Download & Releases](https://github.com/msitarzewski/phase/releases)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
-- **AI Crawler & Agent Discovery:** [`llms.txt`](https://msitarzewski.github.io/phase/llms.txt) · [`llms-full.txt`](https://msitarzewski.github.io/phase/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)**
+- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Get LUCID & Releases](https://github.com/msitarzewski/phase/releases)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
+- **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)**
 
 ---
 
@@ -169,8 +169,8 @@ python3 -m http.server -d _site 8090
 
 ## Documentation, AI discovery, and license
 
-- **Website:** [msitarzewski.github.io/phase](https://msitarzewski.github.io/phase/)
-- **Machine-Readable Indexes:** [`llms.txt`](https://msitarzewski.github.io/phase/llms.txt) · [`llms-full.txt`](https://msitarzewski.github.io/phase/llms-full.txt) · Raw Markdown mirrors at `https://msitarzewski.github.io/phase/help/<slug>.md`
+- **Website:** [phasebased.net](https://phasebased.net/)
+- **Machine-Readable Indexes:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · Raw Markdown mirrors at `https://phasebased.net/help/<slug>.md`
 - **Guides & Specs:** [Install & Updates](site/help/install.md) · [First Chat & Circles](site/help/first-chat.md) · [Apps, Agents & MCP](site/help/apps-and-agents.md) · [Models & Sharing](site/help/models-and-sharing.md) · [Operator Policy](site/help/operator-policy.md) · [Workers & Backends](site/help/workers-and-backends.md) · [Tier-1 GPU Pooling](site/help/trusted-circle-sharding.md) · [Cloud Relay & Tor](site/help/cloud-relay-and-privacy.md) · [LUMEN Image Generation](site/help/lumen.md) · [PLASM WebAssembly Compute](site/help/plasm.md) · [HTTP API](site/help/http-api.md) · [CLI & Env Vars](site/help/cli-and-env.md) · [Phase Protocols](site/help/protocols.md) · [Cryptography & Receipts](site/help/cryptography-and-receipts.md) · [Architecture & Crates](site/help/architecture-and-crates.md) · [Managed Runtimes Runbook](docs/managed-runtimes.md)
 - **Project Records:** [MISSION.md](memory-bank/MISSION.md) · [LUCID v0.2 Tracker](memory-bank/releases/lucid-v0.2/README.md) · [crates/lucidd/README.md](crates/lucidd/README.md) · [crates/plasm/README.md](crates/plasm/README.md) · [decisions.md](memory-bank/decisions.md)
 

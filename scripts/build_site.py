@@ -31,7 +31,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 OUT = ROOT / "_site"
-BASE_URL = os.environ.get("PHASE_SITE_BASE_URL", "https://msitarzewski.github.io/phase/").rstrip("/") + "/"
+BASE_URL = os.environ.get("PHASE_SITE_BASE_URL", "https://phasebased.net/").rstrip("/") + "/"
+CUSTOM_DOMAIN = os.environ.get("PHASE_SITE_CUSTOM_DOMAIN", "phasebased.net").strip()
 REPO = "https://github.com/msitarzewski/phase"
 
 OVERVIEW_MENU = [
@@ -535,6 +536,8 @@ def main() -> None:
         + "</urlset>\n"
     )
     (OUT / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {BASE_URL}sitemap.xml\n")
+    if CUSTOM_DOMAIN:
+        (OUT / "CNAME").write_text(f"{CUSTOM_DOMAIN}\n")
 
     check_links()
     check_addresses_and_opsec()
