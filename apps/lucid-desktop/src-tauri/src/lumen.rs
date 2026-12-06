@@ -9,7 +9,7 @@ const MAX_IMAGE: u64 = 16 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = (MAX_IMAGE as usize).div_ceil(3) * 4 + 8192;
 const PNG_PREFIX: &str = "data:image/png;base64,";
 const MAX_PNG_BASE64: usize = (MAX_IMAGE as usize).div_ceil(3) * 4;
-const RUNTIME_PROVISIONING_ERROR: &str = "Executable changes are disabled. Use an existing operator-pinned private developer configuration until signed runtime provisioning is available.";
+const RUNTIME_PROVISIONING_ERROR: &str = "Arbitrary executable provisioning is prohibited. Only the consent-gated pinned managed image runtime is installable here; helpers require an existing owner-private operator-pinned developer configuration.";
 fn available(window: &tauri::WebviewWindow) -> Result<(), String> {
     require_main_window(window)?;
     if configured_tor_socks5_proxy()
@@ -52,6 +52,12 @@ pub(crate) async fn lumen_configure_runtime(
     available(&window)?;
     if !confirm_permission {
         return Err("Explicit permission is required to install the managed image runtime".into());
+    }
+    if cfg!(windows) {
+        return Err(
+            "Managed image runtime is disabled pending Windows owner-private ACL qualification"
+                .into(),
+        );
     }
     let dialog_app = app.clone();
     let confirmed = tokio::task::spawn_blocking(move || {

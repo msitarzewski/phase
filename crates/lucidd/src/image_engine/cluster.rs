@@ -152,6 +152,28 @@ fn verify_offer(
 
 const MAX_LEASE_CONNECTIONS: usize = 4;
 const LEASE_IDLE_GRACE: Duration = Duration::from_secs(15);
+/// Hold the caller's GPU/workload permits until the child is confirmed
+/// reaped. A failed kill/wait is not evidence that the GPU is free.
+async fn confirm_helper_reap<T>(resource: &mut T, mut reap: impl AsyncFnMut(&mut T) -> Result<()>) {
+    let mut retrying = false;
+    loop {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), reap(resource)).await,
+            Ok(Ok(()))
+        ) {
+            if retrying {
+                tracing::info!("Image helper reaped; releasing GPU lease");
+            }
+            return;
+        }
+        if !retrying {
+            tracing::error!("Image helper reap not confirmed; retaining GPU lease and retrying");
+            retrying = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 struct ActiveLease {
     port: u16,
     sessions: StdMutex<(usize, std::time::Instant)>,
@@ -607,7 +629,8 @@ impl ImageCluster {
                 tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
                 Ok(Ok(_))
             ) {
-                let _ = worker::kill_and_reap(&mut child).await;
+                activity_engine.update_activity("reaping", None, None);
+                confirm_helper_reap(&mut child, worker::kill_and_reap).await;
             }
             if let Ok(mut active) = activity_engine.cluster.active.lock() {
                 if active
@@ -961,6 +984,35 @@ fn pack_blocks(layers: &[u64], fixed: u64, scratch: u64, budgets: &[u64]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn helper_reap_failure_retains_exclusive_slot_until_confirmed() {
+        let queue = SlotQueue::new(Default::default(), || usize::MAX);
+        let permit = queue.try_acquire_exclusive(QueueCaller::Local).unwrap();
+        let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let mut failure = Some(failed_tx);
+            confirm_helper_reap(
+                &mut failure,
+                async |failure: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+                    if let Some(tx) = failure.take() {
+                        let _ = tx.send(());
+                        bail!("test-only reap failure");
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+        });
+        failed_rx.await.unwrap();
+        assert!(queue.try_acquire_exclusive(QueueCaller::Local).is_none());
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(queue.try_acquire_exclusive(QueueCaller::Local).is_some());
+    }
 
     #[test]
     fn helper_peer_disconnect_releases_connection_budget_and_bounded_idle_lease() {

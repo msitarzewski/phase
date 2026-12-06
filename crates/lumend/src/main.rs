@@ -305,6 +305,7 @@ async fn generate(args: Generate) -> Result<()> {
     }
     let worker = ImageWorker {
         runtime: args.runtime.into(),
+        pre_spawn_verify: None,
         model: args.model.canonicalize().context("resolve model path")?,
         components: paths,
         reference_image: args.reference_image,
@@ -676,6 +677,7 @@ mod tests {
                 diagnostics: false,
                 placement: None,
             },
+            pre_spawn_verify: None,
             model: PathBuf::from("/unavailable/checkpoint"),
             components: None,
             reference_image: None,

@@ -61,7 +61,7 @@
         {loading ? "Working…" : status.managed_runtime ? "Verify or repair managed runtime" : "Install managed runtime"}
       </button>
     {:else}
-      <p>No pinned managed distribution is available for this platform.</p>
+      <p>{status.managed_runtime_unavailable_reason ?? "No pinned managed distribution is available for this platform."}</p>
     {/if}
   </details>
   <details>

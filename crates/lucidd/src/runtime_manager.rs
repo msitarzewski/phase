@@ -691,13 +691,21 @@ fn validate_sd_asset(asset: &SdAsset) -> Result<()> {
     Ok(())
 }
 
-fn sd_asset() -> Result<(String, SdAsset)> {
-    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin-arm64",
-        ("linux", "x86_64") => "linux-x64",
-        ("windows", "x86_64") => "win-x64",
+/// Windows pins are retained for archive qualification only until the
+/// managed state and extracted members have owner-only ACL verification.
+fn sd_runtime_target(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Ok("darwin-arm64"),
+        ("linux", "x86_64") => Ok("linux-x64"),
+        ("windows", _) => bail!(
+            "Managed image runtime is disabled pending Windows owner-private ACL qualification"
+        ),
         _ => bail!("No verified managed image runtime for this platform"),
-    };
+    }
+}
+
+fn sd_asset() -> Result<(String, SdAsset)> {
+    let target = sd_runtime_target(std::env::consts::OS, std::env::consts::ARCH)?;
     let SdManifest {
         schema_version,
         mut sd_cli,
@@ -725,8 +733,8 @@ fn sd_asset() -> Result<(String, SdAsset)> {
     Ok((format!("{}/{}", sd_cli.base_url, asset.filename), asset))
 }
 
-pub(crate) fn managed_sd_cli_available() -> bool {
-    sd_asset().is_ok()
+pub(crate) fn managed_sd_cli_available() -> Result<()> {
+    sd_asset().map(|_| ())
 }
 
 fn sd_download_origin(url: &reqwest::Url) -> bool {
@@ -916,6 +924,21 @@ fn extract_sd_archive(archive: &Path, stage: &Path, asset: &SdAsset) -> Result<(
     verify_sd_distribution(stage, asset)
 }
 
+/// Flush directory entries for the verified generation, runtime root and
+/// state directory. Directory fsync is used on Unix; Windows managed
+/// installation remains disabled pending its own filesystem qualification.
+pub(crate) fn sync_managed_sd_cli_directories(_stage: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let root = _stage.parent().context("Missing managed runtime root")?;
+        let state = root.parent().context("Missing managed runtime state")?;
+        for directory in [_stage, root, state] {
+            File::open(directory)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 /// The caller owns the staged directory until its private config pointer
 /// is atomically committed. Dropping it on any error rolls back installation.
 pub(crate) async fn stage_managed_sd_cli(
@@ -982,6 +1005,7 @@ pub(crate) async fn stage_managed_sd_cli(
     tokio::task::spawn_blocking(move || {
         let stage = lumend::worker::private_tempdir_in(&root, "runtime-")?;
         extract_sd_archive(download.path(), stage.path(), &asset)?;
+        sync_managed_sd_cli_directories(stage.path())?;
         let binary = stage.path().join(&asset.binary);
         Ok((stage, binary, asset.binary_sha256))
     })
@@ -2232,6 +2256,45 @@ mod tests {
         ] {
             assert!(!sd_download_origin(&reqwest::Url::parse(url).unwrap()));
         }
+    }
+
+    #[test]
+    fn sd_cli_windows_targets_are_disabled_until_acl_qualification() {
+        for arch in ["x86_64", "aarch64", "x86"] {
+            assert!(sd_runtime_target("windows", arch)
+                .unwrap_err()
+                .to_string()
+                .contains("Windows owner-private ACL qualification"));
+        }
+        assert_eq!(
+            sd_runtime_target("macos", "aarch64").unwrap(),
+            "darwin-arm64"
+        );
+        assert_eq!(sd_runtime_target("linux", "x86_64").unwrap(), "linux-x64");
+        assert!(sd_runtime_target("linux", "aarch64").is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sd_cli_windows_install_refuses_before_filesystem_and_network() {
+        let temp = TempDir::new().unwrap();
+        let state = temp.path().join("must-not-be-created");
+        let error = stage_managed_sd_cli(&state, false).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Windows owner-private ACL qualification"));
+        assert!(!state.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sd_cli_publication_syncs_generation_and_ancestors() {
+        let state = TempDir::new().unwrap();
+        let root = state.path().join("lumen-runtime");
+        sd_private_dir(&root).unwrap();
+        let stage = lumend::worker::private_tempdir_in(&root, "runtime-").unwrap();
+        sync_managed_sd_cli_directories(stage.path()).unwrap();
+        sync_managed_sd_cli_directories(&stage.path().join("missing")).unwrap_err();
     }
 
     #[tokio::test]

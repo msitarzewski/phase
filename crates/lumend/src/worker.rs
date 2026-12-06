@@ -16,6 +16,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::mpsc};
@@ -502,10 +503,15 @@ pub struct ComponentPaths {
     pub vae: PathBuf,
 }
 
+/// Engine-owned verification hook for a managed distribution. The worker
+/// invokes it after model/reference preparation, immediately before spawn.
+pub type RuntimePreflight = Arc<dyn Fn(&Runtime) -> Result<()> + Send + Sync>;
+
 /// Local, explicit operator-owned runtime. It does not accept network jobs.
 #[derive(Clone)]
 pub struct ImageWorker {
     pub runtime: Runtime,
+    pub pre_spawn_verify: Option<RuntimePreflight>,
     pub model: PathBuf,
     pub components: Option<ComponentPaths>,
     pub reference_image: Option<PathBuf>,
@@ -578,6 +584,20 @@ impl ImageWorker {
         if producer.is_cancelled() {
             bail!("generation cancelled");
         }
+        // Verify the binary again at the execution boundary, including all
+        // companion files for a managed distribution. Model hashing, model
+        // activation and scratch preparation have already completed.
+        let runtime = self.runtime.clone();
+        let preflight = self.pre_spawn_verify.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(verify) = preflight {
+                verify(&runtime)
+            } else {
+                runtime.verify()
+            }
+        })
+        .await??;
+        ensure!(!producer.is_cancelled(), "generation cancelled");
         let mut child = self
             .runtime
             .generate_command(
@@ -784,6 +804,96 @@ impl Worker for ImageWorker {
 #[cfg(test)]
 mod progress_tests {
     use super::sampling_step;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execution_preflight_rejects_changed_companion_before_spawn() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        let state = tempfile::tempdir().unwrap();
+        let executable = state.path().join("fixture-sd-cli");
+        let marker = state.path().join("spawned");
+        let script = format!("#!/bin/sh\nprintf ran > '{}'\nexit 7\n", marker.display());
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = state.path().join("model");
+        fs::write(&model, b"test fixture weights").unwrap();
+        let companion = state.path().join("companion");
+        fs::write(&companion, b"verified test fixture").unwrap();
+        let companion_pin = ArtifactStore::compute_blob_id(&companion)
+            .unwrap()
+            .0
+            .to_string();
+        // The binary and model still match their pins; the companion no longer does.
+        fs::write(&companion, b"changed test fixture").unwrap();
+        let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = verified.clone();
+        let scratch_state = state.path().to_path_buf();
+        let worker = ImageWorker {
+            runtime: Runtime {
+                executable: executable.clone(),
+                sha256: ArtifactStore::compute_blob_id(&executable)
+                    .unwrap()
+                    .0
+                    .to_string(),
+                rpc: Vec::new(),
+                backend: None,
+                max_vram_gib: 8,
+                diagnostics: false,
+                placement: None,
+            },
+            pre_spawn_verify: Some(Arc::new(move |runtime| {
+                // The hook runs after scratch preparation and before spawning.
+                assert!(fs::read_dir(&scratch_state)?.any(|entry| {
+                    entry.is_ok_and(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("lumen-run-")
+                    })
+                }));
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                runtime.verify()?;
+                verify_file(&companion, &companion_pin)
+            })),
+            model: model.clone(),
+            components: None,
+            reference_image: None,
+            state_dir: state.path().to_path_buf(),
+            identity: NodeIdentity::generate(),
+        };
+        let spec = ImageGenJobSpec {
+            model_cid: ArtifactStore::compute_blob_id(&model)
+                .unwrap()
+                .0
+                .to_string(),
+            prompt: "test fixture".into(),
+            width: 64,
+            height: 64,
+            steps: 4,
+            seed: 42,
+            sampler: "euler_a".into(),
+            scheduler: "discrete".into(),
+            max_duration_ms: 3000,
+            components: None,
+            reference_image_cid: None,
+            placement: None,
+        };
+        let (_handle, mut producer) = JobHandle::new(JobId([0; 32]));
+        let (progress, _) = mpsc::channel(8);
+        let error = worker
+            .generate(&spec, &mut producer, progress)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert!(verified.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!marker.exists());
+        assert!(!fs::read_dir(state.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("lumen-run-")));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cancellation_timeout_and_crash_reap_backend() {

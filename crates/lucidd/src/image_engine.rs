@@ -389,6 +389,21 @@ pub enum ImageRoute {
     Local,
     Distributed,
 }
+fn resolve_image_route(route: ImageRoute, managed: bool, cluster_enabled: bool) -> Result<bool> {
+    if route == ImageRoute::Distributed {
+        ensure!(
+            !managed,
+            "Managed image runtime supports local generation only; select Local"
+        );
+        ensure!(
+            cluster_enabled,
+            "Enable Trusted Circle cluster mode before distributed image generation"
+        );
+        return Ok(true);
+    }
+    Ok(route == ImageRoute::Auto && cluster_enabled && !managed)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateRequest {
@@ -524,14 +539,19 @@ impl ImageEngine {
         Ok(self.status_with(&read_config(&self.state)?))
     }
     fn status_with(&self, config: &Config) -> Value {
+        let availability = crate::runtime_manager::managed_sd_cli_available();
+        let available = availability.is_ok();
         json!({
-            "configured": config.runtime.is_some(),
+            "configured": config.runtime.is_some() && (!config.managed_runtime || available),
             "managed_runtime": config.managed_runtime,
-            "managed_runtime_available": crate::runtime_manager::managed_sd_cli_available(),
+            "managed_runtime_available": available,
+            "managed_runtime_unavailable_reason": availability.err().map(|err| err.to_string()),
             "max_vram_gib": config.max_vram_gib,
             "cluster_enabled": self.node_config.snapshot().cluster_enabled,
-            "distributed_ready": serde_json::Value::Null, // Offers are obtained at job admission.
-            "distributed_profiles":["qwen-image-2.1-turbo"],
+            // Managed upstream archives cannot execute distributed placement.
+            // Developer-runtime offers are obtained at job admission.
+            "distributed_ready": if config.managed_runtime { json!(false) } else { Value::Null },
+            "distributed_profiles": if config.managed_runtime { Vec::<&str>::new() } else { vec!["qwen-image-2.1-turbo"] },
             "helper_configured":config.helper.is_some(),
             "share_images":config.share_images,
             "models": config.models.iter().map(|m| json!({"alias":m.alias, "profile":m.profile.as_str()})).collect::<Vec<_>>()
@@ -545,6 +565,7 @@ impl ImageEngine {
         update.check_provisioning()?;
         let _guard = self.config_lock.lock().await;
         if matches!(update, ConfigUpdate::InstallManagedRuntime { .. }) {
+            crate::runtime_manager::managed_sd_cli_available()?;
             let _permit = self
                 .queue
                 .try_acquire_exclusive(QueueCaller::Local)
@@ -590,7 +611,12 @@ impl ImageEngine {
                 }
                 bail!("Managed image runtime configuration could not be activated");
             }
-            let _ = stage.keep();
+            // The pointer writer syncs its own parent after rename. Keep
+            // the published generation even if the final directory sync fails.
+            let committed_stage = stage.keep();
+            crate::runtime_manager::sync_managed_sd_cli_directories(&committed_stage).map_err(
+                |_| anyhow::anyhow!("Managed image runtime publication could not be synchronized"),
+            )?;
             return Ok(self.status_with(&config));
         }
         let state = self.state.clone();
@@ -677,22 +703,19 @@ impl ImageEngine {
             ),
             "Node is paused"
         );
-        let distributed = request.execution == ImageRoute::Distributed
-            || (request.execution == ImageRoute::Auto
-                && self.node_config.snapshot().cluster_enabled);
-        ensure!(
-            !distributed || self.node_config.snapshot().cluster_enabled,
-            "Enable Trusted Circle cluster mode before distributed image generation"
-        );
         let _config_guard = self
             .config_lock
             .try_lock()
             .context("Image configuration is being updated")?;
         let config = read_config(&self.state)?;
-        ensure!(
-            !distributed || !config.managed_runtime,
-            "Managed image runtime supports local generation only; select Local"
-        );
+        if config.managed_runtime {
+            crate::runtime_manager::managed_sd_cli_available()?;
+        }
+        let distributed = resolve_image_route(
+            request.execution,
+            config.managed_runtime,
+            self.node_config.snapshot().cluster_enabled,
+        )?;
         ensure!(
             config.runtime.is_some(),
             "Configure a trusted image runtime first"
@@ -747,14 +770,20 @@ impl ImageEngine {
         ensure_private_dir(&self.state)?;
         let dir = worker::private_tempdir_in(&self.state, "lumen-job-")?;
         let runtime = config.runtime.context("Missing runtime")?;
-        if config.managed_runtime {
+        // Defer the distribution check until the worker's actual spawn
+        // boundary rather than leaving a gap during model preparation.
+        let pre_spawn_verify: Option<worker::RuntimePreflight> = if config.managed_runtime {
             let state = self.state.clone();
-            let pin = runtime.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::runtime_manager::verify_managed_sd_cli(&state, &pin.path, &pin.sha256)
-            })
-            .await??;
-        }
+            Some(Arc::new(move |runtime: &Runtime| {
+                crate::runtime_manager::verify_managed_sd_cli(
+                    &state,
+                    &runtime.executable,
+                    &runtime.sha256,
+                )
+            }))
+        } else {
+            None
+        };
         let model = config
             .models
             .into_iter()
@@ -872,6 +901,7 @@ impl ImageEngine {
                     }
                 }),
             },
+            pre_spawn_verify,
             model: model.weights.path,
             components: paths,
             reference_image,
@@ -1004,6 +1034,24 @@ mod tests {
     }
 
     #[test]
+    fn managed_auto_route_is_local_even_with_cluster_enabled() {
+        for cluster_enabled in [false, true] {
+            assert!(!resolve_image_route(ImageRoute::Auto, true, cluster_enabled).unwrap());
+            assert!(!resolve_image_route(ImageRoute::Local, true, cluster_enabled).unwrap());
+            assert!(resolve_image_route(ImageRoute::Distributed, true, cluster_enabled).is_err());
+            assert_eq!(
+                resolve_image_route(ImageRoute::Auto, false, cluster_enabled).unwrap(),
+                cluster_enabled
+            );
+            assert!(!resolve_image_route(ImageRoute::Local, false, cluster_enabled).unwrap());
+            assert_eq!(
+                resolve_image_route(ImageRoute::Distributed, false, cluster_enabled).is_ok(),
+                cluster_enabled
+            );
+        }
+    }
+
+    #[test]
     fn managed_install_requires_consent_and_never_accepts_asset_overrides() {
         for payload in [
             json!({"action":"install_managed_runtime"}),
@@ -1067,6 +1115,13 @@ mod tests {
                 workload_gate: Default::default(),
             },
         ));
+        let managed_status = engine.status_with(&Config {
+            managed_runtime: true,
+            ..Default::default()
+        });
+        assert_eq!(managed_status["distributed_ready"], json!(false));
+        assert_eq!(managed_status["distributed_profiles"], json!([]));
+        assert!(engine.status_with(&Config::default())["distributed_ready"].is_null());
         let runtime = state.path().join("fixture-runtime");
         let marker = state.path().join("started");
         let model = state.path().join("fixture-model");

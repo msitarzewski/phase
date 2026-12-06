@@ -3,7 +3,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { newUuid } from "./chatClient";
 
 export type LumenProfile = "sd15" | "flux3-klein" | "qwen-image-2.1-turbo";
-export interface LumenStatus { configured: boolean; managed_runtime?: boolean; managed_runtime_available?: boolean; max_vram_gib: number; cluster_enabled: boolean; distributed_ready: boolean | null; distributed_profiles?: LumenProfile[]; helper_configured?: boolean; share_images?: boolean; models: { alias: string; profile: LumenProfile }[] }
+export interface LumenStatus { configured: boolean; managed_runtime?: boolean; managed_runtime_available?: boolean; managed_runtime_unavailable_reason?: string | null; max_vram_gib: number; cluster_enabled: boolean; distributed_ready: boolean | null; distributed_profiles?: LumenProfile[]; helper_configured?: boolean; share_images?: boolean; models: { alias: string; profile: LumenProfile }[] }
 export interface LumenResult {
   model: string; width: number; height: number; seed: number; cid: string;
   route?: "local" | "distributed"; block_counts?: number[] | null; plan_sha256?: string | null;
