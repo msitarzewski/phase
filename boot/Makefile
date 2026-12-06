@@ -299,13 +299,61 @@ initramfs: dirs
 	# Build and copy Phase binaries (if workspace crate is available)
 	@echo "  Building Phase binaries..."
 	@if [ -f "../crates/plasm/Cargo.toml" ]; then \
+		if [ "$(ARCH)" = "x86_64" ]; then \
+			EXPECTED_ELF="x86-64|x86_64|X86-64"; \
+			SUGGESTED_TARGET="x86_64-unknown-linux-musl"; \
+		elif [ "$(ARCH)" = "arm64" ]; then \
+			EXPECTED_ELF="aarch64|AArch64"; \
+			SUGGESTED_TARGET="aarch64-unknown-linux-musl"; \
+		else \
+			echo "$(COLOR_RED)  ERROR: Unsupported target ARCH=$(ARCH) (expected x86_64 or arm64)$(COLOR_RESET)"; \
+			exit 1; \
+		fi; \
+		if [ -n "$(RUST_TARGET)" ]; then \
+			CARGO_TARGET_FLAGS="--target $(RUST_TARGET)"; \
+			BIN_DIR="../target/$(RUST_TARGET)/release"; \
+		else \
+			CARGO_TARGET_FLAGS=""; \
+			BIN_DIR="../target/release"; \
+		fi; \
 		echo "  Compiling phase-discover, phase-verify, phase-fetch from crates/plasm..."; \
-		(cd .. && cargo build --release --locked -p plasm --bin phase-discover --bin phase-verify --bin phase-fetch 2>/dev/null) && \
-		cp ../target/release/phase-discover $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
-		cp ../target/release/phase-verify $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
-		cp ../target/release/phase-fetch $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
-		echo "  $(COLOR_GREEN)OK: Phase binaries installed$(COLOR_RESET)" || \
-		echo "  $(COLOR_YELLOW)Warning: Phase binaries build failed (continuing without them)$(COLOR_RESET)"; \
+		if ! (cd .. && cargo build --release --locked $$CARGO_TARGET_FLAGS -p plasm --bin phase-discover --bin phase-verify --bin phase-fetch); then \
+			echo "$(COLOR_RED)  ERROR: Phase helper build failed for ARCH=$(ARCH)$(COLOR_RESET)"; \
+			exit 1; \
+		fi; \
+		for bin in phase-discover phase-verify phase-fetch; do \
+			BIN_PATH="$$BIN_DIR/$$bin"; \
+			if [ ! -f "$$BIN_PATH" ]; then \
+				echo "$(COLOR_RED)  ERROR: Expected binary missing: $$BIN_PATH$(COLOR_RESET)"; \
+				exit 1; \
+			fi; \
+			if command -v readelf >/dev/null 2>&1; then \
+				ELF_INFO=$$(readelf -h "$$BIN_PATH" 2>/dev/null || true); \
+				if ! printf '%s\n' "$$ELF_INFO" | grep -Eq "Class:[[:space:]]*ELF64" || \
+				   ! printf '%s\n' "$$ELF_INFO" | grep -Eq "OS/ABI:.*(UNIX - System V|UNIX - GNU|UNIX - Linux)" || \
+				   ! printf '%s\n' "$$ELF_INFO" | grep -Eiq "Machine:.*($$EXPECTED_ELF)"; then \
+					echo "$(COLOR_RED)  ERROR: $$BIN_PATH is not a Linux $(ARCH) ELF binary.$(COLOR_RESET)"; \
+					echo "  Refusing to install host-native or mismatched binary into Linux initramfs."; \
+					echo "  Cross-compile for Linux (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs) or build inside a Linux container."; \
+					exit 1; \
+				fi; \
+			elif command -v file >/dev/null 2>&1; then \
+				FILE_INFO=$$(file -b "$$BIN_PATH" 2>/dev/null || true); \
+				if ! printf '%s\n' "$$FILE_INFO" | grep -Eq "ELF 64-bit" || \
+				   printf '%s\n' "$$FILE_INFO" | grep -Eiq "FreeBSD|OpenBSD|NetBSD|Solaris" || \
+				   ! printf '%s\n' "$$FILE_INFO" | grep -Eiq "$$EXPECTED_ELF"; then \
+					echo "$(COLOR_RED)  ERROR: $$BIN_PATH is not a Linux $(ARCH) ELF binary (detected: $$FILE_INFO).$(COLOR_RESET)"; \
+					echo "  Refusing to install host-native or mismatched binary into Linux initramfs."; \
+					echo "  Cross-compile for Linux (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs) or build inside a Linux container."; \
+					exit 1; \
+				fi; \
+			else \
+				echo "$(COLOR_RED)  ERROR: Neither readelf nor file is available to verify ELF target of $$BIN_PATH$(COLOR_RESET)"; \
+				exit 1; \
+			fi; \
+		done; \
+		cp "$$BIN_DIR/phase-discover" "$$BIN_DIR/phase-verify" "$$BIN_DIR/phase-fetch" $(INITRAMFS_BUILD)/work/bin/ && \
+		echo "  $(COLOR_GREEN)OK: Phase binaries verified (Linux $(ARCH) ELF) and installed$(COLOR_RESET)"; \
 	else \
 		echo "  $(COLOR_YELLOW)Warning: crates/plasm/Cargo.toml not found, skipping Phase binaries$(COLOR_RESET)"; \
 	fi

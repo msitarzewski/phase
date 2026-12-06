@@ -63,9 +63,9 @@ This inventory provides an exact `file:line` audit of every standalone `lumend` 
 
 | Binary | Source (`file:line`) | Contract & Callers | Consolidation Disposition |
 |---|---|---|---|
-| `phase-discover` | `crates/plasm/src/bin/phase_discover.rs:1-282` | Called by `boot/initramfs/init:290-305`, `boot/initramfs/scripts/mode-handler.sh:105-118,269-282`; built by `boot/Makefile:301-304`. | **PROTECT — PHASE BOOT CORE.** Must not be broken by compute daemon consolidation. |
-| `phase-verify` | `crates/plasm/src/bin/phase_verify.rs:1-343` | Built by `boot/Makefile:301-304`; part of Phase Boot verification trust boundary (`boot/docs/THREAT-MODEL.md:47`). | **PROTECT — PHASE BOOT CORE.** Harden in Boot Renewal Step 2 (strict Ed25519, real root key, `expires_at`). |
-| `phase-fetch` | `crates/plasm/src/bin/phase_fetch.rs:1-373` | Built by `boot/Makefile:301-304`; part of Phase Boot fetch pipeline (`boot/docs/THREAT-MODEL.md:48`). | **PROTECT — PHASE BOOT CORE.** Reconcile hash-prefix contract in Boot Renewal Step 2. |
+| `phase-discover` | `crates/plasm/src/bin/phase_discover.rs:1-282` | Called by `boot/initramfs/init:290-305`, `boot/initramfs/scripts/mode-handler.sh:105-118,269-282`; built and ELF-verified by `boot/Makefile:299-359`. | **PROTECT — PHASE BOOT CORE.** Must not be broken by compute daemon consolidation. |
+| `phase-verify` | `crates/plasm/src/bin/phase_verify.rs:1-343` | Built and ELF-verified by `boot/Makefile:299-359`; part of Phase Boot verification trust boundary (`boot/docs/THREAT-MODEL.md:47`). | **PROTECT — PHASE BOOT CORE.** Harden in Boot Renewal Step 2 (strict Ed25519, real root key, `expires_at`). |
+| `phase-fetch` | `crates/plasm/src/bin/phase_fetch.rs:1-373` | Built and ELF-verified by `boot/Makefile:299-359`; part of Phase Boot fetch pipeline (`boot/docs/THREAT-MODEL.md:48`). | **PROTECT — PHASE BOOT CORE.** Reconcile hash-prefix contract in Boot Renewal Step 2. |
 
 ---
 
@@ -90,7 +90,7 @@ This inventory provides an exact `file:line` audit of every standalone `lumend` 
 
 | Caller (`file:line`) | Exact Invocation / Contract | Observed Drift / Constraints |
 |---|---|---|
-| `boot/rootfs/etc/systemd/system/plasmd.service:9` | `ExecStart=/usr/bin/plasmd start --config /etc/plasm/config.json` | Hardened unit (`ProtectSystem=strict`, `ProtectHome=true`, `ReadWritePaths=/var/lib/plasm`, `MemoryMax=512M`, `CPUQuota=50%`). Note `plasmd start` resolves `default_identity_path()` under `$HOME/.config/phase/identity.key` (`crates/plasm/src/main.rs:458`), which conflicts with `ProtectHome=true` unless `HOME` or identity path is directed into `/var/lib/plasm`. |
+| `boot/rootfs/etc/systemd/system/plasmd.service:9` | `ExecStart=/usr/bin/plasmd start --config /etc/plasm/config.json` | Hardened unit (`ProtectSystem=strict`, `ProtectHome=true`, `ReadWritePaths=/var/lib/plasm`, `MemoryMax=512M`, `CPUQuota=50%`). Note `plasmd start` calls `default_identity_path()` (`crates/plasm/src/main.rs:458-459`), which resolves via `dirs::config_dir()` (`crates/phase-identity/src/default_path.rs:29-31`) to `$XDG_CONFIG_HOME/phase/identity.key` (defaulting to `~/.config/phase/identity.key` on Linux). Under `ProtectHome=true`, this fails unless `XDG_CONFIG_HOME`/`HOME` is directed inside `/var/lib/plasm`; an explicit identity-path CLI/env override does not currently exist and is proposed work for Step 3. |
 | `crates/plasm/systemd/plasmd.service:9` | `ExecStart=/usr/bin/plasmd start` | Packaged via `[package.metadata.deb]` (`crates/plasm/Cargo.toml:94-100`). Uses default config search path (`~/.config/plasm/config.json` -> `/etc/plasm/config.json`). |
 | `boot/initramfs/scripts/plasm-init.sh:29-42,60,123-127` | Searches `/bin/plasmd`, `/usr/bin/plasmd`, `/usr/local/bin/plasmd`; invokes `"$plasmd_bin" start --config /etc/plasm/config.json` (or `start` without config); probes `http://localhost:4001/health` if `curl` is installed. | Port 4001 is libp2p TCP, not HTTP; readiness check only succeeds without `curl` via `pgrep -x plasmd` (`lines 64-71`). |
 | `boot/rootfs/etc/plasm/config.json:1-13` | Legacy JSON fields (`listen_addrs`, `peer_addrs`, `bootstrap_peers`, `max_concurrent_jobs: 2`, `limits: {64 MiB, 1 core, 180s}`). | Valid under `crates/plasm/src/config.rs:142-295`; keeps `provide_wasm_enabled: false`. |
@@ -122,7 +122,7 @@ Per `memory-bank/decisions.md:1255`, preserve existing libraries/licenses and au
 
 ## 6. Parity-Gate Migration Checklist (Before Any Legacy Compute Entry-Point Retirement)
 
-Standalone compute-serving entry points (`plasmd start`, `plasmd execute-job`, and standalone `lumend` compute-serving role) MUST NOT be deleted or renamed until every applicable gate below is verified and signed off:
+Legacy standalone daemon and local job-execution entry points (`plasmd start` [discovery-only, `crates/plasm/src/main.rs:468-473`], `plasmd execute-job` [local-only M3 CLI, `crates/plasm/src/main.rs:562-617`], and standalone `lumend` compute/lab commands) MUST NOT be deleted or renamed until every applicable gate below is verified and signed off:
 
 ### Gate G0 — Protected Surface Isolation (Boot + PHP SDK)
 - [ ] Keep `phase-discover`, `phase-verify`, `phase-fetch` intact and building cleanly from `crates/plasm` (verified by `cargo test -p plasm --locked` and `boot/Makefile`).
@@ -147,7 +147,7 @@ Standalone compute-serving entry points (`plasmd start`, `plasmd execute-job`, a
 - [ ] Update `crates/plasm/systemd/plasmd.service` and `[package.metadata.deb]` only after operator migration documentation is published.
 
 ### Gate G4 — Deprecation Window and Compatibility Shims
-- [ ] Announce deprecation of redundant standalone compute-serving commands (`plasmd start`, `plasmd execute-job`) with clear replacement commands and a documented compatibility window (no silent breaking removal).
+- [ ] Announce deprecation of legacy standalone `plasmd` commands (`plasmd start` [discovery-only] and `plasmd execute-job` [local-only M3 CLI]) with clear replacement commands and a documented compatibility window (no silent breaking removal).
 - [ ] Ensure any future CLI wrapper emits explicit stderr migration notices without corrupting stdout JSON or PHP SDK output streams.
 
 ### Gate G5 — Security, Privacy, and Licensing Sign-Off
