@@ -8,6 +8,7 @@ import {
   DEFAULT_CONTEXT_SIZE,
   DEFAULT_IMAGE_TOKENS,
   DEFAULT_OUTPUT_TOKENS,
+  MIN_REPLY_TOKENS,
   applyCalibration,
   buildCompactionRequest,
   buildWireMessages,
@@ -31,6 +32,7 @@ import {
   pruneOlderImages,
   renderTranscriptForSummary,
   replyReserve,
+  replyTokensForRequest,
   type TranscriptMessage,
 } from "../src/lib/contextManager.ts";
 import type { ChatRequestMessage } from "../src/lib/chatClient.ts";
@@ -153,6 +155,37 @@ describe("calibration and gauge", () => {
     for (const limit of [undefined, null, 0, -1, Number.NaN]) {
       assert.equal(replyReserve(16384, limit), DEFAULT_OUTPUT_TOKENS);
     }
+  });
+
+  test("a 32K window with a 16K reply limit never asks for more than the window holds", () => {
+    const contextSize = 32768;
+    const outputTokens = 16384;
+    const budget = contextBudget(contextSize, outputTokens);
+    assert.equal(budget, 24576);
+    // A full-budget request leaves 8K, so it asks for 8K, not 16K.
+    assert.equal(replyTokensForRequest({ contextSize, outputTokens, estimatedInputTokens: budget }), 8192);
+    // A short request keeps the whole configured limit.
+    assert.equal(replyTokensForRequest({ contextSize, outputTokens, estimatedInputTokens: 2000 }), 16384);
+    for (let input = 0; input <= budget; input += 512) {
+      const reply = replyTokensForRequest({ contextSize, outputTokens, estimatedInputTokens: input });
+      assert.ok(input + reply <= contextSize, `input ${input} + reply ${reply} exceeds ${contextSize}`);
+      assert.ok(reply >= MIN_REPLY_TOKENS && reply <= outputTokens);
+    }
+  });
+
+  test("the request output limit lowers only, with a floor for degenerate estimates", () => {
+    // Every allowed window and limit: within budget, input + reply fits.
+    for (const contextSize of [8192, 16384, 32768, 65536, 131072, 262144]) {
+      for (const outputTokens of [1024, 2048, 4096, 8192, 16384]) {
+        const budget = contextBudget(contextSize, outputTokens);
+        const reply = replyTokensForRequest({ contextSize, outputTokens, estimatedInputTokens: budget });
+        assert.ok(budget + reply <= contextSize, `${contextSize}/${outputTokens}`);
+        assert.ok(reply >= Math.min(outputTokens, replyReserve(contextSize, outputTokens)));
+      }
+    }
+    assert.equal(replyTokensForRequest({ contextSize: 8192, estimatedInputTokens: 100 }), DEFAULT_OUTPUT_TOKENS);
+    assert.equal(replyTokensForRequest({ contextSize: 8192, outputTokens: 1024, estimatedInputTokens: 8150 }), MIN_REPLY_TOKENS);
+    assert.equal(replyTokensForRequest({ contextSize: 8192, outputTokens: 128, estimatedInputTokens: 9000 }), 128);
   });
 
   test("a request that cannot fit explains what would help", () => {
