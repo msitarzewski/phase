@@ -334,7 +334,13 @@ initramfs: dirs
 				   ! printf '%s\n' "$$ELF_INFO" | grep -Eiq "Machine:.*($$EXPECTED_ELF)"; then \
 					echo "$(COLOR_RED)  ERROR: $$BIN_PATH is not a Linux $(ARCH) ELF binary.$(COLOR_RESET)"; \
 					echo "  Refusing to install host-native or mismatched binary into Linux initramfs."; \
-					echo "  Cross-compile for Linux (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs) or build inside a Linux container."; \
+					echo "  Cross-compile statically for Linux (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs) or build inside a Linux container."; \
+					exit 1; \
+				fi; \
+				if readelf -l "$$BIN_PATH" 2>/dev/null | grep -Eq "^[[:space:]]*INTERP[[:space:]]" || \
+				   readelf -d "$$BIN_PATH" 2>/dev/null | grep -Eq "\(NEEDED\)"; then \
+					echo "$(COLOR_RED)  ERROR: $$BIN_PATH is dynamically linked (requires shared libraries unavailable in minimal initramfs).$(COLOR_RESET)"; \
+					echo "  Build statically linked musl binaries (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs)."; \
 					exit 1; \
 				fi; \
 			elif command -v file >/dev/null 2>&1; then \
@@ -344,7 +350,14 @@ initramfs: dirs
 				   ! printf '%s\n' "$$FILE_INFO" | grep -Eiq "$$EXPECTED_ELF"; then \
 					echo "$(COLOR_RED)  ERROR: $$BIN_PATH is not a Linux $(ARCH) ELF binary (detected: $$FILE_INFO).$(COLOR_RESET)"; \
 					echo "  Refusing to install host-native or mismatched binary into Linux initramfs."; \
-					echo "  Cross-compile for Linux (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs) or build inside a Linux container."; \
+					echo "  Cross-compile statically for Linux (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs) or build inside a Linux container."; \
+					exit 1; \
+				fi; \
+				if ! printf '%s\n' "$$FILE_INFO" | grep -Eiq "statically linked|static-pie linked" || \
+				   printf '%s\n' "$$FILE_INFO" | grep -Eiq "dynamically linked"; then \
+					echo "$(COLOR_RED)  ERROR: $$BIN_PATH is not statically linked (detected: $$FILE_INFO).$(COLOR_RESET)"; \
+					echo "  Dynamically linked binaries cannot run in the minimal BusyBox initramfs without shared libs."; \
+					echo "  Build statically linked musl binaries (e.g. make ARCH=$(ARCH) RUST_TARGET=$$SUGGESTED_TARGET initramfs)."; \
 					exit 1; \
 				fi; \
 			else \
@@ -353,7 +366,7 @@ initramfs: dirs
 			fi; \
 		done; \
 		cp "$$BIN_DIR/phase-discover" "$$BIN_DIR/phase-verify" "$$BIN_DIR/phase-fetch" $(INITRAMFS_BUILD)/work/bin/ && \
-		echo "  $(COLOR_GREEN)OK: Phase binaries verified (Linux $(ARCH) ELF) and installed$(COLOR_RESET)"; \
+		echo "  $(COLOR_GREEN)OK: Phase binaries verified (static Linux $(ARCH) ELF) and installed$(COLOR_RESET)"; \
 	else \
 		echo "  $(COLOR_YELLOW)Warning: crates/plasm/Cargo.toml not found, skipping Phase binaries$(COLOR_RESET)"; \
 	fi

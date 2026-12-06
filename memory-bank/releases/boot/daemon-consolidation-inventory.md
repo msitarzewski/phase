@@ -63,9 +63,9 @@ This inventory provides an exact `file:line` audit of every standalone `lumend` 
 
 | Binary | Source (`file:line`) | Contract & Callers | Consolidation Disposition |
 |---|---|---|---|
-| `phase-discover` | `crates/plasm/src/bin/phase_discover.rs:1-282` | Called by `boot/initramfs/init:290-305`, `boot/initramfs/scripts/mode-handler.sh:105-118,269-282`; built and ELF-verified by `boot/Makefile:299-359`. | **PROTECT — PHASE BOOT CORE.** Must not be broken by compute daemon consolidation. |
-| `phase-verify` | `crates/plasm/src/bin/phase_verify.rs:1-343` | Built and ELF-verified by `boot/Makefile:299-359`; part of Phase Boot verification trust boundary (`boot/docs/THREAT-MODEL.md:47`). | **PROTECT — PHASE BOOT CORE.** Harden in Boot Renewal Step 2 (strict Ed25519, real root key, `expires_at`). |
-| `phase-fetch` | `crates/plasm/src/bin/phase_fetch.rs:1-373` | Built and ELF-verified by `boot/Makefile:299-359`; part of Phase Boot fetch pipeline (`boot/docs/THREAT-MODEL.md:48`). | **PROTECT — PHASE BOOT CORE.** Reconcile hash-prefix contract in Boot Renewal Step 2. |
+| `phase-discover` | `crates/plasm/src/bin/phase_discover.rs:1-282` | Called by `boot/initramfs/init:290-305`, `boot/initramfs/scripts/mode-handler.sh:105-118,269-282`; built and static-ELF-verified by `boot/Makefile:299-372`. | **PROTECT — PHASE BOOT CORE.** Must not be broken by compute daemon consolidation. |
+| `phase-verify` | `crates/plasm/src/bin/phase_verify.rs:1-343` | Built and static-ELF-verified by `boot/Makefile:299-372`; part of Phase Boot verification trust boundary (`boot/docs/THREAT-MODEL.md:47`). | **PROTECT — PHASE BOOT CORE.** Harden in Boot Renewal Step 2 (strict Ed25519, real root key, `expires_at`). |
+| `phase-fetch` | `crates/plasm/src/bin/phase_fetch.rs:1-373` | Built and static-ELF-verified by `boot/Makefile:299-372`; part of Phase Boot fetch pipeline (`boot/docs/THREAT-MODEL.md:48`). | **PROTECT — PHASE BOOT CORE.** Reconcile hash-prefix contract in Boot Renewal Step 2. |
 
 ---
 
