@@ -16,6 +16,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::mpsc};
@@ -200,6 +201,105 @@ impl Runtime {
             Stdio::null()
         });
         cmd
+    }
+}
+
+/// Create scratch space with private permissions at creation time,
+/// independent of the caller's umask.
+pub fn private_tempdir_in(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir_in(parent)?)
+}
+
+/// Explicitly reap a spawned backend before returning its resource lease.
+pub async fn kill_and_reap(child: &mut tokio::process::Child) -> Result<()> {
+    if child.try_wait()?.is_none() {
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+/// A version check is a subprocess too: bound both its bytes and its lifetime,
+/// and reap it explicitly on failure rather than dropping an output future.
+pub async fn verify_runtime_abi(
+    mut command: Command,
+    expected: &[u8],
+    limit: Duration,
+) -> Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let result = tokio::time::timeout(limit, async {
+        let stdout = child
+            .stdout
+            .take()
+            .context("Missing runtime probe stdout")?;
+        let mut output = Vec::new();
+        stdout
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(output == expected, "Runtime ABI mismatch");
+        ensure!(child.wait().await?.success(), "Runtime probe failed");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        other => {
+            kill_and_reap(&mut child).await?;
+            other.context("Runtime probe timed out")?
+        }
+    }
+}
+
+async fn wait_for_backend(
+    child: &mut tokio::process::Child,
+    producer: &mut JobHandleProducer,
+    limit: Duration,
+) -> Result<std::process::ExitStatus> {
+    let outcome = tokio::select! {
+        biased;
+        _ = producer.cancelled() => Err(anyhow::anyhow!("generation cancelled")),
+        result = child.wait() => result.context("Wait for SD CLI"),
+        _ = tokio::time::sleep(limit) => Err(anyhow::anyhow!("generation deadline exceeded")),
+    };
+    if outcome.is_err() {
+        kill_and_reap(child).await?;
+    }
+    outcome
+}
+
+// A dropped worker stream must not detach a progress reader.
+struct ProgressDrain(Option<tokio::task::JoinHandle<()>>);
+impl Drop for ProgressDrain {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+impl ProgressDrain {
+    async fn finish(mut self) {
+        if let Some(task) = self.0.as_mut() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut *task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        self.0 = None;
     }
 }
 
@@ -403,10 +503,15 @@ pub struct ComponentPaths {
     pub vae: PathBuf,
 }
 
+/// Engine-owned verification hook for a managed distribution. The worker
+/// invokes it after model/reference preparation, immediately before spawn.
+pub type RuntimePreflight = Arc<dyn Fn(&Runtime) -> Result<()> + Send + Sync>;
+
 /// Local, explicit operator-owned runtime. It does not accept network jobs.
 #[derive(Clone)]
 pub struct ImageWorker {
     pub runtime: Runtime,
+    pub pre_spawn_verify: Option<RuntimePreflight>,
     pub model: PathBuf,
     pub components: Option<ComponentPaths>,
     pub reference_image: Option<PathBuf>,
@@ -451,17 +556,15 @@ impl ImageWorker {
             let mut probe = Command::new(&self.runtime.executable);
             probe
                 .arg("--lumen-placement-version")
+                .current_dir(&self.state_dir)
                 .env_clear()
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(5), probe.output()).await??;
-            ensure!(
-                output.status.success() && output.stdout == b"LUCID_LUMEN_PLACEMENT_V1\n",
-                "Runtime lacks exact placement support"
-            );
+            verify_runtime_abi(probe, b"LUCID_LUMEN_PLACEMENT_V1\n", Duration::from_secs(5))
+                .await?;
         }
-        let dir = tempfile::tempdir_in(&self.state_dir)?;
+        let dir = private_tempdir_in(&self.state_dir, "lumen-run-")?;
         let output = dir.path().join("image.png");
         // Never expose the prompt in the runtime command line or raw diagnostics.
         use std::io::Write;
@@ -472,11 +575,6 @@ impl ImageWorker {
             (None, None) => None,
             (Some(path), Some(cid)) => {
                 let bytes = read_reference_png(path, cid)?;
-                let store = ArtifactStore::new(self.state_dir.join("artifacts"))?;
-                ensure!(
-                    store.add_blob(&bytes)?.as_str() == cid,
-                    "reference store mismatch"
-                );
                 let path = dir.path().join("reference.png");
                 fs::write(&path, bytes)?;
                 Some(path)
@@ -486,6 +584,20 @@ impl ImageWorker {
         if producer.is_cancelled() {
             bail!("generation cancelled");
         }
+        // Verify the binary again at the execution boundary, including all
+        // companion files for a managed distribution. Model hashing, model
+        // activation and scratch preparation have already completed.
+        let runtime = self.runtime.clone();
+        let preflight = self.pre_spawn_verify.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(verify) = preflight {
+                verify(&runtime)
+            } else {
+                runtime.verify()
+            }
+        })
+        .await??;
+        ensure!(!producer.is_cancelled(), "generation cancelled");
         let mut child = self
             .runtime
             .generate_command(
@@ -506,7 +618,7 @@ impl ImageWorker {
             .placement
             .as_ref()
             .map(|p| format!("LUCID_LUMEN_PLAN_V1:{}", p.counts_arg()));
-        let drain = child.stdout.take().map(|mut stdout| {
+        let drain = ProgressDrain(child.stdout.take().map(|mut stdout| {
             let steps = spec.steps;
             let observed_plan = observed_plan.clone();
             let expected_plan = expected_plan.clone();
@@ -555,21 +667,16 @@ impl ImageWorker {
                     }
                 }
             })
-        });
-        let status = tokio::select! {
-            result = child.wait() => result?,
-            _ = producer.cancelled() => {
-                child.kill().await?;
-                bail!("generation cancelled");
-            }
-            _ = tokio::time::sleep(Duration::from_millis(spec.max_duration_ms)) => {
-                child.kill().await?;
-                bail!("generation deadline exceeded");
-            }
-        };
-        if let Some(drain) = drain {
-            let _ = drain.await;
-        }
+        }));
+        let status = wait_for_backend(
+            &mut child,
+            producer,
+            Duration::from_millis(spec.max_duration_ms),
+        )
+        .await;
+        drain.finish().await;
+        let status = status?;
+        ensure!(!producer.is_cancelled(), "generation cancelled");
         ensure!(
             status.success(),
             "SD CLI exited with {status}; use --diagnostics to inspect"
@@ -581,6 +688,13 @@ impl ImageWorker {
         );
         let (artifact, bytes) = ImageArtifact::from_png(&output, spec)?;
         let store = ArtifactStore::new(self.state_dir.join("artifacts"))?;
+        if let (Some(path), Some(cid)) = (&reference, &spec.reference_image_cid) {
+            let reference_bytes = read_reference_png(path, cid)?;
+            ensure!(
+                store.add_blob(&reference_bytes)?.as_str() == cid,
+                "reference store mismatch"
+            );
+        }
         let id = store.add_blob(&bytes)?;
         ensure!(id.as_str() == artifact.cid, "stored artifact CID mismatch");
         Ok(artifact)
@@ -690,6 +804,148 @@ impl Worker for ImageWorker {
 #[cfg(test)]
 mod progress_tests {
     use super::sampling_step;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execution_preflight_rejects_changed_companion_before_spawn() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        let state = tempfile::tempdir().unwrap();
+        let executable = state.path().join("fixture-sd-cli");
+        let marker = state.path().join("spawned");
+        let script = format!("#!/bin/sh\nprintf ran > '{}'\nexit 7\n", marker.display());
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = state.path().join("model");
+        fs::write(&model, b"test fixture weights").unwrap();
+        let companion = state.path().join("companion");
+        fs::write(&companion, b"verified test fixture").unwrap();
+        let companion_pin = ArtifactStore::compute_blob_id(&companion)
+            .unwrap()
+            .0
+            .to_string();
+        // The binary and model still match their pins; the companion no longer does.
+        fs::write(&companion, b"changed test fixture").unwrap();
+        let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = verified.clone();
+        let scratch_state = state.path().to_path_buf();
+        let worker = ImageWorker {
+            runtime: Runtime {
+                executable: executable.clone(),
+                sha256: ArtifactStore::compute_blob_id(&executable)
+                    .unwrap()
+                    .0
+                    .to_string(),
+                rpc: Vec::new(),
+                backend: None,
+                max_vram_gib: 8,
+                diagnostics: false,
+                placement: None,
+            },
+            pre_spawn_verify: Some(Arc::new(move |runtime| {
+                // The hook runs after scratch preparation and before spawning.
+                assert!(fs::read_dir(&scratch_state)?.any(|entry| {
+                    entry.is_ok_and(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("lumen-run-")
+                    })
+                }));
+                observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                runtime.verify()?;
+                verify_file(&companion, &companion_pin)
+            })),
+            model: model.clone(),
+            components: None,
+            reference_image: None,
+            state_dir: state.path().to_path_buf(),
+            identity: NodeIdentity::generate(),
+        };
+        let spec = ImageGenJobSpec {
+            model_cid: ArtifactStore::compute_blob_id(&model)
+                .unwrap()
+                .0
+                .to_string(),
+            prompt: "test fixture".into(),
+            width: 64,
+            height: 64,
+            steps: 4,
+            seed: 42,
+            sampler: "euler_a".into(),
+            scheduler: "discrete".into(),
+            max_duration_ms: 3000,
+            components: None,
+            reference_image_cid: None,
+            placement: None,
+        };
+        let (_handle, mut producer) = JobHandle::new(JobId([0; 32]));
+        let (progress, _) = mpsc::channel(8);
+        let error = worker
+            .generate(&spec, &mut producer, progress)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert!(verified.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!marker.exists());
+        assert!(!fs::read_dir(state.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("lumen-run-")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_timeout_and_crash_reap_backend() {
+        use super::*;
+        for (script, cancel, limit) in [
+            ("exec /bin/sleep 60", true, Duration::from_secs(5)),
+            ("exec /bin/sleep 60", false, Duration::from_millis(50)),
+            ("exit 7", false, Duration::from_secs(5)),
+        ] {
+            let (handle, mut producer) = JobHandle::new(JobId([0; 32]));
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            if cancel {
+                handle.cancel();
+            }
+            let result = wait_for_backend(&mut child, &mut producer, limit).await;
+            match script {
+                "exit 7" => assert_eq!(result.unwrap().code(), Some(7)),
+                _ => assert!(result.is_err()),
+            }
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_bounds_stdout_and_timeout() {
+        use super::*;
+        let mut correct = Command::new("/bin/sh");
+        correct.args(["-c", "printf 'EXPECTED'"]);
+        verify_runtime_abi(correct, b"EXPECTED", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut overlong = Command::new("/bin/sh");
+        overlong.args(["-c", "printf 'EXPECTED-and-more'; exec /bin/sleep 60"]);
+        assert!(
+            verify_runtime_abi(overlong, b"EXPECTED", Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        let mut timeout = Command::new("/bin/sh");
+        timeout.args(["-c", "exec /bin/sleep 60"]);
+        assert!(
+            verify_runtime_abi(timeout, b"EXPECTED", Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn numeric_denoising_progress_does_not_forward_raw_logs() {
         assert_eq!(sampling_step("  |======>  | 2/8 - 1.20s/it", 8), Some(2));

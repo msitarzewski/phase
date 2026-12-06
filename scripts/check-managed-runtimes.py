@@ -112,7 +112,54 @@ def load_and_verify_local(path: Path) -> dict:
         if not SHA256_RE.match(sha256):
             raise ValueError(f"invalid SHA-256 hex for {target!r}: {sha256!r}")
 
+    verify_sd_cli(data.get("sd_cli"))
     return data
+
+
+def verify_sd_cli(release: dict) -> None:
+    if not isinstance(release, dict):
+        raise ValueError("missing sd_cli release")
+    tag = release.get("release")
+    if not isinstance(tag, str) or not re.fullmatch(r"master-\d+-[0-9a-f]{7,40}", tag):
+        raise ValueError("invalid sd_cli release tag")
+    origin = f"https://github.com/leejet/stable-diffusion.cpp/releases/download/{tag}"
+    if release.get("base_url") != origin:
+        raise ValueError("invalid sd_cli release origin")
+    artifacts = release.get("artifacts")
+    if not isinstance(artifacts, dict) or set(artifacts) != {"darwin-arm64", "linux-x64", "win-x64"}:
+        raise ValueError("invalid sd_cli platform pins")
+    def safe_name(name: str) -> bool:
+        return name not in (".", "..") and bool(SAFE_FILENAME_RE.fullmatch(name))
+    def positive_size(value: int, cap: int) -> bool:
+        return type(value) is int and 0 < value <= cap
+    for target, asset in artifacts.items():
+        filename = asset.get("filename", "")
+        binary = "sd-cli.exe" if target == "win-x64" else "sd-cli"
+        if (
+            not safe_name(filename)
+            or not filename.startswith(f"sd-master-{tag.rsplit('-', 1)[1]}-bin-")
+            or not filename.endswith(".zip")
+            or asset.get("binary") != binary
+            or not SHA256_RE.fullmatch(asset.get("sha256", ""))
+            or not SHA256_RE.fullmatch(asset.get("binary_sha256", ""))
+            or not positive_size(asset.get("size_bytes"), 128 * 1024 * 1024)
+        ):
+            raise ValueError(f"invalid sd_cli archive pin for {target}")
+        files = asset.get("files")
+        if not isinstance(files, dict) or not 1 <= len(files) <= 128 or binary not in files:
+            raise ValueError(f"invalid sd_cli members for {target}")
+        total = 0
+        for name, pin in files.items():
+            if (
+                not safe_name(name)
+                or name in {"sd-server", "sd-server.exe", "start-server.sh", "start-server.bat"}
+                or not SHA256_RE.fullmatch(pin.get("sha256", ""))
+                or not positive_size(pin.get("size_bytes"), 256 * 1024 * 1024)
+            ):
+                raise ValueError(f"invalid sd_cli member pin for {target}: {name}")
+            total += pin["size_bytes"]
+        if total > 256 * 1024 * 1024 or files[binary]["sha256"] != asset["binary_sha256"]:
+            raise ValueError(f"invalid sd_cli binary pin or extraction size for {target}")
 
 
 def find_track_releases(index_entries: list[dict], major: int) -> list[dict]:
@@ -199,6 +246,7 @@ def update_manifest(path: Path, data: dict) -> dict:
         new_artifacts[target] = {"filename": filename, "sha256": sha256}
 
     updated = {
+        **data,
         "schema_version": 1,
         "node_lts": {
             "track": f"v{major}.x",
@@ -287,6 +335,8 @@ def main() -> int:
                     "version": data["node_lts"]["version"],
                     "track": data["node_lts"]["track"],
                     "targets": [t for t, _ in REQUIRED_TARGETS],
+                    "sd_cli_release": data["sd_cli"]["release"],
+                    "sd_cli_targets": sorted(data["sd_cli"]["artifacts"]),
                 },
                 indent=2,
             )
@@ -295,7 +345,8 @@ def main() -> int:
         print(
             f"OK: {args.manifest.name} valid "
             f"(Node.js v{data['node_lts']['version']} {data['node_lts']['codename']}, "
-            f"{len(REQUIRED_TARGETS)} pinned SHA-256 targets)."
+            f"{len(REQUIRED_TARGETS)} pinned SHA-256 targets; "
+            f"sd-cli {data['sd_cli']['release']}, {len(data['sd_cli']['artifacts'])} pinned distributions)."
         )
     return 0
 

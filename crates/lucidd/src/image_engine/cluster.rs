@@ -152,6 +152,28 @@ fn verify_offer(
 
 const MAX_LEASE_CONNECTIONS: usize = 4;
 const LEASE_IDLE_GRACE: Duration = Duration::from_secs(15);
+/// Hold the caller's GPU/workload permits until the child is confirmed
+/// reaped. A failed kill/wait is not evidence that the GPU is free.
+async fn confirm_helper_reap<T>(resource: &mut T, mut reap: impl AsyncFnMut(&mut T) -> Result<()>) {
+    let mut retrying = false;
+    loop {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), reap(resource)).await,
+            Ok(Ok(()))
+        ) {
+            if retrying {
+                tracing::info!("Image helper reaped; releasing GPU lease");
+            }
+            return;
+        }
+        if !retrying {
+            tracing::error!("Image helper reap not confirmed; retaining GPU lease and retrying");
+            retrying = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 struct ActiveLease {
     port: u16,
     sessions: StdMutex<(usize, std::time::Instant)>,
@@ -168,6 +190,13 @@ impl Drop for LeaseConnection {
     }
 }
 impl ActiveLease {
+    fn idle_expired(&self) -> bool {
+        self.sessions
+            .lock()
+            .map(|state| state.0 == 0 && state.1.elapsed() > LEASE_IDLE_GRACE)
+            .unwrap_or(true)
+    }
+
     fn reserve(self: &Arc<Self>) -> Result<LeaseConnection> {
         let mut state = self
             .sessions
@@ -454,21 +483,26 @@ impl ImageCluster {
             activate(ModelActivationOp::UnloadForImage).await?;
         }
         let pin = pending.config.binary.clone();
-        tokio::task::spawn_blocking(move || worker::verify_file(&pin.path, &pin.sha256)).await??;
+        tokio::task::spawn_blocking(move || {
+            ensure!(
+                pin.path.is_absolute() && fs::symlink_metadata(&pin.path)?.is_file(),
+                "Invalid helper binary"
+            );
+            worker::verify_file(&pin.path, &pin.sha256)
+        })
+        .await??;
+        ensure_private_dir(&engine.state)?;
+        let helper_dir = worker::private_tempdir_in(&engine.state, "lumen-helper-")?;
         // Helper binary implements stdin-EOF lifetime supervision; ensure
         // the exact ABI before launching its single selected loopback device.
         let mut probe = Command::new(&pending.config.binary.path);
         probe
             .arg("--lumen-helper-version")
+            .current_dir(helper_dir.path())
             .env_clear()
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let version = tokio::time::timeout(Duration::from_secs(2), probe.output()).await??;
-        ensure!(
-            version.status.success() && version.stdout == b"LUCID_LUMEN_HELPER_V1\n",
-            "Helper lacks required ABI"
-        );
         let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?
             .port();
@@ -479,6 +513,7 @@ impl ImageCluster {
                 pending.config.device.clone(),
                 pending.usable_bytes.to_string(),
             ])
+            .current_dir(helper_dir.path())
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -502,72 +537,111 @@ impl ImageCluster {
                 }
             }
         }
-        let mut child = command.spawn()?;
-        let lifeline = child.stdin.take().context("Missing helper lifeline")?;
-        let stream = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if child.try_wait()?.is_some() {
-                    bail!("Helper exited");
-                }
-                if let Ok(stream) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await
-                {
-                    return Ok::<_, anyhow::Error>(stream);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
-        let _ = stream.set_nodelay(true);
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        let (done_tx, done_rx) = watch::channel(false);
-        let lease = Arc::new(ActiveLease {
-            port,
-            sessions: StdMutex::new((0, std::time::Instant::now())),
-            done: done_rx,
-            stop: stop_tx,
-        });
-        let connection = lease.reserve()?;
-        *self
-            .active
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Active lease lock unavailable"))? =
-            Some((peer, open.session_id, lease.clone()));
-        let supervisor_lease = lease.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let activity_engine = engine.clone();
         tokio::spawn(async move {
-            let (_permit, _workload) = (permit, workload);
+            let (_permit, _workload, _helper_dir) = (permit, workload, helper_dir);
             let _activity = activity_engine.activity_guard("helper", "distributed");
-            activity_engine.update_activity("serving", None, None);
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            let expiry = tokio::time::sleep(Duration::from_millis(open.max_session_ms));
-            tokio::pin!(expiry);
-            loop {
-                tokio::select! {
-                    _=stop_rx.wait_for(|stop|*stop)=>break,
-                    _=child.wait()=>break,
-                    _=&mut expiry=>break,
-                    _=interval.tick()=>{
-                        if supervisor_lease.sessions.lock().map(|state|state.0==0 && state.1.elapsed()>LEASE_IDLE_GRACE).unwrap_or(true) ||
-                           shard_rpc_refusal(&activity_engine.policy,&activity_engine.node_config,&peer).is_some() ||
-                           !matches!(activity_engine.policy.should_serve("image",0),PolicyDecision::Allow) ||
-                           !activity_engine.cluster.capacity().is_some_and(|cap|cap.single_gpu() && cap.effective_budget(activity_engine.node_config.snapshot().cluster_helper_budget_bytes)>=pending.usable_bytes) ||
-                           !read_config(&activity_engine.state).is_ok_and(|c|c.share_images && c.helper.as_ref().is_some_and(|h|h.binary.sha256==pending.config.binary.sha256 && h.device==pending.config.device) && u64::from(c.max_vram_gib)*GIB>=pending.usable_bytes) {break;}
+
+            let mut ready_tx = ready_tx;
+            // Keep the resource lease through the bounded ABI subprocess too;
+            // a dropped peer admission must not detach its process.
+            if ready_tx.is_closed()
+                || worker::verify_runtime_abi(
+                    probe,
+                    b"LUCID_LUMEN_HELPER_V1\n",
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err()
+                || ready_tx.is_closed()
+            {
+                return;
+            }
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(_) => return,
+            };
+            let lifeline = child.stdin.take();
+            let stream = tokio::select! {
+                biased;
+                _ = ready_tx.closed() => None,
+                result = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if child.try_wait()?.is_some() {
+                            bail!("Helper exited");
+                        }
+                        if let Ok(stream) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                            return Ok::<_, anyhow::Error>(stream);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }) => result.ok().and_then(Result::ok),
+            };
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let (done_tx, done_rx) = watch::channel(false);
+            let lease = Arc::new(ActiveLease {
+                port,
+                sessions: StdMutex::new((0, std::time::Instant::now())),
+                done: done_rx,
+                stop: stop_tx,
+            });
+            let serving = if let (Some(stream), Some(_)) = (stream, &lifeline) {
+                let _ = stream.set_nodelay(true);
+                if let Ok(connection) = lease.reserve() {
+                    if let Ok(mut active) = activity_engine.cluster.active.lock() {
+                        *active = Some((peer, open.session_id, lease.clone()));
+                        drop(active);
+                        ready_tx.send(lease.endpoint(stream, connection)).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if serving {
+                activity_engine.update_activity("serving", None, None);
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                let expiry = tokio::time::sleep(Duration::from_millis(open.max_session_ms));
+                tokio::pin!(expiry);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _=stop_rx.wait_for(|stop|*stop)=>break,
+                        _=child.wait()=>break,
+                        _=&mut expiry=>break,
+                        _=interval.tick()=>{
+                            if lease.idle_expired() ||
+                               shard_rpc_refusal(&activity_engine.policy,&activity_engine.node_config,&peer).is_some() ||
+                               !matches!(activity_engine.policy.should_serve("image",0),PolicyDecision::Allow) ||
+                               !activity_engine.cluster.capacity().is_some_and(|cap|cap.single_gpu() && cap.effective_budget(activity_engine.node_config.snapshot().cluster_helper_budget_bytes)>=pending.usable_bytes) ||
+                               !read_config(&activity_engine.state).is_ok_and(|c|c.share_images && c.helper.as_ref().is_some_and(|h|h.binary.sha256==pending.config.binary.sha256 && h.device==pending.config.device) && u64::from(c.max_vram_gib)*GIB>=pending.usable_bytes) {break;}
+                        }
                     }
                 }
             }
             done_tx.send_replace(true);
             drop(lifeline);
-            if tokio::time::timeout(Duration::from_secs(3), child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                activity_engine.update_activity("reaping", None, None);
+                confirm_helper_reap(&mut child, worker::kill_and_reap).await;
             }
             if let Ok(mut active) = activity_engine.cluster.active.lock() {
-                *active = None;
+                if active
+                    .as_ref()
+                    .is_some_and(|(_, _, active_lease)| Arc::ptr_eq(active_lease, &lease))
+                {
+                    *active = None;
+                }
             }
         });
-        Ok(lease.endpoint(stream, connection))
+        ready_rx.await.context("Helper failed to start")
     }
 
     pub(super) async fn plan(
@@ -910,6 +984,60 @@ fn pack_blocks(layers: &[u64], fixed: u64, scratch: u64, budgets: &[u64]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn helper_reap_failure_retains_exclusive_slot_until_confirmed() {
+        let queue = SlotQueue::new(Default::default(), || usize::MAX);
+        let permit = queue.try_acquire_exclusive(QueueCaller::Local).unwrap();
+        let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let mut failure = Some(failed_tx);
+            confirm_helper_reap(
+                &mut failure,
+                async |failure: &mut Option<tokio::sync::oneshot::Sender<()>>| {
+                    if let Some(tx) = failure.take() {
+                        let _ = tx.send(());
+                        bail!("test-only reap failure");
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+        });
+        failed_rx.await.unwrap();
+        assert!(queue.try_acquire_exclusive(QueueCaller::Local).is_none());
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(queue.try_acquire_exclusive(QueueCaller::Local).is_some());
+    }
+
+    #[test]
+    fn helper_peer_disconnect_releases_connection_budget_and_bounded_idle_lease() {
+        let (done_tx, done_rx) = watch::channel(false);
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let lease = Arc::new(ActiveLease {
+            port: 1,
+            sessions: StdMutex::new((0, std::time::Instant::now())),
+            done: done_rx,
+            stop: stop_tx,
+        });
+        let connections = (0..MAX_LEASE_CONNECTIONS)
+            .map(|_| lease.reserve().unwrap())
+            .collect::<Vec<_>>();
+        assert!(lease.reserve().is_err());
+        assert!(!lease.idle_expired());
+        drop(connections);
+        assert_eq!(lease.sessions.lock().unwrap().0, 0);
+        lease.sessions.lock().unwrap().1 =
+            std::time::Instant::now() - LEASE_IDLE_GRACE - Duration::from_secs(1);
+        assert!(lease.idle_expired());
+        done_tx.send_replace(true);
+        assert!(lease.reserve().is_err());
+    }
+
     #[test]
     fn offer_is_bound_to_signer_nonce_model_and_expiry() {
         let signer = NodeIdentity::generate();
