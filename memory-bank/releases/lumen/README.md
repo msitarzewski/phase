@@ -5,7 +5,7 @@
 **Tracker role:** This README is the authoritative progress tracker for the LUMEN build.
 **Last tracker update:** 2026-12-06
 
-LUMEN is Phase’s diffusion and image-synthesis flagship. First-party LUCID Desktop now uses the LUMEN workload engine owned by `lucidd` (merged at `7e3547a`); Desktop is only a client. The standalone `lumend` research/CLI surface and diffusion-native compatibility evaluation remain separate product-release work. Workload-specific scheduling, policy and runtime remain separated from the generic Phase substrate.
+LUMEN is Phase’s diffusion and image-synthesis flagship. First-party LUCID Desktop now uses the LUMEN workload engine owned by `lucidd` (merged at `7e3547a`); Desktop is only a client. The existing standalone `lumend` executable supports local generation/verification and a trusted-peer RPC service; it is not yet a general image-job HTTP daemon. Its independent diffusion-native compatibility and release qualification remain separate product work. Workload-specific scheduling, policy and runtime remain separated from the generic Phase substrate.
 
 The [2026-12-06 decision](../../decisions.md#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution) supersedes the original process-isolation requirement for first-party integration, not the workload-neutrality or release-assurance requirements. The [physical qualification evidence](client-api-and-preview-stream.md#recorded-physical-lab-evidence-2026-12-05) demonstrates real cross-host Qwen generation and revocation/recovery. This is development integration only: no public-release milestone is marked complete, version remains unassigned, and LUMEN sharing remains opt-in.
 
