@@ -2,6 +2,12 @@
 
 ## Tasks Completed
 
+### 2026-12-06: Ecosystem direction and Phase Boot renewal planned
+
+- Recorded **Safe. Open. Global compute.** as the mission, with one primary managed compute engine and distinct workload libraries; preserve the existing standalone boot-provider and SDK contracts before retiring redundant compute-serving entry points.
+- Phase Boot is a separate product focus and release track in the monorepo; preserve November 2025 implementation and refresh to the current engine baseline through reproducible builds, hardware/privacy qualification and explicit operator consent. No new Boot build or release is claimed.
+- See [ADR](../../decisions.md#2026-12-06-safe-open-global-compute-and-phase-boot-renewal) and [Phase Boot roadmap](../../releases/boot/README.md#december-2026-renewal-roadmap).
+
 ### 2026-12-06: LUMEN and PLASM development integration and physical qualification
 
 - **Merged:** `7e3547a` on local `main`; development feature, not a public release. LUCID Desktop consumes engine APIs; LUMEN diffusion and PLASM WASM have separate workload policy and runtime boundaries.

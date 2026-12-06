@@ -8,6 +8,11 @@
 
 ## Current Focus
 
+### Phase Boot renewal and compute consolidation (2026-12-06)
+
+**Safe. Open. Global compute.** Preserve Phase Boot as a dedicated portable privacy-focused product in the monorepo, with its own roadmap and release/hardware/security qualification. Its original November 2025 boot/provider functionality and PHP/boot compatibility remain protected. The existing managed `lucidd` engine is the primary operational path; preserve workload libraries and migrate redundant standalone compute-serving entry points only after parity. Keep the LUCID public distribution track moving independently. See [accepted decision](decisions.md#2026-12-06-safe-open-global-compute-and-phase-boot-renewal) and [Boot roadmap](releases/boot/README.md#december-2026-renewal-roadmap). No Boot renewal implementation or release is claimed yet.
+
+
 ### LUMEN + PLASM development integration (2026-12-06)
 
 `main` at `7e3547a` now includes first-party LUMEN image generation and separate local-only PLASM numerical compute. Physical two-Mac LUMEN generation (1024×1024, 31+1 blocks, 255.445 s), opt-in/refusal/revocation/re-enable recovery, and local WASM receipt parity passed. Integration QA passed 1,064 Rust tests (eight pre-existing ignored), with clean formatting, Clippy, Svelte checks and build. Development integration is approved; public release, signed runtime distribution, cross-platform and privacy-mode qualification, and Trusted Circle PLASM participation remain open. Providing capacity is always opt-in; consuming capacity does not imply volunteering the device. See [decision](decisions.md#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution) and [task evidence](tasks/2026-12/README.md#2026-12-06-lumen-and-plasm-development-integration-and-physical-qualification).

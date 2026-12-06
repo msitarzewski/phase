@@ -1,12 +1,24 @@
 # Mission
 
-**Phase is the open verifiable compute protocol. LUCID is the first flagship built on it that the world urgently needs: open inference, on the public's hardware, that nobody can turn off.**
+**Safe. Open. Global compute.**
+
+**Phase is the open verifiable compute framework. Its mission is to make computational power broadly accessible without requiring people to surrender control of their data or machines.**
 
 **Positioning review — 2026-11-07:** this document states the intended end state. Current deployment and implementation guarantees live in the [LUCID v0.2 tracker](releases/lucid-v0.2/README.md#progress-tracker). Direct inference-network peers now exist; the [competitive reassessment](research/2026-06-21-ai-sovereignty-and-local-inference-ecosystem.md#competitive-reassessment--2026-11-07) supersedes the older uniqueness claims. Signed receipts establish provenance and transcript integrity; independent correctness validation, serving-operator prompt confidentiality and unrestricted public access are not shipped guarantees.
 
 ---
 
-## For everyone
+## Ecosystem direction — 2026-12-06
+
+- **Phase** — open distributed compute infrastructure: identity, discovery, transport, manifests, receipts and artifacts.
+- **LUCID** — the everyday AI workspace and managed, headless-capable compute engine.
+- **LUMEN** — creative image computation.
+- **PLASM** — general-purpose sandboxed computation.
+- **Phase Boot** — a portable, privacy-focused operating environment consuming the same verified engine.
+
+The current development integration is on main (`7e3547a`): qualified physical Trusted Circle image generation and local-only opted-in WASM. The long-term distributed capabilities are aspirations where not yet qualified. Consumption does not require contribution; sharing is independently opt-in, scoped and revocable. Consolidate primary compute orchestration, retain distinct workload libraries, and preserve Boot's existing service and boot-artifact contracts. See the [architecture decision](decisions.md#2026-12-06-safe-open-global-compute-and-phase-boot-renewal) and [Boot renewal roadmap](releases/boot/README.md#december-2026-renewal-roadmap). Public software distribution is distinct from release qualification and public execution permissions.
+
+## For everyone (intended end state)
 
 The smartest AI today costs twenty dollars a month, doesn't work in many countries, and tells you to come back tomorrow once you've used it enough.
 
@@ -35,11 +47,8 @@ That substrate is **Phase**. The flagship application built on it is **LUCID**.
 ### We are building
 
 - An **open compute protocol** — discovery, identity, signed manifests, signed receipts and explicitly scoped execution evidence. Workload-agnostic by design; current transcript integrity is separate from future computation-correctness validation.
-- A **family of reference node implementations** that speak the protocol:
-  - **Plasm** — WASM workloads (existing work, repositioned)
-  - **LUCID** — GPU inference (new flagship)
-  - Future: phase-render, phase-science, anything that benefits from verifiable distributed compute
-- A **bootstrap layer** (Phase Boot) for putting Phase nodes onto otherwise-idle hardware via USB / netboot.
+- A **family of workload implementations** that speak the protocol: LUCID for inference, LUMEN for image synthesis, PLASM for WASM and future workload-specific libraries. One primary managed engine coordinates them.
+- **Phase Boot**, a dedicated bootable product using signed, verified releases and the same engine, for private computing, authorized network consumption and explicitly opted-in contribution.
 - A **foundation-shaped governance** structure — eventually a 501(c)(3), Mozilla/Tor-shaped, that holds the trademark and accepts grants without becoming captured by any single sponsor.
 
 ### We are not building
@@ -55,44 +64,20 @@ The motivation is **principle**, not margin. Folding@home, not Foldit. Tor, not 
 
 ## Architecture (the layering)
 
-```
-                ┌────────────────────────────────────────────────┐
-                │  Consumer apps (already exist — just point     │
-                │  them at LUCID's :11434 like local Ollama):    │
-                │  Open WebUI · Continue · Cursor · Zed ·        │
-                │  LibreChat · LangChain · opencode · curl       │
-                └────────────────────────┬───────────────────────┘
-                                         │ Ollama API
-                                         ▼
-PhaseBased  ──  foundation umbrella (eventually 501(c)(3))
-│
-├── Phase  ────────────────────  github.com/phasebased/phase
-│   │   "The open verifiable compute protocol"   Apache-2.0
-│   │
-│   ├── spec/                          Protocol specification
-│   ├── crates/
-│   │   ├── phase-net                  libp2p · DHT · mDNS · Noise+QUIC
-│   │   ├── phase-identity             Ed25519 · persistent keypair
-│   │   ├── phase-manifest             SignedManifest<T>
-│   │   ├── phase-receipt              SignedReceipt<T>
-│   │   ├── phase-protocol             JobSpec enum · Worker trait
-│   │   ├── phase-artifact-server      Content-addressed HTTP
-│   │   └── plasm/                     Reference WASM node
-│   │       └── WasmtimeWorker
-│   └── boot/                          Phase Boot
-│
-└── LUCID  ───────────────────  crates/lucidd/ (will split to own repo)
-    │   "Open inference on the public's hardware"   AGPL-3.0
-    │
-    └── crates/lucidd/
-        ├── worker/                    LlamaCpp · MLX · ShardWorker (v2)
-        ├── api/                       Ollama :11434 · OpenAI :8000 (later)
-        ├── router/                    local-fits? else DHT lookup
-        └── registry/                  DHT model_cid → peer_id mapping
+```text
+Desktop, CLI, external applications and AI agents
+                 |
+      lucidd — managed compute engine
+       /              |              \
+  LUCID text      LUMEN image      PLASM WASM
+       \              |              /
+           Phase substrate crates
+ identity · discovery · transport · manifests · receipts · artifacts
+
+Phase Boot → verified operating environment → same managed engine
 ```
 
-Phase and LUCID currently share one repository for development velocity. They will split into separate repos once the protocol interfaces stabilize. See [STRUCTURE.md (future)] for the split policy.
-
+Standalone `lumend` and `plasmd` entry points retain historical diagnostic, compatibility and boot-provider roles until safe migration. Development remains in the Phase monorepo. Phase Boot has its own product roadmap and release qualification; revisit repository separation only after reproducible builds and stable versioned contracts.
 ---
 
 ## Why now

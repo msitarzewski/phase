@@ -274,7 +274,8 @@ What was accomplished
 | Phase Core | Released | [releases/phase-core/README.md](./releases/phase-core/README.md) | Workload-neutral crate extraction and generic Worker foundation |
 | LUCID v0.1 | Released | [releases/lucid/README.md](./releases/lucid/README.md) | First inference flagship and Ollama-compatible local/peer path |
 | LUCID v0.2 | Implementation active; unreleased | [releases/lucid-v0.2/README.md](./releases/lucid-v0.2/README.md) | Verified content pull, live relay, NAT reachability, operated network, trust, research-gated sharding, and MLX |
-| LUMEN | Development integration merged; release version unassigned | [releases/lumen/README.md](./releases/lumen/README.md) | Independent diffusion node using Phase protocol and artifact substrate |
+| LUMEN | Development integration merged; release version unassigned | [releases/lumen/README.md](./releases/lumen/README.md) | Distinct diffusion workload using the shared managed engine |
+| Phase Boot | Historical implementation; renewal planned | [releases/boot/README.md](./releases/boot/README.md#december-2026-renewal-roadmap) | Dedicated portable privacy-focused operating environment, using the same versioned engine |
 
 ### LUCID v0.2 milestone specifications
 

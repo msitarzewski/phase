@@ -3,7 +3,30 @@
 **Scope:** Bootable USB for x86_64 + ARM64 (generic UEFI). Apple Silicon via VM only.  
 **Outcome:** Minimal seed OS that discovers a signed manifest over DHT/mDNS, fetches kernel+initramfs+rootfs by content hash, verifies, then `kexec`s into the target image. Modes: Internet, Local, Private.
 
-## Milestones
+## December 2026 renewal roadmap
+
+**Status:** Accepted direction; parallel development track. The original November 2025 implementation and evidence are preserved. The refreshed operating environment has not yet passed new build, hardware, distribution or privacy qualification. No new release version has been assigned.
+
+**Product:** Phase Boot is the portable, privacy-focused computing environment within **Safe. Open. Global compute.** It is not merely a bootstrap mechanism for GPU helpers. Use the same versioned, verified, headless-capable managed engine as LUCID, with the workload libraries for LUMEN and PLASM. Keep Boot separately focused and released within this monorepo for now; reconsider extraction only once reproducible build and dependency boundaries are stable.
+
+**Planned experience policies** (not current mode claims):
+- **Private:** independently qualified ephemeral sessions, local compute, read-only OS, no unintended persistent writes; Tor only where verified, with no accidental discovery/sharing outside the selected privacy policy.
+- **Connected:** consume authorized compute without granting others access to the machine; provide clear remote-data visibility and trust disclosures.
+- **Contributor:** explicit workload-specific, revocable resource opt-in; default off. Never infer consent from booting, joining the network or using compute.
+
+Preserve and test the existing Internet/Local/Private boot contracts during migration. Optional encrypted persistence is a future qualified choice, not a default. Do not claim Tails-equivalent privacy or anonymity, and do not claim native Apple Silicon boot support; ARM64 Apple Silicon remains VM qualification unless separately proven.
+
+### Renewal acceptance sequence
+
+1. Inventory the existing `boot/Makefile`, `boot/initramfs/`, EFI, rootfs and artifact-provider contracts against current source, including `plasmd` systemd/boot integration and the `phase-discover`, `phase-verify`, `phase-fetch` helpers. Preserve old images and contracts; establish a reproducible clean build baseline without destructive disk writes.
+2. Qualify a supported modern Linux kernel, read-only OS, signed boot artifacts and update/recovery path. Keep artifact verification independent of discovery trust. Rebuild x86_64/ARM64 VM images and check QEMU/ARM64 VM first; then establish hardware/device matrix and supported USB media.
+3. Integrate the versioned managed engine without competing compute identities or runtimes. Validate bounded local text, image and WASM workloads where hardware/backend coverage permits, and existing authorized network features without expanding their release security boundary. Legacy compute-serving entry-point retirement requires parity and migration; Boot provider and PHP contracts remain protected.
+4. Independently verify privacy, persistence, network isolation, native operator consent, resource limits, failure handling and revocation. Treat signed receipts as provenance/transcript integrity, not proof of arbitrary remote computation correctness. No automatic contribution, public WASM dispatch or unqualified runtime provisioning.
+5. Publish a separate Boot build/CI plan, supported-platform hardware matrix, updated threat model and operator runbook, reproducible signed release packages and claims review. Independent approval is required before any public release.
+
+Do not interrupt the current LUCID distribution track for this renewal. Shared defects should be corrected once in the existing substrate/engine rather than forked. [Accepted architecture decision](../../decisions.md#2026-12-06-safe-open-global-compute-and-phase-boot-renewal).
+
+## Historical November 2025 milestones
 - M1 — Boot Stub & Media Layout
 - M2 — Network Bring-up & Discovery (mDNS + DHT)
 - M3 — Verification & Fetch Pipeline (TUF-like, CAS cache)

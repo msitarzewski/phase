@@ -1244,6 +1244,25 @@ Physical 3-GPU qualification of an 81 GB model (`deepseek-v4-flash:0731`) expose
 
 ---
 
+### 2026-12-06: Safe, open, global compute and Phase Boot renewal
+
+**Status**: Accepted product and architecture direction; implementation of the renewal is not yet qualified.
+
+**Vision**: **Safe. Open. Global compute.** Access to computational power should not require surrendering control of one's data or machine. Phase is the open, workload-neutral framework; LUCID is the everyday AI workspace and managed compute engine; LUMEN enables image synthesis; PLASM enables general-purpose sandboxed computation; Phase Boot is a portable privacy-focused operating environment. These names describe distinct responsibilities, not a requirement for separate daemon fleets.
+
+**Decision**:
+- Converge on one primary headless-capable managed compute engine (`lucidd`) for text, images and WASM, with separate libraries, workload policy and resource isolation. Preserve the reusable code, execution evidence and tooling in `crates/lumend` and `crates/plasm`; retire redundant standalone *compute-serving* entry points only after an inventory, equivalent supported interfaces and a compatibility migration. Do not rename the engine or split repositories during the current LUCID release effort.
+- Preserve Phase Boot and its boot-artifact/provider capabilities as a distinct product. The original `plasmd` executable also supports Phase Boot's discovery/boot workflow and the PHP SDK. Its provider adapter preserves an existing boot manifest contract (`crates/plasm/src/provider/server_adapter.rs:1-11`); boot services invoke it (`boot/rootfs/etc/systemd/system/plasmd.service:9`, `boot/initramfs/scripts/plasm-init.sh:120-126`); PHP uses the local CLI (`php-sdk/src/Transport/LocalTransport.php:29-34`). Those consumers and `phase-discover`, `phase-verify`, `phase-fetch` must not be broken by compute consolidation. Preserve existing libraries/licenses and audit any licensing implications before redistribution.
+- Revitalize Phase Boot to the current Phase engine capability baseline on a parallel, separately qualified development track. Keep `boot/` in the monorepo for now; give it its own roadmap, maintainer focus, versioning/release artifacts, build/CI workflow, hardware matrix, threat model and product presence. Reconsider a separate repository only after reproducible builds and stable versioned dependencies justify it.
+- The intended Boot experience is independently useful on supported hardware: verified boot media and optional netboot, read-only OS with RAM-backed ephemeral state, optional explicitly chosen encrypted persistence, local/private compute, authorized network consumption, and opt-in contribution. Preserve existing Internet/Local/Private boot compatibility while evaluating clear Private, Connected and Contributor experience policies. Do not claim Tails-equivalent amnesia/anonymity without independent qualification; never enable contribution merely because the user boots or consumes a job. Private mode and Tor interoperability remain explicit security gates. Tor connectivity is not a guarantee of confidentiality from a compute provider.
+- Preserve momentum on LUCID public software distribution. Boot renewal and retirement of legacy compute entry points are follow-on tracks, not release prerequisites unless an actual shared security/compatibility defect requires a fix. Public release is distinct from public execution authorization; the accepted default-deny, approved-workload, revocation and resource-bound requirements remain in force.
+
+**Evidence**: The original November 2025 Phase Boot work included USB/VM media, discovery, signed manifests and content fetching, kexec and a Plasm hello-job path. Historical QEMU and hardware observations are documented in [progress](progress.md#2025-11-28-real-hardware-boot---extensive-testing). The current private-mode code intends ephemeral discovery and tmpfs state (`boot/initramfs/scripts/mode-handler.sh:249-329`), but historical implementation status is not December 2026 hardware/security acceptance. The merged LUMEN/PLASM development baseline is `7e3547a` (1,064 passing Rust tests and physical LUMEN qualification); the security gates from the preceding ADR still apply.
+
+**References**: [Mission](MISSION.md), [Phase Boot renewal roadmap](releases/boot/README.md#december-2026-renewal-roadmap), [multi-workload integration decision](#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution).
+
+---
+
 ## Superseded Decisions
 
 - The 2026-05-29 separate-process requirement is superseded for first-party LUMEN integration by the 2026-12-06 ADR above. Its workload-domain separation and standalone compatibility goals remain valid.

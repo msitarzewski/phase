@@ -2,7 +2,7 @@
 
 Bootable USB/VM image for Phase network discovery and WASM execution.
 
-**Status**: Milestone 1 (Boot Stub & Media Layout) - In Development
+**Status**: Historical November 2025 implementation preserved; December 2026 renewal planned, not newly qualified. See the [dedicated renewal roadmap](../memory-bank/releases/boot/README.md#december-2026-renewal-roadmap) for managed-engine integration, privacy and hardware release gates. The commands below describe the original boot pipeline.
 
 ## Overview
 
