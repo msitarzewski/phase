@@ -120,9 +120,16 @@ pub struct PolicyConfig {
     /// SEC-01: server-side hard ceiling on a manifest's `max_tokens`. Any
     /// manifest-supplied value above this is clamped down regardless of
     /// what the (untrusted) client asked for. Protects against a peer
-    /// requesting an enormous generation to exhaust GPU time.
+    /// requesting an enormous generation to exhaust GPU time. Remote jobs
+    /// never exceed [`MAX_REMOTE_MAX_TOKENS`], even when this is set higher.
     pub max_tokens_ceiling: u32,
 }
+
+/// Absolute bound on a remote job's `max_tokens`, whatever the operator's
+/// `max_tokens_ceiling` says. Requesters cap peer-routed manifests to it
+/// before signing (`ollama::max_tokens_for_route`), so a long local reply
+/// limit never reaches a peer.
+pub const MAX_REMOTE_MAX_TOKENS: u32 = 8192;
 
 impl Default for PolicyConfig {
     fn default() -> Self {
@@ -138,9 +145,9 @@ impl Default for PolicyConfig {
             // flip `allow_unauthenticated_jobs` for local dev.
             authorized_submitters: Vec::new(),
             allow_unauthenticated_jobs: false,
-            // 8192 tokens is a generous default ceiling; operators can raise
-            // it. Clamps a hostile manifest's `max_tokens` server-side.
-            max_tokens_ceiling: 8192,
+            // 8192 tokens is the most a remote job may ask for; operators can
+            // lower it. Clamps a hostile manifest's `max_tokens` server-side.
+            max_tokens_ceiling: MAX_REMOTE_MAX_TOKENS,
         }
     }
 }
@@ -179,11 +186,17 @@ impl PolicyConfig {
             .any(|k| k.eq_ignore_ascii_case(pubkey_hex))
     }
 
+    /// The `max_tokens` bound remote jobs are held to: the operator's
+    /// `max_tokens_ceiling`, never above [`MAX_REMOTE_MAX_TOKENS`].
+    pub fn remote_max_tokens_ceiling(&self) -> u32 {
+        self.max_tokens_ceiling.clamp(1, MAX_REMOTE_MAX_TOKENS)
+    }
+
     /// SEC-01: force every remote request to a positive, operator-owned
-    /// generation bound. `None`, zero, and values above the configured
-    /// ceiling cannot select a backend-specific unlimited mode.
+    /// generation bound. `None`, zero, and values above the remote ceiling
+    /// cannot select a backend-specific unlimited mode.
     pub fn clamp_max_tokens(&self, requested: Option<u32>) -> Option<u32> {
-        let ceiling = self.max_tokens_ceiling.max(1);
+        let ceiling = self.remote_max_tokens_ceiling();
         Some(requested.unwrap_or(ceiling).clamp(1, ceiling))
     }
 }
@@ -842,7 +855,8 @@ allow_unauthenticated_jobs = false
 
 # Server-side hard ceiling on a job's requested max_tokens. A hostile client
 # can ask for an enormous generation; this clamps it regardless of what the
-# manifest claims.
+# manifest claims. Remote jobs never exceed 8192 even if this is set higher;
+# set it lower to tighten the bound.
 max_tokens_ceiling = 8192
 "#;
 
@@ -1756,6 +1770,29 @@ mod tests {
         assert_eq!(config.clamp_max_tokens(Some(0)), Some(1));
         assert_eq!(config.clamp_max_tokens(Some(128)), Some(128));
         assert_eq!(config.clamp_max_tokens(Some(u32::MAX)), Some(256));
+    }
+
+    #[test]
+    fn remote_max_tokens_never_exceed_the_absolute_bound() {
+        let raised = PolicyConfig {
+            max_tokens_ceiling: 65_536,
+            ..PolicyConfig::default()
+        };
+        assert_eq!(raised.remote_max_tokens_ceiling(), MAX_REMOTE_MAX_TOKENS);
+        assert_eq!(
+            raised.clamp_max_tokens(Some(16_384)),
+            Some(MAX_REMOTE_MAX_TOKENS)
+        );
+        assert_eq!(raised.clamp_max_tokens(None), Some(MAX_REMOTE_MAX_TOKENS));
+        let zero = PolicyConfig {
+            max_tokens_ceiling: 0,
+            ..PolicyConfig::default()
+        };
+        assert_eq!(zero.remote_max_tokens_ceiling(), 1);
+        assert_eq!(
+            PolicyConfig::default().remote_max_tokens_ceiling(),
+            MAX_REMOTE_MAX_TOKENS
+        );
     }
 
     // --- PolicyEngine surface ---------------------------------------------

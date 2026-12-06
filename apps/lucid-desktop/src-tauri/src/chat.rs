@@ -37,7 +37,18 @@ const ROUTER_BUSY: &str =
 /// Prefix lucidd uses when llama-server rejects a turn for exceeding `n_ctx`.
 const CONTEXT_EXCEEDED_PREFIX: &str = "context window exceeded:";
 const CONTEXT_EXCEEDED: &str =
-    "This turn exceeded the model’s active context window. Increase Context Size in Settings or start a new chat.";
+    "This turn exceeded the model’s active context window. Compact the chat, increase Context Size in Settings, or start a new chat.";
+
+/// Reply-length choices offered in Settings, sent as `options.num_predict`.
+pub(crate) const ALLOWED_CHAT_OUTPUT_TOKENS: [u32; 5] = [1024, 2048, 4096, 8192, 16384];
+pub(crate) const DEFAULT_CHAT_OUTPUT_TOKENS: u32 = 4096;
+/// Bound for every route. lucidd signs peer manifests no larger than this and
+/// peers refuse larger ones, so remote relays stay tightly bounded.
+const STANDARD_OUTPUT_CEILING: u32 = 8192;
+/// Longer replies for reasoning and coding models, only with a context window
+/// large enough to hold them. lucidd still caps a peer-routed reply at 8192.
+const EXTENDED_OUTPUT_CEILING: u32 = 16384;
+const EXTENDED_OUTPUT_MIN_CTX: u32 = 32768;
 
 type ChatResult<T> = std::result::Result<T, &'static str>;
 
@@ -124,6 +135,27 @@ struct ChatDone<'a> {
     tool_calls: Vec<ChatToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<ChatUsage>,
+    /// Allowlisted terminal reason: `length` when the reply hit the output
+    /// token limit, `stop` on a natural end. Never daemon-supplied text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    done_reason: Option<&'static str>,
+}
+
+/// Everything a finished stream reports back to the WebView.
+#[derive(Debug)]
+struct StreamOutcome {
+    evidence: ChatEvidence,
+    tool_calls: Vec<ChatToolCall>,
+    usage: Option<ChatUsage>,
+    done_reason: Option<&'static str>,
+}
+
+/// What the terminal NDJSON frame carries.
+#[derive(Debug, PartialEq, Eq)]
+struct FrameEnd {
+    evidence: ChatEvidence,
+    usage: Option<ChatUsage>,
+    done_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -153,6 +185,86 @@ struct ChatFrame {
     total_duration: Option<u64>,
     #[serde(default)]
     x_phase_commitment: Option<String>,
+    /// OpenAI-shaped terminal reason, accepted alongside Ollama's `done_reason`.
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+/// Largest reply this device may request: 8192 everywhere, 16384 when the
+/// local context window is at least 32K.
+pub(crate) fn chat_output_ceiling(ctx_size: u32) -> u32 {
+    if ctx_size >= EXTENDED_OUTPUT_MIN_CTX {
+        EXTENDED_OUTPUT_CEILING
+    } else {
+        STANDARD_OUTPUT_CEILING
+    }
+}
+
+/// Settings validation: an allowlisted value within the ceiling for `ctx_size`.
+pub(crate) fn validate_chat_output_tokens(tokens: u32, ctx_size: u32) -> Result<u32> {
+    if !ALLOWED_CHAT_OUTPUT_TOKENS.contains(&tokens) {
+        bail!("Invalid reply length {tokens}. Choose 1K, 2K, 4K, 8K, or 16K tokens.");
+    }
+    if tokens > chat_output_ceiling(ctx_size) {
+        bail!("16K-token replies need a Context Window of 32K or more.");
+    }
+    Ok(tokens)
+}
+
+/// The limit actually used: a stored value that is unknown, or too large for
+/// the current context window, falls back within bounds.
+pub(crate) fn effective_chat_output_tokens(tokens: u32, ctx_size: u32) -> u32 {
+    let tokens = if ALLOWED_CHAT_OUTPUT_TOKENS.contains(&tokens) {
+        tokens
+    } else {
+        DEFAULT_CHAT_OUTPUT_TOKENS
+    };
+    tokens.min(chat_output_ceiling(ctx_size))
+}
+
+/// A request may lower the configured limit (Compact bounds its summary) but
+/// never raise it.
+fn request_output_tokens(configured: u32, requested: Option<u32>) -> ChatResult<u32> {
+    match requested {
+        None => Ok(configured),
+        Some(0) => Err("Invalid reply length."),
+        Some(tokens) => Ok(tokens.min(configured)),
+    }
+}
+
+/// Only `length` changes the UI; `stop` is kept for completeness and every
+/// other value is dropped rather than forwarded.
+fn terminal_reason(done_reason: Option<&str>, finish_reason: Option<&str>) -> Option<&'static str> {
+    let reasons = [done_reason, finish_reason];
+    if reasons.contains(&Some("length")) {
+        Some("length")
+    } else if reasons.contains(&Some("stop")) {
+        Some("stop")
+    } else {
+        None
+    }
+}
+
+fn chat_payload(
+    model: String,
+    messages: Vec<ChatMessage>,
+    num_predict: u32,
+    tools: Option<Vec<serde_json::Value>>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "options": {
+            "num_predict": num_predict
+        },
+    });
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("tools".to_string(), serde_json::Value::Array(tools));
+        }
+    }
+    payload
 }
 
 /// Status text for a non-terminal frame's `x_lucid_status`, built locally
@@ -214,6 +326,7 @@ fn loopback_chat_url(port: u16) -> Result<Url> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri command arguments are the IPC payload.
 pub async fn send_chat_message(
     window: WebviewWindow,
     ctrl: State<'_, Arc<AppController>>,
@@ -222,9 +335,16 @@ pub async fn send_chat_message(
     messages: Vec<ChatMessage>,
     local_only: bool,
     tools: Option<Vec<serde_json::Value>>,
+    max_output_tokens: Option<u32>,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     let id = Uuid::parse_str(&request_id).map_err(|_| "Invalid chat request ID.")?;
+    let num_predict = {
+        let prefs = ctrl.prefs.lock().await;
+        let configured =
+            effective_chat_output_tokens(prefs.chat_max_output_tokens, prefs.llama_ctx_size);
+        request_output_tokens(configured, max_output_tokens)?
+    };
     let (cancel, cancelled) = oneshot::channel();
     let mut active = ctrl.active_chat.lock().await;
     if active.is_some() {
@@ -254,6 +374,7 @@ pub async fn send_chat_message(
                 messages,
                 local_only,
                 tools,
+                num_predict,
                 |delta, evidence, status_message| {
                     window
                         .emit_to(
@@ -285,16 +406,17 @@ pub async fn send_chat_message(
                     },
                 );
             }
-            Some(Ok((evidence, tool_calls, usage))) => {
+            Some(Ok(outcome)) => {
                 let _ = window.emit_to(
                     target,
                     CHAT_DONE,
                     ChatDone {
                         request_id: &request_id,
                         cancelled: false,
-                        evidence: Some(evidence),
-                        tool_calls,
-                        usage,
+                        evidence: Some(outcome.evidence),
+                        tool_calls: outcome.tool_calls,
+                        usage: outcome.usage,
+                        done_reason: outcome.done_reason,
                     },
                 );
             }
@@ -308,6 +430,7 @@ pub async fn send_chat_message(
                         evidence: None,
                         tool_calls: Vec::new(),
                         usage: None,
+                        done_reason: None,
                     },
                 );
             }
@@ -357,11 +480,21 @@ async fn stream_chat(
     local_only: bool,
     on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
 ) -> ChatResult<ChatEvidence> {
-    let (evidence, _, _) =
-        stream_chat_with_tools(client, port, model, messages, local_only, None, on_chunk).await?;
-    Ok(evidence)
+    let outcome = stream_chat_with_tools(
+        client,
+        port,
+        model,
+        messages,
+        local_only,
+        None,
+        DEFAULT_CHAT_OUTPUT_TOKENS,
+        on_chunk,
+    )
+    .await?;
+    Ok(outcome.evidence)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_chat_with_tools(
     client: &reqwest::Client,
     port: u16,
@@ -369,22 +502,11 @@ async fn stream_chat_with_tools(
     messages: Vec<ChatMessage>,
     local_only: bool,
     tools: Option<Vec<serde_json::Value>>,
+    num_predict: u32,
     on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
-) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>, Option<ChatUsage>)> {
+) -> ChatResult<StreamOutcome> {
     let url = loopback_chat_url(port).map_err(|_| "Invalid local LUCID chat endpoint.")?;
-    let mut payload = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "stream": true,
-        "options": {
-            "num_predict": 4096
-        },
-    });
-    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("tools".to_string(), serde_json::Value::Array(tools));
-        }
-    }
+    let payload = chat_payload(model, messages, num_predict, tools);
     let mut request = client
         .post(url)
         .header(HOST, format!("127.0.0.1:{port}"))
@@ -489,7 +611,7 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
 async fn read_chat_stream(
     mut response: Response,
     mut on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
-) -> ChatResult<(ChatEvidence, Vec<ChatToolCall>, Option<ChatUsage>)> {
+) -> ChatResult<StreamOutcome> {
     let headers = response.headers();
     let media_type = single_header(headers, CONTENT_TYPE.as_str())
         .and_then(|value| value.split(';').next())
@@ -520,19 +642,29 @@ async fn read_chat_stream(
             }
             pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
-                if let Some((final_evidence, usage)) =
+                if let Some(end) =
                     apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
                 {
-                    return Ok((final_evidence, tool_calls, usage));
+                    return Ok(StreamOutcome::finished(end, tool_calls));
                 }
                 pending.clear();
             }
         }
     }
-    let (final_evidence, usage) =
-        apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
-            .ok_or(INTERRUPTED)?;
-    Ok((final_evidence, tool_calls, usage))
+    let end = apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
+        .ok_or(INTERRUPTED)?;
+    Ok(StreamOutcome::finished(end, tool_calls))
+}
+
+impl StreamOutcome {
+    fn finished(end: FrameEnd, tool_calls: Vec<ChatToolCall>) -> Self {
+        Self {
+            evidence: end.evidence,
+            tool_calls,
+            usage: end.usage,
+            done_reason: end.done_reason,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -544,7 +676,7 @@ fn apply_frame(
     let mut ignored_calls = Vec::new();
     Ok(
         apply_frame_with_tools(line, routed_via, on_chunk, &mut ignored_calls)?
-            .map(|(evidence, _)| evidence),
+            .map(|end| end.evidence),
     )
 }
 
@@ -562,7 +694,7 @@ fn apply_frame_with_tools(
     routed_via: Option<&'static str>,
     on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
     tool_calls: &mut Vec<ChatToolCall>,
-) -> ChatResult<Option<(ChatEvidence, Option<ChatUsage>)>> {
+) -> ChatResult<Option<FrameEnd>> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
@@ -644,7 +776,14 @@ fn apply_frame_with_tools(
             total_duration_ms: frame.total_duration.map(|ns| ns / 1_000_000),
             commitment: sanitize_hex_commitment(frame.x_phase_commitment),
         };
-        (evidence, (!usage.is_empty()).then_some(usage))
+        FrameEnd {
+            evidence,
+            usage: (!usage.is_empty()).then_some(usage),
+            done_reason: terminal_reason(
+                frame.done_reason.as_deref(),
+                frame.finish_reason.as_deref(),
+            ),
+        }
     }))
 }
 
@@ -1189,6 +1328,121 @@ mod tests {
         })
         .await
         .expect("queue status test timed out");
+    }
+
+    #[test]
+    fn output_token_limits_are_allowlisted_and_bounded_by_context() {
+        for tokens in [1024, 2048, 4096, 8192] {
+            for ctx in [8192, 16384, 32768, 262144] {
+                assert_eq!(validate_chat_output_tokens(tokens, ctx).unwrap(), tokens);
+            }
+        }
+        // 16K replies only with a 32K+ window.
+        assert!(validate_chat_output_tokens(16384, 8192).is_err());
+        assert!(validate_chat_output_tokens(16384, 16384).is_err());
+        assert_eq!(validate_chat_output_tokens(16384, 32768).unwrap(), 16384);
+        assert_eq!(validate_chat_output_tokens(16384, 131072).unwrap(), 16384);
+        for invalid in [0, 1, 512, 4095, 12000, 16385, 32768, u32::MAX] {
+            assert!(
+                validate_chat_output_tokens(invalid, 262144).is_err(),
+                "accepted {invalid}"
+            );
+        }
+
+        assert_eq!(chat_output_ceiling(8192), 8192);
+        assert_eq!(chat_output_ceiling(32767), 8192);
+        assert_eq!(chat_output_ceiling(32768), 16384);
+        // Stored values degrade safely when the window shrinks or a file is edited.
+        assert_eq!(effective_chat_output_tokens(16384, 32768), 16384);
+        assert_eq!(effective_chat_output_tokens(16384, 8192), 8192);
+        assert_eq!(effective_chat_output_tokens(2048, 8192), 2048);
+        assert_eq!(effective_chat_output_tokens(999_999, 262144), 4096);
+        assert_eq!(effective_chat_output_tokens(0, 8192), 4096);
+    }
+
+    #[test]
+    fn requests_may_lower_but_never_raise_the_output_limit() {
+        assert_eq!(request_output_tokens(4096, None), Ok(4096));
+        assert_eq!(request_output_tokens(4096, Some(1024)), Ok(1024));
+        assert_eq!(request_output_tokens(4096, Some(16384)), Ok(4096));
+        assert_eq!(request_output_tokens(4096, Some(u32::MAX)), Ok(4096));
+        assert!(request_output_tokens(4096, Some(0)).is_err());
+    }
+
+    #[test]
+    fn chat_payload_carries_the_configured_num_predict() {
+        let payload = chat_payload("m".into(), Vec::new(), 16384, None);
+        assert_eq!(payload["options"]["num_predict"], 16384);
+        assert_eq!(payload["stream"], true);
+        assert!(payload.get("tools").is_none());
+
+        let tools = vec![serde_json::json!({"type": "function"})];
+        let payload = chat_payload("m".into(), Vec::new(), 2048, Some(tools));
+        assert_eq!(payload["options"]["num_predict"], 2048);
+        assert_eq!(payload["tools"][0]["type"], "function");
+        assert!(chat_payload("m".into(), Vec::new(), 2048, Some(Vec::new()))
+            .get("tools")
+            .is_none());
+    }
+
+    #[test]
+    fn terminal_frames_report_only_allowlisted_reasons() {
+        let end = |line: &[u8]| {
+            let mut calls = Vec::new();
+            apply_frame_with_tools(line, Some("local"), &mut |_, _, _| Ok(()), &mut calls)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            end(
+                br#"{"done":true,"done_reason":"length","prompt_eval_count":12,"eval_count":4096}"#
+            )
+            .done_reason,
+            Some("length")
+        );
+        assert_eq!(
+            end(br#"{"done":true,"finish_reason":"length"}"#).done_reason,
+            Some("length")
+        );
+        assert_eq!(
+            end(br#"{"done":true,"done_reason":"stop","finish_reason":"length"}"#).done_reason,
+            Some("length")
+        );
+        assert_eq!(
+            end(br#"{"done":true,"done_reason":"stop"}"#).done_reason,
+            Some("stop")
+        );
+        for other in [
+            br#"{"done":true}"#.as_slice(),
+            br#"{"done":true,"done_reason":"<b>peer text</b>"}"#,
+            br#"{"done":true,"done_reason":"tool_calls"}"#,
+        ] {
+            assert_eq!(end(other).done_reason, None);
+        }
+        // A capped reply keeps its usage numbers.
+        let capped = end(
+            br#"{"done":true,"done_reason":"length","prompt_eval_count":12,"eval_count":4096}"#,
+        );
+        let usage = capped.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, Some(12));
+        assert_eq!(usage.completion_tokens, Some(4096));
+    }
+
+    #[test]
+    fn chat_done_serializes_the_length_reason_for_the_webview() {
+        let done = |done_reason| {
+            serde_json::to_value(ChatDone {
+                request_id: "r",
+                cancelled: false,
+                evidence: None,
+                tool_calls: Vec::new(),
+                usage: None,
+                done_reason,
+            })
+            .unwrap()
+        };
+        assert_eq!(done(Some("length"))["done_reason"], "length");
+        assert!(done(None).get("done_reason").is_none());
     }
 
     #[test]

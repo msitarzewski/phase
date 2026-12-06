@@ -17,6 +17,30 @@
     type ToolsHubSnapshot,
   } from "./chatClient";
   import { generateImage, lumenApi, type LumenStatus, type LumenResult } from "./lumenClient";
+  import {
+    DEFAULT_IMAGE_TOKENS,
+    DEFAULT_OUTPUT_TOKENS,
+    KEEP_RECENT_TURNS,
+    SUMMARY_MAX_OUTPUT_TOKENS,
+    applyCalibration,
+    buildCompactionRequest,
+    buildWireMessages,
+    calibrateFromRequest,
+    cleanSummary,
+    contextBudget,
+    contextOverflowMessage,
+    estimateMessageTokens,
+    estimateRequestTokens,
+    estimateTokensFromChars,
+    fitWireToBudget,
+    formatTokenCount,
+    measureContextUsage,
+    normalizeContextSize,
+    planCompaction,
+    replyReserve,
+    type ContextUsage,
+    type TranscriptMessageKind,
+  } from "./contextManager";
   import LumenControls from "./LumenControls.svelte";
   import RichMessage from "./RichMessage.svelte";
   import ToolsHubModal from "./ToolsHubModal.svelte";
@@ -79,6 +103,12 @@
     model?: string | null;
     usage?: ChatUsage | null;
     generatedImages?: LumenResult[];
+    /** `compaction`: a summary that stands in for earlier turns on the wire. */
+    kind?: TranscriptMessageKind;
+    /** The reply stopped at the output token limit (offers Continue). */
+    truncated?: boolean;
+    /** How the context guard shaped this turn's request, when it had to. */
+    contextNote?: string | null;
   }
 
   interface Props {
@@ -93,6 +123,12 @@
     bare?: boolean;
     consumerMode?: boolean;
     torActive?: boolean;
+    /** Active local `llama_ctx_size`, the gauge's maximum. */
+    contextSize?: number | null;
+    /** Reply length limit from Settings (`num_predict`). */
+    outputTokenLimit?: number | null;
+    /** Summarize earlier turns automatically near the context limit. */
+    autoCompact?: boolean;
   }
 
   let {
@@ -107,6 +143,9 @@
     bare = false,
     consumerMode = false,
     torActive = false,
+    contextSize = null,
+    outputTokenLimit = null,
+    autoCompact = true,
   }: Props = $props();
 
   let selectedModel = $state("");
@@ -222,6 +261,18 @@
   let telemetryPollTimer: ReturnType<typeof setTimeout> | null = null;
   let activationSeq = 0;
   let activationTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Context management: the rules live in contextManager.ts.
+  const COMPACT_COMMAND = /^\/compact$/i;
+  const CONTINUE_PROMPT =
+    "Your previous reply was cut off by the output length limit. Continue exactly where it stopped, without repeating or summarizing what you already wrote.";
+  /** Measured / estimated prompt tokens for the selected model's tokenizer. */
+  let contextCalibration = $state<{ model: string; factor: number } | null>(null);
+  /** The prompt size the backend measured for this chat's latest request. */
+  let lastMeasuredPrompt = $state<{ threadId: string; tokens: number } | null>(null);
+  let compacting = $state(false);
+  let contextNotice = $state<string | null>(null);
+  let openSummaryIndex = $state<number | null>(null);
 
   // Opt-in local searchable history & folders state
   let historyOpen = $state(true);
@@ -919,6 +970,8 @@
       eval_duration_ms: m.usage?.eval_duration_ms ?? null,
       total_duration_ms: m.usage?.total_duration_ms ?? null,
       commitment: m.usage?.commitment ?? null,
+      kind: m.kind ?? null,
+      truncated: Boolean(m.truncated),
     }));
     const now = Date.now();
     return {
@@ -957,10 +1010,6 @@
         chatInfoLoading = false;
       }
     }
-  }
-
-  function estimateTokensFromChars(chars: number): number {
-    return chars > 0 ? Math.max(1, Math.round(chars / 4)) : 0;
   }
 
   function formatDurationMs(ms: number): string {
@@ -1032,7 +1081,7 @@
     const thread = chatInfoThread;
     if (!thread) return null;
 
-    const msgs = thread.messages ?? [];
+    const msgs = (thread.messages ?? []).filter((m) => m.kind !== "compaction");
     let userMessages = 0;
     let assistantMessages = 0;
     let totalChars = 0;
@@ -1464,6 +1513,46 @@
     ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && pendingImages.length === 0 && (!lumenReference || lumenCanEdit)
     : networkReadiness.ready && Boolean(selectedModel) && (draft.trim().length > 0 || pendingImages.length > 0) && (pendingImages.length === 0 || selectedSupportsVision));
 
+  // Live context gauge: the next request as the context manager would build it.
+  let compactCommand = $derived(!imageCommand && COMPACT_COMMAND.test(draft.trim()));
+  let contextFactor = $derived(
+    contextCalibration && contextCalibration.model === selectedModel ? contextCalibration.factor : null,
+  );
+  let contextHistory = $derived(buildWireMessages({ systemPrompt: null, transcript: messages }));
+  let contextToolTokens = $derived(estimateRequestTokens([], activeToolDefinitions()));
+  let contextUsage = $derived.by((): ContextUsage => {
+    const draftText = imageCommand || compactCommand ? "" : draft.trim();
+    const { systemPrompt } = resolvePromptAndSkills(draftText);
+    let estimated = estimateRequestTokens(contextHistory.messages, null) + contextToolTokens;
+    if (systemPrompt) estimated += estimateMessageTokens({ role: "system", content: systemPrompt });
+    if (draftText || (!imageCommand && pendingImages.length > 0)) {
+      estimated += estimateMessageTokens({
+        role: "user",
+        content: draftText,
+        images: pendingImages.map((image) => image.dataUrl),
+      });
+      // New attachments replace the newest earlier images on the wire.
+      if (pendingImages.length > 0) estimated -= contextHistory.imagesSent * DEFAULT_IMAGE_TOKENS;
+    }
+    return measureContextUsage({ estimatedTokens: estimated, factor: contextFactor, contextSize });
+  });
+  /** Input budget after reserving room for the reply; auto-compact plans against it. */
+  let contextInputBudget = $derived(contextBudget(contextSize, outputTokenLimit));
+  let contextReplyReserve = $derived(replyReserve(contextSize, outputTokenLimit));
+  let autoCompactPercent = $derived(
+    Math.round((contextInputBudget / normalizeContextSize(contextSize)) * 100),
+  );
+  let compactionCount = $derived(messages.filter((m) => m.kind === "compaction").length);
+  let canCompact = $derived(
+    !busy && Boolean(selectedModel) && networkReadiness.ready && planCompaction(messages) !== null,
+  );
+  let showContextGauge = $derived(
+    !imageCommand && Boolean(selectedModel) && (messages.length > 0 || contextUsage.level !== "normal"),
+  );
+  let contextGaugeLabel = $derived(
+    `Context window: ${formatTokenCount(contextUsage.used)} of ${formatTokenCount(contextUsage.max)} tokens (${contextUsage.percent}%)${contextUsage.calibrated ? "" : ", estimated"}`,
+  );
+
   onMount(() => {
     void refreshTelemetry().then(() => scheduleTelemetryPoll());
     void refreshHistory();
@@ -1652,6 +1741,8 @@
       eval_duration_ms: m.usage?.eval_duration_ms ?? null,
       total_duration_ms: m.usage?.total_duration_ms ?? null,
       commitment: m.usage?.commitment ?? null,
+      kind: m.kind ?? null,
+      truncated: Boolean(m.truncated),
     }));
 
     try {
@@ -1717,6 +1808,8 @@
             output: t.output ?? undefined,
           };
         }),
+        kind: m.kind === "compaction" ? "compaction" : undefined,
+        truncated: m.truncated === true,
         model: m.model ?? (m.role === "assistant" ? loaded.model || null : null),
         usage:
           m.prompt_tokens != null ||
@@ -1734,6 +1827,8 @@
             : null,
       }));
       error = null;
+      contextNotice = null;
+      openSummaryIndex = null;
       expandedEvidenceIndex = null;
       showJumpToBottom = false;
     } catch (err) {
@@ -1781,6 +1876,8 @@
     sessionApprovedTools = new Set();
     expandedEvidenceIndex = null;
     showJumpToBottom = false;
+    contextNotice = null;
+    openSummaryIndex = null;
   }
 
   function stop() {
@@ -1811,6 +1908,13 @@
         },
       };
     });
+  }
+
+  /** Tool definitions offered to the model on the next request. */
+  function activeToolDefinitions(): unknown[] {
+    const activeTools: unknown[] = (toolsHub?.active_tool_definitions ?? []).map((t) => t.definition);
+    if (lumenToolsEnabled && lumenReady && !effectiveTorLocked) activeTools.push(imageToolDefinition().definition);
+    return activeTools;
   }
 
   function resolvePromptAndSkills(rawInput: string): {
@@ -1848,8 +1952,7 @@
     }).format(now);
     const currentYear = now.getFullYear();
 
-    const activeTools = (hub?.active_tool_definitions ?? []).map((t) => t.definition);
-    if (lumenToolsEnabled && lumenReady && !effectiveTorLocked) activeTools.push(imageToolDefinition().definition);
+    const activeTools = activeToolDefinitions();
     const hasWebSearch = (hub?.active_tool_definitions ?? []).some(
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
@@ -1901,9 +2004,137 @@
     return { userContent, systemPrompt, activeTools };
   }
 
+  /**
+   * The request for a turn: the latest compaction summary as a history turn
+   * pair (never in the system message), earlier images pruned, and the images
+   * still sent converted to a backend-native format.
+   */
+  async function buildTurnWire(
+    systemPrompt: string | null,
+    userTurn: ChatRequestMessage,
+  ): Promise<ChatRequestMessage[]> {
+    const build = buildWireMessages({ systemPrompt, transcript: messages, userTurn });
+    return Promise.all(
+      build.messages.map(async (message) =>
+        message.images && message.images.length > 0
+          ? {
+              ...message,
+              images: await Promise.all(message.images.map((src) => normalizeWireImageDataUrl(src))),
+            }
+          : message,
+      ),
+    );
+  }
+
+  /** Anchors later estimates to the prompt size the backend measured for `sent`. */
+  function noteCalibration(
+    measured: number | null | undefined,
+    sent: ChatRequestMessage[],
+    tools: unknown[] | null,
+    chatTurn: boolean,
+  ) {
+    if (chatTurn && typeof measured === "number" && measured > 0) {
+      lastMeasuredPrompt = { threadId: currentThreadId, tokens: measured };
+    }
+    const factor = calibrateFromRequest(measured, sent, tools);
+    if (factor !== null && selectedModel) {
+      contextCalibration = { model: selectedModel, factor };
+    }
+  }
+
+  function describeContextGuard(trimmedToolResults: number, droppedMessages: number): string | null {
+    const parts: string[] = [];
+    if (trimmedToolResults > 0) {
+      parts.push(`${trimmedToolResults} tool result${trimmedToolResults === 1 ? "" : "s"} shortened`);
+    }
+    if (droppedMessages > 0) {
+      parts.push(`${droppedMessages} earlier message${droppedMessages === 1 ? "" : "s"} left out`);
+    }
+    if (parts.length === 0) return null;
+    return `${parts.join(", ")} to fit the ${formatTokenCount(normalizeContextSize(contextSize))} context window.`;
+  }
+
+  /**
+   * Summarizes the turns `planCompaction` selects with the active model and
+   * inserts the summary before the turns kept verbatim. Every message stays in
+   * the scrollback; only the request changes. Returns false if cancelled.
+   */
+  async function summarizeEarlierTurns(signal: AbortSignal): Promise<boolean> {
+    const plan = planCompaction(messages);
+    if (!plan) return false;
+    const firstKept = messages[plan.insertAt]!;
+    const summaryRequest = buildCompactionRequest(plan, { contextSize, factor: contextFactor });
+    let text = "";
+    const reply = await streamChatMessage(
+      selectedModel,
+      summaryRequest,
+      consumerMode ? false : localOnly,
+      signal,
+      (chunk) => {
+        if (chunk.delta) text += chunk.delta;
+      },
+      undefined,
+      { maxOutputTokens: SUMMARY_MAX_OUTPUT_TOKENS },
+    );
+    if (destroyed || reply.cancelled || signal.aborted) return false;
+    noteCalibration(reply.usage?.prompt_tokens, summaryRequest, null, false);
+    const summary = cleanSummary(text);
+    if (!summary) throw new Error("the model returned an empty summary");
+    const insertAt = messages.indexOf(firstKept);
+    if (insertAt < 0) throw new Error("the conversation changed while it was being summarized");
+    messages.splice(insertAt, 0, { role: "system", kind: "compaction", content: summary, inHistory: true });
+    // Index-keyed UI state would now point at the wrong messages.
+    expandedEvidenceIndex = null;
+    copiedMessageIndex = null;
+    expandedToolOutputs = {};
+    openSummaryIndex = null;
+    return true;
+  }
+
+  /** One-click Compact and `/compact`. */
+  async function compactConversation(): Promise<boolean> {
+    if (busy || !selectedModel || !networkReadiness.ready) return false;
+    if (!planCompaction(messages)) {
+      contextNotice = `Nothing to compact yet. The last ${KEEP_RECENT_TURNS} turns always stay verbatim.`;
+      return false;
+    }
+    const request = new AbortController();
+    activeRequest = request;
+    busy = true;
+    compacting = true;
+    error = null;
+    contextNotice = null;
+    try {
+      const compacted = await summarizeEarlierTurns(request.signal);
+      if (destroyed) return false;
+      if (compacted) {
+        await persistCurrentThread();
+        contextNotice = "Earlier turns compacted. Your full scrollback stays visible above the divider.";
+      }
+      return compacted;
+    } catch (cause) {
+      if (destroyed) return false;
+      if (!request.signal.aborted) {
+        error = `Could not compact this chat: ${cause instanceof Error ? cause.message : String(cause)}`;
+      }
+      return false;
+    } finally {
+      activeRequest = undefined;
+      if (!destroyed) {
+        busy = false;
+        compacting = false;
+        stopping = false;
+      }
+    }
+  }
+
   async function send() {
     if (imageCommand) {
       await sendImage(draft.trim().replace(/^\/image\s*/i, ""));
+      return;
+    }
+    if (compactCommand) {
+      if (await compactConversation()) draft = "";
       return;
     }
     let attached: string[];
@@ -1929,37 +2160,11 @@
     activeRequest = request;
     busy = true;
     error = null;
+    contextNotice = null;
     followReply = true;
 
-    const wireMessages: ChatRequestMessage[] = [];
-    if (systemPrompt) {
-      wireMessages.push({ role: "system", content: systemPrompt });
-    }
-    try {
-      for (const msg of messages) {
-        if (!msg.inHistory) continue;
-        const normalizedHistoryImages =
-          msg.images && msg.images.length > 0
-            ? await Promise.all(msg.images.map((src) => normalizeWireImageDataUrl(src)))
-            : undefined;
-        wireMessages.push({
-          role: msg.role,
-          content: msg.content,
-          images: normalizedHistoryImages,
-        });
-      }
-    } catch (convErr) {
-      busy = false;
-      activeRequest = undefined;
-      error = convErr instanceof Error ? convErr.message : String(convErr);
-      return;
-    }
-    wireMessages.push({
-      role: "user",
-      content: userContent,
-      images: attached.length > 0 ? attached : undefined,
-    });
-
+    const sentDraft = draft;
+    const sentImages = pendingImages;
     const turn = messages.length;
     messages.push(
       {
@@ -1976,19 +2181,173 @@
         toolActivities: [],
       },
     );
+    const userMessage = messages[turn]!;
     const assistant = messages[turn + 1]!;
     draft = "";
     pendingImages = [];
 
+    const userTurn: ChatRequestMessage = {
+      role: "user",
+      content: userContent,
+      images: attached.length > 0 ? attached : undefined,
+    };
+    let wireMessages: ChatRequestMessage[];
+    let note: string | null = null;
+    let overflow: string | null = null;
+    try {
+      wireMessages = await buildTurnWire(systemPrompt, userTurn);
+      const budgetTokens = contextBudget(contextSize, outputTokenLimit);
+      // Nothing is sent that cannot fit even with every earlier turn left out;
+      // compacting earlier turns could not make room for it either.
+      const fit = fitWireToBudget(wireMessages, { budgetTokens, tools: activeTools, factor: contextFactor });
+      if (!fit.fits) {
+        overflow = contextOverflowMessage({
+          estimatedTokens: fit.estimatedTokens,
+          budgetTokens,
+          contextSize,
+          kind: "message",
+        });
+      }
+      // Pre-flight: near the limit, compact earlier turns before sending.
+      const projected = applyCalibration(estimateRequestTokens(wireMessages, activeTools), contextFactor);
+      if (!overflow && autoCompact && projected > budgetTokens && planCompaction(messages)) {
+        assistant.statusMessage = "Compacting earlier turns to fit the context window…";
+        try {
+          if (await summarizeEarlierTurns(request.signal)) {
+            wireMessages = await buildTurnWire(systemPrompt, userTurn);
+            note = "Earlier turns were compacted automatically.";
+          }
+        } catch (compactErr) {
+          if (request.signal.aborted) throw compactErr;
+          note = `Auto-compact failed (${compactErr instanceof Error ? compactErr.message : String(compactErr)}).`;
+        }
+        if (request.signal.aborted) throw new Error("Cancelled.");
+        assistant.statusMessage = null;
+      }
+    } catch (prepErr) {
+      if (destroyed) return;
+      assistant.status = request.signal.aborted ? "stopped" : "interrupted";
+      assistant.statusMessage = null;
+      if (!request.signal.aborted) error = prepErr instanceof Error ? prepErr.message : String(prepErr);
+      activeRequest = undefined;
+      busy = false;
+      stopping = false;
+      return;
+    }
+    if (overflow) {
+      // Hand the message back to be shortened; nothing was sent or changed.
+      const index = messages.indexOf(userMessage);
+      if (index >= 0) messages.splice(index, 2);
+      draft = sentDraft;
+      pendingImages = sentImages;
+      error = overflow;
+      activeRequest = undefined;
+      busy = false;
+      stopping = false;
+      return;
+    }
+
+    await runAssistantTurn({
+      assistant,
+      commit: [userMessage],
+      wireMessages,
+      activeTools,
+      request,
+      continuation: false,
+      note,
+    });
+  }
+
+  /** Continue: picks up a reply that stopped at the output length limit. */
+  async function continueReply() {
+    const assistant = messages.at(-1);
+    if (busy || !selectedModel || !networkReadiness.ready) return;
+    if (!assistant || assistant.role !== "assistant" || !assistant.truncated) return;
+    const { systemPrompt, activeTools } = resolvePromptAndSkills("");
+    const request = new AbortController();
+    activeRequest = request;
+    busy = true;
+    error = null;
+    contextNotice = null;
+    followReply = true;
+    let wireMessages: ChatRequestMessage[];
+    try {
+      wireMessages = await buildTurnWire(systemPrompt, { role: "user", content: CONTINUE_PROMPT });
+    } catch (prepErr) {
+      if (destroyed) return;
+      error = prepErr instanceof Error ? prepErr.message : String(prepErr);
+      activeRequest = undefined;
+      busy = false;
+      return;
+    }
+    assistant.truncated = false;
+    assistant.status = "streaming";
+    await runAssistantTurn({
+      assistant,
+      commit: [],
+      wireMessages,
+      activeTools,
+      request,
+      continuation: true,
+      note: null,
+    });
+  }
+
+  interface AssistantTurn {
+    assistant: ChatMessage;
+    /** Messages that join the history once the turn completes. */
+    commit: ChatMessage[];
+    /** The first round's request; tool rounds append to it. */
+    wireMessages: ChatRequestMessage[];
+    activeTools: unknown[];
+    request: AbortController;
+    /** Appending to a reply that stopped at the length limit. */
+    continuation: boolean;
+    /** Pre-flight outcome to show with the reply (auto-compact). */
+    note: string | null;
+  }
+
+  async function runAssistantTurn(turn: AssistantTurn) {
+    const { assistant, wireMessages, activeTools, request } = turn;
+    const budgetTokens = contextBudget(contextSize, outputTokenLimit);
+    let trimmedToolResults = 0;
+    let droppedMessages = 0;
+    assistant.contextNote = turn.note;
     try {
       const effectiveLocalOnly = consumerMode ? false : localOnly;
       let cancelled = false;
+      let doneReason: string | null = null;
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        // Pre-flight and tool-loop guard: every round's request must fit the
+        // window, so long Web Browser and MCP sessions shrink old tool output
+        // (then the oldest turns) instead of failing.
+        const fit = fitWireToBudget(wireMessages, {
+          budgetTokens,
+          tools: activeTools,
+          factor: contextFactor,
+          keepTurns: turn.continuation ? 2 : 1,
+        });
+        if (!fit.fits) {
+          throw new Error(
+            contextOverflowMessage({
+              estimatedTokens: fit.estimatedTokens,
+              budgetTokens,
+              contextSize,
+              kind: round > 0 ? "tool-round" : turn.continuation ? "continue" : "message",
+            }),
+          );
+        }
+        trimmedToolResults = Math.max(trimmedToolResults, fit.trimmedToolOutputs);
+        droppedMessages = Math.max(droppedMessages, fit.droppedMessages);
+        assistant.contextNote =
+          [turn.note, describeContextGuard(trimmedToolResults, droppedMessages)].filter(Boolean).join(" ") ||
+          null;
+
         let roundText = "";
         const reply = await streamChatMessage(
           selectedModel,
-          wireMessages,
+          fit.messages,
           effectiveLocalOnly,
           request.signal,
           (chunk) => {
@@ -2006,8 +2365,10 @@
           activeTools,
         );
         if (destroyed) return;
+        noteCalibration(reply.usage?.prompt_tokens, fit.messages, activeTools, true);
+        doneReason = reply.done_reason ?? null;
 
-        assistant.evidence = reply.evidence;
+        assistant.evidence = reply.evidence ?? (turn.continuation ? assistant.evidence : null);
         assistant.model = selectedModel || assistant.model || null;
         if (reply.usage) {
           const prev = assistant.usage;
@@ -2176,16 +2537,24 @@
         }
       }
 
+      // A continuation that was stopped is still cut off, so keep offering Continue.
+      assistant.truncated = doneReason === "length" || (turn.continuation && cancelled);
       assistant.status = cancelled ? "stopped" : "complete";
-      if (!cancelled) {
-        messages[turn]!.inHistory = true;
+      if (!cancelled || turn.continuation) {
+        for (const message of turn.commit) message.inHistory = true;
         assistant.inHistory = true;
         await persistCurrentThread();
       }
     } catch (cause) {
       if (destroyed) return;
-      assistant.status = "interrupted";
-      assistant.evidence = null;
+      if (turn.continuation) {
+        // The reply before the failed continuation is still valid history.
+        assistant.status = "complete";
+        assistant.truncated = true;
+      } else {
+        assistant.status = "interrupted";
+        assistant.evidence = null;
+      }
       error = cause instanceof Error ? cause.message : String(cause);
     } finally {
       pendingApproval = null;
@@ -2231,6 +2600,9 @@
       `# LUCID Chat Transcript (${selectedModel || "unknown"})`,
       "",
       ...messages.flatMap((m) => {
+        if (m.kind === "compaction") {
+          return ["---", "", "_Earlier turns compacted. Summary sent to the model:_", "", m.content, "", "---", ""];
+        }
         const meta: string[] = [];
         if (m.evidence?.routed_via) meta.push(`Route: ${m.evidence.routed_via}`);
         if (m.evidence?.trust_label) meta.push(`Trust: ${m.evidence.trust_label}`);
@@ -2297,6 +2669,25 @@
         <LumenControls status={lumenStatus} onStatus={applyLumenStatus} disabled={busy} />
         <div class="lumen-note">Engine-managed image generation · FLUX.3 PNG editing · transient results · save to keep.</div>
       {/if}
+    {/if}
+    {#if compacting || contextNotice}
+      <div class="context-notice" role="status">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 2.5 6.5 6.5M6.5 3v3.5H3M13.5 13.5l-4-4M9.5 13V9.5H13" />
+        </svg>
+        <span>
+          {compacting
+            ? `Summarizing earlier turns with ${formatShortModelName(selectedModel)}…`
+            : contextNotice}
+        </span>
+        {#if !compacting}
+          <button type="button" class="context-notice-dismiss" onclick={() => (contextNotice = null)} aria-label="Dismiss notice">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+            </svg>
+          </button>
+        {/if}
+      </div>
     {/if}
     {#if pendingImages.length > 0 && !selectedSupportsVision}
       <div class="vision-switch-banner" role="status">
@@ -2402,6 +2793,47 @@
       ></textarea>
 
       <div class="composer-right">
+        {#if showContextGauge}
+          {#if contextUsage.level !== "normal" && (canCompact || compacting)}
+            <button
+              type="button"
+              class="compact-chip"
+              onclick={() => void compactConversation()}
+              disabled={busy}
+              aria-label={compacting ? "Compacting earlier turns" : "Compact earlier turns"}
+              title={`Summarize earlier turns with the active model; the last ${KEEP_RECENT_TURNS} turns stay verbatim`}
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 2.5 6.5 6.5M6.5 3v3.5H3M13.5 13.5l-4-4M9.5 13V9.5H13" />
+              </svg>
+              <span>{compacting ? "Compacting…" : "Compact"}</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="context-gauge"
+            class:elevated={contextUsage.level === "elevated"}
+            class:critical={contextUsage.level === "critical"}
+            onclick={() => void openThreadInfoModal()}
+            aria-label={`${contextGaugeLabel}. Show chat details.`}
+            title={contextGaugeLabel}
+          >
+            <svg viewBox="0 0 20 20" fill="none" stroke-width="2" aria-hidden="true">
+              <circle class="gauge-track" cx="10" cy="10" r="7.25" />
+              <circle
+                class="gauge-fill"
+                cx="10"
+                cy="10"
+                r="7.25"
+                pathLength="100"
+                stroke-linecap="round"
+                stroke-dasharray={`${Math.min(100, Math.max(contextUsage.percent, contextUsage.used > 0 ? 1 : 0))} 100`}
+                transform="rotate(-90 10 10)"
+              />
+            </svg>
+            <span class="gauge-label">{Math.min(999, contextUsage.percent)}%</span>
+          </button>
+        {/if}
         {#if busy}
           <button
             type="button"
@@ -2435,8 +2867,8 @@
             class:ready={canSend}
             onclick={send}
             disabled={!canSend}
-            aria-label={imageCommand ? "Generate image" : "Send message"}
-            title={imageCommand ? "Generate image (Enter)" : "Send message (Enter)"}
+            aria-label={imageCommand ? "Generate image" : compactCommand ? "Compact earlier turns" : "Send message"}
+            title={imageCommand ? "Generate image (Enter)" : compactCommand ? "Compact earlier turns (Enter)" : "Send message (Enter)"}
           >
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M10 15.5V4.5M5.5 9l4.5-4.5L14.5 9" />
@@ -3217,6 +3649,33 @@
       <div class="messages" bind:this={messageList} onscroll={trackScroll}>
         <div class="messages-inner">
           {#each messages as message, msgIdx (msgIdx)}
+            {#if message.kind === "compaction"}
+              <div class="compaction-divider">
+                <button
+                  type="button"
+                  class="compaction-toggle"
+                  aria-expanded={openSummaryIndex === msgIdx}
+                  onclick={() => (openSummaryIndex = openSummaryIndex === msgIdx ? null : msgIdx)}
+                  title="Show the summary the model now sees in place of the turns above"
+                >
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 2.5 6.5 6.5M6.5 3v3.5H3M13.5 13.5l-4-4M9.5 13V9.5H13" />
+                  </svg>
+                  <span>Compacted earlier turns</span>
+                  <svg class="compaction-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 4 4 4-4 4" />
+                  </svg>
+                </button>
+              </div>
+              {#if openSummaryIndex === msgIdx}
+                <div class="compaction-summary">
+                  <p class="compaction-summary-label">
+                    The model sees this summary instead of the turns above. They stay here for you.
+                  </p>
+                  <div class="compaction-summary-text">{message.content}</div>
+                </div>
+              {/if}
+            {:else}
             <article class:user={message.role === "user"} class="message">
               {#if message.toolActivities && message.toolActivities.length > 0}
                 {@const rollup = summarizeToolRollup(message.toolActivities)}
@@ -3398,6 +3857,42 @@
                 <div class="reply-status">Interrupted</div>
               {/if}
 
+              {#if message.role === "assistant" && message.truncated && message.status !== "streaming"}
+                <div class="length-notice" role="status">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6.25" />
+                    <path d="M8 4.75v3.75M8 11.25h.01" />
+                  </svg>
+                  <span>This reply reached the reply length limit.</span>
+                  {#if msgIdx === messages.length - 1}
+                    <button
+                      type="button"
+                      class="length-continue-btn"
+                      onclick={() => void continueReply()}
+                      disabled={busy || !selectedModel || !networkReadiness.ready}
+                    >
+                      <span>Continue</span>
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m6 4 4 4-4 4" />
+                      </svg>
+                    </button>
+                  {/if}
+                  {#if onOpenSettings}
+                    <button type="button" class="inline-link-btn" onclick={onOpenSettings}>Change limit</button>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if message.contextNote}
+                <div class="context-note">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6.25" />
+                    <path d="M8 7.25v4M8 4.75h.01" />
+                  </svg>
+                  <span>{message.contextNote}</span>
+                </div>
+              {/if}
+
               {#if message.role === "assistant" && message.status !== "streaming" && (message.content || message.evidence)}
                 <div class="message-footer">
                   <div class="message-actions">
@@ -3479,6 +3974,7 @@
                 {/if}
               {/if}
             </article>
+            {/if}
           {/each}
 
           {#if pendingApproval}
@@ -3823,6 +4319,95 @@
               </span>
             </div>
           </div>
+
+          {#if chatInfoThread?.id === currentThreadId}
+            <section class="chat-info-section" aria-labelledby="chat-info-context-heading">
+              <h3 id="chat-info-context-heading">Context Window</h3>
+              <div
+                class="context-meter"
+                class:elevated={contextUsage.level === "elevated"}
+                class:critical={contextUsage.level === "critical"}
+              >
+                <div class="context-meter-head">
+                  <strong>
+                    {formatTokenCount(contextUsage.used)} of {formatTokenCount(contextUsage.max)} tokens
+                  </strong>
+                  <span>{contextUsage.percent}%</span>
+                </div>
+                <div
+                  class="context-meter-track"
+                  role="meter"
+                  aria-label="Context window used by the next request"
+                  aria-valuemin={0}
+                  aria-valuemax={contextUsage.max}
+                  aria-valuenow={Math.min(contextUsage.used, contextUsage.max)}
+                  aria-valuetext={contextGaugeLabel}
+                >
+                  <span class="context-meter-fill" style:width={`${Math.min(100, contextUsage.percent)}%`}></span>
+                  <span class="context-meter-mark" style:left={`${autoCompactPercent}%`}></span>
+                </div>
+                <p class="context-meter-note">
+                  {contextUsage.calibrated
+                    ? "The next request, calibrated to the prompt size this model measured."
+                    : "The next request, estimated at about 4 characters per token until a reply measures it."}
+                </p>
+              </div>
+              <dl class="chat-info-kv">
+                {#if lastMeasuredPrompt && lastMeasuredPrompt.threadId === currentThreadId}
+                  <div>
+                    <dt>Last request (measured)</dt>
+                    <dd>{lastMeasuredPrompt.tokens.toLocaleString()} prompt tokens</dd>
+                  </div>
+                {/if}
+                {#if contextHistory.imagesSent + contextHistory.imagesOmitted > 0}
+                  <div>
+                    <dt>Images in the next request</dt>
+                    <dd>
+                      {contextHistory.imagesSent} sent{contextHistory.imagesOmitted > 0
+                        ? ` · ${contextHistory.imagesOmitted} earlier omitted`
+                        : ""}
+                    </dd>
+                  </div>
+                {/if}
+                <div>
+                  <dt>Compacted</dt>
+                  <dd>{compactionCount === 0 ? "Not yet" : `${compactionCount} time${compactionCount === 1 ? "" : "s"}`}</dd>
+                </div>
+                <div>
+                  <dt>Auto-compact</dt>
+                  <dd>
+                    {autoCompact
+                      ? `On, at ${autoCompactPercent}%`
+                      : "Off, the oldest turns are left out instead"}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Reply length limit</dt>
+                  <dd>
+                    {formatTokenCount(outputTokenLimit ?? DEFAULT_OUTPUT_TOKENS)} tokens · {formatTokenCount(contextReplyReserve)} kept free
+                  </dd>
+                </div>
+              </dl>
+              {#if canCompact || compacting}
+                <div class="context-compact-row">
+                  <button
+                    type="button"
+                    class="context-compact-btn"
+                    onclick={() => void compactConversation()}
+                    disabled={busy}
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.5 2.5 6.5 6.5M6.5 3v3.5H3M13.5 13.5l-4-4M9.5 13V9.5H13" />
+                    </svg>
+                    <span>{compacting ? "Compacting…" : "Compact earlier turns"}</span>
+                  </button>
+                  <span class="context-meter-note">
+                    Keeps the last {KEEP_RECENT_TURNS} turns verbatim. Your scrollback stays visible.
+                  </span>
+                </div>
+              {/if}
+            </section>
+          {/if}
 
           <section class="chat-info-section">
             <h3>Models &amp; Routing</h3>
@@ -5346,6 +5931,367 @@
     color: var(--text-secondary);
     font-size: 12px;
     margin-top: 6px;
+  }
+
+  /* Context window: composer gauge and Compact */
+  .context-gauge {
+    height: 28px;
+    padding: 0 8px 0 6px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .context-gauge:hover {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .context-gauge svg {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+  }
+
+  .context-gauge .gauge-track {
+    stroke: var(--border);
+  }
+
+  .context-gauge .gauge-fill {
+    stroke: currentColor;
+    transition: stroke-dasharray 0.3s ease;
+  }
+
+  .context-gauge.elevated,
+  .context-gauge.elevated:hover {
+    color: var(--amber);
+  }
+
+  .context-gauge.critical,
+  .context-gauge.critical:hover {
+    color: var(--red);
+  }
+
+  .compact-chip {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 550;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .compact-chip svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .compact-chip:hover:not(:disabled) {
+    background: var(--bg-subtle);
+  }
+
+  .compact-chip:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .context-notice {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .context-notice > svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  .context-notice > span {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .context-notice-dismiss {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .context-notice-dismiss:hover {
+    color: var(--text);
+  }
+
+  .context-notice-dismiss svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  /* Compaction divider: the scrollback above it stays intact */
+  .compaction-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 6px 0 14px;
+  }
+
+  .compaction-divider::before,
+  .compaction-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+
+  .compaction-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 550;
+  }
+
+  .compaction-toggle:hover {
+    color: var(--text);
+    background: var(--bg-subtle);
+  }
+
+  .compaction-toggle svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .compaction-chevron {
+    transition: transform 0.15s ease;
+  }
+
+  .compaction-toggle[aria-expanded="true"] .compaction-chevron {
+    transform: rotate(90deg);
+  }
+
+  .compaction-summary {
+    margin: -4px 0 18px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+
+  .compaction-summary-label {
+    margin: 0 0 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .compaction-summary-text {
+    white-space: pre-wrap;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text);
+  }
+
+  /* Length-limit notice and context guard note */
+  .length-notice {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .length-notice > svg {
+    width: 14px;
+    height: 14px;
+    color: var(--amber);
+    flex-shrink: 0;
+  }
+
+  .length-continue-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 24px;
+    padding: 0 8px 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .length-continue-btn svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .length-continue-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .length-continue-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .context-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .context-note svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  /* Chat Info: context meter */
+  .context-meter {
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .context-meter-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .context-meter-head span {
+    color: var(--text-secondary);
+  }
+
+  .context-meter-track {
+    position: relative;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--border);
+  }
+
+  .context-meter-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    border-radius: inherit;
+    background: var(--text-secondary);
+    transition: width 0.3s ease;
+  }
+
+  .context-meter.elevated .context-meter-fill {
+    background: var(--amber);
+  }
+
+  .context-meter.critical .context-meter-fill {
+    background: var(--red);
+  }
+
+  .context-meter-mark {
+    position: absolute;
+    top: -3px;
+    bottom: -3px;
+    width: 1px;
+    background: var(--text-secondary);
+    opacity: 0.5;
+  }
+
+  .context-meter-note {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .context-compact-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .context-compact-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 550;
+  }
+
+  .context-compact-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .context-compact-btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+  }
+
+  .context-compact-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .context-gauge .gauge-fill,
+    .context-meter-fill,
+    .compaction-chevron {
+      transition: none;
+    }
   }
 
   /* Quiet Message Footer */
