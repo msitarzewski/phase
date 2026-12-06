@@ -534,8 +534,11 @@ fn load_or_default_config(path: &Path) -> Result<Config> {
 }
 
 /// The artifact store a circle node serves from must be a real directory
-/// (not a symlink) that only its owner can read or change.
+/// (not a symlink) that only its owner can read or change. Owner-privacy is
+/// verified with Unix permission bits only, so elsewhere this refuses, as
+/// serving does.
 fn ensure_private_store_dir(path: &Path) -> Result<()> {
+    plasm::network::circle::sharing_platform_supported().map_err(anyhow::Error::msg)?;
     let metadata = std::fs::symlink_metadata(path).context("inspect artifact directory")?;
     anyhow::ensure!(
         metadata.is_dir(),
@@ -655,9 +658,12 @@ async fn circle_serve(
     listen: &[String],
 ) -> Result<()> {
     use plasm::network::circle::{
-        privacy_mode_detected, CircleWasmGrants, CircleWasmServer, PRIVACY_MODE_REASON,
+        privacy_mode_detected, sharing_platform_supported, CircleWasmGrants, CircleWasmServer,
+        PRIVACY_MODE_REASON,
     };
 
+    // Refuse before listening on anything.
+    sharing_platform_supported().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(!privacy_mode_detected(), "{PRIVACY_MODE_REASON}");
     let identity = local_compute_identity(Some(identity))?;
     let config = Config::load(config_path)?;
@@ -1585,6 +1591,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
     fn circle_grant_share_revoke_keep_consent_explicit_and_fail_closed() {
         use plasm::network::circle::fixtures;
 

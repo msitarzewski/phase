@@ -5,7 +5,11 @@
 //! `/phase/job-relay/2.0.0` live relay, Noise-authenticated end to end. No
 //! frame is synthesized in process: requests, refusals, transcripts and
 //! signed receipts all cross a real libp2p connection.
+//!
+//! Unix only: serving is withheld elsewhere until Windows owner-private ACL
+//! verification is qualified (`sharing_platform_supported`).
 
+#![cfg(unix)]
 #![deny(unsafe_code)]
 
 use std::sync::Arc;
@@ -654,6 +658,19 @@ async fn tor_and_privacy_modes_fail_closed() {
         );
         assert_eq!(reason, PRIVACY_MODE_REASON);
         assert!(!private.activity().sharing_enabled);
+
+        // A Tor-routed host never dials a circle peer as a requester either,
+        // whichever caller asks: nothing is signed or sent.
+        let outcome = submit_circle_wasm(
+            &tor,
+            *provider.discovery.local_peer_id(),
+            &tor_identity,
+            &sum_request(&provider, "1 2"),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!(outcome.unwrap_err(), CircleWasmError::PrivacyMode);
+        assert_eq!(private.activity().refused_jobs, 1);
     })
     .await
     .expect("scenario finished in time");

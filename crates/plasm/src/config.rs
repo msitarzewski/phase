@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::network::circle::CircleWasmPolicy;
+use crate::network::circle::{sharing_platform_supported, CircleWasmPolicy};
 use crate::worker::WorkerSecurityConfig;
 
 /// Hard ceilings for operator-configured WASM admission. These are independent
@@ -323,6 +323,9 @@ impl Config {
                 !self.circle_submitters.is_empty(),
                 "share_wasm requires nonempty circle_submitters"
             );
+            // Owner-private grants are verified with Unix permission bits
+            // only; withhold sharing elsewhere rather than trust them.
+            sharing_platform_supported().map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
@@ -942,6 +945,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
     fn sharing_policy_carries_only_explicit_grants_and_ceilings() {
         let file = NamedTempFile::new().unwrap();
         let config = sharing_config();
@@ -970,6 +974,23 @@ mod tests {
         let mut config = sharing_config();
         config.circle_submitters.clear();
         assert_invalid(&config, "share_wasm requires nonempty circle_submitters");
+    }
+
+    #[test]
+    fn sharing_is_refused_wherever_the_platform_withholds_it() {
+        // Runs everywhere: Unix accepts the grant, anything else (Windows
+        // until its ACLs are qualified) refuses it and saves nothing.
+        match sharing_platform_supported() {
+            Ok(()) => sharing_config().validate().unwrap(),
+            Err(reason) => assert_invalid(&sharing_config(), reason),
+        }
+        // Grants alone never need the platform gate: sharing stays off.
+        Config {
+            share_wasm: false,
+            ..sharing_config()
+        }
+        .validate()
+        .unwrap();
     }
 
     #[test]

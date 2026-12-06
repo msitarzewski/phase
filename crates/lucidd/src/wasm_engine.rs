@@ -56,8 +56,8 @@ use phase_protocol::{
 };
 use plasm::config::Config as PlasmConfig;
 use plasm::network::circle::{
-    privacy_mode_detected, CircleAdmissionGate, CircleGateStage, CircleWasmActivity,
-    CircleWasmGrants, CircleWasmServer,
+    privacy_mode_detected, sharing_platform_supported, CircleAdmissionGate, CircleGateStage,
+    CircleWasmActivity, CircleWasmGrants, CircleWasmServer,
 };
 use plasm::network::execution::{WasmLimit, WasmOutcome, WasmReceiptVerifier};
 use plasm::wasm::runtime::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
@@ -432,7 +432,12 @@ impl WasmEngine {
         &self,
         inference: Option<JobRelayStreamHandler>,
     ) -> Option<JobRelayStreamHandler> {
-        if !self.circle_consented || privacy_mode_detected() {
+        // The checks `CircleWasmServer::install` makes, for this host that
+        // installs its own router instead.
+        if !self.circle_consented
+            || privacy_mode_detected()
+            || sharing_platform_supported().is_err()
+        {
             return None;
         }
         self.circle_serving.store(true, Ordering::Release);
@@ -1437,6 +1442,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
     async fn trusted_circle_needs_lucid_enrollment_and_honors_manual_pause() {
         let bench = setup_circle_engine(true, false).await;
         let handler = bench
@@ -1498,6 +1504,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
     async fn trusted_circle_donation_pauses_gate_admission_and_manual_pause_stops_guests() {
         let bench = setup_circle_engine(true, true).await;
         let handler = bench.engine.trusted_circle_relay_handler(None).unwrap();
@@ -1538,6 +1545,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
     async fn trusted_circle_deenrollment_mid_run_stops_guest_and_frees_shared_slot() {
         let bench = setup_circle_engine(true, true).await;
         let handler = bench.engine.trusted_circle_relay_handler(None).unwrap();
@@ -1569,6 +1577,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
     async fn trusted_circle_config_watcher_revokes_live_and_fails_closed() {
         let bench = setup_circle_engine(true, true).await;
         let handler = bench.engine.trusted_circle_relay_handler(None).unwrap();

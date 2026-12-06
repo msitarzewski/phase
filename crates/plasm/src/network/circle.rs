@@ -511,10 +511,12 @@ impl CircleWasmServer {
     }
 
     /// Install this server as `discovery`'s live-relay handler. Fails closed
-    /// in Tor mode or when this server is in privacy mode. A host that also
+    /// in Tor mode, when this server is in privacy mode, and on platforms
+    /// where serving is withheld ([`sharing_platform_supported`]). A host that also
     /// serves other workloads should route by kind with
     /// [`Self::relay_stream_handler`] instead.
     pub async fn install(self: &Arc<Self>, discovery: &Discovery) -> anyhow::Result<()> {
+        sharing_platform_supported().map_err(anyhow::Error::msg)?;
         let reachability = discovery.reachability_snapshot().await?;
         anyhow::ensure!(
             !self.privacy_mode && !reachability.tor_socks5_active,
@@ -578,10 +580,29 @@ impl CircleWasmServer {
         // the handle and stream, which the worker treats as cancellation.
         let _active = ActiveJob::start(&self.counters.active);
         Counters::bump(&self.counters.accepted);
-        if !replies.send(JobRelayStreamFrameKind::Accepted).await {
-            handle.cancel();
-            Counters::bump(&self.counters.cancelled);
-            return;
+        let mut grants = self.grants.subscribe();
+        let mut revoked = false;
+        match self
+            .publish(
+                &mut replies,
+                &mut grants,
+                &signer_hex,
+                &module,
+                JobRelayStreamFrameKind::Accepted,
+            )
+            .await
+        {
+            Publication::Sent => {}
+            // Drained below, then refused once the guest has stopped.
+            Publication::Revoked => {
+                revoked = true;
+                handle.cancel();
+            }
+            Publication::RequesterGone => {
+                handle.cancel();
+                Counters::bump(&self.counters.cancelled);
+                return;
+            }
         }
 
         let keepalive_every = keepalive_interval(open.idle_timeout_ms);
@@ -590,9 +611,7 @@ impl CircleWasmServer {
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut recheck = tokio::time::interval(CIRCLE_REVOCATION_RECHECK);
         recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut grants = self.grants.subscribe();
         let mut controls_open = true;
-        let mut revoked = false;
         let mut requester_gone = false;
         let mut saw_output = false;
         let mut terminal = false;
@@ -634,37 +653,60 @@ impl CircleWasmServer {
                     let Some(event) = event else {
                         break;
                     };
-                    // Re-check right before releasing anything, so a gate
-                    // change between timer ticks still withholds output.
-                    if !revoked && !self.authorized_now(&signer_hex, &module) {
-                        revoked = true;
-                        handle.cancel();
-                    }
-                    let forward = !revoked && !requester_gone;
-                    match &event {
-                        JobEvent::Final { .. } => {
-                            terminal = true;
-                            if forward && !replies.event(&event, true).await {
-                                requester_gone = true;
+                    let is_final = matches!(event, JobEvent::Final { .. });
+                    // Output after revocation or departure is withheld; the
+                    // batch worker emits no progress of its own.
+                    let releasable = is_final || matches!(event, JobEvent::Output(_));
+                    if releasable && !revoked && !requester_gone {
+                        saw_output |= !is_final;
+                        match self
+                            .publish_event(
+                                &mut replies,
+                                &mut grants,
+                                &signer_hex,
+                                &module,
+                                &event,
+                                is_final,
+                            )
+                            .await
+                        {
+                            Publication::Sent => {}
+                            Publication::Revoked => {
+                                revoked = true;
+                                handle.cancel();
                             }
-                            break;
-                        }
-                        JobEvent::Output(_) if forward => {
-                            saw_output = true;
-                            if !replies.event(&event, false).await {
+                            Publication::RequesterGone => {
                                 requester_gone = true;
                                 handle.cancel();
                             }
                         }
-                        // Output after revocation is withheld; the batch
-                        // worker emits no progress of its own.
-                        _ => {}
+                    }
+                    if is_final {
+                        terminal = true;
+                        break;
                     }
                 }
                 _ = keepalive.tick(), if !revoked && !requester_gone && !saw_output => {
-                    if !replies.event(&keepalive_event(), false).await {
-                        requester_gone = true;
-                        handle.cancel();
+                    match self
+                        .publish_event(
+                            &mut replies,
+                            &mut grants,
+                            &signer_hex,
+                            &module,
+                            &keepalive_event(),
+                            false,
+                        )
+                        .await
+                    {
+                        Publication::Sent => {}
+                        Publication::Revoked => {
+                            revoked = true;
+                            handle.cancel();
+                        }
+                        Publication::RequesterGone => {
+                            requester_gone = true;
+                            handle.cancel();
+                        }
                     }
                 }
             }
@@ -695,23 +737,92 @@ impl CircleWasmServer {
                 return;
             }
         };
-        if !self.authorized_now(&signer_hex, &module) {
-            Counters::bump(&self.counters.revoked);
-            replies.refuse(REVOKED_REASON).await;
+        let Ok(payload) = serde_json::to_vec(&receipt) else {
+            Counters::bump(&self.counters.failed);
+            replies.refuse(NO_RECEIPT_REASON).await;
             return;
-        }
-        match &receipt.result.completion {
-            Completion::Stop => Counters::bump(&self.counters.completed),
-            Completion::Cancelled => Counters::bump(&self.counters.cancelled),
-            _ => Counters::bump(&self.counters.failed),
-        }
-        match serde_json::to_vec(&receipt) {
-            Ok(payload) => {
-                replies
-                    .send(JobRelayStreamFrameKind::Receipt { payload })
-                    .await;
+        };
+        let kind = JobRelayStreamFrameKind::Receipt { payload };
+        match self
+            .publish(&mut replies, &mut grants, &signer_hex, &module, kind)
+            .await
+        {
+            Publication::Revoked => {
+                Counters::bump(&self.counters.revoked);
+                replies.refuse(REVOKED_REASON).await;
             }
-            Err(_) => replies.refuse(NO_RECEIPT_REASON).await,
+            Publication::Sent | Publication::RequesterGone => match &receipt.result.completion {
+                Completion::Stop => Counters::bump(&self.counters.completed),
+                Completion::Cancelled => Counters::bump(&self.counters.cancelled),
+                _ => Counters::bump(&self.counters.failed),
+            },
+        }
+    }
+
+    /// Publish one frame unless authorization is withdrawn first. Authority
+    /// is checked before the send and raced against it, so a frame waiting
+    /// on a requester that stopped reading is dropped on revocation, never
+    /// released after it (`mpsc::Sender::send` delivers nothing when it
+    /// loses a `select!`).
+    async fn publish(
+        &self,
+        replies: &mut RelayReplies,
+        grants: &mut watch::Receiver<CircleWasmPolicy>,
+        signer_hex: &str,
+        module: &BlobId,
+        kind: JobRelayStreamFrameKind,
+    ) -> Publication {
+        tokio::select! {
+            biased;
+            () = self.until_unauthorized(grants, signer_hex, module) => Publication::Revoked,
+            sent = replies.send(kind) => {
+                if sent {
+                    Publication::Sent
+                } else {
+                    Publication::RequesterGone
+                }
+            }
+        }
+    }
+
+    /// [`Self::publish`] for one worker event. An event that cannot be
+    /// encoded ends the stream as undeliverable.
+    async fn publish_event(
+        &self,
+        replies: &mut RelayReplies,
+        grants: &mut watch::Receiver<CircleWasmPolicy>,
+        signer_hex: &str,
+        module: &BlobId,
+        event: &JobEvent,
+        terminal: bool,
+    ) -> Publication {
+        let Ok(payload) = serde_json::to_vec(event) else {
+            return Publication::RequesterGone;
+        };
+        let kind = JobRelayStreamFrameKind::Event { payload, terminal };
+        self.publish(replies, grants, signer_hex, module, kind)
+            .await
+    }
+
+    /// Resolve once `signer_hex` may no longer run `module` here: at once if
+    /// that is already so, on a grant change that withdraws it, or within
+    /// [`CIRCLE_REVOCATION_RECHECK`] of a host gate closing (gates have no
+    /// change signal).
+    async fn until_unauthorized(
+        &self,
+        grants: &mut watch::Receiver<CircleWasmPolicy>,
+        signer_hex: &str,
+        module: &BlobId,
+    ) {
+        while self.authorized_now(signer_hex, module) {
+            tokio::select! {
+                changed = grants.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(CIRCLE_REVOCATION_RECHECK) => {}
+            }
         }
     }
 
@@ -878,14 +989,15 @@ impl RelayReplies {
         };
         self.send(kind).await;
     }
+}
 
-    async fn event(&mut self, event: &JobEvent, terminal: bool) -> bool {
-        let Ok(payload) = serde_json::to_vec(event) else {
-            return false;
-        };
-        self.send(JobRelayStreamFrameKind::Event { payload, terminal })
-            .await
-    }
+/// How publishing one frame ended.
+enum Publication {
+    Sent,
+    /// The requester side is gone, or the stream deadline passed.
+    RequesterGone,
+    /// Authorization was withdrawn first; the frame was not delivered.
+    Revoked,
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1079,10 @@ impl CircleWasmRequest {
 pub enum CircleWasmError {
     #[error("requester identity is not the transport identity")]
     IdentityMismatch,
+    /// This host runs in Tor or privacy mode, so it never dials a circle
+    /// peer; nothing was signed or sent.
+    #[error("Trusted Circle requests are disabled in Tor / privacy mode")]
+    PrivacyMode,
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
     /// The worker refused before accepting the job.
@@ -1041,7 +1157,9 @@ pub fn outcome_label(outcome: WasmOutcome) -> &'static str {
 /// result. `identity` must be the identity `discovery` authenticates with,
 /// because the server binds the manifest signer to the delivering PeerId.
 /// When `cancel` resolves the job is cancelled; the worker then returns a
-/// signed `Cancelled` receipt, which is verified like any other.
+/// signed `Cancelled` receipt, which is verified like any other. Refused
+/// with [`CircleWasmError::PrivacyMode`] before anything is signed or sent
+/// when this host or `discovery` is in Tor or privacy mode.
 pub async fn submit_circle_wasm<C>(
     discovery: &Discovery,
     worker: PeerId,
@@ -1052,6 +1170,12 @@ pub async fn submit_circle_wasm<C>(
 where
     C: Future<Output = ()>,
 {
+    let tor_active = discovery
+        .reachability_snapshot()
+        .await
+        .map_err(|_| CircleWasmError::Transport("read reachability".into()))?
+        .tor_socks5_active;
+    requester_privacy_guard(privacy_mode_detected(), tor_active)?;
     if discovery.public_key_hex() != hex::encode(identity.verifying_key().to_bytes()) {
         return Err(CircleWasmError::IdentityMismatch);
     }
@@ -1178,6 +1302,16 @@ fn peer_key_hex(peer: &PeerId) -> Option<String> {
     Some(hex::encode(key.try_into_ed25519().ok()?.to_bytes()))
 }
 
+/// A Tor-routed or private host never dials a circle peer, whichever caller
+/// asks.
+fn requester_privacy_guard(privacy_mode: bool, tor_active: bool) -> Result<(), CircleWasmError> {
+    if privacy_mode || tor_active {
+        Err(CircleWasmError::PrivacyMode)
+    } else {
+        Ok(())
+    }
+}
+
 /// The PeerId Noise authenticates for `identity`, as a requester or worker.
 pub fn peer_id_of(identity: &NodeIdentity) -> Option<PeerId> {
     ed25519_peer_id(&identity.verifying_key())
@@ -1190,16 +1324,16 @@ pub fn peer_id_of(identity: &NodeIdentity) -> Option<PeerId> {
 /// Environment variable that puts a Phase host's node in Tor SOCKS5 mode.
 pub const TOR_SOCKS5_ENV: &str = "LUCID_TOR_SOCKS5";
 
-/// Whether this host runs in an anonymity-focused mode in which serving
-/// WASM to peers must stay off: Tor SOCKS5 mode ([`TOR_SOCKS5_ENV`] set),
-/// Phase Boot Private mode (`phase.mode=private` on the Linux kernel command
-/// line) or TailsOS. An unreadable Linux indicator counts as privacy mode
-/// (fail closed).
+/// Whether this host runs in an anonymity-focused mode in which Trusted
+/// Circle WASM must stay off, serving and requesting alike: Tor SOCKS5 mode
+/// ([`TOR_SOCKS5_ENV`] set), Phase Boot Private mode (`phase.mode=private`
+/// on the Linux kernel command line) or TailsOS. On Linux an indicator that
+/// is missing, unreadable or ambiguous counts as privacy mode (fail closed).
 pub fn privacy_mode_detected() -> bool {
     tor_env_requests_privacy(std::env::var_os(TOR_SOCKS5_ENV).as_deref()) || {
         #[cfg(target_os = "linux")]
         {
-            privacy_mode_from(Path::new("/proc/cmdline"), Path::new("/etc/os-release"))
+            privacy_mode_from(Path::new("/proc/cmdline"), &OS_RELEASE_PATHS.map(Path::new))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1212,39 +1346,113 @@ fn tor_env_requests_privacy(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn privacy_mode_from(cmdline: &Path, os_release: &Path) -> bool {
-    let read = |path: &Path| -> Result<Option<String>, ()> {
-        use std::io::Read;
-        match std::fs::File::open(path) {
-            Ok(file) => {
-                let mut text = String::new();
-                file.take(PRIVACY_FILE_LIMIT)
-                    .read_to_string(&mut text)
-                    .map_err(|_| ())?;
-                Ok(Some(text))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(()),
+/// os-release(5): `/etc/os-release`, falling back to `/usr/lib/os-release`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const OS_RELEASE_PATHS: [&str; 2] = ["/etc/os-release", "/usr/lib/os-release"];
+
+/// Phase Boot modes that are not private. `boot/README.md` lets operators
+/// add their own modes; any other value may be private and fails closed.
+const PUBLIC_BOOT_MODES: [&str; 2] = ["internet", "local"];
+
+/// One privacy indicator file as read.
+enum Indicator {
+    Missing,
+    Text(String),
+    /// Unreadable, not UTF-8, or longer than [`PRIVACY_FILE_LIMIT`] (and so
+    /// possibly cut mid-parameter).
+    Unreadable,
+}
+
+fn read_indicator(path: &Path) -> Indicator {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Indicator::Missing,
+        Err(_) => return Indicator::Unreadable,
+    };
+    let mut text = String::new();
+    match file.take(PRIVACY_FILE_LIMIT + 1).read_to_string(&mut text) {
+        Ok(read) if read as u64 <= PRIVACY_FILE_LIMIT => Indicator::Text(text),
+        _ => Indicator::Unreadable,
+    }
+}
+
+const QUOTES: [char; 2] = ['"', '\''];
+
+/// Whether a kernel command line selects anything but a known public Phase
+/// Boot mode. Every `phase.mode` parameter counts, whatever its case or
+/// quoting; a value that is empty, unknown or private makes it private.
+fn cmdline_is_private(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|parameter| {
+        let parameter = parameter.trim_matches(QUOTES);
+        let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        let value = value.trim_matches(QUOTES);
+        key.eq_ignore_ascii_case("phase.mode")
+            && !PUBLIC_BOOT_MODES
+                .iter()
+                .any(|public| value.eq_ignore_ascii_case(public))
+    })
+}
+
+/// Whether os-release identifies TailsOS or a system derived from it, with
+/// either quoting style os-release allows.
+fn os_release_is_tails(os_release: &str) -> bool {
+    os_release.lines().any(|line| {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            return false;
+        };
+        let value = value.trim().trim_matches(QUOTES);
+        match key.trim() {
+            "ID" => value.eq_ignore_ascii_case("tails"),
+            "ID_LIKE" => value
+                .split_whitespace()
+                .any(|id| id.eq_ignore_ascii_case("tails")),
+            _ => false,
         }
+    })
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn privacy_mode_from(cmdline: &Path, os_release: &[&Path]) -> bool {
+    let private_boot = match read_indicator(cmdline) {
+        Indicator::Text(text) => cmdline_is_private(&text),
+        // procfs always exposes the command line; without it the boot mode
+        // is unknown.
+        Indicator::Missing | Indicator::Unreadable => true,
     };
-    let private_boot = match read(cmdline) {
-        Ok(text) => text
-            .unwrap_or_default()
-            .split_whitespace()
-            .any(|parameter| parameter == "phase.mode=private"),
-        Err(()) => true,
-    };
-    let tails = match read(os_release) {
-        Ok(text) => text.unwrap_or_default().lines().any(|line| {
-            line.trim()
-                .strip_prefix("ID=")
-                .map(|id| id.trim_matches('"').eq_ignore_ascii_case("tails"))
-                .unwrap_or(false)
-        }),
-        Err(()) => true,
-    };
+    // The first os-release present decides; none at all means the system
+    // cannot be identified.
+    let tails = os_release
+        .iter()
+        .map(|path| read_indicator(path))
+        .find(|indicator| !matches!(indicator, Indicator::Missing))
+        .is_none_or(|indicator| match indicator {
+            Indicator::Text(text) => os_release_is_tails(&text),
+            Indicator::Missing | Indicator::Unreadable => true,
+        });
     private_boot || tails
+}
+
+/// Refusal while Trusted Circle serving is withheld on a platform whose
+/// owner-private checks are not yet qualified.
+pub const SHARING_PLATFORM_REASON: &str =
+    "Trusted Circle WASM sharing is disabled pending Windows owner-private ACL qualification";
+
+/// Whether this platform may serve Trusted Circle WASM. Serving trusts that
+/// only the operator can change its grants and approved module bytes, which
+/// plasm verifies with Unix permission bits. Native Windows ACL verification
+/// is not yet qualified, so serving is withheld on Windows (and any other
+/// non-Unix target), fail closed. Requesting is unaffected.
+pub fn sharing_platform_supported() -> Result<(), &'static str> {
+    sharing_platform(std::env::consts::OS, cfg!(unix))
+}
+
+fn sharing_platform(os: &str, unix_permissions: bool) -> Result<(), &'static str> {
+    if os == "windows" || !unix_permissions {
+        Err(SHARING_PLATFORM_REASON)
+    } else {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1708,23 +1916,122 @@ mod tests {
     }
 
     #[test]
-    fn privacy_mode_detects_private_boot_and_tails_and_fails_closed() {
+    fn privacy_mode_detects_private_boot_and_tails() {
         let dir = tempfile::tempdir().unwrap();
         let cmdline = dir.path().join("cmdline");
         let os_release = dir.path().join("os-release");
-        let missing = dir.path().join("missing");
-        assert!(!privacy_mode_from(&missing, &missing));
-        std::fs::write(&cmdline, "quiet phase.mode=internet splash\n").unwrap();
-        std::fs::write(&os_release, "NAME=\"Debian\"\nID=debian\n").unwrap();
-        assert!(!privacy_mode_from(&cmdline, &os_release));
-        std::fs::write(&cmdline, "quiet phase.mode=private\n").unwrap();
-        assert!(privacy_mode_from(&cmdline, &os_release));
-        std::fs::write(&cmdline, "quiet phase.mode=privateish\n").unwrap();
-        assert!(!privacy_mode_from(&cmdline, &os_release));
-        std::fs::write(&os_release, "NAME=\"Tails\"\nID=\"tails\"\n").unwrap();
-        assert!(privacy_mode_from(&cmdline, &os_release));
-        // An indicator that exists but cannot be read is treated as private.
-        assert!(privacy_mode_from(dir.path(), &missing));
+        let debian = "NAME=\"Debian GNU/Linux\"\nID=debian\n";
+        let check = |boot: &str, release: &str| {
+            std::fs::write(&cmdline, boot).unwrap();
+            std::fs::write(&os_release, release).unwrap();
+            privacy_mode_from(&cmdline, &[os_release.as_path()])
+        };
+        // A plain Linux host and the public Phase Boot modes share.
+        for boot in [
+            "quiet splash\n",
+            "quiet phase.mode=internet splash\n",
+            "phase.mode=local phase.cache=enabled\n",
+            "PHASE.MODE=\"Internet\"\n",
+            // Not the phase.mode parameter.
+            "xphase.mode=private phase.modes=private\n",
+        ] {
+            assert!(!check(boot, debian), "{boot:?}");
+        }
+        // Private, and every ambiguous mode, fails closed: any case or
+        // quoting, empty or missing values, unknown custom modes, and a
+        // private mode anywhere among repeated parameters.
+        for boot in [
+            "phase.mode=private\n",
+            "phase.mode=PRIVATE\n",
+            "phase.mode=\"private\"\n",
+            "\"phase.mode=private\"\n",
+            "phase.mode='private'\n",
+            "phase.mode=\n",
+            "phase.mode\n",
+            "phase.mode=privateish\n",
+            "phase.mode=mymode\n",
+            "phase.mode=internet phase.mode=private\n",
+        ] {
+            assert!(check(boot, debian), "{boot:?}");
+        }
+        // TailsOS, or a derivative, under either os-release quoting style.
+        for release in [
+            "ID=tails\n",
+            "ID=\"tails\"\n",
+            "ID='tails'\n",
+            "ID=TAILS\n",
+            "  ID = tails  \n",
+            "ID=amnesia\nID_LIKE=\"debian tails\"\n",
+        ] {
+            assert!(check("quiet\n", release), "{release:?}");
+        }
+        for release in ["ID=debian\nID_LIKE=ubuntu\n", "NAME=tails\nVERSION_ID=6\n"] {
+            assert!(!check("quiet\n", release), "{release:?}");
+        }
+    }
+
+    #[test]
+    fn privacy_indicators_that_are_missing_unreadable_or_truncated_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let missing = path("missing");
+        std::fs::write(path("cmdline"), "quiet\n").unwrap();
+        std::fs::write(path("debian"), "ID=debian\n").unwrap();
+        std::fs::write(path("binary"), [0xff, 0xfe, b'\n']).unwrap();
+        let oversized = format!(
+            "{}phase.mode=private\n",
+            "x ".repeat(PRIVACY_FILE_LIMIT as usize)
+        );
+        std::fs::write(path("oversized"), oversized).unwrap();
+        let cmdline = path("cmdline");
+        let debian = path("debian");
+
+        assert!(!privacy_mode_from(&cmdline, &[debian.as_path()]));
+        // No /proc/cmdline: the boot mode is unknown.
+        assert!(privacy_mode_from(&missing, &[debian.as_path()]));
+        // os-release(5) falls back to /usr/lib/os-release ...
+        assert!(!privacy_mode_from(
+            &cmdline,
+            &[missing.as_path(), debian.as_path()]
+        ));
+        // ... and with neither the system cannot be identified.
+        assert!(privacy_mode_from(
+            &cmdline,
+            &[missing.as_path(), missing.as_path()]
+        ));
+        // A present but unreadable file decides; it is not skipped.
+        assert!(privacy_mode_from(&cmdline, &[dir.path(), debian.as_path()]));
+        assert!(privacy_mode_from(dir.path(), &[debian.as_path()]));
+        // Not UTF-8, or too long to read whole (a cut could hide a mode).
+        assert!(privacy_mode_from(&path("binary"), &[debian.as_path()]));
+        assert!(privacy_mode_from(&cmdline, &[path("binary").as_path()]));
+        assert!(privacy_mode_from(&path("oversized"), &[debian.as_path()]));
+    }
+
+    #[test]
+    fn requesting_is_refused_in_privacy_and_tor_modes_before_anything_is_sent() {
+        assert_eq!(requester_privacy_guard(false, false), Ok(()));
+        for (privacy, tor) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                requester_privacy_guard(privacy, tor),
+                Err(CircleWasmError::PrivacyMode)
+            );
+        }
+    }
+
+    #[test]
+    fn sharing_is_withheld_on_windows_until_acls_are_qualified() {
+        for (os, unix) in [("linux", true), ("macos", true), ("freebsd", true)] {
+            assert_eq!(sharing_platform(os, unix), Ok(()), "{os}");
+        }
+        for (os, unix) in [("windows", false), ("windows", true), ("unknown", false)] {
+            assert_eq!(
+                sharing_platform(os, unix),
+                Err(SHARING_PLATFORM_REASON),
+                "{os}"
+            );
+        }
+        assert_eq!(sharing_platform_supported().is_ok(), cfg!(unix));
     }
 
     #[test]
@@ -1889,6 +2196,129 @@ mod tests {
         assert_eq!(bench.server.activity().refused_jobs, 7);
     }
 
+    /// Serve `manifest` to a requester whose frame buffer holds one frame
+    /// and that reads nothing until told to, so publication stalls.
+    fn spawn_stalled(
+        bench: &Bench,
+        manifest: &SignedManifest<JobSpec>,
+    ) -> (
+        mpsc::Sender<JobRelayStreamControl>,
+        mpsc::Receiver<JobRelayStreamFrame>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (controls_tx, controls_rx) = mpsc::channel(4);
+        let (frames_tx, frames_rx) = mpsc::channel(1);
+        let mut open = open_for(manifest);
+        // No keepalives while the requester is stalled.
+        open.idle_timeout_ms = 30_000;
+        let server = Arc::clone(&bench.server);
+        let peer = bench.submitter_peer;
+        let task =
+            tokio::spawn(async move { server.serve(peer, open, controls_rx, frames_tx).await });
+        (controls_tx, frames_rx, task)
+    }
+
+    async fn drain(
+        frames: &mut mpsc::Receiver<JobRelayStreamFrame>,
+    ) -> Vec<JobRelayStreamFrameKind> {
+        let mut kinds = Vec::new();
+        while let Some(frame) = frames.recv().await {
+            kinds.push(frame.kind);
+        }
+        kinds
+    }
+
+    /// Long enough for the guest to finish and its next frame to block.
+    const STALL_SETTLE: Duration = Duration::from_millis(600);
+
+    #[tokio::test]
+    async fn revocation_withholds_output_queued_behind_a_stalled_requester() {
+        let bench = bench(true);
+        let job = manifest(&bench.submitter, &bench.sum, b"19 23", 5_000);
+        let (_controls, mut frames, task) = spawn_stalled(&bench, &job);
+        // Accepted fills the buffer; the guest's output waits behind it.
+        tokio::time::sleep(STALL_SETTLE).await;
+        bench.grants.set_sharing(false);
+        let kinds = drain(&mut frames).await;
+        task.await.unwrap();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [JobRelayStreamFrameKind::Accepted, JobRelayStreamFrameKind::Failed { reason }]
+                    if reason == REVOKED_REASON
+            ),
+            "output released after revocation: {kinds:?}"
+        );
+        assert_eq!(bench.server.activity().revoked_jobs, 1);
+    }
+
+    #[tokio::test]
+    async fn revocation_withholds_a_receipt_queued_behind_a_stalled_requester() {
+        let bench = bench(true);
+        // Learn how many frames precede the receipt for this job.
+        let calibration = run(
+            &bench,
+            &manifest(&bench.submitter, &bench.sum, b"19 23", 5_000),
+        )
+        .await;
+        let receipt_at = calibration
+            .iter()
+            .position(|kind| matches!(kind, JobRelayStreamFrameKind::Receipt { .. }))
+            .expect("calibration run ends with a receipt");
+
+        let job = manifest(&bench.submitter, &bench.sum, b"20 22", 5_000);
+        let (_controls, mut frames, task) = spawn_stalled(&bench, &job);
+        // Read everything but the terminal event, which then fills the
+        // buffer so the receipt waits behind it.
+        for _ in 0..receipt_at - 1 {
+            frames
+                .recv()
+                .await
+                .expect("frame before the terminal event");
+        }
+        tokio::time::sleep(STALL_SETTLE).await;
+        bench.grants.set_sharing(false);
+        let rest = drain(&mut frames).await;
+        task.await.unwrap();
+        assert!(
+            matches!(
+                rest.as_slice(),
+                [
+                    JobRelayStreamFrameKind::Event { terminal: true, .. },
+                    JobRelayStreamFrameKind::Failed { reason },
+                ] if reason == REVOKED_REASON
+            ),
+            "receipt released after revocation: {rest:?}"
+        );
+        let activity = bench.server.activity();
+        assert_eq!((activity.completed_jobs, activity.revoked_jobs), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn closing_gate_withholds_output_queued_behind_a_stalled_requester() {
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = Arc::clone(&open);
+        let bench = bench_with(true, move |server| {
+            server.with_admission_gate(Arc::new(move |_, _| gate.load(Ordering::SeqCst)))
+        });
+        let job = manifest(&bench.submitter, &bench.sum, b"19 23", 5_000);
+        let (_controls, mut frames, task) = spawn_stalled(&bench, &job);
+        tokio::time::sleep(STALL_SETTLE).await;
+        // A host gate has no change signal; it is re-polled while stalled.
+        open.store(false, Ordering::SeqCst);
+        tokio::time::sleep(CIRCLE_REVOCATION_RECHECK * 3).await;
+        let kinds = drain(&mut frames).await;
+        task.await.unwrap();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [JobRelayStreamFrameKind::Accepted, JobRelayStreamFrameKind::Failed { reason }]
+                    if reason == REVOKED_REASON
+            ),
+            "output released after the gate closed: {kinds:?}"
+        );
+    }
+
     #[tokio::test]
     async fn gate_withdrawn_after_admission_releases_no_output() {
         // The host gate admits the job, then withdraws at once: even a guest
@@ -1902,18 +2332,9 @@ mod tests {
         });
         let job = manifest(&bench.submitter, &bench.sum, b"19 23", 5_000);
         let kinds = run(&bench, &job).await;
-        assert!(matches!(
-            kinds.first(),
-            Some(JobRelayStreamFrameKind::Accepted)
-        ));
-        assert!(
-            matches!(kinds.last(), Some(JobRelayStreamFrameKind::Failed { reason }) if reason == REVOKED_REASON),
-            "{kinds:?}"
-        );
-        assert!(kinds.iter().all(|kind| !matches!(
-            kind,
-            JobRelayStreamFrameKind::Event { .. } | JobRelayStreamFrameKind::Receipt { .. }
-        )));
+        // Withdrawn before the job is even announced: one refusal, nothing
+        // else reaches the requester.
+        assert_eq!(rejection(&kinds), REVOKED_REASON);
         assert!(calls.load(Ordering::SeqCst) >= 2);
         assert_eq!(bench.server.activity().revoked_jobs, 1);
     }
