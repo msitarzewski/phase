@@ -30,6 +30,8 @@ export const DEFAULT_OUTPUT_TOKENS = 4096;
  * still runs until the window is full, then offers Continue.
  */
 export const MAX_REPLY_RESERVE_RATIO = 0.25;
+/** Smallest output limit sent with a request that fits its budget. */
+export const MIN_REPLY_TOKENS = 256;
 /** Most recent turns kept verbatim when earlier turns are compacted. */
 export const KEEP_RECENT_TURNS = 2;
 /** Output bound for the summarization request itself. */
@@ -255,6 +257,26 @@ export function contextBudget(
 ): number {
   const max = normalizeContextSize(contextSize);
   return Math.min(Math.floor(max * AUTO_COMPACT_RATIO), max - replyReserve(max, outputTokens));
+}
+
+/**
+ * Output limit to send with one request: the reply length limit, lowered to
+ * the room the request leaves in the window, so input plus requested output
+ * never exceeds it. A request within its budget always leaves at least the
+ * reply reserve; the floor only guards degenerate estimates.
+ */
+export function replyTokensForRequest(input: {
+  contextSize: number | null | undefined;
+  outputTokens?: number | null;
+  estimatedInputTokens: number;
+}): number {
+  const max = normalizeContextSize(input.contextSize);
+  const limit =
+    typeof input.outputTokens === "number" && Number.isFinite(input.outputTokens) && input.outputTokens > 0
+      ? Math.floor(input.outputTokens)
+      : DEFAULT_OUTPUT_TOKENS;
+  const room = max - Math.max(0, Math.ceil(input.estimatedInputTokens));
+  return Math.max(Math.min(limit, room), Math.min(MIN_REPLY_TOKENS, limit));
 }
 
 /** What a request that cannot fit was for, which decides the advice given. */

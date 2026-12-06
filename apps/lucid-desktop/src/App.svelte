@@ -3331,7 +3331,7 @@
           </option>
         </select>
         <div class="row-help" id="reply-length-help">
-          Longest reply Desktop Chat asks for. Room for it stays free in the context window, up to a quarter of the window. A reply that reaches the limit offers Continue. Replies served by network peers stay capped at 8K.
+          Longest reply Desktop Chat asks for. Room for it stays free in the context window, up to a quarter of the window, and a request never asks for more than the window has left. A reply that reaches the limit offers Continue. Replies served by network peers stay capped at 8K.
         </div>
         {#if outputTokensError}<div class="row-help" role="alert">{outputTokensError}</div>{/if}
       </div>

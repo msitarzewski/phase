@@ -38,6 +38,7 @@
     normalizeContextSize,
     planCompaction,
     replyReserve,
+    replyTokensForRequest,
     type ContextUsage,
     type TranscriptMessageKind,
   } from "./contextManager";
@@ -2064,6 +2065,11 @@
     if (!plan) return false;
     const firstKept = messages[plan.insertAt]!;
     const summaryRequest = buildCompactionRequest(plan, { contextSize, factor: contextFactor });
+    const summaryOutputTokens = replyTokensForRequest({
+      contextSize,
+      outputTokens: SUMMARY_MAX_OUTPUT_TOKENS,
+      estimatedInputTokens: applyCalibration(estimateRequestTokens(summaryRequest), contextFactor),
+    });
     let text = "";
     const reply = await streamChatMessage(
       selectedModel,
@@ -2074,7 +2080,7 @@
         if (chunk.delta) text += chunk.delta;
       },
       undefined,
-      { maxOutputTokens: SUMMARY_MAX_OUTPUT_TOKENS },
+      { maxOutputTokens: summaryOutputTokens },
     );
     if (destroyed || reply.cancelled || signal.aborted) return false;
     noteCalibration(reply.usage?.prompt_tokens, summaryRequest, null, false);
@@ -2363,6 +2369,15 @@
             if (chunk.evidence) assistant.evidence = chunk.evidence;
           },
           activeTools,
+          // Never ask for more output than the window has left after this
+          // request, so input plus requested output always fits.
+          {
+            maxOutputTokens: replyTokensForRequest({
+              contextSize,
+              outputTokens: outputTokenLimit,
+              estimatedInputTokens: fit.estimatedTokens,
+            }),
+          },
         );
         if (destroyed) return;
         noteCalibration(reply.usage?.prompt_tokens, fit.messages, activeTools, true);
