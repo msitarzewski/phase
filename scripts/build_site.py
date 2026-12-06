@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Builds the Phase / LUCID GitHub Pages site into _site/.
+"""Builds the Phase (LUCID · LUMEN · PLASM) GitHub Pages site into _site/.
 
     python3 scripts/build_site.py           # build and verify into _site/
     python3 -m http.server -d _site 8090    # preview at http://localhost:8090
 
 Sources, all in site/:
 - pages/*.html          Hand-written page fragments; leading <!-- key: value --> sets title and description.
-- help/registry.json    Single source of truth for help sidebar, search index, sitemap, and llms.txt.
-- help/<slug>.md        GitHub-flavoured Markdown rendered via pandoc (including GFM alerts).
-- static/               Stylesheet, search/theme script, and icons.
+- help/registry.json    Single source of truth for docs sidebar, search index, sitemap, llms.txt, and llms-full.txt.
+- help/<slug>.md        GitHub-flavoured Markdown rendered via pandoc (including GFM alerts) and mirrored raw to _site/help/<slug>.md.
+- static/               Stylesheet, search/theme script, canvas visuals, and icons.
 - layout.html           The single page shell.
 
 The build fails closed and writes nothing if:
 - any registry entry lacks site/help/<slug>.md, or an unindexed .md exists in site/help/
 - any help page's leading # Title differs from registry.json
 - any internal href or #anchor fails to resolve
-- any IPv4 address outside RFC 5737 / loopback documentation ranges appears in built pages
-- any private local path or private fleet identifier appears in built pages
+- any IPv4 address outside RFC 5737 / loopback documentation ranges appears in built HTML, raw Markdown mirrors, llms.txt, or llms-full.txt
+- any private local path or private fleet identifier appears in built artifacts
 """
 import html
 import json
@@ -34,21 +34,27 @@ OUT = ROOT / "_site"
 BASE_URL = os.environ.get("PHASE_SITE_BASE_URL", "https://msitarzewski.github.io/phase/").rstrip("/") + "/"
 REPO = "https://github.com/msitarzewski/phase"
 
+OVERVIEW_MENU = [
+    ("index.html", "Overview", "Phase & LUCID AI"),
+    ("lumen.html", "LUMEN", "Images · Preview"),
+    ("plasm.html", "PLASM", "Shared Compute"),
+]
 NAV = [
-    ("index.html", "Overview"),
-    ("releases.html", "Download"),
-    ("help/index.html", "Help"),
-    ("help/http-api.html", "APIs & Protocols"),
-    ("security.html", "Security"),
+    ("research.html", "Research"),
 ]
 FOOTER = [
     ("index.html", "Overview"),
-    ("releases.html", "Download & Releases"),
+    ("releases.html", "Get LUCID & Releases"),
+    ("lumen.html", "LUMEN"),
+    ("plasm.html", "PLASM"),
+    ("research.html", "Research"),
     ("why.html", "Why Phase"),
-    ("help/index.html", "Help"),
+    ("help/index.html", "Docs"),
     ("help/http-api.html", "HTTP API"),
     ("help/protocols.html", "Protocols"),
     ("security.html", "Security"),
+    ("llms.txt", "llms.txt"),
+    ("llms-full.txt", "llms-full.txt"),
     (REPO, "Source"),
 ]
 DOCUMENTATION_RANGES = (
@@ -101,15 +107,30 @@ def plain(fragment: str) -> str:
 
 
 def nav_html(current: str, root: str) -> str:
-    items = []
-    api_slugs = {"help/http-api.html", "help/cli-and-env.html", "help/protocols.html", "help/cryptography-and-receipts.html", "help/architecture-and-crates.html"}
-    for target, label in NAV:
-        is_here = (
-            target == current
-            or (target == "help/http-api.html" and current in api_slugs)
-            or (target == "help/index.html" and current.startswith("help/") and current not in api_slugs)
+    overview_targets = {target for target, _, _ in OVERVIEW_MENU}
+    overview_here = ' aria-current="page"' if current in overview_targets else ""
+    caret = (
+        '<svg class="nav-caret" width="12" height="12" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" '
+        'aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>'
+    )
+    sub_items = []
+    for target, label, subtitle in OVERVIEW_MENU:
+        here = ' aria-current="page"' if target == current else ""
+        sub_items.append(
+            f'          <a href="{root}{target}" role="menuitem"{here}>'
+            f'<strong>{html.escape(label)}</strong><span>{html.escape(subtitle)}</span></a>'
         )
-        here = ' aria-current="page"' if is_here else ""
+    items = [
+        '      <div class="nav-dropdown" data-nav-dropdown>',
+        f'        <button class="nav-trigger" type="button" aria-expanded="false" aria-haspopup="menu"{overview_here}>Overview {caret}</button>',
+        '        <div class="nav-submenu" role="menu">',
+        *sub_items,
+        '        </div>',
+        '      </div>',
+    ]
+    for target, label in NAV:
+        here = ' aria-current="page"' if target == current else ""
         items.append(f'      <a href="{root}{target}"{here}>{html.escape(label)}</a>')
     return "\n".join(items)
 
@@ -177,6 +198,7 @@ def build_help(layout: str, registry: dict):
         fail(f"help: site/help/{extra}.md is not in site/help/registry.json")
 
     index = []
+    built_pages = []
     sidebar_groups = []
     for group in registry["groups"]:
         items = "".join(
@@ -185,6 +207,9 @@ def build_help(layout: str, registry: dict):
         )
         sidebar_groups.append(f'<h4>{html.escape(group["name"])}</h4><ul>{items}</ul>')
     sidebar = "".join(sidebar_groups)
+
+    help_out = OUT / "help"
+    help_out.mkdir(parents=True, exist_ok=True)
 
     for position, (group, page) in enumerate(pages):
         slug = page["slug"]
@@ -196,6 +221,11 @@ def build_help(layout: str, registry: dict):
         if not heading or heading.group(1).strip() != page["title"]:
             found = heading.group(1).strip() if heading else "<none>"
             fail(f"help/{slug}: leading H1 '{found}' differs from registry title '{page['title']}'")
+
+        # Publish pure raw Markdown mirror for AI agents and crawlers
+        (help_out / f"{slug}.md").write_text(text)
+        built_pages.append((group, page, text))
+
         body = link_help(pandoc(text))
 
         for section in re.split(r"(?=<h2 id=)", body):
@@ -230,10 +260,11 @@ def build_help(layout: str, registry: dict):
             f'<main class="doc" id="content">'
             f'<details class="mobile-nav"><summary>Browse documentation</summary>'
             f'<div class="sidebar-body sidebar" style="display:block;position:static;height:auto;width:auto">{side}</div></details>'
-            f'<div class="crumbs"><a href="index.html">Help</a> / {html.escape(group)}</div>'
+            f'<div class="crumbs"><a href="index.html">Docs</a> / {html.escape(group)}</div>'
             f'<article class="prose">{body}</article><hr class="rule">{pager}'
-            f'<p class="contrib">Written directly from the Phase &amp; LUCID source code. '
-            f'Spot an inaccuracy? <a href="{REPO}/blob/main/site/help/{slug}.md">Edit or report it on GitHub</a>.</p>'
+            f'<p class="contrib">Written directly from the Phase, LUCID, LUMEN &amp; PLASM source code. '
+            f'<a href="{slug}.md">Raw Markdown</a> · '
+            f'<a href="{REPO}/blob/main/site/help/{slug}.md">Edit or report an inaccuracy on GitHub</a>.</p>'
             f"</main></div>"
         )
         jsonld = {
@@ -247,15 +278,15 @@ def build_help(layout: str, registry: dict):
                     "inLanguage": "en",
                     "about": {
                         "@type": "SoftwareApplication",
-                        "name": "LUCID (Phase)",
-                        "operatingSystem": "macOS, Linux, Windows",
+                        "name": "Phase (LUCID · LUMEN · PLASM)",
+                        "operatingSystem": "macOS, Windows, Linux",
                         "applicationCategory": "DeveloperApplication",
                     },
                 },
                 {
                     "@type": "BreadcrumbList",
                     "itemListElement": [
-                        {"@type": "ListItem", "position": 1, "name": "Help", "item": f"{BASE_URL}help/"},
+                        {"@type": "ListItem", "position": 1, "name": "Docs", "item": f"{BASE_URL}help/"},
                         {"@type": "ListItem", "position": 2, "name": page["title"], "item": f"{BASE_URL}help/{slug}.html"},
                     ],
                 },
@@ -264,7 +295,7 @@ def build_help(layout: str, registry: dict):
         render(
             layout,
             f"help/{slug}.html",
-            title=f'{page["title"]} · Phase & LUCID Help',
+            title=f'{page["title"]} · Phase Docs',
             description=page["summary"],
             body=main,
             og_type="article",
@@ -273,9 +304,9 @@ def build_help(layout: str, registry: dict):
 
     hub = [
         '<div class="docs"><aside class="sidebar" aria-label="Documentation">' + sidebar.replace("{ROOTH}", "") + "</aside>",
-        '<main class="doc prose" id="content"><h1>Help &amp; Technical Reference</h1>'
-        '<p class="doc-summary">Plain-English setup guides at the top, full HTTP API, CLI, and libp2p protocol specifications underneath. '
-        "Press <kbd>⌘K</kbd> or <kbd>/</kbd> to search every section.</p>",
+        '<main class="doc prose" id="content"><h1>Docs &amp; Technical Reference</h1>'
+        '<p class="doc-summary">Plain-English setup guides at the top; full HTTP API, CLI, libp2p protocol, LUMEN, and PLASM specifications underneath. '
+        'Press <kbd>⌘K</kbd> or <kbd>/</kbd> to search every section, or fetch raw Markdown via <a href="../llms.txt">llms.txt</a> and <a href="../llms-full.txt">llms-full.txt</a>.</p>',
     ]
     for group in registry["groups"]:
         hub.append(f'<div class="hub-group"><h2>{html.escape(group["name"])}</h2><div class="grid">')
@@ -290,12 +321,127 @@ def build_help(layout: str, registry: dict):
     render(
         layout,
         "help/index.html",
-        title="Help & Reference · Phase & LUCID",
-        description="Setup tutorials, operator policy, GPU pooling, HTTP APIs, CLI flags, and Phase libp2p protocol specs.",
+        title="Docs & Reference · Phase",
+        description="Setup tutorials, operator policy, GPU pooling, LUMEN image generation, PLASM WebAssembly compute, HTTP APIs, CLI flags, and Phase libp2p protocol specs.",
         body="".join(hub),
     )
-    (OUT / "help" / "search-index.json").write_text(json.dumps(index, ensure_ascii=False))
-    return pages
+    (help_out / "search-index.json").write_text(json.dumps(index, ensure_ascii=False))
+    return built_pages
+
+
+def llms_core_sections() -> list[str]:
+    """Canonical machine-readable facts shared by /llms.txt and /llms-full.txt."""
+    return [
+        "# Phase — Open Verifiable Peer-to-Peer Compute (LUCID · LUMEN · PLASM)",
+        "",
+        "> Phase is an open, workload-neutral peer-to-peer verifiable compute substrate (Apache-2.0) with no accounts, no billing, and no vendor lock-in. It drives three cross-platform flagships running across macOS, Windows, and Linux from day one: LUCID (private, peer-to-peer AI inference and GPU pooling, AGPL-3.0-or-later), LUMEN (decentralized image generation and editing, in active qualification/preview), and PLASM (globally distributed, sandboxed WebAssembly compute, Apache-2.0).",
+        "",
+        "## Architecture & Workloads",
+        "",
+        "- **Phase Substrate** (`Apache-2.0`, `#![deny(unsafe_code)]`, Rust edition 2021 / MSRV 1.89): Six publishable crates — `phase-identity` (persistent `0600` Ed25519 keys & PeerId binding), `phase-net` (`libp2p 0.57`, QUIC/TCP, Kademlia DHT, Circuit Relay v2, DCUtR, AutoNAT, optional fail-closed Tor SOCKS5), `phase-manifest` (generic `SignedManifest<T>` with Ed25519 `verify_strict` + weak-key rejection), `phase-receipt` (generic `SignedReceipt<T>` with `verify_strict`), `phase-protocol` (`Worker` trait, `JobSpec` including `Wasm`/`Inference`/`Embedding`/`ImageGen`, streaming `CommitmentAccumulator`), and `phase-artifact-server` (content-addressed HTTP Range server). The substrate is strictly workload-neutral; model, token, diffusion, and Ollama specifics stay out of `phase-*` crates.",
+        "- **LUCID** (`AGPL-3.0-or-later`, `crates/lucidd` + `apps/lucid-desktop` Tauri v2 / Svelte 5): Primary managed engine and Desktop app for personal and Trusted-Circle AI inference. Runs open-weight GGUF and Apple Silicon MLX models locally or pooled across invited peers (`llama.cpp b12977`, Discrete Slice Quorum, trusted-source slice hydration, wire-deduplicated `/phase/shard-rpc/2.0.0`, slice-planned RPC pre-eviction), provides drop-in Ollama (`/api/*`) and OpenAI (`/v1/*`) APIs, Multimodal Vision, visual MCP `2026-07-28` host with cross-platform Chromium/Edge auto-launcher and optional SHA-256-pinned managed Node.js `v24.23.0` LTS, compact responsive Activity Monitor, and native Tor SOCKS5 / v3 `.onion` + TailsOS mode. Consuming capacity never requires contributing capacity; providing any workload is explicitly opt-in, workload-scoped, default-deny, and revocable.",
+        "- **LUMEN** (`crates/lumend`, merged on `main` at `7e3547a` — Active Qualification / Preview): Decentralized, verifiable image generation and editing workload built on Phase (embedded in `lucidd` with default `share_images = false` while retaining the standalone `lumend` executable). Targets open diffusion pipelines (`SD 1.5`, `FLUX.3 Klein`, `Qwen-Image 2.1 Turbo`) and leased GPU diffusion (`/phase/shard-rpc/leased/1.0.0`, `SlotQueue::try_acquire_exclusive`), surfaced directly inside LUCID Desktop's clean UI.",
+        "- **PLASM** (`Apache-2.0`, `crates/plasm`, `#![deny(unsafe_code)]`): Reference WebAssembly compute node (`plasmd` daemon with `plasmd compute` + `WasmtimeWorker` on Wasmtime 36 LTS + `phase-discover`, `phase-verify`, `phase-fetch` boot helpers), also embedded in `lucidd` on `main` (`7e3547a`) as a strictly local-only, default-disabled `wasm_engine` with an independent CPU pool and Tor fail-closed guards. Executes sandboxed `JobSpec::Wasm` workloads with signed Ed25519 `verify_strict` receipts.",
+        "- **Phase Boot** (`boot/`, renewal track — no renewal release claimed yet): Dedicated portable, privacy-focused operating environment consuming the same verified Phase engine.",
+        "",
+        "## Cross-Platform Support (Day One)",
+        "",
+        "- **macOS Apple Silicon (`aarch64`)**: Apple Developer ID notarized & stapled Desktop installer (`LUCID_0.2.0_aarch64.dmg`) + CLI (`scripts/install-lucid.sh --app` or CLI-only). GPU backends: Apple Silicon Metal (`llama.cpp b12977`) and native `MLX`.",
+        "- **Windows (`x86_64`)**: Azure Artifact Signed per-user Desktop installer (`LUCID-<version>-x86_64-pc-windows-msvc-setup.exe`, zero UAC prompt, registers `lucid://` & `.lucidinvite`) + PowerShell CLI (`scripts/install-lucid.ps1`, compatible with Windows PowerShell 5.1 & PowerShell 7). GPU backends: NVIDIA CUDA and AMD Radeon / Intel Arc Vulkan.",
+        "- **Linux (`x86_64` & `aarch64`)**: Desktop `.deb` packages + baseline `x86-64` CLI tarball (zero AVX2/BMI2 requirements; verified on 2012 Ivy Bridge) via `scripts/install-lucid.sh`. GPU backends: NVIDIA CUDA, AMD ROCm, Vulkan, and CPU. Unprivileged Cloud Relay setup via `scripts/setup-cloud-relay.sh`.",
+        "- **Release Integrity**: Every GitHub Release publishes a unified `SHA256SUMS.txt` verified fail-closed before unpacking; in-app Software Updates and `lucidd update` verify SHA-256 and OS signatures.",
+        "",
+        "## Current Maturity & Verification Boundaries",
+        "",
+        "- **Shipping today (`v0.2.0-rc42` beta) & merged on `main` (`df9df51`)**: All 6 Phase substrate crates, `plasm` (`plasmd` + Wasmtime 36 LTS + `plasmd compute`), `lumend` + `lucidd` multi-workload integration (`7e3547a`, 1,064 passing Rust tests: 989 workspace + 75 Desktop), and LUCID Desktop + CLI across macOS, Windows, and Linux — including default-deny Trusted Circles, Tier-1 Discrete Slice Quorum GPU pooling (`llama.cpp b12977`, trusted-source slice hydration, wire-deduplicated `/phase/shard-rpc/2.0.0`, slice-planned RPC pre-eviction), Multimodal Vision, MCP `2026-07-28` + browser auto-launcher + SHA-256-pinned Node.js `v24.23.0` LTS, compact Activity Monitor, native Tor SOCKS5 / v3 `.onion` mode, and verified physical runs (81 GB `deepseek-v4-flash:0731` across 3 heterogeneous Metal+CUDA+Metal GPUs at `94.5 MiB/s` wired CUDA weight transfer, `2.31-2.33 s` warm TTFT, `8.2-8.6 tok/s` decode; `126/126` remote peer-verified Ed25519 receipts; RTX 5060 Ti `50.9 tok/s` `c=2`; MLX `71.3 tok/s` over Cellular+VPN+Relay; physical two-Mac LUMEN `Qwen-Image 2.1 Turbo` `1024x1024`, `31+1` blocks, `255.445 s` with opt-in/revocation/re-enable recovery; local two-Mac WASM receipt parity).",
+        "- **In active qualification / NOT yet in public release installers**: Signed LUMEN runtime distribution, cross-platform/Tor LUMEN qualification, distributed FLUX editing & fragment residency; Trusted Circle remote PLASM dispatch (integrated `wasm_engine` is strictly local-only and disabled by default); Phase Boot renewal; open/public peer pool & public rendezvous admission quotas (currently fail-closed); independent correctness-evidence validator seam; Tier-2 `UntrustedSpotChecked` sharding (fail-closed); Linux ARM64 VM qualification; multi-site relay redundancy; zero-push helper disk cache pre-seeding via `SignedFragmentManifest`.",
+        "- **Exact cryptographic guarantees**: Signed Ed25519 receipts (`SignedReceipt` + streaming `CommitmentAccumulator` replay) prove **attributable transcript integrity** — that a specific `PeerId` signed the exact streamed bytes for a `SignedManifest`.",
+        "- **Explicit non-claims & privacy limits**: Receipts do **not** prove absence of hidden weight quantization, model substitution, or hardware TEE/enclave isolation. Serving peers see plaintext prompts; callers requiring strict local secrecy must run locally (`X-Lucid-Local-Only: true`). Tier-1 Trusted-Circle GPU pooling carries SSH-equivalent trust among explicitly invited peers.",
+        "",
+        "## Key Endpoints & Wire Protocols",
+        "",
+        "- **Local Loopback HTTP API**: `http://127.0.0.1:11435` (LUCID Desktop managed daemon default) or `http://127.0.0.1:11434` (standalone `lucidd` CLI default). Loopback-only by default.",
+        "- **Ollama-Compatible Endpoints**: `/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`.",
+        "- **OpenAI-Compatible Endpoints**: `/v1/chat/completions` (streaming + native tool calling + vision), `/v1/embeddings`, `/v1/models`.",
+        "- **Control & Telemetry API (Bearer-authenticated)**: `/api/lucid/*` (status, cluster rebalance & telemetry, peers, invites, policy, activity stream), five truthful `X-Lucid-Trust-Label` response values, and quorum-gated `503` + `Retry-After: 5`.",
+        "- **MCP & Local Tools**: Visual Stdio MCP host implementing MCP `2026-07-28`, receipt-verified inline Tool Approval Cards, built-in Tor `.onion` DuckDuckGo Search & Fetch, Chromium/Edge CDP browser auto-launcher, and optional compile-time SHA-256-pinned Node.js `v24.23.0` LTS (disabled in Tor mode).",
+        "- **Phase libp2p Wire Protocols** (Noise-encrypted over QUIC, TCP, Circuit Relay v2, DCUtR, or fail-closed Tor SOCKS5): `/phase/reachability/1.0.0`, `/phase/job-offer/1.0.0`, `/phase/job-relay/1.0.0`, `/phase/job-relay/2.0.0`, `/phase/blob/1.0.0`, `/phase/capacity-offer/1.0.0`, `/phase/shard-stage/1.0.0`, `/phase/shard-rpc/1.0.0`, `/phase/shard-rpc/2.0.0`, `/phase/shard-hydrate/1.0.0`.",
+    ]
+
+
+def build_llms_files(outputs: list, help_pages: list) -> None:
+    """Write /llms.txt (llmstxt.org index) and /llms-full.txt (complete Markdown bundle)."""
+    core = llms_core_sections()
+
+    # /llms.txt
+    llms = list(core) + [
+        "",
+        "## Full Documentation Bundle",
+        "",
+        f"- [Complete Documentation Bundle (llms-full.txt)]({BASE_URL}llms-full.txt): Single concatenated Markdown file combining canonical architecture/maturity facts, top-level page summaries, and the full raw Markdown of every documentation guide and protocol specification.",
+        "",
+        "## Top-Level Pages",
+        "",
+    ]
+    for o, title, desc in outputs:
+        url = BASE_URL + ("" if o == "index.html" else o)
+        llms.append(f"- [{title}]({url}): {desc}")
+    llms.append(
+        f"- [Docs & Technical Reference]({BASE_URL}help/): Searchable hub for all guides, API references, LUMEN, PLASM, and Phase wire protocols."
+    )
+
+    llms += [
+        "",
+        "## Documentation (Raw Markdown & HTML)",
+        "",
+        "Each link below points directly to its pure raw Markdown mirror (`.md`) for zero-chrome ingestion; replace `.md` with `.html` for the rendered web page.",
+    ]
+    group_name = None
+    for name, page, _ in help_pages:
+        if name != group_name:
+            llms += ["", f"### {name}", ""]
+            group_name = name
+        slug = page["slug"]
+        llms.append(
+            f"- [{page['title']}]({BASE_URL}help/{slug}.md): {page['summary']} (HTML: {BASE_URL}help/{slug}.html)"
+        )
+    (OUT / "llms.txt").write_text("\n".join(llms) + "\n")
+
+    # /llms-full.txt
+    full = list(core) + [
+        "",
+        "## Top-Level Page Summaries",
+        "",
+    ]
+    for o, title, desc in outputs:
+        url = BASE_URL + ("" if o == "index.html" else o)
+        full += [
+            f"### {title}",
+            f"URL: {url}",
+            "",
+            desc,
+            "",
+        ]
+
+    full += [
+        "## Complete Technical Documentation (Raw Markdown)",
+        "",
+        "Ordered by `site/help/registry.json`.",
+        "",
+    ]
+    for name, page, raw_md in help_pages:
+        slug = page["slug"]
+        full += [
+            "---",
+            "",
+            f"Source: {BASE_URL}help/{slug}.md",
+            f"HTML: {BASE_URL}help/{slug}.html",
+            f"Section: {name}",
+            "",
+            raw_md.strip(),
+            "",
+        ]
+    (OUT / "llms-full.txt").write_text("\n".join(full) + "\n")
 
 
 def check_links() -> None:
@@ -318,10 +464,15 @@ def check_links() -> None:
 
 
 def check_addresses_and_opsec() -> None:
-    """Fail if non-documentation IPv4s or private local identifiers appear in built pages."""
-    for page in OUT.rglob("*.html"):
+    """Fail if non-documentation IPv4s or private local identifiers appear in built pages or Markdown/LLM artifacts."""
+    targets = sorted(
+        list(OUT.rglob("*.html"))
+        + list(OUT.rglob("*.md"))
+        + [p for p in (OUT / "llms.txt", OUT / "llms-full.txt") if p.exists()]
+    )
+    for page in targets:
         raw = page.read_text()
-        text = plain(raw)
+        text = plain(raw) if page.suffix == ".html" else raw
         for address in re.findall(r"(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![\d.])", text):
             # Ignore semantic version strings like 10.0.28000.2705 (segments > 255)
             octets = [int(x) for x in address.split(".")]
@@ -347,19 +498,19 @@ def main() -> None:
     for fragment in sorted((SITE / "pages").glob("*.html")):
         meta, body = front_matter(fragment.read_text())
         output = fragment.name
-        title = meta.get("title", "Phase & LUCID")
+        title = meta.get("title", "Phase")
         description = meta.get("description", "")
         jsonld = None
         if output == "index.html":
             jsonld = {
                 "@context": "https://schema.org",
                 "@type": "SoftwareApplication",
-                "name": "LUCID (Phase)",
-                "operatingSystem": "macOS, Linux, Windows",
+                "name": "Phase (LUCID · LUMEN · PLASM)",
+                "operatingSystem": "macOS, Windows, Linux",
                 "applicationCategory": "DeveloperApplication",
                 "description": description,
                 "url": BASE_URL,
-                "license": "https://www.gnu.org/licenses/agpl-3.0.html",
+                "license": "https://www.apache.org/licenses/LICENSE-2.0",
             }
         render(layout, output, title=title, description=description, body=body, jsonld=jsonld)
         outputs.append((output, title, description))
@@ -367,11 +518,14 @@ def main() -> None:
     registry = json.loads((SITE / "help" / "registry.json").read_text())
     help_pages = build_help(layout, registry)
 
+    build_llms_files(outputs, help_pages)
+
     urls = (
         [BASE_URL]
         + [BASE_URL + o for o, _, _ in outputs if o != "index.html"]
         + [BASE_URL + "help/"]
-        + [f"{BASE_URL}help/{p['slug']}.html" for _, p in help_pages]
+        + [f"{BASE_URL}help/{p['slug']}.html" for _, p, _ in help_pages]
+        + [BASE_URL + "llms.txt", BASE_URL + "llms-full.txt"]
     )
     today = date.today().isoformat()
     (OUT / "sitemap.xml").write_text(
@@ -382,23 +536,6 @@ def main() -> None:
     )
     (OUT / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {BASE_URL}sitemap.xml\n")
 
-    llms = [
-        "# Phase & LUCID",
-        "",
-        "> Open verifiable compute substrate (Apache-2.0) and Ollama-compatible peer-to-peer GPU inference daemon + Desktop app (AGPL-3.0-or-later). No accounts, no billing, no lock-in.",
-        "",
-        "## Pages",
-        "",
-    ]
-    llms += [f"- [{t}]({BASE_URL}{'' if o == 'index.html' else o}): {d}" for o, t, d in outputs]
-    group_name = None
-    for name, page in help_pages:
-        if name != group_name:
-            llms += ["", f"## Help: {name}", ""]
-            group_name = name
-        llms.append(f"- [{page['title']}]({BASE_URL}help/{page['slug']}.html): {page['summary']}")
-    (OUT / "llms.txt").write_text("\n".join(llms) + "\n")
-
     check_links()
     check_addresses_and_opsec()
     if errors:
@@ -408,7 +545,10 @@ def main() -> None:
         shutil.rmtree(OUT)
         sys.exit(1)
 
-    print(f"build_site: {len(outputs)} top-level pages, {len(help_pages)} help/reference pages -> {OUT.relative_to(ROOT)}/")
+    print(
+        f"build_site: {len(outputs)} top-level pages, {len(help_pages)} docs (+ raw .md mirrors), "
+        f"llms.txt & llms-full.txt -> {OUT.relative_to(ROOT)}/"
+    )
 
 
 if __name__ == "__main__":

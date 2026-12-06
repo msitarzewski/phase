@@ -24,6 +24,33 @@
     label();
   });
 
+  // Top navigation dropdown (Overview -> Overview, LUMEN, PLASM)
+  const dropdowns = Array.from(document.querySelectorAll("[data-nav-dropdown]"));
+  const closeDropdowns = () => {
+    for (const d of dropdowns) {
+      d.classList.remove("open");
+      d.querySelector(".nav-trigger")?.setAttribute("aria-expanded", "false");
+    }
+  };
+  for (const d of dropdowns) {
+    const trigger = d.querySelector(".nav-trigger");
+    trigger?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = !d.classList.contains("open");
+      closeDropdowns();
+      if (willOpen) {
+        d.classList.add("open");
+        trigger.setAttribute("aria-expanded", "true");
+      }
+    });
+  }
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest?.("[data-nav-dropdown]")) closeDropdowns();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDropdowns();
+  });
+
   const palette = document.querySelector(".palette");
   if (!palette) return;
   const input = palette.querySelector("input");

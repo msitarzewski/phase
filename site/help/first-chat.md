@@ -1,9 +1,9 @@
 # Your first chat and joining a circle
 
-LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, and OpenCode.
+LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, OpenCode, and Hermes Agent.
 
 > [!NOTE]
-> Multimodal Vision (drag-and-drop & clipboard screenshot analysis, automatic `mmproj` detection), rich offline chat parsers (Markdown, KaTeX, Mermaid, sandboxed HTML/SVG), opt-in searchable local chat history, the zero-JSON **Tools & Skills Hub** (including Tor `.onion` DuckDuckGo Search & Fetch and visual Stdio MCP), Simple Mode Activity Monitor, and inbound `Circle Client` telemetry require **`v0.2.0-rc24`**–**`v0.2.0-rc27`**. See [Download & Release Notes](../releases.html#release-notes) to upgrade.
+> Pinned `llama.cpp b12977`, the **MCP `2026-07-28`** dual-era engine, the **Web Browser auto-launcher** (Chrome, Edge, Brave, Vivaldi, Chromium), 1-click **managed portable Node.js `v24.23.0` LTS**, compact resizable **Activity Monitor** with Pin toggle, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, and slice hydration / wire-dedup telemetry are included in **`v0.2.0-rc42`**. See [Download & Release Notes](../releases.html#release-notes) to upgrade.
 
 ## Using the built-in Desktop Chat
 
@@ -30,8 +30,10 @@ Click **Tools & Skills** in the Chat toolbar to manage everything visually—no 
   - **Web Search (DuckDuckGo)** and **Web Fetch**: zero API keys, SSRF-blocked against loopback and private LAN IPs. When **Tor / TailsOS mode** is active, both route fail-closed over `socks5h://` (remote DNS inside Tor) targeting **DuckDuckGo's official `.onion` service** and supporting `.onion` page fetches.
   - **Local Folder Reader**: pick approved folders with your native OS folder picker (canonicalized paths block `..` and symlink escapes).
 - **Skills:** Toggle starter skills (`/concise`, `/diagram`, `/research`), create your own with **+ New Skill**, or click **Import `SKILL.md`…** to load Markdown skills with YAML frontmatter. Trigger any skill on demand by starting your prompt with `/<trigger>`.
-- **Visual Stdio MCP Connector:** Click **+ Add Server** or **Import from Apps** (1-click discovery from Claude Desktop, Cursor, and Antigravity), click **Test & Discover** to fetch available tools, and check only the exact tools you want enabled. External MCP subprocesses lock off automatically in Tor / TailsOS mode so third-party binaries cannot bypass `socks5h://`.
-- **Receipt-verified approval cards:** `lucidd` only releases tool calls after the Ed25519 execution receipt verifies, and Desktop Chat shows an inline **Allow Once / Allow for This Chat / Deny** card with exact JSON arguments before executing web, file, or MCP tools locally on your machine.
+- **Visual MCP Connector (MCP `2026-07-28` dual-era engine):** Click **+ Add Server** (persistent local stdio or Streamable HTTP) or **Import from Apps** (1-click discovery from Claude Desktop, Cursor, and Antigravity), click **Test & Discover** to probe tools (`server/discover` with automatic fallback to legacy `2025-11-25`..`2024-11-05` MCP servers), and check only the exact tools you want enabled. External MCP subprocesses and HTTP endpoints lock off automatically in Tor / TailsOS mode so third-party binaries cannot bypass `socks5h://`.
+- **Web Browser Auto-Launcher (Chrome DevTools MCP):** Enable browser control in one click without hand-writing Chrome flags. LUCID auto-detects installed Chromium browsers (**Chrome, Microsoft Edge, Brave, Vivaldi, Chromium**, plus custom executable paths)—including chromeless auto-detect and automatic **Windows Microsoft Edge CDP auto-launch** on Windows systems where Chrome is not installed. Pick a tool level (`Slim`, `Basic`, `All`, `Custom`) and session mode (`Visible`, `Persistent`, `Attach`, `Headless`); see [Built-in MCP 2026-07-28 engine and Web Browser MCP](apps-and-agents.md#6-built-in-mcp-2026-07-28-engine-and-web-browser-mcp).
+- **Managed Portable Node.js LTS (`v24.23.0`):** On machines without a system Node.js installation, Tools & Skills Hub offers a 1-click install of a private, portable **Node.js `v24.23.0` LTS** runtime to power `npx`-based MCP servers (such as Web Browser / Chrome DevTools). Downloads allow only `https://nodejs.org`, verify exact compile-time pinned SHA-256 hashes (zero runtime `index.json` TOFU), swap atomically with rollback, and stay disabled in Tor / TailsOS mode.
+- **Receipt-verified approval cards:** `lucidd` only releases tool calls after the Ed25519 execution receipt verifies, and Desktop Chat shows an inline **Allow Once / Allow for This Chat / Deny** card with exact JSON arguments before executing web, file, browser, or MCP tools locally on your machine.
 
 ## Sharing smoothly with the Prompt Queue
 
@@ -46,12 +48,12 @@ See [Operator policy and safety controls](operator-policy.md#fair-prompt-queue-a
 
 ## Watching live traffic with Activity Monitor
 
-Click **Monitor** in the top bar (or **Activity Monitor** in the menubar/tray helper—available in both Power Mode and Simple / Client Mode) to open the floating **Activity Monitor** HUD. It lets you see where every prompt is running in real time—with **strictly metadata-only privacy**: it never captures or displays prompt text, reply text, PeerIds, or IP addresses.
+Click **Monitor** in the top bar (or **Activity Monitor** in the menubar/tray helper—available in both Power Mode and Simple / Client Mode) to open the **compact, resizable floating Activity Monitor** HUD. Resize and tuck it into any screen corner, and click **Pin** (`Pin` / `Pinned`) in the monitor header to keep it floating on top of other windows while you work. It enforces **strictly metadata-only privacy**: it never captures or displays prompt text, reply text, PeerIds, or IP addresses.
 
 Toggle between two live views at the top of the monitor window:
 
-- **`Metrics` view:** Live request stream (including inbound `Circle · …` jobs served for enrolled circle devices), token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), GPU slice distribution (`Helper 1 · 2 slices`, `This Device · <BACKEND>` slice count, and quorum badge such as `10 / 10 slices` or `7 / 10 slices · waiting`), and per-helper encrypted RPC bandwidth when pooling GPUs.
-- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client` or `Circle Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N` or enrolled circle devices) with animated outbound/inbound connectors, live connection path badges (`Direct LAN`, `Direct (DCUtR)`, `Relayed`, `Offline`), live slice badges (`Helper 1 · 2 slices`, `10 / 10 slices` quorum pill on the coordinator), and round-trip stage flow.
+- **`Metrics` view:** Live request stream (including inbound `Circle · …` jobs served for enrolled circle devices), token throughput, loaded/resident models, Prompt Queue counters (active, queued, served, timed out), GPU slice distribution (`Helper 1 · 2 slices`, `This Device · <BACKEND>` slice count, and quorum badge such as `10 / 10 slices` or `7 / 10 slices · waiting`), slice hydration progress, `/phase/shard-rpc/2.0.0` wire-dedup byte savings, and per-helper encrypted RPC bandwidth when pooling GPUs.
+- **`Flow` view:** Live **Status Topology Flowchart** (`Local Client` or `Circle Client → LUCID Coordinator → This Device · <BACKEND>` plus `Helper 1..N` or delegated `Remote Peer` nodes) with animated outbound/inbound connectors, live RTT-aware connection path badges (`LAN <ms>`, `WAN <ms>`, `DCUtR <ms>`, `Relay <ms>`, `Offline`), live slice badges (`Helper 1 · 2 slices`, `10 / 10 slices` quorum pill on the coordinator), and round-trip stage flow.
 
 ## Context window sizing and memory headroom
 
@@ -120,7 +122,7 @@ Point any Ollama-compatible or OpenAI-compatible tool at LUCID's loopback HTTP a
 - **LUCID Desktop sidecar:** `http://127.0.0.1:11435` (click **Copy API Address** in the model detail pane, or click **Open WebUI ↗** after configuring its URL in Settings)
 - **Standalone `lucidd` CLI:** `http://127.0.0.1:11434`
 
-Ready-to-paste configs for **Open WebUI** (with native tool calling + Docker `host.docker.internal`), **`Pi 1.6.1`**, and **`OpenCode 2.4.2`** live in [Connect Open WebUI, Pi and OpenCode](apps-and-agents.md).
+Ready-to-paste configs for **Open WebUI** (with native tool calling + Docker `host.docker.internal`), **`Pi 1.6.1`**, **`OpenCode 2.4.2`**, **Hermes Agent**, and LUCID Desktop's **MCP `2026-07-28` / Web Browser MCP** live in [Connect Open WebUI, Pi, OpenCode, Hermes & MCP](apps-and-agents.md).
 
 Example streaming chat via `curl`:
 

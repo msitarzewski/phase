@@ -1,6 +1,6 @@
 # Connect Open WebUI, Pi, OpenCode, Hermes & MCP
 
-LUCID speaks both the **Ollama API** (`/api/*`) and the **OpenAI Chat Completions API** (`/v1/chat/completions`, `/v1/models`) on your machine, with full native **tool calling** across local GPUs, 3-GPU sharded clusters, and invited Trusted Circle peers. Use LUCID Desktop's built-in **Tools & Skills Hub** (visual Stdio MCP, Tor `.onion` search, and `/slash` skills—see [Built-in Tools, Skills, and Visual MCP](first-chat.md#built-in-tools-skills-and-visual-mcp-zero-json-editing)) or plug in any external chat UI or autonomous agent below—everything stays private on `127.0.0.1`.
+LUCID speaks both the **Ollama API** (`/api/*`) and the **OpenAI Chat Completions API** (`/v1/chat/completions`, `/v1/models`) on your machine, with full native **tool calling** across local GPUs, multi-GPU sharded clusters, and invited Trusted Circle peers. Use LUCID Desktop's built-in **Tools & Skills Hub** (powered by the **MCP `2026-07-28`** dual-era engine, **Web Browser MCP** auto-launcher, Tor `.onion` search, and `/slash` skills—see [Built-in Tools, Skills, and Visual MCP](first-chat.md#built-in-tools-skills-and-visual-mcp-zero-json-editing)) or plug in any external chat UI or autonomous agent below—everything stays private on `127.0.0.1`.
 
 > [!TIP]
 > **Which port should I use?**
@@ -156,6 +156,40 @@ Keep two fail-closed tool-calling bounds in mind:
 - **On a local or sharded coordinator:** up to `64` tools and `1.5 MiB` combined prompt + schemas + tool history.
 - **Over a remote peer relay (Client Mode):** up to `64` tools and `256 KiB` combined input—keep the active MCP toolset focused when running agents remotely.
 
+## 6. Built-in MCP 2026-07-28 engine and Web Browser MCP
+
+LUCID Desktop (`v0.2.0-rc42`) embeds a native **MCP `2026-07-28` dual-era client** inside **Tools & Skills Hub** with zero manual JSON editing:
+
+- **Dual-era protocol negotiation:** Every server probe first attempts stateless single-round-trip **`server/discover`** using `Mcp-Protocol-Version: 2026-07-28` (including `Mcp-Name` header mirroring, self-describing `_meta` envelopes, and MRTR `input_required` result formatting). If the server does not implement `server/discover`, LUCID automatically falls back to legacy MCP (`2025-11-25` through `2024-11-05` `initialize` → `notifications/initialized` → `tools/list`).
+- **Transports:** Supports both **persistent stdio** subprocess sessions (pooled across turns so servers stay warm and cleanly drained on exit or runtime updates) and **Streamable HTTP** endpoints.
+- **Managed portable Node.js LTS (`v24.23.0`):** For `npx`-based servers on machines without a system Node installation, Tools & Skills Hub can install a private portable **Node.js `v24.23.0` LTS** runtime fetched exclusively from `https://nodejs.org` and verified against compile-time SHA-256 hashes (`managed-runtimes.json`).
+- **Context-aware output budgeting:** Large MCP tool responses (such as web page DOM snapshots) are budgeted against the active model's context window so multi-step loops avoid silent context overflow.
+- **Tor / TailsOS lock-off:** All external MCP subprocesses, Streamable HTTP servers, and managed runtime downloads are automatically disabled in Tor / TailsOS mode.
+
+### Web Browser MCP (Chrome DevTools) levels and session modes
+
+LUCID Desktop includes a built-in **Web Browser** preset backed by Chrome DevTools MCP with automatic browser discovery (**Chrome, Microsoft Edge, Brave, Vivaldi, Chromium**, or a custom binary path—including chromeless Windows **Microsoft Edge CDP auto-launch** when Chrome is not installed).
+
+**Tool levels** control how many browser tools are exposed to the model (keeping prompt budgets tight on smaller context windows or remote peers):
+
+| Level | Tools Exposed | Best For |
+|---|---|---|
+| **Slim** | `3` tools (`navigate`, `evaluate`, `screenshot`) | Small context windows (`8K`–`16K`), fast browsing, and Client Mode remote peer routing (`256 KiB` input cap). |
+| **Basic** | `12` core navigation, click, input, and inspection tools | Everyday interactive web workflows at `32K+` context. |
+| **All** | Full Chrome DevTools suite (~`33` tools) | Deep network/console/DOM debugging and performance traces. |
+| **Custom** | Exact tools checked after **Test & Discover** | Locking down a bespoke minimal tool subset. |
+
+**Session modes** control how the Chromium browser process is launched and isolated:
+
+| Mode | Behavior |
+|---|---|
+| **Visible** | Opens a visible, clean browser window so you can watch every navigation and click in real time. |
+| **Persistent** | Keeps cookies and logins inside LUCID's dedicated isolated browser profile across chats. |
+| **Attach** | Connects to a running browser over a loopback Chrome DevTools Protocol (CDP) URL, with a 1-click **Launch `<Browser>`** button. |
+| **Headless** | Runs the browser silently in the background with no visible window. |
+
+Every browser and MCP tool call still waits for terminal Ed25519 receipt verification and displays LUCID Desktop's inline **Allow Once / Allow for This Chat / Deny** approval card before executing.
+
 ## Technical details: how tool calling works under the hood
 
 Both HTTP surfaces—Ollama `POST /api/chat` and OpenAI `POST /v1/chat/completions`—route through the exact same signed-manifest, fair-queue, and Ed25519 receipt-verification pipeline.
@@ -174,7 +208,7 @@ Because tool calls can trigger file edits or shell commands inside a coding agen
 1. **Buffered until terminal verification:** While plain assistant text streams immediately, tool-call chunks are reassembled by index, committed into the streaming SHA-256 `CommitmentAccumulator`, and held until the terminal Ed25519 `SignedReceipt` verifies (binding manifest hash, signer/delivering `PeerId`, and exact streamed chunks—both on remote peers *and* locally).
 2. **Signed tool contract (`ToolCallPolicy`):** Before returning tool calls to your client, `lucidd` verifies that every call has a unique non-empty ID, calls only a declared function name, respects `tool_choice` (`auto`, `none`, `required`, or a forced function), and honors `parallel_tool_calls: false` (at most one call per turn). Cancellation never commits a partial call.
 3. **Backend routing & fail-closed bounds:**
-   - Tool requests automatically route only to `llama.cpp` workers (using `llama-server --jinja`). `mlx` and `echo` workers fail closed with `400 Bad Request` on tool requests.
+   - Tool requests automatically route only to `llama.cpp` workers (pinned `b12977`, using `llama-server --jinja`). `mlx` and `echo` workers fail closed with `400 Bad Request` on tool requests.
    - `store: false` is accepted on `/v1/chat/completions`; `store: true` is rejected with `400 Bad Request` (LUCID never stores server-side conversation transcripts).
    - Shared fail-closed bounds: up to `64` tools per request, `32` tool calls per message/turn, `4 KiB` tool descriptions, `16 KiB` / depth-`16` schemas (`64 KiB` total), `32 KiB` arguments per call (`128 KiB` per turn), and `1.5 MiB` combined input locally (`4 MiB` HTTP body cap) vs `256 KiB` when relayed to a peer.
 

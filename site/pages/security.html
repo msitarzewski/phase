@@ -1,60 +1,80 @@
 <!--
-title: Security & Trust Model · Phase & LUCID
-description: How LUCID protects your machine, local APIs, GPUs, and circle peers—and an honest list of what is not protected yet.
+title: Security & Trust Model · Phase
+description: Plain-language privacy and safety overview for everyday users, followed by the exact technical enforcement details and honest limits for LUCID, LUMEN, and PLASM.
 -->
 <main class="page" id="content">
 
 <header class="hero">
-  <h1>Security &amp; Trust Model</h1>
-  <p class="tagline">Default-deny networking, loopback lockdown, and honest limits.</p>
-  <p class="lede">Every claim on this page is traced directly to enforcement in the Rust and Tauri source code. Where a guarantee does not exist yet, it is stated plainly below.</p>
+  <p class="hero-eyebrow">Privacy, Safety &amp; Honest Limits</p>
+  <h1>Security &amp; Trust</h1>
+  <p class="tagline">You stay in charge of your computer—and we tell you plainly what is and isn't protected.</p>
+  <p class="lede">Whether you are using LUCID on a family laptop or auditing the underlying Phase protocol, this page starts in plain English and then lists every technical safeguard and honest limit straight from the source code.</p>
 </header>
 
-<section class="band">
-  <h2>Local machine &amp; browser protection</h2>
-  <ul class="list">
-    <li><strong>Loopback-only HTTP bind:</strong> <code>lucidd</code> refuses any non-loopback <code>LUCIDD_HOST</code> (only <code>127.0.0.1</code> and <code>::1</code> are permitted).</li>
-    <li><strong>DNS-rebinding <code>Host</code> guard:</strong> Every HTTP request is checked by middleware that returns <code>403 Forbidden</code> on missing, duplicated, or non-loopback <code>Host</code> headers or URI authorities. On the Ollama/OpenAI inference surfaces (never on <code>/api/lucid/*</code>), <code>host.docker.internal</code> is also permitted for local Docker clients like Open WebUI.</li>
-    <li><strong>Private control API &amp; metadata-only Activity Monitor:</strong> All <code>/api/lucid/*</code> endpoints require <code>Authorization: Bearer &lt;64-hex&gt;</code> verified in constant time and return <code>Cache-Control: no-store</code>. In LUCID Desktop, the per-session token (<code>0600</code>) never enters the Svelte WebView—only Rust Tauri commands hold it. The floating Activity Monitor runs under its own minimal capability (<code>capabilities/monitor.json</code>) and reads strictly metadata-only telemetry (<code>/api/lucid/telemetry</code>—zero prompts, replies, PeerIds, or IPs).</li>
-    <li><strong>Receipt-gated tool calls &amp; human approval cards:</strong> Tool calls returned over <code>/api/chat</code> and <code>/v1/chat/completions</code> are buffered and released only after a valid Ed25519 <code>SignedReceipt</code> verifies the manifest, signer/delivering <code>PeerId</code>, and exact streamed chunks—and passes <code>ToolCallPolicy</code> contract checks. In LUCID Desktop Chat, every tool executes strictly client-side in Rust (never in the WebView or on a remote GPU peer), with inline <strong>Allow Once / Allow for This Chat / Deny</strong> approval cards, SSRF blocking on loopback/RFC 1918/link-local hosts, canonicalized folder allowlists, and external MCP subprocesses hard-locked off in Tor / TailsOS mode.</li>
-    <li><strong>Air-gapped chat rendering &amp; opt-in local history:</strong> Markdown and KaTeX output passes through <code>DOMPurify</code> with scripts, event handlers, and non-<code>data:</code> external <code>&lt;img&gt;</code> tags stripped (zero tracking-pixel IP leaks). HTML and SVG code previews render inside a maximally restricted <code>&lt;iframe sandbox=""&gt;</code> with embedded <code>default-src 'none'</code> CSP. Local chat history is off by default, stored privately (<code>0700</code>/<code>0600</code>) only when opted in, and hard-enforced RAM-only in Tor / TailsOS mode.</li>
-    <li><strong>Verified software updates:</strong> In-app Desktop updates and <code>lucidd update</code> enforce fail-closed SHA-256 verification against <code>SHA256SUMS.txt</code> plus platform signatures (Apple Developer ID + Gatekeeper <code>spctl</code> on macOS; Authenticode + RFC 3161 + build-time publisher pinning on Windows). Unsigned developer builds refuse to launch auto-updates.</li>
-    <li><strong>Explicit permission gates:</strong> Turning on GPU sharing (<code>/api/lucid/provide</code>) or downloading/pinning the runtime (<code>/api/lucid/runtime/setup</code>) requires <code>confirm_permission: true</code> (else <code>428 Precondition Required</code>). LUCID Desktop refuses to run as <code>root</code> (<code>uid == 0</code>).</li>
-    <li><strong>Folder &amp; runtime confinement:</strong> Model folder validation blocks symlinks, relative paths, system roots, <code>$HOME</code> root, and sensitive folders (<code>.ssh</code>, <code>.gnupg</code>, <code>.aws</code>, <code>.kube</code>, <code>.docker</code>, Keychains, <code>.config/phase</code>). Downloaded <code>llama.cpp b12651</code> archives and auto-managed <code>ggml-rpc-server</code> binaries are verified against pinned SHA-256 digests before extraction and before every spawn.</li>
-    <li><strong>Worker subprocess isolation:</strong> Each <code>llama-server</code> spawn gets a cleared environment, a fresh 256-bit OS CSPRNG <code>LLAMA_API_KEY</code> (never in argv), <code>--cors-origins localhost --no-cors-credentials --no-webui --no-slots</code>, and strict no-proxy / no-redirect loopback HTTP clients.</li>
-    <li><strong>Cross-tenant KV-cache isolation:</strong> <code>llama-server</code> runs with <code>--no-cache-prompt --cache-ram 0 --cache-reuse 0</code> and server-owned <code>cache_prompt: false</code> on every request so one caller cannot probe another caller's prompt prefix via timing.</li>
-  </ul>
+<section class="band" id="plain-english">
+  <h2>In plain words (for everyday users)</h2>
+  <p class="intro">Four simple rules guide how Phase and LUCID behave on your computer:</p>
+  <div class="grid">
+    <div class="card">
+      <h3>Off by default</h3>
+      <p>Installing LUCID does <strong>not</strong> share your computer with strangers—or even with friends—until you explicitly turn sharing on or send an invite. Using AI never forces you to share your hardware.</p>
+    </div>
+    <div class="card">
+      <h3>Private by default</h3>
+      <p>When you chat with a model on your own computer, your messages never leave your machine. Chat history is saved only if you turn it on, and stays strictly on your own disk—never synced to a cloud.</p>
+    </div>
+    <div class="card">
+      <h3>You approve every action</h3>
+      <p>If an AI assistant wants to search the web, open a browser page, read a folder you picked, or run a tool, LUCID pauses and shows a clear approval card so you stay in control.</p>
+    </div>
+    <div class="card">
+      <h3>Honest about remote peers</h3>
+      <p>If you ask a friend's computer to answer a question or generate an image, your connection is encrypted in transit—but that friend's computer has to read your prompt to compute the answer. Keep sensitive prompts local.</p>
+    </div>
+  </div>
 </section>
 
-<section class="band">
-  <h2>Network, identity &amp; peer authorization</h2>
+<section class="band" id="technical-safeguards">
+  <h2>Technical safeguards (for engineers &amp; auditors)</h2>
+  <p class="intro">Every safeguard below is enforced directly in the Rust workspace and Desktop application on <code>main</code>:</p>
+
+  <h3>Local machine &amp; desktop isolation</h3>
   <ul class="list">
-    <li><strong>Ed25519 root identity:</strong> Persistent 32-byte key stored atomically at mode <code>0600</code> inside a <code>0700</code> directory (<code>phase-identity</code>). The same key derives your libp2p <code>PeerId</code>.</li>
-    <li><strong>Encrypted transport &amp; fail-closed Tor SOCKS5:</strong> All libp2p traffic runs over Noise XX (TCP &amp; Circuit Relay v2), TLS 1.3 (QUIC v1), or native fail-closed <code>--tor-socks5</code> (zero-<code>unsafe</code> RFC 1928/1929 SOCKS5h with remote DNS and v3 <code>.onion</code> support—disabling direct listeners, mDNS, DCUtR, clearnet downloads, providing, disk history, and external MCP subprocesses automatically).</li>
-    <li><strong>Default-deny job execution:</strong> <code>policy.toml</code> starts with <code>authorized_submitters = []</code> and <code>allow_unauthenticated_jobs = false</code>. Inbound jobs must pass <code>SignedManifest::verify_for_remote_execution()</code> (15-minute max TTL, 5-minute max clock skew), bind <code>signer_pubkey</code> to the delivering libp2p <code>PeerId</code>, and match an allowlisted key or active circle enrollment grant.</li>
-    <li><strong>Strictest gate for GPU pooling (<code>/phase/shard-rpc/1.0.0</code>):</strong> A synchronous peer filter drops non-enrolled peers before reading a single byte, <em>never</em> honors <code>allow_unauthenticated_jobs</code>, requires live <code>cluster_enabled = true</code> and <code>!manual_pause</code>, and re-checks authorization every 250 ms—tearing down live tunnels immediately on opt-out or revocation.</li>
-    <li><strong>Memory safety:</strong> All library crates and LUCID Desktop's Rust backend enforce <code>#![deny(unsafe_code)]</code> (zero <code>unsafe</code> blocks in workspace crates; third-party crypto/network crates are audited via <code>cargo audit</code> and <code>cargo deny</code> in CI).</li>
+    <li><strong>Loopback-only HTTP bind &amp; DNS-rebinding guard:</strong> <code>lucidd</code> refuses any non-loopback <code>LUCIDD_HOST</code> (only <code>127.0.0.1</code> and <code>::1</code>) and returns <code>403 Forbidden</code> on missing, duplicated, or non-loopback <code>Host</code> headers (allowing <code>host.docker.internal</code> only on local Ollama/OpenAI endpoints for Docker clients, never on <code>/api/lucid/*</code>).</li>
+    <li><strong>Private control API &amp; metadata-only Activity Monitor:</strong> All <code>/api/lucid/*</code> endpoints require constant-time verified <code>Authorization: Bearer &lt;64-hex&gt;</code> tokens (<code>0600</code>, held only in Rust, never exposed to the Svelte WebView) with <code>Cache-Control: no-store</code>. The floating Activity Monitor runs under its own minimal capability (<code>capabilities/monitor.json</code>) and reads strictly metadata-only telemetry (zero prompts, replies, PeerIds, or IPs).</li>
+    <li><strong>Receipt-gated tool calls &amp; human approval cards:</strong> Remote tool calls are buffered and released only after a verified Ed25519 <code>SignedReceipt</code> passes strict verification and <code>ToolCallPolicy</code> checks. Tools execute strictly client-side in Rust with inline <strong>Allow Once / Allow for This Chat / Deny</strong> cards, SSRF blocking on private/loopback targets, canonicalized folder allowlists, and external MCP subprocesses locked off in Tor / TailsOS mode.</li>
+    <li><strong>Air-gapped chat rendering &amp; opt-in local history:</strong> Markdown and KaTeX pass through <code>DOMPurify</code> with scripts and remote tracking images stripped; HTML/SVG previews run inside <code>&lt;iframe sandbox=""&gt;</code> with <code>default-src 'none'</code> CSP. Local history is off by default and hard-locked RAM-only in Tor / TailsOS mode.</li>
+    <li><strong>Verified updates &amp; pinned runtimes:</strong> Desktop updates and <code>lucidd update</code> enforce fail-closed SHA-256 verification against <code>SHA256SUMS.txt</code> plus platform code signatures (Apple Developer ID + Gatekeeper; Windows Authenticode + RFC 3161 + build-time publisher pinning). Downloaded runtimes (<code>llama.cpp b12977</code>, optional portable Node.js <code>v24.23.0</code> LTS pinned at compile time in <code>managed-runtimes.json</code>, and LUMEN's <code>sd-cli</code>) verify exact SHA-256 digests before extraction and execution.</li>
+    <li><strong>Explicit permission &amp; workload boundaries:</strong> Enabling GPU sharing or runtime setup requires <code>confirm_permission: true</code> (else <code>428 Precondition Required</code>). LUMEN image sharing defaults to <code>share_images = false</code>, and the integrated PLASM <code>wasm_engine</code> in <code>lucidd</code> is strictly local-only and disabled by default with Tor fail-closed guards. Desktop refuses to run as <code>root</code>.</li>
+    <li><strong>Worker &amp; KV-cache isolation:</strong> Each <code>llama-server</code> spawn gets a cleared environment, fresh 256-bit <code>LLAMA_API_KEY</code> (never in argv), and <code>--no-cache-prompt --cache-ram 0 --cache-reuse 0</code> so co-tenants cannot probe each other's prompt prefixes via timing.</li>
+  </ul>
+
+  <h3 style="margin-top:26px">Network, identity &amp; peer authorization</h3>
+  <ul class="list">
+    <li><strong>Ed25519 identity &amp; strict signature verification:</strong> Persistent 32-byte key stored atomically at mode <code>0600</code> (<code>phase-identity</code>). <code>phase-manifest</code> and <code>phase-receipt</code> enforce <code>verify_strict</code> and reject weak keys, binding <code>signer_pubkey</code> to the delivering libp2p <code>PeerId</code> with a 15-minute max manifest TTL and 5-minute clock-skew window.</li>
+    <li><strong>Encrypted transport &amp; fail-closed Tor SOCKS5:</strong> Peer traffic uses Noise XX (TCP &amp; Circuit Relay v2), TLS 1.3 (QUIC v1), or native zero-<code>unsafe</code> <code>--tor-socks5</code> (RFC 1928/1929 SOCKS5h with remote DNS and v3 <code>.onion</code> relays, automatically locking off direct listeners, LAN discovery, clearnet downloads, providing, disk history, and external MCP subprocesses).</li>
+    <li><strong>Default-deny authorization &amp; live revocation:</strong> <code>policy.toml</code> starts with <code>authorized_submitters = []</code> and <code>allow_unauthenticated_jobs = false</code>. GPU pooling (<code>/phase/shard-rpc/1.0.0</code>, <code>/phase/shard-rpc/2.0.0</code>, and leased <code>/phase/shard-rpc/leased/1.0.0</code>) drops non-enrolled peers before reading a single byte and re-checks authorization every 250 ms, tearing down live tunnels immediately on opt-out or revocation.</li>
+    <li><strong>Memory safety:</strong> All library crates and Desktop's Rust backend enforce <code>#![deny(unsafe_code)]</code>, with CI running <code>cargo audit</code> and <code>cargo deny</code>.</li>
   </ul>
   <p><a href="help/cryptography-and-receipts.html">Read exact signature domains, commitment replay, and rollback protection →</a></p>
 </section>
 
-<section class="band">
+<section class="band" id="limits">
   <h2>What is NOT protected yet (honest limits)</h2>
-  <p class="intro">Do not rely on LUCID for guarantees it has not built yet:</p>
+  <p class="intro">Do not rely on Phase or LUCID for guarantees we have not built and verified yet:</p>
   <ul class="list">
-    <li><strong>Prompt visibility on the serving peer:</strong> Noise and QUIC protect prompts from relays and network observers, <em>not</em> from the peer executing your inference. Use <code>X-Lucid-Local-Only: true</code> (or the Desktop <strong>Local Only</strong> toggle) for prompts that must stay on your own device.</li>
-    <li><strong>Receipts prove attribution, not hidden compute:</strong> A verified <code>SignedReceipt</code> proves which peer signed the exact tokens you received. Redundant spot-checking (<code>remote-spot-checked</code>) adds local deterministic consistency evidence, not a cryptographic proof that the peer used a specific model weight or quantization.</li>
-    <li><strong>Tier-1 GPU pooling carries SSH-equivalent peer trust:</strong> Enabling <code>cluster_enabled</code> exposes a loopback <code>ggml-rpc-server</code> to your explicitly enrolled circle over <code>/phase/shard-rpc/1.0.0</code>. Use Tier-1 sharding only among machines you personally own or trust at the OS level. Tier-2 <code>UntrustedSpotChecked</code> sharding is fail-closed and not implemented.</li>
-    <li><strong>Tor / TailsOS scope:</strong> Native <code>--tor-socks5</code> Join-Only mode hides your IP from relays and serving peers and routes built-in DuckDuckGo <code>.onion</code> search/fetch over <code>socks5h://</code>, but serving peers still see plaintext prompts and clearnet third-party MCP subprocesses remain disabled in Tor mode (see <a href="help/cloud-relay-and-privacy.html#running-over-tor-and-tailsos">TailsOS &amp; Tor guide</a>).</li>
-    <li><strong>DNS bootstrap without DNSSEC:</strong> TXT lookups on <code>bootstrap.phasebased.net</code> pin each relay's <code>PeerId</code> (preventing key impersonation), but do not enforce DNSSEC; pass explicit <code>--no-default-bootstrap --relay-peer &lt;multiaddr&gt;</code> for maximum bootstrap certainty.</li>
-    <li><strong>Whole-file blob verification:</strong> <code>/phase/blob/1.0.0</code> enforces sequential offsets and commits only after full-file SHA-256 verification, but does not yet verify per-chunk Merkle proofs (a corrupt chunk from a bad provider triggers a clean restart from offset 0 on failover).</li>
-    <li><strong>In-memory job replay cache:</strong> Inbound job replay protection is process-local (bounded by the 15-minute manifest TTL), and <code>ContentProviderRecord</code> rollback tracking is in-memory (whereas <code>AliasRecord</code> replay protection persists atomically at mode <code>0600</code>).</li>
+    <li><strong>Serving peers see plaintext inputs:</strong> Encryption and Tor hide requests from relays and ISPs, <em>not</em> from the computer executing your prompt or image job. Use <strong>Local Only</strong> (<code>X-Lucid-Local-Only: true</code>) whenever an input must never leave your device.</li>
+    <li><strong>Receipts prove attribution, not hidden compute:</strong> A verified <code>SignedReceipt</code> proves which peer signed the exact bytes delivered—not that the peer used an unquantized model or a hardware enclave.</li>
+    <li><strong>Trusted-Circle GPU pooling requires strong peer trust:</strong> Sharing raw GPU memory over shard-RPC carries SSH-equivalent trust among enrolled peers. Pool GPUs only with devices you own or people you deeply trust. Untrusted public GPU sharding remains strictly fail-closed.</li>
+    <li><strong>Tor / TailsOS scope:</strong> Native <code>--tor-socks5</code> hides your IP from relays and serving peers and routes built-in DuckDuckGo <code>.onion</code> search over <code>socks5h://</code>, but serving peers still see plaintext prompts; LUMEN and integrated PLASM workloads are not yet qualified for Tor mode. See <a href="help/cloud-relay-and-privacy.html#running-over-tor-and-tailsos">Tor &amp; TailsOS guide</a>.</li>
+    <li><strong>DNS bootstrap without DNSSEC:</strong> Default TXT lookups on <code>bootstrap.phasebased.net</code> pin each relay's <code>PeerId</code>, but do not enforce DNSSEC; pass <code>--no-default-bootstrap --relay-peer &lt;multiaddr&gt;</code> for explicit pinning.</li>
+    <li><strong>Whole-file blob checks &amp; in-memory replay cache:</strong> Large P2P downloads verify exact whole-file SHA-256 on completion (per-chunk Merkle proofs are not shipped yet), and short-lived job replay protection is process-local within the 15-minute manifest TTL.</li>
   </ul>
 </section>
 
 <section class="band narrow">
   <h2>Reporting a vulnerability</h2>
-  <p>Please report security issues privately through GitHub's <a href="https://github.com/msitarzewski/phase/security/advisories">Security Advisories</a> page on <code>msitarzewski/phase</code> rather than opening a public issue. Include reproduction steps, affected crate or binary version, and impact.</p>
+  <p>Please report security issues privately through GitHub's <a href="https://github.com/msitarzewski/phase/security/advisories">Security Advisories</a> page on <code>msitarzewski/phase</code> rather than opening a public issue. Include reproduction steps, affected version, and impact.</p>
 </section>
 
 </main>

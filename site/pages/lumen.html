@@ -1,0 +1,69 @@
+<!--
+title: LUMEN — Private, Peer-to-Peer Image Generation & Editing · Phase
+description: Create and edit images privately on your own GPU or across trusted peers with SD 1.5, FLUX.3 Klein, and Qwen-Image 2.1 Turbo—built directly into LUCID on the Phase network.
+-->
+<main class="page" id="content">
+
+<header class="hero">
+  <p class="hero-eyebrow">Phase Flagship · Image Generation &amp; Editing</p>
+  <h1>LUMEN</h1>
+  <p class="tagline">Create and edit images on hardware you own—or pool GPUs with people you trust.</p>
+  <p class="lede">LUMEN brings private, peer-to-peer image generation and reference editing straight into LUCID's everyday desktop interface. Iterate locally in seconds, or tap spare GPUs across your trusted circle without cloud credits, watermarks, or per-render fees.</p>
+  <div class="cta">
+    <a class="button primary" href="help/lumen.html">Read the LUMEN guide</a>
+    <a class="button" href="releases.html">Get LUCID</a>
+    <a class="button" href="security.html">Security &amp; Trust</a>
+  </div>
+</header>
+
+<section class="band">
+  <div class="status-banner">
+    <h2>Current Status · Preview &amp; Active Testing</h2>
+    <p>LUMEN is merged into the main codebase and already verified live across two Macs—including instant cancellation if a friend turns sharing off—but it is <strong>not yet bundled in the default desktop download</strong> while we finish cross-platform testing for Mac, Windows, and Linux. See the <a href="help/lumen.html">LUMEN technical guide</a> and <a href="research.html">Research roadmap</a> for details.</p>
+  </div>
+</section>
+
+<section class="band">
+  <h2>Models &amp; creative workflows</h2>
+  <p class="intro">Whether you are sketching a quick layout on a laptop or refining a detailed composition with reference images, LUMEN fits the workflow to the hardware in front of you.</p>
+  <div class="grid">
+    <div class="card">
+      <h3>SD 1.5</h3>
+      <p>Fast, lightweight diffusion that runs comfortably on everyday laptops and older discrete GPUs—ideal for rapid exploration and quick storyboards.</p>
+    </div>
+    <div class="card">
+      <h3>FLUX.3 Klein</h3>
+      <p>High-fidelity image generation with reference-image editing so you can restyle, adjust lighting, or evolve an existing image directly inside chat.</p>
+    </div>
+    <div class="card">
+      <h3>Qwen-Image 2.1 Turbo</h3>
+      <p>Sharp composition, strong prompt adherence, and clean visual detail in fewer steps—paired with distributed GPU diffusion when a single card is not enough.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <h2>One interface, powered by the Phase network</h2>
+  <div class="two">
+    <div>
+      <h3>Built right into LUCID</h3>
+      <p>You should not need a separate Python environment or a tangle of localhost tabs just to create or edit an image. LUMEN lives directly inside LUCID Desktop alongside your private chat threads, vision uploads, and local tools.</p>
+    </div>
+    <div>
+      <h3>Distributed GPU diffusion</h3>
+      <p>LUMEN rides on the exact same open Phase substrate as LUCID inference—using encrypted peer-to-peer transport, default-deny private circles, signed execution receipts, and automatic battery and thermal guardrails on every contributing machine.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <h2>Privacy &amp; honest limits</h2>
+  <ul class="list">
+    <li><strong>Local Only stays on your device:</strong> When you render locally, prompts, reference images, and generated outputs never leave your computer.</li>
+    <li><strong>Remote circle peers see the render input:</strong> Just like text inference, delegating a LUMEN job to an invited friend's GPU sends that serving peer the prompt and reference image needed to run diffusion, returning the output over encrypted transport with a signed receipt.</li>
+    <li><strong>No accounts, no cloud uploads, no lock-in:</strong> Your generated assets save straight to your own disk with zero cloud storage required.</li>
+  </ul>
+  <p style="margin-top:18px"><a href="help/lumen.html">Setup, model catalog &amp; CLI reference →</a> · <a href="security.html">Security &amp; Trust Model →</a> · <a href="why.html">Why Phase →</a></p>
+</section>
+
+</main>

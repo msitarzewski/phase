@@ -7,22 +7,37 @@
         {
           "slug": "install",
           "title": "Install LUCID",
-          "summary": "Download, verify, and auto-update LUCID on macOS Apple Silicon (.dmg or CLI), Linux (.deb or tarball), Windows x86_64 (per-user signed Desktop setup or PowerShell CLI), or build from source."
+          "summary": "Download, verify, and auto-update LUCID v0.2.0-rc42 on macOS Apple Silicon (.dmg or CLI), Windows x86_64 (per-user signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
         },
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the Chat-first Consumer UI with Multimodal Vision (screenshot drag-and-drop & paste), offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in searchable local chat history (RAM-only in Tor/TailsOS), GUI Tools & Skills Hub (Tor .onion DuckDuckGo search, local files, visual Stdio MCP), Activity Monitor (Simple & Power Mode), Prompt Queue, and Context Window (8K–256K + q8_0)."
+          "summary": "Use the Chat-first Consumer UI with Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history (RAM-only in Tor/TailsOS), Tools & Skills Hub (MCP 2026-07-28, Web Browser auto-launcher, managed portable Node.js v24.23.0 LTS, Tor .onion search), compact resizable Activity Monitor with Pin toggle, Prompt Queue, and Context Window (8K–256K + q8_0)."
         },
         {
           "slug": "apps-and-agents",
           "title": "Connect Open WebUI, Pi, OpenCode, Hermes & MCP",
-          "summary": "Ready-to-paste setup for Open WebUI (native tool calling + Docker), Pi 1.6.1, OpenCode 2.4.2, Hermes Agent, and LUCID Desktop's built-in visual Stdio MCP host over LUCID's Ollama and OpenAI /v1 APIs with receipt-verified tool calls."
+          "summary": "Ready-to-paste setup for Open WebUI (native tool calling + Docker), Pi 1.6.1, OpenCode 2.4.2, Hermes Agent, and LUCID Desktop's MCP 2026-07-28 dual-era engine (persistent stdio + Streamable HTTP) and Web Browser MCP (Slim/Basic/All/Custom levels, Visible/Persistent/Attach/Headless modes)."
         },
         {
           "slug": "models-and-sharing",
           "title": "Models, Ollama import and sharing your GPU",
-          "summary": "Read-only local GGUF discovery from Ollama and LM Studio, fast restarts with signed hash caching, permission-gated GPU sharing, verified P2P pulls with exact-offset resume, and pinning llama.cpp b12651."
+          "summary": "Read-only local GGUF discovery from Ollama and LM Studio, fast restarts with signed hash caching, permission-gated GPU sharing, verified P2P pulls with exact-offset resume, and pinning llama.cpp b12977."
+        }
+      ]
+    },
+    {
+      "name": "LUMEN & PLASM",
+      "pages": [
+        {
+          "slug": "lumen",
+          "title": "LUMEN: decentralized image generation and editing",
+          "summary": "Active qualification preview of decentralized image generation and PNG reference-image editing on Phase (JobSpec::ImageGen, stable-diffusion.cpp sd-cli, SD 1.5 / FLUX.3 Klein / Qwen-Image 2.1 Turbo, SlotQueue exclusive GPU arbitration, and /phase/shard-rpc/leased/1.0.0)."
+        },
+        {
+          "slug": "plasm",
+          "title": "PLASM: globally distributed verifiable WebAssembly compute",
+          "summary": "Apache-2.0 cross-platform WebAssembly compute daemon (plasmd, WasmtimeWorker on Wasmtime 36 LTS) enabling deterministic, sandboxed JobSpec::Wasm workloads with Ed25519 SignedManifests and SignedReceipts on consumer hardware."
         }
       ]
     },
@@ -37,12 +52,12 @@
         {
           "slug": "workers-and-backends",
           "title": "Workers and GPU backends",
-          "summary": "How llama.cpp (Metal, CUDA, ROCm, Vulkan, CPU), Apple Silicon MLX, and the echo dev worker isolate keys, strip co-tenant KV caches, run 180s prefill / 30s idle watchdogs, and report /api/ps residency."
+          "summary": "How llama.cpp b12977 (Metal, CUDA, ROCm, Vulkan, CPU), Apple Silicon MLX, and the echo dev worker isolate keys, strip co-tenant KV caches, run 180s prefill / 30s idle watchdogs, and report /api/ps residency."
         },
         {
           "slug": "trusted-circle-sharding",
           "title": "Pool GPUs across machines (Tier-1 Trusted-Circle)",
-          "summary": "Split large GGUF models automatically via Discrete Slice Quorum (~3 GiB uniform slices, quorum-gated availability, Auto/explicit helper budgets, idle repacking & Rebalance, Q8_0 KV cache) over Noise-encrypted /phase/capacity-offer/1.0.0 and /phase/shard-rpc/1.0.0."
+          "summary": "Split large GGUF models automatically via Discrete Slice Quorum (~3 GiB uniform slices, quorum-gated availability, Auto/explicit helper budgets, idle repacking & Rebalance, Q8_0 KV cache) with trusted-source slice hydration and wire-dedup /phase/shard-rpc/2.0.0 over Noise."
         },
         {
           "slug": "cloud-relay-and-privacy",
@@ -72,7 +87,7 @@
         {
           "slug": "protocols",
           "title": "Phase network protocols and wire formats",
-          "summary": "Wire specifications for all eight /phase/* libp2p protocols (including /phase/capacity-offer/1.0.0), fair FIFO SlotQueue heartbeats, self-healing roaming, Kademlia/Relay v2/DCUtR/Ping/AutoNAT behaviours, and all ten DHT key namespaces."
+          "summary": "Wire specifications for all /phase/* libp2p protocols (including /phase/capacity-offer/1.0.0, slice hydration, and wire-dedup /phase/shard-rpc/2.0.0), fair FIFO SlotQueue heartbeats, self-healing roaming, Kademlia/Relay v2/DCUtR/Ping/AutoNAT behaviours, and all ten DHT key namespaces."
         },
         {
           "slug": "cryptography-and-receipts",
@@ -82,7 +97,7 @@
         {
           "slug": "architecture-and-crates",
           "title": "Workspace architecture, crates and Plasm",
-          "summary": "All eight Rust crates, the Apache-2.0 substrate vs AGPL-3.0-or-later flagship license split, #![deny(unsafe_code)], the Plasm WASM node, phase-artifact-server, Desktop security boundaries, and release signing."
+          "summary": "The Apache-2.0 Phase substrate powering three flagships (LUCID AGPL-3.0-or-later, LUMEN merged on main in active qualification, PLASM Apache-2.0) and Phase Boot renewal, all nine Rust crates (including lumend), #![deny(unsafe_code)], Wasmtime 36 LTS, Desktop security boundaries, and release signing."
         }
       ]
     }

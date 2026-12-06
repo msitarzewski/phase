@@ -1,177 +1,232 @@
 <!--
-title: Phase & LUCID — private, peer-to-peer AI on hardware you trust
-description: Run open-weight AI models on your own machines and share spare GPU power with friends you invite. Ollama-compatible API, signed receipts, no accounts, no billing, no lock-in.
+title: Phase — Private AI on your own machines, shared compute when you need more
+description: Install LUCID on your Mac, Windows PC, or Linux computer in a few clicks. Run private AI on hardware you own, pool GPUs with people you trust, create images with LUMEN, and run distributed compute with PLASM on the open Phase network.
 -->
 <main class="page" id="content">
 
-<header class="hero">
-  <img class="mark only-dark" src="static/icon-dark.png" alt="The LUCID icon: six silver peer nodes linked in a ring around a red four-point sparkle on a dark graphite plate." width="120" height="120">
-  <img class="mark only-light" src="static/icon-light.png" alt="The LUCID icon: six dark peer nodes linked in a ring around a red four-point sparkle on a brushed aluminum plate." width="120" height="120">
-  <h1>Phase &amp; LUCID</h1>
-  <p class="tagline">Private AI across the machines you trust.</p>
-  <p class="lede"><strong>LUCID</strong> is a desktop app and background daemon that runs open-weight AI models on your own GPU—or securely borrows spare GPU capacity from friends you explicitly invite. It speaks both the standard <strong>Ollama API</strong> and <strong>OpenAI <code>/v1</code></strong> (with native tool calling) on <code>127.0.0.1</code> and runs on the open <strong>Phase</strong> peer-to-peer substrate.</p>
-  <div class="cta">
-    <a class="button primary" href="releases.html">Download LUCID</a>
-    <a class="button" href="help/install.html">60-second setup</a>
-    <a class="button" href="help/apps-and-agents.html">Open WebUI, Pi &amp; OpenCode</a>
-    <a class="button" href="security.html">Security &amp; Trust</a>
+<header class="hero-globe">
+  <div class="hero-globe-inner">
+    <div class="hero-copy">
+      <p class="hero-eyebrow">The Open Phase Network</p>
+      <h1>Private AI on your own machines. Shared compute when you need more.</h1>
+      <p class="lede">Install LUCID on your Mac, Windows PC, or Linux computer in a few clicks. Run powerful AI privately on hardware you own, pool GPUs with people you trust, create images with LUMEN, and tap into distributed compute with PLASM—all powered by the open Phase network.</p>
+      <div class="hero-actions">
+        <a class="button primary" href="releases.html">Get LUCID</a>
+        <div class="hero-links">
+          <a href="help/install.html">60-second setup</a>
+          <a href="lumen.html">LUMEN</a>
+          <a href="plasm.html">PLASM</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="globe-stage">
+      <div class="globe-canvas-wrap">
+        <canvas id="phase-globe" width="440" height="440" aria-label="Interactive spinning globe showing everyday computers around the world contributing to LUCID, LUMEN, and PLASM"></canvas>
+      </div>
+      <div class="globe-pill" id="phase-globe-status" aria-live="polite">
+        <span class="globe-dot is-lucid" aria-hidden="true"></span>
+        <span class="globe-story">MacBook Pro · Canada · <strong>LUCID</strong></span>
+        <span class="globe-kind is-lucid">Inference</span>
+      </div>
+      <p class="globe-caption">Everyday computers across the world—no billion-dollar data centers required.</p>
+    </div>
   </div>
-  <p class="facts">LUCID v0.2 beta · macOS Apple Silicon (.dmg &amp; CLI) · Linux x86_64 &amp; ARM64 (.deb &amp; CLI) · Windows x86_64 (per-user .exe &amp; CLI) · Verified auto-updates · Apache-2.0 substrate / AGPL-3.0-or-later app</p>
 </header>
 
-<section class="band">
-  <h2>Up and running in three steps</h2>
-  <p class="intro">Nothing is shared until you turn it on. Install the app, chat locally or paste a one-time invitation from a friend, and plug in Open WebUI, Pi, or OpenCode.</p>
+<section class="band" id="lucid">
+  <p class="act-kicker">Start Here · AI Inference <span class="pill ok">Available today</span></p>
+  <h2>LUCID: private AI that grows with every machine you bring online</h2>
+  <p class="intro">Load LUCID on your Mac, Windows PC, or Linux computer in a few clicks and get personal, private, capable AI on hardware you control. Whenever you choose to share spare capacity, every computer you bring online adds real horsepower to your private circle and the wider Phase network—while automatically pausing on battery, high temperatures, or quiet hours.</p>
+
   <ol class="steps">
     <li>
-      <h3>Install &amp; stay updated</h3>
-      <p>Download the notarized macOS <code>.dmg</code>, Ubuntu <code>.deb</code>, Linux tarball, or per-user signed Windows <code>-setup.exe</code> (no admin prompt). Built-in <strong>Software Updates</strong> and <code>lucidd update</code> verify SHA-256 and OS signatures automatically. <a href="help/install.html">Install &amp; update guide →</a></p>
+      <h3>Install in 60 seconds</h3>
+      <p>Download the signed desktop installer for macOS, Windows, or Linux—no accounts, no cloud subscriptions, and built-in verified updates. Nothing leaves your machine unless you turn sharing on. <a href="help/install.html">60-second setup guide →</a></p>
     </li>
     <li>
-      <h3>Join a circle—or stay local</h3>
-      <p>Use your own local models immediately, or click a one-time <code>lucid://join/…</code> link from someone you trust. Uninvited strangers are refused by default, and a fair Prompt Queue keeps multi-user sharing smooth. <a href="help/first-chat.html">First chat &amp; invites →</a></p>
+      <h3>Chat privately or join a circle</h3>
+      <p>Start chatting with your own local models right away, or accept a one-time invitation link to pool GPUs with friends, family, or teammates. Uninvited strangers are refused by default. <a href="help/first-chat.html">First chat &amp; circles →</a></p>
     </li>
     <li>
-      <h3>Chat or plug in coding agents</h3>
-      <p>Use built-in streaming Desktop Chat, watch live traffic in <strong>Activity Monitor</strong>, or point Open WebUI, Pi, OpenCode, or <code>curl</code> at <code>http://127.0.0.1:11435</code> (CLI: <code>:11434</code>) with native tool calling. <a href="help/apps-and-agents.html">Connect apps &amp; agents →</a></p>
+      <h3>Connect your tools &amp; agents</h3>
+      <p>Use built-in <strong>Web Browser</strong> control, <strong>Vision</strong>, <strong>MCP</strong> tools, and coding agents like Open WebUI, Pi, and OpenCode on your own hardware. LUCID also generates and edits images right inside chat through LUMEN. <a href="help/apps-and-agents.html">Tools, MCP &amp; agents →</a></p>
     </li>
   </ol>
-</section>
 
-<section class="band">
-  <h2>What LUCID does</h2>
-  <p class="intro">Simple on the surface; every card below links straight into the setup guide or technical specification written from the source code.</p>
-  <div class="grid">
-    <a class="card" href="help/first-chat.html">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z"/></svg></span>
-      <h3>Rich Chat, Vision, History &amp; Queue</h3>
-      <p>Chat-first streaming UI with <strong>Multimodal Vision</strong> (drag-and-drop &amp; paste screenshots), offline <strong>Markdown, KaTeX math, Mermaid diagrams &amp; sandboxed HTML/SVG</strong>, opt-in <strong>searchable local history</strong> (RAM-only in Tor/TailsOS), fair FIFO <strong>Prompt Queue</strong>, and <strong>8K–256K Context + Q8_0 KV</strong>.</p>
-    </a>
-    <a class="card" href="help/apps-and-agents.html">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11.42 15.17 17.25 21A2.652 2.652 0 0 0 21 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 1 1-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 0 0 4.486-6.336l-3.276 3.277a3.004 3.004 0 0 1-2.25-2.25l3.276-3.276a4.5 4.5 0 0 0-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085"/></svg></span>
-      <h3>GUI Tools, Skills, MCP &amp; Agents</h3>
-      <p>Zero-JSON <strong>Tools &amp; Skills Hub</strong> in Desktop Chat (Tor <code>.onion</code> DuckDuckGo Search &amp; Fetch, Local Files, <code>/slash</code> Skills, visual stdio MCP + 1-click app import &amp; approval cards)—plus <strong>Open WebUI</strong>, <strong>Pi</strong>, <strong>OpenCode</strong>, and <strong>Hermes</strong>.</p>
-    </a>
-    <a class="card" href="help/first-chat.html#watching-live-traffic-with-activity-monitor">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 0 1 3 19.875v-6.75ZM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V8.625ZM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V4.125Z"/></svg></span>
-      <h3>Activity Monitor (Metrics &amp; Flow)</h3>
-      <p>Available in both Power &amp; Simple Mode: live topology map (<code>Local / Circle Client → LUCID Coordinator → This Device + Helpers</code>), animated path badges, and queue depth—strictly metadata-only (zero prompts, replies, or PeerIds).</p>
-    </a>
-    <a class="card" href="help/first-chat.html#joining-a-trusted-circle">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z"/></svg></span>
-      <h3>Default-Deny Private Circles</h3>
-      <p>Create single-use <code>lucid://join/…</code> links or <code>.lucidinvite</code> files with configurable expiry (up to 1 hour). Enrolling devices exchange doubly signed DHT approvals; uninvited peers are rejected automatically.</p>
-    </a>
-    <a class="card" href="help/operator-policy.html">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z"/></svg></span>
-      <h3>Share Your GPU Safely</h3>
-      <p>Sharing is strictly opt-in. A hot-reloadable <code>policy.toml</code> automatically pauses remote jobs on battery power, over your temperature ceiling, outside your hours, or above concurrency caps—while your own prompts keep reserved queue slots.</p>
-    </a>
-    <a class="card" href="help/models-and-sharing.html">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21 7.5-9-5.25L3 7.5m18 0-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9"/></svg></span>
-      <h3>Fast Restarts &amp; P2P Model Pull</h3>
-      <p>Read-only discovery of Ollama and LM Studio GGUFs, signed hash caching so restarts never re-hash 27 GB models, and resumable <code>/phase/blob/1.0.0</code> P2P pulls with whole-file SHA-256 verification.</p>
-    </a>
-    <a class="card" href="help/trusted-circle-sharding.html">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z"/></svg></span>
-      <h3>Pool GPUs (Discrete Slice Quorum)</h3>
-      <p>Split large models automatically into ~3 GiB slices across trusted machines over Noise-encrypted <code>/phase/capacity-offer/1.0.0</code> and <code>/phase/shard-rpc/1.0.0</code> with quorum-gated availability, helper memory caps, idle repacking, and live slice badges.</p>
-    </a>
-    <a class="card" href="help/cloud-relay-and-privacy.html">
-      <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9.004 9.004 0 0 0 8.716-6.747M12 21a9.004 9.004 0 0 1-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 0 1 7.843 4.582M12 3a8.997 8.997 0 0 0-7.843 4.582m15.686 0A11.953 11.953 0 0 1 12 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0 1 21 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0 1 12 16.5a17.92 17.92 0 0 1-8.716-2.247m0 0A9.015 9.015 0 0 1 3 12c0-1.605.42-3.113 1.157-4.418"/></svg></span>
-      <h3>Self-Healing Roaming &amp; Relays</h3>
-      <p>Laptops and helpers roam smoothly across Wi-Fi, VPN, and cellular with QUIC + TCP listeners, 15-second ping keepalives, self-healing relays, automatic direct-path upgrade, LAN discovery, and Apache-2.0 Phase protocols.</p>
-    </a>
+  <div class="act-actions">
+    <a class="button primary" href="releases.html">Get LUCID</a>
+    <a href="help/trusted-circle-sharding.html">How GPU pooling works →</a>
+    <a href="help/operator-policy.html">Battery, thermal &amp; sharing limits →</a>
   </div>
 </section>
 
-<section class="band">
-  <h2>Measured on real hardware</h2>
-  <p class="intro">Numbers below come from physical 5-node fleet tests (macOS Apple Silicon, Linux x86_64 including 2012 Ivy Bridge, and an unprivileged Cloud Relay) rather than synthetic mocks.</p>
+<section class="band" id="lumen">
+  <p class="act-kicker">LUMEN · Image Generation &amp; Editing <span class="pill warn">Preview · Active qualification</span></p>
+  <h2>Create and edit images privately—without per-render fees</h2>
+  <p class="intro">LUMEN brings the same private, decentralized, peer-to-peer scale to image creation and editing—available right inside LUCID's simple desktop interface today.</p>
+
+  <div class="act-split">
+    <div>
+      <p>Generate concepts locally on your own GPU or spread heavier diffusion passes across trusted machines in your circle. No watermarks, no cloud upload queues, and no switching between separate web apps just to iterate on a visual idea.</p>
+      <p><strong>Honest status:</strong> LUMEN is currently in <strong>active qualification / preview</strong> while we finalize cross-platform runtime testing and multi-peer diffusion scheduling.</p>
+      <div class="act-actions">
+        <a class="button" href="lumen.html">Explore LUMEN</a>
+        <a href="help/lumen.html">LUMEN guide &amp; current models →</a>
+      </div>
+    </div>
+    <div class="grid" style="margin-top:0">
+      <div class="card">
+        <h3>SD 1.5</h3>
+        <p>Fast, lightweight drafts that run comfortably on everyday laptops and modest GPUs.</p>
+      </div>
+      <div class="card">
+        <h3>FLUX.3 Klein</h3>
+        <p>High-detail generation plus reference-image editing directly from your chat thread.</p>
+      </div>
+      <div class="card">
+        <h3>Qwen-Image 2.1 Turbo</h3>
+        <p>Crisp composition, strong prompt adherence, and distributed GPU diffusion across your circle.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="plasm">
+  <p class="act-kicker">PLASM · Globally Distributed Compute <span class="pill">Open-source compute node</span></p>
+  <h2>Serious compute for everyone with one everyday computer</h2>
+
+  <div class="act-split">
+    <div class="story-card">
+      <p class="story-lead">For some people, getting more compute means swiveling their chair 45 degrees to another powerhouse workstation.</p>
+      <p>For most researchers, students, and independent builders around the world, there is one consumer-grade computer on the desk. PLASM exists to close that gap—turning spare cycles across everyday machines worldwide into shared, verifiable compute.</p>
+    </div>
+    <div>
+      <p>Dispatch simulations, parameter sweeps, and heavy compute workloads as strictly sandboxed WebAssembly jobs across cooperating peers. Every completed run returns a cryptographic receipt tying the exact output bytes to the worker that produced them, using the same open Phase substrate that powers LUCID and LUMEN.</p>
+      <div class="act-actions">
+        <a class="button" href="plasm.html">Explore PLASM</a>
+        <a href="help/plasm.html">PLASM technical guide →</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="platforms">
+  <h2>Works on the computer you already have</h2>
+  <p class="intro">A MacBook on a studio desk, a Windows PC at home, and an older Linux laptop in another room can all work together in the same circle—no matching hardware required.</p>
+  <div class="matrix-wrap">
+    <table class="platform-table">
+      <thead>
+        <tr>
+          <th scope="col">Computer</th>
+          <th scope="col">AI Chat &amp; Tools (LUCID)</th>
+          <th scope="col">Images (LUMEN · Preview)</th>
+          <th scope="col">Shared Compute (PLASM)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row">Mac (Apple Silicon)</th>
+          <td>Signed Mac app with fast built-in graphics acceleration, simple sharing controls, and verified automatic updates.</td>
+          <td>Create and edit images right inside LUCID Chat, locally or across trusted friends' machines.</td>
+          <td>Runs sandboxed compute tasks cleanly with tamper-evident receipts.</td>
+        </tr>
+        <tr>
+          <th scope="row">Windows</th>
+          <td>One-click signed installer (no admin password needed), NVIDIA/AMD/Intel graphics support, and automatic Edge or Chrome browser tools.</td>
+          <td>Integrated in LUCID Desktop across modern Windows graphics cards in active preview.</td>
+          <td>Runs the exact same portable compute jobs side-by-side with zero heavy setup.</td>
+        </tr>
+        <tr>
+          <th scope="row">Linux</th>
+          <td>Desktop app and lightweight command-line version—runs smoothly on modern workstations and even older 2012+ laptops.</td>
+          <td>Local or background graphics workers joining the same trusted circles as Mac and Windows computers.</td>
+          <td>Ideal for home labs, university machines, and quiet spare computers.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p style="margin-top:16px"><a href="help/install.html">Technical details: exact OS versions, graphics backends &amp; checksums →</a></p>
+</section>
+
+<section class="band" id="measured">
+  <h2>Tested on real, everyday hardware</h2>
+  <p class="intro">Every number below comes from real tests on everyday Macs, a Windows/Linux gaming PC, an older 2012 laptop, and a mobile hotspot—not lab simulations.</p>
   <div class="metrics">
     <div class="metric">
-      <span class="val">81 GB / 3 GPUs</span>
-      <span class="lbl">DeepSeek-V4-Flash across Metal + CUDA (8.2 tok/s warm, 94.5 MiB/s LAN)</span>
+      <span class="val">81 GB / 3 PCs</span>
+      <span class="lbl">One massive AI model shared live across two Macs and a Linux PC (8.2 words/sec)</span>
     </div>
     <div class="metric">
       <span class="val">126 / 126</span>
-      <span class="lbl">Remote peer-verified Ed25519 receipts (100%)</span>
+      <span class="lbl">Remote answers verified with tamper-evident digital receipts (100%)</span>
     </div>
     <div class="metric">
       <span class="val">37.5 tok/s</span>
-      <span class="lbl">3-GPU Metal 4 + NVIDIA CUDA 12.8 sliced (zero SSH)</span>
+      <span class="lbl">Smooth multi-computer replies across mixed Mac and NVIDIA graphics cards</span>
     </div>
     <div class="metric">
       <span class="val">71.3 tok/s</span>
-      <span class="lbl">Apple Silicon MLX over Cellular + VPN + Relay</span>
+      <span class="lbl">Fast remote replies even over a cellular hotspot and encrypted relay</span>
     </div>
   </div>
-  <figure style="margin:24px 0 0">
-    <img src="static/deepseek-3gpu-live.jpg" alt="81 GB DeepSeek-V4-Flash running in LUCID Desktop Chat and Activity Monitor across three heterogeneous GPUs (Metal + CUDA + Metal)" style="width:100%;height:auto;border-radius:12px;border:1px solid var(--border);display:block">
-    <figcaption style="margin-top:10px;font-size:0.9rem;color:var(--muted)">Live 81 GB <code>deepseek-v4-flash:0731</code> running across 3 heterogeneous GPUs (Local Metal 34L + Helper 1 CUDA 3L + Helper 2 Metal 6L = 27/27 slices, <code>8.2–8.6 tok/s</code> verified) in LUCID Desktop Chat and Activity Monitor over zero-SSH Noise-encrypted <code>/phase/shard-rpc/1.0.0</code>.</figcaption>
+  <figure class="figure-block">
+    <img src="static/deepseek-3gpu-live.jpg" alt="81 GB DeepSeek-V4-Flash running in LUCID Desktop Chat and Activity Monitor across three everyday computers (two Macs and a Linux PC)">
+    <figcaption>An 81 GB AI model running live inside LUCID Chat—automatically split across three everyday computers (two Macs and a Linux PC) with zero manual setup.</figcaption>
   </figure>
-  <p style="margin-top:16px"><a href="releases.html#v020-rc26">Read the full v0.2.0-rc26 release notes →</a></p>
+  <p style="margin-top:16px"><a href="releases.html">Download verified builds &amp; read the full test notes →</a></p>
 </section>
 
-<section class="band">
-  <h2>What leaves your machine</h2>
-  <p class="intro">LUCID talks only to the places listed below—there are no user accounts, no cloud dashboards, no analytics, and no crash telemetry.</p>
-  <ul class="list">
-    <li><strong>Bootstrap DNS (optional):</strong> On startup, <code>lucidd</code> queries TXT records on <code>bootstrap.phasebased.net</code> via your system resolver for PeerID-pinned relay addresses. Pass <code>--no-default-bootstrap</code> (or <code>--tor-socks5</code>) to disable it completely.</li>
-    <li><strong>Encrypted libp2p peers &amp; relays:</strong> Traffic uses Noise XX (over TCP or Circuit Relay v2), TLS 1.3 (over QUIC), or fail-closed <code>--tor-socks5</code> (including v3 <code>.onion</code> relays). Pass <code>--outbound-only</code> to disable direct listeners, mDNS, and hole punching.</li>
-    <li><strong>Prompts—only when routed remotely:</strong> Requests marked <code>X-Lucid-Local-Only</code> (or the Desktop <strong>Local Only</strong> toggle) never leave your machine and refuse remote or RPC-offloaded execution. When routed to an invited peer, that serving peer sees the plaintext prompt in order to run inference.</li>
-    <li><strong>Opt-in Chat Tools (explicit approval):</strong> Built-in <strong>Web Search</strong> and <strong>Web Fetch</strong> are off by default, always require your approval card before running, block loopback/LAN SSRF targets, and route fail-closed over <code>socks5h://</code> (targeting DuckDuckGo's <code>.onion</code> service) whenever Tor mode is active.</li>
-    <li><strong>Model downloads &amp; release checks:</strong> Model weights download only when you explicitly run <code>/api/pull</code> or click <strong>Download Locally</strong> (or approve downloading the SHA-256-pinned <code>llama.cpp b12651</code> runtime). LUCID Desktop checks GitHub Releases for newer versions on launch and installs only after you click <strong>Install</strong> and SHA-256 + OS signature verification passes.</li>
-  </ul>
-  <p><a href="security.html">Read the full Security &amp; Trust Model →</a></p>
-</section>
+<section class="band" id="trust">
+  <h2>Honest trust &amp; privacy</h2>
+  <p class="intro">No accounts, no cloud dashboards, no tracking, and no hidden background sharing. Using LUCID never forces you to share your computer.</p>
 
-<section class="band">
-  <h2>What is verified—and what is not</h2>
-  <div class="two">
+  <div class="two" style="margin-top:24px">
     <div>
-      <h3>Proven by the code today</h3>
+      <h3>What you can count on today</h3>
       <ul class="list">
-        <li><strong>Attributable output integrity:</strong> Every remote reply carries an Ed25519 <code>SignedReceipt</code> binding the manifest hash, delivering <code>PeerId</code>, and streaming SHA-256 chunk commitment.</li>
-        <li><strong>Honest trust labels:</strong> Streaming responses start at <code>remote-pending</code> and upgrade to <code>remote-receipt-verified</code> or <code>remote-spot-checked</code> only after terminal verification passes.</li>
-        <li><strong>Strict localhost lockdown:</strong> Loopback-only bind, <code>Host</code> header <code>403</code> DNS-rebinding guard, constant-time Bearer control tokens, per-spawn 256-bit <code>LLAMA_API_KEY</code>, co-tenant KV-cache stripping, and air-gapped HTML/SVG chat previews.</li>
+        <li><strong>Private on your own machine:</strong> When you chat locally, your words and images never leave your computer. Chat history is off by default and stays only on your own disk if you turn it on.</li>
+        <li><strong>You approve every tool action:</strong> Built-in Web Search, Web Browser control, local folder access, and external tools stay off until you enable them—and ask your permission before acting.</li>
+        <li><strong>Tamper-evident digital receipts:</strong> Every remote reply carries a cryptographic receipt proving which invited computer sent it and that nobody changed it in transit.</li>
+        <li><strong>Automatic safety guardrails:</strong> Sharing stays off by default, automatically pauses on battery or high heat, and stops immediately the moment you toggle it off.</li>
       </ul>
     </div>
     <div>
-      <h3>Honest current limits</h3>
+      <h3>What we are honest about</h3>
       <ul class="list">
-        <li><strong>Receipts do not prove hidden weights:</strong> A signed receipt proves which peer produced the exact tokens delivered, not that the peer ran a specific unquantized model or precision.</li>
-        <li><strong>Serving peers see plaintext prompts:</strong> Encrypted transport and Tor hide prompts from relays and ISPs, not from the machine executing inference.</li>
-        <li><strong>Not yet built in:</strong> Tier-2 untrusted sharding (strictly fail-closed), per-chunk Merkle blob hashes (whole-file SHA-256 at commit), and public rendezvous serving (disabled pending quotas).</li>
+        <li><strong>Friends' computers see what they compute:</strong> Encryption protects your messages from internet providers and relays, but the computer answering a remote prompt or image request has to see it to run it. Keep deeply sensitive prompts local.</li>
+        <li><strong>Receipts prove who answered, not hidden settings:</strong> A digital receipt confirms which peer sent the exact output you received—it cannot mathematically inspect a remote computer's hardware.</li>
+        <li><strong>Still in active work:</strong> LUMEN image generation and local PLASM compute are merged in source for preview (not yet in default installers); Phase Boot and open public pools are active <a href="research.html">Research</a> tracks.</li>
       </ul>
     </div>
   </div>
-  <p><a href="help/cryptography-and-receipts.html">Inspect the exact cryptography &amp; verification formulas →</a></p>
+  <p style="margin-top:18px"><a href="security.html">Read the full Security &amp; Trust Model →</a> · <a href="help/cryptography-and-receipts.html">Technical details: cryptography &amp; receipts →</a></p>
 </section>
 
-<section class="band">
-  <h2>Leaving (no lock-in)</h2>
-  <p class="intro">You can stop using LUCID at any time without migrating your models, prompts, or clients.</p>
+<section class="band" id="leaving">
+  <h2>No lock-in—leave anytime</h2>
+  <p class="intro">Your conversations, models, and favorite apps always belong to you.</p>
   <ul class="list">
-    <li><strong>Standard Ollama &amp; OpenAI APIs:</strong> Every client pointed at <code>127.0.0.1:11435</code> (or <code>:11434</code>) can point back to Ollama, llama.cpp, or LM Studio with a one-line URL change.</li>
-    <li><strong>Read-only model discovery:</strong> LUCID never modifies or moves your existing Ollama or LM Studio folders; removing a folder from settings leaves your files untouched.</li>
-    <li><strong>Open licenses:</strong> All six Phase substrate crates and <code>plasmd</code> are <strong>Apache-2.0</strong>; <code>lucidd</code> and LUCID Desktop are <strong>AGPL-3.0-or-later</strong>. You can audit, fork, or self-host your own relay in one command.</li>
+    <li><strong>Works with your existing tools:</strong> Connect coding assistants and chat apps you already love—and switch away anytime with a single URL change.</li>
+    <li><strong>Your files stay untouched:</strong> LUCID reads existing local model folders without moving or modifying a single file.</li>
+    <li><strong>Open, auditable code:</strong> Everything is developed in the open on GitHub, with zero proprietary cloud accounts holding your work hostage.</li>
   </ul>
 </section>
 
-<section class="band">
-  <h2>Check it yourself</h2>
-  <p class="intro">Everything on this site is verified directly against the repository source.</p>
+<section class="band" id="under-the-hood">
+  <h2>Want the deep technical details?</h2>
+  <p class="intro">If you are an engineer, security auditor, or researcher, every wire specification, API endpoint, and research track is one click away:</p>
   <ul class="list">
-    <li><strong>Source code:</strong> <a href="https://github.com/msitarzewski/phase">github.com/msitarzewski/phase</a></li>
-    <li><strong>APIs &amp; CLI:</strong> <a href="help/http-api.html">HTTP API reference</a> · <a href="help/cli-and-env.html">CLI &amp; environment variables</a></li>
-    <li><strong>Wire specs:</strong> <a href="help/protocols.html">Phase libp2p protocols &amp; DHT keys</a> · <a href="help/cryptography-and-receipts.html">Cryptography &amp; receipts</a></li>
-    <li><strong>Release artifacts &amp; checksums:</strong> <a href="releases.html">Downloads &amp; release notes</a></li>
+    <li><strong>Philosophy &amp; Roadmap:</strong> <a href="why.html">Why Phase</a> · <a href="research.html">Research &amp; Phase Boot</a></li>
+    <li><strong>Guides &amp; APIs:</strong> <a href="help/index.html">Documentation hub</a> · <a href="help/http-api.html">HTTP API reference</a> · <a href="help/cli-and-env.html">CLI &amp; flags</a></li>
+    <li><strong>Architecture &amp; Protocols:</strong> <a href="help/protocols.html">Network protocols</a> · <a href="help/cryptography-and-receipts.html">Cryptography &amp; receipts</a> · <a href="help/architecture-and-crates.html">Crates &amp; architecture</a></li>
+    <li><strong>Source &amp; AI Crawlers:</strong> <a href="https://github.com/msitarzewski/phase">GitHub repository</a> · <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a></li>
   </ul>
 </section>
 
 <section class="band narrow">
-  <p class="handback">That is what Phase and LUCID do today, what is verified, and what is still ahead. Press <kbd>⌘K</kbd> or <kbd>/</kbd> anywhere on this site to search every guide, endpoint, CLI flag, and protocol.</p>
+  <p class="handback">Tip: press <kbd>⌘K</kbd> or <kbd>/</kbd> anywhere on this site to search setup guides, plain-language answers, or technical specs.</p>
 </section>
 
+<script src="static/globe.js" defer></script>
 </main>

@@ -1,0 +1,92 @@
+<!--
+title: Research & Phase Boot · Phase
+description: Explore Phase's active research and upcoming tracks—including Phase Boot (a portable, privacy-focused bootable environment), safe open global compute pools, verifiable correctness, and distributed LUMEN and PLASM milestones.
+-->
+<main class="page" id="content">
+
+<header class="hero">
+  <p class="hero-eyebrow">Active Research &amp; What's Next</p>
+  <h1>Research &amp; Roadmap</h1>
+  <p class="tagline">Safe. Open. Global compute—built carefully, one verified milestone at a time.</p>
+  <p class="lede">Everything on our Get LUCID page works today. This page is where we share the frontier work still in active research and qualification—explained clearly, with honest boundaries around what is proven versus what is still being built.</p>
+  <div class="cta">
+    <a class="button primary" href="#phase-boot">Phase Boot</a>
+    <a class="button" href="#global-pool">Open Global Pool</a>
+    <a class="button" href="help/index.html">Technical Docs</a>
+  </div>
+</header>
+
+<section class="band" id="phase-boot">
+  <p class="act-kicker">Portable Computing Environment <span class="pill warn">Renewal Track · Not Yet Released</span></p>
+  <h2>Phase Boot: a clean, private computer you can carry on a USB stick</h2>
+  <p class="intro">Imagine plugging a small USB drive into almost any spare laptop or desktop and booting straight into a clean, read-only environment powered by the same verified Phase engine—leaving nothing behind on the host disk when you unplug.</p>
+
+  <div class="act-split">
+    <div class="story-card">
+      <p class="story-lead">Not just a tool for spare GPU servers—a portable, privacy-focused computing environment for everyday people.</p>
+      <p>Phase Boot originally began as a minimal bootable prototype that discovers, verifies, and launches a clean Linux environment into memory. Our renewal track updates it to share the exact same verified engine as LUCID, LUMEN, and PLASM while preserving its clean read-only foundation.</p>
+    </div>
+    <div>
+      <h3>Planned experience modes</h3>
+      <ul class="list">
+        <li><strong>Private:</strong> Ephemeral in-memory sessions with a read-only OS and no accidental disk writes, running AI locally or over verified privacy routes.</li>
+        <li><strong>Connected:</strong> Use authorized shared compute from your circle or network without ever opening your machine to incoming work.</li>
+        <li><strong>Contributor:</strong> Explicitly opt in to share spare hardware for chosen workloads—always off by default, and revocable in one click.</li>
+      </ul>
+      <p style="margin-top:14px"><strong>Honest status:</strong> The original November 2025 boot prototype is preserved in the repository (<code>boot/</code>), and the refreshed environment is a parallel renewal track with <strong>no public release yet</strong>. Apple Silicon testing is VM-only, and we do not claim Tails-equivalent anonymity until independent security qualification passes.</p>
+    </div>
+  </div>
+  <p style="margin-top:18px"><a href="https://github.com/msitarzewski/phase/blob/main/memory-bank/releases/boot/README.md">Read the Phase Boot renewal roadmap on GitHub →</a></p>
+</section>
+
+<section class="band" id="global-pool">
+  <p class="act-kicker">Network Economics &amp; Fairness <span class="pill">Active Research</span></p>
+  <h2>Safe, open global compute—without accounts, billing, or tokens</h2>
+  <p class="intro">Today, LUCID lets you pool computers with friends, family, and teams you personally invite. The next big step is opening that door safely to the wider world—without letting spam or commercial freeloaders ruin it for everyone else.</p>
+  <div class="grid">
+    <div class="card">
+      <h3>No mandatory sharing</h3>
+      <p>A student on a ten-year-old laptop should be able to benefit from the network without being forced to burn their battery—while people with spare desktops can choose exactly when and how much to help.</p>
+    </div>
+    <div class="card">
+      <h3>Fairness without money or blockchains</h3>
+      <p>We are designing lightweight admission quotas, availability mirrors, and abuse protections so volunteer computers stay fast and responsive—with zero subscriptions, zero crypto tokens, and zero KYC.</p>
+    </div>
+    <div class="card">
+      <h3>Always revocable</h3>
+      <p>Every open-pool rule stays fail-closed until proven on real hardware. Turning off sharing always wins immediately over any incoming request.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="trust-and-privacy">
+  <p class="act-kicker">Cryptography &amp; Verification <span class="pill">Active Research</span></p>
+  <h2>Stronger privacy and verifiable honesty</h2>
+  <div class="two">
+    <div>
+      <h3>Independent result checking</h3>
+      <p>Today's digital receipts prove <em>who</em> sent you an answer and that nobody altered it on the way. Ongoing research explores lightweight spot-checking and independent validators so untrusted peers can eventually help with large tasks without blind trust.</p>
+    </div>
+    <div>
+      <h3>Better prompt privacy</h3>
+      <p>Encrypted connections hide your traffic from internet providers and relays, but the computer answering a remote prompt still sees the prompt text. We are researching blind-routing and privacy-preserving techniques to narrow what any single peer ever learns.</p>
+    </div>
+  </div>
+  <p style="margin-top:18px"><a href="security.html">See what is proven today vs. not protected yet →</a> · <a href="help/cryptography-and-receipts.html">Technical cryptography guide →</a></p>
+</section>
+
+<section class="band" id="workload-qualification">
+  <p class="act-kicker">LUMEN &amp; PLASM Milestones <span class="pill warn">In Qualification</span></p>
+  <h2>Bringing LUMEN &amp; distributed PLASM to everyone</h2>
+  <ul class="list">
+    <li><strong>LUMEN public installers:</strong> First-party image generation is already merged on <code>main</code> and verified across two physical Macs (including instant cancellation when a helper turns sharing off). Remaining work focuses on signed cross-platform runtime packages, distributed reference-image editing, and Tor safety checks. <a href="lumen.html">Explore LUMEN →</a></li>
+    <li><strong>PLASM shared circles:</strong> Local sandboxed compute with verified receipts is merged on <code>main</code>. Next up is safe, opt-in Trusted Circle dispatch so researchers and students can fan heavy tasks across cooperating computers worldwide. <a href="plasm.html">Explore PLASM →</a></li>
+  </ul>
+</section>
+
+<section class="band narrow">
+  <h2>For engineers, auditors &amp; AI agents</h2>
+  <p>Want the raw specifications, wire formats, and architecture decisions behind every track above? Browse our <a href="help/index.html">Technical Documentation</a>, read the machine-readable <a href="llms.txt">llms.txt</a> or <a href="llms-full.txt">llms-full.txt</a> bundle, or inspect the open design notes directly on <a href="https://github.com/msitarzewski/phase/tree/main/memory-bank">GitHub</a>.</p>
+</section>
+
+</main>

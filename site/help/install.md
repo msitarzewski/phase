@@ -1,17 +1,26 @@
 # Install LUCID
 
-Install LUCID in under a minute on **macOS Apple Silicon**, **Windows 11 / 10 (x86_64)**, or **Linux (`x86_64` & `aarch64`)**. Pick the **Desktop app** for a friendly chat UI, Activity Monitor, and one-click updates, or the standalone **`lucidd` CLI** for servers, cloud relays, and headless GPU boxes.
+Install LUCID in under a minute on **macOS Apple Silicon**, **Windows 11 / 10 (`x86_64`)**, or **Linux (`x86_64` & `aarch64`)**. Pick the **Desktop app** for a chat-first UI, visual MCP & Web Browser tools, compact Activity Monitor, and one-click updates, or the standalone **`lucidd` CLI** for servers, cloud relays, and headless GPU machines.
 
 Every GitHub Release ships a unified `SHA256SUMS.txt`, and every installer verifies checksums and platform code signatures before unpacking anything.
 
 > [!NOTE]
-> Download **`v0.2.0-rc13`** or newer for the signed Windows Desktop `.exe` installer, in-app Software Updates, Prompt Queue, floating Activity Monitor (`Metrics | Flow`), Context Window selector (`8K–256K`), Quantized KV Cache (`q8_0`), Native Tool Calling, and Discrete Slice Quorum. Earlier `v0.2.0-rc12` builds do not include these features.
+> Download the latest beta **`v0.2.0-rc42`** for pinned **`llama.cpp b12977`** (Metal, CUDA, Vulkan, CPU), cross-platform day-one installers (including signed Windows CUDA/Vulkan Desktop setup and 1-click managed portable Node.js `v24.23.0` LTS), the **MCP `2026-07-28`** dual-era engine and **Web Browser auto-launcher**, compact resizable **Activity Monitor** with Pin toggle, **Discrete Slice Quorum** with trusted-source slice hydration and `/phase/shard-rpc/2.0.0` wire-dedup, Multimodal Vision, and verified in-app Software Updates.
+
+## Cross-platform day-one matrix (`v0.2.0-rc42`)
+
+| Platform | Desktop Installer | Standalone CLI | Pinned `llama.cpp b12977` Backends | Verification |
+|---|---|---|---|---|
+| **macOS Apple Silicon** (macOS 14+) | `LUCID_0.2.0_aarch64.dmg` | `scripts/install-lucid.sh` | Metal + optional Apple Silicon MLX | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
+| **Windows (`x86_64`)** | Per-user signed `-setup.exe` (zero UAC) | `scripts/install-lucid.ps1` | CUDA 12 / Vulkan / CPU + managed portable Node.js `v24.23.0` LTS | SHA-256 + Authenticode + RFC 3161 + publisher pin |
+| **Linux (`x86_64`)** | `LUCID_0.2.0_amd64.deb` | `scripts/install-lucid.sh` (baseline `x86-64` tarball) | CUDA 12.8 / Vulkan / CPU | SHA-256 (`SHA256SUMS.txt`) |
+| **Linux (`aarch64`)** | `LUCID_0.2.0_arm64.deb` | `scripts/install-lucid.sh` (`aarch64` tarball) | CPU / Vulkan | SHA-256 (`SHA256SUMS.txt`) |
 
 ## macOS (Apple Silicon, macOS 14+)
 
 ### Desktop app (recommended)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download `LUCID_0.2.0_aarch64.dmg`.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download `LUCID_0.2.0_aarch64.dmg` from **`v0.2.0-rc42`**.
 2. Open the disk image and drag **LUCID** into **Applications**.
 3. Open **LUCID** from Applications. Release builds are signed with Apple Developer ID and Apple-notarized, so they open cleanly with Gatekeeper.
 
@@ -33,11 +42,12 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 ## Windows (x86_64)
 
-### Desktop app (recommended — zero UAC prompt)
+### Desktop app (recommended — zero UAC prompt, CUDA & Vulkan ready)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download the signed `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe`.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download the signed `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from **`v0.2.0-rc42`**.
 2. Run the setup wizard—it installs per user with **no administrator / UAC prompt**, downloads the Microsoft WebView2 bootstrapper only if needed, and registers `lucid://` links and `.lucidinvite` files automatically.
-3. Open **LUCID** from the Start menu. The bundled `lucidd.exe` runs silently in the background with no console window.
+3. Open **LUCID** from the Start menu. The bundled `lucidd.exe` runs silently in the background with no console window and supports pinned `llama.cpp b12977` **CUDA** (NVIDIA) and **Vulkan** (AMD / Intel / cross-vendor) GPU acceleration.
+4. Optional: inside **Tools & Skills Hub**, click **Install Node.js LTS** to fetch a private, SHA-256-verified portable **Node.js `v24.23.0` LTS** runtime so `npx`-based MCP tools (including the **Web Browser auto-launcher**, which auto-detects Microsoft Edge when Chrome is not installed) work immediately with no system Node.js install.
 
 ### PowerShell installer (Desktop or CLI — Windows 11 Home & PowerShell 5.1 compatible)
 
@@ -52,7 +62,7 @@ Useful `install-lucid.ps1` flags:
 
 - `-Desktop` (alias `-App`) — downloads, verifies, and launches the signed Desktop NSIS setup `.exe`. Omit `-Desktop` to install only the standalone `lucidd.exe` CLI into `%LOCALAPPDATA%\LUCID\bin` and add it to your user `PATH` (open a new terminal afterward).
 - `-Silent` — runs the Desktop NSIS setup unattended.
-- `-Tag <release-tag>` — installs a specific release tag instead of the latest published tag.
+- `-Tag <release-tag>` — installs a specific release tag (e.g. `v0.2.0-rc42`) instead of the latest published tag.
 - `-FromDir <folder>` — installs offline from a local folder containing the release asset and `SHA256SUMS.txt`.
 - `-ExpectedPublisher '<exact certificate subject>'` — pins a specific trusted certificate subject in place of the default Microsoft Azure Artifact Signing chain check.
 - `-AllowUnsigned` — only for intentionally unsigned local developer test builds (never needed for releases).
@@ -67,9 +77,11 @@ Download the `.deb` package for your architecture (`amd64` or `arm64`) from [Git
 sudo apt install ./LUCID_0.2.0_amd64.deb
 ```
 
+On `aarch64` / ARM64 systems, install `LUCID_0.2.0_arm64.deb`.
+
 ### Linux CLI installer (`x86_64` & `aarch64`)
 
-The `x86_64` release binary targets baseline `x86-64` (`-mno-bmi -mno-bmi2 -mno-avx2`) so it runs without `SIGILL` crashes even on 2012-era Intel and AMD CPUs:
+The `x86_64` release tarball targets baseline `x86-64` (`-mno-bmi -mno-bmi2 -mno-avx2`) so it runs without `SIGILL` crashes even on 2012-era Intel and AMD CPUs, alongside native `aarch64` tarballs for ARM64 hosts:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash
@@ -77,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 Useful installer flags in `scripts/install-lucid.sh`:
 
-- `--tag vX.Y.Z` — pin an exact GitHub release tag instead of `latest`
+- `--tag vX.Y.Z` — pin an exact GitHub release tag (e.g. `v0.2.0-rc42`) instead of `latest`
 - `--from-dir /path/to/dir` — install offline from a local directory containing the archive and `SHA256SUMS.txt`
 - `--prefix ~/.local` — choose the install root (default `~/.local`, binary in `~/.local/bin/lucidd`)
 - `--install-systemd` — install the user-level `lucidd-relay.service` unit
@@ -105,7 +117,7 @@ Install the latest verified release (or pin a specific tag with `--tag`):
 
 ```bash
 lucidd update --yes
-lucidd update --tag v0.2.0-rc13 --yes
+lucidd update --tag v0.2.0-rc42 --yes
 lucidd update --check --json
 ```
 
@@ -142,7 +154,7 @@ Get-AuthenticodeSignature -LiteralPath .\LUCID-0.2.0-x86_64-pc-windows-msvc-setu
 
 ## Build from source
 
-Requires Rust `1.88+` (workspace edition `2021`). To build and test the Rust workspace (all 8 crates, including `lucidd` and `plasmd`):
+Requires Rust `1.89+` (workspace edition `2021`). To build and test the Rust workspace (all 9 crates, including `lucidd`, `lumend`, and `plasmd`):
 
 ```bash
 git clone https://github.com/msitarzewski/phase.git
@@ -162,4 +174,4 @@ npx tauri build
 ```
 
 > [!TIP]
-> Ready to send your first prompt, open Activity Monitor, or connect a coding agent? Continue to [Your first chat and joining a circle](first-chat.md) or [Connect Open WebUI, Pi and OpenCode](apps-and-agents.md).
+> Ready to send your first prompt, launch Web Browser MCP, open Activity Monitor, or connect a coding agent? Continue to [Your first chat and joining a circle](first-chat.md) or [Connect Open WebUI, Pi, OpenCode, Hermes & MCP](apps-and-agents.md). For verifiable WebAssembly compute with `plasmd`, see [PLASM](plasm.md); for decentralized image generation in active qualification, see [LUMEN](lumen.md).
