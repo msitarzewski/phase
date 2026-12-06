@@ -74,11 +74,13 @@ axum = { workspace = true, features = ["tokio", "http1", "http2"] }
 bytes.workspace = true
 futures-util.workspace = true
 async-stream.workspace = true
+# Already in the runtime graph through wasmtime's default `wat` feature;
+# used directly only to assemble the built-in Trusted Circle lab fixtures.
+wat = "1.250.0"
 
 [dev-dependencies]
 tempfile.workspace = true
 assert_matches = "1.5"
-wat = "1.250.0"
 
 [package.metadata.deb]
 maintainer = "PhaseBased <hello@phasebased.com>"

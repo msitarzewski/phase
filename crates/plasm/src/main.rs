@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
@@ -19,6 +21,8 @@ use plasm::{
 };
 
 // Persistent Ed25519 node identity (phase-identity crate, M3 of phase-core).
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
 use phase_artifact_server::{ArtifactStore, BlobId};
 use phase_identity::{default_identity_path, NodeIdentity};
 use phase_manifest::ManifestBuilder;
@@ -138,8 +142,126 @@ enum Commands {
         #[command(subcommand)]
         command: ProviderCommands,
     },
+    /// Trusted Circle WASM sharing with explicitly enrolled peers
+    ///
+    /// Off by default. A node serves only after its operator grants exact peer
+    /// keys and module CIDs and turns sharing on; submitting work never enables
+    /// serving. Modules are never uploaded or fetched: a peer names a content ID
+    /// that the serving operator imported and approved locally.
+    Circle {
+        #[command(subcommand)]
+        command: CircleCommands,
+    },
     /// Show version information
     Version,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ShareState {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+enum CircleCommands {
+    /// Create the identity file if missing and print its public key and PeerId
+    Id {
+        /// Node identity file (32-byte secret, created owner-private)
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Write the built-in deterministic lab modules and print their CIDs
+    Fixtures {
+        /// Output directory for sum.wasm, echo.wasm and spin.wasm
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Add exact grants: circle peer keys and locally imported module CIDs
+    Grant {
+        /// Owner-private PLASM config file (created if missing)
+        #[arg(long)]
+        config: PathBuf,
+        /// This node's own identity, authorized as its local submitter
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        /// Local artifact store that approved modules are imported into
+        #[arg(short = 'a', long)]
+        artifacts: Option<PathBuf>,
+        /// Lowercase hex Ed25519 key of a Trusted Circle peer (repeatable)
+        #[arg(long = "submitter")]
+        submitters: Vec<String>,
+        /// Local WASM file to import and approve by exact CID (repeatable)
+        #[arg(long = "module")]
+        modules: Vec<PathBuf>,
+    },
+    /// Withdraw circle peer grants or module approvals
+    Revoke {
+        /// Owner-private PLASM config file
+        #[arg(long)]
+        config: PathBuf,
+        /// Circle peer key to withdraw (repeatable)
+        #[arg(long = "submitter")]
+        submitters: Vec<String>,
+        /// Module CID to withdraw (repeatable)
+        #[arg(long = "module-cid")]
+        module_cids: Vec<String>,
+    },
+    /// Turn Trusted Circle sharing on or off; a running `circle serve` applies it live
+    Share {
+        /// Owner-private PLASM config file
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(value_enum)]
+        state: ShareState,
+    },
+    /// Serve approved modules to enrolled peers until interrupted
+    ///
+    /// Prints one JSON line with this node's PeerId and listen addresses, then
+    /// re-reads the config every 250 ms. An unreadable or invalid config turns
+    /// sharing off and cancels in-flight jobs until it is fixed. Logs carry
+    /// counts only unless RUST_LOG opts into transport logs (PeerIds, addresses).
+    /// Refuses to start in Phase Boot Private mode or on TailsOS.
+    Serve {
+        /// Owner-private PLASM config file
+        #[arg(long)]
+        config: PathBuf,
+        /// Local artifact store holding the approved modules
+        #[arg(short = 'a', long)]
+        artifacts: PathBuf,
+        /// This node's identity file
+        #[arg(long)]
+        identity: PathBuf,
+        /// Listen multiaddr (repeatable)
+        #[arg(long = "listen", default_value = "/ip4/0.0.0.0/tcp/0")]
+        listen: Vec<String>,
+    },
+    /// Submit one job to a Trusted Circle peer and print its verified result
+    ///
+    /// Redirected stdin is the job input (EOF within 5 seconds). Prints JSON.
+    /// Exit status: 0 verified success, 2 refused, 3 failed by the worker
+    /// (for example revoked), 4 verified but not successful (cancelled or a
+    /// limit), 5 local parity mismatch, 1 any other error.
+    Submit {
+        /// Peer multiaddr ending in /p2p/<peer-id>
+        #[arg(long)]
+        peer: String,
+        /// This node's identity file; the peer must have granted its key
+        #[arg(long)]
+        identity: PathBuf,
+        /// Exact module CID approved on the peer
+        #[arg(long)]
+        module_cid: String,
+        #[arg(long, default_value_t = 30_000)]
+        max_duration_ms: u64,
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        max_memory_bytes: u64,
+        /// Cancel the job after this many milliseconds
+        #[arg(long)]
+        cancel_after_ms: Option<u64>,
+        /// Local copy of the module: run it locally and compare output commitments
+        #[arg(long)]
+        parity: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -388,18 +510,482 @@ async fn local_compute(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Trusted Circle CLI
+// ---------------------------------------------------------------------------
+
+const CIRCLE_CONFIG_POLL: Duration = Duration::from_millis(250);
+const CIRCLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, value)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn load_or_default_config(path: &Path) -> Result<Config> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Config::load(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The artifact store a circle node serves from must be a real directory
+/// (not a symlink) that only its owner can read or change.
+fn ensure_private_store_dir(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path).context("inspect artifact directory")?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "artifact store must be a directory, not a symlink"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "artifact store must be owner-private (chmod 700)"
+        );
+    }
+    Ok(())
+}
+
+/// Open (creating owner-private if missing) the operator's artifact store.
+fn open_private_store(path: &Path) -> Result<ArtifactStore> {
+    if !path.exists() {
+        std::fs::create_dir_all(path).context("create artifact directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    ensure_private_store_dir(path)?;
+    ArtifactStore::new(path.canonicalize()?)
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+fn circle_config_summary(config: &Config) -> serde_json::Value {
+    serde_json::json!({
+        "share_wasm": config.share_wasm && config.provide_wasm_enabled,
+        "circle_submitters": config.circle_submitters.len(),
+        "approved_module_cids": config.approved_module_cids,
+    })
+}
+
+fn circle_grant(
+    config_path: &Path,
+    identity: Option<&Path>,
+    artifacts: Option<&Path>,
+    submitters: Vec<String>,
+    modules: &[PathBuf],
+) -> Result<()> {
+    let mut config = load_or_default_config(config_path)?;
+    if let Some(identity) = identity {
+        let identity = local_compute_identity(Some(identity))?;
+        let key = hex::encode(identity.verifying_key().to_bytes());
+        push_unique(&mut config.authorized_submitters, key);
+    }
+    for key in submitters {
+        push_unique(&mut config.circle_submitters, key);
+    }
+    if !modules.is_empty() {
+        let artifacts = artifacts.context("--artifacts is required to approve modules")?;
+        let store = open_private_store(artifacts)?;
+        for module in modules {
+            let cid = import_local_module(module, &store)?;
+            push_unique(&mut config.approved_module_cids, cid.to_string());
+        }
+    }
+    config.save(config_path)?;
+    print_json(&circle_config_summary(&config))
+}
+
+fn circle_revoke(config_path: &Path, submitters: &[String], module_cids: &[String]) -> Result<()> {
+    let mut config = Config::load(config_path)?;
+    config.circle_submitters.retain(|key| {
+        !submitters
+            .iter()
+            .any(|revoked| revoked.eq_ignore_ascii_case(key))
+    });
+    config.approved_module_cids.retain(|cid| {
+        !module_cids
+            .iter()
+            .any(|revoked| revoked.eq_ignore_ascii_case(cid))
+    });
+    // Withdrawing the last grant turns the matching switch off rather than
+    // leaving a config that cannot be saved.
+    if config.approved_module_cids.is_empty() {
+        config.provide_wasm_enabled = false;
+    }
+    if config.circle_submitters.is_empty() || !config.provide_wasm_enabled {
+        config.share_wasm = false;
+    }
+    config.save(config_path)?;
+    print_json(&circle_config_summary(&config))
+}
+
+fn circle_share(config_path: &Path, state: ShareState) -> Result<()> {
+    let mut config = Config::load(config_path)?;
+    match state {
+        ShareState::On => {
+            config.provide_wasm_enabled = true;
+            config.share_wasm = true;
+            config
+                .validate()
+                .context("sharing needs a local identity, circle peers and approved modules (see `plasmd circle grant`)")?;
+        }
+        ShareState::Off => config.share_wasm = false,
+    }
+    config.save(config_path)?;
+    print_json(&circle_config_summary(&config))
+}
+
+async fn circle_serve(
+    config_path: &Path,
+    artifacts: &Path,
+    identity: &Path,
+    listen: &[String],
+) -> Result<()> {
+    use plasm::network::circle::{
+        privacy_mode_detected, CircleWasmGrants, CircleWasmServer, PRIVACY_MODE_REASON,
+    };
+
+    anyhow::ensure!(!privacy_mode_detected(), "{PRIVACY_MODE_REASON}");
+    let identity = local_compute_identity(Some(identity))?;
+    let config = Config::load(config_path)?;
+    let grants = CircleWasmGrants::new(config.circle_wasm_policy()?);
+    ensure_private_store_dir(artifacts)?;
+    let store = Arc::new(ArtifactStore::new(artifacts.canonicalize()?)?);
+    let worker = WasmtimeWorker::new(identity.clone())
+        .with_capacity_hint(config.max_concurrent_jobs)
+        .with_artifact_store(store);
+    let server = Arc::new(CircleWasmServer::new(worker, grants.clone()));
+
+    let discovery = Discovery::new(DiscoveryConfig {
+        listen_addr: listen.first().cloned().unwrap_or_default(),
+        identity: Some(identity.clone()),
+        ..DiscoveryConfig::default()
+    })?;
+    for address in listen {
+        discovery.listen(address).await?;
+    }
+    server.install(&discovery).await?;
+    let mut listening = Vec::new();
+    for _ in 0..100 {
+        listening = discovery.listen_addrs().await?;
+        if !listening.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    print_json(&serde_json::json!({
+        "peer_id": discovery.local_peer_id().to_string(),
+        "pubkey": discovery.public_key_hex(),
+        "listen": listening.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    }))?;
+    info!(
+        sharing = grants.snapshot().share_wasm,
+        "Trusted Circle WASM server ready"
+    );
+
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    let mut poll = tokio::time::interval(CIRCLE_CONFIG_POLL);
+    let mut config_valid = true;
+    let mut last_activity = server.activity();
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = poll.tick() => {
+                let changed = match grants.reload_from(config_path) {
+                    Ok(changed) => {
+                        config_valid = true;
+                        changed
+                    }
+                    Err(error) => {
+                        if config_valid {
+                            warn!("circle config unusable, sharing off until fixed: {error:#}");
+                        }
+                        config_valid = false;
+                        false
+                    }
+                };
+                if changed {
+                    let policy = grants.snapshot();
+                    info!(
+                        sharing = policy.share_wasm,
+                        circle_submitters = policy.submitters.len(),
+                        approved_modules = policy.approved_module_cids.len(),
+                        "Trusted Circle grants reloaded"
+                    );
+                }
+                let activity = server.activity();
+                if activity != last_activity {
+                    info!(activity = %serde_json::to_string(&activity)?, "Trusted Circle activity");
+                    last_activity = activity;
+                }
+            }
+        }
+    }
+    discovery.set_job_relay_stream_handler(None)?;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CircleParity {
+    local_output_commitment: String,
+    matches: bool,
+}
+
+#[derive(serde::Serialize)]
+struct CircleSubmitOutput {
+    status: &'static str,
+    outcome: &'static str,
+    job_id: String,
+    module_cid: String,
+    worker_pubkey: String,
+    output_commitment: String,
+    stdout: Option<String>,
+    stderr: Option<String>,
+    parity: Option<CircleParity>,
+    receipt: SignedReceipt<JobResult>,
+}
+
+/// Run the operator's local copy of the module on a throwaway local worker
+/// and return its verified output commitment.
+async fn circle_local_parity(
+    wasm_file: &Path,
+    module_cid: &BlobId,
+    input: Vec<u8>,
+) -> Result<[u8; 32]> {
+    let scratch = std::env::temp_dir().join(format!("plasmd-parity-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&scratch).context("create parity scratch store")?;
+    let result = local_compute(wasm_file, &scratch, input, NodeIdentity::generate()).await;
+    let _ = std::fs::remove_dir_all(&scratch);
+    let report = result?;
+    anyhow::ensure!(
+        report.module_cid == module_cid.as_str(),
+        "parity module does not match the requested module CID"
+    );
+    Ok(report.receipt.result.output_commitment)
+}
+
+async fn wait_for_connection(discovery: &Discovery, peer: &PeerId) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + CIRCLE_CONNECT_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        let snapshot = discovery.reachability_snapshot().await?;
+        if snapshot.connections.iter().any(|c| &c.peer_id == peer) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("could not connect to the circle peer")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn circle_submit(
+    peer: &str,
+    identity: &Path,
+    module_cid: &str,
+    max_duration_ms: u64,
+    max_memory_bytes: u64,
+    cancel_after_ms: Option<u64>,
+    parity: Option<&Path>,
+) -> Result<i32> {
+    use plasm::network::circle::{
+        privacy_mode_detected, submit_circle_wasm, CircleWasmError, CircleWasmRequest,
+    };
+
+    // This requester dials over clearnet; never from a Tor or private host.
+    anyhow::ensure!(
+        !privacy_mode_detected(),
+        "Trusted Circle requests are disabled in Tor / privacy mode"
+    );
+    let input = read_cli_stdin()?;
+    let identity = local_compute_identity(Some(identity))?;
+    let module_cid = BlobId::from_hex(module_cid)
+        .context("module CID must be a lowercase 64-character hex SHA-256")?;
+    let address: Multiaddr = peer.parse().context("invalid peer multiaddr")?;
+    let Some(Protocol::P2p(peer_id)) = address.iter().last() else {
+        anyhow::bail!("peer multiaddr must end in /p2p/<peer-id>");
+    };
+    let mut request = CircleWasmRequest::new(module_cid.clone(), input.clone());
+    request.max_duration = Duration::from_millis(max_duration_ms);
+    request.max_memory_bytes = max_memory_bytes;
+
+    // A requester installs no relay handler: consuming never serves.
+    let discovery = Discovery::new(DiscoveryConfig {
+        identity: Some(identity.clone()),
+        ..DiscoveryConfig::default()
+    })?;
+    discovery.dial_peer(peer).await?;
+    wait_for_connection(&discovery, &peer_id).await?;
+    let cancel = async move {
+        match cancel_after_ms {
+            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let report = match submit_circle_wasm(&discovery, peer_id, &identity, &request, cancel).await {
+        Ok(report) => report,
+        Err(CircleWasmError::Refused(reason)) => {
+            print_json(&serde_json::json!({ "status": "refused", "reason": reason }))?;
+            return Ok(2);
+        }
+        Err(CircleWasmError::Failed(reason)) => {
+            print_json(&serde_json::json!({ "status": "failed", "reason": reason }))?;
+            return Ok(3);
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let parity = match parity {
+        Some(wasm_file) if report.is_success() => {
+            let local = circle_local_parity(wasm_file, &module_cid, input).await?;
+            Some(CircleParity {
+                local_output_commitment: hex::encode(local),
+                matches: local == report.output_commitment(),
+            })
+        }
+        _ => None,
+    };
+    let code = match (&parity, report.is_success()) {
+        (Some(parity), _) if !parity.matches => 5,
+        (_, true) => 0,
+        (_, false) => 4,
+    };
+    let text = |bytes: &Option<Vec<u8>>| {
+        bytes
+            .as_deref()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    };
+    print_json(&CircleSubmitOutput {
+        status: "verified",
+        outcome: report.outcome_label(),
+        job_id: hex::encode(report.job_id),
+        module_cid: report.module_cid.to_string(),
+        worker_pubkey: report.receipt.worker_pubkey.clone(),
+        output_commitment: hex::encode(report.output_commitment()),
+        stdout: text(&report.stdout),
+        stderr: text(&report.stderr),
+        parity,
+        receipt: report.receipt.clone(),
+    })?;
+    Ok(code)
+}
+
+fn circle_fixtures(out: &Path) -> Result<()> {
+    use plasm::network::circle::fixtures;
+
+    std::fs::create_dir_all(out).context("create fixture directory")?;
+    let mut written = serde_json::Map::new();
+    for (name, source) in fixtures::ALL {
+        let module = fixtures::assemble(source)?;
+        let path = out.join(format!("{name}.wasm"));
+        std::fs::write(&path, &module)?;
+        written.insert(
+            name.to_string(),
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "cid": BlobId::from_content(&module).to_string(),
+            }),
+        );
+    }
+    print_json(&written)
+}
+
+fn circle_id(path: &Path) -> Result<()> {
+    let identity = NodeIdentity::load_or_create(path)?;
+    let peer_id =
+        plasm::network::circle::peer_id_of(&identity).context("identity has no PeerId")?;
+    print_json(&serde_json::json!({
+        "pubkey": hex::encode(identity.verifying_key().to_bytes()),
+        "peer_id": peer_id.to_string(),
+    }))
+}
+
+async fn run_circle(command: CircleCommands) -> Result<()> {
+    match command {
+        CircleCommands::Id { identity } => circle_id(&identity),
+        CircleCommands::Fixtures { out } => circle_fixtures(&out),
+        CircleCommands::Grant {
+            config,
+            identity,
+            artifacts,
+            submitters,
+            modules,
+        } => circle_grant(
+            &config,
+            identity.as_deref(),
+            artifacts.as_deref(),
+            submitters,
+            &modules,
+        ),
+        CircleCommands::Revoke {
+            config,
+            submitters,
+            module_cids,
+        } => circle_revoke(&config, &submitters, &module_cids),
+        CircleCommands::Share { config, state } => circle_share(&config, state),
+        CircleCommands::Serve {
+            config,
+            artifacts,
+            identity,
+            listen,
+        } => circle_serve(&config, &artifacts, &identity, &listen).await,
+        CircleCommands::Submit {
+            peer,
+            identity,
+            module_cid,
+            max_duration_ms,
+            max_memory_bytes,
+            cancel_after_ms,
+            parity,
+        } => {
+            let code = circle_submit(
+                &peer,
+                &identity,
+                &module_cid,
+                max_duration_ms,
+                max_memory_bytes,
+                cancel_after_ms,
+                parity.as_deref(),
+            )
+            .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let quiet = matches!(&cli.command, Commands::Run { quiet: true, .. });
+    let circle = matches!(&cli.command, Commands::Circle { .. });
     let filter = if quiet {
         tracing_subscriber::EnvFilter::new("off")
+    } else if circle && std::env::var_os("RUST_LOG").is_none() {
+        // Trusted Circle logs are metadata only by default: transport-level
+        // logs name PeerIds and addresses, so they need an explicit RUST_LOG.
+        tracing_subscriber::EnvFilter::new("plasmd=info,plasm=info")
     } else {
         tracing_subscriber::EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into())
     };
     // Keep stdout reserved for the guest's exact output or the CLI's JSON.
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(!circle || std::io::stderr().is_terminal())
         .with_writer(std::io::stderr)
         .init();
 
@@ -857,6 +1443,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Circle { command } => run_circle(command).await,
         Commands::Version => {
             println!("plasmd version {}", env!("CARGO_PKG_VERSION"));
             println!("Phase Open MVP - Local WASM Execution");
@@ -919,6 +1506,133 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("read timed out"));
+    }
+
+    #[test]
+    fn circle_commands_are_explicit_and_never_imply_sharing() {
+        // Submitting needs a peer and an exact CID; it has no serving flags.
+        assert!(Cli::try_parse_from([
+            "plasmd",
+            "circle",
+            "submit",
+            "--identity",
+            "node.key",
+            "--module-cid",
+            "00"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "plasmd",
+            "circle",
+            "submit",
+            "--peer",
+            "/ip4/127.0.0.1/tcp/1",
+            "--identity",
+            "node.key",
+            "--module-cid",
+            "00",
+            "--share"
+        ])
+        .is_err());
+        // Serving has no switch of its own: only the operator's config shares.
+        assert!(Cli::try_parse_from([
+            "plasmd",
+            "circle",
+            "serve",
+            "--config",
+            "plasm.json",
+            "-a",
+            "store",
+            "--identity",
+            "node.key",
+            "--share"
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["plasmd", "circle", "share", "--config", "c", "maybe"]).is_err()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["plasmd", "circle", "share", "--config", "c", "off"])
+                .unwrap()
+                .command,
+            Commands::Circle {
+                command: CircleCommands::Share {
+                    state: ShareState::Off,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn circle_artifact_store_must_be_owner_private_and_not_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        open_private_store(&store).unwrap();
+        ensure_private_store_dir(&store).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_store_dir(&store)
+            .unwrap_err()
+            .to_string()
+            .contains("owner-private"));
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+        assert!(ensure_private_store_dir(&link).is_err());
+        assert!(open_private_store(&link).is_err());
+    }
+
+    #[test]
+    fn circle_grant_share_revoke_keep_consent_explicit_and_fail_closed() {
+        use plasm::network::circle::fixtures;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("plasm.json");
+        let artifacts = dir.path().join("artifacts");
+        let key_path = dir.path().join("node.key");
+        NodeIdentity::generate().save(&key_path).unwrap();
+        let module_path = dir.path().join("sum.wasm");
+        let module = fixtures::assemble(fixtures::SUM_WAT).unwrap();
+        std::fs::write(&module_path, &module).unwrap();
+        let peer = hex::encode(NodeIdentity::generate().verifying_key().to_bytes());
+
+        // Granting never turns sharing on.
+        circle_grant(
+            &config,
+            Some(&key_path),
+            Some(&artifacts),
+            vec![peer.clone()],
+            std::slice::from_ref(&module_path),
+        )
+        .unwrap();
+        let policy = Config::load(&config).unwrap().circle_wasm_policy().unwrap();
+        assert!(!policy.share_wasm);
+        assert_eq!(policy.submitters, std::slice::from_ref(&peer));
+        assert_eq!(policy.approved_module_cids, [BlobId::from_content(&module)]);
+        assert!(ArtifactStore::new(artifacts.clone())
+            .unwrap()
+            .get_blob_path(&BlobId::from_content(&module))
+            .is_some());
+
+        circle_share(&config, ShareState::On).unwrap();
+        assert!(
+            Config::load(&config)
+                .unwrap()
+                .circle_wasm_policy()
+                .unwrap()
+                .share_wasm
+        );
+        circle_share(&config, ShareState::Off).unwrap();
+        assert!(!Config::load(&config).unwrap().share_wasm);
+        circle_share(&config, ShareState::On).unwrap();
+
+        // Withdrawing the last circle peer also withdraws consent.
+        circle_revoke(&config, &[peer], &[]).unwrap();
+        let config_now = Config::load(&config).unwrap();
+        assert!(!config_now.share_wasm && config_now.circle_submitters.is_empty());
+        assert!(circle_share(&config, ShareState::On).is_err());
     }
 
     #[test]

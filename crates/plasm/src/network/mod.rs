@@ -6,6 +6,7 @@
 //! for now; M7 will move it into `crates/plasm/` where it joins the
 //! `WasmtimeWorker` impl of `phase-protocol::Worker`.
 
+pub mod circle;
 pub mod execution;
 
 // Re-export the wire-level / discovery types from phase-net under the same

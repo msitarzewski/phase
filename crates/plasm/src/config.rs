@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::network::circle::CircleWasmPolicy;
 use crate::worker::WorkerSecurityConfig;
 
 /// Hard ceilings for operator-configured WASM admission. These are independent
@@ -49,6 +50,33 @@ fn validate_config_metadata(metadata: &Metadata) -> Result<()> {
         ensure!(
             metadata.nlink() == 1,
             "configuration must not have multiple hard links"
+        );
+    }
+    Ok(())
+}
+
+/// Bounded, canonical, strictly valid and non-weak Ed25519 key allowlist.
+/// There is no wildcard form; `label` names the field in error messages.
+pub(crate) fn validate_submitter_keys(label: &str, keys: &[String]) -> Result<()> {
+    ensure!(
+        keys.len() <= MAX_WASM_AUTHORIZED_SUBMITTERS,
+        "{label} exceeds maximum of {MAX_WASM_AUTHORIZED_SUBMITTERS} entries"
+    );
+    let mut seen = HashSet::new();
+    for (index, value) in keys.iter().enumerate() {
+        // BlobId uses the same canonical 32-byte lowercase hex encoding.
+        ensure!(
+            BlobId::from_hex(value).is_some(),
+            "{label}[{index}] must be a lowercase 64-character hex Ed25519 key"
+        );
+        let mut bytes = [0u8; 32];
+        hex::decode_to_slice(value, &mut bytes)?;
+        let key = VerifyingKey::from_bytes(&bytes)
+            .with_context(|| format!("invalid Ed25519 key at {label}[{index}]"))?;
+        ensure!(!key.is_weak(), "weak Ed25519 key at {label}[{index}]");
+        ensure!(
+            seen.insert(value),
+            "duplicate {label} entry at index {index}"
         );
     }
     Ok(())
@@ -170,6 +198,22 @@ pub struct Config {
     #[serde(default)]
     pub approved_module_cids: Vec<String>,
 
+    /// Explicit operator consent to serve approved WASM modules to enrolled
+    /// Trusted Circle peers over the authenticated Phase live relay. Default
+    /// `false`. Requires `provide_wasm_enabled`, nonempty
+    /// `circle_submitters` and nonempty `approved_module_cids`. Consuming
+    /// capacity never sets this; nothing but the operator's own config does.
+    #[serde(default)]
+    pub share_wasm: bool,
+
+    /// Exact lowercase-hex Ed25519 public keys of Trusted Circle peers that
+    /// may submit WASM jobs to this node while `share_wasm` is `true`. The
+    /// grant is workload-scoped: it authorizes WASM submission only and is
+    /// independent of local `authorized_submitters` and of any inference
+    /// allowlist.
+    #[serde(default)]
+    pub circle_submitters: Vec<String>,
+
     /// Maximum concurrent jobs
     #[serde(default = "default_max_concurrent_jobs")]
     pub max_concurrent_jobs: usize,
@@ -205,6 +249,8 @@ impl Default for Config {
             provide_wasm_enabled: false,
             authorized_submitters: vec![],
             approved_module_cids: vec![],
+            share_wasm: false,
+            circle_submitters: vec![],
             max_concurrent_jobs: default_max_concurrent_jobs(),
             limits: ExecutionLimits::default(),
         }
@@ -241,31 +287,8 @@ impl Config {
             self.limits.max_cpu_cores == MAX_WASM_JOB_CPU_CORES,
             "limits.max_cpu_cores must be {MAX_WASM_JOB_CPU_CORES}"
         );
-        ensure!(
-            self.authorized_submitters.len() <= MAX_WASM_AUTHORIZED_SUBMITTERS,
-            "authorized_submitters exceeds maximum of {MAX_WASM_AUTHORIZED_SUBMITTERS} entries"
-        );
-        let mut submitters = HashSet::new();
-        for (index, value) in self.authorized_submitters.iter().enumerate() {
-            // BlobId uses the same canonical 32-byte lowercase hex encoding.
-            ensure!(
-                BlobId::from_hex(value).is_some(),
-                "authorized_submitters[{index}] must be a lowercase 64-character hex Ed25519 key"
-            );
-            let mut bytes = [0u8; 32];
-            hex::decode_to_slice(value, &mut bytes)?;
-            let key = VerifyingKey::from_bytes(&bytes).with_context(|| {
-                format!("invalid Ed25519 key at authorized_submitters[{index}]")
-            })?;
-            ensure!(
-                !key.is_weak(),
-                "weak Ed25519 key at authorized_submitters[{index}]"
-            );
-            ensure!(
-                submitters.insert(value),
-                "duplicate authorized_submitters entry at index {index}"
-            );
-        }
+        validate_submitter_keys("authorized_submitters", &self.authorized_submitters)?;
+        validate_submitter_keys("circle_submitters", &self.circle_submitters)?;
         ensure!(
             self.approved_module_cids.len() <= MAX_WASM_APPROVED_MODULE_CIDS,
             "approved_module_cids exceeds maximum of {MAX_WASM_APPROVED_MODULE_CIDS} entries"
@@ -291,7 +314,37 @@ impl Config {
                 "provide_wasm_enabled requires nonempty approved_module_cids"
             );
         }
+        if self.share_wasm {
+            ensure!(
+                self.provide_wasm_enabled,
+                "share_wasm requires provide_wasm_enabled"
+            );
+            ensure!(
+                !self.circle_submitters.is_empty(),
+                "share_wasm requires nonempty circle_submitters"
+            );
+        }
         Ok(())
+    }
+
+    /// Validated Trusted Circle WASM serving policy. Always returns a policy
+    /// so a reloaded config can move live grants to the disabled state; the
+    /// policy shares only when `share_wasm` and `provide_wasm_enabled` are
+    /// both set. This registers no handler and opens no listener.
+    pub fn circle_wasm_policy(&self) -> Result<CircleWasmPolicy> {
+        self.validate()?;
+        let approved_module_cids = self
+            .approved_module_cids
+            .iter()
+            .map(|cid| BlobId::from_hex(cid).context("invalid approved module CID"))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(CircleWasmPolicy {
+            share_wasm: self.share_wasm && self.provide_wasm_enabled,
+            submitters: self.circle_submitters.clone(),
+            approved_module_cids,
+            max_memory_bytes: self.limits.max_memory_bytes,
+            max_duration: Duration::from_secs(self.limits.max_timeout_seconds),
+        })
     }
 
     /// Build only the explicit, validated worker policy. This does not create
@@ -422,7 +475,9 @@ impl Config {
         config.validate()?;
         #[cfg(unix)]
         if config.provide_wasm_enabled
+            || config.share_wasm
             || !config.authorized_submitters.is_empty()
+            || !config.circle_submitters.is_empty()
             || !config.approved_module_cids.is_empty()
         {
             use std::os::unix::fs::MetadataExt;
@@ -856,6 +911,100 @@ mod tests {
         config.limits.max_memory_bytes = 1;
         config.limits.max_timeout_seconds = 1;
         config.validate().unwrap();
+    }
+
+    fn sharing_config() -> Config {
+        Config {
+            share_wasm: true,
+            circle_submitters: vec![public_key(9)],
+            ..enabled_config()
+        }
+    }
+
+    #[test]
+    fn trusted_circle_sharing_is_off_by_default_and_for_legacy_configs() {
+        let config = Config::default();
+        assert!(!config.share_wasm);
+        assert!(config.circle_submitters.is_empty());
+        let policy = config.circle_wasm_policy().unwrap();
+        assert!(!policy.share_wasm);
+        assert!(policy.submitters.is_empty());
+
+        // Local provision with grants does not imply remote sharing.
+        let local_only = enabled_config().circle_wasm_policy().unwrap();
+        assert!(!local_only.share_wasm);
+
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), r#"{"provide_wasm_enabled":false}"#).unwrap();
+        let legacy = Config::load(file.path()).unwrap();
+        assert!(!legacy.share_wasm);
+        assert!(!legacy.circle_wasm_policy().unwrap().share_wasm);
+    }
+
+    #[test]
+    fn sharing_policy_carries_only_explicit_grants_and_ceilings() {
+        let file = NamedTempFile::new().unwrap();
+        let config = sharing_config();
+        config.save(file.path()).unwrap();
+        let loaded = Config::load(file.path()).unwrap();
+        let policy = loaded.circle_wasm_policy().unwrap();
+        assert!(policy.share_wasm);
+        assert_eq!(policy.submitters, [public_key(9)]);
+        assert_eq!(
+            policy.approved_module_cids,
+            [BlobId::from_content(b"test module")]
+        );
+        assert_eq!(policy.max_memory_bytes, 64 * 1024 * 1024);
+        assert_eq!(policy.max_duration, Duration::from_secs(60));
+        // Local submitters never become circle submitters.
+        assert!(!policy.submitters.contains(&public_key(7)));
+    }
+
+    #[test]
+    fn sharing_requires_provision_and_explicit_circle_submitters() {
+        let mut config = sharing_config();
+        config.provide_wasm_enabled = false;
+        config.authorized_submitters.clear();
+        config.approved_module_cids.clear();
+        assert_invalid(&config, "share_wasm requires provide_wasm_enabled");
+        let mut config = sharing_config();
+        config.circle_submitters.clear();
+        assert_invalid(&config, "share_wasm requires nonempty circle_submitters");
+    }
+
+    #[test]
+    fn circle_submitters_reject_malformed_weak_and_duplicate_keys_even_when_disabled() {
+        let mut config = Config::default();
+        for invalid in ["*".into(), public_key(9).to_uppercase(), "ab".repeat(31)] {
+            config.circle_submitters = vec![invalid];
+            assert_invalid(&config, "circle_submitters[0] must be");
+        }
+        config.circle_submitters = vec!["00".repeat(32)];
+        assert_invalid(&config, "weak Ed25519 key at circle_submitters[0]");
+        config.circle_submitters = vec![public_key(9), public_key(9)];
+        assert_invalid(&config, "duplicate circle_submitters");
+        config.circle_submitters = (0..=MAX_WASM_AUTHORIZED_SUBMITTERS)
+            .map(|n| public_key(n as u8))
+            .collect();
+        assert_invalid(&config, "circle_submitters exceeds maximum");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn circle_grants_require_owner_private_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = Config {
+            circle_submitters: vec![public_key(9)],
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Config::load(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("owner-private"));
     }
 
     #[test]

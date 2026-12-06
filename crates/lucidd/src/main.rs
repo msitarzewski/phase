@@ -2139,6 +2139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Register the inbound peer-relay handler so other peers can ask us
     // to serve work. Only installed when we have a local worker —
     // consume-only nodes can't help anyone.
+    let mut inference_stream_handler: Option<phase_net::JobRelayStreamHandler> = None;
     if let (Some(worker), Some(queue)) = (local_worker.clone(), slot_queue.clone()) {
         let handlers = make_inbound_relay_handlers_with_queue_and_telemetry(
             worker,
@@ -2151,10 +2152,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = discovery.set_job_relay_handler(Some(handlers.batch)).await {
             tracing::warn!(error = %e, "set_job_relay_handler failed");
         }
+        inference_stream_handler = Some(handlers.stream.clone());
         if let Err(e) = discovery.set_job_relay_stream_handler(Some(handlers.stream)) {
             tracing::warn!(error = %e, "set_job_relay_stream_handler failed");
         }
     }
+    // Trusted Circle PLASM sharing replaces the handler below with a workload
+    // router, once the operator's WASM engine is built.
+    let circle_discovery = discovery.clone();
 
     // Install the opt-in Tier-1 Trusted-Circle shard stage handler only when
     // an operator explicitly configures a local loopback stage bridge port.
@@ -2566,6 +2571,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
+    // Remote WASM serving only with the operator's explicit `share_wasm`
+    // consent, never in Tor mode; other workloads keep their handler.
+    if let Some(engine) = wasm_engine.as_ref().filter(|_| !tor_socks5_active) {
+        if let Some(handler) = engine.trusted_circle_relay_handler(inference_stream_handler) {
+            circle_discovery.set_job_relay_stream_handler(Some(handler))?;
+            engine.spawn_trusted_circle_config_watcher();
+            tracing::info!(
+                circle_submitters = engine.status().trusted_circle.circle_submitters,
+                "Trusted Circle PLASM sharing enabled for explicitly enrolled peers"
+            );
+        }
+    }
 
     let app = state.router_with_monitor_and_wasm(
         addr.ip().to_canonical().is_loopback(),

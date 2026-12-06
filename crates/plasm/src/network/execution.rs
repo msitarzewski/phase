@@ -325,7 +325,7 @@ impl LiveJobAdmission {
 /// The libp2p `PeerId` that Noise authenticates for this Ed25519 key. Same
 /// derivation as phase-net's discovery and LUCID's `signer_matches_peer`.
 /// Any non-Ed25519 or hashed `PeerId` can never equal the result.
-fn ed25519_peer_id(key: &VerifyingKey) -> Option<PeerId> {
+pub(crate) fn ed25519_peer_id(key: &VerifyingKey) -> Option<PeerId> {
     let public = libp2p_identity::ed25519::PublicKey::try_from_bytes(key.as_bytes()).ok()?;
     Some(PeerId::from(libp2p_identity::PublicKey::from(public)))
 }

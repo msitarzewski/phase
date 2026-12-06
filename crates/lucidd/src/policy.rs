@@ -459,6 +459,20 @@ impl PolicyEngine {
         decision
     }
 
+    /// Whether network-initiated compute must pause now: manual pause, known
+    /// battery power, the thermal threshold or the time-of-day window. The
+    /// workload-neutral subset of [`Self::should_serve`] for engines with
+    /// their own bounded pools (Trusted Circle PLASM), which have no model
+    /// allowlist and do not share the inference concurrency ceiling.
+    pub fn remote_compute_paused(&self) -> bool {
+        let compiled = Arc::clone(&self.policy.read().unwrap_or_else(|e| e.into_inner()));
+        let (on_battery, temperature_c) = {
+            let s = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (s.on_battery, s.temperature_c)
+        };
+        decide_availability(&compiled.config, on_battery, temperature_c).is_some()
+    }
+
     /// Decision for a SELF-INITIATED request (the operator using their own
     /// node via :11434). Self-traffic bypasses the donation-protection gates
     /// (battery / thermal / time-window / concurrency / model-allowlist) —
@@ -639,45 +653,9 @@ fn decide_compiled(
 ) -> PolicyDecision {
     let config = &compiled.config;
 
-    // 1. Manual override wins.
-    if config.manual_pause {
-        return PolicyDecision::Pause {
-            reason: PauseReason::Manual,
-        };
-    }
-
-    // 2. On battery — only if we *know* we're on battery. `None` (desktop /
-    //    unknown) is treated as "fine to serve".
-    if config.auto_pause_on_battery && on_battery == Some(true) {
-        return PolicyDecision::Pause {
-            reason: PauseReason::OnBattery,
-        };
-    }
-
-    // 3. Thermal threshold. If the threshold is set and we have a reading
-    //    above it, pause. A missing sensor is "fine to serve" — operators
-    //    on hardware without sensors can pause manually.
-    if let (Some(threshold), Some(current)) =
-        (config.auto_pause_on_thermal_threshold_c, temperature_c)
-    {
-        if current > threshold {
-            return PolicyDecision::Pause {
-                reason: PauseReason::ThermalLimit {
-                    current_c: current,
-                    threshold_c: threshold,
-                },
-            };
-        }
-    }
-
-    // 4. Time-of-day window.
-    if let Some(window) = config.time_of_day_window {
-        let hour = Local::now().hour() as u8;
-        if !window.contains_hour(hour) {
-            return PolicyDecision::Pause {
-                reason: PauseReason::OutsideTimeWindow,
-            };
-        }
+    // 1-4. Manual, battery, thermal and time-of-day pauses.
+    if let Some(pause) = decide_availability(config, on_battery, temperature_c) {
+        return pause;
     }
 
     // 5. Concurrency ceiling.
@@ -697,6 +675,57 @@ fn decide_compiled(
     }
 
     PolicyDecision::Allow
+}
+
+/// The workload-neutral donation-protection pauses, in priority order:
+/// manual, battery, thermal, time-of-day window. `None` means available.
+fn decide_availability(
+    config: &PolicyConfig,
+    on_battery: Option<bool>,
+    temperature_c: Option<f32>,
+) -> Option<PolicyDecision> {
+    // 1. Manual override wins.
+    if config.manual_pause {
+        return Some(PolicyDecision::Pause {
+            reason: PauseReason::Manual,
+        });
+    }
+
+    // 2. On battery — only if we *know* we're on battery. `None` (desktop /
+    //    unknown) is treated as "fine to serve".
+    if config.auto_pause_on_battery && on_battery == Some(true) {
+        return Some(PolicyDecision::Pause {
+            reason: PauseReason::OnBattery,
+        });
+    }
+
+    // 3. Thermal threshold. If the threshold is set and we have a reading
+    //    above it, pause. A missing sensor is "fine to serve" — operators
+    //    on hardware without sensors can pause manually.
+    if let (Some(threshold), Some(current)) =
+        (config.auto_pause_on_thermal_threshold_c, temperature_c)
+    {
+        if current > threshold {
+            return Some(PolicyDecision::Pause {
+                reason: PauseReason::ThermalLimit {
+                    current_c: current,
+                    threshold_c: threshold,
+                },
+            });
+        }
+    }
+
+    // 4. Time-of-day window.
+    if let Some(window) = config.time_of_day_window {
+        let hour = Local::now().hour() as u8;
+        if !window.contains_hour(hour) {
+            return Some(PolicyDecision::Pause {
+                reason: PauseReason::OutsideTimeWindow,
+            });
+        }
+    }
+
+    None
 }
 
 /// Pure decision for self-initiated traffic. Mirrors `decide` step 1 only:
@@ -1255,6 +1284,37 @@ mod tests {
 
     fn st() -> PolicyState {
         PolicyState::default()
+    }
+
+    // --- remote compute availability ---------------------------------------
+
+    #[test]
+    fn remote_compute_pause_follows_donation_protections_only() {
+        let mut c = cfg();
+        // Inference-only gates never pause workload-neutral remote compute.
+        c.max_concurrent_remote_jobs = 0;
+        c.auto_pause_on_thermal_threshold_c = Some(80.0);
+        let engine = PolicyEngine::new_for_tests(c, st());
+        assert!(!engine.remote_compute_paused());
+
+        let mut s = st();
+        s.on_battery = Some(true);
+        engine.set_test_state(s.clone());
+        assert!(engine.remote_compute_paused(), "battery pauses remote work");
+        s.on_battery = Some(false);
+        s.temperature_c = Some(95.0);
+        engine.set_test_state(s.clone());
+        assert!(
+            engine.remote_compute_paused(),
+            "thermal limit pauses remote work"
+        );
+        s.temperature_c = Some(60.0);
+        engine.set_test_state(s);
+        assert!(!engine.remote_compute_paused());
+
+        let mut c = cfg();
+        c.manual_pause = true;
+        assert!(PolicyEngine::new_for_tests(c, st()).remote_compute_paused());
     }
 
     // --- decision branches -------------------------------------------------
