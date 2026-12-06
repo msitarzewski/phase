@@ -126,8 +126,8 @@ const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Defense-in-depth ceiling enforced by the worker even when a caller bypasses
 /// the HTTP and router bounds. It matches the local HTTP bound (16384); jobs
-/// from network peers are refused above the operator's `max_tokens_ceiling`
-/// (default 8192) before they reach the worker.
+/// from network peers are refused above `policy::MAX_REMOTE_MAX_TOKENS` (8192)
+/// or a lower operator `max_tokens_ceiling` before they reach the worker.
 const MAX_N_PREDICT: u32 = 16384;
 
 /// A missing client limit must never inherit llama.cpp's backend default,

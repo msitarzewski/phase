@@ -282,6 +282,15 @@ pub(super) fn job_from_request(
     Ok((request.model, job, include_usage))
 }
 
+/// Bounds that depend on where the job runs, applied before it is signed: a
+/// job relayed to a network peer never asks for more than
+/// [`MAX_REMOTE_MAX_TOKENS`], as on `/api/chat` and `/api/generate`.
+pub(super) fn bound_job_for_route(job: &mut InferenceJobSpec, via: &RouteVia) {
+    job.max_tokens = job
+        .max_tokens
+        .map(|tokens| max_tokens_for_route(via, tokens));
+}
+
 /// OpenAI wire shape for emitted tool calls: `arguments` stays a JSON string.
 fn openai_tool_calls_json(calls: &[ToolCall], with_index: bool) -> serde_json::Value {
     serde_json::Value::Array(
@@ -391,6 +400,7 @@ pub(super) async fn handle_chat_completions(
     );
 
     job.model_cid = cid.to_hex();
+    bound_job_for_route(&mut job, &decision.via);
     let manifest = match http_manifest(JobSpec::Inference(job)).sign_with(&state.client_identity) {
         Ok(manifest) => manifest,
         Err(error) => {
@@ -766,7 +776,7 @@ pub(super) async fn handle_models(
             "created": caps.advertised_at / 1_000,
             "owned_by": "lucid",
             "context_length": caps.context_length,
-            "max_output_tokens": MAX_PEER_MAX_TOKENS.min(caps.context_length),
+            "max_output_tokens": MAX_REMOTE_MAX_TOKENS.min(caps.context_length),
             "tools": crate::router::tools::backend_supports_tool_calling(&caps.backend),
             "vision": caps.supports_vision(),
         }]);
@@ -823,7 +833,7 @@ pub(super) async fn handle_models(
                 "created": created,
                 "owned_by": "lucid",
                 "context_length": context_length,
-                "max_output_tokens": MAX_PEER_MAX_TOKENS.min(context_length),
+                "max_output_tokens": MAX_REMOTE_MAX_TOKENS.min(context_length),
                 "tools": tools,
                 "vision": vision,
             })

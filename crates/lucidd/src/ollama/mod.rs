@@ -64,13 +64,13 @@ use crate::router::{
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// Largest generation a local HTTP request may ask for. It applies in full
 /// only when this node executes the job (local or Trusted Circle sharded);
-/// see [`MAX_PEER_MAX_TOKENS`].
+/// see [`MAX_REMOTE_MAX_TOKENS`].
 const MAX_HTTP_MAX_TOKENS: u32 = 16384;
-/// Bound for a manifest signed for a network peer. Peers refuse manifests
-/// above their operator `max_tokens_ceiling` (default 8192), so a longer local
-/// request is capped before signing instead of being sent only to be refused.
-/// Also the `max_output_tokens` advertised to OpenAI-compatible clients.
-const MAX_PEER_MAX_TOKENS: u32 = 8192;
+// Bound for a manifest signed for a network peer. Peers refuse manifests
+// above it, so a longer local request is capped before signing instead of
+// being sent only to be refused. Also the `max_output_tokens` advertised to
+// OpenAI-compatible clients.
+use crate::policy::MAX_REMOTE_MAX_TOKENS;
 /// Local HTTP input bound in bytes (UTF-8), sized for 128K–256K-token
 /// contexts on this node's own worker; tool requests share it. Peer relays
 /// keep their own 256 KiB bound (`router::MAX_PROMPT_CHARS`,
@@ -5105,10 +5105,10 @@ fn parse_ollama_options(
 }
 
 /// The generation bound signed into a manifest for `via`: requests relayed to
-/// a network peer never exceed [`MAX_PEER_MAX_TOKENS`].
+/// a network peer never exceed [`MAX_REMOTE_MAX_TOKENS`].
 fn max_tokens_for_route(via: &RouteVia, requested: u32) -> u32 {
     match via {
-        RouteVia::Peer { .. } => requested.min(MAX_PEER_MAX_TOKENS),
+        RouteVia::Peer { .. } => requested.min(MAX_REMOTE_MAX_TOKENS),
         RouteVia::Local | RouteVia::TrustedCircleSharded | RouteVia::Refused { .. } => requested,
     }
 }

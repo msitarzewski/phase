@@ -3040,7 +3040,8 @@ async fn prepare_inbound_relay<S>(
     let config = context.policy.config();
 
     if let JobSpec::Inference(spec) = &job.payload {
-        let ceiling = config.max_tokens_ceiling.max(1);
+        // Never above MAX_REMOTE_MAX_TOKENS, even if the operator set more.
+        let ceiling = config.remote_max_tokens_ceiling();
         if !matches!(spec.max_tokens, Some(1..=u32::MAX))
             || spec.max_tokens.is_some_and(|tokens| tokens > ceiling)
         {

@@ -18,8 +18,8 @@
   } from "./chatClient";
   import { generateImage, lumenApi, type LumenStatus, type LumenResult } from "./lumenClient";
   import {
-    AUTO_COMPACT_RATIO,
     DEFAULT_IMAGE_TOKENS,
+    DEFAULT_OUTPUT_TOKENS,
     KEEP_RECENT_TURNS,
     SUMMARY_MAX_OUTPUT_TOKENS,
     applyCalibration,
@@ -28,6 +28,7 @@
     calibrateFromRequest,
     cleanSummary,
     contextBudget,
+    contextOverflowMessage,
     estimateMessageTokens,
     estimateRequestTokens,
     estimateTokensFromChars,
@@ -36,6 +37,7 @@
     measureContextUsage,
     normalizeContextSize,
     planCompaction,
+    replyReserve,
     type ContextUsage,
     type TranscriptMessageKind,
   } from "./contextManager";
@@ -1534,6 +1536,12 @@
     }
     return measureContextUsage({ estimatedTokens: estimated, factor: contextFactor, contextSize });
   });
+  /** Input budget after reserving room for the reply; auto-compact plans against it. */
+  let contextInputBudget = $derived(contextBudget(contextSize, outputTokenLimit));
+  let contextReplyReserve = $derived(replyReserve(contextSize, outputTokenLimit));
+  let autoCompactPercent = $derived(
+    Math.round((contextInputBudget / normalizeContextSize(contextSize)) * 100),
+  );
   let compactionCount = $derived(messages.filter((m) => m.kind === "compaction").length);
   let canCompact = $derived(
     !busy && Boolean(selectedModel) && networkReadiness.ready && planCompaction(messages) !== null,
@@ -1997,9 +2005,9 @@
   }
 
   /**
-   * The request for a turn: the latest compaction summary folded into the
-   * system message, earlier images pruned, and the images still sent
-   * converted to a backend-native format.
+   * The request for a turn: the latest compaction summary as a history turn
+   * pair (never in the system message), earlier images pruned, and the images
+   * still sent converted to a backend-native format.
    */
   async function buildTurnWire(
     systemPrompt: string | null,
@@ -2155,6 +2163,8 @@
     contextNotice = null;
     followReply = true;
 
+    const sentDraft = draft;
+    const sentImages = pendingImages;
     const turn = messages.length;
     messages.push(
       {
@@ -2183,11 +2193,24 @@
     };
     let wireMessages: ChatRequestMessage[];
     let note: string | null = null;
+    let overflow: string | null = null;
     try {
       wireMessages = await buildTurnWire(systemPrompt, userTurn);
+      const budgetTokens = contextBudget(contextSize, outputTokenLimit);
+      // Nothing is sent that cannot fit even with every earlier turn left out;
+      // compacting earlier turns could not make room for it either.
+      const fit = fitWireToBudget(wireMessages, { budgetTokens, tools: activeTools, factor: contextFactor });
+      if (!fit.fits) {
+        overflow = contextOverflowMessage({
+          estimatedTokens: fit.estimatedTokens,
+          budgetTokens,
+          contextSize,
+          kind: "message",
+        });
+      }
       // Pre-flight: near the limit, compact earlier turns before sending.
       const projected = applyCalibration(estimateRequestTokens(wireMessages, activeTools), contextFactor);
-      if (autoCompact && projected > contextBudget(contextSize) && planCompaction(messages)) {
+      if (!overflow && autoCompact && projected > budgetTokens && planCompaction(messages)) {
         assistant.statusMessage = "Compacting earlier turns to fit the context window…";
         try {
           if (await summarizeEarlierTurns(request.signal)) {
@@ -2206,6 +2229,18 @@
       assistant.status = request.signal.aborted ? "stopped" : "interrupted";
       assistant.statusMessage = null;
       if (!request.signal.aborted) error = prepErr instanceof Error ? prepErr.message : String(prepErr);
+      activeRequest = undefined;
+      busy = false;
+      stopping = false;
+      return;
+    }
+    if (overflow) {
+      // Hand the message back to be shortened; nothing was sent or changed.
+      const index = messages.indexOf(userMessage);
+      if (index >= 0) messages.splice(index, 2);
+      draft = sentDraft;
+      pendingImages = sentImages;
+      error = overflow;
       activeRequest = undefined;
       busy = false;
       stopping = false;
@@ -2274,7 +2309,7 @@
 
   async function runAssistantTurn(turn: AssistantTurn) {
     const { assistant, wireMessages, activeTools, request } = turn;
-    const budgetTokens = contextBudget(contextSize);
+    const budgetTokens = contextBudget(contextSize, outputTokenLimit);
     let trimmedToolResults = 0;
     let droppedMessages = 0;
     assistant.contextNote = turn.note;
@@ -2287,7 +2322,22 @@
         // Pre-flight and tool-loop guard: every round's request must fit the
         // window, so long Web Browser and MCP sessions shrink old tool output
         // (then the oldest turns) instead of failing.
-        const fit = fitWireToBudget(wireMessages, { budgetTokens, tools: activeTools, factor: contextFactor });
+        const fit = fitWireToBudget(wireMessages, {
+          budgetTokens,
+          tools: activeTools,
+          factor: contextFactor,
+          keepTurns: turn.continuation ? 2 : 1,
+        });
+        if (!fit.fits) {
+          throw new Error(
+            contextOverflowMessage({
+              estimatedTokens: fit.estimatedTokens,
+              budgetTokens,
+              contextSize,
+              kind: round > 0 ? "tool-round" : turn.continuation ? "continue" : "message",
+            }),
+          );
+        }
         trimmedToolResults = Math.max(trimmedToolResults, fit.trimmedToolOutputs);
         droppedMessages = Math.max(droppedMessages, fit.droppedMessages);
         assistant.contextNote =
@@ -4294,7 +4344,7 @@
                   aria-valuetext={contextGaugeLabel}
                 >
                   <span class="context-meter-fill" style:width={`${Math.min(100, contextUsage.percent)}%`}></span>
-                  <span class="context-meter-mark" style:left={`${Math.round(AUTO_COMPACT_RATIO * 100)}%`}></span>
+                  <span class="context-meter-mark" style:left={`${autoCompactPercent}%`}></span>
                 </div>
                 <p class="context-meter-note">
                   {contextUsage.calibrated
@@ -4327,13 +4377,15 @@
                   <dt>Auto-compact</dt>
                   <dd>
                     {autoCompact
-                      ? `On, at ${Math.round(AUTO_COMPACT_RATIO * 100)}%`
+                      ? `On, at ${autoCompactPercent}%`
                       : "Off, the oldest turns are left out instead"}
                   </dd>
                 </div>
                 <div>
                   <dt>Reply length limit</dt>
-                  <dd>{formatTokenCount(outputTokenLimit ?? 4096)} tokens</dd>
+                  <dd>
+                    {formatTokenCount(outputTokenLimit ?? DEFAULT_OUTPUT_TOKENS)} tokens · {formatTokenCount(contextReplyReserve)} kept free
+                  </dd>
                 </div>
               </dl>
               {#if canCompact || compacting}

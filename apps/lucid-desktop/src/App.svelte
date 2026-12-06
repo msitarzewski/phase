@@ -3331,7 +3331,7 @@
           </option>
         </select>
         <div class="row-help" id="reply-length-help">
-          Longest reply Desktop Chat asks for. A reply that reaches it offers Continue. Replies served by network peers stay capped at 8K.
+          Longest reply Desktop Chat asks for. Room for it stays free in the context window, up to a quarter of the window. A reply that reaches the limit offers Continue. Replies served by network peers stay capped at 8K.
         </div>
         {#if outputTokensError}<div class="row-help" role="alert">{outputTokensError}</div>{/if}
       </div>
@@ -3349,7 +3349,7 @@
           <span>Auto-compact long chats</span>
         </label>
         <div class="row-help" id="chat-auto-compact-help">
-          Near 85% of the context window, the active model summarizes earlier turns; your full scrollback stays visible. When off, the oldest turns are left out of the request instead.
+          When the next request would crowd out room for the reply (at 75 to 85% of the context window), the active model summarizes earlier turns; your full scrollback stays visible. When off, the oldest turns are left out of the request instead.
         </div>
         {#if autoCompactError}<div class="row-help" role="alert">{autoCompactError}</div>{/if}
       </div>

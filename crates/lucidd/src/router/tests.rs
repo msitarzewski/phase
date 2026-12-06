@@ -1232,6 +1232,45 @@ async fn sec01_relay_accepts_allowlisted_signer() {
 }
 
 #[tokio::test]
+async fn relay_holds_remote_jobs_to_8192_tokens_even_if_the_operator_ceiling_is_higher() {
+    let spy = SpyWorker::new();
+    let worker: Arc<dyn DynWorker> = Arc::new(spy.clone());
+    let registry = registry_with_model("qwen3-mini").await;
+    let client = NodeIdentity::generate();
+    let over = inference_manifest(&client, &loaded_test_model_cid(), Some(16_384));
+    let config = PolicyConfig {
+        authorized_submitters: vec![over.signer_pubkey.clone()],
+        max_tokens_ceiling: 65_536,
+        ..PolicyConfig::default()
+    };
+    let policy = Arc::new(PolicyEngine::new_for_tests(config, PolicyState::default()));
+    let handler = make_inbound_relay_handler(worker, registry, policy);
+
+    let resp = handler(peer_id_of(&client), serde_json::to_vec(&over).unwrap()).await;
+    match resp {
+        JobRelayResponse::Err { reason } => assert!(
+            reason.contains(&format!("1..={}", crate::policy::MAX_REMOTE_MAX_TOKENS)),
+            "got {reason:?}"
+        ),
+        other => panic!("expected max_tokens refusal, got {other:?}"),
+    }
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "an oversized remote job must not dispatch"
+    );
+
+    let at_bound = inference_manifest(
+        &client,
+        &loaded_test_model_cid(),
+        Some(crate::policy::MAX_REMOTE_MAX_TOKENS),
+    );
+    let resp = handler(peer_id_of(&client), serde_json::to_vec(&at_bound).unwrap()).await;
+    assert!(matches!(resp, JobRelayResponse::Ok { .. }), "got {resp:?}");
+    assert_eq!(spy.call_count(), 1);
+}
+
+#[tokio::test]
 async fn sec01_relay_open_mode_accepts_any_verified_signer() {
     // allow_unauthenticated_jobs = true restores pre-SEC-01 open behavior
     // (local dev / demos). Any verified manifest dispatches.

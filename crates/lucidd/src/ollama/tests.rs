@@ -774,14 +774,46 @@ fn local_requests_may_ask_for_long_replies_but_peer_manifests_stay_bounded() {
     let peer = RouteVia::Peer {
         peer_id: PeerId::random(),
     };
-    assert_eq!(max_tokens_for_route(&peer, 16384), MAX_PEER_MAX_TOKENS);
+    assert_eq!(max_tokens_for_route(&peer, 16384), MAX_REMOTE_MAX_TOKENS);
     assert_eq!(max_tokens_for_route(&peer, 8192), 8192);
     assert_eq!(max_tokens_for_route(&peer, 1024), 1024);
-    // The policy default that peers enforce on inbound manifests.
+    // The bound peers enforce on inbound manifests.
     assert_eq!(
-        crate::policy::PolicyConfig::default().max_tokens_ceiling,
-        MAX_PEER_MAX_TOKENS
+        crate::policy::PolicyConfig::default().remote_max_tokens_ceiling(),
+        MAX_REMOTE_MAX_TOKENS
     );
+}
+
+#[test]
+fn openai_requests_for_a_peer_are_capped_before_signing() {
+    for field in ["max_tokens", "max_completion_tokens"] {
+        let request: openai::OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "write a long report"}],
+            field: 16384,
+        }))
+        .unwrap();
+        let (_, job, _) = openai::job_from_request(request).unwrap();
+        assert_eq!(job.max_tokens, Some(16384), "{field}");
+
+        for via in [RouteVia::Local, RouteVia::TrustedCircleSharded] {
+            let mut local = job.clone();
+            openai::bound_job_for_route(&mut local, &via);
+            assert_eq!(local.max_tokens, Some(16384), "{field} local");
+        }
+        let mut remote = job.clone();
+        openai::bound_job_for_route(
+            &mut remote,
+            &RouteVia::Peer {
+                peer_id: PeerId::random(),
+            },
+        );
+        assert_eq!(
+            remote.max_tokens,
+            Some(MAX_REMOTE_MAX_TOKENS),
+            "{field} peer"
+        );
+    }
 }
 
 #[test]
