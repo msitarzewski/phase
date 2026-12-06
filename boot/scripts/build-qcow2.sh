@@ -86,7 +86,7 @@ done
 # Set default output if not specified
 if [[ -z "$OUTPUT" ]]; then
     # Remove .img extension if present, add .qcow2
-    local base="${INPUT%.img}"
+    base="${INPUT%.img}"
     OUTPUT="${base}.qcow2"
 fi
 
@@ -148,28 +148,20 @@ convert_image() {
         rm -f "$OUTPUT"
     fi
 
-    # Build qemu-img command
-    local cmd="qemu-img convert"
-    cmd+=" -f raw"                # Input format
-    cmd+=" -O qcow2"              # Output format
-    cmd+=" -o compat=$COMPAT"     # QCOW2 version
+    # Build qemu-img command safely without eval
+    local cmd=(qemu-img convert -f raw -O qcow2 -o "compat=$COMPAT")
 
     # Add compression if enabled
     if [[ "$COMPRESSION" == "true" ]]; then
-        cmd+=" -c"                # Compress
-        cmd+=" -o preallocation=off"
+        cmd+=(-c -o preallocation=off)
     fi
 
-    # Add progress display
-    cmd+=" -p"
-
-    # Input and output files
-    cmd+=" \"$INPUT\""
-    cmd+=" \"$OUTPUT\""
+    # Add progress display and file arguments
+    cmd+=(-p "$INPUT" "$OUTPUT")
 
     # Execute conversion
     echo ""
-    eval $cmd
+    "${cmd[@]}"
     echo ""
 
     ok "Conversion complete"
@@ -221,7 +213,11 @@ generate_checksum() {
 
     local checksum_file="${OUTPUT}.sha256"
     local checksum
-    checksum=$(sha256sum "$OUTPUT" | cut -d' ' -f1)
+    if command -v sha256sum &>/dev/null; then
+        checksum=$(sha256sum "$OUTPUT" | cut -d' ' -f1)
+    else
+        checksum=$(shasum -a 256 "$OUTPUT" | cut -d' ' -f1)
+    fi
 
     echo "$checksum  $(basename "$OUTPUT")" > "$checksum_file"
     ok "Checksum: ${checksum:0:16}..."

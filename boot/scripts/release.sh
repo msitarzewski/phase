@@ -289,7 +289,7 @@ generate_release_notes() {
 EOF
 
     # Add download links for x86_64 if built
-    if [[ " ${ARCHES[@]} " =~ " x86_64 " ]]; then
+    if [[ " ${ARCHES[*]} " == *" x86_64 "* ]]; then
         cat >> "$notes_file" <<EOF
 
 **USB Image:** \`phase-boot-${VERSION}-x86_64.img\`
@@ -308,7 +308,7 @@ EOF
     fi
 
     # Add download links for arm64 if built
-    if [[ " ${ARCHES[@]} " =~ " arm64 " ]]; then
+    if [[ " ${ARCHES[*]} " == *" arm64 "* ]]; then
         cat >> "$notes_file" <<EOF
 ### arm64 (ARM 64-bit)
 

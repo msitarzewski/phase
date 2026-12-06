@@ -254,6 +254,6 @@ Apache 2.0 - See [LICENSE](../LICENSE)
 
 ## Related
 
-- [Phase Plasm Daemon](../daemon/) - WASM execution engine
+- [Phase Plasm Daemon](../crates/plasm/) - WASM execution engine
 - [Phase PHP SDK](../php-sdk/) - PHP client library
 - [Memory Bank](../memory-bank/releases/boot/) - Planning docs

@@ -126,11 +126,15 @@ install_busybox_symlinks() {
 build_initramfs() {
     info "Building initramfs for ${ARCH}..."
 
-    # Create temporary working directory
-    local work_dir
-    work_dir=$(mktemp -d)
-    trap "rm -rf '$work_dir'" EXIT
+    # Create temporary working directory and sibling CPIO staging file
+    WORK_DIR=$(mktemp -d)
+    CPIO_FILE=$(mktemp)
+    cleanup_initramfs() {
+        rm -rf "${WORK_DIR:-}" "${CPIO_FILE:-}"
+    }
+    trap cleanup_initramfs EXIT
 
+    local work_dir="$WORK_DIR"
     info "Work directory: $work_dir"
 
     # Copy source to work directory
@@ -177,21 +181,25 @@ build_initramfs() {
         warn "Not root, skipping device node creation"
     fi
 
-    # Create CPIO archive
+    # Create deterministic CPIO archive outside work_dir so cpio never includes it
     info "Creating CPIO archive..."
-    local cpio_file="${work_dir}/initramfs.cpio"
+    local cpio_file="$CPIO_FILE"
 
-    (cd "$work_dir" && find . -print0 | cpio --null -o -H newc --quiet > "$cpio_file")
+    (cd "$work_dir" && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --quiet > "$cpio_file")
 
-    # Compress with gzip
+    # Compress with gzip (omit mtime header for reproducibility)
     info "Compressing with gzip..."
-    gzip -9 -c "$cpio_file" > "$OUTPUT"
+    gzip -9 -n -c "$cpio_file" > "$OUTPUT"
 
     # Report results
     local size
     size=$(du -h "$OUTPUT" | cut -f1)
     local checksum
-    checksum=$(sha256sum "$OUTPUT" | cut -d' ' -f1)
+    if command -v sha256sum &>/dev/null; then
+        checksum=$(sha256sum "$OUTPUT" | cut -d' ' -f1)
+    else
+        checksum=$(shasum -a 256 "$OUTPUT" | cut -d' ' -f1)
+    fi
 
     echo ""
     ok "Initramfs created successfully!"

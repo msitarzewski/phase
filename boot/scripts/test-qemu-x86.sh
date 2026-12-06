@@ -34,13 +34,16 @@ CPUS="2"
 ENABLE_KVM=true
 SERIAL_OUTPUT=false
 GRAPHICS=true
+DRY_RUN=false
 
-# OVMF firmware paths (Ubuntu/Debian locations)
+# OVMF/EDK2 firmware paths (Linux and macOS Homebrew locations)
 OVMF_PATHS=(
     "/usr/share/ovmf/OVMF.fd"
     "/usr/share/OVMF/OVMF_CODE.fd"
     "/usr/share/edk2/ovmf/OVMF_CODE.fd"
     "/usr/share/qemu/OVMF.fd"
+    "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+    "/usr/local/share/qemu/edk2-x86_64-code.fd"
 )
 
 #------------------------------------------------------------------------------
@@ -60,6 +63,7 @@ Options:
     --no-kvm              Disable KVM acceleration
     --serial              Enable serial console output
     --no-graphics         Disable graphical output (serial only)
+    --dry-run             Validate requirements and print QEMU command without booting
     -h, --help            Show this help message
 
 Example:
@@ -80,6 +84,7 @@ while [[ $# -gt 0 ]]; do
         --no-kvm)         ENABLE_KVM=false; shift ;;
         --serial)         SERIAL_OUTPUT=true; shift ;;
         --no-graphics)    GRAPHICS=false; shift ;;
+        --dry-run)        DRY_RUN=true; shift ;;
         -h|--help)        usage ;;
         *)                fail "Unknown option: $1" ;;
     esac
@@ -143,48 +148,47 @@ check_requirements() {
 #------------------------------------------------------------------------------
 
 build_qemu_cmd() {
-    local cmd="qemu-system-x86_64"
+    QEMU_ARGS=(
+        qemu-system-x86_64
+        -machine q35
+        -smp "$CPUS"
+        -m "$MEMORY"
+    )
 
-    # Machine type
-    cmd+=" -machine q35"
-
-    # CPU and memory
-    cmd+=" -cpu qemu64"
-    cmd+=" -smp $CPUS"
-    cmd+=" -m $MEMORY"
-
-    # KVM
+    # CPU and acceleration
     if [[ "$ENABLE_KVM" == "true" ]]; then
-        cmd+=" -enable-kvm"
-        cmd+=" -cpu host"
+        QEMU_ARGS+=(-enable-kvm -cpu host)
+    else
+        QEMU_ARGS+=(-cpu qemu64)
     fi
 
     # UEFI firmware
-    cmd+=" -bios $OVMF_FW"
+    QEMU_ARGS+=(-bios "$OVMF_FW")
 
     # Disk
-    cmd+=" -drive file=$IMAGE,format=raw,if=virtio"
+    QEMU_ARGS+=(-drive "file=$IMAGE,format=raw,if=virtio")
 
     # Network (user mode with DHCP)
-    cmd+=" -netdev user,id=net0"
-    cmd+=" -device virtio-net-pci,netdev=net0"
+    QEMU_ARGS+=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0)
 
     # Display
     if [[ "$GRAPHICS" == "true" ]]; then
-        cmd+=" -display gtk"
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            QEMU_ARGS+=(-display cocoa)
+        else
+            QEMU_ARGS+=(-display gtk)
+        fi
     else
-        cmd+=" -nographic"
+        QEMU_ARGS+=(-nographic)
     fi
 
     # Serial
     if [[ "$SERIAL_OUTPUT" == "true" ]] || [[ "$GRAPHICS" == "false" ]]; then
-        cmd+=" -serial mon:stdio"
+        QEMU_ARGS+=(-serial mon:stdio)
     fi
 
     # USB (for keyboard/mouse)
-    cmd+=" -usb -device usb-kbd -device usb-mouse"
-
-    echo "$cmd"
+    QEMU_ARGS+=(-usb -device usb-kbd -device usb-mouse)
 }
 
 #------------------------------------------------------------------------------
@@ -207,10 +211,15 @@ echo "  OVMF:    $OVMF_FW"
 echo ""
 
 # Build and show command
-QEMU_CMD=$(build_qemu_cmd)
+build_qemu_cmd
 info "QEMU command:"
-echo "  $QEMU_CMD"
+echo "  ${QEMU_ARGS[*]}"
 echo ""
+
+if [[ "$DRY_RUN" == "true" ]]; then
+    ok "Dry run complete (QEMU not launched)."
+    exit 0
+fi
 
 # Run QEMU
 info "Starting QEMU..."
@@ -221,4 +230,4 @@ echo "  Close window to exit (graphical mode)"
 echo "============================================"
 echo ""
 
-exec $QEMU_CMD
+exec "${QEMU_ARGS[@]}"

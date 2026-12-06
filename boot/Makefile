@@ -55,9 +55,11 @@ QEMU_ARM := qemu-system-aarch64
 # Colors for output
 COLOR_RESET := \033[0m
 COLOR_BOLD := \033[1m
+COLOR_RED := \033[31m
 COLOR_GREEN := \033[32m
 COLOR_BLUE := \033[34m
 COLOR_YELLOW := \033[33m
+COLOR_CYAN := \033[36m
 
 #------------------------------------------------------------------------------
 # Phony Targets
@@ -142,15 +144,15 @@ dirs:
 
 deps:
 	@echo "$(COLOR_YELLOW)→ Checking dependencies...$(COLOR_RESET)"
-	@echo -n "  mksquashfs: "; command -v $(MKSQUASHFS) >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install squashfs-tools)$(COLOR_RESET)"
-	@echo -n "  mkfs.vfat:  "; command -v $(MKFS_FAT) >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install dosfstools)$(COLOR_RESET)"
-	@echo -n "  mkfs.ext4:  "; command -v $(MKFS_EXT4) >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install e2fsprogs)$(COLOR_RESET)"
-	@echo -n "  sgdisk:     "; command -v $(SGDISK) >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install gdisk)$(COLOR_RESET)"
-	@echo -n "  qemu-x86:   "; command -v $(QEMU_X86) >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install qemu-system-x86)$(COLOR_RESET)"
-	@echo -n "  qemu-arm:   "; command -v $(QEMU_ARM) >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install qemu-system-arm)$(COLOR_RESET)"
-	@echo -n "  cpio:       "; command -v cpio >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install cpio)$(COLOR_RESET)"
-	@echo -n "  gzip:       "; command -v gzip >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install gzip)$(COLOR_RESET)"
-	@echo -n "  wget:       "; command -v wget >/dev/null && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗ (install wget)$(COLOR_RESET)"
+	@printf "  mksquashfs: "; command -v $(MKSQUASHFS) >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install squashfs-tools)$(COLOR_RESET)"
+	@printf "  mkfs.vfat:  "; command -v $(MKFS_FAT) >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install dosfstools)$(COLOR_RESET)"
+	@printf "  mkfs.ext4:  "; command -v $(MKFS_EXT4) >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install e2fsprogs)$(COLOR_RESET)"
+	@printf "  sgdisk:     "; command -v $(SGDISK) >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install gdisk)$(COLOR_RESET)"
+	@printf "  qemu-x86:   "; command -v $(QEMU_X86) >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install qemu-system-x86)$(COLOR_RESET)"
+	@printf "  qemu-arm:   "; command -v $(QEMU_ARM) >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install qemu-system-arm)$(COLOR_RESET)"
+	@printf "  cpio:       "; command -v cpio >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install cpio)$(COLOR_RESET)"
+	@printf "  gzip:       "; command -v gzip >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install gzip)$(COLOR_RESET)"
+	@printf "  wget:       "; command -v wget >/dev/null && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING (install wget)$(COLOR_RESET)"
 	@echo ""
 	@echo "$(COLOR_BOLD)To install all dependencies on Ubuntu/Debian:$(COLOR_RESET)"
 	@echo "  sudo apt-get install squashfs-tools dosfstools e2fsprogs gdisk \\"
@@ -294,18 +296,18 @@ initramfs: dirs
 			ln -sf busybox $$cmd 2>/dev/null || true; \
 		done
 
-	# Build and copy Phase binaries (if source available)
+	# Build and copy Phase binaries (if workspace crate is available)
 	@echo "  Building Phase binaries..."
-	@if [ -f "../daemon/Cargo.toml" ]; then \
-		echo "  Compiling phase-discover, phase-verify, phase-fetch..."; \
-		(cd ../daemon && cargo build --release --bin phase-discover --bin phase-verify --bin phase-fetch 2>/dev/null) && \
-		cp ../daemon/target/release/phase-discover $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
-		cp ../daemon/target/release/phase-verify $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
-		cp ../daemon/target/release/phase-fetch $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
-		echo "  $(COLOR_GREEN)✓ Phase binaries installed$(COLOR_RESET)" || \
+	@if [ -f "../crates/plasm/Cargo.toml" ]; then \
+		echo "  Compiling phase-discover, phase-verify, phase-fetch from crates/plasm..."; \
+		(cd .. && cargo build --release --locked -p plasm --bin phase-discover --bin phase-verify --bin phase-fetch 2>/dev/null) && \
+		cp ../target/release/phase-discover $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
+		cp ../target/release/phase-verify $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
+		cp ../target/release/phase-fetch $(INITRAMFS_BUILD)/work/bin/ 2>/dev/null && \
+		echo "  $(COLOR_GREEN)OK: Phase binaries installed$(COLOR_RESET)" || \
 		echo "  $(COLOR_YELLOW)Warning: Phase binaries build failed (continuing without them)$(COLOR_RESET)"; \
 	else \
-		echo "  $(COLOR_YELLOW)Warning: daemon/Cargo.toml not found, skipping Phase binaries$(COLOR_RESET)"; \
+		echo "  $(COLOR_YELLOW)Warning: crates/plasm/Cargo.toml not found, skipping Phase binaries$(COLOR_RESET)"; \
 	fi
 
 	# Create device nodes
@@ -329,8 +331,8 @@ initramfs: dirs
 	# Build initramfs archive
 	@echo "  Creating initramfs archive..."
 	@cd $(INITRAMFS_BUILD)/work && \
-		find . -print0 | cpio --null --create --verbose --format=newc 2>/dev/null | \
-		gzip -9 > ../initramfs-$(ARCH).img
+		find . -print0 | LC_ALL=C sort -z | cpio --null --create --verbose --format=newc 2>/dev/null | \
+		gzip -9 -n > ../initramfs-$(ARCH).img
 
 	# Copy to ESP
 	@cp $(INITRAMFS_BUILD)/initramfs-$(ARCH).img $(ESP_BUILD)/
@@ -424,20 +426,19 @@ test-qemu-x86:
 	fi
 	@echo "  Starting QEMU (press Ctrl+A then X to exit)..."
 	@echo ""
-	@$(QEMU_X86) \
-		-machine q35 \
-		-cpu qemu64 \
-		-m 2048 \
-		-bios /usr/share/ovmf/OVMF.fd \
-		-drive file=$(BUILD_DIR)/phase-boot-x86_64.img,format=raw,if=virtio \
-		-net nic,model=virtio \
-		-net user \
-		-serial stdio \
-		-display none || \
+	@OVMF_FW=""; \
+	for fw in /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /opt/homebrew/share/qemu/edk2-x86_64-code.fd /usr/local/share/qemu/edk2-x86_64-code.fd; do \
+		if [ -f "$$fw" ]; then OVMF_FW="$$fw"; break; fi; \
+	done; \
+	if [ -z "$$OVMF_FW" ]; then \
+		echo "$(COLOR_RED)ERROR: No x86_64 UEFI firmware (OVMF/EDK2) found.$(COLOR_RESET)"; \
+		exit 1; \
+	fi; \
 	$(QEMU_X86) \
 		-machine q35 \
 		-cpu qemu64 \
 		-m 2048 \
+		-bios "$$OVMF_FW" \
 		-drive file=$(BUILD_DIR)/phase-boot-x86_64.img,format=raw,if=virtio \
 		-net nic,model=virtio \
 		-net user \
@@ -453,20 +454,19 @@ test-qemu-arm:
 	fi
 	@echo "  Starting QEMU (press Ctrl+A then X to exit)..."
 	@echo ""
-	@$(QEMU_ARM) \
-		-machine virt \
-		-cpu cortex-a57 \
-		-m 2048 \
-		-bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
-		-drive file=$(BUILD_DIR)/phase-boot-arm64.img,format=raw,if=virtio \
-		-net nic,model=virtio \
-		-net user \
-		-serial stdio \
-		-display none || \
+	@EFI_FW=""; \
+	for fw in /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/AAVMF/AAVMF_CODE.fd /opt/homebrew/share/qemu/edk2-aarch64-code.fd /usr/local/share/qemu/edk2-aarch64-code.fd; do \
+		if [ -f "$$fw" ]; then EFI_FW="$$fw"; break; fi; \
+	done; \
+	if [ -z "$$EFI_FW" ]; then \
+		echo "$(COLOR_RED)ERROR: No ARM64 UEFI firmware (QEMU_EFI/EDK2) found.$(COLOR_RESET)"; \
+		exit 1; \
+	fi; \
 	$(QEMU_ARM) \
 		-machine virt \
 		-cpu cortex-a57 \
 		-m 2048 \
+		-bios "$$EFI_FW" \
 		-drive file=$(BUILD_DIR)/phase-boot-arm64.img,format=raw,if=virtio \
 		-net nic,model=virtio \
 		-net user \
@@ -479,11 +479,11 @@ test-qemu-arm:
 
 verify:
 	@echo "$(COLOR_YELLOW)→ Verifying build outputs...$(COLOR_RESET)"
-	@echo -n "  ESP directory:     "; [ -d "$(ESP_BUILD)" ] && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗$(COLOR_RESET)"
-	@echo -n "  Kernel:            "; [ -f "$(ESP_BUILD)/vmlinuz-$(ARCH)" ] && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗$(COLOR_RESET)"
-	@echo -n "  Initramfs:         "; [ -f "$(INITRAMFS_BUILD)/initramfs-$(ARCH).img" ] && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗$(COLOR_RESET)"
-	@echo -n "  Rootfs:            "; [ -f "$(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs" ] && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗$(COLOR_RESET)"
-	@echo -n "  USB Image:         "; [ -f "$(BUILD_DIR)/$(IMAGE_NAME)" ] && echo "$(COLOR_GREEN)✓$(COLOR_RESET)" || echo "$(COLOR_YELLOW)✗$(COLOR_RESET)"
+	@printf "  ESP directory:     "; [ -d "$(ESP_BUILD)" ] && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING$(COLOR_RESET)"
+	@printf "  Kernel:            "; [ -f "$(ESP_BUILD)/vmlinuz-$(ARCH)" ] && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING$(COLOR_RESET)"
+	@printf "  Initramfs:         "; [ -f "$(INITRAMFS_BUILD)/initramfs-$(ARCH).img" ] && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING$(COLOR_RESET)"
+	@printf "  Rootfs:            "; [ -f "$(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs" ] && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING$(COLOR_RESET)"
+	@printf "  USB Image:         "; [ -f "$(BUILD_DIR)/$(IMAGE_NAME)" ] && echo "$(COLOR_GREEN)OK$(COLOR_RESET)" || echo "$(COLOR_YELLOW)MISSING$(COLOR_RESET)"
 	@if [ -f "$(BUILD_DIR)/$(IMAGE_NAME)" ]; then \
 		echo ""; \
 		echo "$(COLOR_BOLD)Image details:$(COLOR_RESET)"; \
