@@ -36,7 +36,7 @@ const MAX_CONFIG: usize = 128 * 1024;
 const MAX_MODELS: usize = 32;
 const MAX_MODEL_HEADER: u64 = 8 * 1024 * 1024;
 const MAX_SELECTION: usize = 32 * 1024;
-const RUNTIME_PROVISIONING_ERROR: &str = "Executable changes are disabled; use the existing owner-private operator-pinned developer configuration until signed runtime provisioning is available";
+const RUNTIME_PROVISIONING_ERROR: &str = "Arbitrary executable paths are not accepted; only the managed pinned image runtime or owner-private developer configuration is supported";
 pub const MAX_IMAGE_REQUEST: usize = MAX_IMAGE.div_ceil(3) * 4 + 8192;
 
 fn reference_payload(reference: &str) -> Result<&str> {
@@ -212,6 +212,8 @@ fn default_image_budget() -> u32 {
 #[derive(Deserialize, Serialize)]
 struct Config {
     runtime: Option<PinnedFile>,
+    #[serde(default)]
+    managed_runtime: bool,
     models: Vec<Model>,
     #[serde(default = "default_image_budget")]
     max_vram_gib: u32,
@@ -224,6 +226,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             runtime: None,
+            managed_runtime: false,
             models: Vec::new(),
             max_vram_gib: default_image_budget(),
             helper: None,
@@ -305,6 +308,10 @@ pub enum ConfigUpdate {
     Runtime {
         runtime: PathBuf,
     },
+    InstallManagedRuntime {
+        #[serde(default)]
+        confirm_permission: bool,
+    },
     Budget {
         max_vram_gib: u32,
     },
@@ -330,6 +337,12 @@ impl ConfigUpdate {
             !matches!(self, Self::Runtime { .. } | Self::Helper { .. }),
             RUNTIME_PROVISIONING_ERROR
         );
+        if let Self::InstallManagedRuntime { confirm_permission } = self {
+            ensure!(
+                *confirm_permission,
+                "Explicit user permission is required to install the image runtime"
+            );
+        }
         Ok(())
     }
 }
@@ -513,6 +526,8 @@ impl ImageEngine {
     fn status_with(&self, config: &Config) -> Value {
         json!({
             "configured": config.runtime.is_some(),
+            "managed_runtime": config.managed_runtime,
+            "managed_runtime_available": crate::runtime_manager::managed_sd_cli_available(),
             "max_vram_gib": config.max_vram_gib,
             "cluster_enabled": self.node_config.snapshot().cluster_enabled,
             "distributed_ready": serde_json::Value::Null, // Offers are obtained at job admission.
@@ -523,16 +538,68 @@ impl ImageEngine {
         })
     }
 
-    pub async fn update(&self, update: ConfigUpdate) -> Result<Value> {
+    pub async fn update(&self, update: ConfigUpdate, tor_active: bool) -> Result<Value> {
         // Refuse executable paths before touching configuration or disk, even
         // for an authenticated control-token caller.
+        ensure!(!tor_active, "Image execution is disabled in Tor mode");
         update.check_provisioning()?;
         let _guard = self.config_lock.lock().await;
+        if matches!(update, ConfigUpdate::InstallManagedRuntime { .. }) {
+            let _permit = self
+                .queue
+                .try_acquire_exclusive(QueueCaller::Local)
+                .context("GPU is busy with another workload")?;
+            let mut config = read_config(&self.state)?;
+            if config.managed_runtime {
+                if let Some(pin) = &config.runtime {
+                    let state = self.state.clone();
+                    let pin = pin.clone();
+                    if tokio::task::spawn_blocking(move || {
+                        crate::runtime_manager::verify_managed_sd_cli(
+                            &state,
+                            &pin.path,
+                            &pin.sha256,
+                        )
+                    })
+                    .await?
+                    .is_ok()
+                    {
+                        return Ok(self.status_with(&config));
+                    }
+                }
+            }
+            let (stage, path, sha256) =
+                crate::runtime_manager::stage_managed_sd_cli(&self.state, tor_active)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("Managed image runtime installation or verification failed")
+                    })?;
+            config.runtime = Some(PinnedFile {
+                path: path.clone(),
+                sha256,
+            });
+            config.managed_runtime = true;
+            // Publish the new private config pointer only after full verification.
+            // Keep the previous distribution intact; no active job is replaced.
+            if save_config(&self.state, &config).is_err() {
+                // The atomic writer may report a directory sync error after rename.
+                // Never delete a runtime already referenced by durable configuration.
+                if read_config(&self.state).is_ok_and(|c| c.runtime.is_some_and(|p| p.path == path))
+                {
+                    let _ = stage.keep();
+                }
+                bail!("Managed image runtime configuration could not be activated");
+            }
+            let _ = stage.keep();
+            return Ok(self.status_with(&config));
+        }
         let state = self.state.clone();
         let config = tokio::task::spawn_blocking(move || {
             let mut config = read_config(&state)?;
             match update {
-                ConfigUpdate::Runtime { .. } | ConfigUpdate::Helper { .. } => {
+                ConfigUpdate::Runtime { .. }
+                | ConfigUpdate::Helper { .. }
+                | ConfigUpdate::InstallManagedRuntime { .. } => {
                     bail!(RUNTIME_PROVISIONING_ERROR)
                 }
                 ConfigUpdate::Budget { max_vram_gib } => {
@@ -617,7 +684,15 @@ impl ImageEngine {
             !distributed || self.node_config.snapshot().cluster_enabled,
             "Enable Trusted Circle cluster mode before distributed image generation"
         );
+        let _config_guard = self
+            .config_lock
+            .try_lock()
+            .context("Image configuration is being updated")?;
         let config = read_config(&self.state)?;
+        ensure!(
+            !distributed || !config.managed_runtime,
+            "Managed image runtime supports local generation only; select Local"
+        );
         ensure!(
             config.runtime.is_some(),
             "Configure a trusted image runtime first"
@@ -653,7 +728,7 @@ impl ImageEngine {
                 // No prompts, paths, raw native diagnostics or peer IDs enter
                 // logs or client-facing errors.
                 let _ = error;
-                let _ = tx.send(json!({"type":"error","message":"Image generation failed or was cancelled"})).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(json!({"type":"error","message":"Image generation failed or was cancelled"}))).await;
             }
         });
         Ok(rx)
@@ -670,10 +745,16 @@ impl ImageEngine {
             .try_send(json!({"type":"progress","fraction":null,"message":"Preparing image model"}));
         ensure!(!tx.is_closed(), "Image client cancelled");
         ensure_private_dir(&self.state)?;
-        let dir = tempfile::Builder::new()
-            .prefix("lumen-job-")
-            .tempdir_in(&self.state)?;
+        let dir = worker::private_tempdir_in(&self.state, "lumen-job-")?;
         let runtime = config.runtime.context("Missing runtime")?;
+        if config.managed_runtime {
+            let state = self.state.clone();
+            let pin = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::runtime_manager::verify_managed_sd_cli(&state, &pin.path, &pin.sha256)
+            })
+            .await??;
+        }
         let model = config
             .models
             .into_iter()
@@ -715,7 +796,7 @@ impl ImageEngine {
             match planned {
                 Ok(plan) => Some(plan),
                 Err(_) => {
-                    tx.send(json!({"type":"error","message":"Distributed image placement unavailable: check compatible authorized helpers and combined GPU capacity"})).await?;
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(json!({"type":"error","message":"Distributed image placement unavailable: check compatible authorized helpers and combined GPU capacity"}))).await??;
                     return Ok(());
                 }
             }
@@ -893,8 +974,8 @@ impl ImageEngine {
                 && remote_losses.as_ref().is_none_or(|rx| *rx.borrow() == 0),
             "Image client cancelled or helper connection lost"
         );
-        tx.send(json!({"type":"result","model":model.alias,"width":artifact.width,"height":artifact.height,
-            "seed":request.seed,"cid":artifact.cid,"duration_ms":result.metrics.total_duration_ms,"data_url":format!("data:image/png;base64,{}",STANDARD.encode(bytes)),"route":if distributed {"distributed"} else {"local"},"block_counts":placement.as_ref().map(|p|&p.block_counts),"plan_sha256":placement.as_ref().map(|p|&p.plan_sha256)})).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(json!({"type":"result","model":model.alias,"width":artifact.width,"height":artifact.height,
+            "seed":request.seed,"cid":artifact.cid,"duration_ms":result.metrics.total_duration_ms,"data_url":format!("data:image/png;base64,{}",STANDARD.encode(bytes)),"route":if distributed {"distributed"} else {"local"},"block_counts":placement.as_ref().map(|p|&p.block_counts),"plan_sha256":placement.as_ref().map(|p|&p.plan_sha256)}))).await??;
         Ok(())
     }
 }
@@ -920,6 +1001,177 @@ mod tests {
             json!({"action":"import","selection_id":"not-a-uuid"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn managed_install_requires_consent_and_never_accepts_asset_overrides() {
+        for payload in [
+            json!({"action":"install_managed_runtime"}),
+            json!({"action":"install_managed_runtime","confirm_permission":false}),
+        ] {
+            let update: ConfigUpdate = serde_json::from_value(payload).unwrap();
+            assert!(update.check_provisioning().is_err());
+        }
+        let accepted: ConfigUpdate = serde_json::from_value(
+            json!({"action":"install_managed_runtime","confirm_permission":true}),
+        )
+        .unwrap();
+        assert!(accepted.check_provisioning().is_ok());
+        for field in ["runtime", "path", "url", "sha256", "filename"] {
+            let mut payload = json!({"action":"install_managed_runtime","confirm_permission":true});
+            payload[field] = json!("untrusted override");
+            assert!(serde_json::from_value::<ConfigUpdate>(payload).is_err());
+        }
+        assert!(!Config::default().share_images);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disconnected_image_client_and_failed_backend_reap_process_and_release_slot() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let state = tempfile::tempdir().unwrap();
+        ensure_private_dir(state.path()).unwrap();
+        let identity = NodeIdentity::generate();
+        let discovery = Arc::new(
+            phase_net::Discovery::new_with_reachability(
+                phase_net::DiscoveryConfig {
+                    identity: Some(identity.clone()),
+                    ..Default::default()
+                },
+                phase_net::ReachabilityConfig {
+                    outbound_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(
+            PolicyEngine::load_or_default(Some(state.path().join("policy.toml")))
+                .await
+                .unwrap(),
+        );
+        let node_config =
+            NodeConfigStore::load_or_default(Some(state.path().join("node.toml"))).unwrap();
+        let queue = SlotQueue::new(Default::default(), || usize::MAX);
+        let engine = Arc::new(ImageEngine::new(
+            state.path().to_path_buf(),
+            identity,
+            queue.clone(),
+            policy,
+            node_config,
+            None,
+            ClusterContext {
+                discovery,
+                capacity: Arc::new(|| None),
+                workload_gate: Default::default(),
+            },
+        ));
+        let runtime = state.path().join("fixture-runtime");
+        let marker = state.path().join("started");
+        let model = state.path().join("fixture-model");
+        fs::write(&model, b"fixture weights").unwrap();
+        for cancel in [true, false] {
+            let script = format!(
+                "#!/bin/sh\nprintf '%s' $$ > '{}'\n{}\n",
+                marker.display(),
+                if cancel {
+                    "exec /bin/sleep 60"
+                } else {
+                    "exit 7"
+                }
+            );
+            fs::write(&runtime, script).unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let config = Config {
+                runtime: Some(PinnedFile {
+                    path: runtime.clone(),
+                    sha256: ArtifactStore::compute_blob_id(&runtime)
+                        .unwrap()
+                        .0
+                        .to_string(),
+                }),
+                models: vec![Model {
+                    alias: "fixture".into(),
+                    profile: Profile::Sd15,
+                    weights: PinnedFile {
+                        path: model.clone(),
+                        sha256: ArtifactStore::compute_blob_id(&model)
+                            .unwrap()
+                            .0
+                            .to_string(),
+                    },
+                    text_encoder: None,
+                    vae: None,
+                }],
+                ..Default::default()
+            };
+            save_config(state.path(), &config).unwrap();
+            let mut events = engine
+                .start(GenerateRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    model: "fixture".into(),
+                    prompt: "test fixture".into(),
+                    width: 64,
+                    height: 64,
+                    seed: 1,
+                    reference_data_url: None,
+                    execution: ImageRoute::Local,
+                })
+                .unwrap();
+            let pid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(pid) = fs::read_to_string(&marker) {
+                        if pid.parse::<u32>().is_ok() {
+                            break pid;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if cancel {
+                assert!(queue.try_acquire_exclusive(QueueCaller::Local).is_none());
+                drop(events);
+            } else {
+                let result = tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(event) = events.recv().await {
+                        if event["type"] == "error" {
+                            return event;
+                        }
+                    }
+                    panic!("missing backend failure");
+                })
+                .await
+                .unwrap();
+                assert_eq!(result["type"], "error");
+            }
+            let permit = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(permit) = queue.try_acquire_exclusive(QueueCaller::Local) {
+                        break permit;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!std::process::Command::new("/bin/kill")
+                .args(["-0", &pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+            assert!(!fs::read_dir(state.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("lumen-job-")));
+            fs::remove_file(&marker).unwrap();
+            drop(permit);
+        }
     }
 
     #[test]

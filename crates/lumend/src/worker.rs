@@ -203,6 +203,105 @@ impl Runtime {
     }
 }
 
+/// Create scratch space with private permissions at creation time,
+/// independent of the caller's umask.
+pub fn private_tempdir_in(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir_in(parent)?)
+}
+
+/// Explicitly reap a spawned backend before returning its resource lease.
+pub async fn kill_and_reap(child: &mut tokio::process::Child) -> Result<()> {
+    if child.try_wait()?.is_none() {
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+/// A version check is a subprocess too: bound both its bytes and its lifetime,
+/// and reap it explicitly on failure rather than dropping an output future.
+pub async fn verify_runtime_abi(
+    mut command: Command,
+    expected: &[u8],
+    limit: Duration,
+) -> Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let result = tokio::time::timeout(limit, async {
+        let stdout = child
+            .stdout
+            .take()
+            .context("Missing runtime probe stdout")?;
+        let mut output = Vec::new();
+        stdout
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(output == expected, "Runtime ABI mismatch");
+        ensure!(child.wait().await?.success(), "Runtime probe failed");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        other => {
+            kill_and_reap(&mut child).await?;
+            other.context("Runtime probe timed out")?
+        }
+    }
+}
+
+async fn wait_for_backend(
+    child: &mut tokio::process::Child,
+    producer: &mut JobHandleProducer,
+    limit: Duration,
+) -> Result<std::process::ExitStatus> {
+    let outcome = tokio::select! {
+        biased;
+        _ = producer.cancelled() => Err(anyhow::anyhow!("generation cancelled")),
+        result = child.wait() => result.context("Wait for SD CLI"),
+        _ = tokio::time::sleep(limit) => Err(anyhow::anyhow!("generation deadline exceeded")),
+    };
+    if outcome.is_err() {
+        kill_and_reap(child).await?;
+    }
+    outcome
+}
+
+// A dropped worker stream must not detach a progress reader.
+struct ProgressDrain(Option<tokio::task::JoinHandle<()>>);
+impl Drop for ProgressDrain {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+impl ProgressDrain {
+    async fn finish(mut self) {
+        if let Some(task) = self.0.as_mut() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut *task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        self.0 = None;
+    }
+}
+
 pub fn verify_file(path: &Path, expected: &str) -> Result<()> {
     let expected = BlobId::from_hex(expected).context("expected lowercase SHA-256")?;
     let (actual, _) = ArtifactStore::compute_blob_id(path)?;
@@ -451,17 +550,15 @@ impl ImageWorker {
             let mut probe = Command::new(&self.runtime.executable);
             probe
                 .arg("--lumen-placement-version")
+                .current_dir(&self.state_dir)
                 .env_clear()
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(5), probe.output()).await??;
-            ensure!(
-                output.status.success() && output.stdout == b"LUCID_LUMEN_PLACEMENT_V1\n",
-                "Runtime lacks exact placement support"
-            );
+            verify_runtime_abi(probe, b"LUCID_LUMEN_PLACEMENT_V1\n", Duration::from_secs(5))
+                .await?;
         }
-        let dir = tempfile::tempdir_in(&self.state_dir)?;
+        let dir = private_tempdir_in(&self.state_dir, "lumen-run-")?;
         let output = dir.path().join("image.png");
         // Never expose the prompt in the runtime command line or raw diagnostics.
         use std::io::Write;
@@ -472,11 +569,6 @@ impl ImageWorker {
             (None, None) => None,
             (Some(path), Some(cid)) => {
                 let bytes = read_reference_png(path, cid)?;
-                let store = ArtifactStore::new(self.state_dir.join("artifacts"))?;
-                ensure!(
-                    store.add_blob(&bytes)?.as_str() == cid,
-                    "reference store mismatch"
-                );
                 let path = dir.path().join("reference.png");
                 fs::write(&path, bytes)?;
                 Some(path)
@@ -506,7 +598,7 @@ impl ImageWorker {
             .placement
             .as_ref()
             .map(|p| format!("LUCID_LUMEN_PLAN_V1:{}", p.counts_arg()));
-        let drain = child.stdout.take().map(|mut stdout| {
+        let drain = ProgressDrain(child.stdout.take().map(|mut stdout| {
             let steps = spec.steps;
             let observed_plan = observed_plan.clone();
             let expected_plan = expected_plan.clone();
@@ -555,21 +647,16 @@ impl ImageWorker {
                     }
                 }
             })
-        });
-        let status = tokio::select! {
-            result = child.wait() => result?,
-            _ = producer.cancelled() => {
-                child.kill().await?;
-                bail!("generation cancelled");
-            }
-            _ = tokio::time::sleep(Duration::from_millis(spec.max_duration_ms)) => {
-                child.kill().await?;
-                bail!("generation deadline exceeded");
-            }
-        };
-        if let Some(drain) = drain {
-            let _ = drain.await;
-        }
+        }));
+        let status = wait_for_backend(
+            &mut child,
+            producer,
+            Duration::from_millis(spec.max_duration_ms),
+        )
+        .await;
+        drain.finish().await;
+        let status = status?;
+        ensure!(!producer.is_cancelled(), "generation cancelled");
         ensure!(
             status.success(),
             "SD CLI exited with {status}; use --diagnostics to inspect"
@@ -581,6 +668,13 @@ impl ImageWorker {
         );
         let (artifact, bytes) = ImageArtifact::from_png(&output, spec)?;
         let store = ArtifactStore::new(self.state_dir.join("artifacts"))?;
+        if let (Some(path), Some(cid)) = (&reference, &spec.reference_image_cid) {
+            let reference_bytes = read_reference_png(path, cid)?;
+            ensure!(
+                store.add_blob(&reference_bytes)?.as_str() == cid,
+                "reference store mismatch"
+            );
+        }
         let id = store.add_blob(&bytes)?;
         ensure!(id.as_str() == artifact.cid, "stored artifact CID mismatch");
         Ok(artifact)
@@ -690,6 +784,58 @@ impl Worker for ImageWorker {
 #[cfg(test)]
 mod progress_tests {
     use super::sampling_step;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_timeout_and_crash_reap_backend() {
+        use super::*;
+        for (script, cancel, limit) in [
+            ("exec /bin/sleep 60", true, Duration::from_secs(5)),
+            ("exec /bin/sleep 60", false, Duration::from_millis(50)),
+            ("exit 7", false, Duration::from_secs(5)),
+        ] {
+            let (handle, mut producer) = JobHandle::new(JobId([0; 32]));
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            if cancel {
+                handle.cancel();
+            }
+            let result = wait_for_backend(&mut child, &mut producer, limit).await;
+            match script {
+                "exit 7" => assert_eq!(result.unwrap().code(), Some(7)),
+                _ => assert!(result.is_err()),
+            }
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_bounds_stdout_and_timeout() {
+        use super::*;
+        let mut correct = Command::new("/bin/sh");
+        correct.args(["-c", "printf 'EXPECTED'"]);
+        verify_runtime_abi(correct, b"EXPECTED", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut overlong = Command::new("/bin/sh");
+        overlong.args(["-c", "printf 'EXPECTED-and-more'; exec /bin/sleep 60"]);
+        assert!(
+            verify_runtime_abi(overlong, b"EXPECTED", Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        let mut timeout = Command::new("/bin/sh");
+        timeout.args(["-c", "exec /bin/sleep 60"]);
+        assert!(
+            verify_runtime_abi(timeout, b"EXPECTED", Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn numeric_denoising_progress_does_not_forward_raw_logs() {
         assert_eq!(sampling_step("  |======>  | 2/8 - 1.20s/it", 8), Some(2));

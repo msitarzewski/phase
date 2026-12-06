@@ -45,11 +45,37 @@ async fn update(
 #[tauri::command]
 pub(crate) async fn lumen_configure_runtime(
     window: tauri::WebviewWindow,
-    runtime: PathBuf,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    confirm_permission: bool,
 ) -> Result<serde_json::Value, String> {
     available(&window)?;
-    drop(runtime);
-    Err(RUNTIME_PROVISIONING_ERROR.into())
+    if !confirm_permission {
+        return Err("Explicit permission is required to install the managed image runtime".into());
+    }
+    let dialog_app = app.clone();
+    let confirmed = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        dialog_app.dialog()
+            .message("Download and install the pinned stable-diffusion.cpp runtime from GitHub? LUCID will verify the archive and all installed runtime files before enabling local image generation. This uses clearnet HTTPS.")
+            .title("Install managed image runtime")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
+            .blocking_show()
+    }).await.map_err(|_| "Native runtime confirmation failed".to_string())?;
+    if !confirmed {
+        return Err("Image runtime installation cancelled".into());
+    }
+    update(
+        &window,
+        &app,
+        &ctrl,
+        serde_json::json!({
+            "action": "install_managed_runtime",
+            "confirm_permission": true,
+        }),
+    )
+    .await
 }
 #[tauri::command]
 pub(crate) async fn lumen_set_budget(

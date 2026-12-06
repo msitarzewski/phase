@@ -3304,6 +3304,36 @@ async fn tor_socks5_mode_reports_status_and_blocks_clearnet_downloads_and_provid
     let dl_resp = app.clone().oneshot(dl_req).await.unwrap();
     assert_eq!(dl_resp.status(), StatusCode::FORBIDDEN);
 
+    // LUMEN's entire image API fails before engine access (including a
+    // consented managed download and an attempted distributed generation).
+    for (method, uri, payload) in [
+        (Method::GET, "/api/lucid/images", json!(null)),
+        (
+            Method::POST,
+            "/api/lucid/images",
+            json!({"action":"install_managed_runtime","confirm_permission":true}),
+        ),
+        (
+            Method::POST,
+            "/api/lucid/images/generate",
+            json!({"execution":"distributed"}),
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:11434")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert!(!temp.path().join("lumen-runtime").exists());
+
     // 3. Enabling providing or cluster sharing is refused fail-closed with 409 Conflict.
     let settings_req = Request::builder()
         .method(Method::POST)

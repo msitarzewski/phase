@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -603,6 +603,389 @@ pub async fn download_and_install_pinned_runtime(
     .context("runtime extraction task failed")??;
 
     Ok((extract_res.0, extract_res.1, asset))
+}
+
+// The same release manifest is embedded by Desktop and the engine. Runtime
+// requests never supply an asset, URL, checksum, or destination.
+const MANAGED_RUNTIMES: &str =
+    include_str!("../../../apps/lucid-desktop/src-tauri/managed-runtimes.json");
+const SD_ARCHIVE_CAP: u64 = 128 * 1024 * 1024;
+const SD_EXTRACT_CAP: u64 = 256 * 1024 * 1024;
+const SD_FILE_CAP: usize = 128;
+const SD_RELEASE_ORIGIN: &str = "https://github.com/leejet/stable-diffusion.cpp/releases/download/";
+
+#[derive(Deserialize)]
+struct SdManifest {
+    schema_version: u32,
+    sd_cli: SdRelease,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SdRelease {
+    release: String,
+    base_url: String,
+    artifacts: BTreeMap<String, SdAsset>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SdAsset {
+    filename: String,
+    sha256: String,
+    size_bytes: u64,
+    binary: String,
+    binary_sha256: String,
+    files: BTreeMap<String, SdFile>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SdFile {
+    sha256: String,
+    size_bytes: u64,
+}
+
+fn sd_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+fn sd_digest(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn validate_sd_asset(asset: &SdAsset) -> Result<()> {
+    anyhow::ensure!(
+        sd_name(&asset.filename)
+            && asset.filename.ends_with(".zip")
+            && matches!(asset.binary.as_str(), "sd-cli" | "sd-cli.exe")
+            && sd_digest(&asset.sha256)
+            && sd_digest(&asset.binary_sha256)
+            && (1..=SD_ARCHIVE_CAP).contains(&asset.size_bytes)
+            && (1..=SD_FILE_CAP).contains(&asset.files.len())
+            && asset
+                .files
+                .get(&asset.binary)
+                .is_some_and(|p| p.sha256 == asset.binary_sha256),
+        "Invalid managed image runtime pin"
+    );
+    let mut total = 0u64;
+    for (name, file) in &asset.files {
+        anyhow::ensure!(
+            sd_name(name)
+                && sd_digest(&file.sha256)
+                && (1..=SD_EXTRACT_CAP).contains(&file.size_bytes),
+            "Invalid managed image runtime member pin"
+        );
+        total = total
+            .checked_add(file.size_bytes)
+            .context("Invalid runtime size")?;
+    }
+    anyhow::ensure!(
+        total <= SD_EXTRACT_CAP,
+        "Image runtime exceeds extraction cap"
+    );
+    Ok(())
+}
+
+fn sd_asset() -> Result<(String, SdAsset)> {
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        ("windows", "x86_64") => "win-x64",
+        _ => bail!("No verified managed image runtime for this platform"),
+    };
+    let SdManifest {
+        schema_version,
+        mut sd_cli,
+    } = serde_json::from_str(MANAGED_RUNTIMES)?;
+    anyhow::ensure!(
+        schema_version == 1
+            && sd_name(&sd_cli.release)
+            && sd_cli.base_url == format!("{SD_RELEASE_ORIGIN}{}", sd_cli.release),
+        "Invalid image runtime release origin"
+    );
+    let asset = sd_cli
+        .artifacts
+        .remove(target)
+        .context("No managed image runtime pin")?;
+    validate_sd_asset(&asset)?;
+    anyhow::ensure!(
+        asset.binary
+            == if cfg!(windows) {
+                "sd-cli.exe"
+            } else {
+                "sd-cli"
+            },
+        "Invalid image runtime target pin"
+    );
+    Ok((format!("{}/{}", sd_cli.base_url, asset.filename), asset))
+}
+
+pub(crate) fn managed_sd_cli_available() -> bool {
+    sd_asset().is_ok()
+}
+
+fn sd_download_origin(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("github.com" | "release-assets.githubusercontent.com")
+        )
+}
+
+fn sd_private_dir(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        anyhow::ensure!(meta.is_dir(), "Invalid managed runtime directory");
+    }
+    ensure_private_dir(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    anyhow::ensure!(meta.is_dir(), "Invalid managed runtime directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            meta.mode() & 0o077 == 0,
+            "Managed runtime directory is not private"
+        );
+    }
+    Ok(())
+}
+
+fn verify_sd_private_dir(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    anyhow::ensure!(meta.is_dir(), "Invalid managed image runtime directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            meta.mode() & 0o077 == 0,
+            "Managed image runtime directory is not private"
+        );
+    }
+    Ok(meta)
+}
+
+fn open_verified_sd_member(path: &Path, pin: &SdFile) -> Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() == pin.size_bytes,
+        "Invalid image runtime file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            meta.nlink() == 1
+                && meta.mode() & 0o077 == 0
+                && meta.uid()
+                    == fs::symlink_metadata(path.parent().context("Missing runtime parent")?)?
+                        .uid(),
+            "Invalid image runtime file permissions"
+        );
+    }
+    let mut file = File::open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            opened.dev() == meta.dev() && opened.ino() == meta.ino(),
+            "Image runtime file changed"
+        );
+    }
+    anyhow::ensure!(
+        opened.is_file() && opened.len() == pin.size_bytes,
+        "Image runtime file changed"
+    );
+    let mut reader = Read::by_ref(&mut file).take(pin.size_bytes + 1);
+    let mut hasher = Sha256::new();
+    let size = std::io::copy(&mut reader, &mut hasher)?;
+    anyhow::ensure!(
+        size == pin.size_bytes && hex::encode(hasher.finalize()) == pin.sha256,
+        "Image runtime file digest mismatch"
+    );
+    file.rewind()?;
+    Ok(file)
+}
+
+fn verify_sd_distribution(dir: &Path, asset: &SdAsset) -> Result<()> {
+    verify_sd_private_dir(dir)?;
+    // Reject unexpected sibling libraries as well as changed expected files.
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let pin = name
+            .to_str()
+            .and_then(|name| asset.files.get(name))
+            .context("Unexpected managed image runtime member")?;
+        open_verified_sd_member(&entry.path(), pin)?;
+        count += 1;
+    }
+    anyhow::ensure!(
+        count == asset.files.len(),
+        "Incomplete managed image runtime"
+    );
+    verify_executable_file(&dir.join(&asset.binary))?;
+    Ok(())
+}
+
+pub(crate) fn verify_managed_sd_cli(state: &Path, binary: &Path, sha256: &str) -> Result<()> {
+    let (_, asset) = sd_asset()?;
+    let root = state.join("lumen-runtime");
+    verify_sd_private_dir(state)?;
+    verify_sd_private_dir(&root)?;
+    let dir = binary
+        .parent()
+        .context("Invalid managed image runtime path")?;
+    anyhow::ensure!(
+        dir.parent() == Some(root.canonicalize()?.as_path())
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("runtime-"))
+            && binary.file_name().and_then(|n| n.to_str()) == Some(asset.binary.as_str())
+            && sha256 == asset.binary_sha256,
+        "Managed image runtime does not match compiled pin"
+    );
+    verify_sd_distribution(dir, &asset)
+}
+
+fn extract_sd_archive(archive: &Path, stage: &Path, asset: &SdAsset) -> Result<()> {
+    validate_sd_asset(asset)?;
+    verify_sd_private_dir(stage)?;
+    let verified_archive = open_verified_sd_member(
+        archive,
+        &SdFile {
+            sha256: asset.sha256.clone(),
+            size_bytes: asset.size_bytes,
+        },
+    )?;
+    let mut zip = zip::ZipArchive::new(verified_archive)?;
+    zip.validate_header_consistency()?;
+    anyhow::ensure!(
+        zip.len() <= SD_FILE_CAP,
+        "Too many image runtime archive members"
+    );
+    let mut seen = HashSet::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index)?;
+        let name = entry.name()?.into_owned();
+        anyhow::ensure!(
+            sd_name(&name)
+                && entry.is_file()
+                && !entry.is_symlink()
+                && !entry.encrypted()
+                && seen.insert(name.clone()),
+            "Invalid image runtime archive member"
+        );
+        // No server executable or scripts are installed. All extracted bytes
+        // (including DLLs, dylibs and licenses) have their own compiled pins.
+        let Some(pin) = asset.files.get(&name) else {
+            continue;
+        };
+        anyhow::ensure!(
+            entry.size() == pin.size_bytes,
+            "Invalid image runtime member size"
+        );
+        let path = stage.join(&name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if name == asset.binary { 0o700 } else { 0o600 });
+        }
+        let mut output = options.open(&path)?;
+        let size = std::io::copy(&mut entry.by_ref().take(pin.size_bytes + 1), &mut output)?;
+        anyhow::ensure!(
+            size == pin.size_bytes,
+            "Image runtime member exceeded expected size"
+        );
+        output.sync_all()?;
+        drop(output);
+        open_verified_sd_member(&path, pin)?;
+    }
+    verify_sd_distribution(stage, asset)
+}
+
+/// The caller owns the staged directory until its private config pointer
+/// is atomically committed. Dropping it on any error rolls back installation.
+pub(crate) async fn stage_managed_sd_cli(
+    state: &Path,
+    tor_active: bool,
+) -> Result<(tempfile::TempDir, PathBuf, String)> {
+    anyhow::ensure!(
+        !tor_active,
+        "Image runtime downloads are disabled in Tor mode"
+    );
+    let (url, asset) = sd_asset()?;
+    anyhow::ensure!(
+        sd_download_origin(&reqwest::Url::parse(&url)?),
+        "Invalid image runtime download origin"
+    );
+    sd_private_dir(state)?;
+    let root = state.join("lumen-runtime");
+    sd_private_dir(&root)?;
+    let root = root.canonicalize()?;
+    let download = tempfile::NamedTempFile::new_in(&root)?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 4 || !sd_download_origin(attempt.url()) {
+                attempt.error("Blocked image runtime redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .user_agent("LUCID-managed-runtime")
+        .build()?;
+    let response = client.get(url).send().await?.error_for_status()?;
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len == asset.size_bytes),
+        "Unexpected image runtime archive size"
+    );
+    let mut output = tokio::fs::File::from_std(download.reopen()?);
+    let mut stream = response.bytes_stream();
+    let mut total = 0u64;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        total = total
+            .checked_add(chunk.len() as u64)
+            .context("Invalid archive size")?;
+        anyhow::ensure!(
+            total <= asset.size_bytes && total <= SD_ARCHIVE_CAP,
+            "Image runtime archive exceeded cap"
+        );
+        hasher.update(&chunk);
+        tokio::io::AsyncWriteExt::write_all(&mut output, &chunk).await?;
+    }
+    anyhow::ensure!(
+        total == asset.size_bytes && hex::encode(hasher.finalize()) == asset.sha256,
+        "Image runtime archive digest mismatch"
+    );
+    output.sync_all().await?;
+    drop(output);
+    tokio::task::spawn_blocking(move || {
+        let stage = lumend::worker::private_tempdir_in(&root, "runtime-")?;
+        extract_sd_archive(download.path(), stage.path(), &asset)?;
+        let binary = stage.path().join(&asset.binary);
+        Ok((stage, binary, asset.binary_sha256))
+    })
+    .await?
 }
 
 #[cfg(windows)]
@@ -1822,6 +2205,133 @@ fn infer_quantization_from_name(name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn sd_cli_manifest_contains_verified_distributions_and_strict_origins() {
+        let SdManifest { sd_cli, .. } = serde_json::from_str(MANAGED_RUNTIMES).unwrap();
+        assert_eq!(sd_cli.artifacts.len(), 3);
+        for asset in sd_cli.artifacts.values() {
+            validate_sd_asset(asset).unwrap();
+        }
+        assert_eq!(
+            sd_cli.artifacts["darwin-arm64"].sha256,
+            "58cecd47f311c3f9f631481103088360df01aa0d11dc3aaea9b57f8861efc79a"
+        );
+        for url in [
+            "https://github.com/leejet/stable-diffusion.cpp/releases/download/tag/runtime.zip",
+            "https://release-assets.githubusercontent.com/path",
+        ] {
+            assert!(sd_download_origin(&reqwest::Url::parse(url).unwrap()));
+        }
+        for url in [
+            "http://github.com/path",
+            "https://github.com:8443/path",
+            "https://example.invalid/path",
+            "https://github.com.example.invalid/path",
+            "https://user@github.com/path",
+        ] {
+            assert!(!sd_download_origin(&reqwest::Url::parse(url).unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn sd_cli_tor_gate_precedes_filesystem_and_network() {
+        let temp = TempDir::new().unwrap();
+        let state = temp.path().join("must-not-be-created");
+        // TailsOS uses the same validated Tor SOCKS5 mode flag.
+        let error = stage_managed_sd_cli(&state, true).await.unwrap_err();
+        assert!(error.to_string().contains("Tor mode"));
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn sd_cli_archive_and_member_digest_verification_and_rollback() {
+        let dir = TempDir::new().unwrap();
+        let archive = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let mut zip = zip::ZipWriter::new(archive.reopen().unwrap());
+        let binary = if cfg!(windows) {
+            "sd-cli.exe"
+        } else {
+            "sd-cli"
+        };
+        let members: [(&str, &[u8]); 2] = [
+            (binary, b"test-only runtime"),
+            ("library", b"test-only library"),
+        ];
+        let mut files = BTreeMap::new();
+        for (name, bytes) in members {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+            files.insert(
+                name.to_owned(),
+                SdFile {
+                    sha256: hex::encode(Sha256::digest(bytes)),
+                    size_bytes: bytes.len() as u64,
+                },
+            );
+        }
+        zip.finish().unwrap();
+        let mut asset = SdAsset {
+            filename: "fixture.zip".into(),
+            sha256: sha256_file_hex(archive.path()).unwrap(),
+            size_bytes: archive.as_file().metadata().unwrap().len(),
+            binary: binary.into(),
+            binary_sha256: files[binary].sha256.clone(),
+            files,
+        };
+        let previous = tempfile::tempdir_in(dir.path()).unwrap();
+        fs::write(previous.path().join("old"), b"previous distribution").unwrap();
+        let stage = lumend::worker::private_tempdir_in(dir.path(), "runtime-").unwrap();
+        let good_archive = std::mem::replace(&mut asset.sha256, "0".repeat(64));
+        assert!(extract_sd_archive(archive.path(), stage.path(), &asset).is_err());
+        assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
+        asset.sha256 = good_archive;
+        let original = asset.binary_sha256.clone();
+        asset.binary_sha256 = "0".repeat(64);
+        asset.files.get_mut(binary).unwrap().sha256 = asset.binary_sha256.clone();
+        assert!(extract_sd_archive(archive.path(), stage.path(), &asset).is_err());
+        let stage_path = stage.path().to_owned();
+        drop(stage);
+        assert!(!stage_path.exists());
+        assert_eq!(
+            fs::read(previous.path().join("old")).unwrap(),
+            b"previous distribution"
+        );
+        asset.binary_sha256 = original.clone();
+        asset.files.get_mut(binary).unwrap().sha256 = original;
+        let stage = lumend::worker::private_tempdir_in(dir.path(), "runtime-").unwrap();
+        extract_sd_archive(archive.path(), stage.path(), &asset).unwrap();
+        assert!(verify_sd_distribution(stage.path(), &asset).is_ok());
+        fs::write(stage.path().join("library"), b"bad").unwrap();
+        assert!(verify_sd_distribution(stage.path(), &asset).is_err());
+        fs::write(stage.path().join("library"), b"test-only library").unwrap();
+        fs::write(stage.path().join("unexpected"), b"extra").unwrap();
+        assert!(verify_sd_distribution(stage.path(), &asset).is_err());
+    }
+
+    /// Optional release-asset qualification: explicitly supply a directory
+    /// containing all three upstream ZIPs named exactly as in the manifest.
+    #[test]
+    #[ignore = "requires downloaded, independently verified upstream release archives"]
+    fn sd_cli_extracts_all_real_release_archives() {
+        let input = PathBuf::from(
+            std::env::var_os("LUMEN_QUALIFICATION_ARCHIVES").expect("archive directory"),
+        );
+        let SdManifest { sd_cli, .. } = serde_json::from_str(MANAGED_RUNTIMES).unwrap();
+        for asset in sd_cli.artifacts.values() {
+            let temp =
+                lumend::worker::private_tempdir_in(&std::env::temp_dir(), "runtime-").unwrap();
+            let mut download = tempfile::NamedTempFile::new().unwrap();
+            std::io::copy(
+                &mut File::open(input.join(&asset.filename)).unwrap(),
+                &mut download,
+            )
+            .unwrap();
+            extract_sd_archive(download.path(), temp.path(), asset).unwrap();
+            assert!(verify_sd_distribution(temp.path(), asset).is_ok());
+        }
+    }
 
     #[test]
     fn select_pinned_asset_covers_supported_platforms_with_valid_digests() {

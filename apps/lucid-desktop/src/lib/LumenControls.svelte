@@ -26,6 +26,12 @@
     catch (e) { error = String(e); }
     finally { loading = false; }
   }
+  async function installRuntime() {
+    loading = true; error = "";
+    try { onStatus(await lumenApi.installRuntime()); }
+    catch (e) { error = String(e); }
+    finally { loading = false; }
+  }
   async function importModel() {
     loading = true; error = "";
     try {
@@ -48,8 +54,15 @@
   </label>
   <p>Choose headroom suitable for your hardware. Larger models may need 24 GiB or more; The LUCID engine reserves the GPU through the shared workload scheduler.</p>
   <details open={!status.configured}>
-    <summary>{status.configured ? "Operator-pinned image runtime configured" : "Trusted image runtime required"}</summary>
-    <p>Executable selection is disabled until signed runtime provisioning is available. Use an existing operator-pinned, owner-private <code>lumen-config.json</code> developer configuration. Runtime hashes are checked before execution.</p>
+    <summary>{status.managed_runtime ? "Managed image runtime configured" : status.configured ? "Operator-pinned developer runtime configured" : "Trusted image runtime required"}</summary>
+    <p>The managed runtime is downloaded from the pinned stable-diffusion.cpp release, verifies all installed files, and supports local generation only. Distributed generation requires separately qualified operator-provisioned components.</p>
+    {#if status.managed_runtime_available}
+      <button type="button" disabled={loading || disabled} onclick={installRuntime}>
+        {loading ? "Working…" : status.managed_runtime ? "Verify or repair managed runtime" : "Install managed runtime"}
+      </button>
+    {:else}
+      <p>No pinned managed distribution is available for this platform.</p>
+    {/if}
   </details>
   <details>
     <summary>Share image-generation GPU capacity</summary>

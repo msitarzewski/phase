@@ -3,7 +3,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { newUuid } from "./chatClient";
 
 export type LumenProfile = "sd15" | "flux3-klein" | "qwen-image-2.1-turbo";
-export interface LumenStatus { configured: boolean; max_vram_gib: number; cluster_enabled: boolean; distributed_ready: boolean | null; distributed_profiles?: LumenProfile[]; helper_configured?: boolean; share_images?: boolean; models: { alias: string; profile: LumenProfile }[] }
+export interface LumenStatus { configured: boolean; managed_runtime?: boolean; managed_runtime_available?: boolean; max_vram_gib: number; cluster_enabled: boolean; distributed_ready: boolean | null; distributed_profiles?: LumenProfile[]; helper_configured?: boolean; share_images?: boolean; models: { alias: string; profile: LumenProfile }[] }
 export interface LumenResult {
   model: string; width: number; height: number; seed: number; cid: string;
   route?: "local" | "distributed"; block_counts?: number[] | null; plan_sha256?: string | null;
@@ -33,7 +33,7 @@ export const lumenApi = {
   exportPng: (image: LumenResult) => invoke<boolean>("lumen_export_png", { cid: image.cid, dataUrl: image.data_url }),
   configureHelper: (runtime: string, device: string) => invoke<LumenStatus>("lumen_configure_helper", { runtime, device }),
   shareImages: (enabled: boolean) => invoke<LumenStatus>("lumen_share_images", { enabled }),
-  configure: (runtime: string) => invoke<LumenStatus>("lumen_configure_runtime", { runtime }),
+  installRuntime: () => invoke<LumenStatus>("lumen_configure_runtime", { confirmPermission: true }),
   importModel: (model: { alias: string; profile: LumenProfile; weights: string; text_encoder: string | null; vae: string | null }) =>
     invoke<LumenStatus>("lumen_import_model", { model }),
 };

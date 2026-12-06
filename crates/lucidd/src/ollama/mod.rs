@@ -1659,6 +1659,12 @@ async fn handle_image_status(
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
     }
+    if state.tor_socks5_proxy.is_some() {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"Image execution is disabled in Tor mode"}),
+        );
+    }
     let Some(engine) = monitor.image_engine else {
         return control_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1681,6 +1687,12 @@ async fn handle_image_config(
 ) -> Response {
     if let Some(response) = authorize_control(&state, request.headers()) {
         return response;
+    }
+    if state.tor_socks5_proxy.is_some() {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"Image execution is disabled in Tor mode"}),
+        );
     }
     let Some(engine) = monitor.image_engine else {
         return control_response(
@@ -1706,7 +1718,10 @@ async fn handle_image_config(
             )
         }
     };
-    match engine.update(update).await {
+    match engine
+        .update(update, state.tor_socks5_proxy.is_some())
+        .await
+    {
         Ok(status) => control_response(StatusCode::OK, status),
         Err(error) => control_response(
             StatusCode::BAD_REQUEST,
@@ -1722,6 +1737,12 @@ async fn handle_image_generate(
 ) -> Response {
     if let Some(response) = authorize_control(&state, request.headers()) {
         return response;
+    }
+    if state.tor_socks5_proxy.is_some() {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"Image execution is disabled in Tor mode"}),
+        );
     }
     let Some(engine) = monitor.image_engine else {
         return control_response(
