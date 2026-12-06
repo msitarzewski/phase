@@ -63,6 +63,36 @@ pub struct StoredToolCallRecord {
     pub output: Option<String>,
 }
 
+/// A special transcript entry. The only kind is `compaction`: its `content`
+/// is a model-written summary that stands in for every earlier message when
+/// the chat is next sent to a model. Earlier messages stay stored and visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoredMessageKind {
+    Compaction,
+}
+
+/// Unknown kinds (from a newer or edited file) load as ordinary messages
+/// instead of making the whole thread unreadable.
+fn deserialize_message_kind<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<StoredMessageKind>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// A missing or malformed flag reads as `false`.
+fn deserialize_lenient_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_bool()).unwrap_or(false))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredChatMessage {
     pub role: String,
@@ -89,6 +119,19 @@ pub struct StoredChatMessage {
     pub total_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commitment: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_message_kind"
+    )]
+    pub kind: Option<StoredMessageKind>,
+    /// The reply stopped at the output token limit; Desktop Chat offers Continue.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_lenient_bool"
+    )]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -745,6 +788,8 @@ mod tests {
                     eval_duration_ms: None,
                     total_duration_ms: None,
                     commitment: None,
+                    kind: None,
+                    truncated: false,
                 },
                 StoredChatMessage {
                     role: "assistant".to_string(),
@@ -760,8 +805,58 @@ mod tests {
                     eval_duration_ms: Some(900),
                     total_duration_ms: Some(1200),
                     commitment: None,
+                    kind: None,
+                    truncated: false,
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn compaction_markers_round_trip_and_unknown_kinds_degrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = sample_thread(&Uuid::new_v4().to_string(), "", "Plan the launch");
+        let mut marker = thread.messages[0].clone();
+        marker.role = "system".to_string();
+        marker.content = "The user is planning a launch.".to_string();
+        marker.kind = Some(StoredMessageKind::Compaction);
+        thread.messages.insert(1, marker);
+        thread.messages[2].truncated = true;
+        let saved = save_thread_to_dir(dir.path(), thread).unwrap();
+        let raw = fs::read_to_string(thread_file_path(dir.path(), &saved.id).unwrap()).unwrap();
+        assert!(raw.contains("\"kind\": \"compaction\""));
+        assert_eq!(
+            raw.matches("\"kind\"").count(),
+            1,
+            "ordinary messages omit kind"
+        );
+        assert_eq!(
+            raw.matches("\"truncated\"").count(),
+            1,
+            "complete replies omit truncated"
+        );
+        let loaded: StoredChatThread = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.messages[1].kind, Some(StoredMessageKind::Compaction));
+        assert_eq!(loaded.messages[0].kind, None);
+        assert!(loaded.messages[2].truncated);
+        assert!(!loaded.messages[0].truncated);
+        // The title still comes from the first user message.
+        assert_eq!(loaded.title, "Plan the launch");
+
+        for kind in [
+            serde_json::json!("future-kind"),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let message: StoredChatMessage = serde_json::from_value(serde_json::json!({
+                "role": "assistant",
+                "content": "hi",
+                "kind": kind,
+                "truncated": "yes",
+            }))
+            .unwrap();
+            assert_eq!(message.kind, None);
+            assert!(!message.truncated);
         }
     }
 

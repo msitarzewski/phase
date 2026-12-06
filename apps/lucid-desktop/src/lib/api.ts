@@ -44,6 +44,10 @@ export interface DaemonStatus {
   chat_app_url: string;
   llama_ctx_size: number;
   llama_kv_cache_q8?: boolean;
+  /** Desktop Chat reply length limit (`num_predict`), already bounded by the context window. */
+  chat_max_output_tokens?: number;
+  /** Summarize earlier turns automatically when a chat nears its context window. */
+  chat_auto_compact?: boolean;
   cluster_enabled?: boolean;
   cluster_helper_budget_bytes?: number | null;
   disk_budget_bytes?: number | null;
@@ -434,6 +438,8 @@ export const lucidApi = {
     chat_app_url?: string;
     llama_ctx_size?: number;
     llama_kv_cache_q8?: boolean;
+    chat_max_output_tokens?: number;
+    chat_auto_compact?: boolean;
   }) => invoke<DaemonStatus>("update_settings", { settings }),
   getPopoverState: () => invoke<PopoverStatePayload>("get_popover_state"),
   toggleSharing: (enabled: boolean) => invoke<DaemonStatus>("toggle_sharing", { enabled }),

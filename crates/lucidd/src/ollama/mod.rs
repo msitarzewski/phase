@@ -62,7 +62,15 @@ use crate::router::{
 /// `options.num_predict` / `max_tokens`. Remote executors reject unbounded
 /// manifests, while `llama.cpp` and `policy.toml` keep independent ceilings.
 const DEFAULT_MAX_TOKENS: u32 = 4096;
-const MAX_HTTP_MAX_TOKENS: u32 = 8192;
+/// Largest generation a local HTTP request may ask for. It applies in full
+/// only when this node executes the job (local or Trusted Circle sharded);
+/// see [`MAX_PEER_MAX_TOKENS`].
+const MAX_HTTP_MAX_TOKENS: u32 = 16384;
+/// Bound for a manifest signed for a network peer. Peers refuse manifests
+/// above their operator `max_tokens_ceiling` (default 8192), so a longer local
+/// request is capped before signing instead of being sent only to be refused.
+/// Also the `max_output_tokens` advertised to OpenAI-compatible clients.
+const MAX_PEER_MAX_TOKENS: u32 = 8192;
 /// Local HTTP input bound in bytes (UTF-8), sized for 128K–256K-token
 /// contexts on this node's own worker; tool requests share it. Peer relays
 /// keep their own 256 KiB bound (`router::MAX_PROMPT_CHARS`,
@@ -5057,11 +5065,14 @@ fn parse_ollama_options(
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     for (wire_key, value) in object {
         if wire_key == "num_predict" {
+            let bound_error = || {
+                format!("options.num_predict must be an integer within 1..={MAX_HTTP_MAX_TOKENS}")
+            };
             let Some(requested) = value.as_u64() else {
-                return Err("options.num_predict must be an integer within 1..=8192".to_string());
+                return Err(bound_error());
             };
             if !(1..=u64::from(MAX_HTTP_MAX_TOKENS)).contains(&requested) {
-                return Err("options.num_predict must be an integer within 1..=8192".to_string());
+                return Err(bound_error());
             }
             max_tokens = requested as u32;
             continue;
@@ -5091,6 +5102,15 @@ fn parse_ollama_options(
         sampling.params.insert(protocol_key.to_string(), encoded);
     }
     Ok((sampling, max_tokens))
+}
+
+/// The generation bound signed into a manifest for `via`: requests relayed to
+/// a network peer never exceed [`MAX_PEER_MAX_TOKENS`].
+fn max_tokens_for_route(via: &RouteVia, requested: u32) -> u32 {
+    match via {
+        RouteVia::Peer { .. } => requested.min(MAX_PEER_MAX_TOKENS),
+        RouteVia::Local | RouteVia::TrustedCircleSharded | RouteVia::Refused { .. } => requested,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -5175,7 +5195,7 @@ async fn handle_generate(
         prompt: Some(prompt),
         resume_from: None,
         sampling,
-        max_tokens: Some(max_tokens),
+        max_tokens: Some(max_tokens_for_route(&decision.via, max_tokens)),
         stream: stream_mode,
         tools: Vec::new(),
         tool_choice: None,
@@ -5495,7 +5515,7 @@ async fn handle_chat(
     // (all tool fields empty), so their canonical bytes are unchanged.
     job.model_cid = model_cid;
     job.sampling = sampling;
-    job.max_tokens = Some(max_tokens);
+    job.max_tokens = Some(max_tokens_for_route(&decision.via, max_tokens));
     let job_spec = JobSpec::Inference(job);
 
     // Real signed manifest. M5 swapped the pseudo-manifest UUID for a

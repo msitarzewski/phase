@@ -52,6 +52,13 @@ export interface ChatDone {
   evidence: ChatEvidence | null;
   tool_calls: ChatToolCall[];
   usage?: ChatUsage | null;
+  /** `length` when the reply stopped at the output token limit. */
+  done_reason?: "length" | "stop" | null;
+}
+
+export interface StreamChatOptions {
+  /** Lowers (never raises) the reply length configured in Settings. */
+  maxOutputTokens?: number;
 }
 
 interface ChatError {
@@ -92,6 +99,10 @@ export interface StoredChatMessage {
   eval_duration_ms?: number | null;
   total_duration_ms?: number | null;
   commitment?: string | null;
+  /** `compaction` marks a summary that stands in for earlier turns. */
+  kind?: "compaction" | null;
+  /** The reply stopped at the output token limit. */
+  truncated?: boolean;
 }
 
 export interface StoredChatThread {
@@ -274,6 +285,7 @@ export async function streamChatMessage(
   signal: AbortSignal,
   onChunk: (chunk: ChatChunk) => void,
   tools?: unknown[],
+  options?: StreamChatOptions,
 ): Promise<ChatDone> {
   const requestId = newUuid();
   const window = getCurrentWebviewWindow();
@@ -315,6 +327,7 @@ export async function streamChatMessage(
       messages,
       localOnly,
       tools: tools && tools.length > 0 ? tools : null,
+      maxOutputTokens: options?.maxOutputTokens ?? null,
     });
     // Wait for the native command to register the request before asking it to stop.
     signal.addEventListener("abort", cancel, { once: true });

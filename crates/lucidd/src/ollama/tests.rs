@@ -757,11 +757,39 @@ fn ollama_options_are_bounded_and_signed_into_sampling() {
 }
 
 #[test]
+fn local_requests_may_ask_for_long_replies_but_peer_manifests_stay_bounded() {
+    let (_, max_tokens) =
+        parse_ollama_options(Some(&serde_json::json!({"num_predict": 16384}))).unwrap();
+    assert_eq!(max_tokens, 16384);
+    let error = parse_ollama_options(Some(&serde_json::json!({"num_predict": 16385}))).unwrap_err();
+    assert_eq!(
+        error,
+        "options.num_predict must be an integer within 1..=16384"
+    );
+
+    for via in [RouteVia::Local, RouteVia::TrustedCircleSharded] {
+        assert_eq!(max_tokens_for_route(&via, 16384), 16384);
+        assert_eq!(max_tokens_for_route(&via, 4096), 4096);
+    }
+    let peer = RouteVia::Peer {
+        peer_id: PeerId::random(),
+    };
+    assert_eq!(max_tokens_for_route(&peer, 16384), MAX_PEER_MAX_TOKENS);
+    assert_eq!(max_tokens_for_route(&peer, 8192), 8192);
+    assert_eq!(max_tokens_for_route(&peer, 1024), 1024);
+    // The policy default that peers enforce on inbound manifests.
+    assert_eq!(
+        crate::policy::PolicyConfig::default().max_tokens_ceiling,
+        MAX_PEER_MAX_TOKENS
+    );
+}
+
+#[test]
 fn ollama_options_refuse_unknown_unbounded_and_duplicate_controls() {
     for options in [
         serde_json::json!({"future_backend_knob": true}),
         serde_json::json!({"num_predict": 0}),
-        serde_json::json!({"num_predict": 8193}),
+        serde_json::json!({"num_predict": 16385}),
         serde_json::json!({"repeat_penalty": 1.1, "repetition_penalty": 1.2}),
         serde_json::json!(["not", "an", "object"]),
     ] {

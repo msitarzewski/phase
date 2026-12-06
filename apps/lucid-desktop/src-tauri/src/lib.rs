@@ -121,6 +121,27 @@ fn llama_spawn_args(prefs: &DesktopPrefs) -> Vec<String> {
     args
 }
 
+fn default_chat_output_tokens() -> u32 {
+    chat::DEFAULT_CHAT_OUTPUT_TOKENS
+}
+
+fn default_chat_auto_compact() -> bool {
+    true
+}
+
+/// A missing, corrupt or unknown stored reply length loads as the default;
+/// the context-window ceiling is applied where the limit is used.
+fn deserialize_chat_output_tokens<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .filter(|tokens| chat::ALLOWED_CHAT_OUTPUT_TOKENS.contains(tokens))
+        .unwrap_or_else(default_chat_output_tokens))
+}
+
 fn deserialize_llama_ctx_size<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<u32, D::Error> {
@@ -185,6 +206,15 @@ struct DesktopPrefs {
     llama_ctx_size: u32,
     #[serde(default)]
     llama_kv_cache_q8: bool,
+    /// Desktop Chat reply length (`num_predict`); see `chat::ALLOWED_CHAT_OUTPUT_TOKENS`.
+    #[serde(
+        default = "default_chat_output_tokens",
+        deserialize_with = "deserialize_chat_output_tokens"
+    )]
+    chat_max_output_tokens: u32,
+    /// Summarize earlier turns automatically when a chat nears its context window.
+    #[serde(default = "default_chat_auto_compact")]
+    chat_auto_compact: bool,
     #[serde(default)]
     theme: ThemePreference,
     #[serde(default)]
@@ -211,6 +241,8 @@ impl Default for DesktopPrefs {
             chat_app_url: DEFAULT_CHAT_URL.to_string(),
             llama_ctx_size: default_llama_ctx_size(),
             llama_kv_cache_q8: false,
+            chat_max_output_tokens: default_chat_output_tokens(),
+            chat_auto_compact: default_chat_auto_compact(),
             theme: ThemePreference::System,
             save_chat_history: false,
             window_width: None,
@@ -696,6 +728,10 @@ struct SettingsPatch {
     llama_ctx_size: Option<u32>,
     #[serde(skip_serializing)]
     llama_kv_cache_q8: Option<bool>,
+    #[serde(skip_serializing)]
+    chat_max_output_tokens: Option<u32>,
+    #[serde(skip_serializing)]
+    chat_auto_compact: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -1499,6 +1535,17 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
             "llama_kv_cache_q8".to_string(),
             serde_json::json!(prefs.llama_kv_cache_q8),
         );
+        obj.insert(
+            "chat_max_output_tokens".to_string(),
+            serde_json::json!(chat::effective_chat_output_tokens(
+                prefs.chat_max_output_tokens,
+                prefs.llama_ctx_size
+            )),
+        );
+        obj.insert(
+            "chat_auto_compact".to_string(),
+            serde_json::json!(prefs.chat_auto_compact),
+        );
     }
 
     let models_json = models_res?;
@@ -1713,6 +1760,18 @@ async fn update_settings(
         .map_err(|e| e.to_string())?;
     let payload = settings.daemon_payload().map_err(|e| e.to_string())?;
     let _update = ctrl.settings_update.lock().await;
+    // Validate the reply length against the window it will run with before
+    // anything is applied, so a refusal leaves every setting unchanged.
+    let output_tokens = match settings.chat_max_output_tokens {
+        Some(tokens) => {
+            let ctx = match context_size {
+                Some(size) => size,
+                None => ctrl.prefs.lock().await.llama_ctx_size,
+            };
+            Some(chat::validate_chat_output_tokens(tokens, ctx).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
 
     let daemon_restart = if let Some(payload) = payload {
         let response = ctrl
@@ -1744,6 +1803,19 @@ async fn update_settings(
     if let Some(url) = chat_url {
         next.chat_app_url = url;
     }
+    if let Some(tokens) = output_tokens {
+        next.chat_max_output_tokens = tokens;
+    }
+    // A smaller context window can no longer offer the extended reply length.
+    let clamped_output =
+        chat::effective_chat_output_tokens(next.chat_max_output_tokens, next.llama_ctx_size);
+    let output_changed = clamped_output != next.chat_max_output_tokens || output_tokens.is_some();
+    next.chat_max_output_tokens = clamped_output;
+    if let Some(auto_compact) = settings.chat_auto_compact {
+        next.chat_auto_compact = auto_compact;
+    }
+    let save_local_prefs =
+        update_chat_url || output_changed || settings.chat_auto_compact.is_some();
 
     let ov = if prefs_restart {
         let app = &app;
@@ -1754,7 +1826,7 @@ async fn update_settings(
         })
         .await
     } else {
-        if update_chat_url {
+        if save_local_prefs {
             save_prefs(&ctrl.state_dir, &next).map_err(|e| e.to_string())?;
             *ctrl.prefs.lock().await = next;
         }
@@ -3473,6 +3545,49 @@ mod tests {
         let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
         assert_eq!(prefs.llama_ctx_size, 262144);
         assert!(prefs.llama_kv_cache_q8);
+    }
+
+    #[test]
+    fn desktop_prefs_load_chat_limits_safely() {
+        let legacy = serde_json::json!({"api_port": 8080, "chat_app_url": "http://localhost:4000"});
+        let prefs: DesktopPrefs = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(prefs.chat_max_output_tokens, 4096);
+        assert!(prefs.chat_auto_compact);
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!(3000),
+            serde_json::json!(1_000_000),
+            serde_json::json!("16384"),
+            serde_json::Value::Null,
+        ] {
+            let mut saved = legacy.clone();
+            saved["chat_max_output_tokens"] = value;
+            let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
+            assert_eq!(prefs.chat_max_output_tokens, 4096);
+            assert_eq!(prefs.api_port, 8080);
+        }
+        let mut saved = legacy;
+        saved["chat_max_output_tokens"] = serde_json::json!(16384);
+        saved["chat_auto_compact"] = serde_json::json!(false);
+        let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
+        assert_eq!(prefs.chat_max_output_tokens, 16384);
+        assert!(!prefs.chat_auto_compact);
+        let round_trip: DesktopPrefs =
+            serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+        assert_eq!(round_trip.chat_max_output_tokens, 16384);
+        assert!(!round_trip.chat_auto_compact);
+    }
+
+    #[test]
+    fn chat_settings_stay_desktop_local() {
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
+            "chat_max_output_tokens": 8192,
+            "chat_auto_compact": false,
+        }))
+        .unwrap();
+        assert_eq!(patch.chat_max_output_tokens, Some(8192));
+        assert_eq!(patch.chat_auto_compact, Some(false));
+        assert!(patch.daemon_payload().unwrap().is_none());
     }
 
     #[test]

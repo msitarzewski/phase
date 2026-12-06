@@ -125,8 +125,10 @@ const LLAMA_SERVER_HARDENING_ARGS: [&str; 5] = [
 const SUPERVISOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Defense-in-depth ceiling enforced by the worker even when a caller bypasses
-/// the router's operator-configured `max_tokens_ceiling`.
-const MAX_N_PREDICT: u32 = 8192;
+/// the HTTP and router bounds. It matches the local HTTP bound (16384); jobs
+/// from network peers are refused above the operator's `max_tokens_ceiling`
+/// (default 8192) before they reach the worker.
+const MAX_N_PREDICT: u32 = 16384;
 
 /// A missing client limit must never inherit llama.cpp's backend default,
 /// which may be unlimited. Default to 4096 tokens (matching LUCID Desktop)

@@ -192,6 +192,10 @@
   let pendingContextSize = $state<number | null>(null);
   let contextSizeError = $state<string | null>(null);
   let pendingKvCacheQ8 = $state<boolean | null>(null);
+  let pendingOutputTokens = $state<number | null>(null);
+  let outputTokensError = $state<string | null>(null);
+  let pendingAutoCompact = $state<boolean | null>(null);
+  let autoCompactError = $state<string | null>(null);
   let themePref = $state<ThemePreference>("system");
   let savingTheme = $state(false);
   let kvCacheQ8Error = $state<string | null>(null);
@@ -907,6 +911,36 @@
       await refresh(true);
     } finally {
       pendingKvCacheQ8 = null;
+    }
+  }
+
+  async function handleOutputTokensChange(tokens: number) {
+    pendingOutputTokens = tokens;
+    outputTokensError = null;
+    try {
+      const status = await lucidApi.updateSettings({ chat_max_output_tokens: tokens });
+      if (overview) overview = { ...overview, status };
+      showToast("Reply length limit updated");
+    } catch (err) {
+      outputTokensError = err instanceof Error ? err.message : String(err);
+      await refresh(true);
+    } finally {
+      pendingOutputTokens = null;
+    }
+  }
+
+  async function handleAutoCompactChange(enabled: boolean) {
+    pendingAutoCompact = enabled;
+    autoCompactError = null;
+    try {
+      const status = await lucidApi.updateSettings({ chat_auto_compact: enabled });
+      if (overview) overview = { ...overview, status };
+      showToast(enabled ? "Auto-compact enabled" : "Auto-compact disabled");
+    } catch (err) {
+      autoCompactError = err instanceof Error ? err.message : String(err);
+      await refresh(true);
+    } finally {
+      pendingAutoCompact = null;
     }
   }
 
@@ -1666,6 +1700,9 @@
         bare
         consumerMode={consumerView}
         torActive={Boolean(overview?.status.tor_socks5_active)}
+        contextSize={overview?.status.llama_ctx_size}
+        outputTokenLimit={overview?.status.chat_max_output_tokens}
+        autoCompact={overview?.status.chat_auto_compact ?? true}
       />
     {:else if showBootLoading}
       <div class="welcome-stage">
@@ -3275,6 +3312,47 @@
           </div>
         </div>
       {/if}
+
+      <div class="field">
+        <label for="reply-length">Reply Length Limit</label>
+        <select
+          id="reply-length"
+          value={pendingOutputTokens ?? overview.status.chat_max_output_tokens ?? 4096}
+          disabled={pendingOutputTokens !== null || pendingContextSize !== null}
+          aria-describedby="reply-length-help"
+          onchange={(event) => handleOutputTokensChange(Number(event.currentTarget.value))}
+        >
+          <option value={1024}>1K tokens</option>
+          <option value={2048}>2K tokens</option>
+          <option value={4096}>4K tokens (Default)</option>
+          <option value={8192}>8K tokens</option>
+          <option value={16384} disabled={overview.status.llama_ctx_size < 32768}>
+            16K tokens{overview.status.llama_ctx_size < 32768 ? " (needs a 32K Context Window)" : ""}
+          </option>
+        </select>
+        <div class="row-help" id="reply-length-help">
+          Longest reply Desktop Chat asks for. A reply that reaches it offers Continue. Replies served by network peers stay capped at 8K.
+        </div>
+        {#if outputTokensError}<div class="row-help" role="alert">{outputTokensError}</div>{/if}
+      </div>
+
+      <div class="field kv-cache-field">
+        <label class="kv-toggle-label" for="chat-auto-compact">
+          <input
+            id="chat-auto-compact"
+            type="checkbox"
+            checked={pendingAutoCompact ?? overview.status.chat_auto_compact ?? true}
+            disabled={pendingAutoCompact !== null}
+            aria-describedby="chat-auto-compact-help"
+            onchange={(event) => handleAutoCompactChange(event.currentTarget.checked)}
+          />
+          <span>Auto-compact long chats</span>
+        </label>
+        <div class="row-help" id="chat-auto-compact-help">
+          Near 85% of the context window, the active model summarizes earlier turns; your full scrollback stays visible. When off, the oldest turns are left out of the request instead.
+        </div>
+        {#if autoCompactError}<div class="row-help" role="alert">{autoCompactError}</div>{/if}
+      </div>
 
       <div class="card compact">
         <div class="toggle-row">

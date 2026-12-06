@@ -766,7 +766,7 @@ pub(super) async fn handle_models(
             "created": caps.advertised_at / 1_000,
             "owned_by": "lucid",
             "context_length": caps.context_length,
-            "max_output_tokens": MAX_HTTP_MAX_TOKENS.min(caps.context_length),
+            "max_output_tokens": MAX_PEER_MAX_TOKENS.min(caps.context_length),
             "tools": crate::router::tools::backend_supports_tool_calling(&caps.backend),
             "vision": caps.supports_vision(),
         }]);
@@ -823,7 +823,7 @@ pub(super) async fn handle_models(
                 "created": created,
                 "owned_by": "lucid",
                 "context_length": context_length,
-                "max_output_tokens": MAX_HTTP_MAX_TOKENS.min(context_length),
+                "max_output_tokens": MAX_PEER_MAX_TOKENS.min(context_length),
                 "tools": tools,
                 "vision": vision,
             })
