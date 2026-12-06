@@ -17,7 +17,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::Read as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,8 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{State, WebviewWindow};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tauri::{AppHandle, State, WebviewWindow};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use url::Url;
@@ -42,7 +43,68 @@ const MANAGED_RUNTIMES_JSON: &str = include_str!("../managed-runtimes.json");
 const MAX_MANAGED_NODE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TOOL_OUTPUT_CHARS: usize = 48_000;
 const MAX_FETCH_BODY_BYTES: usize = 256 * 1024;
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const MAX_LOCAL_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_WEB_REDIRECTS: usize = 4;
+const WEB_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_APPROVED_FOLDERS: usize = 32;
+const MAX_STDIO_MCP_COMMAND_CHARS: usize = 512;
+const MAX_STDIO_MCP_ARGS: usize = 64;
+const MAX_STDIO_MCP_ARGS_TOTAL_CHARS: usize = 2_048;
+const MAX_STDIO_MCP_ENV_ENTRIES: usize = 64;
+const MAX_HTTP_MCP_URL_CHARS: usize = 2_048;
+const MAX_HTTP_MCP_HEADERS: usize = 32;
+
+/// Documented minimal inherited environment allowlist for stdio MCP children.
+/// All other parent process environment variables (such as cloud/API tokens or
+/// unrelated secrets) are stripped via `Command::env_clear()`.
+/// - Unix (`HOME`, `USER`, `LOGNAME`, `TMPDIR`/`TMP`/`TEMP`, `LANG`/`LC_*`,
+///   `XDG_*`, `DISPLAY`/`WAYLAND_DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`,
+///   `SSL_CERT_FILE`/`SSL_CERT_DIR`): required by managed Node.js/npm/npx
+///   caches, Python/uv user dirs, UTF-8 stdio, TLS roots, and GUI browser launch.
+/// - Windows (`SystemRoot`, `WINDIR`, `ComSpec`, `SYSTEMDRIVE`, `PATHEXT`,
+///   `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`,
+///   `PROGRAMDATA`, `TEMP`, `TMP`, `OS`, `NUMBER_OF_PROCESSORS`,
+///   `PROCESSOR_ARCHITECTURE`): required for DLL loading, `.cmd` shim execution
+///   (`npx.cmd`), npm/Chrome AppData paths, and Node.js libuv runtime.
+const STDIO_MCP_ALLOWED_INHERITED_ENV: &[&str] = &[
+    // Cross-platform / Unix essentials
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    // Windows essentials (DLL loading, .cmd shims, managed Node/npm & Chrome)
+    "SystemRoot",
+    "WINDIR",
+    "ComSpec",
+    "SYSTEMDRIVE",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
 /// Startup / `tools/list` timeout allows cold `npx -y` package download on
 /// first enable (e.g. Google's `chrome-devtools-mcp`).
 const MCP_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -192,6 +254,16 @@ pub struct McpServerConfig {
     pub tools_cache_ttl_ms: Option<u64>,
     #[serde(default)]
     pub preferred_browser_executable: Option<String>,
+    /// Rust-owned SHA-256 fingerprint of the natively confirmed stdio
+    /// executable configuration (`command`, `args`, `env`, and
+    /// `preferred_browser_executable`). Never trusted from WebView IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_stdio_fingerprint: Option<String>,
+    /// Rust-owned SHA-256 fingerprint of the natively confirmed Streamable HTTP
+    /// endpoint configuration (`url` and sorted `headers`). Never trusted from
+    /// WebView IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_http_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +280,10 @@ pub struct ToolsHubState {
     pub always_allowed_tools: Vec<String>,
     #[serde(default)]
     pub always_allow_all_tools: bool,
+    /// Rust-owned SHA-256 pins of custom (non-detected) browser executables
+    /// explicitly confirmed by the operator through a native dialog.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub approved_custom_browsers: HashMap<String, String>,
 }
 
 impl Default for ToolsHubState {
@@ -219,6 +295,7 @@ impl Default for ToolsHubState {
             system_prompt: String::new(),
             always_allowed_tools: Vec::new(),
             always_allow_all_tools: false,
+            approved_custom_browsers: HashMap::new(),
         }
     }
 }
@@ -929,6 +1006,7 @@ fn is_forbidden_host_ip(ip: IpAddr) -> bool {
 }
 
 fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -936,17 +1014,43 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // "This host on this network" 0.0.0.0/8
+        || octets[0] == 0
         // Shared CGNAT 100.64.0.0/10
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // Benchmarking 198.18.0.0/15
+        || (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18)
+        // Reserved 240.0.0.0/4
+        || octets[0] >= 240
 }
 
 fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let nat64_well_known_v4 = if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        ))
+    } else {
+        None
+    };
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        || (ip.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-        || (ip.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+        || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation 2001:db8::/32
         || ip.to_ipv4_mapped().is_some_and(is_forbidden_v4)
+        || ip.to_ipv4().is_some_and(is_forbidden_v4)
+        || nat64_well_known_v4.is_some_and(is_forbidden_v4)
 }
 
 pub(crate) fn validate_outbound_web_url(raw: &str, tor_active: bool) -> Result<Url> {
@@ -958,15 +1062,20 @@ pub(crate) fn validate_outbound_web_url(raw: &str, tor_active: bool) -> Result<U
     if !url.username().is_empty() || url.password().is_some() {
         bail!("URLs with embedded credentials are not allowed.");
     }
-    let host = url
+    let host_raw = url
         .host_str()
         .ok_or_else(|| anyhow!("URL must include a hostname."))?
         .to_ascii_lowercase();
-    if host == "localhost"
+    let host = host_raw.trim_end_matches('.');
+    if host.is_empty()
+        || host == "localhost"
+        || host == "ip6-localhost"
+        || host == "ip6-loopback"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
         || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
     {
         bail!("Local and private network hostnames are blocked.");
     }
@@ -981,19 +1090,155 @@ pub(crate) fn validate_outbound_web_url(raw: &str, tor_active: bool) -> Result<U
     Ok(url)
 }
 
-fn build_web_client(tor_proxy: Option<std::net::SocketAddr>) -> Result<reqwest::Client> {
+fn validate_resolved_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        bail!("Host did not resolve to any IP address.");
+    }
+    for addr in &addrs {
+        if is_forbidden_host_ip(addr.ip()) {
+            bail!("Resolved destination address is loopback or private and is blocked.");
+        }
+    }
+    Ok(addrs)
+}
+
+async fn resolve_clearnet_host(host: String, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return validate_resolved_addrs(vec![SocketAddr::new(ip, port)]);
+    }
+    let lookup_host = host.clone();
+    let resolved = timeout(
+        WEB_DNS_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            (lookup_host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>())
+        }),
+    )
+    .await
+    .map_err(|_| anyhow!("DNS resolution timed out."))?
+    .context("DNS resolution task failed")?
+    .with_context(|| format!("DNS resolution failed for host '{host}'"))?;
+    validate_resolved_addrs(resolved)
+}
+
+fn build_web_client(
+    tor_proxy: Option<SocketAddr>,
+    pinned_resolve: Option<(&str, &[SocketAddr])>,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(WEB_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(4))
+        // Always disable automatic redirects so every hop is validated and
+        // (in clearnet) DNS-pinned before any socket connection is opened.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("Mozilla/5.0 (compatible; LUCID-Desktop/0.2)");
     if let Some(proxy_addr) = tor_proxy {
-        // socks5h forces DNS resolution inside Tor (zero local DNS leaks).
+        // socks5h forces DNS resolution inside Tor (zero local DNS leaks)
+        // with no clearnet fallback.
         let proxy_url = format!("socks5h://{proxy_addr}");
         let proxy = reqwest::Proxy::all(&proxy_url).context("configure Tor SOCKS5h proxy")?;
         builder = builder.proxy(proxy);
+    } else {
+        // Clearnet mode must never silently route through ambient proxy env
+        // vars, which could bypass destination IP validation.
+        builder = builder.no_proxy();
+        if let Some((host, addrs)) = pinned_resolve {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
     }
     builder.build().context("build outbound web HTTP client")
+}
+
+fn resolve_redirect_target(
+    current_url: &Url,
+    headers: &reqwest::header::HeaderMap,
+    tor_active: bool,
+) -> Result<Url> {
+    let location = headers
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Redirect response missing valid Location header."))?;
+    let next_url = current_url
+        .join(location)
+        .context("Invalid redirect Location URL")?;
+    validate_outbound_web_url(next_url.as_str(), tor_active)
+        .map_err(|err| anyhow!("Blocked redirect target: {err}"))
+}
+
+async fn send_validated_web_get_with_resolver<F, Fut>(
+    initial_url: Url,
+    initial_query: Option<&[(&str, &str)]>,
+    tor_proxy: Option<SocketAddr>,
+    mut resolver: F,
+) -> Result<(reqwest::Response, Url)>
+where
+    F: FnMut(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SocketAddr>>>,
+{
+    let tor_active = tor_proxy.is_some();
+    let mut current_url = validate_outbound_web_url(initial_url.as_str(), tor_active)?;
+    if let Some(query) = initial_query {
+        let mut pairs = current_url.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
+        }
+    }
+
+    for hop in 0..=MAX_WEB_REDIRECTS {
+        let client = if tor_active {
+            // In Tor mode, never perform local DNS resolution; socks5h://
+            // resolves the hostname remotely inside the Tor circuit.
+            build_web_client(tor_proxy, None)?
+        } else {
+            let host = current_url
+                .host_str()
+                .ok_or_else(|| anyhow!("URL must include a hostname."))?
+                .to_string();
+            let port = current_url
+                .port_or_known_default()
+                .ok_or_else(|| anyhow!("URL scheme has no default port."))?;
+            let addrs = validate_resolved_addrs(resolver(host.clone(), port).await?)?;
+            let pin_host = host.trim_matches(['[', ']']);
+            build_web_client(None, Some((pin_host, &addrs)))?
+        };
+
+        let resp = client.get(current_url.clone()).send().await?;
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            if hop >= MAX_WEB_REDIRECTS {
+                bail!("Too many redirects (maximum {MAX_WEB_REDIRECTS}).");
+            }
+            current_url = resolve_redirect_target(&current_url, resp.headers(), tor_active)?;
+            continue;
+        }
+        return Ok((resp, current_url));
+    }
+
+    bail!("Too many redirects (maximum {MAX_WEB_REDIRECTS}).")
+}
+
+async fn send_validated_web_get(
+    initial_url: Url,
+    initial_query: Option<&[(&str, &str)]>,
+    tor_proxy: Option<SocketAddr>,
+) -> Result<(reqwest::Response, Url)> {
+    send_validated_web_get_with_resolver(
+        initial_url,
+        initial_query,
+        tor_proxy,
+        resolve_clearnet_host,
+    )
+    .await
 }
 
 async fn read_bounded_text(mut response: reqwest::Response) -> Result<String> {
@@ -1176,17 +1421,6 @@ async fn run_web_search(
         .unwrap_or(5)
         .clamp(1, 8) as usize;
 
-    let client = match build_web_client(tor_proxy) {
-        Ok(c) => c,
-        Err(err) => {
-            return ToolExecutionResult {
-                ok: false,
-                output: err.to_string(),
-                source,
-            };
-        }
-    };
-
     let endpoints: &[&str] = if tor_proxy.is_some() {
         &[DDG_ONION_HTML_URL, DDG_CLEARNET_HTML_URL]
     } else {
@@ -1195,9 +1429,13 @@ async fn run_web_search(
 
     let mut last_error = String::new();
     for endpoint in endpoints {
-        let resp = client.get(*endpoint).query(&[("q", query)]).send().await;
+        let Ok(endpoint_url) = Url::parse(endpoint) else {
+            last_error = "Invalid search endpoint URL.".to_string();
+            continue;
+        };
+        let resp = send_validated_web_get(endpoint_url, Some(&[("q", query)]), tor_proxy).await;
         match resp {
-            Ok(response) if response.status().is_success() => {
+            Ok((response, _final_url)) if response.status().is_success() => {
                 let html = match read_bounded_text(response).await {
                     Ok(h) => h,
                     Err(err) => {
@@ -1236,7 +1474,7 @@ async fn run_web_search(
                     source,
                 };
             }
-            Ok(response) => {
+            Ok((response, _)) => {
                 last_error = format!(
                     "Search endpoint returned HTTP {}",
                     response.status().as_u16()
@@ -1278,26 +1516,8 @@ async fn run_web_fetch(
             };
         }
     };
-    let client = match build_web_client(tor_proxy) {
-        Ok(c) => c,
-        Err(err) => {
-            return ToolExecutionResult {
-                ok: false,
-                output: err.to_string(),
-                source,
-            };
-        }
-    };
-    match client.get(url.clone()).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let final_url = resp.url().clone();
-            if let Err(err) = validate_outbound_web_url(final_url.as_str(), tor_proxy.is_some()) {
-                return ToolExecutionResult {
-                    ok: false,
-                    output: format!("Blocked redirect target: {err}"),
-                    source,
-                };
-            }
+    match send_validated_web_get(url.clone(), None, tor_proxy).await {
+        Ok((resp, final_url)) if resp.status().is_success() => {
             let content_type = resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -1324,7 +1544,7 @@ async fn run_web_fetch(
                 },
             }
         }
-        Ok(resp) => ToolExecutionResult {
+        Ok((resp, _)) => ToolExecutionResult {
             ok: false,
             output: format!("HTTP {} fetching {}", resp.status().as_u16(), url),
             source,
@@ -1337,12 +1557,19 @@ async fn run_web_fetch(
     }
 }
 
-fn resolve_approved_path(requested: &str, allowed_folders: &[String]) -> Result<PathBuf> {
+fn resolve_approved_path(
+    requested: &str,
+    allowed_folders: &[String],
+    state_dir: &Path,
+) -> Result<PathBuf> {
     if allowed_folders.is_empty() {
         bail!("No local folders have been approved in Tools.");
     }
     let candidate = PathBuf::from(requested.trim());
     let canonical = fs::canonicalize(&candidate).context("Path does not exist")?;
+    if is_excluded_skill_path(&canonical, state_dir) {
+        bail!("Access denied: path is inside a protected state, config, or key directory.");
+    }
     for root in allowed_folders {
         if let Ok(canon_root) = fs::canonicalize(root) {
             if canonical.starts_with(&canon_root) {
@@ -1356,6 +1583,7 @@ fn resolve_approved_path(requested: &str, allowed_folders: &[String]) -> Result<
 fn run_list_local_folder(
     args: &serde_json::Value,
     allowed_folders: &[String],
+    state_dir: &Path,
 ) -> ToolExecutionResult {
     let source = "Built-in · Files".to_string();
     let requested = args
@@ -1379,7 +1607,7 @@ fn run_list_local_folder(
         };
     };
 
-    let target = match resolve_approved_path(path_str, allowed_folders) {
+    let target = match resolve_approved_path(path_str, allowed_folders, state_dir) {
         Ok(p) => p,
         Err(err) => {
             return ToolExecutionResult {
@@ -1421,13 +1649,14 @@ fn run_list_local_folder(
 fn run_read_local_file(
     args: &serde_json::Value,
     allowed_folders: &[String],
+    state_dir: &Path,
 ) -> ToolExecutionResult {
     let source = "Built-in · Files".to_string();
     let requested = args
         .get("path")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    let target = match resolve_approved_path(requested, allowed_folders) {
+    let target = match resolve_approved_path(requested, allowed_folders, state_dir) {
         Ok(p) => p,
         Err(err) => {
             return ToolExecutionResult {
@@ -1648,15 +1877,423 @@ fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
         "env": env_pairs,
         "url": server.url.trim(),
         "headers": header_pairs,
+        "preferred_browser_executable": server.preferred_browser_executable.as_deref().map(str::trim),
     })
     .to_string()
 }
 
+/// Canonical SHA-256 fingerprint of a stdio MCP server's executable surface
+/// (`command`, `args`, `env`, and `preferred_browser_executable`). Metadata-only
+/// edits (server name, tool toggles, status) do not alter this fingerprint.
+fn mcp_stdio_exec_fingerprint(server: &McpServerConfig) -> String {
+    let mut env_pairs: Vec<(&str, &str)> = server
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let payload = serde_json::json!({
+        "command": server.command.trim(),
+        "args": server.args,
+        "env": env_pairs,
+        "preferred_browser_executable": server
+            .preferred_browser_executable
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    })
+    .to_string();
+    hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+fn is_stdio_mcp_approved(server: &McpServerConfig) -> bool {
+    if server.transport != McpTransport::Stdio {
+        return true;
+    }
+    let expected = mcp_stdio_exec_fingerprint(server);
+    server.approved_stdio_fingerprint.as_deref() == Some(expected.as_str())
+}
+
+fn validate_stdio_mcp_limits(server: &McpServerConfig) -> Result<()> {
+    let command = server.command.trim();
+    if command.is_empty() {
+        bail!("Server command is required for stdio MCP servers.");
+    }
+    if command.chars().count() > MAX_STDIO_MCP_COMMAND_CHARS
+        || command.contains('\0')
+        || command.contains('\n')
+        || command.contains('\r')
+    {
+        bail!(
+            "Stdio MCP command exceeds {MAX_STDIO_MCP_COMMAND_CHARS} characters or contains control characters."
+        );
+    }
+    if server.args.len() > MAX_STDIO_MCP_ARGS {
+        bail!("Stdio MCP server exceeds maximum of {MAX_STDIO_MCP_ARGS} arguments.");
+    }
+    let mut total_arg_chars = 0usize;
+    for arg in &server.args {
+        if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+            bail!("Stdio MCP arguments must not contain NUL or newline characters.");
+        }
+        total_arg_chars = total_arg_chars.saturating_add(arg.chars().count());
+        if total_arg_chars > MAX_STDIO_MCP_ARGS_TOTAL_CHARS {
+            bail!(
+                "Stdio MCP arguments exceed the {MAX_STDIO_MCP_ARGS_TOTAL_CHARS}-character limit and cannot be reviewed safely."
+            );
+        }
+    }
+    if server.env.len() > MAX_STDIO_MCP_ENV_ENTRIES {
+        bail!("Stdio MCP server exceeds maximum of {MAX_STDIO_MCP_ENV_ENTRIES} environment variables.");
+    }
+    for key in server.env.keys() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
+            bail!("Stdio MCP environment variable names must be non-empty and valid.");
+        }
+    }
+    if let Some(browser) = server
+        .preferred_browser_executable
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if browser.chars().count() > MAX_STDIO_MCP_COMMAND_CHARS
+            || browser.contains('\0')
+            || browser.contains('\n')
+            || browser.contains('\r')
+        {
+            bail!("Preferred browser executable path is invalid or too long.");
+        }
+    }
+    Ok(())
+}
+
+fn format_stdio_mcp_confirmation_message(server: &McpServerConfig, action: &str) -> String {
+    let mut env_keys: Vec<&str> = server.env.keys().map(String::as_str).collect();
+    env_keys.sort_unstable();
+    // Show every exact argument verbatim (JSON-quoted to preserve boundaries),
+    // never truncating or hiding any argument. Overlong arg lists are refused
+    // up front by `validate_stdio_mcp_limits`.
+    let args_display = if server.args.is_empty() {
+        "(none)".to_string()
+    } else {
+        server
+            .args
+            .iter()
+            .enumerate()
+            .map(|(idx, arg)| {
+                let quoted = serde_json::to_string(arg).unwrap_or_else(|_| format!("{arg:?}"));
+                format!("  [{idx}] {quoted}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut msg = format!(
+        "LUCID wants to {action} a local stdio MCP executable:\n\n\
+         Server: {}\n\
+         Transport: stdio\n\
+         Command: {}\n\
+         Arguments ({}):\n{args_display}",
+        server.name.trim(),
+        server.command.trim(),
+        server.args.len()
+    );
+    if !env_keys.is_empty() {
+        msg.push_str(&format!("\nEnvironment keys: {}", env_keys.join(", ")));
+    }
+    if let Some(browser) = server
+        .preferred_browser_executable
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        msg.push_str(&format!("\nBrowser executable: {browser}"));
+    }
+    msg.push_str("\n\nOnly allow executables you trust.");
+    msg
+}
+
+async fn confirm_stdio_mcp_native(
+    app: &AppHandle,
+    server: &McpServerConfig,
+    action: &str,
+) -> Result<bool> {
+    validate_stdio_mcp_limits(server)?;
+    let app = app.clone();
+    let message = format_stdio_mcp_confirmation_message(server, action);
+    let title = "Confirm Local MCP Executable".to_string();
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow".to_string(),
+                "Cancel".to_string(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .context("native MCP confirmation dialog failed")
+}
+
+/// Reconcile stdio executable approval when saving an MCP server config.
+/// Strips any incoming `approved_stdio_fingerprint` from WebView IPC so JS can
+/// never forge approval; preserves existing approval only when the executable
+/// fingerprint is byte-for-byte identical.
+fn reconcile_stdio_mcp_approval<F>(
+    existing: Option<&McpServerConfig>,
+    incoming: &mut McpServerConfig,
+    confirm: F,
+) -> Result<()>
+where
+    F: FnOnce(&McpServerConfig) -> Result<bool>,
+{
+    incoming.approved_stdio_fingerprint = None;
+    if incoming.transport != McpTransport::Stdio {
+        return Ok(());
+    }
+    validate_stdio_mcp_limits(incoming)?;
+    let new_fp = mcp_stdio_exec_fingerprint(incoming);
+    let same_existing_exec = existing.is_some_and(|prev| {
+        prev.transport == McpTransport::Stdio && mcp_stdio_exec_fingerprint(prev) == new_fp
+    });
+    if same_existing_exec {
+        if let Some(prev) = existing {
+            if prev.approved_stdio_fingerprint.as_deref() == Some(new_fp.as_str()) {
+                incoming.approved_stdio_fingerprint = Some(new_fp);
+                return Ok(());
+            }
+        }
+        // Allow disabling an unconfirmed legacy config without prompting or
+        // granting approval.
+        if !incoming.enabled {
+            return Ok(());
+        }
+    }
+
+    if !confirm(incoming)? {
+        bail!("Stdio MCP executable registration was cancelled by operator.");
+    }
+    incoming.approved_stdio_fingerprint = Some(new_fp);
+    Ok(())
+}
+
+/// Ensure a stdio MCP server has native operator approval for its exact current
+/// executable fingerprint before spawning any child process.
+fn ensure_stdio_mcp_start_approved<F>(
+    state_dir: &Path,
+    server: &mut McpServerConfig,
+    confirm: F,
+) -> Result<()>
+where
+    F: FnOnce(&McpServerConfig) -> Result<bool>,
+{
+    if server.transport != McpTransport::Stdio {
+        return Ok(());
+    }
+    validate_stdio_mcp_limits(server)?;
+    if is_stdio_mcp_approved(server) {
+        return Ok(());
+    }
+    if !confirm(server)? {
+        bail!("Stdio MCP executable launch was cancelled by operator.");
+    }
+    let approved_fp = mcp_stdio_exec_fingerprint(server);
+    server.approved_stdio_fingerprint = Some(approved_fp.clone());
+    let mut state = load_tools_state(state_dir);
+    if let Some(saved) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
+        if saved.transport == McpTransport::Stdio
+            && mcp_stdio_exec_fingerprint(saved) == approved_fp
+        {
+            saved.approved_stdio_fingerprint = Some(approved_fp);
+            let _ = save_tools_state(state_dir, &state);
+        }
+    }
+    Ok(())
+}
+
+/// Canonical SHA-256 fingerprint of a Streamable HTTP MCP server's endpoint
+/// (`url` and sorted `headers`). Changing either the URL or any header name or
+/// value invalidates operator approval.
+fn mcp_http_exec_fingerprint(server: &McpServerConfig) -> String {
+    let mut header_pairs: Vec<(&str, &str)> = server
+        .headers
+        .iter()
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    header_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let payload = serde_json::json!({
+        "transport": "http",
+        "url": server.url.trim(),
+        "headers": header_pairs,
+    })
+    .to_string();
+    hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+fn is_http_mcp_approved(server: &McpServerConfig) -> bool {
+    if server.transport != McpTransport::Http {
+        return true;
+    }
+    let expected = mcp_http_exec_fingerprint(server);
+    server.approved_http_fingerprint.as_deref() == Some(expected.as_str())
+}
+
+fn validate_mcp_http_server(server: &McpServerConfig) -> Result<Url> {
+    let url = validate_mcp_http_url(&server.url)?;
+    if server.headers.len() > MAX_HTTP_MCP_HEADERS {
+        bail!("MCP HTTP server exceeds maximum of {MAX_HTTP_MCP_HEADERS} headers.");
+    }
+    for (k, v) in &server.headers {
+        let key = k.trim();
+        if key.is_empty() || key.contains('\0') || key.contains('\r') || key.contains('\n') {
+            bail!("MCP HTTP header names must be non-empty and valid.");
+        }
+        if v.contains('\0') || v.contains('\r') || v.contains('\n') {
+            bail!("MCP HTTP header values must not contain control characters.");
+        }
+    }
+    Ok(url)
+}
+
+/// Format the native confirmation dialog for a Streamable HTTP MCP server.
+/// Shows exact URL, transport, and header names only — never header values or secrets.
+fn format_http_mcp_confirmation_message(server: &McpServerConfig, action: &str) -> String {
+    let mut header_names: Vec<&str> = server
+        .headers
+        .keys()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .collect();
+    header_names.sort_unstable();
+    let headers_display = if header_names.is_empty() {
+        "(none)".to_string()
+    } else {
+        header_names.join(", ")
+    };
+    format!(
+        "LUCID wants to {action} an HTTP MCP endpoint:\n\n\
+         Server: {}\n\
+         Transport: Streamable HTTP\n\
+         URL: {}\n\
+         Header names: {headers_display}\n\n\
+         Only allow endpoints you trust.",
+        server.name.trim(),
+        server.url.trim(),
+    )
+}
+
+async fn confirm_http_mcp_native(
+    app: &AppHandle,
+    server: &McpServerConfig,
+    action: &str,
+) -> Result<bool> {
+    validate_mcp_http_server(server)?;
+    let app = app.clone();
+    let message = format_http_mcp_confirmation_message(server, action);
+    let title = "Confirm HTTP MCP Endpoint".to_string();
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow".to_string(),
+                "Cancel".to_string(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .context("native HTTP MCP confirmation dialog failed")
+}
+
+fn reconcile_http_mcp_approval<F>(
+    existing: Option<&McpServerConfig>,
+    incoming: &mut McpServerConfig,
+    confirm: F,
+) -> Result<()>
+where
+    F: FnOnce(&McpServerConfig) -> Result<bool>,
+{
+    incoming.approved_http_fingerprint = None;
+    if incoming.transport != McpTransport::Http {
+        return Ok(());
+    }
+    validate_mcp_http_server(incoming)?;
+    let new_fp = mcp_http_exec_fingerprint(incoming);
+    let same_existing_endpoint = existing.is_some_and(|prev| {
+        prev.transport == McpTransport::Http && mcp_http_exec_fingerprint(prev) == new_fp
+    });
+    if same_existing_endpoint {
+        if let Some(prev) = existing {
+            if prev.approved_http_fingerprint.as_deref() == Some(new_fp.as_str()) {
+                incoming.approved_http_fingerprint = Some(new_fp);
+                return Ok(());
+            }
+        }
+        if !incoming.enabled {
+            return Ok(());
+        }
+    }
+
+    if !confirm(incoming)? {
+        bail!("HTTP MCP endpoint registration was cancelled by operator.");
+    }
+    incoming.approved_http_fingerprint = Some(new_fp);
+    Ok(())
+}
+
+fn ensure_http_mcp_start_approved<F>(
+    state_dir: &Path,
+    server: &mut McpServerConfig,
+    confirm: F,
+) -> Result<()>
+where
+    F: FnOnce(&McpServerConfig) -> Result<bool>,
+{
+    if server.transport != McpTransport::Http {
+        return Ok(());
+    }
+    validate_mcp_http_server(server)?;
+    if is_http_mcp_approved(server) {
+        return Ok(());
+    }
+    if !confirm(server)? {
+        bail!("HTTP MCP endpoint connection was cancelled by operator.");
+    }
+    let approved_fp = mcp_http_exec_fingerprint(server);
+    server.approved_http_fingerprint = Some(approved_fp.clone());
+    let mut state = load_tools_state(state_dir);
+    if let Some(saved) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
+        if saved.transport == McpTransport::Http && mcp_http_exec_fingerprint(saved) == approved_fp
+        {
+            saved.approved_http_fingerprint = Some(approved_fp);
+            let _ = save_tools_state(state_dir, &state);
+        }
+    }
+    Ok(())
+}
+
 fn validate_mcp_http_url(raw: &str) -> Result<Url> {
-    let parsed = Url::parse(raw.trim()).context("MCP Streamable HTTP URL is invalid.")?;
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_HTTP_MCP_URL_CHARS
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        bail!("MCP Streamable HTTP URL exceeds {MAX_HTTP_MCP_URL_CHARS} characters or is invalid.");
+    }
+    let parsed = Url::parse(trimmed).context("MCP Streamable HTTP URL is invalid.")?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => bail!("MCP HTTP endpoint must use http:// or https:// (got '{other}')."),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("MCP HTTP endpoint URL must not contain embedded credentials; use Headers instead.");
     }
     if parsed.host_str().unwrap_or_default().is_empty() {
         bail!("MCP HTTP endpoint must include a host.");
@@ -1970,14 +2607,65 @@ fn ensure_chromium_fallback_arg(
     }
 }
 
+fn is_allowed_inherited_stdio_env(key: &std::ffi::OsStr) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    STDIO_MCP_ALLOWED_INHERITED_ENV
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+fn build_stdio_mcp_env<I>(
+    inherited: I,
+    server_env: &HashMap<String, String>,
+    search_dirs: &[PathBuf],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut out: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+    for (k, v) in inherited {
+        if !is_allowed_inherited_stdio_env(&k) {
+            continue;
+        }
+        // Explicitly configured server.env entries take precedence below.
+        if server_env
+            .keys()
+            .any(|custom| k.to_str().is_some_and(|ks| ks.eq_ignore_ascii_case(custom)))
+        {
+            continue;
+        }
+        out.push((k, v));
+    }
+
+    let has_custom_path = server_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    if !has_custom_path {
+        if let Ok(path) = std::env::join_paths(search_dirs) {
+            out.push((std::ffi::OsString::from("PATH"), path));
+        }
+    }
+
+    let mut explicit_entries: Vec<(&String, &String)> = server_env.iter().collect();
+    explicit_entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in explicit_entries {
+        out.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+    }
+    out
+}
+
 fn spawn_raw_stdio_child(
     server: &McpServerConfig,
     state_dir: Option<&Path>,
 ) -> Result<RawStdioChild> {
-    let raw_cmd = server.command.trim();
-    if raw_cmd.is_empty() {
-        bail!("MCP server command is empty.");
+    validate_stdio_mcp_limits(server)?;
+    if !is_stdio_mcp_approved(server) {
+        bail!(
+            "Refusing to start unapproved stdio MCP executable '{}'. Confirm the server in Tools Hub first.",
+            server.name
+        );
     }
+    let raw_cmd = server.command.trim();
     let mut effective_args = server.args.clone();
     if effective_args
         .iter()
@@ -1993,20 +2681,16 @@ fn spawn_raw_stdio_child(
     let search_dirs = augmented_mcp_search_dirs(state_dir);
     let (resolved_program, resolved_args) =
         resolve_stdio_command_in_dirs(raw_cmd, &effective_args, &search_dirs, cfg!(windows));
+    let child_env = build_stdio_mcp_env(std::env::vars_os(), &server.env, &search_dirs);
 
     let mut cmd = Command::new(&resolved_program);
     cmd.args(&resolved_args)
-        .envs(&server.env)
+        .env_clear()
+        .envs(child_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let has_custom_path = server.env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
-    if !has_custom_path {
-        if let Ok(path) = std::env::join_paths(&search_dirs) {
-            cmd.env("PATH", path);
-        }
-    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -2042,17 +2726,17 @@ fn spawn_raw_stdio_child(
         .take()
         .ok_or_else(|| anyhow!("MCP server stdout unavailable"))?;
     let stderr_tail = Arc::new(tokio::sync::Mutex::new(String::new()));
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(mut stderr) = child.stderr.take() {
         let sink = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
-            let mut err_reader = BufReader::new(stderr);
-            let mut line = String::new();
-            while let Ok(n) = err_reader.read_line(&mut line).await {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk).await {
                 if n == 0 {
                     break;
                 }
+                let text = String::from_utf8_lossy(&chunk[..n]);
                 let mut guard = sink.lock().await;
-                guard.push_str(&line);
+                guard.push_str(&text);
                 if guard.len() > MCP_MAX_STDERR_CAPTURE_BYTES {
                     let excess = guard.len() - MCP_MAX_STDERR_CAPTURE_BYTES;
                     let mut cut = excess;
@@ -2061,7 +2745,6 @@ fn spawn_raw_stdio_child(
                     }
                     guard.drain(..cut);
                 }
-                line.clear();
             }
         });
     }
@@ -2457,6 +3140,58 @@ fn extract_jsonrpc_result(value: serde_json::Value) -> Result<serde_json::Value>
         .unwrap_or(serde_json::Value::Null))
 }
 
+async fn read_bounded_http_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("read MCP HTTP response body")?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("MCP HTTP response exceeded {max_bytes}-byte limit.");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                bail!("MCP stdout line exceeded {max_bytes}-byte limit.");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            bail!("MCP stdout line exceeded {max_bytes}-byte limit.");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 struct McpHttpRequest<'a> {
     url: &'a Url,
     server_headers: &'a HashMap<String, String>,
@@ -2553,7 +3288,7 @@ async fn send_mcp_http_post(
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
 
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_bounded_http_body(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
 
     if status == reqwest::StatusCode::ACCEPTED || (req_id.is_none() && status.is_success()) {
         return Ok((None, returned_session));
@@ -2734,9 +3469,16 @@ async fn mcp_http_exchange(
     params: serde_json::Value,
     request_timeout: Duration,
 ) -> Result<(serde_json::Value, String, Option<String>)> {
-    let url = validate_mcp_http_url(&server.url)?;
+    let url = validate_mcp_http_server(server)?;
+    if !is_http_mcp_approved(server) {
+        bail!(
+            "Refusing to contact unapproved HTTP MCP endpoint '{}'. Confirm the server in Tools Hub first.",
+            server.name
+        );
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build MCP HTTP client")?;
     let server_key = if server.id.trim().is_empty() {
@@ -2850,13 +3592,10 @@ async fn read_jsonrpc_response(
     reader: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: u64,
 ) -> Result<serde_json::Value> {
-    let mut line = String::new();
     for _ in 0..2048 {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(line) = read_bounded_line(reader, MAX_MCP_STDIO_LINE_BYTES).await? else {
             bail!("MCP server closed stdout before replying.");
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -3388,14 +4127,115 @@ fn apply_tool_approvals_patch(state: &mut ToolsHubState, patch: ToolApprovalsPat
     }
 }
 
+fn validate_approved_folder(folder: &Path, state_dir: &Path) -> Result<String> {
+    if !folder.is_absolute() {
+        bail!("Approved folder path must be absolute.");
+    }
+    let sym =
+        fs::symlink_metadata(folder).map_err(|_| anyhow!("Selected folder does not exist."))?;
+    if sym.file_type().is_symlink() || !sym.is_dir() {
+        bail!("Approved folder must be an existing non-symlink directory.");
+    }
+    let canonical =
+        fs::canonicalize(folder).map_err(|_| anyhow!("Could not resolve selected folder path."))?;
+    if canonical.parent().is_none() {
+        bail!("Filesystem root cannot be approved for tool access.");
+    }
+    if let Some(home) = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok()) {
+        if canonical == home {
+            bail!("Choose a specific subfolder rather than your entire home directory.");
+        }
+    }
+    if is_excluded_skill_path(&canonical, state_dir) {
+        bail!("Private state, system, config, or key directories cannot be approved.");
+    }
+    let canon_state = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    if canon_state.starts_with(&canonical) {
+        bail!("A parent of LUCID's private state directory cannot be approved.");
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+/// Reconcile `allowed_folders` submitted by the WebView against persisted
+/// operator-approved folders. Existing folders may be preserved or revoked,
+/// but WebView IPC can NEVER introduce a new folder path.
+fn reconcile_approved_folders(existing: &[String], requested: &[String]) -> Result<Vec<String>> {
+    let mut reconciled = Vec::new();
+    for candidate in requested {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cand_canon = fs::canonicalize(trimmed).ok();
+        let matched = existing.iter().find(|known| {
+            known.as_str() == trimmed
+                || cand_canon
+                    .as_ref()
+                    .zip(fs::canonicalize(known).ok())
+                    .is_some_and(|(a, b)| *a == b)
+        });
+        let Some(preserved) = matched else {
+            bail!("Approved local folders can only be added through the native OS folder picker.");
+        };
+        if !reconciled.iter().any(|item| item == preserved) {
+            reconciled.push(preserved.clone());
+        }
+    }
+    Ok(reconciled)
+}
+
 #[tauri::command]
 pub async fn update_builtin_tools(
     window: WebviewWindow,
+    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
-    builtins: BuiltinToolsConfig,
+    mut builtins: BuiltinToolsConfig,
+    pick_approved_folder: Option<bool>,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
     let mut state = load_tools_state(&ctrl.state_dir);
+    builtins.allowed_folders =
+        reconcile_approved_folders(&state.builtins.allowed_folders, &builtins.allowed_folders)
+            .map_err(|e| e.to_string())?;
+
+    if pick_approved_folder.unwrap_or(false) {
+        let state_dir = ctrl.state_dir.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            use tauri_plugin_dialog::DialogExt;
+            let Some(folder) = app
+                .dialog()
+                .file()
+                .set_title("Choose a folder LUCID can read")
+                .blocking_pick_folder()
+            else {
+                return Ok::<Option<String>, anyhow::Error>(None);
+            };
+            let path = folder
+                .into_path()
+                .map_err(|_| anyhow!("Selected folder must be a local filesystem path."))?;
+            Ok(Some(validate_approved_folder(&path, &state_dir)?))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+        if let Some(approved) = picked {
+            if !builtins.allowed_folders.iter().any(|f| f == &approved) {
+                if builtins.allowed_folders.len() >= MAX_APPROVED_FOLDERS {
+                    return Err(format!(
+                        "At most {MAX_APPROVED_FOLDERS} approved folders may be configured."
+                    ));
+                }
+                builtins.allowed_folders.push(approved);
+            }
+            builtins.local_files = true;
+        }
+    }
+
+    if builtins.allowed_folders.is_empty() {
+        builtins.local_files = false;
+    }
+
     state.builtins = builtins;
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
@@ -3475,34 +4315,213 @@ pub async fn delete_skill(
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
 
+fn is_excluded_skill_path(canonical: &Path, state_dir: &Path) -> bool {
+    if let Ok(canon_state) = fs::canonicalize(state_dir) {
+        if canonical.starts_with(&canon_state) {
+            return true;
+        }
+    } else if canonical.starts_with(state_dir) {
+        return true;
+    }
+
+    // Reject sensitive system directories.
+    for sys_root in ["/etc", "/private/etc", "/var/root"] {
+        if canonical.starts_with(Path::new(sys_root)) {
+            return true;
+        }
+    }
+
+    // Reject sensitive user directories (keys, credentials, app state).
+    if let Some(home) = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok().or(Some(h))) {
+        for rel in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".docker",
+            ".password-store",
+            ".config/lucid",
+            ".config/plasm",
+            ".config/gcloud",
+            ".config/gh",
+            ".local/share/lucid",
+            ".local/share/plasm",
+            "Library/Keychains",
+            "Library/Application Support/lucid",
+            "Library/Application Support/plasm",
+            "AppData/Roaming/lucid",
+            "AppData/Roaming/plasm",
+            "AppData/Local/lucid",
+            "AppData/Local/plasm",
+        ] {
+            let candidate = home.join(rel);
+            if canonical.starts_with(&candidate) {
+                return true;
+            }
+            if let Ok(canon_candidate) = fs::canonicalize(&candidate) {
+                if canonical.starts_with(&canon_candidate) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Reject paths traversing sensitive hidden/key subdirectories anywhere
+    // (including custom test homes or mounted directories).
+    let components: Vec<String> = canonical
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    if components.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | ".docker"
+                | ".git"
+                | ".password-store"
+                | "keychains"
+        )
+    }) {
+        return true;
+    }
+    for pair in components.windows(2) {
+        if (pair[0] == ".config" && matches!(pair[1].as_str(), "lucid" | "plasm" | "gcloud" | "gh"))
+            || (pair[0] == "application support" && matches!(pair[1].as_str(), "lucid" | "plasm"))
+        {
+            return true;
+        }
+    }
+
+    if let Some(file_name) = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+    {
+        if file_name == "control.token"
+            || file_name == "identity.key"
+            || file_name == "tools-hub.json"
+            || file_name == "desktop-prefs.json"
+            || file_name == "known_hosts"
+            || file_name == "authorized_keys"
+            || file_name.starts_with(".env")
+            || file_name.starts_with("id_rsa")
+            || file_name.starts_with("id_ed25519")
+            || file_name.starts_with("id_ecdsa")
+            || file_name.starts_with("id_dsa")
+            || file_name.ends_with(".key")
+            || file_name.ends_with(".pem")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn validate_and_read_skill_markdown(
+    file_path: &Path,
+    state_dir: &Path,
+) -> Result<(String, String)> {
+    if !file_path.is_absolute() {
+        bail!("Skill file path must be absolute.");
+    }
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("md" | "markdown")) {
+        bail!("Skill file must have a .md or .markdown extension.");
+    }
+    let sym = fs::symlink_metadata(file_path).map_err(|_| anyhow!("Skill file not found."))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        bail!("Skill file must be a regular non-symlink Markdown file.");
+    }
+    if sym.len() > MAX_SKILL_FILE_BYTES {
+        bail!("Skill file must be a Markdown file under 256 KiB.");
+    }
+    let canonical =
+        fs::canonicalize(file_path).map_err(|_| anyhow!("Could not resolve skill file path."))?;
+    if is_excluded_skill_path(&canonical, state_dir) {
+        bail!("Skill files cannot be imported from private state, config, or key directories.");
+    }
+    let file = fs::File::open(file_path).map_err(|_| anyhow!("Could not open skill file."))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| anyhow!("Could not inspect opened skill file."))?;
+    if !opened.is_file() || opened.len() > MAX_SKILL_FILE_BYTES {
+        bail!("Skill file must be a regular Markdown file under 256 KiB.");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != sym.dev() || opened.ino() != sym.ino() {
+            bail!("Skill file changed while opening.");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SKILL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("Failed to read skill file."))?;
+    if bytes.len() as u64 > MAX_SKILL_FILE_BYTES {
+        bail!("Skill file must be a Markdown file under 256 KiB.");
+    }
+    let raw =
+        String::from_utf8(bytes).map_err(|_| anyhow!("Skill file must be valid UTF-8 text."))?;
+    let hint = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("skill")
+        .to_string();
+    Ok((hint, raw))
+}
+
 #[tauri::command]
 pub async fn import_skill_file(
     window: WebviewWindow,
+    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
-    path: String,
-) -> Result<ToolsHubSnapshot, String> {
+) -> Result<Option<ToolsHubSnapshot>, String> {
     require_main_window(&window)?;
-    let file_path = PathBuf::from(path.trim());
-    let meta = fs::metadata(&file_path).map_err(|_| "Skill file not found.".to_string())?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
-        return Err("Skill file must be a Markdown file under 256 KiB.".to_string());
-    }
-    let raw = fs::read_to_string(&file_path)
-        .map_err(|_| "Skill file must be valid UTF-8 text.".to_string())?;
-    let hint = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("skill");
-    let skill = parse_skill_markdown(hint, &raw);
+    let state_dir = ctrl.state_dir.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let Some(file) = app
+            .dialog()
+            .file()
+            .set_title("Import a SKILL.md file")
+            .add_filter("Markdown skill", &["md", "markdown"])
+            .blocking_pick_file()
+        else {
+            return Ok::<Option<(String, String)>, anyhow::Error>(None);
+        };
+        let path = file
+            .into_path()
+            .map_err(|_| anyhow!("Selected skill file must be a local filesystem path."))?;
+        Ok(Some(validate_and_read_skill_markdown(&path, &state_dir)?))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let Some((hint, raw)) = picked else {
+        return Ok(None);
+    };
+    let skill = parse_skill_markdown(&hint, &raw);
     let mut state = load_tools_state(&ctrl.state_dir);
     state.skills.push(skill);
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
-    snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
+    snapshot_for(&ctrl.state_dir)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn save_mcp_server(
     window: WebviewWindow,
+    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     mut server: McpServerConfig,
 ) -> Result<ToolsHubSnapshot, String> {
@@ -3510,15 +4529,16 @@ pub async fn save_mcp_server(
     if server.name.trim().is_empty() {
         return Err("Server name is required.".to_string());
     }
+    // Never trust WebView-supplied approval fingerprints.
+    server.approved_stdio_fingerprint = None;
+    server.approved_http_fingerprint = None;
     match server.transport {
         McpTransport::Stdio => {
-            if server.command.trim().is_empty() {
-                return Err("Server command is required for stdio MCP servers.".to_string());
-            }
             normalize_browser_executable_args(&mut server.args);
+            validate_stdio_mcp_limits(&server).map_err(|e| e.to_string())?;
         }
         McpTransport::Http => {
-            validate_mcp_http_url(&server.url).map_err(|e| e.to_string())?;
+            validate_mcp_http_server(&server).map_err(|e| e.to_string())?;
         }
     }
     if server.id.trim().is_empty() {
@@ -3527,15 +4547,68 @@ pub async fn save_mcp_server(
     let server_id = server.id.clone();
     let new_fingerprint = mcp_server_fingerprint(&server);
     let mut state = load_tools_state(&ctrl.state_dir);
-    let config_changed = state
+    let existing = state
         .mcp_servers
         .iter()
         .find(|s| s.id == server.id)
-        .map(|existing| mcp_server_fingerprint(existing) != new_fingerprint)
+        .cloned();
+
+    // Require native operator confirmation before registering a new or modified
+    // stdio executable or HTTP MCP endpoint configuration.
+    match server.transport {
+        McpTransport::Stdio => {
+            let new_fp = mcp_stdio_exec_fingerprint(&server);
+            let already_approved = existing.as_ref().is_some_and(|prev| {
+                prev.transport == McpTransport::Stdio
+                    && mcp_stdio_exec_fingerprint(prev) == new_fp
+                    && prev.approved_stdio_fingerprint.as_deref() == Some(new_fp.as_str())
+            });
+            let unchanged_disabled = !server.enabled
+                && existing.as_ref().is_some_and(|prev| {
+                    prev.transport == McpTransport::Stdio
+                        && mcp_stdio_exec_fingerprint(prev) == new_fp
+                });
+            let confirmed = if already_approved || unchanged_disabled {
+                true
+            } else {
+                confirm_stdio_mcp_native(&app, &server, "register and allow")
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            reconcile_stdio_mcp_approval(existing.as_ref(), &mut server, |_| Ok(confirmed))
+                .map_err(|e| e.to_string())?;
+        }
+        McpTransport::Http => {
+            let new_fp = mcp_http_exec_fingerprint(&server);
+            let already_approved = existing.as_ref().is_some_and(|prev| {
+                prev.transport == McpTransport::Http
+                    && mcp_http_exec_fingerprint(prev) == new_fp
+                    && prev.approved_http_fingerprint.as_deref() == Some(new_fp.as_str())
+            });
+            let unchanged_disabled = !server.enabled
+                && existing.as_ref().is_some_and(|prev| {
+                    prev.transport == McpTransport::Http
+                        && mcp_http_exec_fingerprint(prev) == new_fp
+                });
+            let confirmed = if already_approved || unchanged_disabled {
+                true
+            } else {
+                confirm_http_mcp_native(&app, &server, "register and allow")
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            reconcile_http_mcp_approval(existing.as_ref(), &mut server, |_| Ok(confirmed))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let config_changed = existing
+        .as_ref()
+        .map(|prev| mcp_server_fingerprint(prev) != new_fingerprint)
         .unwrap_or(false);
     let should_close = !server.enabled || config_changed;
-    if let Some(existing) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
-        *existing = server;
+    if let Some(slot) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
+        *slot = server;
     } else {
         state.mcp_servers.push(server);
     }
@@ -3563,6 +4636,7 @@ pub async fn delete_mcp_server(
 #[tauri::command]
 pub async fn test_mcp_server(
     window: WebviewWindow,
+    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     server_id: String,
 ) -> Result<ToolsHubSnapshot, String> {
@@ -3579,7 +4653,28 @@ pub async fn test_mcp_server(
         .iter()
         .position(|s| s.id == server_id)
         .ok_or_else(|| "MCP server not found.".to_string())?;
-    let target = state.mcp_servers[idx].clone();
+    let mut target = state.mcp_servers[idx].clone();
+    match target.transport {
+        McpTransport::Stdio if !is_stdio_mcp_approved(&target) => {
+            let confirmed = confirm_stdio_mcp_native(&app, &target, "start")
+                .await
+                .map_err(|e| e.to_string())?;
+            ensure_stdio_mcp_start_approved(&ctrl.state_dir, &mut target, |_| Ok(confirmed))
+                .map_err(|e| e.to_string())?;
+            state.mcp_servers[idx].approved_stdio_fingerprint =
+                target.approved_stdio_fingerprint.clone();
+        }
+        McpTransport::Http if !is_http_mcp_approved(&target) => {
+            let confirmed = confirm_http_mcp_native(&app, &target, "connect to")
+                .await
+                .map_err(|e| e.to_string())?;
+            ensure_http_mcp_start_approved(&ctrl.state_dir, &mut target, |_| Ok(confirmed))
+                .map_err(|e| e.to_string())?;
+            state.mcp_servers[idx].approved_http_fingerprint =
+                target.approved_http_fingerprint.clone();
+        }
+        _ => {}
+    }
     match probe_mcp_server_tools(&target, Some(&ctrl.state_dir)).await {
         Ok(probe) => {
             let prev_disabled: HashMap<String, bool> = target
@@ -3841,6 +4936,9 @@ fn parse_loopback_cdp_port(cdp_url: &str) -> Result<(String, u16)> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         bail!("CDP endpoint must use http:// or https://.");
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("CDP endpoint must not contain credentials.");
+    }
     let host = parsed.host_str().unwrap_or_default();
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host == "127.0.0.1"
@@ -3850,12 +4948,16 @@ fn parse_loopback_cdp_port(cdp_url: &str) -> Result<(String, u16)> {
         bail!("For safety, CDP auto-launch only allows loopback URLs (127.0.0.1 or localhost).");
     }
     let port = parsed.port().unwrap_or(9222);
+    if port == 0 {
+        bail!("CDP endpoint port must be non-zero.");
+    }
     Ok((format!("{}://{}:{port}", parsed.scheme(), host), port))
 }
 
 async fn is_cdp_endpoint_ready(base_url: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_millis(800))
         .build()
@@ -3901,9 +5003,9 @@ fn browser_profile_slug(executable_path: &str) -> String {
 
 fn chromium_launch_args(port: u16, profile_dir: &Path) -> Vec<String> {
     vec![
+        "--remote-debugging-address=127.0.0.1".to_string(),
         format!("--remote-debugging-port={port}"),
         format!("--user-data-dir={}", profile_dir.to_string_lossy()),
-        "--remote-allow-origins=*".to_string(),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-sync".to_string(),
@@ -3956,7 +5058,149 @@ fn resolve_macos_app_bundle(executable_path: &str) -> Option<PathBuf> {
     None
 }
 
+fn sha256_regular_file_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("open '{}'", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("Browser executable must be a regular file.");
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn find_trusted_detected_browser<'a>(
+    candidate: &Path,
+    detected: &'a [DetectedChromiumBrowser],
+) -> Option<(&'a DetectedChromiumBrowser, PathBuf)> {
+    let canon_candidate = fs::canonicalize(candidate).ok()?;
+    if !fs::metadata(&canon_candidate).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    for browser in detected {
+        if let Ok(canon_detected) = fs::canonicalize(&browser.executable_path) {
+            if canon_detected == canon_candidate {
+                return Some((browser, canon_candidate));
+            }
+        }
+    }
+    None
+}
+
+async fn confirm_custom_browser_native(
+    app: &AppHandle,
+    canonical_path: &Path,
+    sha256: &str,
+) -> Result<bool> {
+    let app = app.clone();
+    let path_str = canonical_path.display().to_string();
+    let digest_prefix = &sha256[..16.min(sha256.len())];
+    let message = format!(
+        "LUCID wants to launch a custom browser executable that was not auto-detected:\n\n\
+         Executable: {path_str}\n\
+         SHA-256: {digest_prefix}…\n\n\
+         Only allow a trusted Chromium-based browser binary."
+    );
+    let title = "Confirm Custom Browser Executable".to_string();
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Allow & Launch".to_string(),
+                "Cancel".to_string(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .context("native browser confirmation dialog failed")
+}
+
+/// Resolve the browser binary to launch: auto-detected trusted installations
+/// proceed directly, while any custom executable requires explicit native
+/// operator confirmation and is SHA-256 pinned in `tools-hub.json`.
+fn resolve_and_authorize_browser_executable<F>(
+    state_dir: &Path,
+    preferred_executable: Option<&str>,
+    detected: &[DetectedChromiumBrowser],
+    confirm_custom: F,
+) -> Result<(String, String)>
+where
+    F: FnOnce(&Path, &str) -> Result<bool>,
+{
+    let requested = preferred_executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let Some(mut candidate_raw) = requested else {
+        let first = detected.first().ok_or_else(|| {
+            anyhow!("No Chromium browser (Chrome, Edge, Brave, Vivaldi, or Chromium) was found. Install one or select a custom binary.")
+        })?;
+        let canon = fs::canonicalize(&first.executable_path).with_context(|| {
+            format!(
+                "Selected browser executable was not found: {}",
+                first.executable_path
+            )
+        })?;
+        return Ok((canon.to_string_lossy().into_owned(), first.name.clone()));
+    };
+
+    let mut pair = vec!["--executablePath".to_string(), candidate_raw];
+    normalize_browser_executable_args(&mut pair);
+    candidate_raw = pair.remove(1);
+
+    let candidate_path = Path::new(&candidate_raw);
+    if !candidate_path.is_absolute() {
+        bail!("Browser executable path must be absolute.");
+    }
+    if let Some((trusted, canon)) = find_trusted_detected_browser(candidate_path, detected) {
+        return Ok((canon.to_string_lossy().into_owned(), trusted.name.clone()));
+    }
+
+    let canon = fs::canonicalize(candidate_path)
+        .map_err(|_| anyhow!("Selected browser executable was not found: {candidate_raw}"))?;
+    let meta = fs::metadata(&canon)?;
+    if !meta.is_file() {
+        bail!("Selected browser executable must be a regular file.");
+    }
+    let canon_str = canon.to_string_lossy().into_owned();
+    let sha256 = sha256_regular_file_hex(&canon)?;
+
+    let mut state = load_tools_state(state_dir);
+    let already_pinned = state
+        .approved_custom_browsers
+        .get(&canon_str)
+        .is_some_and(|pinned| pinned == &sha256);
+    if !already_pinned {
+        if !confirm_custom(&canon, &sha256)? {
+            bail!("Custom browser executable launch was cancelled by operator.");
+        }
+        state
+            .approved_custom_browsers
+            .insert(canon_str.clone(), sha256);
+        save_tools_state(state_dir, &state)?;
+    }
+
+    let browser_name = canon
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "Chromium".to_string());
+    Ok((canon_str, browser_name))
+}
+
 async fn ensure_chromium_cdp_browser_running(
+    app: &AppHandle,
     state_dir: &Path,
     preferred_executable: Option<&str>,
     cdp_url: &str,
@@ -3964,21 +5208,23 @@ async fn ensure_chromium_cdp_browser_running(
     let (base_url, port) = parse_loopback_cdp_port(cdp_url)?;
     let detected = detect_installed_chromium_browsers();
 
-    let requested_exec = preferred_executable
+    // Precompute profile slug/name for the already-running fast path without
+    // executing anything.
+    let normalized_preview = preferred_executable
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let mut effective_exec = requested_exec
-        .clone()
+        .map(|raw| {
+            let mut pair = vec!["--executablePath".to_string(), raw.to_string()];
+            normalize_browser_executable_args(&mut pair);
+            pair.remove(1)
+        })
         .or_else(|| detected.first().map(|b| b.executable_path.clone()));
-
-    if let Some(ref mut path) = effective_exec {
-        let mut pair = vec!["--executablePath".to_string(), path.clone()];
-        normalize_browser_executable_args(&mut pair);
-        *path = pair.remove(1);
-    }
-
-    let browser_name = effective_exec
+    let preview_slug = normalized_preview
+        .as_deref()
+        .map(browser_profile_slug)
+        .unwrap_or_else(|| "chromium".to_string());
+    let preview_profile_dir = state_dir.join("browser-profile").join(&preview_slug);
+    let preview_name = normalized_preview
         .as_deref()
         .and_then(|p| {
             detected
@@ -3986,38 +5232,64 @@ async fn ensure_chromium_cdp_browser_running(
                 .find(|b| b.executable_path == p)
                 .map(|b| b.name.clone())
         })
-        .or_else(|| {
-            effective_exec.as_deref().and_then(|p| {
-                Path::new(p)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(ToString::to_string)
-            })
-        })
         .unwrap_or_else(|| "Chromium".to_string());
-
-    let slug = effective_exec
-        .as_deref()
-        .map(browser_profile_slug)
-        .unwrap_or_else(|| "chromium".to_string());
-    let profile_dir = state_dir.join("browser-profile").join(&slug);
 
     // 1. Reuse any browser already listening on the target loopback CDP port.
     if is_cdp_endpoint_ready(&base_url).await {
         return Ok(BrowserLaunchOutcome {
             already_running: true,
-            browser_name,
+            browser_name: preview_name,
             cdp_url: base_url,
-            profile_dir: profile_dir.to_string_lossy().into_owned(),
+            profile_dir: preview_profile_dir.to_string_lossy().into_owned(),
         });
     }
 
-    let exec_path = effective_exec.ok_or_else(|| {
-        anyhow!("No Chromium browser (Chrome, Edge, Brave, Vivaldi, or Chromium) was found. Install one or select a custom binary.")
-    })?;
-    if !Path::new(&exec_path).exists() {
-        bail!("Selected browser executable was not found: {exec_path}");
+    // Authorize the executable before spawning: detected browsers proceed
+    // directly; custom paths require native confirmation and SHA-256 pinning.
+    let custom_probe = preferred_executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let mut pair = vec!["--executablePath".to_string(), raw.to_string()];
+            normalize_browser_executable_args(&mut pair);
+            pair.remove(1)
+        });
+    let mut preconfirmed_custom: Option<(String, String)> = None;
+    if let Some(ref candidate_raw) = custom_probe {
+        let candidate_path = Path::new(candidate_raw);
+        if candidate_path.is_absolute()
+            && find_trusted_detected_browser(candidate_path, &detected).is_none()
+        {
+            if let Ok(canon) = fs::canonicalize(candidate_path) {
+                if fs::metadata(&canon).is_ok_and(|m| m.is_file()) {
+                    let canon_str = canon.to_string_lossy().into_owned();
+                    let sha256 = sha256_regular_file_hex(&canon)?;
+                    let state = load_tools_state(state_dir);
+                    if state.approved_custom_browsers.get(&canon_str) != Some(&sha256) {
+                        if !confirm_custom_browser_native(app, &canon, &sha256).await? {
+                            bail!("Custom browser executable launch was cancelled by operator.");
+                        }
+                        preconfirmed_custom = Some((canon_str, sha256));
+                    }
+                }
+            }
+        }
     }
+
+    let (exec_path, browser_name) = resolve_and_authorize_browser_executable(
+        state_dir,
+        preferred_executable,
+        &detected,
+        |canon, sha256| {
+            let canon_str = canon.to_string_lossy();
+            Ok(preconfirmed_custom
+                .as_ref()
+                .is_some_and(|(p, h)| p == canon_str.as_ref() && h == sha256))
+        },
+    )?;
+
+    let slug = browser_profile_slug(&exec_path);
+    let profile_dir = state_dir.join("browser-profile").join(&slug);
 
     fs::create_dir_all(&profile_dir).with_context(|| {
         format!(
@@ -4102,6 +5374,7 @@ async fn ensure_chromium_cdp_browser_running(
 #[tauri::command]
 pub async fn launch_chromium_browser(
     window: WebviewWindow,
+    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     executable_path: Option<String>,
     cdp_url: Option<String>,
@@ -4115,7 +5388,7 @@ pub async fn launch_chromium_browser(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("http://127.0.0.1:9222");
-    ensure_chromium_cdp_browser_running(&ctrl.state_dir, executable_path.as_deref(), url)
+    ensure_chromium_cdp_browser_running(&app, &ctrl.state_dir, executable_path.as_deref(), url)
         .await
         .map_err(|e| e.to_string())
 }
@@ -4637,6 +5910,7 @@ pub async fn discover_external_mcp_servers(
 #[tauri::command]
 pub async fn execute_chat_tool(
     window: WebviewWindow,
+    app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     tool_name: String,
     arguments: serde_json::Value,
@@ -4652,10 +5926,10 @@ pub async fn execute_chat_tool(
         "web_search" if state.builtins.web_search => run_web_search(&arguments, tor_proxy).await,
         "web_fetch" if state.builtins.web_fetch => run_web_fetch(&arguments, tor_proxy).await,
         "list_local_folder" if state.builtins.local_files => {
-            run_list_local_folder(&arguments, &state.builtins.allowed_folders)
+            run_list_local_folder(&arguments, &state.builtins.allowed_folders, &ctrl.state_dir)
         }
         "read_local_file" if state.builtins.local_files => {
-            run_read_local_file(&arguments, &state.builtins.allowed_folders)
+            run_read_local_file(&arguments, &state.builtins.allowed_folders, &ctrl.state_dir)
         }
         _ => {
             if tor_proxy.is_some() {
@@ -4672,6 +5946,46 @@ pub async fn execute_chat_tool(
                     }
                     for tool in &server.discovered_tools {
                         if tool.enabled && mcp_tool_wire_name(server, &tool.name) == tool_name {
+                            let mut server = server.clone();
+                            match server.transport {
+                                McpTransport::Stdio if !is_stdio_mcp_approved(&server) => {
+                                    let confirmed =
+                                        confirm_stdio_mcp_native(&app, &server, "start")
+                                            .await
+                                            .map_err(|e| e.to_string())?;
+                                    if let Err(err) = ensure_stdio_mcp_start_approved(
+                                        &ctrl.state_dir,
+                                        &mut server,
+                                        |_| Ok(confirmed),
+                                    ) {
+                                        matched = Some(ToolExecutionResult {
+                                            ok: false,
+                                            output: err.to_string(),
+                                            source: format!("MCP · {}", server.name),
+                                        });
+                                        break;
+                                    }
+                                }
+                                McpTransport::Http if !is_http_mcp_approved(&server) => {
+                                    let confirmed =
+                                        confirm_http_mcp_native(&app, &server, "connect to")
+                                            .await
+                                            .map_err(|e| e.to_string())?;
+                                    if let Err(err) = ensure_http_mcp_start_approved(
+                                        &ctrl.state_dir,
+                                        &mut server,
+                                        |_| Ok(confirmed),
+                                    ) {
+                                        matched = Some(ToolExecutionResult {
+                                            ok: false,
+                                            output: err.to_string(),
+                                            source: format!("MCP · {}", server.name),
+                                        });
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                             // If this is Chrome DevTools MCP in CDP Attach mode
                             // (`--browserUrl`), auto-launch the selected browser
                             // if nothing is listening on the loopback CDP port yet.
@@ -4697,6 +6011,7 @@ pub async fn execute_chat_tool(
                                                 })
                                         });
                                     match ensure_chromium_cdp_browser_running(
+                                        &app,
                                         &ctrl.state_dir,
                                         pref,
                                         &cdp_url,
@@ -4723,7 +6038,7 @@ pub async fn execute_chat_tool(
                             }
                             matched = Some(
                                 call_mcp_server_tool(
-                                    server,
+                                    &server,
                                     Some(&ctrl.state_dir),
                                     &tool.name,
                                     &arguments,
@@ -4889,6 +6204,8 @@ mod tests {
             server_instructions: None,
             tools_cache_ttl_ms: None,
             preferred_browser_executable: None,
+            approved_stdio_fingerprint: None,
+            approved_http_fingerprint: None,
         };
         let reordered_env = McpServerConfig {
             env: env_b,
@@ -5079,10 +6396,16 @@ mod tests {
         assert_eq!(patched["profile"]["name"], "Test");
 
         let args = chromium_launch_args(9222, dir.path());
+        assert!(args
+            .iter()
+            .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=9222"));
+        assert!(!args.iter().any(|a| a.contains("--remote-allow-origins")));
         assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
         assert!(args.iter().any(|a| a == "--disable-sync"));
         assert!(args.iter().any(|a| a == "--hide-crash-restore-bubble"));
+        assert!(parse_loopback_cdp_port("http://user@127.0.0.1:9222").is_err());
+        assert!(parse_loopback_cdp_port("http://127.0.0.1:0").is_err());
     }
 
     #[tokio::test]
@@ -5239,7 +6562,11 @@ mod tests {
             server_instructions: None,
             tools_cache_ttl_ms: None,
             preferred_browser_executable: None,
+            approved_stdio_fingerprint: None,
+            approved_http_fingerprint: None,
         };
+        let mut server = server;
+        server.approved_http_fingerprint = Some(mcp_http_exec_fingerprint(&server));
 
         let probe = probe_mcp_server_tools(&server, None)
             .await
@@ -5466,5 +6793,743 @@ mod tests {
         let mut chrome_args = vec!["-y".to_string(), "chrome-devtools-mcp@latest".to_string()];
         ensure_chromium_fallback_arg(&mut chrome_args, None, &with_chrome);
         assert!(get_arg_flag_value(&chrome_args, "--executablePath").is_none());
+    }
+
+    #[tokio::test]
+    async fn web_fetch_blocks_forbidden_dns_redirects_and_preserves_tor_remote_dns() {
+        // Extended SSRF URL checks (trailing dot, 0/8, benchmark, reserved, NAT64, IPv4-mapped).
+        for bad in [
+            "http://localhost./api/tags",
+            "http://ip6-localhost/",
+            "http://0.0.0.1/",
+            "http://198.18.0.1/",
+            "http://240.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                validate_outbound_web_url(bad, false).is_err(),
+                "expected forbidden URL to be rejected: {bad}"
+            );
+        }
+
+        // Redirect Location validation rejects loopback, private, file://, and clearnet .onion.
+        let origin = Url::parse("https://example.com/start").unwrap();
+        for (location, tor_active) in [
+            ("http://127.0.0.1:11435/api/tags", false),
+            ("http://127.0.0.1:11435/api/tags", true),
+            ("http://169.254.169.254/latest/meta-data/", false),
+            ("http://localhost./admin", false),
+            ("file:///etc/passwd", false),
+            ("http://example.onion/", false),
+        ] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::LOCATION, location.parse().unwrap());
+            assert!(
+                resolve_redirect_target(&origin, &headers, tor_active).is_err(),
+                "expected redirect to {location} (tor={tor_active}) to be blocked"
+            );
+        }
+        let mut rel_headers = reqwest::header::HeaderMap::new();
+        rel_headers.insert(reqwest::header::LOCATION, "/docs/next".parse().unwrap());
+        assert_eq!(
+            resolve_redirect_target(&origin, &rel_headers, false)
+                .unwrap()
+                .as_str(),
+            "https://example.com/docs/next"
+        );
+        let mut onion_headers = reqwest::header::HeaderMap::new();
+        onion_headers.insert(
+            reqwest::header::LOCATION,
+            "http://example.onion/page".parse().unwrap(),
+        );
+        assert!(resolve_redirect_target(&origin, &onion_headers, true).is_ok());
+
+        // Clearnet DNS validation rejects loopback, private, mixed, and empty results BEFORE connecting.
+        let target = Url::parse("https://public.example/resource").unwrap();
+        for resolved in [
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)],
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                443,
+            )],
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 443),
+            ],
+            vec![],
+        ] {
+            let addrs = resolved.clone();
+            let err = send_validated_web_get_with_resolver(
+                target.clone(),
+                None,
+                None,
+                move |_host, _port| {
+                    let addrs = addrs.clone();
+                    async move { Ok(addrs) }
+                },
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("loopback or private") || msg.contains("did not resolve"),
+                "unexpected DNS refusal error: {msg}"
+            );
+        }
+
+        // Tor mode MUST NOT call the local DNS resolver and MUST fail closed on an unreachable Tor port
+        // (no clearnet fallback). Bind an ephemeral loopback port and drop it so nothing listens there.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_tor_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let local_dns_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = Arc::clone(&local_dns_called);
+        let tor_res = send_validated_web_get_with_resolver(
+            Url::parse("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/")
+                .unwrap(),
+            None,
+            Some(closed_tor_addr),
+            move |_host, _port| {
+                called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok(Vec::new()) }
+            },
+        )
+        .await;
+        assert!(
+            tor_res.is_err(),
+            "unreachable Tor SOCKS5 proxy must fail closed"
+        );
+        assert!(
+            !local_dns_called.load(std::sync::atomic::Ordering::SeqCst),
+            "Tor mode must never invoke local DNS resolution"
+        );
+    }
+
+    #[test]
+    fn browser_executable_trusts_detected_and_pins_confirmed_custom_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let detected_bin = dir.path().join("chrome-detected");
+        let custom_bin = dir.path().join("custom-chromium");
+        fs::write(&detected_bin, b"detected-browser-v1").unwrap();
+        fs::write(&custom_bin, b"custom-browser-v1").unwrap();
+
+        let detected = vec![DetectedChromiumBrowser {
+            id: "chrome".to_string(),
+            name: "Google Chrome".to_string(),
+            executable_path: detected_bin.to_string_lossy().into_owned(),
+            supports_auto_connect: true,
+        }];
+
+        // Trusted detected browser proceeds without confirmation prompt.
+        let mut prompted = false;
+        let (path, name) = resolve_and_authorize_browser_executable(
+            &state_dir,
+            Some(detected_bin.to_str().unwrap()),
+            &detected,
+            |_, _| {
+                prompted = true;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(!prompted);
+        assert_eq!(name, "Google Chrome");
+        assert_eq!(
+            PathBuf::from(&path),
+            fs::canonicalize(&detected_bin).unwrap()
+        );
+
+        // Relative custom path is rejected before confirmation.
+        assert!(resolve_and_authorize_browser_executable(
+            &state_dir,
+            Some("relative/custom-chromium"),
+            &detected,
+            |_, _| Ok(true),
+        )
+        .is_err());
+
+        // Custom binary fails closed when operator declines confirmation.
+        assert!(resolve_and_authorize_browser_executable(
+            &state_dir,
+            Some(custom_bin.to_str().unwrap()),
+            &detected,
+            |_, _| Ok(false),
+        )
+        .is_err());
+        assert!(load_tools_state(&state_dir)
+            .approved_custom_browsers
+            .is_empty());
+
+        // Custom binary succeeds when confirmed and pins its SHA-256.
+        let mut confirm_count = 0usize;
+        let (approved_path, _) = resolve_and_authorize_browser_executable(
+            &state_dir,
+            Some(custom_bin.to_str().unwrap()),
+            &detected,
+            |_, sha| {
+                confirm_count += 1;
+                assert_eq!(sha.len(), 64);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(confirm_count, 1);
+        assert_eq!(
+            PathBuf::from(&approved_path),
+            fs::canonicalize(&custom_bin).unwrap()
+        );
+
+        // Unchanged custom binary reuses its pin without re-prompting.
+        resolve_and_authorize_browser_executable(
+            &state_dir,
+            Some(custom_bin.to_str().unwrap()),
+            &detected,
+            |_, _| {
+                confirm_count += 1;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(confirm_count, 1);
+
+        // Modifying the binary bytes invalidates the SHA-256 pin and fails closed if declined.
+        fs::write(&custom_bin, b"tampered-custom-browser-v2").unwrap();
+        assert!(resolve_and_authorize_browser_executable(
+            &state_dir,
+            Some(custom_bin.to_str().unwrap()),
+            &detected,
+            |_, _| {
+                confirm_count += 1;
+                Ok(false)
+            },
+        )
+        .is_err());
+        assert_eq!(confirm_count, 2);
+    }
+
+    #[test]
+    fn skill_markdown_validation_blocks_non_md_symlinks_oversize_and_private_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("lucid-state");
+        let docs_dir = dir.path().join("docs");
+        let ssh_dir = dir.path().join(".ssh");
+        let plasm_cfg = dir.path().join(".config").join("plasm");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&plasm_cfg).unwrap();
+
+        // Valid .md file succeeds.
+        let valid_md = docs_dir.join("SKILL.md");
+        fs::write(&valid_md, "# Helpful Skill\n\nFollow instructions.").unwrap();
+        let (hint, body) = validate_and_read_skill_markdown(&valid_md, &state_dir).unwrap();
+        assert_eq!(hint, "SKILL.md");
+        assert!(body.contains("Follow instructions."));
+
+        // Non-.md files (including control.token and .txt) are rejected.
+        let token_file = state_dir.join("control.token");
+        fs::write(&token_file, "secret-token").unwrap();
+        assert!(validate_and_read_skill_markdown(&token_file, &state_dir).is_err());
+        let txt_file = docs_dir.join("notes.txt");
+        fs::write(&txt_file, "plain text").unwrap();
+        assert!(validate_and_read_skill_markdown(&txt_file, &state_dir).is_err());
+
+        // .md inside state_dir, .ssh, or .config/plasm is rejected.
+        let state_md = state_dir.join("leaked.md");
+        fs::write(&state_md, "# inside state").unwrap();
+        assert!(validate_and_read_skill_markdown(&state_md, &state_dir).is_err());
+
+        let ssh_md = ssh_dir.join("SKILL.md");
+        fs::write(&ssh_md, "# inside ssh").unwrap();
+        assert!(validate_and_read_skill_markdown(&ssh_md, &state_dir).is_err());
+
+        let plasm_md = plasm_cfg.join("SKILL.md");
+        fs::write(&plasm_md, "# inside plasm").unwrap();
+        assert!(validate_and_read_skill_markdown(&plasm_md, &state_dir).is_err());
+
+        // Oversized .md (> 256 KiB) and invalid UTF-8 are rejected.
+        let big_md = docs_dir.join("big.md");
+        fs::write(&big_md, vec![b'a'; (MAX_SKILL_FILE_BYTES as usize) + 1]).unwrap();
+        assert!(validate_and_read_skill_markdown(&big_md, &state_dir).is_err());
+
+        let bin_md = docs_dir.join("binary.md");
+        fs::write(&bin_md, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(validate_and_read_skill_markdown(&bin_md, &state_dir).is_err());
+
+        // Relative path is rejected.
+        assert!(validate_and_read_skill_markdown(Path::new("SKILL.md"), &state_dir).is_err());
+
+        // Symlink .md is rejected on Unix.
+        #[cfg(unix)]
+        {
+            let link_md = docs_dir.join("link.md");
+            std::os::unix::fs::symlink(&valid_md, &link_md).unwrap();
+            assert!(validate_and_read_skill_markdown(&link_md, &state_dir).is_err());
+        }
+    }
+
+    #[test]
+    fn stdio_mcp_approval_gates_new_modified_and_unapproved_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_stdio = || McpServerConfig {
+            id: "srv-1".to_string(),
+            name: "Local Tool".to_string(),
+            transport: McpTransport::Stdio,
+            command: "npx".to_string(),
+            args: vec!["-y".into(), "demo-mcp".into()],
+            env: HashMap::from([("MODE".to_string(), "safe".to_string())]),
+            url: String::new(),
+            headers: HashMap::new(),
+            enabled: true,
+            discovered_tools: Vec::new(),
+            last_status: None,
+            protocol_version: None,
+            server_instructions: None,
+            tools_cache_ttl_ms: None,
+            preferred_browser_executable: None,
+            approved_stdio_fingerprint: None,
+            approved_http_fingerprint: None,
+        };
+
+        // 1. Incoming WebView forgery of approved_stdio_fingerprint is stripped and still requires confirmation.
+        let mut forged = make_stdio();
+        forged.approved_stdio_fingerprint = Some(mcp_stdio_exec_fingerprint(&forged));
+        let mut prompts = 0usize;
+        assert!(reconcile_stdio_mcp_approval(None, &mut forged, |_| {
+            prompts += 1;
+            Ok(false)
+        })
+        .is_err());
+        assert_eq!(prompts, 1);
+        assert!(forged.approved_stdio_fingerprint.is_none());
+
+        // 2. Confirmed registration sets approved_stdio_fingerprint.
+        let mut approved = make_stdio();
+        reconcile_stdio_mcp_approval(None, &mut approved, |_| {
+            prompts += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(prompts, 2);
+        assert!(is_stdio_mcp_approved(&approved));
+
+        // 3. Metadata-only edits (name / enabled / discovered tools) preserve approval without re-prompting.
+        let mut meta_edit = approved.clone();
+        meta_edit.name = "Renamed Tool".to_string();
+        meta_edit.approved_stdio_fingerprint = None; // simulate WebView round-trip
+        reconcile_stdio_mcp_approval(Some(&approved), &mut meta_edit, |_| {
+            prompts += 1;
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(prompts, 2);
+        assert!(is_stdio_mcp_approved(&meta_edit));
+
+        // 4. Changing args, command, env, or preferred_browser_executable invalidates approval.
+        for mutate in [
+            |s: &mut McpServerConfig| s.command = "/bin/sh".to_string(),
+            |s: &mut McpServerConfig| s.args.push("--extra".to_string()),
+            |s: &mut McpServerConfig| {
+                s.env.insert("EVIL".to_string(), "1".to_string());
+            },
+            |s: &mut McpServerConfig| {
+                s.preferred_browser_executable = Some("/tmp/custom-browser".to_string());
+            },
+        ] {
+            let mut changed = approved.clone();
+            mutate(&mut changed);
+            assert!(
+                reconcile_stdio_mcp_approval(Some(&approved), &mut changed, |_| Ok(false)).is_err()
+            );
+            assert!(!is_stdio_mcp_approved(&changed));
+        }
+
+        // 5. Unapproved stdio server is blocked at spawn defense-in-depth and gated on start.
+        let mut legacy = make_stdio();
+        let mut state = ToolsHubState::default();
+        state.mcp_servers.push(legacy.clone());
+        save_tools_state(dir.path(), &state).unwrap();
+
+        // Disabling an unapproved legacy config succeeds without granting approval.
+        let mut disable_legacy = legacy.clone();
+        disable_legacy.enabled = false;
+        reconcile_stdio_mcp_approval(Some(&legacy), &mut disable_legacy, |_| {
+            panic!("disabling unchanged legacy server must not prompt");
+        })
+        .unwrap();
+        assert!(!is_stdio_mcp_approved(&disable_legacy));
+
+        // Direct spawn refuses unapproved stdio config fail-closed.
+        let spawn_err = spawn_raw_stdio_child(&legacy, Some(dir.path()))
+            .err()
+            .expect("unapproved stdio spawn must fail");
+        assert!(spawn_err.to_string().contains("unapproved stdio MCP"));
+
+        // Start gate fails closed when declined, and persists approval when confirmed.
+        assert!(ensure_stdio_mcp_start_approved(dir.path(), &mut legacy, |_| Ok(false)).is_err());
+        assert!(!is_stdio_mcp_approved(&legacy));
+
+        ensure_stdio_mcp_start_approved(dir.path(), &mut legacy, |_| Ok(true)).unwrap();
+        assert!(is_stdio_mcp_approved(&legacy));
+        let persisted = load_tools_state(dir.path());
+        assert!(is_stdio_mcp_approved(&persisted.mcp_servers[0]));
+    }
+
+    #[tokio::test]
+    async fn mcp_readers_enforce_http_and_stdio_size_bounds() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // Stdio line reader accepts bounded lines and rejects oversized lines.
+        let ok_data = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+        let mut ok_reader = BufReader::new(&ok_data[..]);
+        let line = read_bounded_line(&mut ok_reader, 128)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("\"jsonrpc\":\"2.0\""));
+        assert!(read_bounded_line(&mut ok_reader, 128)
+            .await
+            .unwrap()
+            .is_none());
+
+        let huge_line = vec![b'x'; 512];
+        let mut huge_reader = BufReader::new(&huge_line[..]);
+        let line_err = read_bounded_line(&mut huge_reader, 128).await.unwrap_err();
+        assert!(line_err.to_string().contains("exceeded"));
+
+        // HTTP body reader rejects oversized responses without unbounded buffering.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let body = "a".repeat(2048);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let http_err = read_bounded_http_body(resp, 512).await.unwrap_err();
+        assert!(http_err.to_string().contains("exceeded"));
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn approved_folders_reject_webview_additions_preserve_revocation_and_block_private_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("lucid-state");
+        let work_a = dir.path().join("workspace-a");
+        let work_b = dir.path().join("workspace-b");
+        let ssh_dir = dir.path().join(".ssh");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&work_a).unwrap();
+        fs::create_dir_all(&work_b).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+
+        let valid_a = validate_approved_folder(&work_a, &state_dir).unwrap();
+        let valid_b = validate_approved_folder(&work_b, &state_dir).unwrap();
+
+        // Rejects state_dir itself, parent ancestor of state_dir, .ssh, relative paths, and files.
+        assert!(validate_approved_folder(&state_dir, &state_dir).is_err());
+        assert!(validate_approved_folder(dir.path(), &state_dir).is_err());
+        assert!(validate_approved_folder(&ssh_dir, &state_dir).is_err());
+        assert!(validate_approved_folder(Path::new("relative-dir"), &state_dir).is_err());
+        let plain_file = work_a.join("file.txt");
+        fs::write(&plain_file, "ok").unwrap();
+        assert!(validate_approved_folder(&plain_file, &state_dir).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_dir = dir.path().join("link-workspace");
+            std::os::unix::fs::symlink(&work_a, &link_dir).unwrap();
+            assert!(validate_approved_folder(&link_dir, &state_dir).is_err());
+        }
+
+        // Existing folders can be preserved or revoked, but WebView cannot inject a new folder.
+        let existing = vec![valid_a.clone(), valid_b.clone()];
+        assert_eq!(
+            reconcile_approved_folders(&existing, std::slice::from_ref(&valid_a)).unwrap(),
+            vec![valid_a.clone()]
+        );
+        assert!(reconcile_approved_folders(&existing, &[])
+            .unwrap()
+            .is_empty());
+
+        let work_c = dir.path().join("workspace-c");
+        fs::create_dir_all(&work_c).unwrap();
+        let injected = vec![valid_a.clone(), work_c.to_string_lossy().into_owned()];
+        assert!(reconcile_approved_folders(&existing, &injected).is_err());
+
+        // Defense-in-depth: resolve_approved_path refuses state_dir files even if a broad root existed.
+        let token = state_dir.join("control.token");
+        fs::write(&token, "secret").unwrap();
+        assert!(resolve_approved_path(
+            token.to_str().unwrap(),
+            &[dir.path().to_string_lossy().into_owned()],
+            &state_dir,
+        )
+        .is_err());
+        assert!(
+            resolve_approved_path(plain_file.to_str().unwrap(), &[valid_a], &state_dir,).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_mcp_approval_gates_new_and_modified_endpoints_and_hides_header_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_token = "Bearer super-secret-mcp-token-do-not-leak";
+        let make_http = || McpServerConfig {
+            id: "http-1".to_string(),
+            name: "Private MCP".to_string(),
+            transport: McpTransport::Http,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: "https://mcp.example.com/v1/stream".to_string(),
+            headers: HashMap::from([
+                ("Authorization".to_string(), secret_token.to_string()),
+                ("X-Workspace".to_string(), "alpha-secret".to_string()),
+            ]),
+            enabled: true,
+            discovered_tools: Vec::new(),
+            last_status: None,
+            protocol_version: None,
+            server_instructions: None,
+            tools_cache_ttl_ms: None,
+            preferred_browser_executable: None,
+            approved_stdio_fingerprint: None,
+            approved_http_fingerprint: None,
+        };
+
+        // Confirmation message displays exact URL, transport, and header names only — never secret values.
+        let msg = format_http_mcp_confirmation_message(&make_http(), "register and allow");
+        assert!(msg.contains("Streamable HTTP"));
+        assert!(msg.contains("https://mcp.example.com/v1/stream"));
+        assert!(msg.contains("Authorization"));
+        assert!(msg.contains("X-Workspace"));
+        assert!(!msg.contains(secret_token));
+        assert!(!msg.contains("alpha-secret"));
+
+        // Forged WebView approved_http_fingerprint is stripped and still requires confirmation.
+        let mut forged = make_http();
+        forged.approved_http_fingerprint = Some(mcp_http_exec_fingerprint(&forged));
+        let mut prompts = 0usize;
+        assert!(reconcile_http_mcp_approval(None, &mut forged, |_| {
+            prompts += 1;
+            Ok(false)
+        })
+        .is_err());
+        assert_eq!(prompts, 1);
+        assert!(!is_http_mcp_approved(&forged));
+
+        // Confirmed registration persists approval across metadata-only updates without re-prompting.
+        let mut approved = make_http();
+        reconcile_http_mcp_approval(None, &mut approved, |_| {
+            prompts += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(prompts, 2);
+        assert!(is_http_mcp_approved(&approved));
+
+        let mut renamed = approved.clone();
+        renamed.name = "Renamed HTTP MCP".to_string();
+        renamed.approved_http_fingerprint = None;
+        reconcile_http_mcp_approval(Some(&approved), &mut renamed, |_| {
+            prompts += 1;
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(prompts, 2);
+        assert!(is_http_mcp_approved(&renamed));
+
+        // Changing URL or any header invalidates approval.
+        let mut changed_url = approved.clone();
+        changed_url.url = "http://127.0.0.1:9999/mcp".to_string();
+        assert!(
+            reconcile_http_mcp_approval(Some(&approved), &mut changed_url, |_| Ok(false)).is_err()
+        );
+
+        let mut changed_header = approved.clone();
+        changed_header
+            .headers
+            .insert("Authorization".to_string(), "Bearer rotated".to_string());
+        assert!(
+            reconcile_http_mcp_approval(Some(&approved), &mut changed_header, |_| Ok(false))
+                .is_err()
+        );
+
+        // Unapproved HTTP server is refused fail-closed before any network call.
+        let mut legacy = make_http();
+        let mut state = ToolsHubState::default();
+        state.mcp_servers.push(legacy.clone());
+        save_tools_state(dir.path(), &state).unwrap();
+
+        let mut disable_legacy = legacy.clone();
+        disable_legacy.enabled = false;
+        reconcile_http_mcp_approval(Some(&legacy), &mut disable_legacy, |_| {
+            panic!("disabling unchanged legacy HTTP server must not prompt");
+        })
+        .unwrap();
+        assert!(!is_http_mcp_approved(&disable_legacy));
+
+        let err = mcp_http_exchange(
+            &legacy,
+            "tools/list",
+            serde_json::json!({}),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unapproved HTTP MCP"));
+
+        // Start gate persists approval on confirmation and fails closed if declined.
+        assert!(ensure_http_mcp_start_approved(dir.path(), &mut legacy, |_| Ok(false)).is_err());
+        ensure_http_mcp_start_approved(dir.path(), &mut legacy, |_| Ok(true)).unwrap();
+        assert!(is_http_mcp_approved(&legacy));
+        assert!(is_http_mcp_approved(
+            &load_tools_state(dir.path()).mcp_servers[0]
+        ));
+    }
+
+    #[test]
+    fn stdio_mcp_shows_exact_untruncated_args_rejects_overlong_and_clears_inherited_env() {
+        let long_arg = format!("--config={}", "a".repeat(380));
+        let tail_flag = "--final-visible-arg-not-hidden";
+        let mut server = McpServerConfig {
+            id: "stdio-exact".to_string(),
+            name: "Exact Args".to_string(),
+            transport: McpTransport::Stdio,
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), long_arg.clone(), tail_flag.to_string()],
+            env: HashMap::from([
+                (
+                    "API_TOKEN".to_string(),
+                    "super-secret-env-value".to_string(),
+                ),
+                ("CUSTOM_MODE".to_string(), "strict".to_string()),
+            ]),
+            url: String::new(),
+            headers: HashMap::new(),
+            enabled: true,
+            discovered_tools: Vec::new(),
+            last_status: None,
+            protocol_version: None,
+            server_instructions: None,
+            tools_cache_ttl_ms: None,
+            preferred_browser_executable: None,
+            approved_stdio_fingerprint: None,
+            approved_http_fingerprint: None,
+        };
+
+        // Confirmation displays 100% of arguments verbatim without truncation, and hides env values.
+        validate_stdio_mcp_limits(&server).unwrap();
+        let msg = format_stdio_mcp_confirmation_message(&server, "register and allow");
+        assert!(msg.contains(&long_arg));
+        assert!(msg.contains(tail_flag));
+        assert!(!msg.contains('…'));
+        assert!(msg.contains("API_TOKEN"));
+        assert!(!msg.contains("super-secret-env-value"));
+
+        // Overlong argument lists or control characters are refused fail-closed.
+        let mut too_long = server.clone();
+        too_long
+            .args
+            .push("z".repeat(MAX_STDIO_MCP_ARGS_TOTAL_CHARS));
+        assert!(validate_stdio_mcp_limits(&too_long).is_err());
+
+        let mut newline_arg = server.clone();
+        newline_arg.args.push("safe\n--hidden".to_string());
+        assert!(validate_stdio_mcp_limits(&newline_arg).is_err());
+
+        // Minimal inherited env strips unrelated secrets while keeping allowlisted vars,
+        // managed Node PATH, and explicit server.env overrides.
+        server
+            .env
+            .insert("HOME".to_string(), "/custom/home".to_string());
+        let inherited = vec![
+            (
+                std::ffi::OsString::from("HOME"),
+                std::ffi::OsString::from("/Users/alice"),
+            ),
+            (
+                std::ffi::OsString::from("TMPDIR"),
+                std::ffi::OsString::from("/tmp"),
+            ),
+            (
+                std::ffi::OsString::from("SystemRoot"),
+                std::ffi::OsString::from(r"C:\Windows"),
+            ),
+            (
+                std::ffi::OsString::from("ComSpec"),
+                std::ffi::OsString::from(r"C:\Windows\System32\cmd.exe"),
+            ),
+            (
+                std::ffi::OsString::from("AWS_SECRET_ACCESS_KEY"),
+                std::ffi::OsString::from("aws-secret"),
+            ),
+            (
+                std::ffi::OsString::from("GITHUB_TOKEN"),
+                std::ffi::OsString::from("ghp_secret"),
+            ),
+            (
+                std::ffi::OsString::from("OPENAI_API_KEY"),
+                std::ffi::OsString::from("sk-secret"),
+            ),
+            (
+                std::ffi::OsString::from("LUCID_CONTROL_TOKEN"),
+                std::ffi::OsString::from("local-token"),
+            ),
+        ];
+        let search_dirs = vec![
+            PathBuf::from("/managed/node/bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+        let env_map: HashMap<String, String> =
+            build_stdio_mcp_env(inherited, &server.env, &search_dirs)
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+
+        assert!(!env_map.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!env_map.contains_key("GITHUB_TOKEN"));
+        assert!(!env_map.contains_key("OPENAI_API_KEY"));
+        assert!(!env_map.contains_key("LUCID_CONTROL_TOKEN"));
+        assert_eq!(env_map.get("TMPDIR").map(String::as_str), Some("/tmp"));
+        assert_eq!(
+            env_map.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            env_map.get("ComSpec").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        // Explicit server.env takes precedence over inherited allowlisted key.
+        assert_eq!(
+            env_map.get("HOME").map(String::as_str),
+            Some("/custom/home")
+        );
+        assert_eq!(
+            env_map.get("API_TOKEN").map(String::as_str),
+            Some("super-secret-env-value")
+        );
+        let path_val = env_map
+            .get("PATH")
+            .expect("PATH must be set from search_dirs");
+        assert!(path_val.contains("/managed/node/bin"));
     }
 }

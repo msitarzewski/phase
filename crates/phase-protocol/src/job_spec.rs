@@ -46,8 +46,9 @@ pub enum JobSpec {
     Inference(InferenceJobSpec),
     /// An embedding request — LUCID's domain (produces a vector, not tokens).
     Embedding(EmbeddingJobSpec),
+    /// A bounded image generation request (LUMEN).
+    ImageGen(ImageGenJobSpec),
     // Future variants slot in here. Examples that have been considered:
-    //   ImageGen(ImageGenJobSpec),
     //   FineTune(FineTuneJobSpec),
     //   Render(RenderJobSpec),
     //   Science(ScienceJobSpec),
@@ -61,6 +62,7 @@ impl JobSpec {
             JobSpec::Wasm(_) => JobSpecKind::Wasm,
             JobSpec::Inference(_) => JobSpecKind::Inference,
             JobSpec::Embedding(_) => JobSpecKind::Embedding,
+            JobSpec::ImageGen(_) => JobSpecKind::ImageGen,
         }
     }
 }
@@ -78,6 +80,53 @@ pub enum JobSpecKind {
     Wasm,
     Inference,
     Embedding,
+    ImageGen,
+}
+
+/// Generate one image from an exact, content-addressed checkpoint.
+/// Model resolution and supported parameter ranges are enforced by the worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenJobSpec {
+    pub model_cid: String,
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub seed: u64,
+    pub sampler: String,
+    pub scheduler: String,
+    pub max_duration_ms: u64,
+    /// Optional split model bundle. Omitted for the original SD checkpoint format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<ImageGenComponents>,
+    /// Optional exact reference image bytes for profile-supported editing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_image_cid: Option<String>,
+    /// Exact runtime-enforced distributed diffusion placement commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<ImageGenPlacement>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageGenPlacement {
+    pub plan_sha256: String,
+    pub block_counts: Vec<u32>,
+}
+
+/// Content identities for auxiliary weights and an explicit sampling profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageGenComponents {
+    pub text_encoder_cid: String,
+    pub vae_cid: String,
+    pub profile: ImageGenProfile,
+}
+
+/// The prototype's reviewed distilled profiles use Euler and CFG 1.0.
+/// Qwen Turbo additionally requires the fixed eight-step sigma schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageGenProfile {
+    Flux3Klein,
+    QwenImage21Turbo,
 }
 
 // ---------------------------------------------------------------------------

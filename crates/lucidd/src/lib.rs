@@ -22,6 +22,7 @@ pub mod consumer;
 pub mod content;
 pub mod dht_transport;
 pub mod echo;
+pub mod image_engine;
 pub mod node_config;
 pub mod ollama;
 pub mod policy;
@@ -32,6 +33,7 @@ pub mod runtime_manager;
 pub mod shard_plan;
 pub mod shard_worker;
 pub mod updater;
+pub mod wasm_engine;
 pub mod worker_llama;
 pub mod worker_mlx;
 

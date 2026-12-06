@@ -475,6 +475,20 @@ struct Cli {
     /// the identity lock held).
     #[arg(long, default_value_t = false)]
     exit_on_stdin_eof: bool,
+
+    /// Optional absolute path to a private (`0600`) operator-managed `plasm`
+    /// JSON config file opting into LOCAL-ONLY approved-module numerical WASM
+    /// compute over the authenticated loopback control API. Default disabled.
+    /// Must be paired with `--wasm-artifacts`; disabled in Tor and
+    /// infrastructure modes.
+    #[arg(long, value_name = "PATH")]
+    wasm_config: Option<PathBuf>,
+
+    /// Optional absolute path to a private (`0700`) pre-populated local
+    /// `ArtifactStore` directory for approved PLASM modules. Must be paired
+    /// with `--wasm-config`. No modules are ever fetched or uploaded.
+    #[arg(long, value_name = "DIR")]
+    wasm_artifacts: Option<PathBuf>,
 }
 
 /// SEC-09: per-domain cap on accepted bootstrap multiaddrs. A spoofed or
@@ -747,6 +761,12 @@ fn validate_tor_socks5_cli(
                 .to_string(),
         );
     }
+    if cli.wasm_config.is_some() || cli.wasm_artifacts.is_some() {
+        return Err(
+            "--tor-socks5 disables local WASM compute (--wasm-config / --wasm-artifacts)"
+                .to_string(),
+        );
+    }
     for (flag, list) in [
         ("--bootstrap-peer", &cli.bootstrap_peers),
         ("--relay-peer", &cli.relay_peers),
@@ -763,6 +783,30 @@ fn validate_tor_socks5_cli(
         }
     }
     Ok(Some(cfg))
+}
+
+/// Validate explicit operator opt-in for local-only PLASM numerical compute.
+/// Disabled by default; fails closed in Tor and infrastructure modes and when
+/// only one of `--wasm-config` / `--wasm-artifacts` is supplied.
+fn validate_local_wasm_cli(
+    cli: &Cli,
+    effective_mode: NodeMode,
+    tor_socks5_active: bool,
+) -> Result<Option<(&std::path::Path, &std::path::Path)>, String> {
+    match (&cli.wasm_config, &cli.wasm_artifacts) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(
+            "--wasm-config and --wasm-artifacts must both be provided to enable local WASM compute"
+                .to_string(),
+        ),
+        (Some(_), Some(_)) if tor_socks5_active => {
+            Err("local WASM compute is disabled in --tor-socks5 mode".to_string())
+        }
+        (Some(_), Some(_)) if effective_mode == NodeMode::Infrastructure => {
+            Err("local WASM compute cannot be combined with --mode infrastructure".to_string())
+        }
+        (Some(cfg), Some(artifacts)) => Ok(Some((cfg.as_path(), artifacts.as_path()))),
+    }
 }
 
 /// Child environment that binaries of a `llama.cpp` runtime directory need
@@ -1376,6 +1420,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--no-relay-server and --no-autonat-server require --mode infrastructure".into(),
         );
     }
+    let local_wasm_paths = validate_local_wasm_cli(&cli, effective_mode, tor_socks5_active)?
+        .map(|(cfg, artifacts)| (cfg.to_path_buf(), artifacts.to_path_buf()));
     if cli.outbound_only && effective_mode == NodeMode::Infrastructure {
         return Err("--outbound-only cannot be combined with --mode infrastructure".into());
     }
@@ -1976,6 +2022,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 worker.unload_idle_other_models(None).await;
                                 Ok(())
                             }
+                            ModelActivationOp::UnloadForImage => worker.unload_for_image().await,
                             ModelActivationOp::Cancel => {
                                 worker.cancel_current_load();
                                 Ok(())
@@ -2064,20 +2111,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // worker: this node's own HTTP requests and v1/v2 relay jobs from peers
     // queue fairly on it instead of double-booking the backend. GPU workers
     // get one slot; echo has no backend to protect.
-    let slot_queue: Option<Arc<SlotQueue>> = local_worker.as_ref().map(|_| {
-        let max_active_slots = if worker_choice == Some(WorkerChoice::Echo) {
-            ECHO_MAX_ACTIVE_SLOTS
-        } else {
-            SlotQueueConfig::default().max_active_slots
-        };
-        SlotQueue::with_policy(
-            SlotQueueConfig {
-                max_active_slots,
-                ..SlotQueueConfig::default()
-            },
-            policy.clone(),
-        )
-    });
+    let rpc_workload_gate = lucidd::shard_worker::RpcWorkloadGate::default();
+    let image_execution_enabled = !tor_socks5_active
+        && !cli.no_local_worker
+        && matches!(cli.mode, NodeMode::Auto | NodeMode::Worker)
+        && worker_choice != Some(WorkerChoice::Mlx);
+    let slot_queue: Option<Arc<SlotQueue>> = (local_worker.is_some() || image_execution_enabled)
+        .then(|| {
+            let max_active_slots = if worker_choice == Some(WorkerChoice::Echo) {
+                ECHO_MAX_ACTIVE_SLOTS
+            } else {
+                SlotQueueConfig::default().max_active_slots
+            };
+            SlotQueue::with_policy(
+                SlotQueueConfig {
+                    max_active_slots,
+                    ..SlotQueueConfig::default()
+                },
+                policy.clone(),
+            )
+        });
 
     // Metadata-only Activity Monitor telemetry shared across local HTTP calls
     // and inbound Trusted Circle relay jobs. Never records prompts or PeerIds.
@@ -2139,18 +2192,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let managed_shard_rpc = if tor_socks5_active {
         None
     } else if let Some(bridge_port) = cli.shard_rpc_bridge_port {
-        let shard_rpc_handler = lucidd::shard_worker::make_opt_in_inbound_shard_rpc_handler(
-            policy.clone(),
-            node_config_store.clone(),
-            bridge_port,
-        )?;
+        let shard_rpc_handler =
+            lucidd::shard_worker::make_opt_in_inbound_shard_rpc_handler_with_gate(
+                policy.clone(),
+                node_config_store.clone(),
+                bridge_port,
+                rpc_workload_gate.clone(),
+            )?;
         discovery.set_shard_rpc_handler(Some(shard_rpc_handler))?;
-        let dedup_handler = lucidd::shard_worker::make_opt_in_inbound_shard_rpc_dedup_handler(
-            policy.clone(),
-            node_config_store.clone(),
-            bridge_port,
-            lucidd::shard_worker::default_slice_cache_dir(),
-        )?;
+        let dedup_handler =
+            lucidd::shard_worker::make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
+                policy.clone(),
+                node_config_store.clone(),
+                bridge_port,
+                lucidd::shard_worker::default_slice_cache_dir(),
+                rpc_workload_gate.clone(),
+            )?;
         discovery.set_shard_rpc_dedup_handler(Some(dedup_handler))?;
         tracing::info!(
             loopback_port = bridge_port,
@@ -2163,13 +2220,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| format!("cannot inspect the identity key's owner: {error}"))
             .and_then(|owner| managed_shard_rpc_config(&cli, &node_cfg, owner));
         match config {
-            Ok(config) => {
+            Ok(mut config) => {
                 tracing::info!(
                     binary = %config.binary.path().display(),
                     sha256 = config.binary.sha256(),
                     cluster_enabled = node_cfg.cluster_enabled,
                     "armed auto-managed ggml-rpc-server: it runs on 127.0.0.1 only while cluster_enabled is on"
                 );
+                config.workload_gate = rpc_workload_gate.clone();
                 let offer_digest = if lucidd::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S
                     .contains(&config.binary.sha256())
                 {
@@ -2280,7 +2338,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => router,
     };
     // The monitor reads aggregate queue counters through the router.
-    let router = Arc::new(match slot_queue {
+    let router = Arc::new(match slot_queue.clone() {
         Some(queue) => router.with_slot_queue(queue),
         None => router,
     });
@@ -2345,20 +2403,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             (None, None) => None,
         };
+    let mut text_capacity_handler = None;
     if let Some(serving) = offer_serving {
         let source = lucidd::shard_worker::CapacityOfferSource {
             capacity: probed_capacity(cached_probe.clone()),
             serving,
             rpc_runtime_sha256: managed_rpc_sha256.clone(),
         };
-        discovery.set_capacity_offer_handler(Some(
-            lucidd::shard_worker::make_capacity_offer_handler(
-                node_identity.clone(),
-                policy.clone(),
-                node_config_store.clone(),
-                source,
-            ),
-        ))?;
+        text_capacity_handler = Some(lucidd::shard_worker::make_capacity_offer_handler(
+            node_identity.clone(),
+            policy.clone(),
+            node_config_store.clone(),
+            source,
+        ));
         let hydration_engine = Arc::new(lucidd::shard_worker::ShardHydrationEngine::new(
             *discovery.local_peer_id(),
             lucidd::shard_worker::default_slice_cache_dir(),
@@ -2403,6 +2460,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => (None, None),
     };
     let content_plane_for_hydration = content_plane.clone();
+    let image_engine = if image_execution_enabled {
+        slot_queue.map(|queue| {
+            Arc::new(lucidd::image_engine::ImageEngine::new(
+                identity_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf(),
+                node_identity.clone(),
+                queue,
+                policy.clone(),
+                node_config_store.clone(),
+                model_activator.clone(),
+                lucidd::image_engine::ClusterContext {
+                    discovery: discovery.clone(),
+                    capacity: probed_capacity(cached_probe.clone()),
+                    workload_gate: rpc_workload_gate.clone(),
+                },
+            ))
+        })
+    } else {
+        None
+    };
+    if let Some(engine) = &image_engine {
+        engine.install_cluster_handlers(text_capacity_handler)?;
+    } else if let Some(handler) = text_capacity_handler {
+        discovery.set_capacity_offer_handler(Some(handler))?;
+    }
     let state = AppState {
         router,
         client_identity,
@@ -2457,12 +2541,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect()
         })
     });
-    let app = state.router_with_monitor(
+    let wasm_engine = match &local_wasm_paths {
+        Some((config_path, artifacts_dir)) if !tor_socks5_active => {
+            let loaded = lucidd::wasm_engine::WasmEngine::from_operator_paths(
+                config_path,
+                artifacts_dir,
+                node_identity.clone(),
+                policy.clone(),
+            )?
+            .map(Arc::new);
+            if let Some(engine) = &loaded {
+                let status = engine.status();
+                tracing::info!(
+                    approved_modules = status.approved_module_cids.len(),
+                    max_concurrent_jobs = status.max_concurrent_jobs,
+                    "local-only PLASM numerical compute enabled on authenticated loopback API"
+                );
+            } else {
+                tracing::info!(
+                    "local-only PLASM config loaded with provide_wasm_enabled=false; staying disabled"
+                );
+            }
+            loaded
+        }
+        _ => None,
+    };
+
+    let app = state.router_with_monitor_and_wasm(
         addr.ip().to_canonical().is_loopback(),
         resident_models_provider,
         rpc_traffic_tracker,
         Some(monitor_telemetry),
         model_activator,
+        image_engine,
+        wasm_engine,
     );
 
     let ac_sleep_guard =
@@ -3751,6 +3863,20 @@ mod tests {
                 "--relay-peer",
                 "/ip4/1.1.1.1/udp/4001/quic-v1",
             ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--wasm-config",
+                "/tmp/plasm.json",
+            ],
+            vec![
+                "lucidd",
+                "--tor-socks5",
+                "127.0.0.1:9050",
+                "--wasm-artifacts",
+                "/tmp/artifacts",
+            ],
         ] {
             let cli = Cli::try_parse_from(&bad_args).unwrap();
             assert!(
@@ -3758,5 +3884,40 @@ mod tests {
                 "expected failure for {bad_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn local_wasm_cli_is_disabled_by_default_and_fails_closed() {
+        let default_cli = Cli::try_parse_from(["lucidd"]).unwrap();
+        assert!(
+            validate_local_wasm_cli(&default_cli, NodeMode::ConsumeOnly, false)
+                .unwrap()
+                .is_none()
+        );
+
+        let only_cfg = Cli::try_parse_from(["lucidd", "--wasm-config", "/tmp/p.json"]).unwrap();
+        assert!(validate_local_wasm_cli(&only_cfg, NodeMode::ConsumeOnly, false).is_err());
+
+        let only_art =
+            Cli::try_parse_from(["lucidd", "--wasm-artifacts", "/tmp/artifacts"]).unwrap();
+        assert!(validate_local_wasm_cli(&only_art, NodeMode::ConsumeOnly, false).is_err());
+
+        let both = Cli::try_parse_from([
+            "lucidd",
+            "--wasm-config",
+            "/tmp/p.json",
+            "--wasm-artifacts",
+            "/tmp/artifacts",
+        ])
+        .unwrap();
+        assert!(validate_local_wasm_cli(&both, NodeMode::Infrastructure, false).is_err());
+        assert!(validate_local_wasm_cli(&both, NodeMode::ConsumeOnly, true).is_err());
+        // Independently allowed in ConsumeOnly (no local LLM) as well as Worker mode.
+        assert!(validate_local_wasm_cli(&both, NodeMode::ConsumeOnly, false)
+            .unwrap()
+            .is_some());
+        assert!(validate_local_wasm_cli(&both, NodeMode::Worker, false)
+            .unwrap()
+            .is_some());
     }
 }

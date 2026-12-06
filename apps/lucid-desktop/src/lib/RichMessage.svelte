@@ -1,7 +1,9 @@
 <script lang="ts">
   import "katex/dist/katex.min.css";
+  import { isTauri } from "@tauri-apps/api/core";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import ChartBlock from "./ChartBlock.svelte";
-  import { parseRichMessage } from "./markdown";
+  import { parseRichMessage, safeProseHref } from "./markdown";
   import MermaidBlock from "./MermaidBlock.svelte";
 
   interface Props {
@@ -13,6 +15,7 @@
   let { content, streaming = false, onCopy }: Props = $props();
   let segments = $derived(parseRichMessage(content));
   let htmlBlockModes = $state<Record<number, "preview" | "code">>({});
+  let blockedLink = $state<string | null>(null);
 
   function htmlMode(idx: number, closed: boolean): "preview" | "code" {
     if (!closed) return "code";
@@ -21,6 +24,36 @@
 
   function setHtmlMode(idx: number, mode: "preview" | "code") {
     htmlBlockModes = { ...htmlBlockModes, [idx]: mode };
+  }
+  // Delegate clicks from sanitized @html anchors without allowing the
+  // webview to navigate or forward an arbitrary scheme to the OS.
+  function safeMarkdownLinks(node: HTMLElement) {
+    const onClick = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest("a");
+      if (!anchor || !node.contains(anchor)) return;
+      event.preventDefault();
+      if (!event.isTrusted || (event.button !== 0 && event.button !== 1)) return;
+      const href = safeProseHref(anchor.getAttribute("href") ?? "");
+      if (!href) return;
+      blockedLink = null;
+      if (isTauri()) {
+        // Respect the native opener scope. Never bypass a denied permission
+        // with a new webview/navigation fallback; offer explicit copying.
+        void openUrl(href).catch(() => { blockedLink = href; });
+      } else {
+        window.open(href, "_blank", "noopener,noreferrer");
+      }
+    };
+    node.addEventListener("click", onClick);
+    node.addEventListener("auxclick", onClick);
+    return {
+      destroy() {
+        node.removeEventListener("click", onClick);
+        node.removeEventListener("auxclick", onClick);
+      },
+    };
   }
 </script>
 
@@ -34,7 +67,7 @@
         <div class="think-body">{seg.text}</div>
       </details>
     {:else if seg.kind === "markdown"}
-      <div class="md-prose">{@html seg.html}</div>
+      <div class="md-prose" use:safeMarkdownLinks>{@html seg.html}</div>
     {:else if seg.kind === "mermaid"}
       <MermaidBlock
         code={seg.code}
@@ -105,6 +138,13 @@
       </div>
     {/if}
   {/each}
+  {#if blockedLink}
+    <div class="link-notice" role="status">
+      This link could not be opened by the app's URL policy.
+      <button class="rich-btn" onclick={() => blockedLink && onCopy(blockedLink, "link")}>Copy link</button>
+      <button class="rich-btn" onclick={() => (blockedLink = null)}>Dismiss</button>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -112,6 +152,15 @@
     font-size: 14px;
     line-height: 1.55;
     overflow-wrap: anywhere;
+  }
+
+  .link-notice {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-secondary);
+    font-size: 12px;
   }
 
   .think-block {
@@ -254,6 +303,7 @@
   }
 
   .md-prose :global(.katex-block) {
+    display: block;
     margin: 0.65em 0;
     overflow-x: auto;
     overflow-y: hidden;

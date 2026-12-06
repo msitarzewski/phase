@@ -16,6 +16,8 @@
     type StoredChatThread,
     type ToolsHubSnapshot,
   } from "./chatClient";
+  import { generateImage, lumenApi, type LumenStatus, type LumenResult } from "./lumenClient";
+  import LumenControls from "./LumenControls.svelte";
   import RichMessage from "./RichMessage.svelte";
   import ToolsHubModal from "./ToolsHubModal.svelte";
 
@@ -76,6 +78,7 @@
     toolActivities?: ToolCallActivity[];
     model?: string | null;
     usage?: ChatUsage | null;
+    generatedImages?: LumenResult[];
   }
 
   interface Props {
@@ -110,6 +113,94 @@
   let initializedModel = $state(false);
   let messages = $state<ChatMessage[]>([]);
   let draft = $state("");
+  let lumenOpen = $state(false);
+  let lumenStatus = $state<LumenStatus>({ configured: false, max_vram_gib: 8, cluster_enabled: false, distributed_ready: false, models: [] });
+  let lumenModel = $state("");
+  let lumenSize = $state("1024x1024");
+  let lumenSeed = $state("");
+  let lumenExecution = $state<"auto" | "local" | "distributed">("auto");
+  let lumenReference = $state<string | null>(null);
+  let lumenToolsEnabled = $state(false);
+  let imageCommand = $derived(/^\/image(?:\s|$)/i.test(draft.trim()));
+  let lumenCanEdit = $derived(lumenStatus.models.some((model) => model.alias === lumenModel && model.profile === "flux3-klein"));
+  let lumenReady = $derived(lumenStatus.configured && lumenStatus.models.some((m) => m.alias === lumenModel));
+  function applyLumenStatus(status: LumenStatus) {
+    lumenStatus = status;
+    if (!status.models.some((m) => m.alias === lumenModel)) lumenModel = status.models[0]?.alias ?? "";
+  }
+  async function refreshLumen() {
+    if (effectiveTorLocked) return;
+    try { applyLumenStatus(await lumenApi.status()); } catch (e) { error = String(e); }
+  }
+  function openLumen() {
+    lumenOpen = !lumenOpen;
+    if (lumenOpen) {
+      void refreshLumen();
+      if (!draft.trim()) draft = "/image ";
+    }
+  }
+  function imageToolDefinition() {
+    return {
+      name: "generate_image", display_name: "Generate image", source: "LUMEN · Engine", safe_auto_approve: false,
+      definition: { type: "function", function: {
+        name: "generate_image",
+        description: "Generate one image through the LUCID engine using the user's selected image model. Returns verified image metadata, not image bytes.",
+        parameters: { type: "object", properties: {
+          prompt: { type: "string", description: "Detailed visual description" },
+          width: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64 },
+          height: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64 },
+          seed: { type: "integer", minimum: 0, maximum: 4294967295 },
+        }, required: ["prompt"], additionalProperties: false }
+      } }
+    };
+  }
+  async function runImage(prompt: string, signal: AbortSignal, assistant: ChatMessage, options?: { width?: number; height?: number; seed?: number; reference?: string | null }) {
+    if (!lumenReady || effectiveTorLocked) throw new Error("LUMEN needs a configured local image model; unavailable in Tor mode.");
+    if ((assistant.generatedImages?.length ?? 0) >= 1) throw new Error("Only one image per chat turn is supported.");
+    const [width, height] = lumenSize.split("x").map(Number);
+    const seed = options?.seed ?? (lumenSeed.trim() ? Number(lumenSeed) : crypto.getRandomValues(new Uint32Array(1))[0]!);
+    if (!Number.isSafeInteger(seed) || seed < 0 || seed > 4294967295) throw new Error("Seed must be a whole number between 0 and 4294967295.");
+    assistant.statusMessage = "Preparing image model…";
+    try {
+      const image = await generateImage({
+        model: lumenModel, prompt, width: options?.width ?? width!, height: options?.height ?? height!, seed,
+        reference_data_url: options?.reference ?? undefined,
+        execution: localOnly ? "local" : lumenExecution,
+      }, signal, (progress) => {
+        const percent = typeof progress.fraction === "number" ? ` · ${Math.round(progress.fraction * 100)}%` : "";
+        assistant.statusMessage = (progress.message ?? "Generating image") + percent;
+      });
+      if (signal.aborted || destroyed) throw new Error("Image generation cancelled");
+      assistant.generatedImages = [...(assistant.generatedImages ?? []), { ...image, prompt }];
+      return image;
+    } finally {
+      assistant.statusMessage = null;
+    }
+  }
+  async function sendImage(prompt: string) {
+    if (busy || !prompt || effectiveTorLocked || !lumenReady) return;
+    if (pendingImages.length) { error = "Use the dedicated PNG reference picker to edit an image."; return; }
+    const request = new AbortController();
+    activeRequest = request;
+    busy = true; error = null; followReply = true;
+    const turn = messages.length;
+    messages.push({ role: "user", content: draft.trim(), inHistory: false }, {
+      role: "assistant", content: "", inHistory: false, status: "streaming",
+    });
+    const assistant = messages[turn + 1]!;
+    draft = "";
+    try {
+      await runImage(prompt, request.signal, assistant, { reference: lumenReference });
+      lumenReference = null;
+      assistant.status = "complete";
+    } catch (e) {
+      assistant.status = request.signal.aborted ? "stopped" : "interrupted";
+      if (!request.signal.aborted && !destroyed) error = String(e);
+    } finally {
+      activeRequest = undefined;
+      busy = false; stopping = false;
+    }
+  }
   let localOnly = $state(false);
   let busy = $state(false);
   let stopping = $state(false);
@@ -188,6 +279,7 @@
   function openToolsModal(initialTab: "prompt" | "builtins" | "skills" | "mcp" = "builtins") {
     toolsModalTab = initialTab;
     void refreshToolsHub();
+    void refreshLumen();
     showToolsModal = true;
   }
 
@@ -1368,6 +1460,10 @@
     }, delayMs);
   }
 
+  let canSend = $derived(imageCommand
+    ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && pendingImages.length === 0 && (!lumenReference || lumenCanEdit)
+    : networkReadiness.ready && Boolean(selectedModel) && (draft.trim().length > 0 || pendingImages.length > 0) && (pendingImages.length === 0 || selectedSupportsVision));
+
   onMount(() => {
     void refreshTelemetry().then(() => scheduleTelemetryPoll());
     void refreshHistory();
@@ -1593,6 +1689,7 @@
       if (loaded.model && models.includes(loaded.model)) {
         selectedModel = loaded.model;
       }
+      lumenReference = null;
       messages = loaded.messages.map((m) => ({
         role: (m.role as ChatMessage["role"]) || "assistant",
         content: m.content,
@@ -1673,6 +1770,7 @@
     if (busy) return;
     messages = [];
     pendingImages = [];
+    lumenReference = null;
     error = null;
     currentThreadId = newUuid();
     currentThreadTitle = "";
@@ -1751,6 +1849,7 @@
     const currentYear = now.getFullYear();
 
     const activeTools = (hub?.active_tool_definitions ?? []).map((t) => t.definition);
+    if (lumenToolsEnabled && lumenReady && !effectiveTorLocked) activeTools.push(imageToolDefinition().definition);
     const hasWebSearch = (hub?.active_tool_definitions ?? []).some(
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
@@ -1803,6 +1902,10 @@
   }
 
   async function send() {
+    if (imageCommand) {
+      await sendImage(draft.trim().replace(/^\/image\s*/i, ""));
+      return;
+    }
     let attached: string[];
     try {
       attached = await Promise.all(
@@ -1948,7 +2051,10 @@
             cancelled = true;
             break;
           }
-          const spec = toolsHub?.active_tool_definitions.find((t) => t.name === call.function.name);
+          const isImageTool = call.function.name === "generate_image";
+          const spec = isImageTool && lumenToolsEnabled && lumenReady && !effectiveTorLocked
+            ? imageToolDefinition()
+            : toolsHub?.active_tool_definitions.find((t) => t.name === call.function.name);
           const displayName = spec?.display_name ?? call.function.name;
           const source = spec?.source ?? "Tool";
 
@@ -1971,15 +2077,17 @@
           ];
 
           const alwaysAllowedTools = toolsHub?.state.always_allowed_tools ?? [];
-          const autoApproved =
+          const autoApproved = !isImageTool && (
             Boolean(spec?.safe_auto_approve) ||
             alwaysAllowedTools.includes(call.function.name) ||
-            sessionApprovedTools.has(call.function.name);
+            sessionApprovedTools.has(call.function.name));
 
           let allowed = autoApproved;
-          if (!autoApproved) {
+          if (!autoApproved && (!isImageTool || spec?.source === "LUMEN · Engine")) {
             const decision = await requestToolApproval(call, displayName, source);
-            if (decision === "always") {
+            if (isImageTool && decision !== "deny") {
+              allowed = true;
+            } else if (decision === "always") {
               sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
               allowed = true;
               try {
@@ -2013,10 +2121,29 @@
           } else {
             updateActivity({ status: "running" });
             try {
-              const execResult = await toolsHubApi.executeTool(
-                call.function.name,
-                call.function.arguments ?? {},
-              );
+              let execResult;
+              if (isImageTool) {
+                const args = call.function.arguments;
+                if (!args || typeof args !== "object" || Array.isArray(args) ||
+                    Object.keys(args).some((key) => !["prompt", "width", "height", "seed"].includes(key)) ||
+                    !("prompt" in args) || typeof args.prompt !== "string") {
+                  throw new Error("generate_image requires a prompt and optional width, height and seed");
+                }
+                const optionalInteger = (key: "width" | "height" | "seed") => {
+                  if (!(key in args)) return undefined;
+                  const value = (args as Record<string, unknown>)[key];
+                  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`Invalid image ${key}`);
+                  return value;
+                };
+                const image = await runImage(args.prompt, request.signal, assistant, {
+                  width: optionalInteger("width"), height: optionalInteger("height"), seed: optionalInteger("seed"),
+                });
+                execResult = { ok: true, source: "LUMEN · Engine", output: JSON.stringify({
+                  model: image.model, width: image.width, height: image.height, verified: true,
+                }) };
+              } else {
+                execResult = await toolsHubApi.executeTool(call.function.name, call.function.arguments ?? {});
+              }
               updateActivity({
                 status: execResult.ok ? "done" : "error",
                 source: execResult.source,
@@ -2042,6 +2169,7 @@
           });
         }
 
+        if (request.signal.aborted) cancelled = true;
         if (cancelled) break;
         if (assistant.content && !assistant.content.endsWith("\n\n")) {
           assistant.content += "\n\n";
@@ -2093,7 +2221,7 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (!networkReadiness.ready) return;
+      if (!canSend || busy) return;
       void send();
     }
   }
@@ -2119,6 +2247,57 @@
 
 {#snippet composerCard()}
   <div class="composer-card" class:expanded={composerExpanded}>
+    {#if !effectiveTorLocked}
+      <div class="lumen-bar">
+        <button type="button" class="lumen-button" onclick={openLumen} disabled={busy} aria-expanded={lumenOpen}>✦ Image</button>
+        {#if lumenOpen || imageCommand}
+          <select aria-label="Image model" bind:value={lumenModel} disabled={busy || !lumenStatus.models.length}>
+            {#if !lumenStatus.models.length}<option value="">Import model</option>{/if}
+            {#each lumenStatus.models as model (model.alias)}<option value={model.alias}>{model.alias}</option>{/each}
+          </select>
+          <select aria-label="Image dimensions" bind:value={lumenSize} disabled={busy}>
+            <option value="512x512">512 × 512</option>
+            <option value="768x768">768 × 768</option>
+            <option value="1024x1024">1024 × 1024</option>
+            <option value="1024x768">1024 × 768 · landscape</option>
+            <option value="768x1024">768 × 1024 · portrait</option>
+            <option value="1024x576">1024 × 576 · wide</option>
+            <option value="576x1024">576 × 1024 · tall</option>
+            {#if !["512x512", "768x768", "1024x1024", "1024x768", "768x1024", "1024x576", "576x1024"].includes(lumenSize)}
+              <option value={lumenSize}>{lumenSize.replace("x", " × ")} · custom</option>
+            {/if}
+          </select>
+          <select aria-label="Image execution route" bind:value={lumenExecution} disabled={busy || localOnly}>
+            <option value="auto">Auto (engine policy)</option>
+            <option value="local">Local only</option>
+            <option value="distributed">Trusted Circle · distributed</option>
+          </select>
+          {#if !localOnly && (lumenExecution === "distributed" || (lumenExecution === "auto" && lumenStatus.cluster_enabled)) && lumenStatus.models.find((m) => m.alias === lumenModel)?.profile !== "qwen-image-2.1-turbo"}
+            <small>Distributed slicing currently supports Qwen Image Turbo. Choose Local only for other profiles.</small>
+          {/if}
+          <label>Seed <input class="lumen-seed" type="text" inputmode="numeric" maxlength="10" placeholder="Random" bind:value={lumenSeed} disabled={busy} /></label>
+          <label><input type="checkbox" bind:checked={lumenToolsEnabled} disabled={!lumenReady || busy} /> Allow chat to request images</label>
+          {#if lumenCanEdit}
+            <button type="button" disabled={busy} onclick={async () => {
+              try { lumenReference = (await lumenApi.pickReference()) ?? lumenReference; if (lumenReference && !imageCommand) draft = "/image "; }
+              catch (e) { error = String(e); }
+            }}>Choose reference PNG</button>
+          {/if}
+          {#if imageCommand && !lumenReady}<small>Configure LUMEN and import a model below.</small>{/if}
+        {/if}
+      </div>
+      {#if lumenReference && (lumenOpen || imageCommand)}
+        <div class="lumen-bar">
+          <img src={lumenReference} alt="Reference artwork" class="lumen-reference"/>
+          <span>{lumenCanEdit ? "Editing reference with FLUX.3 Klein" : "Select a FLUX.3 Klein model to edit"}</span>
+          <button type="button" disabled={busy} onclick={() => (lumenReference = null)}>Remove reference</button>
+        </div>
+      {/if}
+      {#if lumenOpen || (imageCommand && !lumenReady)}
+        <LumenControls status={lumenStatus} onStatus={applyLumenStatus} disabled={busy} />
+        <div class="lumen-note">Engine-managed image generation · FLUX.3 PNG editing · transient results · save to keep.</div>
+      {/if}
+    {/if}
     {#if pendingImages.length > 0 && !selectedSupportsVision}
       <div class="vision-switch-banner" role="status">
         <span>
@@ -2208,7 +2387,7 @@
         bind:this={textareaEl}
         aria-label="Message"
         rows="1"
-        placeholder={!networkReadiness.ready && networkReadiness.label
+        placeholder={imageCommand ? "Describe the image…" : !networkReadiness.ready && networkReadiness.label
           ? networkReadiness.label
           : selectedModel
             ? selectedSupportsVision
@@ -2219,7 +2398,7 @@
         oninput={resizeComposer}
         onkeydown={handleKeydown}
         onpaste={handlePaste}
-        disabled={busy || !selectedModel || !networkReadiness.ready}
+        disabled={busy || (!imageCommand && !lumenOpen && (!selectedModel || !networkReadiness.ready))}
       ></textarea>
 
       <div class="composer-right">
@@ -2236,7 +2415,7 @@
               <rect x="5.5" y="5.5" width="9" height="9" rx="2" />
             </svg>
           </button>
-        {:else if !networkReadiness.ready && networkReadiness.cancellable}
+        {:else if !imageCommand && !networkReadiness.ready && networkReadiness.cancellable}
           <button
             type="button"
             class="send-circle-btn stop-mode"
@@ -2253,17 +2432,11 @@
           <button
             type="button"
             class="send-circle-btn"
-            class:ready={networkReadiness.ready &&
-              (draft.trim().length > 0 || pendingImages.length > 0) &&
-              Boolean(selectedModel) &&
-              (pendingImages.length === 0 || selectedSupportsVision)}
+            class:ready={canSend}
             onclick={send}
-            disabled={!networkReadiness.ready ||
-              (!draft.trim() && pendingImages.length === 0) ||
-              !selectedModel ||
-              (pendingImages.length > 0 && !selectedSupportsVision)}
-            aria-label={networkReadiness.ready ? "Send message" : (networkReadiness.label ?? "Waiting for network")}
-            title={networkReadiness.ready ? "Send message (Enter)" : (networkReadiness.label ?? "Waiting for network")}
+            disabled={!canSend}
+            aria-label={imageCommand ? "Generate image" : "Send message"}
+            title={imageCommand ? "Generate image (Enter)" : "Send message (Enter)"}
           >
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M10 15.5V4.5M5.5 9l4.5-4.5L14.5 9" />
@@ -2973,8 +3146,14 @@
             {@render composerCard()}
           </div>
 
-          {#if selectedModel}
+          {#if selectedModel || !effectiveTorLocked}
             <div class="starter-pills" aria-label="Quick starters">
+              {#if !effectiveTorLocked}
+                <button type="button" class="starter-pill" disabled={busy} onclick={() => {
+                  lumenOpen = true; draft = "/image "; void refreshLumen(); requestAnimationFrame(() => textareaEl?.focus());
+                }}>/image</button>
+              {/if}
+              {#if selectedModel}
               <button
                 type="button"
                 class="starter-pill"
@@ -3028,6 +3207,7 @@
                 >
                   Analyze image
                 </button>
+              {/if}
               {/if}
             </div>
           {/if}
@@ -3141,6 +3321,43 @@
                 </details>
               {/if}
 
+              {#if message.generatedImages?.length}
+                {#each message.generatedImages as image (image.cid)}
+                  <figure class="lumen-result">
+                    <button type="button" class="message-image-btn" onclick={() => (lightboxImage = image.data_url)} title="View generated image">
+                      <img src={image.data_url} alt="LUMEN generated artwork" />
+                    </button>
+                    <figcaption>Verified · {image.route === "distributed" ? "Trusted Circle" : "Local"} · {image.model} · {image.width} × {image.height} · {(image.duration_ms / 1000).toFixed(1)}s · seed {image.seed}
+                      {#if image.block_counts?.length}<span>{image.block_counts.join(" + ")} blocks (local + helpers)</span>{/if}
+                      <button type="button" class="msg-action-btn" onclick={async () => {
+                        try { await lumenApi.exportPng(image); } catch (e) { error = String(e); }
+                      }}>Save PNG</button>
+                      {#if lumenStatus.models.some((model) => model.profile === "flux3-klein")}
+                        <button type="button" class="msg-action-btn" disabled={busy || effectiveTorLocked} onclick={() => {
+                          lumenOpen = true;
+                          if (!lumenCanEdit) lumenModel = lumenStatus.models.find((model) => model.profile === "flux3-klein")!.alias;
+                          lumenReference = image.data_url;
+                          lumenSize = `${image.width}x${image.height}`;
+                          lumenSeed = "";
+                          draft = "/image ";
+                          requestAnimationFrame(() => textareaEl?.focus());
+                        }}>Edit with FLUX.3</button>
+                      {/if}
+                      {#if image.prompt}
+                        <button type="button" class="msg-action-btn" disabled={busy || effectiveTorLocked} onclick={() => {
+                          lumenOpen = true;
+                          lumenModel = image.model;
+                          lumenSize = `${image.width}x${image.height}`;
+                          lumenSeed = "";
+                          lumenReference = null;
+                          draft = "/image " + image.prompt;
+                          requestAnimationFrame(() => textareaEl?.focus());
+                        }}>Try again</button>
+                      {/if}
+                    </figcaption>
+                  </figure>
+                {/each}
+              {/if}
               {#if message.images && message.images.length > 0}
                 <div class="message-images" aria-label="Attached images">
                   {#each message.images as imgSrc, idx (idx)}
@@ -3168,7 +3385,7 @@
                 {/if}
               {/if}
 
-              {#if message.status === "streaming" && !message.content}
+              {#if message.status === "streaming" && (!message.content || message.statusMessage)}
                 <div class="thinking-row" role="status">
                   <span class="thinking-dots" aria-hidden="true">
                     <span></span><span></span><span></span>
@@ -3270,7 +3487,7 @@
               <div class="approval-head">
                 <div>
                   <strong>Allow tool: {pendingApproval.displayName}?</strong>
-                  <span class="tool-src">{pendingApproval.source} · Receipt verified</span>
+                  <span class="tool-src">{pendingApproval.source} · {pendingApproval.call.function.name === "generate_image" ? "Approval required for this image" : "Approval required for this tool"}</span>
                 </div>
               </div>
               {#if approvalArgs.length > 0}
@@ -3318,6 +3535,7 @@
                   >
                     Allow
                   </button>
+                  {#if pendingApproval.call.function.name !== "generate_image"}
                   <button
                     type="button"
                     class="ghost small"
@@ -3334,6 +3552,7 @@
                   >
                     Always
                   </button>
+                  {/if}
                   <button
                     type="button"
                     class="ghost small danger-text"
@@ -3843,6 +4062,15 @@
 {/if}
 
 <style>
+  .lumen-bar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; padding: .4rem .65rem; font-size: .75rem; }
+  .lumen-bar button, .lumen-bar select { color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 7px; padding: .3rem .45rem; font: inherit; }
+  .lumen-note { padding: .25rem .65rem .5rem; opacity: .75; font-size: .7rem; }
+  .lumen-result { margin: .5rem 0; max-width: 540px; }
+  .lumen-result img { width: 100%; max-height: 540px; object-fit: contain; border-radius: 10px; }
+  .lumen-result figcaption { font-size: .75rem; opacity: .85; display: flex; flex-wrap: wrap; gap: .5rem; }
+  .lumen-reference { width: 48px; height: 48px; object-fit: contain; border-radius: 5px; }
+  .lumen-seed { width: 6.5rem; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 7px; padding: .3rem; font: inherit; }
+
   .chat-shell {
     display: flex;
     flex: 1;

@@ -1,0 +1,187 @@
+--- a/src/core/layer_split_partition.cpp
++++ b/src/core/layer_split_partition.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstdio>
++#include <sstream>
+ #include <cstring>
+ #include <limits>
+ #include <unordered_set>
+@@ -178,8 +180,65 @@
+             return param_assignments.count(param) != 0;
+         });
+ 
++        // PHASE: exact contiguous assignment for the qualified Qwen graph.
++        const char* forced_counts = std::getenv("LUCID_LUMEN_BLOCK_COUNTS");
++        const bool force = forced_counts != nullptr && (std::string(desc) == "qwen_image" || std::string(desc) == "qwen_image_2_1");
++        std::vector<size_t> forced_backend(plan.segments.size(), 0);
++        std::vector<size_t> block_counts(split_backends.size(), 0);
++        if (force) {
++            const char* devices = std::getenv("LUCID_LUMEN_DEVICE_NAMES");
++            if (devices == nullptr || split_backends.size() < 2 || split_backends.size() > 9) return false;
++            std::vector<size_t> expected;
++            std::stringstream counts_stream(forced_counts);
++            std::stringstream devices_stream(devices);
++            std::string item;
++            size_t total = 0;
++            while (std::getline(counts_stream, item, ',')) {
++                if (item.empty() || item.size() > 3 || item.find_first_not_of("0123456789") != std::string::npos) return false;
++                const size_t n = std::strtoul(item.c_str(), nullptr, 10);
++                if (n == 0 || n > 128 || total > 128 - n) return false;
++                expected.push_back(n);
++                total += n;
++            }
++            if (expected.size() != split_backends.size()) return false;
++            for (size_t i = 0; i < split_backends.size(); ++i) {
++                if (!std::getline(devices_stream, item, ',') || item != layer_split_backend_device_display_name(split_backends[i])) return false;
++            }
++            if (std::getline(devices_stream, item, ',')) return false;
++            std::vector<bool> seen(total, false);
++            const std::string prefix = std::string(desc) + ".transformer_blocks.";
++            std::vector<uint64_t> actual_bytes(split_backends.size(), 0);
++            for (size_t i = 0; i < plan.segments.size(); ++i) {
++                const auto& name = plan.segments[i].group_name;
++                size_t backend = 0;
++                if (name.rfind(prefix, 0) == 0) {
++                    const auto str = name.substr(prefix.size());
++                    if (str.empty() || str.size() > 3 || str.find_first_not_of("0123456789") != std::string::npos) return false;
++                    size_t block = std::strtoul(str.c_str(), nullptr, 10);
++                    if (block >= total || seen[block] || segment_param_bytes[i] <= 0) return false;
++                    seen[block] = true;
++                    while (block >= expected[backend]) {
++                        block -= expected[backend++];
++                        if (backend >= expected.size()) return false;
++                    }
++                    ++block_counts[backend];
++                } else if (name != std::string(desc) + ".prelude" && name != "ggml_runner.final") {
++                    return false;
++                }
++                forced_backend[i] = backend;
++                actual_bytes[backend] += static_cast<uint64_t>(segment_param_bytes[i]);
++            }
++            if (block_counts != expected || std::any_of(seen.begin(), seen.end(), [](bool b) { return !b; })) return false;
++            for (size_t i = 0; i < actual_bytes.size(); ++i) {
++                const auto cap = graph_cut_layer_split_backend_vram_limit(backend_vram_limits, i, primary_backend_vram_limit);
++                // Require explicitly constrained placement, with scratch reserve.
++                constexpr uint64_t reserve = 2ULL * 1024ULL * 1024ULL * 1024ULL;
++                if (cap <= reserve || actual_bytes[i] > cap - reserve) return false;
++            }
++        }
++
+         std::vector<int64_t> backend_limits;
+-        if (!reuse_assignments) {
++        if (!reuse_assignments && !force) {
+             constexpr uint64_t compute_headroom = 2ULL * 1024 * 1024 * 1024;
+             constexpr uint64_t unknown          = graph_cut_layer_split_unknown_capacity;
+             std::vector<int64_t> configured_limits;
+@@ -219,7 +278,8 @@
+         int64_t current_used   = 0;
+         for (size_t seg_idx = 0; seg_idx < plan.segments.size(); seg_idx++) {
+             int64_t bytes = segment_param_bytes[seg_idx];
+-            while (!reuse_assignments && current_backend + 1 < split_backends.size() &&
++            if (force) current_backend = forced_backend[seg_idx];
++            while (!force && !reuse_assignments && current_backend + 1 < split_backends.size() &&
+                    bytes > 0 &&
+                    current_used + bytes > backend_limits[current_backend]) {
+                 current_backend++;
+@@ -234,6 +294,7 @@
+                     param_assignments[param]            = target_backend;
+                     assignment.has_new_param_assignment = true;
+                 } else {
++                    if (force && assigned_it->second != target_backend) return false;
+                     target_backend = assigned_it->second;
+                 }
+ 
+@@ -245,7 +306,7 @@
+                     return false;
+                 }
+                 size_t backend_idx = (size_t)std::distance(split_backends.begin(), backend_it);
+-                if (reuse_assignments) {
++                if (reuse_assignments && !force) {
+                     current_backend = backend_idx;
+                 }
+                 assignment.first_segment_by_backend[backend_idx] = std::min(assignment.first_segment_by_backend[backend_idx], seg_idx);
+@@ -280,6 +341,12 @@
+             }
+         }
+ 
++        if (force) {
++            std::printf("LUCID_LUMEN_PLAN_V1:");
++            for (size_t i = 0; i < block_counts.size(); ++i) std::printf("%s%zu", i ? "," : "", block_counts[i]);
++            std::printf("\n");
++            std::fflush(stdout);
++        }
+         *assignment_out = std::move(assignment);
+         return true;
+     }
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -291,6 +291,8 @@
+ 
+     bool GraphExecution::assign_graph_cut_layer_split_backends(ggml_cgraph* gf) {
+         session_.node_assignments_.clear();
++        const bool force = std::getenv("LUCID_LUMEN_BLOCK_COUNTS") != nullptr && (task_.description == "qwen_image" || task_.description == "qwen_image_2_1");
++        if (force && (!session_.layer_split_enabled_ || !is_multi_device())) return false;
+         if (!session_.layer_split_enabled_) {
+             return true;
+         }
+@@ -301,6 +303,7 @@
+ 
+         const auto& plan = resolve_graph_cut_plan(gf);
+         if (!plan.valid || !plan.has_cuts || plan.segments.size() <= 1) {
++            if (force) return false;
+             auto manager = manager_;
+             if (manager == nullptr) {
+                 LOG_ERROR("%s weight manager is not set for graph-cut layer split", task_.description.c_str());
+--- a/examples/cli/main.cpp
++++ b/examples/cli/main.cpp
+@@ -1,3 +1,6 @@
++#include <thread>
++#include <cstdio>
++#include <cstdlib>
+ #include <stdio.h>
+ #include <string.h>
+ #include <time.h>
+@@ -561,6 +564,13 @@
+ }
+ 
+ int main(int argc, const char* argv[]) {
++    if (std::getenv("LUCID_LUMEN_MANAGED")) {
++        std::thread([] { while (std::getchar() != EOF) {} std::_Exit(0); }).detach();
++    }
++    if (argc == 2 && std::string(argv[1]) == "--lumen-placement-version") {
++        std::cout << "LUCID_LUMEN_PLACEMENT_V1\n";
++        return EXIT_SUCCESS;
++    }
+     if (argc > 1 && std::string(argv[1]) == "--version") {
+         std::cout << version_string() << "\n";
+         return EXIT_SUCCESS;
+@@ -779,7 +789,7 @@
+         SDCtxPtr sd_ctx(create_sd_context(sd_ctx_params));
+ 
+         if (sd_ctx == nullptr) {
+-            LOG_INFO("sd_ctx_create failed");
++            LOG_ERROR("sd_ctx_create failed: %s", sd_get_last_error());
+             return 1;
+         }
+ 
+--- a/src/api/generation.cpp
++++ b/src/api/generation.cpp
+@@ -35,12 +35,13 @@
+         for (const auto& [key, enabled] : std::map<std::string, bool>{
+                  {"auto_fit", settings.auto_fit}, {"batched_cfg", settings.batched_cfg}, {"enable_mmap", settings.enable_mmap}, {"eager_load", settings.eager_load}, {"disable_prefetch", settings.disable_prefetch}, {"disable_segmented_compute", settings.disable_segmented_compute}})
+             execution.set(key, enabled ? "true" : "false");
++        // Resolve remote device names before canonicalizing per-device budgets.
++        if (settings.rpc_servers && *settings.rpc_servers && !add_rpc_devices(settings.rpc_servers))
++            throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot register RPC devices");
+         if (settings.max_vram && *settings.max_vram)
+             execution.set("max_vram", settings.max_vram);
+         if (settings.max_ram && *settings.max_ram)
+             execution.set("max_ram", settings.max_ram);
+-        if (settings.rpc_servers && *settings.rpc_servers && !add_rpc_devices(settings.rpc_servers))
+-            throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot register RPC devices");
+     }
+ 
+     static bool contains_audio_vae(const ModelLoader& metadata, SDVersion version) {

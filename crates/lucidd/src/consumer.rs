@@ -894,7 +894,7 @@ fn read_private(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent(path)?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_file() {

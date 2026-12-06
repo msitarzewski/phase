@@ -25,11 +25,13 @@ path = "src/main.rs"
 
 [dependencies]
 phase-protocol = { path = "../phase-protocol" }
+lumend = { path = "../lumend" }
 phase-identity = { path = "../phase-identity" }
 phase-manifest = { path = "../phase-manifest" }
 phase-receipt = { path = "../phase-receipt" }
 phase-net = { path = "../phase-net" }
 phase-artifact-server = { path = "../phase-artifact-server" }
+plasm = { path = "../plasm" }
 ed25519-dalek.workspace = true
 postcard.workspace = true
 sha2.workspace = true
@@ -78,3 +80,4 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros", "process", "signal", "test-util"] }
 axum = { workspace = true, features = ["macros"] }
 hyper = { workspace = true, features = ["server"] }
+wat = "1.250.0"

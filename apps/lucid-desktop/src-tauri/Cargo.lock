@@ -2236,9 +2236,12 @@ name = "lucid-desktop"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "dirs 5.0.1",
  "hex",
+ "png",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

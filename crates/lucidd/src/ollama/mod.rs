@@ -304,6 +304,8 @@ pub enum ModelActivationOp {
     /// Unload idle warm generation models (used when switching Chat to a
     /// remote peer's model so local/helper GPU memory is released).
     UnloadIdle,
+    /// Release all GPU allocations under an exclusive image-workload lease.
+    UnloadForImage,
     /// Abort any in-flight cold model load or helper slice hydration cleanly.
     Cancel,
 }
@@ -444,6 +446,8 @@ impl AppState {
             None,
             None,
             None,
+            None,
+            None,
         )
     }
 
@@ -457,6 +461,7 @@ impl AppState {
         rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
         telemetry: Option<Arc<TelemetryTracker>>,
         model_activator: Option<ModelActivator>,
+        image_engine: Option<Arc<crate::image_engine::ImageEngine>>,
     ) -> Router {
         build_router(
             self,
@@ -465,6 +470,34 @@ impl AppState {
             rpc_traffic,
             telemetry,
             model_activator,
+            image_engine,
+            None,
+        )
+    }
+
+    /// Build the HTTP router with monitor telemetry, optional LUMEN image
+    /// engine, and optional explicitly opted-in local-only PLASM numerical
+    /// compute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_with_monitor_and_wasm(
+        self,
+        loopback_bind: bool,
+        resident_models_provider: ResidentModelsProvider,
+        rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
+        telemetry: Option<Arc<TelemetryTracker>>,
+        model_activator: Option<ModelActivator>,
+        image_engine: Option<Arc<crate::image_engine::ImageEngine>>,
+        wasm_engine: Option<Arc<crate::wasm_engine::WasmEngine>>,
+    ) -> Router {
+        build_router(
+            self,
+            loopback_bind,
+            Some(resident_models_provider),
+            rpc_traffic,
+            telemetry,
+            model_activator,
+            image_engine,
+            wasm_engine,
         )
     }
 }
@@ -489,6 +522,9 @@ struct MonitorState {
     queue: Option<Arc<SlotQueue>>,
     /// Optional local GPU worker hook for explicit model switching/pre-warming.
     model_activator: Option<ModelActivator>,
+    image_engine: Option<Arc<crate::image_engine::ImageEngine>>,
+    /// Optional local-only PLASM CPU engine (default disabled).
+    wasm_engine: Option<Arc<crate::wasm_engine::WasmEngine>>,
     /// Single-flight coordinator for `/api/lucid/models/activate`.
     in_flight_activation: Arc<tokio::sync::Mutex<Option<InFlightActivation>>>,
 }
@@ -1157,9 +1193,27 @@ async fn require_loopback_host(request: Request, next: Next) -> Response {
 }
 
 pub fn router(state: AppState, loopback_bind: bool) -> Router {
-    build_router(state, loopback_bind, None, None, None, None)
+    build_router(state, loopback_bind, None, None, None, None, None, None)
 }
 
+pub fn router_with_wasm(
+    state: AppState,
+    loopback_bind: bool,
+    wasm_engine: Option<Arc<crate::wasm_engine::WasmEngine>>,
+) -> Router {
+    build_router(
+        state,
+        loopback_bind,
+        None,
+        None,
+        None,
+        None,
+        None,
+        wasm_engine,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     state: AppState,
     loopback_bind: bool,
@@ -1167,6 +1221,8 @@ fn build_router(
     rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
     telemetry: Option<Arc<TelemetryTracker>>,
     model_activator: Option<ModelActivator>,
+    image_engine: Option<Arc<crate::image_engine::ImageEngine>>,
+    wasm_engine: Option<Arc<crate::wasm_engine::WasmEngine>>,
 ) -> Router {
     let monitor = MonitorState {
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
@@ -1174,6 +1230,8 @@ fn build_router(
         resident_models: resident_models_provider.clone(),
         queue: state.router.slot_queue().cloned(),
         model_activator,
+        image_engine,
+        wasm_engine,
         in_flight_activation: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let app = Router::new()
@@ -1229,6 +1287,18 @@ fn build_router(
         .route(
             "/api/lucid/settings",
             post(handle_control_settings).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/api/lucid/images",
+            get(handle_image_status).post(handle_image_config),
+        )
+        .route("/api/lucid/images/generate", post(handle_image_generate))
+        .route("/api/lucid/wasm", get(handle_wasm_status))
+        .route(
+            "/api/lucid/wasm/execute",
+            post(handle_wasm_execute).layer(DefaultBodyLimit::max(
+                crate::wasm_engine::MAX_WASM_HTTP_BODY_BYTES,
+            )),
         )
         .route("/api/lucid/runtime", get(handle_control_runtime))
         .route(
@@ -1581,6 +1651,236 @@ fn control_response(status: StatusCode, value: serde_json::Value) -> Response {
     response
 }
 
+async fn handle_image_status(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let Some(engine) = monitor.image_engine else {
+        return control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"Image execution is disabled in this node mode"}),
+        );
+    };
+    match engine.status() {
+        Ok(status) => control_response(StatusCode::OK, status),
+        Err(_) => control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"Invalid image configuration"}),
+        ),
+    }
+}
+
+async fn handle_image_config(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Some(response) = authorize_control(&state, request.headers()) {
+        return response;
+    }
+    let Some(engine) = monitor.image_engine else {
+        return control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"Image execution is disabled in this node mode"}),
+        );
+    };
+    let bytes = match axum::body::to_bytes(request.into_body(), 16 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return control_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({"error":"Image configuration too large"}),
+            )
+        }
+    };
+    let update = match serde_json::from_slice::<crate::image_engine::ConfigUpdate>(&bytes) {
+        Ok(update) => update,
+        Err(_) => {
+            return control_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error":"Invalid image configuration update"}),
+            )
+        }
+    };
+    match engine.update(update).await {
+        Ok(status) => control_response(StatusCode::OK, status),
+        Err(error) => control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error":error.to_string()}),
+        ),
+    }
+}
+
+async fn handle_image_generate(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Some(response) = authorize_control(&state, request.headers()) {
+        return response;
+    }
+    let Some(engine) = monitor.image_engine else {
+        return control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"Image execution is disabled in this node mode"}),
+        );
+    };
+    let bytes =
+        match axum::body::to_bytes(request.into_body(), crate::image_engine::MAX_IMAGE_REQUEST)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return control_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({"error":"Image request too large"}),
+                )
+            }
+        };
+    let request = match serde_json::from_slice::<crate::image_engine::GenerateRequest>(&bytes) {
+        Ok(request) => request,
+        Err(_) => {
+            return control_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error":"Invalid image request"}),
+            )
+        }
+    };
+    match engine.start(request) {
+        Ok(mut rx) => {
+            let stream = async_stream::stream! {
+                while let Some(event) = rx.recv().await {
+                    let mut bytes = serde_json::to_vec(&event).unwrap_or_default();
+                    bytes.push(b'\n');
+                    yield Ok::<_, std::convert::Infallible>(bytes::Bytes::from(bytes));
+                }
+            };
+            let mut response = axum::body::Body::from_stream(stream).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-ndjson"),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(error) => {
+            let mut response = control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":error.to_string()}),
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            response
+        }
+    }
+}
+
+async fn handle_wasm_status(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let status = if state.tor_socks5_proxy.is_some() {
+        crate::wasm_engine::WasmStatusResponse::disabled(true)
+    } else if let Some(engine) = &monitor.wasm_engine {
+        engine.status()
+    } else {
+        crate::wasm_engine::WasmStatusResponse::disabled(false)
+    };
+    control_response(
+        StatusCode::OK,
+        serde_json::to_value(status).unwrap_or_default(),
+    )
+}
+
+async fn handle_wasm_execute(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Some(response) = authorize_control(&state, request.headers()) {
+        return response;
+    }
+    if state.tor_socks5_proxy.is_some() {
+        return control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "Local WASM compute is disabled in Tor mode."}),
+        );
+    }
+    let Some(engine) = monitor.wasm_engine else {
+        return control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "Local WASM compute is disabled."}),
+        );
+    };
+    let bytes = match axum::body::to_bytes(
+        request.into_body(),
+        crate::wasm_engine::MAX_WASM_HTTP_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return control_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({"error": "WASM execute request body exceeds size limit."}),
+            );
+        }
+    };
+    let payload: crate::wasm_engine::WasmExecuteRequest = match serde_json::from_slice(&bytes) {
+        Ok(payload) => payload,
+        Err(_) => {
+            return control_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "Invalid WASM execute request."}),
+            );
+        }
+    };
+
+    match engine.execute(payload).await {
+        Ok(result) => {
+            let status = if result.completion == phase_protocol::Completion::Stop {
+                StatusCode::OK
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            control_response(status, serde_json::to_value(result).unwrap_or_default())
+        }
+        Err(error) => {
+            use crate::wasm_engine::WasmEngineError;
+            let status = match error {
+                WasmEngineError::BadRequest(_) => StatusCode::BAD_REQUEST,
+                WasmEngineError::ModuleNotApproved => StatusCode::FORBIDDEN,
+                WasmEngineError::Paused
+                | WasmEngineError::Capacity
+                | WasmEngineError::ArtifactUnavailable
+                | WasmEngineError::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
+                WasmEngineError::ReceiptVerificationFailed | WasmEngineError::Internal => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            let mut response =
+                control_response(status, serde_json::json!({"error": error.to_string()}));
+            if matches!(error, WasmEngineError::Capacity) {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            }
+            response
+        }
+    }
+}
+
 async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
@@ -1925,6 +2225,16 @@ async fn handle_control_telemetry(
         .unwrap_or_default()
         .as_millis() as u64;
 
+    let wasm_activity = if state.tor_socks5_proxy.is_some() {
+        crate::wasm_engine::WasmActivitySnapshot::disabled()
+    } else {
+        monitor
+            .wasm_engine
+            .as_ref()
+            .map(|engine| engine.activity())
+            .unwrap_or_else(crate::wasm_engine::WasmActivitySnapshot::disabled)
+    };
+
     control_response(
         StatusCode::OK,
         serde_json::json!({
@@ -1932,6 +2242,8 @@ async fn handle_control_telemetry(
             "active_requests": active_requests,
             "recent_requests": recent_requests,
             "queue": monitor.queue.as_ref().map(|queue| queue.stats()),
+            "image_activity": monitor.image_engine.as_ref().map(|engine|engine.activity()),
+            "wasm_activity": wasm_activity,
             "cluster": {
                 "cluster_enabled": node_cfg.cluster_enabled,
                 "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
@@ -2608,12 +2920,19 @@ async fn handle_control_activate_model(
 
             let telemetry_guard = monitor.telemetry.begin("activate", &display_model);
             telemetry_guard.set_routed(&display_model, Some(route_str), Some(route_str));
-            let activation_result = activator(ModelActivationOp::Activate {
+            let activation_op = ModelActivationOp::Activate {
                 model_cid: cid_hex.clone(),
                 local_only: req.local_only,
                 unload_others: req.unload_others,
-            })
-            .await;
+            };
+            // Prewarming uses the same local GPU scheduler as inference and images.
+            let activation_result = match &monitor.queue {
+                Some(queue) => match queue.try_acquire(crate::router::queue::QueueCaller::Local) {
+                    Some(_permit) => activator(activation_op).await,
+                    None => Err(phase_protocol::WorkerError::Capacity),
+                },
+                None => activator(activation_op).await,
+            };
 
             // Release single-flight slot & wake any coalesced callers.
             {

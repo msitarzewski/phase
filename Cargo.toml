@@ -9,6 +9,7 @@ members = [
     "crates/phase-artifact-server",
     "crates/plasm",
     "crates/lucidd",
+    "crates/lumend",
 ]
 
 [workspace.package]

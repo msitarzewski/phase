@@ -3717,3 +3717,409 @@ async fn circle_peers_exposed_in_peers_cluster_and_metadata_only_telemetry() {
         }])
     );
 }
+
+async fn make_wasm_test_app(
+    enable_wasm: bool,
+    tor_socks5_proxy: Option<String>,
+    loopback_bind: bool,
+) -> (
+    tempfile::TempDir,
+    Router,
+    String,
+    Option<String>,
+    Arc<crate::PolicyEngine>,
+    Arc<crate::router::queue::SlotQueue>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let policy = Arc::new(
+        crate::PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let dht = Arc::new(crate::router::tools::test_support::MemoryDht::default());
+    let registry = Arc::new(crate::ModelRegistry::new(identity.clone(), dht.clone()));
+    let discovery = Arc::new(
+        phase_net::Discovery::new_with_reachability(
+            phase_net::DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..phase_net::DiscoveryConfig::default()
+            },
+            phase_net::ReachabilityConfig {
+                outbound_only: true,
+                ..phase_net::ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let enrollment_path = temp.path().join("enrollments.json");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        dht,
+        policy.clone(),
+        enrollment_path,
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let gpu_queue = crate::router::queue::SlotQueue::with_policy(
+        crate::router::queue::SlotQueueConfig::default(),
+        policy.clone(),
+    );
+    let lucid_router = Arc::new(
+        LucidRouter::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )
+        .with_slot_queue(gpu_queue.clone()),
+    );
+
+    let (wasm_engine, approved_cid) = if enable_wasm {
+        let artifacts_dir = temp.path().join("wasm-artifacts");
+        crate::node_config::ensure_private_dir(&artifacts_dir).unwrap();
+        let store = phase_artifact_server::ArtifactStore::new(artifacts_dir.clone()).unwrap();
+        let cid = store
+            .add_blob(&crate::wasm_engine::tests::sum_two_ints_wasm())
+            .unwrap();
+        let cfg = plasm::config::Config {
+            provide_wasm_enabled: true,
+            authorized_submitters: vec![hex::encode(identity.verifying_key().to_bytes())],
+            approved_module_cids: vec![cid.to_string()],
+            max_concurrent_jobs: 2,
+            limits: plasm::config::ExecutionLimits {
+                max_memory_bytes: 32 * 1024 * 1024,
+                max_cpu_cores: 1,
+                max_timeout_seconds: 30,
+            },
+            ..plasm::config::Config::default()
+        };
+        let cfg_path = temp.path().join("plasm.json");
+        cfg.save(&cfg_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let engine = crate::wasm_engine::WasmEngine::from_operator_paths(
+            &cfg_path,
+            &artifacts_dir,
+            identity.clone(),
+            policy.clone(),
+        )
+        .unwrap()
+        .expect("wasm engine enabled");
+        (Some(Arc::new(engine)), Some(cid.to_string()))
+    } else {
+        (None, None)
+    };
+
+    let state = AppState {
+        router: lucid_router,
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy: policy.clone(),
+        node_config,
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy,
+    };
+    let app = router_with_wasm(state, loopback_bind, wasm_engine);
+    (temp, app, token, approved_cid, policy, gpu_queue)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_wasm_api_enforces_auth_default_disabled_and_tor_fail_closed() {
+    use tower::ServiceExt as _;
+
+    // 1. Default disabled + loopback Host + bearer auth enforcement.
+    let (_temp, app, token, _cid, _policy, _gpu) = make_wasm_test_app(false, None, true).await;
+
+    // Missing bearer token -> 401 Unauthorized on both endpoints.
+    for (method, uri) in [
+        (Method::GET, "/api/lucid/wasm"),
+        (Method::POST, "/api/lucid/wasm/execute"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:11434")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    // Non-loopback Host header -> 403 Forbidden even with valid bearer.
+    let bad_host_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/lucid/wasm")
+        .header(header::HOST, "evil.example:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let bad_host_resp = app.clone().oneshot(bad_host_req).await.unwrap();
+    assert_eq!(bad_host_resp.status(), StatusCode::FORBIDDEN);
+
+    // Valid loopback + bearer while disabled -> status reports disabled, execute returns 503.
+    let status_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/lucid/wasm")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = app.clone().oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(status_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_body["enabled"], serde_json::json!(false));
+    assert_eq!(status_body["tor_disabled"], serde_json::json!(false));
+    assert_eq!(status_body["approved_module_cids"], serde_json::json!([]));
+
+    let exec_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/lucid/wasm/execute")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"module_cid": "ab".repeat(32)}).to_string(),
+        ))
+        .unwrap();
+    let exec_resp = app.clone().oneshot(exec_req).await.unwrap();
+    assert_eq!(exec_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 2. Tor active fails closed even if a WasmEngine instance is present.
+    let (_tor_temp, tor_app, tor_token, tor_cid, _tor_policy, _tor_gpu) =
+        make_wasm_test_app(true, Some("127.0.0.1:9050".to_string()), false).await;
+    let tor_status = send_with_bearer(
+        &tor_app,
+        Method::GET,
+        "/api/lucid/wasm",
+        Some(&tor_token),
+        None,
+    )
+    .await;
+    assert_eq!(tor_status.status, StatusCode::OK);
+    assert_eq!(tor_status.json()["enabled"], serde_json::json!(false));
+    assert_eq!(tor_status.json()["tor_disabled"], serde_json::json!(true));
+
+    let tor_exec = send_with_bearer(
+        &tor_app,
+        Method::POST,
+        "/api/lucid/wasm/execute",
+        Some(&tor_token),
+        Some(serde_json::json!({
+            "module_cid": tor_cid.unwrap(),
+            "input_utf8": "1 2"
+        })),
+    )
+    .await;
+    assert_eq!(tor_exec.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let tor_tel = send_with_bearer(
+        &tor_app,
+        Method::GET,
+        "/api/lucid/telemetry",
+        Some(&tor_token),
+        None,
+    )
+    .await;
+    assert_eq!(tor_tel.status, StatusCode::OK);
+    assert_eq!(
+        tor_tel.json()["wasm_activity"]["enabled"],
+        serde_json::json!(false)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_wasm_api_executes_approved_numerical_module_with_verified_receipt_and_gpu_isolation()
+{
+    use base64::Engine as _;
+
+    let (_temp, app, token, approved_cid, policy, gpu_queue) =
+        make_wasm_test_app(true, None, false).await;
+    let approved_cid = approved_cid.expect("approved cid");
+
+    // Status exposes approved CID and bounds without leaking filesystem paths.
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/wasm", Some(&token), None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    let status_json = status.json();
+    assert_eq!(status_json["enabled"], serde_json::json!(true));
+    assert_eq!(
+        status_json["execution_mode"],
+        serde_json::json!("local_only")
+    );
+    assert_eq!(
+        status_json["approved_module_cids"],
+        serde_json::json!([approved_cid])
+    );
+
+    // Hold the single GPU slot exclusively; CPU PLASM compute must remain unaffected.
+    let _gpu_permit = gpu_queue
+        .try_acquire(crate::router::queue::QueueCaller::Local)
+        .expect("occupy sole GPU slot");
+    assert_eq!(gpu_queue.stats().active_slots, 1);
+
+    let ok_utf8 = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/wasm/execute",
+        Some(&token),
+        Some(serde_json::json!({
+            "module_cid": approved_cid,
+            "input_utf8": "17 25\n",
+            "max_duration_ms": 5000,
+            "max_memory_bytes": 16 * 1024 * 1024
+        })),
+    )
+    .await;
+    assert_eq!(ok_utf8.status, StatusCode::OK);
+    assert_eq!(
+        ok_utf8
+            .headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body = ok_utf8.json();
+    assert_eq!(body["execution"], serde_json::json!("local"));
+    assert_eq!(body["completion"], serde_json::json!("stop"));
+    assert_eq!(body["exit_code"], serde_json::json!(0));
+    assert_eq!(body["stdout"], serde_json::json!("42"));
+    assert_eq!(body["stderr"], serde_json::json!(""));
+    assert_eq!(body["receipt_verified"], serde_json::json!(true));
+    assert_eq!(body["trust_label"], serde_json::json!("local"));
+
+    // Independently verify the returned signed receipt and commitment chain.
+    let receipt: phase_protocol::SignedReceipt<phase_protocol::JobResult> =
+        serde_json::from_value(body["receipt"].clone()).unwrap();
+    receipt.verify().expect("returned receipt verifies");
+    let mut acc = phase_protocol::CommitmentAccumulator::new();
+    acc.update(&output_chunk(0, "stdout", b"42".as_slice()));
+    acc.update(&output_chunk(1, "stderr", b"".as_slice()));
+    assert_eq!(
+        acc.finalize(),
+        (
+            receipt.result.output_commitment,
+            receipt.result.output_chunk_count
+        )
+    );
+
+    // Base64 input path works identically while GPU slot is still occupied.
+    let ok_b64 = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/wasm/execute",
+        Some(&token),
+        Some(serde_json::json!({
+            "module_cid": approved_cid,
+            "input_base64": base64::engine::general_purpose::STANDARD.encode(b"100 23\n")
+        })),
+    )
+    .await;
+    assert_eq!(ok_b64.status, StatusCode::OK);
+    assert_eq!(ok_b64.json()["stdout"], serde_json::json!("123"));
+
+    // Refusals: unapproved CID (403), invalid CID / unknown field / dual input / bad cap (400).
+    let unapproved = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/wasm/execute",
+        Some(&token),
+        Some(serde_json::json!({
+            "module_cid": phase_artifact_server::BlobId::from_content(b"unapproved").to_string()
+        })),
+    )
+    .await;
+    assert_eq!(unapproved.status, StatusCode::FORBIDDEN);
+
+    for bad_body in [
+        serde_json::json!({"module_cid": "inline"}),
+        serde_json::json!({"module_cid": "../etc/passwd"}),
+        serde_json::json!({"module_cid": approved_cid, "wasm_bytes": "AA=="}),
+        serde_json::json!({"module_cid": approved_cid, "input_utf8": "1 2", "input_base64": "MQ=="}),
+        serde_json::json!({"module_cid": approved_cid, "max_duration_ms": 0}),
+        serde_json::json!({"module_cid": approved_cid, "max_memory_bytes": 1024 * 1024 * 1024}),
+    ] {
+        let resp = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/wasm/execute",
+            Some(&token),
+            Some(bad_body),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    }
+
+    // Anonymous telemetry reports counts only: never module CID, stdin, or stdout.
+    let telemetry = send_with_bearer(
+        &app,
+        Method::GET,
+        "/api/lucid/telemetry",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(telemetry.status, StatusCode::OK);
+    let raw_tel = String::from_utf8(telemetry.body.clone()).unwrap();
+    assert!(!raw_tel.contains(&approved_cid));
+    assert!(!raw_tel.contains("17 25"));
+    let tel_json = telemetry.json();
+    assert_eq!(
+        tel_json["wasm_activity"]["enabled"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        tel_json["wasm_activity"]["completed_jobs"],
+        serde_json::json!(2)
+    );
+    assert_eq!(
+        tel_json["wasm_activity"]["active_jobs"],
+        serde_json::json!(0)
+    );
+
+    // Manual pause blocks local WASM compute fail-closed with 503.
+    policy.set_manual_pause(true).await;
+    let paused = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/wasm/execute",
+        Some(&token),
+        Some(serde_json::json!({
+            "module_cid": approved_cid,
+            "input_utf8": "1 2"
+        })),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::SERVICE_UNAVAILABLE);
+}

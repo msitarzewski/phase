@@ -3,7 +3,7 @@
 //! `SignedManifest<T>` -- the generic signed envelope.
 
 use chrono::{DateTime, Duration, Utc};
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey, SIGNATURE_LENGTH};
+use ed25519_dalek::{Signature, Signer, VerifyingKey, SIGNATURE_LENGTH};
 use phase_identity::NodeIdentity;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -173,6 +173,9 @@ where
         let pubkey_bytes = decode_hex32(&self.signer_pubkey).ok_or(ManifestError::BadPublicKey)?;
         let verifying_key =
             VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| ManifestError::BadPublicKey)?;
+        if verifying_key.is_weak() {
+            return Err(ManifestError::BadPublicKey);
+        }
 
         let sig_bytes = decode_hex64(&self.signature).ok_or(ManifestError::BadSignature)?;
         let signature = Signature::from_bytes(&sig_bytes);
@@ -187,7 +190,7 @@ where
 
         // Verify the signature.
         verifying_key
-            .verify(&message, &signature)
+            .verify_strict(&message, &signature)
             .map_err(|_| ManifestError::BadSignature)?;
 
         // Expiry is the last check so a tampered-with manifest with a past
@@ -485,6 +488,18 @@ mod tests {
         // verify under it.
         signed.signer_pubkey = hex_encode(&other.verifying_key().to_bytes());
         assert!(matches!(signed.verify(), Err(ManifestError::BadSignature)));
+    }
+
+    #[test]
+    fn weak_verification_key_is_rejected() {
+        let identity = NodeIdentity::generate();
+        let mut signed = ManifestBuilder::new(sample_payload())
+            .sign_with(&identity)
+            .expect("sign");
+        let weak = VerifyingKey::from_bytes(&[0; 32]).expect("weak test key");
+        assert!(weak.is_weak());
+        signed.signer_pubkey = hex_encode(weak.as_bytes());
+        assert!(matches!(signed.verify(), Err(ManifestError::BadPublicKey)));
     }
 
     #[test]

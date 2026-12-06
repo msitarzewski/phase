@@ -359,15 +359,18 @@ export const chatHistoryApi = {
 
 export const toolsHubApi = {
   get: () => invoke<ToolsHubSnapshot>("get_tools_hub"),
-  updateBuiltins: (builtins: BuiltinToolsConfig) =>
-    invoke<ToolsHubSnapshot>("update_builtin_tools", { builtins }),
+  updateBuiltins: (builtins: BuiltinToolsConfig, pickApprovedFolder?: boolean) =>
+    invoke<ToolsHubSnapshot>("update_builtin_tools", {
+      builtins,
+      pickApprovedFolder: pickApprovedFolder ?? false,
+    }),
   updateToolApprovals: (patch: ToolApprovalsPatch) =>
     invoke<ToolsHubSnapshot>("update_tool_approvals", { patch }),
   updateSystemPrompt: (systemPrompt: string) =>
     invoke<ToolsHubSnapshot>("update_system_prompt", { systemPrompt }),
   saveSkill: (skill: SkillDefinition) => invoke<ToolsHubSnapshot>("save_skill", { skill }),
   deleteSkill: (skillId: string) => invoke<ToolsHubSnapshot>("delete_skill", { skillId }),
-  importSkillFile: (path: string) => invoke<ToolsHubSnapshot>("import_skill_file", { path }),
+  importSkillFile: () => invoke<ToolsHubSnapshot | null>("import_skill_file"),
   saveMcpServer: (server: McpServerConfig) =>
     invoke<ToolsHubSnapshot>("save_mcp_server", { server }),
   deleteMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("delete_mcp_server", { serverId }),

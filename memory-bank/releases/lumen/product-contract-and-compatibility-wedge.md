@@ -10,6 +10,16 @@ Choose and validate the first LUMEN user workflow, client compatibility surface,
 
 The accepted architecture requires LUMEN to speak its ecosystem’s native protocol instead of copying LUCID’s Ollama surface (`memory-bank/decisions.md:861-879`). Candidate ecosystems named in that decision include ComfyUI graphs, `diffusers`, and A1111-style APIs, but none has yet been selected.
 
+## First-party experience direction
+
+LUCID Desktop will expose a chat-first LUMEN experience through `/image`,
+a native image-generation tool, and an Edit action on generated or attached
+images. See [Desktop integration design](client-api-and-preview-stream.md#first-party-desktop-integration-design)
+for the composer, model choice, consent, asynchronous job lifecycle,
+artifact rendering, editing, and integration acceptance gates.
+The independent LUMEN daemon and diffusion-native compatibility evaluation
+remain part of this product contract.
+
 ## Required decisions
 
 - [ ] Assign the first release version and milestone IDs.

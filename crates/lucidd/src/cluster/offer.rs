@@ -420,7 +420,7 @@ fn verifying_key_from_hex(hex_key: &str) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&bytes).ok()
 }
 
-fn peer_id_of_key(key: &VerifyingKey) -> Option<PeerId> {
+pub(crate) fn peer_id_of_key(key: &VerifyingKey) -> Option<PeerId> {
     use phase_net::libp2p_identity::{ed25519, PublicKey};
     let public = ed25519::PublicKey::try_from_bytes(&key.to_bytes()).ok()?;
     Some(PeerId::from(PublicKey::from(public)))

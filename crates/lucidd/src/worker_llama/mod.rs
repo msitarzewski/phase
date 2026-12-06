@@ -1796,6 +1796,39 @@ impl LlamaCppWorker {
         unloaded
     }
 
+    /// Release every resident model, including embedding workers, before
+    /// transferring the exclusive GPU lease to a different workload.
+    /// A failed supervisor stop must leave the entry visible and fail closed.
+    pub async fn unload_for_image(&self) -> Result<(), WorkerError> {
+        let _load_guard = self.inner.load_gate.lock().await;
+        if self
+            .inner
+            .loaded_models
+            .iter()
+            .any(|entry| Arc::strong_count(entry.value()) != 1)
+        {
+            return Err(WorkerError::Capacity);
+        }
+        let candidates: Vec<_> = self
+            .inner
+            .loaded_models
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (key, model) in candidates {
+            model.shutdown();
+            if !model.wait_stopped(SUPERVISOR_STOP_TIMEOUT).await {
+                return Err(WorkerError::Other(
+                    "text model has not released its GPU allocation".into(),
+                ));
+            }
+            self.inner
+                .loaded_models
+                .remove_if(&key, |_, current| current.instance == model.instance);
+        }
+        Ok(())
+    }
+
     /// Pre-warm a local generation model on demand (for example when switching
     /// models in the desktop chat picker). Validates that the target model is
     /// available and permitted before unloading other idle models so a failed

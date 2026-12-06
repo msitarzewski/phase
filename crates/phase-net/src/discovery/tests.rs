@@ -1532,6 +1532,47 @@ fn pseudo_random_bytes(len: usize, seed: u32) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leased_rpc_never_falls_back_to_unleased_handler() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let peer = *server.local_peer_id();
+    let (text, mut raw) = duplex_shard_rpc_handler(None);
+    server.set_shard_rpc_handler(Some(text)).unwrap();
+    let open = shard_rpc_open(55, 30_000, 60_000);
+    assert!(requester
+        .open_shard_rpc_leased_tunnel(peer, open.clone())
+        .await
+        .is_err());
+    assert!(raw.try_recv().is_err());
+    let token = open.session_id;
+    let (accepted, mut admission) = duplex_shard_rpc_handler(None);
+    server
+        .set_shard_rpc_leased_handler(Some(ShardRpcHandler::new(move |peer, open| {
+            let accepted = accepted.clone();
+            async move {
+                if open.session_id != token {
+                    return ShardRpcAdmission::reject("invalid lease");
+                }
+                accepted.admit(peer, open).await
+            }
+        })))
+        .unwrap();
+    assert!(requester
+        .open_shard_rpc_leased_tunnel(peer, shard_rpc_open(56, 30_000, 60_000))
+        .await
+        .is_err());
+    let tunnel = requester
+        .open_shard_rpc_leased_tunnel(peer, open)
+        .await
+        .unwrap();
+    let (_, admitted, _io) = admission.recv().await.unwrap();
+    assert_eq!(admitted.session_id, token);
+    assert!(raw.try_recv().is_err());
+    drop(tunnel);
+    server.set_shard_rpc_leased_handler(None).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shard_rpc_tunnel_carries_bidirectional_bytes_between_real_peers() {
     let _loopback_test = acquire_loopback_test_gate().await;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

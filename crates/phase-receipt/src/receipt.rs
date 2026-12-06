@@ -3,7 +3,7 @@
 //! `SignedReceipt<T>` -- the generic signed envelope for job results.
 
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey, SIGNATURE_LENGTH};
+use ed25519_dalek::{Signature, Signer, VerifyingKey, SIGNATURE_LENGTH};
 use phase_identity::NodeIdentity;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -87,6 +87,9 @@ where
         let pubkey_bytes = decode_hex32(&self.worker_pubkey).ok_or(ReceiptError::BadPublicKey)?;
         let verifying_key =
             VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| ReceiptError::BadPublicKey)?;
+        if verifying_key.is_weak() {
+            return Err(ReceiptError::BadPublicKey);
+        }
 
         let sig_bytes = decode_hex64(&self.signature).ok_or(ReceiptError::BadSignature)?;
         let signature = Signature::from_bytes(&sig_bytes);
@@ -99,7 +102,7 @@ where
         )?;
 
         verifying_key
-            .verify(&message, &signature)
+            .verify_strict(&message, &signature)
             .map_err(|_| ReceiptError::BadSignature)?;
 
         Ok(())
@@ -310,6 +313,18 @@ mod tests {
             .expect("sign");
         signed.worker_pubkey = hex_encode(&other.verifying_key().to_bytes());
         assert!(matches!(signed.verify(), Err(ReceiptError::BadSignature)));
+    }
+
+    #[test]
+    fn weak_verification_key_is_rejected() {
+        let identity = NodeIdentity::generate();
+        let mut signed = ReceiptBuilder::new(sample_result(), JOB_ID)
+            .sign_with(&identity)
+            .expect("sign");
+        let weak = VerifyingKey::from_bytes(&[0; 32]).expect("weak test key");
+        assert!(weak.is_weak());
+        signed.worker_pubkey = hex_encode(weak.as_bytes());
+        assert!(matches!(signed.verify(), Err(ReceiptError::BadPublicKey)));
     }
 
     #[test]

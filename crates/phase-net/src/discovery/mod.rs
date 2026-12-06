@@ -71,9 +71,9 @@ use crate::protocol::{
     JOB_RELAY_STREAM_MAX_OPEN_BYTES, JOB_RELAY_STREAM_PROTOCOL, JOB_RELAY_STREAM_SCHEMA_VERSION,
     SHARD_HYDRATE_MAX_PAYLOAD_BYTES, SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES,
     SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES, SHARD_HYDRATE_PROTOCOL, SHARD_RPC_DEDUP_PROTOCOL,
-    SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL, SHARD_STAGE_MAX_PAYLOAD_BYTES,
-    SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES, SHARD_STAGE_PROTOCOL,
-    SHARD_STAGE_SCHEMA_VERSION,
+    SHARD_RPC_LEASED_PROTOCOL, SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL,
+    SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES,
+    SHARD_STAGE_PROTOCOL, SHARD_STAGE_SCHEMA_VERSION,
 };
 
 /// Concurrent inbound shard-hydrate control exchanges, across all peers and per peer.
@@ -1334,12 +1334,14 @@ pub struct Discovery {
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
     shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
     shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
+    shard_rpc_leased_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
     /// Bumped whenever the shard-rpc handler is replaced or cleared. Every
     /// inbound session watches it, so withdrawing the handler tears down the
     /// sessions it admitted; dropping `Discovery` closes the channel and has
     /// the same effect.
     shard_rpc_generation: tokio::sync::watch::Sender<u64>,
     shard_rpc_dedup_generation: tokio::sync::watch::Sender<u64>,
+    shard_rpc_leased_generation: tokio::sync::watch::Sender<u64>,
     outbound_shard_rpc_sessions: Arc<Semaphore>,
     capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>>,
     outbound_capacity_offers: Arc<Semaphore>,
@@ -1585,6 +1587,9 @@ impl Discovery {
         let incoming_shard_rpc_dedup_streams = job_relay_stream_control
             .accept(StreamProtocol::new(SHARD_RPC_DEDUP_PROTOCOL))
             .context("register shard rpc dedup protocol")?;
+        let incoming_shard_rpc_leased_streams = job_relay_stream_control
+            .accept(StreamProtocol::new(SHARD_RPC_LEASED_PROTOCOL))
+            .context("register leased shard rpc protocol")?;
         let incoming_capacity_offer_streams = job_relay_stream_control
             .accept(StreamProtocol::new(CAPACITY_OFFER_PROTOCOL))
             .context("register capacity offer protocol")?;
@@ -1641,6 +1646,10 @@ impl Discovery {
             Arc::new(RwLock::new(None));
         let (shard_rpc_dedup_generation, shard_rpc_dedup_generation_rx) =
             tokio::sync::watch::channel(0_u64);
+        let shard_rpc_leased_handler: Arc<RwLock<Option<ShardRpcHandler>>> =
+            Arc::new(RwLock::new(None));
+        let (shard_rpc_leased_generation, shard_rpc_leased_generation_rx) =
+            tokio::sync::watch::channel(0_u64);
         let shard_rpc_sessions = InboundStreamAdmission::new(
             MAX_INBOUND_SHARD_RPC_SESSIONS,
             MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
@@ -1668,6 +1677,19 @@ impl Discovery {
                 sessions: shard_rpc_sessions.clone(),
             },
             shard_rpc_dedup_generation_rx,
+        ));
+
+        tokio::spawn(run_incoming_shard_rpc_streams(
+            incoming_shard_rpc_leased_streams,
+            shard_rpc_leased_handler.clone(),
+            ShardRpcAdmissionPools {
+                handshakes: InboundStreamAdmission::new(
+                    MAX_PENDING_SHARD_RPC_HANDSHAKES,
+                    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+                ),
+                sessions: shard_rpc_sessions.clone(),
+            },
+            shard_rpc_leased_generation_rx,
         ));
 
         // Wire up bootstrap peers. Format expected:
@@ -1764,8 +1786,10 @@ impl Discovery {
             shard_stage_handler,
             shard_rpc_handler,
             shard_rpc_dedup_handler,
+            shard_rpc_leased_handler,
             shard_rpc_generation,
             shard_rpc_dedup_generation,
+            shard_rpc_leased_generation,
             outbound_shard_rpc_sessions: Arc::new(Semaphore::new(MAX_OUTBOUND_SHARD_RPC_SESSIONS)),
             capacity_offer_handler,
             outbound_capacity_offers: Arc::new(Semaphore::new(MAX_OUTBOUND_CAPACITY_OFFERS)),
@@ -2326,6 +2350,16 @@ impl Discovery {
             .await
     }
 
+    /// Open only a lease-bound service; deliberately no fallback to v1/v2.
+    pub async fn open_shard_rpc_leased_tunnel(
+        &self,
+        peer: PeerId,
+        open: ShardRpcOpen,
+    ) -> Result<ShardRpcTunnel> {
+        self.open_shard_rpc_tunnel_on(peer, SHARD_RPC_LEASED_PROTOCOL, open)
+            .await
+    }
+
     async fn open_shard_rpc_tunnel_on(
         &self,
         peer: PeerId,
@@ -2472,6 +2506,18 @@ impl Discovery {
             .map_err(|_| anyhow!("shard rpc dedup handler lock poisoned"))?;
         *slot = handler;
         self.shard_rpc_dedup_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Install a lease-bound service handler independently of v1/v2.
+    pub fn set_shard_rpc_leased_handler(&self, handler: Option<ShardRpcHandler>) -> Result<()> {
+        let mut slot = self
+            .shard_rpc_leased_handler
+            .write()
+            .map_err(|_| anyhow!("leased shard rpc handler lock poisoned"))?;
+        *slot = handler;
+        self.shard_rpc_leased_generation
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         Ok(())
     }

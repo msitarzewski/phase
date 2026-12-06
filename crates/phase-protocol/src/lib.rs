@@ -32,10 +32,10 @@ mod worker;
 
 pub use commitment::CommitmentAccumulator;
 pub use job_spec::{
-    ChatMessage, ChatRole, Completion, ConversationToken, EmbeddingJobSpec, InferenceJobSpec,
-    JobMetrics, JobResult, JobSpec, JobSpecKind, PeerId, SamplingParams, ToolCall, ToolChoice,
-    ToolDefinition, ToolFunctionCall, ToolFunctionDefinition, WasmJobSpec,
-    OUTPUT_CHUNK_KIND_TOOL_CALL,
+    ChatMessage, ChatRole, Completion, ConversationToken, EmbeddingJobSpec, ImageGenComponents,
+    ImageGenJobSpec, ImageGenPlacement, ImageGenProfile, InferenceJobSpec, JobMetrics, JobResult,
+    JobSpec, JobSpecKind, PeerId, SamplingParams, ToolCall, ToolChoice, ToolDefinition,
+    ToolFunctionCall, ToolFunctionDefinition, WasmJobSpec, OUTPUT_CHUNK_KIND_TOOL_CALL,
 };
 pub use worker::{
     should_resume_on_same_peer, DynWorker, JobEvent, JobHandle, JobHandleProducer, JobId,
@@ -154,7 +154,12 @@ mod smoke {
 
     #[test]
     fn job_spec_kind_round_trips_through_serde() {
-        let kinds = [JobSpecKind::Wasm, JobSpecKind::Inference];
+        let kinds = [
+            JobSpecKind::Wasm,
+            JobSpecKind::Inference,
+            JobSpecKind::Embedding,
+            JobSpecKind::ImageGen,
+        ];
         for k in kinds {
             let json = serde_json::to_string(&k).unwrap();
             let back: JobSpecKind = serde_json::from_str(&json).unwrap();

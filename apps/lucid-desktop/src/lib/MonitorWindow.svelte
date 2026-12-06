@@ -591,6 +591,16 @@
     <div class="hud-error">{error}</div>
   {/if}
 
+  {#if telemetry?.image_activity}
+      {@const image = telemetry.image_activity}
+      <section class="image-activity-card" aria-label="Image workload">
+        <strong>LUMEN · {image.role === "helper" ? "Sharing image compute" : image.route === "distributed" ? "Trusted Circle image generation" : "Local image generation"}</strong>
+        <span>{image.phase}{image.fraction != null ? ` · ${Math.round(image.fraction*100)}%` : ""}</span>
+        {#if image.block_counts.length}
+          <div>{image.block_counts.map((count,i) => `${i===0?"This device":`Helper ${i}`}: ${count} blocks`).join(" · ")}</div>
+        {/if}
+      </section>
+    {/if}
   {#if viewMode === "flow"}
     <!-- Live Status Topology Flowchart (Metadata Only) -->
     <section class="panel flow-panel">
@@ -1270,6 +1280,7 @@
 </div>
 
 <style>
+  .image-activity-card { display:flex; flex-direction:column; gap:.35rem; padding:.65rem; border:1px solid currentColor; border-radius:8px; font-size:.75rem; margin:.5rem; }
   :global(html, body) {
     margin: 0;
     padding: 0;

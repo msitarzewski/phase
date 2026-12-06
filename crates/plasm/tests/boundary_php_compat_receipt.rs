@@ -7,7 +7,9 @@
 // envelope on disk that the PHP script then verifies, so a CI / local run
 // can drive the full Rust → PHP path end-to-end.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
+
+use phase_artifact_server::ArtifactStore;
 
 use futures_util::StreamExt;
 use phase_identity::NodeIdentity;
@@ -20,17 +22,21 @@ async fn wasm_worker_emits_php_verifiable_receipt() {
     let id = NodeIdentity::generate();
     // SEC-01: worker is deny-all by default. This boundary test signs with
     // `id` and submits to itself; allowlist that key so the job dispatches.
-    let worker = WasmtimeWorker::new(id.clone()).with_security(WorkerSecurityConfig {
-        authorized_submitters: vec![hex::encode(id.verifying_key().to_bytes())],
-        ..WorkerSecurityConfig::default()
-    });
+    let dir = tempfile::tempdir().expect("temporary artifact store");
+    let store = Arc::new(ArtifactStore::new(dir.path().to_path_buf()).expect("store"));
+    let module = wat::parse_str("(module (func (export \"_start\")))").expect("WASM fixture");
+    let cid = store.add_blob(&module).expect("install verified module");
+    let worker = WasmtimeWorker::new(id.clone())
+        .with_artifact_store(store)
+        .with_security(WorkerSecurityConfig {
+            authorized_submitters: vec![hex::encode(id.verifying_key().to_bytes())],
+            approved_module_cids: vec![cid.clone()],
+            ..WorkerSecurityConfig::default()
+        });
 
     let payload = JobSpec::Wasm(WasmJobSpec {
-        module_cid: "inline".to_string(),
-        // Minimal-but-invalid wasm — execution will Error, but we still
-        // emit a signed receipt over a non-empty stdout chunk and the PHP
-        // SDK should verify it.
-        input: vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+        module_cid: cid.as_str().to_string(),
+        input: Vec::new(),
         max_duration_ms: Some(5_000),
         max_memory_bytes: Some(64 * 1024 * 1024),
     });

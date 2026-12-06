@@ -366,7 +366,8 @@ impl RpcPeerOffload {
     /// model. Each accepted connection is admitted only while `gate` is open.
     pub(crate) async fn bind(&self, gate: RpcClusterGate) -> std::io::Result<RpcPeerProxySet> {
         let peers = self.peers.clone();
-        self.bind_peers(gate, &peers, HashMap::new()).await
+        self.bind_peers(gate, &peers, HashMap::new(), HashMap::new())
+            .await
     }
 
     /// [`Self::bind`] for exactly `peers`, in the given order: the helpers a
@@ -409,7 +410,24 @@ impl RpcPeerOffload {
                 )));
             }
         }
-        self.bind_peers(gate, peers, hydrated_hashes).await
+        self.bind_peers(gate, peers, hydrated_hashes, HashMap::new())
+            .await
+    }
+
+    /// Bind the previously authorized opaque service leases; no raw v1/v2
+    /// fallback or v11 tensor rewriting is allowed on these sessions.
+    pub(crate) async fn bind_leased(
+        &self,
+        gate: RpcClusterGate,
+        leases: HashMap<PeerId, [u8; 32]>,
+    ) -> std::io::Result<RpcPeerProxySet> {
+        if leases.len() != self.peers.len() || self.peers.iter().any(|p| !leases.contains_key(p)) {
+            return Err(invalid_input(
+                "Leases must cover exactly the selected peers".into(),
+            ));
+        }
+        self.bind_peers(gate, &self.peers, HashMap::new(), leases)
+            .await
     }
 
     async fn bind_peers(
@@ -417,6 +435,7 @@ impl RpcPeerOffload {
         gate: RpcClusterGate,
         peers: &[PeerId],
         hydrated_hashes: HashMap<PeerId, Arc<HashSet<[u8; 32]>>>,
+        leases: HashMap<PeerId, [u8; 32]>,
     ) -> std::io::Result<RpcPeerProxySet> {
         let (losses_tx, remote_losses) = watch::channel(0_u64);
         let losses_tx = Arc::new(losses_tx);
@@ -449,6 +468,7 @@ impl RpcPeerOffload {
                     tunnel_slots: Arc::new(Semaphore::new(self.tunnel.max_connections_per_peer)),
                     traffic: traffic_slot,
                     hydrated_hashes: peer_hydrated,
+                    lease: leases.get(&peer).copied(),
                 },
             ));
             tracing::debug!(%peer, %endpoint, "bound trusted-circle RPC peer proxy");
@@ -661,6 +681,7 @@ struct ProxyContext {
     traffic: Option<RpcPeerTrafficSlot>,
     /// Confirmed hydrated tensor SHA-256 digests on `peer` for wire-level dedup.
     hydrated_hashes: Option<Arc<HashSet<[u8; 32]>>>,
+    lease: Option<[u8; 32]>,
 }
 
 async fn run_rpc_peer_proxy(listener: TcpListener, context: ProxyContext) {
@@ -782,7 +803,7 @@ async fn serve_rpc_peer_connection(
         return;
     };
 
-    let Some(session_id) = random_session_id() else {
+    let Some(session_id) = context.lease.or_else(random_session_id) else {
         tracing::error!(%peer, "OS CSPRNG unavailable; refusing RPC peer tunnel");
         record_attach_failure(context, generation);
         return;
@@ -797,7 +818,19 @@ async fn serve_rpc_peer_connection(
         .hydrated_hashes
         .as_ref()
         .is_some_and(|set| !set.is_empty());
-    let (tunnel, use_dedup) = if want_dedup {
+    let (tunnel, use_dedup) = if context.lease.is_some() {
+        match context
+            .discovery
+            .open_shard_rpc_leased_tunnel(peer, open)
+            .await
+        {
+            Ok(tunnel) => (tunnel, false),
+            Err(_) => {
+                record_attach_failure(context, generation);
+                return;
+            }
+        }
+    } else if want_dedup {
         match context
             .discovery
             .open_shard_rpc_dedup_tunnel(peer, open.clone())

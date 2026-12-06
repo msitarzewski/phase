@@ -945,6 +945,10 @@ pub const SHARD_RPC_PROTOCOL: &str = "/phase/shard-rpc/1.0.0";
 /// peers keep speaking v1 without breakage.
 pub const SHARD_RPC_DEDUP_PROTOCOL: &str = "/phase/shard-rpc/2.0.0";
 
+/// Lease-bound opaque byte service. The same handshake carries a previously
+/// authorized session ID; workload-specific routing is outside phase-net.
+pub const SHARD_RPC_LEASED_PROTOCOL: &str = "/phase/shard-rpc/leased/1.0.0";
+
 /// Schema version carried in every shard-rpc handshake envelope.
 pub const SHARD_RPC_SCHEMA_VERSION: u16 = 1;
 

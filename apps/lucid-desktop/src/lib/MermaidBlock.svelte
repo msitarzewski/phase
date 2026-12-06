@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { sanitizeMermaidSvg } from "./markdown";
+  import { buildSandboxedMermaidDoc } from "./markdown";
 
   interface Props {
     code: string;
@@ -10,7 +10,7 @@
 
   let { code, highlightedHtml, closed, onCopy }: Props = $props();
   let view = $state<"diagram" | "source">("diagram");
-  let svg = $state<string | null>(null);
+  let srcdoc = $state<string | null>(null);
   let renderError = $state<string | null>(null);
   let renderedKey = "";
   let renderSeq = 0;
@@ -28,12 +28,12 @@
   $effect(() => {
     const diagramCode = diagramKey;
     if (!diagramCode) {
-      svg = null;
+      srcdoc = null;
       renderError = null;
       renderedKey = "";
       return;
     }
-    if (renderedKey === diagramCode && svg) {
+    if (renderedKey === diagramCode && srcdoc) {
       return;
     }
 
@@ -44,21 +44,22 @@
       try {
         const mod = await import("mermaid");
         const mermaid = mod.default;
+        const dark = detectDarkTheme();
         mermaid.initialize({
           startOnLoad: false,
-          securityLevel: "strict",
-          theme: detectDarkTheme() ? "dark" : "default",
+          securityLevel: "sandbox",
+          theme: dark ? "dark" : "default",
           suppressErrorRendering: true,
         });
         const id = `lucid-mmd-${seq}-${Math.random().toString(36).slice(2, 8)}`;
         const result = await mermaid.render(id, diagramCode);
         if (cancelled || seq !== renderSeq) return;
-        svg = sanitizeMermaidSvg(result.svg);
+        srcdoc = buildSandboxedMermaidDoc(result.svg, dark);
         renderedKey = diagramCode;
         renderError = null;
       } catch (err) {
         if (cancelled || seq !== renderSeq) return;
-        svg = null;
+        srcdoc = null;
         renderedKey = "";
         renderError = err instanceof Error ? err.message : "Could not render Mermaid diagram";
       }
@@ -74,7 +75,7 @@
   <div class="rich-block-head">
     <span class="rich-lang">mermaid</span>
     <div class="rich-block-actions">
-      {#if closed && svg}
+      {#if closed && srcdoc}
         <button
           class="rich-btn"
           class:active={view === "diagram"}
@@ -94,8 +95,14 @@
     </div>
   </div>
 
-  {#if closed && svg && view === "diagram"}
-    <div class="mermaid-canvas">{@html svg}</div>
+  {#if closed && srcdoc && view === "diagram"}
+    <iframe
+      class="mermaid-canvas"
+      sandbox=""
+      referrerpolicy="no-referrer"
+      title="Sandboxed Mermaid diagram"
+      srcdoc={srcdoc}
+    ></iframe>
   {:else}
     <pre class="rich-pre"><code class="hljs">{@html highlightedHtml}</code></pre>
     {#if !closed}
@@ -162,16 +169,12 @@
   }
 
   .mermaid-canvas {
-    padding: 14px;
-    overflow-x: auto;
-    display: flex;
-    justify-content: center;
+    display: block;
+    width: 100%;
+    min-height: 220px;
+    height: 360px;
+    border: 0;
     background: var(--bg-elevated);
-  }
-
-  .mermaid-canvas :global(svg) {
-    max-width: 100%;
-    height: auto;
   }
 
   .rich-pre {

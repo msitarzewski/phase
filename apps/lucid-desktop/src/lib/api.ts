@@ -305,6 +305,7 @@ export interface TelemetryCirclePeer {
 
 export interface TelemetryPayload {
   timestamp_ms: number;
+  image_activity?: { role: "coordinator" | "helper"; route: "local" | "distributed"; phase: string; fraction: number | null; block_counts: number[] } | null;
   active_requests: TelemetryRequest[];
   recent_requests: TelemetryRequest[];
   cluster: {

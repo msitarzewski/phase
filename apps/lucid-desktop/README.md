@@ -16,6 +16,52 @@ Download `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from [GitHub Release
 
 In **Settings & Safety → Software Updates**, choose **Check Now**. A signed release build checks SHA-256, Windows Authenticode, the Code Signing EKU and an RFC 3161 timestamp before launching the installer. The publisher must match both the running executable and the subject embedded by release CI from the Azure-signed sidecar. Complete setup and reopen LUCID. An unsigned development build cannot launch updates. Use `-Desktop -FromDir <folder> -AllowUnsigned` on an explicitly chosen local test build.
 
+## LUMEN image workspace (development prototype)
+
+Desktop is a thin client of `lucidd`: authenticated loopback
+`/api/lucid/images` controls configure models and runtime, and
+`/api/lucid/images/generate` streams verified result/progress events.
+Desktop does not spawn a model runtime, own a model catalog, select peers
+or allocate GPU memory. The independent `lumend` CLI remains a research
+and diagnostic tool; its Rust worker is reused inside the daemon.
+
+1. Build `lucidd`, stage the daemon sidecar and build the app normally.
+   For exact distributed placement, build the pinned runtime and helper
+   using the [LUMEN runtime instructions](../../crates/lumend/README.md).
+2. Select **Image** in Chat (or **Create image** when there is no text model).
+   Choose the trusted `sd-cli` runtime and import the desired model
+   components. Model files stay read-only and are content-pinned by the
+   engine.
+3. Choose **Auto**, **Local only**, or **Trusted Circle · distributed**,
+   the model, resolution and optional seed, then submit `/image <prompt>`.
+   Auto requires a verified distributed placement when Cluster mode is
+   enabled; it never silently falls back to local. Distributed placement
+   currently supports Qwen Image 2.1 Turbo only. FLUX.3 Klein and SD 1.5
+   remain explicitly local until their distributed graphs are qualified.
+4. To offer a helper GPU, enable Cluster mode, enroll the coordinator,
+   import the matching LUMEN RPC helper runtime, select its device, and
+   explicitly enable **Share image capacity**. This is independent of text
+   inference sharing. On the coordinator, select the enrolled helper in
+   the existing Trusted Circle cluster configuration.
+5. Set safe local/helper VRAM budgets; the daemon acquires exclusive
+   workload reservations before inference, releases idle resident text
+   workers, and does not accept new text work while an image lease is
+   active. A helper revocation or incomplete exact plan refuses the result.
+6. Stop cancels by closing the engine's response stream. The image is
+   displayed only after signed receipt/PNG verification. Save PNG is an
+   explicit OS save dialog; FLUX local reference edits use an exact PNG
+   CID in the signed job. A chat model may request `generate_image` only
+   after user opt-in and per-call approval; it gets metadata, not image bytes.
+
+The current prototype is not a production distributed release. It is
+disabled in Tor mode, uses a private transient per-job directory, and does
+not persist images in chat history. Helpers need the matching patched RPC
+runtime with an independent lease buffer budget. No automatic runtime
+downloads/provisioning, cross-host qualification, distributed FLUX edits,
+model-fragment residency or signed runtime bundle distribution is claimed.
+The normal user profile and installed LUCID app are not modified by the
+isolated lab.
+
 ## Security & Sandbox Architecture
 
 - **Zero root**: refuses to run as `uid == 0`.

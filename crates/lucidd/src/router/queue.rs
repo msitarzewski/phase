@@ -176,6 +176,7 @@ impl std::fmt::Debug for SlotQueue {
 struct QueueState {
     active_total: usize,
     active_remote: usize,
+    exclusive: bool,
     next_waiter_id: u64,
     waiters: VecDeque<Waiter>,
     queued_by_caller: HashMap<QueueCaller, usize>,
@@ -192,7 +193,9 @@ struct Waiter {
 
 impl QueueState {
     fn can_activate(&self, caller: QueueCaller, max_active: usize, remote_limit: usize) -> bool {
-        self.active_total < max_active && (!caller.is_remote() || self.active_remote < remote_limit)
+        !self.exclusive
+            && self.active_total < max_active
+            && (!caller.is_remote() || self.active_remote < remote_limit)
     }
 
     fn activate(&mut self, caller: QueueCaller) {
@@ -305,6 +308,24 @@ impl SlotQueue {
         Some(self.permit(caller))
     }
 
+    /// An exclusive device lease for another workload sharing this GPU.
+    /// Earlier eligible waiters keep their priority. Dropping the permit
+    /// returns the queue to its usual concurrency.
+    pub fn try_acquire_exclusive(self: &Arc<Self>, caller: QueueCaller) -> Option<SlotPermit> {
+        let mut state = self.lock_state();
+        self.promote_locked(&mut state);
+        if state.active_total != 0
+            || !state.can_activate(caller, self.config.max_active_slots, self.remote_limit())
+        {
+            return None;
+        }
+        state.activate(caller);
+        state.exclusive = true;
+        let mut permit = self.permit(caller);
+        permit.exclusive = true;
+        Some(permit)
+    }
+
     /// Take a free slot, or join the queue. Fails when the queue or the
     /// caller's share of it is full, or for a remote caller while the remote
     /// ceiling is `0`.
@@ -390,6 +411,7 @@ impl SlotQueue {
         SlotPermit {
             queue: Some(Arc::clone(self)),
             remote: caller.is_remote(),
+            exclusive: false,
         }
     }
 
@@ -431,6 +453,7 @@ impl SlotQueue {
 pub struct SlotPermit {
     queue: Option<Arc<SlotQueue>>,
     remote: bool,
+    exclusive: bool,
 }
 
 impl std::fmt::Debug for SlotPermit {
@@ -449,6 +472,9 @@ impl Drop for SlotPermit {
         };
         let mut state = queue.lock_state();
         state.deactivate(self.remote);
+        if self.exclusive {
+            state.exclusive = false;
+        }
         queue.promote_locked(&mut state);
     }
 }
@@ -716,6 +742,28 @@ mod tests {
                 (status.position, status.depth)
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn image_lease_excludes_every_text_slot_and_releases_waiters() {
+        let queue = queue(SlotQueueConfig {
+            max_active_slots: 4,
+            ..Default::default()
+        });
+        let ordinary = queue.try_acquire(QueueCaller::Local).unwrap();
+        assert!(queue.try_acquire_exclusive(QueueCaller::Local).is_none());
+        drop(ordinary);
+        let image = queue.try_acquire_exclusive(QueueCaller::Local).unwrap();
+        assert!(queue.try_acquire(QueueCaller::Local).is_none());
+        assert!(queue
+            .try_acquire(QueueCaller::Peer(PeerId::random()))
+            .is_none());
+        let mut waiter = queued(queue.admit(QueueCaller::Local));
+        drop(image);
+        assert!(matches!(
+            waiter.next_update().await,
+            TicketUpdate::Granted(_)
+        ));
     }
 
     #[tokio::test]

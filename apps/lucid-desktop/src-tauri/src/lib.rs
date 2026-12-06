@@ -3,7 +3,7 @@
 //! Sandboxed Tauri v2 desktop backend for LUCID.
 //!
 //! Security boundaries enforced here:
-//! - Refuses to run as root (`uid == 0`).
+//! - Refuses to run as root (`effective uid == 0`).
 //! - Never exposes the local `lucidd` control bearer token to the WebView JS
 //!   layer; all authenticated `/api/lucid/*` calls execute inside Rust against
 //!   strictly `127.0.0.1:<port>` with `no_proxy()` and `redirect::Policy::none()`.
@@ -11,11 +11,13 @@
 //!   fresh per-session `0600` control token file removed on shutdown.
 //! - Verifies sidecar binary SHA-256 on launch and validates Open WebUI URLs
 //!   strictly before invoking the OS browser opener.
+//! - Restricts desktop WebView navigation to the app origin and blocks new windows.
 
 #![deny(unsafe_code)]
 
 mod chat;
 mod chat_store;
+mod lumen;
 mod tools_hub;
 
 use std::fs::{self, File, OpenOptions};
@@ -238,6 +240,7 @@ struct AppController {
     settings_update: Mutex<()>,
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
+    lumen_job: lumen::JobSlot,
     updating: std::sync::atomic::AtomicBool,
     initial_boot_emitted: std::sync::atomic::AtomicBool,
 }
@@ -311,6 +314,7 @@ impl AppController {
             settings_update: Mutex::new(()),
             http,
             active_chat: Mutex::new(None),
+            lumen_job: lumen::JobSlot::default(),
             updating: std::sync::atomic::AtomicBool::new(false),
             initial_boot_emitted: std::sync::atomic::AtomicBool::new(false),
         })
@@ -783,6 +787,47 @@ fn apply_theme_to_all_windows(app: &AppHandle, theme: ThemePreference) {
     let _ = app.emit("lucid-theme-changed", theme);
 }
 
+fn allows_webview_navigation(url: &url::Url, debug_dev: bool, http_app_origin: bool) -> bool {
+    // Wry's WebKit navigation callback includes subframes and supplies only a
+    // URL, not frame identity. Permit the exact inert srcdoc preview document
+    // used by RichMessage's scriptless, originless sandbox. WebView2 reports
+    // top-level navigation only, so it needs no such exception.
+    if !http_app_origin && url.as_str() == "about:srcdoc" {
+        return true;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+
+    // Tauri serves bundled assets via its custom protocol on macOS/Linux and
+    // via a synthetic HTTP origin on Windows (useHttpsScheme is false).
+    let bundled = if http_app_origin {
+        url.scheme() == "http" && url.host_str() == Some("tauri.localhost") && url.port().is_none()
+    } else {
+        url.scheme() == "tauri" && url.host_str() == Some("localhost") && url.port().is_none()
+    };
+    bundled
+        || (debug_dev
+            && url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port() == Some(1420))
+}
+
+fn secure_webview_builder<'a>(
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    builder
+        .on_navigation(|url| {
+            allows_webview_navigation(
+                url,
+                cfg!(debug_assertions) && tauri::is_dev(),
+                cfg!(windows),
+            )
+        })
+        // Native, explicitly constructed monitor/popover windows are unaffected.
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+}
+
 fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
     hide_popover_window(app);
     let theme = current_app_theme(app);
@@ -793,15 +838,18 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
         let _ = existing.set_focus();
         return Ok(());
     }
-    let mut builder =
-        WebviewWindowBuilder::new(app, "monitor", WebviewUrl::App("index.html#monitor".into()))
-            .title("LUCID Activity Monitor")
-            .inner_size(368.0, 448.0)
-            .min_inner_size(280.0, 320.0)
-            .resizable(true)
-            .minimizable(true)
-            .maximizable(true)
-            .always_on_top(false);
+    let mut builder = secure_webview_builder(WebviewWindowBuilder::new(
+        app,
+        "monitor",
+        WebviewUrl::App("index.html#monitor".into()),
+    ))
+    .title("LUCID Activity Monitor")
+    .inner_size(368.0, 448.0)
+    .min_inner_size(280.0, 320.0)
+    .resizable(true)
+    .minimizable(true)
+    .maximizable(true)
+    .always_on_top(false);
     if let Some(native_theme) = theme.to_tauri_theme() {
         builder = builder.theme(Some(native_theme));
     }
@@ -829,17 +877,20 @@ fn ensure_popover_window(app: &AppHandle) -> Result<tauri::WebviewWindow> {
         apply_theme_to_window(&existing, theme);
         return Ok(existing);
     }
-    let mut builder =
-        WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html#popover".into()))
-            .title("LUCID")
-            .inner_size(POPOVER_W, POPOVER_H)
-            .resizable(false)
-            .decorations(false)
-            .shadow(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .visible(false);
+    let mut builder = secure_webview_builder(WebviewWindowBuilder::new(
+        app,
+        "popover",
+        WebviewUrl::App("index.html#popover".into()),
+    ))
+    .title("LUCID")
+    .inner_size(POPOVER_W, POPOVER_H)
+    .resizable(false)
+    .decorations(false)
+    .shadow(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false);
     if let Some(native_theme) = theme.to_tauri_theme() {
         builder = builder.theme(Some(native_theme));
     }
@@ -2930,7 +2981,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn sha256_file_hex(path: &Path) -> Result<String> {
     let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
+    // Match the Phase artifact store's hardware-accelerated streaming SHA-256
+    // so importing multi-GB image checkpoints is practical even in dev builds.
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -2939,21 +2992,36 @@ fn sha256_file_hex(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hex::encode(hasher.finish().as_ref()))
+}
+
+#[cfg(any(unix, test))]
+fn validate_effective_uid(stdout: &[u8]) -> Result<()> {
+    let uid = std::str::from_utf8(stdout).context("Invalid effective UID output")?;
+    let uid = uid.strip_suffix('\n').unwrap_or(uid);
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("Invalid effective UID output");
+    }
+    if uid.parse::<u32>().context("Invalid effective UID output")? == 0 {
+        bail!("Refusing to run LUCID desktop as root. Run as your normal user account.");
+    }
+    Ok(())
 }
 
 fn refuse_root_execution() -> Result<()> {
     #[cfg(unix)]
     {
-        if std::env::var("USER").as_deref() == Ok("root") {
-            if let Ok(out) = std::process::Command::new("/usr/bin/id").arg("-u").output() {
-                if String::from_utf8_lossy(&out.stdout).trim() == "0" {
-                    bail!(
-                        "Refusing to run LUCID desktop as root. Run as your normal user account."
-                    );
-                }
-            }
+        // `id -u` (without -r) returns the effective UID. Neither USER nor
+        // PATH is authoritative, and an unavailable/failed probe must not pass.
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .env_clear()
+            .output()
+            .context("Failed to determine effective UID")?;
+        if !out.status.success() {
+            bail!("Failed to determine effective UID");
         }
+        validate_effective_uid(&out.stdout)?;
     }
     Ok(())
 }
@@ -2975,10 +3043,29 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_deep_link::init())
         .manage(controller)
         .setup(move |app| {
+            // The configured main window has create=false so it cannot load
+            // before these handlers are installed. Preserve all its settings.
+            let main_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|config| config.label == "main")
+                .context("Missing main window configuration")?;
+            secure_webview_builder(WebviewWindowBuilder::from_config(
+                app.handle(),
+                main_config,
+            )?)
+            .build()?;
+
             let open_item = MenuItem::with_id(app, "open", "Open LUCID", true, None::<&str>)?;
             let chat_item = MenuItem::with_id(app, "chat", "Open Chat", true, None::<&str>)?;
             let monitor_item =
@@ -3173,6 +3260,17 @@ pub fn run() {
             create_invite,
             join_invite,
             open_chat,
+            lumen::lumen_status,
+            lumen::lumen_configure_runtime,
+            lumen::lumen_configure_helper,
+            lumen::lumen_share_images,
+            lumen::lumen_import_model,
+            lumen::lumen_set_budget,
+            lumen::lumen_remove_model,
+            lumen::lumen_export_png,
+            lumen::lumen_pick_reference,
+            lumen::lumen_generate,
+            lumen::lumen_cancel,
             chat::send_chat_message,
             chat::cancel_chat_message,
             chat_store::get_chat_history_config,
@@ -3217,6 +3315,7 @@ pub fn run() {
     app.run(move |handle, event| match event {
         tauri::RunEvent::Exit => {
             tauri::async_runtime::block_on(async {
+                lumen::stop_on_exit(&ctrl_for_exit.lumen_job).await;
                 tools_hub::shutdown_all_mcp_sessions().await;
                 ctrl_for_exit.stop_daemon().await;
             });
@@ -3239,6 +3338,106 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webview_policy_allows_only_platform_app_origin_and_debug_dev_origin() {
+        for (http_app_origin, bundled) in [
+            (false, "tauri://localhost/index.html#monitor"),
+            (true, "http://tauri.localhost/index.html#popover"),
+        ] {
+            assert!(allows_webview_navigation(
+                &url::Url::parse(bundled).unwrap(),
+                false,
+                http_app_origin,
+            ));
+            let dev_url = url::Url::parse("http://127.0.0.1:1420/index.html").unwrap();
+            assert!(allows_webview_navigation(&dev_url, true, http_app_origin));
+            assert!(!allows_webview_navigation(&dev_url, false, http_app_origin));
+            for denied in [
+                "https://example.com/",
+                "http://localhost:1420/",
+                "http://127.0.0.1:11435/",
+                "http://192.168.1.1/",
+                "http://tauri.localhost:1420/",
+                "http://user@tauri.localhost/",
+                "http://user:pass@127.0.0.1:1420/",
+                "https://tauri.localhost/",
+                "tauri://localhost:1420/",
+                "tauri://user@localhost/",
+                "tauri://other.localhost/",
+                "file:///tmp/index.html",
+                "data:text/plain,preview",
+                "blob:https://example.com/id",
+                "about:blank",
+                "about:srcdoc?other",
+                "lucid://join/example",
+            ] {
+                assert!(
+                    !allows_webview_navigation(
+                        &url::Url::parse(denied).unwrap(),
+                        true,
+                        http_app_origin
+                    ),
+                    "Unexpectedly allowed {denied}"
+                );
+            }
+        }
+        assert!(!allows_webview_navigation(
+            &url::Url::parse("http://tauri.localhost/").unwrap(),
+            true,
+            false,
+        ));
+        assert!(!allows_webview_navigation(
+            &url::Url::parse("tauri://localhost/").unwrap(),
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn webview_policy_preserves_only_exact_sandbox_preview_document_on_webkit() {
+        let srcdoc = url::Url::parse("about:srcdoc").unwrap();
+        assert!(allows_webview_navigation(&srcdoc, false, false));
+        assert!(!allows_webview_navigation(&srcdoc, false, true));
+    }
+
+    #[test]
+    fn desktop_config_requires_native_window_creation_and_has_no_opener_permission() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = config["app"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["label"], "main");
+        assert_eq!(windows[0]["create"], false);
+        assert_ne!(windows[0]["useHttpsScheme"], true);
+        assert_eq!(config["build"]["devUrl"], "http://127.0.0.1:1420");
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let permissions = capability["permissions"].as_array().unwrap();
+        assert_eq!(permissions, &["core:default", "dialog:allow-open"]);
+    }
+
+    #[test]
+    fn effective_uid_validation_rejects_root_and_malformed_output() {
+        for valid in [b"501\n".as_slice(), b"1000", b"4294967294\n"] {
+            assert!(validate_effective_uid(valid).is_ok());
+        }
+        for invalid in [
+            b"0\n".as_slice(),
+            b"0000",
+            b"",
+            b"\n",
+            b"-1",
+            b"+1",
+            b" 501",
+            b"501\n1000\n",
+            b"501\n\n",
+            b"4294967296\n",
+            b"\xff",
+        ] {
+            assert!(validate_effective_uid(invalid).is_err());
+        }
+    }
 
     #[test]
     fn validates_only_allowlisted_context_windows() {

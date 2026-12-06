@@ -812,14 +812,15 @@
 
   async function addApprovedFolder() {
     clearFeedback();
-    const chosen = await open({ directory: true, multiple: false, title: "Choose a folder LUCID can read" });
-    if (typeof chosen !== "string" || !chosen.trim()) return;
-    const current = snapshot.state.builtins.allowed_folders;
-    if (current.includes(chosen)) return;
-    await saveBuiltins({
-      local_files: true,
-      allowed_folders: [...current, chosen],
-    });
+    busy = true;
+    try {
+      const next = await toolsHubApi.updateBuiltins(snapshot.state.builtins, true);
+      onUpdate(next);
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
   }
 
   async function removeApprovedFolder(folder: string) {
@@ -887,15 +888,10 @@
 
   async function importSkillMd() {
     clearFeedback();
-    const chosen = await open({
-      multiple: false,
-      title: "Import a SKILL.md file",
-      filters: [{ name: "Markdown", extensions: ["md", "markdown", "txt"] }],
-    });
-    if (typeof chosen !== "string" || !chosen.trim()) return;
     busy = true;
     try {
-      const next = await toolsHubApi.importSkillFile(chosen);
+      const next = await toolsHubApi.importSkillFile();
+      if (!next) return;
       onUpdate(next);
       statusNotice = "Imported skill from Markdown file.";
     } catch (err) {

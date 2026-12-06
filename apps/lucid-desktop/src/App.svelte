@@ -26,6 +26,7 @@
     statusPillText,
   } from "./lib/format";
   import ChatPanel from "./lib/ChatPanel.svelte";
+  let imageWorkspace = $state(false);
   import { chatHistoryApi, type ChatHistoryConfig } from "./lib/chatClient";
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
@@ -1653,7 +1654,7 @@
 
   <!-- Pure full-window Chat workspace (primary experience) -->
   <main class="consumer-stage">
-    {#if chatModels.length > 0}
+    {#if chatModels.length > 0 || imageWorkspace}
       <ChatPanel
         models={chatModels}
         {visionModels}
@@ -1724,6 +1725,7 @@
     {:else}
       <div class="welcome-stage">
         <div class="welcome-topbar">
+          <button type="button" class="ghost" onclick={() => (imageWorkspace = true)}>✦ Create image</button>
           {@render appMenuDropdown()}
         </div>
         <div class="consumer-empty">

@@ -78,6 +78,7 @@ async-stream.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 assert_matches = "1.5"
+wat = "1.250.0"
 
 [package.metadata.deb]
 maintainer = "PhaseBased <hello@phasebased.com>"

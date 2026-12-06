@@ -1,0 +1,25 @@
+[package]
+name = "lumend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+phase-artifact-server = { path = "../phase-artifact-server" }
+phase-identity = { path = "../phase-identity" }
+phase-manifest = { path = "../phase-manifest" }
+phase-net = { path = "../phase-net" }
+phase-protocol = { path = "../phase-protocol" }
+phase-receipt = { path = "../phase-receipt" }
+png = "0.18"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time", "signal", "net", "sync"] }

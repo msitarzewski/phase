@@ -469,10 +469,88 @@ const SHARD_RPC_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The same checks re-run every [`SHARD_RPC_REAUTHORIZE_INTERVAL`] for as
 /// long as a session lives; the first failure drops the bridge connection
 /// (and with it the remote coordinator's RPC session) fail-closed.
+/// Cross-workload exclusion for inbound tensor services. Legacy text
+/// connections can coexist with one another; an image job requires all of
+/// them to be closed and denies new text connections until its lease ends.
+#[derive(Clone, Default, Debug)]
+pub struct RpcWorkloadGate(Arc<std::sync::Mutex<(usize, bool)>>);
+pub(crate) struct RpcWorkloadPermit {
+    gate: RpcWorkloadGate,
+    image: bool,
+}
+impl RpcWorkloadGate {
+    pub(crate) fn try_image(&self) -> Option<RpcWorkloadPermit> {
+        let mut state = self.0.lock().ok()?;
+        if state.0 != 0 || state.1 {
+            return None;
+        }
+        state.1 = true;
+        Some(RpcWorkloadPermit {
+            gate: self.clone(),
+            image: true,
+        })
+    }
+    fn try_text(&self) -> Option<RpcWorkloadPermit> {
+        let mut state = self.0.lock().ok()?;
+        if state.1 {
+            return None;
+        }
+        state.0 = state.0.checked_add(1)?;
+        Some(RpcWorkloadPermit {
+            gate: self.clone(),
+            image: false,
+        })
+    }
+}
+#[cfg(test)]
+mod rpc_workload_tests {
+    use super::*;
+    #[test]
+    fn text_connections_and_image_lease_never_overlap() {
+        let gate = RpcWorkloadGate::default();
+        let a = gate.try_text().unwrap();
+        let b = gate.try_text().unwrap();
+        assert!(gate.try_image().is_none());
+        drop(a);
+        assert!(gate.try_image().is_none());
+        drop(b);
+        let image = gate.try_image().unwrap();
+        assert!(gate.try_text().is_none());
+        assert!(gate.try_image().is_none());
+        drop(image);
+        assert!(gate.try_text().is_some());
+    }
+}
+
+impl Drop for RpcWorkloadPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.gate.0.lock() {
+            if self.image {
+                state.1 = false;
+            } else {
+                state.0 = state.0.saturating_sub(1);
+            }
+        }
+    }
+}
+
 pub fn make_opt_in_inbound_shard_rpc_handler(
     policy: Arc<PolicyEngine>,
     node_config: Arc<NodeConfigStore>,
     bridge_port: u16,
+) -> Result<ShardRpcHandler> {
+    make_opt_in_inbound_shard_rpc_handler_with_gate(
+        policy,
+        node_config,
+        bridge_port,
+        RpcWorkloadGate::default(),
+    )
+}
+pub fn make_opt_in_inbound_shard_rpc_handler_with_gate(
+    policy: Arc<PolicyEngine>,
+    node_config: Arc<NodeConfigStore>,
+    bridge_port: u16,
+    workload_gate: RpcWorkloadGate,
 ) -> Result<ShardRpcHandler> {
     if bridge_port == 0 {
         bail!("shard rpc bridge port must be non-zero");
@@ -481,11 +559,15 @@ pub fn make_opt_in_inbound_shard_rpc_handler(
     let handler = ShardRpcHandler::new(move |caller: PeerId, _open| {
         let policy = policy.clone();
         let node_config = node_config.clone();
+        let workload_gate = workload_gate.clone();
         async move {
             if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
                 tracing::info!(peer = %caller, reason, "refusing shard rpc tunnel");
                 return ShardRpcAdmission::reject(reason);
             }
+            let Some(workload_permit) = workload_gate.try_text() else {
+                return ShardRpcAdmission::reject("GPU reserved for another workload");
+            };
             let connect = tokio::time::timeout(
                 SHARD_RPC_BRIDGE_CONNECT_TIMEOUT,
                 tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, bridge_port)),
@@ -510,7 +592,10 @@ pub fn make_opt_in_inbound_shard_rpc_handler(
                 return ShardRpcAdmission::reject(reason);
             }
             tracing::info!(peer = %caller, bridge_port, "admitted shard rpc tunnel");
-            let revoked = shard_rpc_authorization_revoked(policy, node_config, caller);
+            let revoked = async move {
+                let _permit = workload_permit;
+                shard_rpc_authorization_revoked(policy, node_config, caller).await;
+            };
             ShardRpcAdmission::Accept(ShardRpcLocalEndpoint::new(bridge).with_revocation(revoked))
         }
     });
@@ -554,6 +639,21 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler(
     bridge_port: u16,
     slice_cache_dir: PathBuf,
 ) -> Result<ShardRpcHandler> {
+    make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
+        policy,
+        node_config,
+        bridge_port,
+        slice_cache_dir,
+        RpcWorkloadGate::default(),
+    )
+}
+pub fn make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
+    policy: Arc<PolicyEngine>,
+    node_config: Arc<NodeConfigStore>,
+    bridge_port: u16,
+    slice_cache_dir: PathBuf,
+    workload_gate: RpcWorkloadGate,
+) -> Result<ShardRpcHandler> {
     if bridge_port == 0 {
         bail!("shard rpc dedup bridge port must be non-zero");
     }
@@ -562,11 +662,15 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler(
         let policy = policy.clone();
         let node_config = node_config.clone();
         let slice_cache_dir = slice_cache_dir.clone();
+        let workload_gate = workload_gate.clone();
         async move {
             if let Some(reason) = shard_rpc_refusal(&policy, &node_config, &caller) {
                 tracing::info!(peer = %caller, reason, "refusing shard rpc dedup tunnel");
                 return ShardRpcAdmission::reject(reason);
             }
+            let Some(workload_permit) = workload_gate.try_text() else {
+                return ShardRpcAdmission::reject("GPU reserved for another workload");
+            };
             let connect = tokio::time::timeout(
                 SHARD_RPC_BRIDGE_CONNECT_TIMEOUT,
                 tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, bridge_port)),
@@ -606,7 +710,10 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler(
             });
             let endpoint_io = tokio::io::join(bridge_read, tunnel_writer);
             tracing::info!(peer = %caller, bridge_port, "admitted wire-dedup shard rpc v2 tunnel");
-            let revoked = shard_rpc_authorization_revoked(policy, node_config, caller);
+            let revoked = async move {
+                let _permit = workload_permit;
+                shard_rpc_authorization_revoked(policy, node_config, caller).await;
+            };
             ShardRpcAdmission::Accept(
                 ShardRpcLocalEndpoint::new(endpoint_io).with_revocation(revoked),
             )
@@ -1620,7 +1727,7 @@ const SHARD_RPC_NOT_ENROLLED: &str = "caller peer is not an enrolled trusted-cir
 /// `None` when `caller` may hold a shard-rpc session right now, otherwise the
 /// refusal reason sent back to the caller. Enrollment is checked first, so a
 /// stranger learns nothing about the node's other settings.
-fn shard_rpc_refusal(
+pub(crate) fn shard_rpc_refusal(
     policy: &PolicyEngine,
     node_config: &NodeConfigStore,
     caller: &PeerId,
@@ -1655,7 +1762,7 @@ async fn shard_rpc_authorization_revoked(
 
 /// Explicit allowlist entry or unexpired enrollment grant — never the
 /// `allow_unauthenticated_jobs` development escape hatch.
-fn is_enrolled_shard_rpc_peer(policy: &PolicyEngine, caller: &PeerId) -> bool {
+pub(crate) fn is_enrolled_shard_rpc_peer(policy: &PolicyEngine, caller: &PeerId) -> bool {
     let Some(pubkey_hex) = ed25519_pubkey_hex_for_peer(caller) else {
         return false;
     };
@@ -1980,6 +2087,7 @@ pub fn default_managed_rpc_cache_dir() -> Result<PathBuf> {
 /// How [`ManagedShardRpcProvider`] runs its `ggml-rpc-server`.
 #[derive(Debug, Clone)]
 pub struct ManagedRpcServerConfig {
+    pub workload_gate: RpcWorkloadGate,
     pub binary: PinnedRpcServerBinary,
     /// Directory for the `-c` tensor cache, passed as `LLAMA_CACHE`. Created
     /// `0700` before every spawn. With `b12651` the coordinator's client sets
@@ -2002,6 +2110,7 @@ pub struct ManagedRpcServerConfig {
 impl ManagedRpcServerConfig {
     pub fn new(binary: PinnedRpcServerBinary, cache_dir: PathBuf) -> Self {
         Self {
+            workload_gate: RpcWorkloadGate::default(),
             binary,
             cache_dir,
             extra_env: Vec::new(),
@@ -2168,18 +2277,20 @@ impl RpcServerManager {
             };
             let port = server.port;
             let slice_cache_dir = slice_cache_dir_for_rpc_cache(&self.config.cache_dir);
-            let installed = make_opt_in_inbound_shard_rpc_handler(
+            let installed = make_opt_in_inbound_shard_rpc_handler_with_gate(
                 self.policy.clone(),
                 self.node_config.clone(),
                 port,
+                self.config.workload_gate.clone(),
             )
             .and_then(|handler| self.discovery.set_shard_rpc_handler(Some(handler)))
             .and_then(|()| {
-                make_opt_in_inbound_shard_rpc_dedup_handler(
+                make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
                     self.policy.clone(),
                     self.node_config.clone(),
                     port,
                     slice_cache_dir,
+                    self.config.workload_gate.clone(),
                 )
             })
             .and_then(|dedup| self.discovery.set_shard_rpc_dedup_handler(Some(dedup)));

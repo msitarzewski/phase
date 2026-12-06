@@ -1,0 +1,83 @@
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1556,13 +1556,52 @@
+     return true;
+ }
+ 
++// Phase lease budget is shared by all bounded sockets of the one leased
++// coordinator. Reserve before allocation and release only after free.
++static uint64_t lumen_rpc_budget() {
++    const char* raw = std::getenv("LUCID_LUMEN_RPC_MAX_BYTES");
++    if (!raw) return UINT64_MAX;
++    char* end = nullptr;
++    const auto max = std::strtoull(raw, &end, 10);
++    return end != raw && *end == '\0' && max >= (1ULL<<30) && max <= (1ULL<<40) ? max : 0;
++}
++static std::atomic<uint64_t> lumen_rpc_allocated{0};
++static bool lumen_rpc_reserve(uint64_t size) {
++    const auto cap = lumen_rpc_budget();
++    if (cap == UINT64_MAX) return true;
++    auto current = lumen_rpc_allocated.load();
++    do {
++        if (current > cap || size > cap - current) return false;
++    } while (!lumen_rpc_allocated.compare_exchange_weak(current, current + size));
++    return true;
++}
++static void lumen_rpc_release(uint64_t size) {
++    if (lumen_rpc_budget() != UINT64_MAX) lumen_rpc_allocated.fetch_sub(size);
++}
++
+ bool rpc_server::alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_alloc_buffer_rsp & response) {
+     uint32_t dev_id = request.device;
+     if (dev_id >= backends.size()) {
+         return false;
+     }
++    if ((lumen_rpc_budget() != UINT64_MAX && buffers.size() >= 8192) || !lumen_rpc_reserve(request.size)) {
++        response.remote_ptr = 0;
++        response.remote_size = 0;
++        return true;
++    }
+     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends[dev_id]);
+     ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, request.size);
++    if (buffer == nullptr) {
++        lumen_rpc_release(request.size);
++    } else if (buffer->size > request.size) {
++        if (!lumen_rpc_reserve(buffer->size - request.size)) {
++            ggml_backend_buffer_free(buffer);
++            lumen_rpc_release(request.size);
++            buffer = nullptr;
++        }
++    } else {
++        lumen_rpc_release(request.size - buffer->size);
++    }
+     response.remote_ptr = 0;
+     response.remote_size = 0;
+     if (buffer != nullptr) {
+@@ -1630,7 +1669,9 @@
+             sg.second.graph = nullptr;
+         }
+     }
++    const auto released = buffer->size;
+     ggml_backend_buffer_free(buffer);
++    lumen_rpc_release(released);
+     buffers.erase(buffer);
+     return true;
+ }
+@@ -2333,6 +2374,7 @@
+ // The comm link between servers uses the same caps negotiation as the client HELLO,
+ // so it gets the same transport upgrades (e.g. RDMA).
+ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
++    if (lumen_rpc_budget() != UINT64_MAX) return false; // Layer placement only.
+     response.ok = 0;
+     if (request.device >= backends.size() || request.world < 2 || request.rank >= request.world) {
+         return true;
+@@ -2653,7 +2695,9 @@
+         comm_free_device(dev_id);
+     }
+     for (auto buffer : buffers) {
++        const auto released = buffer->size;
+         ggml_backend_buffer_free(buffer);
++        lumen_rpc_release(released);
+     }
+ }
+ 
