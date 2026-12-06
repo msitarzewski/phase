@@ -43,20 +43,36 @@ OVERVIEW_MENU = [
 NAV = [
     ("research.html", "Research"),
 ]
-FOOTER = [
-    ("index.html", "Overview"),
-    ("releases.html", "Get LUCID & Releases"),
-    ("lumen.html", "LUMEN"),
-    ("plasm.html", "PLASM"),
-    ("research.html", "Research"),
-    ("why.html", "Why Phase"),
-    ("help/index.html", "Docs"),
-    ("help/http-api.html", "HTTP API"),
-    ("help/protocols.html", "Protocols"),
-    ("security.html", "Security"),
-    ("llms.txt", "llms.txt"),
-    ("llms-full.txt", "llms-full.txt"),
-    (REPO, "Source"),
+FOOTER_COLUMNS = [
+    (
+        "Products",
+        [
+            ("index.html", "Overview"),
+            ("releases.html", "Get LUCID"),
+            ("lumen.html", "LUMEN"),
+            ("plasm.html", "PLASM"),
+        ],
+    ),
+    (
+        "Explore",
+        [
+            ("why.html", "Why Phase"),
+            ("research.html", "Research"),
+            ("research.html#phase-boot", "Phase Boot"),
+            ("security.html", "Security & Trust"),
+        ],
+    ),
+    (
+        "Developers",
+        [
+            ("help/index.html", "Documentation"),
+            ("help/http-api.html", "HTTP API"),
+            ("help/protocols.html", "Network Protocols"),
+            ("llms.txt", "llms.txt"),
+            ("llms-full.txt", "llms-full.txt"),
+            (REPO, "Source on GitHub"),
+        ],
+    ),
 ]
 DOCUMENTATION_RANGES = (
     "192.0.2.",
@@ -137,11 +153,21 @@ def nav_html(current: str, root: str) -> str:
 
 
 def footer_html(root: str) -> str:
-    links = []
-    for target, label in FOOTER:
-        href = target if target.startswith("http") else root + target
-        links.append(f'    <a href="{href}">{html.escape(label)}</a>')
-    return "\n".join(links)
+    cols = []
+    for heading, entries in FOOTER_COLUMNS:
+        items = []
+        for target, label in entries:
+            href = target if target.startswith("http") else root + target
+            items.append(f'          <li><a href="{href}">{html.escape(label)}</a></li>')
+        cols.append(
+            '      <div class="footer-col">\n'
+            f'        <h3>{html.escape(heading)}</h3>\n'
+            '        <ul>\n'
+            + "\n".join(items)
+            + "\n        </ul>\n"
+            "      </div>"
+        )
+    return "\n".join(cols)
 
 
 def render(layout: str, output: str, *, title: str, description: str, body: str, og_type: str = "website", jsonld=None) -> str:

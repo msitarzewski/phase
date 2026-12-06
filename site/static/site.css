@@ -284,22 +284,110 @@ strong { color: var(--text); font-weight: 600; }
 
 .footer {
   border-top: 1px solid var(--border);
-  margin-top: 24px;
-  padding: 28px var(--pad-x) 40px;
-  text-align: center;
-  font-size: 15px;
+  margin-top: 48px;
+  padding: 48px var(--pad-x) 36px;
+  background: color-mix(in srgb, var(--surface) 42%, var(--void));
+  font-size: 14.5px;
 }
 .footer-inner {
-  max-width: var(--max);
+  max-width: var(--wide);
   margin: 0 auto;
+}
+.footer-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 1.5fr) repeat(3, minmax(120px, 1fr));
+  gap: 32px 36px;
+  align-items: start;
+}
+.footer-brand {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px 18px;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 310px;
+}
+.footer-mark {
+  font-size: 18px;
+  letter-spacing: -0.01em;
+}
+.footer-motto {
+  margin: 2px 0 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+.footer-blurb {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-dim);
+  line-height: 1.55;
+}
+.footer-col h3 {
+  margin: 0 0 12px;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--text-dim);
 }
-.footer a { color: var(--text-muted); }
-.footer .fine { flex-basis: 100%; font-size: 13px; color: var(--text-dim); margin: 8px 0 0; }
+.footer-col ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.footer-col li {
+  margin: 0;
+  line-height: 1.4;
+}
+.footer-col a {
+  color: var(--text-muted);
+  font-size: 14.5px;
+  transition: color 120ms ease;
+}
+.footer-col a:hover {
+  color: var(--text);
+  text-decoration: none;
+}
+.footer-bottom {
+  margin-top: 40px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 24px;
+}
+.footer .fine {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+@media (max-width: 860px) {
+  .footer-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 28px 24px;
+  }
+  .footer-brand {
+    grid-column: 1 / -1;
+    max-width: 440px;
+  }
+}
+@media (max-width: 520px) {
+  .footer { padding: 36px var(--pad-x) 28px; }
+  .footer-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px 20px;
+  }
+  .footer-bottom {
+    flex-direction: column;
+    align-items: flex-start;
+    margin-top: 28px;
+  }
+}
 
 /* ──────────── Landing & Overview Pages ──────────── */
 
