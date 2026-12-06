@@ -17,8 +17,7 @@ a native image-generation tool, and an Edit action on generated or attached
 images. See [Desktop integration design](client-api-and-preview-stream.md#first-party-desktop-integration-design)
 for the composer, model choice, consent, asynchronous job lifecycle,
 artifact rendering, editing, and integration acceptance gates.
-The independent LUMEN daemon and diffusion-native compatibility evaluation
-remain part of this product contract.
+The first-party experience is implemented through the managed `lucidd` workload engine (see [accepted integration decision](../../decisions.md#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution)). Standalone diffusion-native compatibility and product release qualification remain open.
 
 ## Required decisions
 

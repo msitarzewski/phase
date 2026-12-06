@@ -15,7 +15,7 @@ This is a product edge, not a protocol layer. Third-party API concepts remain in
 
 **Design direction (2026-12-05):** LUCID Desktop is the shared user-facing
 workspace. Image generation and reference-image editing are native Chat
-operations backed by the independent `lumend` node. The first Desktop
+operations backed by the LUMEN workload engine in `lucidd`; the independent `lumend` CLI remains a research surface. The first Desktop
 experience is chat-first; a more elaborate image editor can be considered
 after users demonstrate a need for masks, layers, or comparison workflows.
 This section records product direction and a build plan, not a completed
@@ -42,13 +42,7 @@ Activity Monitor receives only anonymous block counts, route, phase and
 progress.
 
 Local image generation and FLUX.3 single-PNG editing were previously
-qualified with real models. The new distributed Qwen path remains a
-development candidate until a complete cross-host test proves nonzero
-work on distinct physical machines under constrained budgets, loss
-handling, and shared resource exclusion. FLUX distributed editing, model
-fragment residency, signed cross-platform runtime packages, Tor mode and
-durable image history remain open gates. No commit or release is authorized
-until the required physical acceptance evidence is available.
+qualified with real models. The distributed Qwen path has passed physical two-host generation and revocation/recovery in the isolated lab and is merged for development at `7e3547a`. No public-release milestone is complete. FLUX distributed editing, model fragment residency, signed cross-platform runtime packages, Tor mode, durable image history and broader cross-workload resource contention qualification remain open gates.
 
 ### Recorded distributed lab evidence (2026-12-05)
 
@@ -68,8 +62,20 @@ Evidence: ignored
 and `result.json`. The PNG SHA-256 begins `bb05cb8cb82ad1d2`.
 This is **two real authenticated nodes using one physical M5 Max GPU**,
 not a two-physical-host hardware acceptance. The observed latency is
-not representative of a qualified multi-host deployment. The physical
-helper test and distributed FLUX remain merge gates.
+not representative of a qualified multi-host deployment. The physical helper test subsequently passed (below); distributed FLUX remains an open release/feature qualification, not a development merge blocker.
+
+### Recorded physical lab evidence (2026-12-05)
+
+Two distinct physical Macs (M5 Max coordinator and 16 GiB M1 iMac helper) completed Qwen Image Turbo over a direct authenticated Phase connection. SSH was used only for lab setup and loopback control, not compute transport.
+
+| Run | Result | Evidence |
+|---|---|---|
+| 512×512, diagnostic logging build | 25+7 blocks, 500.335 s | PNG CID starts `c72594281bf6f2ef` |
+| 1024×1024, unmodified build | 31+1 blocks, 255.445 s | PNG CID starts `0de2412c2a75a812` |
+| Disabled sharing / mid-job revocation / post-revocation refusal | Refused / terminal error without successful image or local fallback / refused | Explicit operator toggle; cleared activity |
+| Explicit re-enable, 256×256 | 31+1 blocks, 52.781 s | PNG CID starts `bd6ab45866f59545` |
+
+All successful runs verified image dimensions, SHA-256, placement and receipt before delivery. The M1 iMac returned to baseline memory availability and both isolated daemons exited cleanly; no standing service was installed. Nonzero helper allocation proves physical distributed execution, not correctness of arbitrary untrusted tensor computation. Raw lab logs and images remain private and excluded from version control.
 
 ### Architecture and reuse
 
@@ -107,9 +113,7 @@ has already generated and verified SD 1.5, Qwen-Image-2.1 Turbo and FLUX.3 Klein
 images. It also demonstrated component-level RPC over an authenticated Phase
 tunnel on one physical M5 Max. Its pinned diffusion GGML RPC v10.0.3 differs
 from the current LUCID RPC v11 runtime. Reuse the generic Phase tunnel while
-retaining separate compatible native runtimes. Remote whole-image job routing,
-two-host/heterogeneous qualification, transformer-layer splitting and a shared
-GPU resource budget still need implementation and qualification.
+retaining separate compatible native runtimes. Remote whole-image routing and broader cross-platform/heterogeneous qualification remain open. Exact Qwen transformer splitting and bounded shared GPU admission are implemented; physical Apple Silicon evidence is recorded above.
 
 ### Chat composer: direct and conversational generation
 

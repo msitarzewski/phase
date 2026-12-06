@@ -1,6 +1,6 @@
 # Architectural Decisions: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-06
 **Version**: 0.7 (LUCID v0.2 — Pool-Aware Quorum, Two-Tier Memory Budget Ceiling, and Idle Subprocess Reaping)
 
 ---
@@ -853,7 +853,7 @@ Migrate to **postcard** (maintained, deterministic, compact — good for signed 
 
 ### 2026-05-29: Per-workload node implementations (diffusion is a separate node, not a LUCID mode)
 
-**Status**: Accepted (architectural direction; informs present-day LUCID + substrate discipline, implementation post-v0.1)
+**Status**: Accepted historical workload-boundary direction; first-party process-separation requirement superseded by the [2026-12-06 integration decision](#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution).
 
 **Context**:
 Prompted by reviewing ComfyUI PR #7063 (single-host multi-GPU work-unit splitting for diffusion sampling) and asking what it implies for LUCID. The substrate (`phase-net`/`phase-identity`/`phase-manifest`/`phase-receipt`/`phase-protocol`/`phase-artifact-server`) is workload-agnostic by design; `JobSpec` is `#[non_exhaustive]` and the `Worker` trait was built so new workload types slot in (MISSION.md lists "phase-render" / image-gen / science as future). Question: should diffusion be a LUCID feature/mode, or its own node?
@@ -1220,9 +1220,31 @@ Physical 3-GPU qualification of an 81 GB model (`deepseek-v4-flash:0731`) expose
 
 ---
 
+### 2026-12-06: Multi-workload engine integration, opt-in provision, and staged public distribution
+
+**Status**: Accepted — development integration merged to local `main` at `7e3547a`; public distribution and remote PLASM execution are not qualified by this decision.
+
+**Context**: Phase is the workload-neutral substrate. LUCID (text inference), LUMEN (diffusion), and PLASM (WASM compute) are complementary workload families, not competing products. A single user-facing workspace and managed engine avoid duplicate identities, competing runtime ownership, and uncoordinated resource use. The 2026-05-29 separate-node decision is superseded specifically for the first-party Desktop integration: workload separation remains, but process separation is not required. A standalone diffusion-native LUMEN product/API remains a separate release qualification, not a prerequisite to merging the Desktop feature.
+
+**Decision**:
+- Desktop and coding agents are clients; `lucidd` owns the workload engines, policy, placement, and lifecycle. LUMEN owns diffusion-specific behavior; PLASM owns bounded WASM execution and an independent CPU pool. Text and image work share GPU exclusivity. Keep transport, identities, artifacts, manifests, events, and receipts workload-neutral. See `crates/lucidd/src/image_engine.rs:450-479`, `crates/lucidd/src/router/queue.rs:314`, `crates/lucidd/src/shard_worker.rs:476`, and `crates/lucidd/src/wasm_engine.rs:3-23`.
+- Consuming capacity and providing capacity are independent choices. A consumer need not share its machine. Providing any workload is explicitly authorized by its operator, workload-scoped, default-deny, and revocable; neither an AI tool call nor network membership itself grants execution rights.
+- LUMEN's development path permits explicitly enrolled Trusted Circle helpers, pinned compatible runtimes, bounded leases and budgets, and verified final output. Sharing is off by default. Executable provisioning through HTTP/IPC is disabled pending a signed distribution mechanism (`crates/lucidd/src/image_engine.rs:230,526-537`, `crates/lucidd/src/image_engine/cluster.rs:115-161`).
+- PLASM's first-party execution engine is **local-only as a qualification boundary, not the destination**. It is default-disabled and requires operator-provisioned private configuration, an approved module CID and an authorized local signer. It has no remote dispatch, executable upload, module fetch, or runtime permission editing through the first-party API. CPU/resource limits, cancellation and receipt commitments apply before exposing output (`crates/lucidd/src/wasm_engine.rs:3-23`, `crates/plasm/src/config.rs:205,284-303`). Legacy standalone PLASM server behavior is not a qualified public service.
+- Future Trusted Circle PLASM participation is a distinct security milestone: demonstrate explicit operator consent, approved workloads, enforced resource bounds, replay resistance, reliable revocation, privacy-preserving status and independent verification on separate physical hosts. Public/anonymous executable job provision is not approved. Public distribution of software does not grant permission for public remote computation.
+- Require independent security and platform qualification before expanding exposure. Strict Ed25519 verification and rejection of weak keys are shared invariants (`crates/phase-manifest/src/manifest.rs:176-193`, `crates/phase-receipt/src/receipt.rs:90-105`). Signed receipts and placement evidence bind a reported result, not a mathematical proof of honest partial computation by an untrusted peer. Telemetry must remain metadata-only; Tor integration is not qualified for these new workloads.
+
+**Alternatives considered**: Desktop-managed inference/runtime (rejected: bypasses unified engine lifecycle); immediate public WASM execution (rejected: insufficient qualification); permanently local-only PLASM (rejected: inconsistent with Phase's distributed-compute purpose); delaying all source integration until every public-release gate passes (rejected: blocks iteration without improving default-deny development boundary).
+
+**Evidence and consequences**: Two physical Macs demonstrated LUMEN Qwen Image Turbo (512×512, 25+7 blocks, 500.335 s with diagnostic logging; unmodified build 1024×1024, 31+1 blocks, 255.445 s). The unmodified build refused disabled sharing, cancelled on revocation without publishing an image, remained refused, and recovered after explicit re-enable (256×256, 31+1 blocks, 52.781 s); both lab daemons stopped cleanly. The same approved local WASM fixture on the two Macs yielded identical output and SHA-256 commitments, with independently verified Ed25519 receipts. This does not demonstrate remote PLASM dispatch. Combined integration QA: 989 workspace + 75 Desktop tests passed, zero failed, eight pre-existing ignored; formatting, Clippy, Svelte checks and frontend build passed. Independent review found no critical/high development-merge blockers; remaining public-release work includes signed runtime packages, private helper transport hardening, resource/file lifecycle and crash recovery, real sidecar packaging, cross-platform/native-dialog and Tor qualification, and broader release security/claims review. Distributed FLUX editing and model fragment residency remain unqualified. No release version or public-enablement approval is implied.
+
+**References**: `7e3547a`; [December task summary](tasks/2026-12/README.md#2026-12-06-lumen-and-plasm-development-integration-and-physical-qualification); [LUMEN evidence and design](releases/lumen/client-api-and-preview-stream.md#recorded-physical-lab-evidence-2026-12-05); [release qualification](releases/lumen/release-qualification.md).
+
+---
+
 ## Superseded Decisions
 
-*(None yet)*
+- The 2026-05-29 separate-process requirement is superseded for first-party LUMEN integration by the 2026-12-06 ADR above. Its workload-domain separation and standalone compatibility goals remain valid.
 
 ---
 

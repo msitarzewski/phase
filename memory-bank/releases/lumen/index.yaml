@@ -7,10 +7,12 @@ license: decision-required
 tagline: "Diffusion on the public's hardware, built as a native Phase node."
 
 description: |
-  Independent diffusion and image-synthesis flagship. LUMEN has its own daemon,
-  compatibility API, worker, scheduler, policy, artifact model, and release.
-  It reuses Phase identity, manifests, receipts, protocol streams, networking,
-  and artifact serving without adding diffusion behavior to lucidd.
+  Diffusion and image-synthesis flagship with a distinct workload/runtime/policy
+  boundary. First-party LUCID Desktop uses the LUMEN engine hosted by lucidd
+  (development integration merged at 7e3547a). Standalone native-client product
+  qualification and public release remain planned; no release milestones are
+  marked complete. LUMEN reuses workload-neutral Phase identity, manifests,
+  receipts, protocol streams, networking and artifacts. Sharing is opt-in.
 
 release_decisions_required:
   - "Version and milestone IDs"

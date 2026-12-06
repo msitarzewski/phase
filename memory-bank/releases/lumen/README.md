@@ -1,15 +1,13 @@
 # LUMEN — Independent Diffusion Node Release
 
-**Status:** PLANNED / PRE-VERSION
+**Status:** DEVELOPMENT INTEGRATION MERGED / PUBLIC RELEASE UNQUALIFIED / PRE-VERSION
 **Version:** Unassigned — owner decision required
 **Tracker role:** This README is the authoritative progress tracker for the LUMEN build.
-**Last tracker update:** 2026-08-08
+**Last tracker update:** 2026-12-06
 
-LUMEN is Phase’s diffusion and image-synthesis flagship. It is a separate node implementation, daemon, API surface, worker, policy domain, and release—not a mode inside `lucidd`. It reuses the workload-neutral Phase substrate and validates the content-addressed artifact half of that architecture.
+LUMEN is Phase’s diffusion and image-synthesis flagship. First-party LUCID Desktop now uses the LUMEN workload engine owned by `lucidd` (merged at `7e3547a`); Desktop is only a client. The standalone `lumend` research/CLI surface and diffusion-native compatibility evaluation remain separate product-release work. Workload-specific scheduling, policy and runtime remain separated from the generic Phase substrate.
 
-That boundary is already accepted at `memory-bank/decisions.md:854-884`: LUCID streams autoregressive tokens and speaks Ollama; LUMEN produces large image/video artifacts, uses diffusion-native client contracts, and stresses content distribution. The generic extension points already exist in `crates/phase-protocol/src/job_spec.rs:35-54` and `crates/phase-protocol/src/worker.rs:315-378`.
-
-No LUMEN implementation work belongs in `crates/lucidd/`. Shared improvements belong only in `phase-*` crates when they remain genuinely workload-neutral.
+The [2026-12-06 decision](../../decisions.md#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution) supersedes the original process-isolation requirement for first-party integration, not the workload-neutrality or release-assurance requirements. The [physical qualification evidence](client-api-and-preview-stream.md#recorded-physical-lab-evidence-2026-12-05) demonstrates real cross-host Qwen generation and revocation/recovery. This is development integration only: no public-release milestone is marked complete, version remains unassigned, and LUMEN sharing remains opt-in.
 
 ---
 
@@ -30,7 +28,7 @@ No LUMEN implementation work belongs in `crates/lucidd/`. Shared improvements be
 
 | Order | Milestone | Status | Depends on | Completion evidence |
 |---:|---|---|---|---|
-| 1 | [Product Contract and Compatibility Wedge](./product-contract-and-compatibility-wedge.md) | ⬜ Not started | Accepted separate-node ADR | — |
+| 1 | [Product Contract and Compatibility Wedge](./product-contract-and-compatibility-wedge.md) | ⬜ Not started | Accepted multi-workload integration ADR | — |
 | 2 | [Protocol Contract](./protocol-contract.md) | ⬜ Not started | Product contract | — |
 | 3 | [Artifact Plane](./artifact-plane.md) | ⬜ Not started | Product and protocol contracts; LUCID Content Plane decisions where generic | — |
 | 4 | [Local Diffusion Worker](./local-diffusion-worker.md) | ⬜ Not started | Protocol contract and artifact plane | — |
@@ -88,7 +86,7 @@ Remote routing follows only after the local path is correct. Distributed denoise
 
 ### Explicit non-goals
 
-- Adding diffusion endpoints or workers to `lucidd`.
+- Moving diffusion execution into Desktop or coupling diffusion policy to text inference.
 - Reusing Ollama as the diffusion API simply because LUCID already has it.
 - Building a generic “media daemon” that combines unrelated workloads.
 - Central model hosting, payments, KYC, tokens, blockchain, or a marketplace.
@@ -142,7 +140,7 @@ Native diffusion client/API
 - Preview/output encoders and artifact metadata.
 - LUMEN operator/consumer documentation.
 
-## Decisions that must precede implementation
+## Decisions required before public release
 
 - Product version and milestone IDs.
 - Public product-name/trademark clearance; the accepted ADR notes Unreal Engine’s “Lumen” name at `memory-bank/decisions.md:881-884`.
@@ -161,7 +159,7 @@ Native diffusion client/API
 ## Definition of Done
 
 - Every required milestone is ✅ and has reproducible evidence.
-- LUMEN exists as an independent daemon/product boundary; `lucidd` contains no diffusion code.
+- LUMEN retains a distinct workload and policy boundary within the managed engine; any standalone native-client deployment is independently qualified. Desktop never owns inference/runtime execution.
 - A real native client completes a local image-generation job unmodified or with the precisely documented endpoint configuration.
 - Every model, adapter, input, and final output used in the canonical flow has verified content identity and provenance metadata.
 - Progress and preview streaming are bounded; client cancellation releases backend resources.

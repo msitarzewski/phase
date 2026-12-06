@@ -1,12 +1,17 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-06
 **Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 (`v0.2.0-rc19`, `snow 0.10.3` clean — 81 GB 3-GPU Cross-OS/Cross-Vendor DeepSeek Sharding Live!)
 **Phase**: LUCID v0.2 physical fleet qualification achieved its flagship heterogeneous GPU pooling milestone on `main` (`v0.2.0-rc18`, `7b0f59a` + `52ab8a3`): an 81 GB model (`deepseek-v4-flash:0731`) running live across 3 GPUs spanning macOS Apple Silicon Metal and Linux NVIDIA RTX 5060 Ti CUDA over zero-SSH Noise-encrypted `/phase/shard-rpc/1.0.0`, streaming directly into Open WebUI with automatic 10-min idle unloading and macOS AC-power sleep protection. Full scorecard & benchmark trend live in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---
 
 ## Major Deliverables
+
+### LUMEN + PLASM development integration (2026-12-06)
+
+`main` at `7e3547a` now includes first-party LUMEN image generation and separate local-only PLASM numerical compute. Physical two-Mac LUMEN generation (1024×1024, 31+1 blocks, 255.445 s), opt-in/refusal/revocation/re-enable recovery, and local WASM receipt parity passed. Integration QA passed 1,064 Rust tests (eight pre-existing ignored), with clean formatting, Clippy, Svelte checks and build. Development integration is approved; public release, signed runtime distribution, cross-platform and privacy-mode qualification, and Trusted Circle PLASM participation remain open. Providing capacity is always opt-in; consuming capacity does not imply volunteering the device. See [decision](decisions.md#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution) and [task evidence](tasks/2026-12/README.md#2026-12-06-lumen-and-plasm-development-integration-and-physical-qualification).
+
 
 ### First Live 81 GB 3-GPU Cross-OS/Cross-Vendor `deepseek-v4-flash` Sharding, Pool-Aware Desktop UI, Idle Unload, & Transport Tuning (`8427628` → `7b0f59a`, 2026-12-01)
 

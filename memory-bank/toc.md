@@ -1,17 +1,17 @@
 # Table of Contents: Phase Memory Bank
 
-**Last Updated**: 2026-12-01
+**Last Updated**: 2026-12-06
 **Version**: 0.9
 
 ---
 
 ## Overview
 
-This Memory Bank contains all project knowledge, decisions, patterns, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, the active-but-unreleased LUCID v0.2 public-network implementation, and the independent planned LUMEN diffusion-node release.
+This Memory Bank contains all project knowledge, decisions, patterns, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, the active-but-unreleased LUCID v0.2 public-network implementation, and the merged LUMEN and local-only PLASM development integration, with public-release qualification still open.
 
 **Navigation**: This TOC is your starting point. Jump to specific files based on what you need.
 
-**Most current shipped and active state lives in** [activeContext.md](./activeContext.md) and [progress.md](./progress.md). Per-month task records are under `tasks/2025-11/`, `tasks/2026-05/`, `tasks/2026-06/`, `tasks/2026-08/`, `tasks/2026-11/`, and `tasks/2026-12/`. Historical release plans are in `releases/phase-core/` and `releases/lucid/`; the active LUCID v0.2 tracker is [`releases/lucid-v0.2/`](./releases/lucid-v0.2/), and the planned independent LUMEN tracker is [`releases/lumen/`](./releases/lumen/). Tracker status is authoritative; implementation existence does not mean a release shipped.
+**Most current shipped and active state lives in** [activeContext.md](./activeContext.md) and [progress.md](./progress.md). Per-month task records are under `tasks/2025-11/`, `tasks/2026-05/`, `tasks/2026-06/`, `tasks/2026-08/`, `tasks/2026-11/`, and `tasks/2026-12/`. Historical release plans are in `releases/phase-core/` and `releases/lucid/`; the active LUCID v0.2 tracker is [`releases/lucid-v0.2/`](./releases/lucid-v0.2/), and the LUMEN release tracker is [`releases/lumen/`](./releases/lumen/). Tracker status is authoritative; implementation existence does not mean a release shipped.
 
 ---
 
@@ -22,10 +22,10 @@ This Memory Bank contains all project knowledge, decisions, patterns, and progre
 | [projectbrief.md](./projectbrief.md) | Vision, goals, MVP scope | Rarely (major pivots) | 2025-11-08 |
 | [systemPatterns.md](./systemPatterns.md) | Architecture patterns | Pattern discovery | 2026-08-09 |
 | [techContext.md](./techContext.md) | Tech stack decisions | New tech adoption | 2026-11-25 |
-| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-01 |
-| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-01 |
+| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-06 |
+| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-06 |
 | [projectRules.md](./projectRules.md) | Coding standards | New patterns | 2025-11-08 |
-| [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-12-01 |
+| [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-12-06 |
 | [quick-start.md](./quick-start.md) | Common patterns, session data | Weekly | 2026-11-22 |
 
 ---
@@ -274,7 +274,7 @@ What was accomplished
 | Phase Core | Released | [releases/phase-core/README.md](./releases/phase-core/README.md) | Workload-neutral crate extraction and generic Worker foundation |
 | LUCID v0.1 | Released | [releases/lucid/README.md](./releases/lucid/README.md) | First inference flagship and Ollama-compatible local/peer path |
 | LUCID v0.2 | Implementation active; unreleased | [releases/lucid-v0.2/README.md](./releases/lucid-v0.2/README.md) | Verified content pull, live relay, NAT reachability, operated network, trust, research-gated sharding, and MLX |
-| LUMEN | Planned; version unassigned | [releases/lumen/README.md](./releases/lumen/README.md) | Independent diffusion node using Phase protocol and artifact substrate |
+| LUMEN | Development integration merged; release version unassigned | [releases/lumen/README.md](./releases/lumen/README.md) | Independent diffusion node using Phase protocol and artifact substrate |
 
 ### LUCID v0.2 milestone specifications
 

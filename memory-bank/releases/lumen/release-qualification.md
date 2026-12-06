@@ -9,6 +9,10 @@
 
 Prove that the first LUMEN release is an independent, secure, interoperable, operable, recoverable, license/trademark-reviewed Phase node whose product claims exactly match its demonstrated local and remote single-worker behavior.
 
+## Development checkpoint — not release approval (2026-12-06)
+
+The development integration at `7e3547a` passed the [physical LUMEN tests](client-api-and-preview-stream.md#recorded-physical-lab-evidence-2026-12-05) and independent QA. The [accepted integration ADR](../../decisions.md#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution) permits first-party engine ownership while preserving separate workload policy. Public software distribution does not authorize public compute participation. Keep all qualification checkboxes open until their full acceptance evidence is available; explicitly require signed runtime distribution, private helper endpoint hardening, resource/crash lifecycle checks, authentic packaged sidecar testing, supported-platform native consent flows, and privacy-mode qualification before promoting the corresponding capabilities.
+
 ## Entry criteria
 
 - Product, protocol, artifact, worker, API, routing/policy, and intended-flow milestones are in review or complete.
@@ -21,8 +25,8 @@ Prove that the first LUMEN release is an independent, secure, interoperable, ope
 
 ### Independence and architecture
 
-- [ ] LUMEN builds/runs as its own daemon/application boundary.
-- [ ] `lucidd` has no diffusion endpoints, workers, model types, or application dependencies.
+- [ ] LUMEN retains its distinct workload/runtime/policy boundary within the managed engine; standalone native-client deployments, if shipped, are independently qualified.
+- [ ] Desktop never executes inference or provisions arbitrary executables; the managed engine alone owns execution.
 - [ ] LUMEN depends on `phase-*` substrate crates; any shared extraction is demonstrably workload-neutral.
 - [ ] Existing Plasm and LUCID tests/behavior remain passing.
 - [ ] New protocol variant does not change the `Worker` trait.
@@ -98,7 +102,7 @@ Prove that the first LUMEN release is an independent, secure, interoperable, ope
 - Final artifact reported before atomic commit/CID verification.
 - Remote success without receipt/PeerId/manifest/artifact binding.
 - Cancellation or failure leaks GPU work, process, queue, temp artifact, or pin.
-- Product depends on `lucidd` or embeds diffusion into LUCID.
+- Desktop bypasses the managed engine, or diffusion-specific assumptions contaminate the workload-neutral Phase substrate.
 - License/trademark uncertainty remains unresolved.
 - Public claims imply distributed partial computation is verified when research does not support it.
 - Clean-machine client/operator flow cannot be reproduced.
