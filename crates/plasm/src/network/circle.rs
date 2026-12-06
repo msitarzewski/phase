@@ -511,15 +511,17 @@ impl CircleWasmServer {
     }
 
     /// Install this server as `discovery`'s live-relay handler. Fails closed
-    /// in Tor mode, when this server is in privacy mode, and on platforms
-    /// where serving is withheld ([`sharing_platform_supported`]). A host that also
+    /// in Tor mode, when this server or this host is in privacy mode
+    /// ([`privacy_mode_detected`], checked here for every caller), and on
+    /// platforms where serving is withheld ([`sharing_platform_supported`]).
+    /// A host that also
     /// serves other workloads should route by kind with
     /// [`Self::relay_stream_handler`] instead.
     pub async fn install(self: &Arc<Self>, discovery: &Discovery) -> anyhow::Result<()> {
         sharing_platform_supported().map_err(anyhow::Error::msg)?;
         let reachability = discovery.reachability_snapshot().await?;
         anyhow::ensure!(
-            !self.privacy_mode && !reachability.tor_socks5_active,
+            !self.privacy_mode && !privacy_mode_detected() && !reachability.tor_socks5_active,
             "{PRIVACY_MODE_REASON}"
         );
         discovery.set_job_relay_stream_handler(Some(self.relay_stream_handler()))
@@ -1394,22 +1396,18 @@ fn cmdline_is_private(cmdline: &str) -> bool {
     })
 }
 
-/// Whether os-release identifies TailsOS or a system derived from it, with
-/// either quoting style os-release allows.
-fn os_release_is_tails(os_release: &str) -> bool {
-    os_release.lines().any(|line| {
-        let Some((key, value)) = line.trim().split_once('=') else {
-            return false;
-        };
-        let value = value.trim().trim_matches(QUOTES);
-        match key.trim() {
-            "ID" => value.eq_ignore_ascii_case("tails"),
-            "ID_LIKE" => value
-                .split_whitespace()
-                .any(|id| id.eq_ignore_ascii_case("tails")),
-            _ => false,
-        }
-    })
+/// Whether os-release marks the system private or leaves it unidentified:
+/// TailsOS or a system derived from it (`ID` or `ID_LIKE`, either quoting
+/// style os-release allows), or content with no non-empty `ID` or `ID_LIKE`
+/// at all, such as an empty file, which cannot rule Tails out.
+fn os_release_is_private(os_release: &str) -> bool {
+    let ids: Vec<&str> = os_release
+        .lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .filter(|(key, _)| matches!(key.trim(), "ID" | "ID_LIKE"))
+        .flat_map(|(_, value)| value.trim().trim_matches(QUOTES).split_whitespace())
+        .collect();
+    ids.is_empty() || ids.iter().any(|id| id.eq_ignore_ascii_case("tails"))
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -1422,15 +1420,15 @@ fn privacy_mode_from(cmdline: &Path, os_release: &[&Path]) -> bool {
     };
     // The first os-release present decides; none at all means the system
     // cannot be identified.
-    let tails = os_release
+    let private_system = os_release
         .iter()
         .map(|path| read_indicator(path))
         .find(|indicator| !matches!(indicator, Indicator::Missing))
         .is_none_or(|indicator| match indicator {
-            Indicator::Text(text) => os_release_is_tails(&text),
+            Indicator::Text(text) => os_release_is_private(&text),
             Indicator::Missing | Indicator::Unreadable => true,
         });
-    private_boot || tails
+    private_boot || private_system
 }
 
 /// Refusal while Trusted Circle serving is withheld on a platform whose
@@ -1965,8 +1963,25 @@ mod tests {
         ] {
             assert!(check("quiet\n", release), "{release:?}");
         }
-        for release in ["ID=debian\nID_LIKE=ubuntu\n", "NAME=tails\nVERSION_ID=6\n"] {
+        for release in [
+            "ID=debian\nID_LIKE=ubuntu\n",
+            "ID=\"fedora\"\n",
+            "ID_LIKE=debian\n",
+        ] {
             assert!(!check("quiet\n", release), "{release:?}");
+        }
+        // Readable but unidentified os-release cannot rule Tails out.
+        for release in [
+            "",
+            "\n  \n",
+            "# comment only\n",
+            "NAME=tails\nVERSION_ID=6\n",
+            "ID=\n",
+            "ID=\"\"\nID_LIKE=''\n",
+            "IDENTIFIER=debian\nVERSION_ID=12\n",
+            "not an os-release file",
+        ] {
+            assert!(check("quiet\n", release), "{release:?}");
         }
     }
 
