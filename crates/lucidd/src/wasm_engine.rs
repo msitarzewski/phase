@@ -22,10 +22,20 @@
 //!   [`SignedReceipt<JobResult>`] before any output is exposed.
 //! - Privacy hygiene: guest `stdin`, `stdout`, `stderr`, and guest trap details
 //!   are never logged or surfaced through `/api/lucid/telemetry`.
+//!
+//! Trusted Circle sharing (off by default): when the operator's PLASM config
+//! sets `share_wasm` with explicit `circle_submitters`, [`WasmEngine`] offers a
+//! live-relay handler that serves approved modules to peers that hold BOTH
+//! that workload-scoped WASM grant AND this node's explicit Trusted Circle
+//! enrollment (`authorized_submitters` or a live enrollment grant, never the
+//! unauthenticated bypass). Remote jobs share the same independent CPU pool.
+//! Withdrawing the config grant, the enrollment, or pausing the node
+//! (`manual_pause`) cancels in-flight remote guests. Never in Tor mode or
+//! Phase Boot Private / TailsOS; telemetry stays counts-only.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,18 +46,36 @@ use futures_util::StreamExt;
 use phase_artifact_server::{ArtifactStore, BlobId};
 use phase_identity::NodeIdentity;
 use phase_manifest::ManifestBuilder;
-use phase_net::PeerId;
+use phase_net::{
+    JobRelayStreamFrame, JobRelayStreamFrameKind, JobRelayStreamHandler, PeerId,
+    JOB_RELAY_STREAM_SCHEMA_VERSION,
+};
 use phase_protocol::{
-    Completion, JobEvent, JobHandle, JobResult, JobSpec, SignedReceipt, WasmJobSpec, Worker,
-    WorkerError,
+    Completion, JobEvent, JobHandle, JobResult, JobSpec, SignedManifest, SignedReceipt,
+    WasmJobSpec, Worker, WorkerError,
 };
 use plasm::config::Config as PlasmConfig;
+use plasm::network::circle::{
+    privacy_mode_detected, sharing_platform_supported, CircleAdmissionGate, CircleGateStage,
+    CircleWasmActivity, CircleWasmGrants, CircleWasmServer,
+};
 use plasm::network::execution::{WasmLimit, WasmOutcome, WasmReceiptVerifier};
 use plasm::wasm::runtime::{MAX_INPUT_BYTES, MAX_OUTPUT_BYTES};
 use plasm::worker::{WasmtimeWorker, WorkerSecurityConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{PolicyDecision, PolicyEngine};
+
+/// How often a running engine re-reads its PLASM config for Trusted Circle
+/// grant changes.
+const CIRCLE_CONFIG_POLL: Duration = Duration::from_millis(250);
+
+/// Static refusal for live-relay jobs no installed workload handles. Matches
+/// the inference path's refusal for unsupported kinds.
+/// phase-net's refusal when no live relay handler is installed. A node that
+/// shares WASM answers peers it would not serve exactly as a node without
+/// any handler does, so routing reveals nothing about sharing.
+const NO_RELAY_HANDLER_REASON: &str = "no live relay handler installed";
 
 /// Hard HTTP request body cap for `POST /api/lucid/wasm/execute`: fits a full
 /// `MAX_INPUT_BYTES` payload encoded as base64 plus bounded JSON fields.
@@ -93,6 +121,16 @@ pub struct WasmStatusResponse {
     pub max_duration_ms: u64,
     pub max_input_bytes: usize,
     pub max_output_bytes: usize,
+    pub trusted_circle: WasmCircleStatus,
+}
+
+/// Trusted Circle sharing summary. Counts only: never keys or PeerIds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct WasmCircleStatus {
+    /// Remote serving is installed and the operator's grants currently share.
+    pub sharing: bool,
+    pub circle_submitters: usize,
+    pub active_jobs: usize,
 }
 
 impl WasmStatusResponse {
@@ -108,6 +146,7 @@ impl WasmStatusResponse {
             max_duration_ms: 0,
             max_input_bytes: 0,
             max_output_bytes: 0,
+            trusted_circle: WasmCircleStatus::default(),
         }
     }
 }
@@ -121,6 +160,8 @@ pub struct WasmActivitySnapshot {
     pub max_slots: usize,
     pub completed_jobs: u64,
     pub failed_jobs: u64,
+    /// Trusted Circle remote jobs on the same CPU pool (counts only).
+    pub circle: CircleWasmActivity,
 }
 
 impl WasmActivitySnapshot {
@@ -131,6 +172,7 @@ impl WasmActivitySnapshot {
             max_slots: 0,
             completed_jobs: 0,
             failed_jobs: 0,
+            circle: CircleWasmActivity::default(),
         }
     }
 }
@@ -256,6 +298,13 @@ pub struct WasmEngine {
     active_jobs: AtomicUsize,
     completed_jobs: AtomicU64,
     failed_jobs: AtomicU64,
+    /// Trusted Circle server on a clone of `worker` (same CPU pool).
+    circle: Arc<CircleWasmServer>,
+    /// The operator's config consented to sharing when the engine was built.
+    circle_consented: bool,
+    /// A relay handler for remote jobs was handed out for installation.
+    circle_serving: AtomicBool,
+    config_path: Option<PathBuf>,
 }
 
 impl WasmEngine {
@@ -272,7 +321,11 @@ impl WasmEngine {
         validate_private_regular_file(config_path, "WASM config")?;
         let canonical_artifacts = validate_private_artifact_store(artifacts_dir)?;
         let config = PlasmConfig::load(config_path).context("load local PLASM config")?;
-        Self::from_validated_config(config, canonical_artifacts, identity, policy)
+        let engine = Self::from_validated_config(config, canonical_artifacts, identity, policy)?;
+        Ok(engine.map(|mut engine| {
+            engine.config_path = Some(config_path.to_path_buf());
+            engine
+        }))
     }
 
     fn from_validated_config(
@@ -284,6 +337,8 @@ impl WasmEngine {
         let Some(security) = config.wasm_worker_security()? else {
             return Ok(None);
         };
+        let circle_policy = config.circle_wasm_policy()?;
+        let circle_consented = circle_policy.share_wasm;
         let local_pubkey_bytes = identity.verifying_key().to_bytes();
         let local_pubkey_hex = hex::encode(local_pubkey_bytes);
         let local_peer_id = crate::registry::peer_id_from_ed25519_pubkey(&local_pubkey_bytes)
@@ -329,6 +384,25 @@ impl WasmEngine {
             .with_artifact_store(store)
             .with_security(local_security);
 
+        // Remote circle jobs need this node's own Trusted Circle enrollment in
+        // addition to the workload-scoped config grant. Donation protections
+        // (manual pause, battery, thermal limit, time-of-day window) decide
+        // admission, as for inference. A running guest stops on de-enrollment
+        // or an explicit manual pause, never on heat it caused itself.
+        let gate_policy = policy.clone();
+        let gate: CircleAdmissionGate = Arc::new(move |key: &str, stage| {
+            gate_policy.is_explicitly_enrolled_submitter(key)
+                && match stage {
+                    CircleGateStage::Admission => !gate_policy.remote_compute_paused(),
+                    CircleGateStage::Running => !gate_policy.config().manual_pause,
+                }
+        });
+        let circle = Arc::new(
+            CircleWasmServer::new(worker.clone(), CircleWasmGrants::new(circle_policy))
+                .with_admission_gate(gate)
+                .with_privacy_mode(privacy_mode_detected()),
+        );
+
         Ok(Some(Self {
             identity,
             local_peer_id,
@@ -342,15 +416,96 @@ impl WasmEngine {
             active_jobs: AtomicUsize::new(0),
             completed_jobs: AtomicU64::new(0),
             failed_jobs: AtomicU64::new(0),
+            circle,
+            circle_consented,
+            circle_serving: AtomicBool::new(false),
+            config_path: None,
         }))
+    }
+
+    /// The live-relay handler that serves Trusted Circle WASM jobs and passes
+    /// every other workload to `inference` unchanged. `None` unless the
+    /// operator's config consented to sharing when this engine was built and
+    /// the host is not in Phase Boot Private / TailsOS mode. Callers must not
+    /// install it in Tor mode (the engine is never built there).
+    pub fn trusted_circle_relay_handler(
+        &self,
+        inference: Option<JobRelayStreamHandler>,
+    ) -> Option<JobRelayStreamHandler> {
+        // The checks `CircleWasmServer::install` makes, for this host that
+        // installs its own router instead.
+        if !self.circle_consented
+            || privacy_mode_detected()
+            || sharing_platform_supported().is_err()
+        {
+            return None;
+        }
+        self.circle_serving.store(true, Ordering::Release);
+        let circle = Arc::clone(&self.circle);
+        Some(route_live_relay_by_workload(
+            inference,
+            self.circle.relay_stream_handler(),
+            Arc::new(move |peer: &PeerId| circle.accepts_peer(peer)),
+        ))
+    }
+
+    /// Keep Trusted Circle grants in step with the operator's PLASM config
+    /// file so withdrawing consent applies to running and future jobs without
+    /// a restart. An unreadable or invalid config turns sharing off.
+    pub fn spawn_trusted_circle_config_watcher(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let path = self.config_path.clone()?;
+        let grants = self.circle.grants().clone();
+        Some(tokio::spawn(async move {
+            let mut poll = tokio::time::interval(CIRCLE_CONFIG_POLL);
+            let mut config_valid = true;
+            loop {
+                poll.tick().await;
+                match grants.reload_from(&path) {
+                    Ok(changed) => {
+                        config_valid = true;
+                        if changed {
+                            let policy = grants.snapshot();
+                            tracing::info!(
+                                sharing = policy.share_wasm,
+                                circle_submitters = policy.submitters.len(),
+                                approved_modules = policy.approved_module_cids.len(),
+                                "Trusted Circle PLASM grants reloaded"
+                            );
+                        }
+                    }
+                    Err(_) if config_valid => {
+                        config_valid = false;
+                        tracing::warn!(
+                            "PLASM config unusable; Trusted Circle sharing off until it is fixed"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        }))
+    }
+
+    fn circle_status(&self) -> WasmCircleStatus {
+        let policy = self.circle.grants().snapshot();
+        let activity = self.circle.activity();
+        WasmCircleStatus {
+            sharing: self.circle_serving.load(Ordering::Acquire) && activity.sharing_enabled,
+            circle_submitters: policy.submitters.len(),
+            active_jobs: activity.active_jobs,
+        }
     }
 
     /// Read-only status summary for `GET /api/lucid/wasm`.
     pub fn status(&self) -> WasmStatusResponse {
+        let trusted_circle = self.circle_status();
         WasmStatusResponse {
             enabled: true,
             tor_disabled: false,
-            execution_mode: "local_only",
+            execution_mode: if trusted_circle.sharing {
+                "trusted_circle"
+            } else {
+                "local_only"
+            },
             approved_module_cids: self.approved_cids_sorted.clone(),
             max_concurrent_jobs: self.max_concurrent_jobs,
             active_jobs: self.active_jobs.load(Ordering::Acquire),
@@ -358,6 +513,7 @@ impl WasmEngine {
             max_duration_ms: self.max_duration.as_millis().min(u128::from(u64::MAX)) as u64,
             max_input_bytes: MAX_INPUT_BYTES,
             max_output_bytes: MAX_OUTPUT_BYTES,
+            trusted_circle,
         }
     }
 
@@ -369,6 +525,11 @@ impl WasmEngine {
             max_slots: self.max_concurrent_jobs,
             completed_jobs: self.completed_jobs.load(Ordering::Relaxed),
             failed_jobs: self.failed_jobs.load(Ordering::Relaxed),
+            circle: {
+                let mut circle = self.circle.activity();
+                circle.sharing_enabled &= self.circle_serving.load(Ordering::Acquire);
+                circle
+            },
         }
     }
 
@@ -535,6 +696,44 @@ impl WasmEngine {
         };
         Ok((max_duration_ms, max_memory_bytes))
     }
+}
+
+/// Route inbound live-relay streams by workload. A signed `JobSpec::Wasm`
+/// manifest from a peer `wasm_accepts_peer` currently serves goes to `wasm`.
+/// Everything else goes to `inference` exactly as before, or, without an
+/// inference handler, gets phase-net's own no-handler refusal. The peer check
+/// runs first and needs no payload parsing, so a peer this node would not
+/// serve sees the same answer, with the same work, as from a node that does
+/// not share.
+pub fn route_live_relay_by_workload(
+    inference: Option<JobRelayStreamHandler>,
+    wasm: JobRelayStreamHandler,
+    wasm_accepts_peer: Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
+) -> JobRelayStreamHandler {
+    Arc::new(move |peer, open, controls, frames| {
+        let is_wasm = || {
+            serde_json::from_slice::<SignedManifest<JobSpec>>(&open.payload)
+                .is_ok_and(|manifest| matches!(manifest.payload, JobSpec::Wasm(_)))
+        };
+        if wasm_accepts_peer(&peer) && is_wasm() {
+            return wasm(peer, open, controls, frames);
+        }
+        match &inference {
+            Some(inference) => inference(peer, open, controls, frames),
+            None => Box::pin(async move {
+                let _ = frames
+                    .send(JobRelayStreamFrame {
+                        schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+                        job_id: open.job_id,
+                        sequence: 0,
+                        kind: JobRelayStreamFrameKind::Rejected {
+                            reason: NO_RELAY_HANDLER_REASON.to_string(),
+                        },
+                    })
+                    .await;
+            }),
+        }
+    })
 }
 
 fn decode_bounded_input(
@@ -1065,5 +1264,408 @@ pub(crate) mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("non-symlink"));
+    }
+
+    // ------------------------------------------------------------------
+    // Trusted Circle sharing
+    // ------------------------------------------------------------------
+
+    use phase_net::{JobRelayStreamControl, JobRelayStreamOpen};
+    use plasm::network::circle::{peer_id_of, REVOKED_REASON};
+    use tokio::sync::mpsc;
+
+    struct CircleBench {
+        dir: TempDir,
+        config_path: PathBuf,
+        config: PlasmConfig,
+        policy: Arc<PolicyEngine>,
+        engine: WasmEngine,
+        node: NodeIdentity,
+        peer: NodeIdentity,
+        sum: BlobId,
+        spin: BlobId,
+    }
+
+    async fn setup_circle_engine(share: bool, enrolled_in_lucid: bool) -> CircleBench {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts_dir = dir.path().join("artifacts");
+        crate::node_config::ensure_private_dir(&artifacts_dir).unwrap();
+        let store = ArtifactStore::new(artifacts_dir.clone()).unwrap();
+        let sum = store.add_blob(&sum_two_ints_wasm()).unwrap();
+        let spin = store.add_blob(&spin_loop_wasm()).unwrap();
+        let node = NodeIdentity::generate();
+        let peer = NodeIdentity::generate();
+        let peer_key = hex::encode(peer.verifying_key().to_bytes());
+        let config = PlasmConfig {
+            provide_wasm_enabled: true,
+            authorized_submitters: vec![hex::encode(node.verifying_key().to_bytes())],
+            approved_module_cids: vec![sum.to_string(), spin.to_string()],
+            share_wasm: share,
+            circle_submitters: vec![peer_key.clone()],
+            max_concurrent_jobs: 1,
+            limits: ExecutionLimits {
+                max_memory_bytes: 32 * 1024 * 1024,
+                max_cpu_cores: 1,
+                max_timeout_seconds: 30,
+            },
+            ..PlasmConfig::default()
+        };
+        let config_path = write_private_config(dir.path(), &config);
+        // No background watcher: real battery and thermal probes must not
+        // race the states these tests inject.
+        let policy = Arc::new(PolicyEngine::new_for_tests(
+            crate::policy::PolicyConfig::default(),
+            crate::policy::PolicyState::default(),
+        ));
+        if enrolled_in_lucid {
+            policy
+                .update_config(|c| c.authorized_submitters.push(peer_key))
+                .unwrap();
+        }
+        let engine = WasmEngine::from_operator_paths(
+            &config_path,
+            &artifacts_dir,
+            node.clone(),
+            policy.clone(),
+        )
+        .unwrap()
+        .expect("engine enabled");
+        CircleBench {
+            dir,
+            config_path,
+            config,
+            policy,
+            engine,
+            node,
+            peer,
+            sum,
+            spin,
+        }
+    }
+
+    fn circle_open(signer: &NodeIdentity, module: &BlobId, input: &[u8]) -> JobRelayStreamOpen {
+        let now = chrono::Utc::now();
+        let manifest = ManifestBuilder::new(JobSpec::Wasm(WasmJobSpec {
+            module_cid: module.to_string(),
+            input: input.to_vec(),
+            max_duration_ms: Some(20_000),
+            max_memory_bytes: Some(16 * 1024 * 1024),
+        }))
+        .created_at(now)
+        .expires_at(now + chrono::Duration::minutes(2))
+        .sign_with(signer)
+        .unwrap();
+        JobRelayStreamOpen {
+            schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+            job_id: manifest.manifest_hash().unwrap(),
+            payload: serde_json::to_vec(&manifest).unwrap(),
+            deadline_unix_ms: chrono::Utc::now().timestamp_millis() as u64 + 60_000,
+            idle_timeout_ms: 2_000,
+        }
+    }
+
+    /// Drive one stream through `handler` in process, as phase-net would.
+    fn drive(
+        handler: &JobRelayStreamHandler,
+        peer: &NodeIdentity,
+        open: JobRelayStreamOpen,
+    ) -> (
+        mpsc::Sender<JobRelayStreamControl>,
+        mpsc::Receiver<JobRelayStreamFrame>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (controls_tx, controls_rx) = mpsc::channel(4);
+        let (frames_tx, frames_rx) = mpsc::channel(8);
+        let task = tokio::spawn(handler(
+            peer_id_of(peer).unwrap(),
+            open,
+            controls_rx,
+            frames_tx,
+        ));
+        (controls_tx, frames_rx, task)
+    }
+
+    async fn run_stream(
+        handler: &JobRelayStreamHandler,
+        peer: &NodeIdentity,
+        open: JobRelayStreamOpen,
+    ) -> Vec<JobRelayStreamFrameKind> {
+        let (_controls, mut frames, task) = drive(handler, peer, open);
+        let mut kinds = Vec::new();
+        while let Some(frame) = frames.recv().await {
+            kinds.push(frame.kind);
+        }
+        task.await.unwrap();
+        kinds
+    }
+
+    fn rejected(kinds: &[JobRelayStreamFrameKind]) -> &str {
+        match kinds {
+            [JobRelayStreamFrameKind::Rejected { reason }] => reason,
+            other => panic!("expected one rejection, got {other:?}"),
+        }
+    }
+
+    async fn wait_circle_active(engine: &WasmEngine, jobs: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine.activity().circle.active_jobs != jobs {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("circle job count reached");
+    }
+
+    async fn expect_revoked(mut frames: mpsc::Receiver<JobRelayStreamFrame>) {
+        let mut last = None;
+        while let Some(frame) = frames.recv().await {
+            assert!(!matches!(
+                frame.kind,
+                JobRelayStreamFrameKind::Receipt { .. }
+            ));
+            last = Some(frame.kind);
+        }
+        assert!(
+            matches!(&last, Some(JobRelayStreamFrameKind::Failed { reason }) if reason == REVOKED_REASON),
+            "{last:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_circle_stays_off_without_config_consent() {
+        let bench = setup_circle_engine(false, true).await;
+        assert!(bench.engine.trusted_circle_relay_handler(None).is_none());
+        let status = bench.engine.status();
+        assert_eq!(status.execution_mode, "local_only");
+        assert!(!status.trusted_circle.sharing);
+        assert!(!bench.engine.activity().circle.sharing_enabled);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
+    async fn trusted_circle_needs_lucid_enrollment_and_honors_manual_pause() {
+        let bench = setup_circle_engine(true, false).await;
+        let handler = bench
+            .engine
+            .trusted_circle_relay_handler(None)
+            .expect("config consented");
+        let status = bench.engine.status();
+        assert_eq!(status.execution_mode, "trusted_circle");
+        assert_eq!(status.trusted_circle.circle_submitters, 1);
+        // The workload-scoped config grant alone is not enough: until this
+        // node enrolls the peer, it is answered as by a node that does not
+        // share, and the circle server never sees the stream.
+        let open = circle_open(&bench.peer, &bench.sum, b"19 23");
+        assert_eq!(
+            rejected(&run_stream(&handler, &bench.peer, open).await),
+            NO_RELAY_HANDLER_REASON
+        );
+
+        let key = hex::encode(bench.peer.verifying_key().to_bytes());
+        bench
+            .policy
+            .update_config(|c| c.authorized_submitters.push(key))
+            .unwrap();
+        let open = circle_open(&bench.peer, &bench.sum, b"19 23");
+        let job_id = open.job_id;
+        let kinds = run_stream(&handler, &bench.peer, open).await;
+        let events: Vec<JobEvent> = kinds
+            .iter()
+            .filter_map(|kind| match kind {
+                JobRelayStreamFrameKind::Event { payload, .. } => {
+                    Some(serde_json::from_slice(payload).unwrap())
+                }
+                _ => None,
+            })
+            .filter(|event| !matches!(event, JobEvent::Progress(_)))
+            .collect();
+        let Some(JobRelayStreamFrameKind::Receipt { payload }) = kinds.last() else {
+            panic!("no receipt: {kinds:?}");
+        };
+        let verified = WasmReceiptVerifier::default()
+            .verify(&peer_id_of(&bench.node).unwrap(), job_id, &events, payload)
+            .expect("receipt verifies against this node");
+        assert_eq!(verified.stdout(), Some(&b"42"[..]));
+
+        bench
+            .policy
+            .update_config(|c| c.manual_pause = true)
+            .unwrap();
+        let open = circle_open(&bench.peer, &bench.sum, b"1 2");
+        assert_eq!(
+            rejected(&run_stream(&handler, &bench.peer, open).await),
+            NO_RELAY_HANDLER_REASON
+        );
+        let activity = bench.engine.activity();
+        assert_eq!(activity.circle.completed_jobs, 1);
+        assert_eq!(activity.circle.refused_jobs, 0);
+        // Remote jobs never count as local jobs.
+        assert_eq!(activity.completed_jobs, 0);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
+    async fn trusted_circle_donation_pauses_gate_admission_and_manual_pause_stops_guests() {
+        let bench = setup_circle_engine(true, true).await;
+        let handler = bench.engine.trusted_circle_relay_handler(None).unwrap();
+        bench
+            .policy
+            .update_config(|c| c.auto_pause_on_battery = true)
+            .unwrap();
+        let on_battery = |value| crate::policy::PolicyState {
+            on_battery: Some(value),
+            ..bench.policy.state()
+        };
+        bench.policy.set_test_state(on_battery(true));
+        let open = circle_open(&bench.peer, &bench.sum, b"1 2");
+        assert_eq!(
+            rejected(&run_stream(&handler, &bench.peer, open).await),
+            NO_RELAY_HANDLER_REASON
+        );
+
+        // A donation pause decides admission only, as for inference: a guest
+        // already running keeps its slot.
+        bench.policy.set_test_state(on_battery(false));
+        let open = circle_open(&bench.peer, &bench.spin, b"");
+        let (_controls, frames, task) = drive(&handler, &bench.peer, open);
+        wait_circle_active(&bench.engine, 1).await;
+        bench.policy.set_test_state(on_battery(true));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let activity = bench.engine.activity().circle;
+        assert_eq!((activity.active_jobs, activity.revoked_jobs), (1, 0));
+
+        // An explicit operator pause stops it.
+        bench
+            .policy
+            .update_config(|c| c.manual_pause = true)
+            .unwrap();
+        expect_revoked(frames).await;
+        task.await.unwrap();
+        assert_eq!(bench.engine.activity().circle.active_jobs, 0);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
+    async fn trusted_circle_deenrollment_mid_run_stops_guest_and_frees_shared_slot() {
+        let bench = setup_circle_engine(true, true).await;
+        let handler = bench.engine.trusted_circle_relay_handler(None).unwrap();
+        let open = circle_open(&bench.peer, &bench.spin, b"");
+        let (_controls, frames, task) = drive(&handler, &bench.peer, open);
+        wait_circle_active(&bench.engine, 1).await;
+        let key = hex::encode(bench.peer.verifying_key().to_bytes());
+        bench
+            .policy
+            .update_config(|c| c.authorized_submitters.retain(|k| k != &key))
+            .unwrap();
+        expect_revoked(frames).await;
+        task.await.unwrap();
+        assert_eq!(bench.engine.activity().circle.revoked_jobs, 1);
+
+        // The single shared CPU slot is free for the operator's local work.
+        let response = bench
+            .engine
+            .execute(WasmExecuteRequest {
+                module_cid: bench.sum.to_string(),
+                input_utf8: Some("40 2".into()),
+                input_base64: None,
+                max_duration_ms: Some(5_000),
+                max_memory_bytes: None,
+            })
+            .await
+            .expect("local execution after remote revocation");
+        assert_eq!(response.stdout, "42");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Trusted Circle sharing is withheld off Unix")]
+    async fn trusted_circle_config_watcher_revokes_live_and_fails_closed() {
+        let bench = setup_circle_engine(true, true).await;
+        let handler = bench.engine.trusted_circle_relay_handler(None).unwrap();
+        let watcher = bench.engine.spawn_trusted_circle_config_watcher().unwrap();
+        let open = circle_open(&bench.peer, &bench.spin, b"");
+        let (_controls, frames, task) = drive(&handler, &bench.peer, open);
+        wait_circle_active(&bench.engine, 1).await;
+        let off = PlasmConfig {
+            share_wasm: false,
+            ..bench.config.clone()
+        };
+        off.save(&bench.config_path).unwrap();
+        expect_revoked(frames).await;
+        task.await.unwrap();
+        assert_eq!(bench.engine.status().execution_mode, "local_only");
+
+        bench.config.save(&bench.config_path).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !bench.engine.status().trusted_circle.sharing {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("sharing restored from config");
+        // A config that no longer loads turns sharing off.
+        std::fs::write(&bench.config_path, b"{ broken").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bench.engine.status().trusted_circle.sharing {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("invalid config fails closed");
+        watcher.abort();
+        drop(bench.dir);
+    }
+
+    #[tokio::test]
+    async fn relay_router_sends_only_wasm_manifests_to_plasm() {
+        let stub = |label: &'static str| -> JobRelayStreamHandler {
+            Arc::new(move |_peer, open, _controls, frames| {
+                Box::pin(async move {
+                    let _ = frames
+                        .send(JobRelayStreamFrame {
+                            schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+                            job_id: open.job_id,
+                            sequence: 0,
+                            kind: JobRelayStreamFrameKind::Rejected {
+                                reason: label.to_string(),
+                            },
+                        })
+                        .await;
+                })
+            })
+        };
+        let signer = NodeIdentity::generate();
+        let wasm_open = circle_open(&signer, &BlobId::from_content(b"m"), b"");
+        let mut other_open = wasm_open.clone();
+        other_open.payload = b"{\"not\":\"a wasm manifest\"}".to_vec();
+
+        let served: Arc<dyn Fn(&PeerId) -> bool + Send + Sync> = Arc::new(|_| true);
+        let stranger: Arc<dyn Fn(&PeerId) -> bool + Send + Sync> = Arc::new(|_| false);
+
+        let router =
+            route_live_relay_by_workload(Some(stub("inference")), stub("wasm"), served.clone());
+        assert_eq!(
+            rejected(&run_stream(&router, &signer, wasm_open.clone()).await),
+            "wasm"
+        );
+        assert_eq!(
+            rejected(&run_stream(&router, &signer, other_open.clone()).await),
+            "inference"
+        );
+        // A peer this node would not serve reaches inference exactly as on a
+        // node that does not share.
+        let router =
+            route_live_relay_by_workload(Some(stub("inference")), stub("wasm"), stranger.clone());
+        assert_eq!(
+            rejected(&run_stream(&router, &signer, wasm_open.clone()).await),
+            "inference"
+        );
+        // Without inference, anything not served gets phase-net's own refusal.
+        for (accepts, open) in [(served, other_open), (stranger, wasm_open)] {
+            let wasm_only = route_live_relay_by_workload(None, stub("wasm"), accepts);
+            assert_eq!(
+                rejected(&run_stream(&wasm_only, &signer, open).await),
+                NO_RELAY_HANDLER_REASON
+            );
+        }
     }
 }
