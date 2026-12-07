@@ -73,6 +73,33 @@ pub struct ContentPlaneConfig {
     /// advertised as executable by this node. Consume-only/content-cache
     /// nodes leave this `None`, preserving the installed-vs-loaded boundary.
     pub local_gguf_activation: Option<LocalGgufActivation>,
+    /// Optional fit gate for local llama.cpp activation. When present, an
+    /// installed GGUF whose size it rejects is imported and listed but never
+    /// advertised as loaded (and therefore never a local route), on every
+    /// path — startup catalog restore and runtime pulls alike.
+    pub local_gguf_offer: Option<LocalGgufOfferGate>,
+}
+
+/// Fit gate for local GGUF activation. `Ok(())` means the model may be
+/// offered; `Err(reason)` carries the plain-language shortfall recorded by
+/// [`ModelRegistry::mark_model_unoffered`].
+#[derive(Clone)]
+pub struct LocalGgufOfferGate(Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>);
+
+impl LocalGgufOfferGate {
+    pub fn new(gate: impl Fn(u64) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(gate))
+    }
+
+    fn check(&self, size_bytes: u64) -> Result<(), String> {
+        (self.0)(size_bytes)
+    }
+}
+
+impl std::fmt::Debug for LocalGgufOfferGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LocalGgufOfferGate")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +121,7 @@ impl Default for ContentPlaneConfig {
             pull_deadline: DEFAULT_PULL_DEADLINE,
             publish_provider: false,
             local_gguf_activation: None,
+            local_gguf_offer: None,
         }
     }
 }
@@ -1001,6 +1029,19 @@ impl ContentPlane {
         let Some(activation) = &self.config.local_gguf_activation else {
             return Ok(());
         };
+        if let Some(gate) = &self.config.local_gguf_offer {
+            if let Err(reason) = gate.check(installed.size_bytes) {
+                tracing::info!(
+                    model = %installed.model_id,
+                    "local model not offered: {} does not fit this computer",
+                    installed.model_id
+                );
+                self.registry
+                    .mark_model_unoffered(&installed.model_id, reason)
+                    .await;
+                return Ok(());
+            }
+        }
         let capabilities = ModelCapabilities::now(
             installed.model_id.clone(),
             installed.model_cid,

@@ -1944,6 +1944,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     };
+    // Start the hardware probe now and await it where the local-model fit
+    // gate is built, so it overlaps worker setup instead of delaying the API
+    // bind. Only llama.cpp activation consults the gate.
+    let startup_probe_task = (worker_choice == Some(WorkerChoice::LlamaCpp)).then(|| {
+        let cfg = node_cfg.clone();
+        tokio::spawn(async move { lucidd::runtime_manager::probe_system(&cfg).await })
+    });
     let prepared_mlx_startup = if worker_choice == Some(WorkerChoice::Mlx) {
         Some(prepare_mlx_startup(
             &cli,
@@ -3092,6 +3099,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_model_content =
         !tor_socks5_active && (cli.serve_model_content || node_cfg.serve_model_content);
     let client_identity = node_identity.clone();
+    // Fit gate for every path that can activate an installed GGUF (startup
+    // catalog restore and runtime pulls). A model this computer cannot run is
+    // installed and listed but never advertised as loaded.
+    let local_gguf_offer = match startup_probe_task {
+        Some(task) => {
+            let probe = match task.await {
+                Ok(probe) => probe,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "startup hardware probe task failed; probing inline for the local-model fit gate"
+                    );
+                    lucidd::runtime_manager::probe_system(&node_cfg).await
+                }
+            };
+            let cfg = node_cfg.clone();
+            let hardware = probe.hardware;
+            Some(lucidd::content::LocalGgufOfferGate::new(
+                move |size_bytes| {
+                    let offer = lucidd::ollama::local_model_offer(&hardware, &cfg, size_bytes);
+                    if offer.offer {
+                        Ok(())
+                    } else {
+                        Err(offer
+                            .reason
+                            .unwrap_or_else(|| "it does not fit this computer".to_string()))
+                    }
+                },
+            ))
+        }
+        None => None,
+    };
     let content_plane = match content_storage.as_ref() {
         Some((verified_model_dir, artifact_store)) => Some(Arc::new(ContentPlane::new(
             discovery.clone(),
@@ -3107,6 +3146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         backend: "llama.cpp".to_string(),
                     }
                 }),
+                local_gguf_offer,
                 ..ContentPlaneConfig::default()
             },
         )?)),

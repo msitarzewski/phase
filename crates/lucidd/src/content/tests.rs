@@ -1150,3 +1150,79 @@ async fn committed_blob_registration_is_exact_and_idempotent() {
         content
     );
 }
+
+/// Reproduces the hub startup sequence: a previously installed GGUF is
+/// restored from the durable catalog, the fit gate says it does not fit this
+/// computer, and the model must end up installed/listed but never in the
+/// loaded set (never a local route) and never advertised.
+#[tokio::test]
+async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertised() {
+    let temp = tempfile::tempdir().unwrap();
+    let dht = Arc::new(TestDht::default());
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    let verified_dir = temp.path().join("verified");
+    let bytes = b"oversized local model blob";
+    let blob = store.add_blob(bytes).unwrap();
+    let cid = ModelCid::from_hex(blob.as_str()).unwrap();
+
+    // A previous run installed the model and checkpointed the catalog.
+    let seed_registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let seed_plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        seed_registry,
+        store.clone(),
+        verified_dir.clone(),
+        ContentPlaneConfig::default(),
+    )
+    .unwrap();
+    seed_plane
+        .register_installed("gemma4-26b", cid, bytes.len() as u64, &None)
+        .await
+        .unwrap();
+    seed_plane.persist_installed_catalog().await.unwrap();
+
+    // Next startup: llama.cpp activation is configured, and the fit gate
+    // rejects this model exactly as `local_model_offer` does on the hub.
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        registry.clone(),
+        store,
+        verified_dir,
+        ContentPlaneConfig {
+            local_gguf_activation: Some(LocalGgufActivation {
+                context_length: 8_192,
+                max_concurrent: 1,
+                backend: "llama.cpp".to_string(),
+            }),
+            local_gguf_offer: Some(LocalGgufOfferGate::new(|_size_bytes| {
+                Err("it needs about 20 GiB but this computer is short by 10 GiB".to_string())
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let restored = plane.restore_installed_catalog().await.unwrap();
+    assert_eq!(restored.len(), 1);
+    // Installed and listed...
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+    // ...but never loaded, so the router can never pick it as a local route...
+    assert!(registry.local_models_async().await.is_empty());
+    // ...and the reason is recorded for the circle-capacity refusal.
+    let reason = registry
+        .unoffered_reason("gemma4-26b")
+        .await
+        .expect("unoffered reason should be recorded");
+    assert!(
+        reason.contains("short by 10 GiB"),
+        "unexpected reason: {reason}"
+    );
+    // Nothing was advertised under the loaded-model key.
+    assert!(dht
+        .records
+        .lock()
+        .unwrap()
+        .keys()
+        .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
+}
