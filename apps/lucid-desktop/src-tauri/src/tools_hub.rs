@@ -7207,6 +7207,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
             let body = "a".repeat(2048);
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -7214,6 +7216,7 @@ mod tests {
                 body
             );
             let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

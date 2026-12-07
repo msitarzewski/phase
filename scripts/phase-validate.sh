@@ -433,7 +433,7 @@ run_release() {
     if ! require_cargo "release-prerequisite"; then
         return
     fi
-    run_step "release-native-build" cargo build --workspace --all-targets --release --locked --offline
+    run_step "release-native-build" cargo build --workspace --bins --release --locked --offline
     # Build and verify the actual host-native operator bundle. Cargo source
     # packaging cannot verify unpublished Phase path dependencies; the release
     # artifact is therefore the already-tested binary plus its service/config.
