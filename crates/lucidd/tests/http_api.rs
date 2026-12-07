@@ -1439,3 +1439,118 @@ async fn echo_mode_serves_openai_surface_and_refuses_tools_with_clean_400s() {
     .await
     .expect("OpenAI surface checks finish in time");
 }
+#[tokio::test]
+async fn status_api_answers_while_local_model_import_is_still_running() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use lucidd::consumer::ConsumerControl;
+    use lucidd::dht_transport::PhaseNetDhtTransport;
+    use lucidd::node_config::NodeConfigStore;
+    use lucidd::ollama::{AppState, ResidentModelsProvider};
+    use lucidd::policy::PolicyEngine;
+    use lucidd::registry::ModelRegistry;
+    use lucidd::router::Router;
+    use phase_identity::NodeIdentity;
+    use phase_net::{Discovery, DiscoveryConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let discovery = Arc::new(
+        Discovery::new(DiscoveryConfig {
+            identity: Some(identity.clone()),
+            ..DiscoveryConfig::default()
+        })
+        .unwrap(),
+    );
+    let transport = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let consumer = ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let state = AppState {
+        router: Arc::new(Router::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config: NodeConfigStore::load_or_default(Some(temp.path().join("node.toml"))).unwrap(),
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let resident_models_provider: ResidentModelsProvider =
+        Arc::new(|| Box::pin(async { Vec::new() }));
+
+    let app = state.router_with_resident_models_provider(true, resident_models_provider);
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/api/lucid/status", listener.local_addr().unwrap());
+    let token = std::fs::read_to_string(&token_path).unwrap();
+    let token = token.trim().to_string();
+
+    // Blocked import stub: the deferred task does not finish until the test
+    // releases it, so the status call below happens while import is running.
+    let finished = Arc::new(AtomicBool::new(false));
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let import_finished = finished.clone();
+    let import = async move {
+        let _ = wait.await;
+        import_finished.store(true, Ordering::SeqCst);
+    };
+    let server = tokio::spawn(async move {
+        lucidd::ollama::serve_with_deferred_import(
+            listener,
+            app,
+            import,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let response = client.get(&url).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "status must answer while the local-model import is still running"
+    );
+
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !finished.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "import task did not finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+}

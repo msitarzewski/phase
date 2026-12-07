@@ -1043,7 +1043,7 @@ fn canonical_path_segment(segment: &std::ffi::OsStr) -> Result<String, WorkerErr
 
 fn reject_executable_bundle_entry(
     relative_path: &str,
-    metadata: &Metadata,
+    _metadata: &Metadata,
 ) -> Result<(), WorkerError> {
     let lowercase = relative_path.to_ascii_lowercase();
     if [".py", ".pyc", ".pyo", ".so", ".dylib", ".dll", ".sh"]

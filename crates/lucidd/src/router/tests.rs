@@ -5139,3 +5139,33 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     callback_task.abort();
     }).await.expect("capability integration deadline");
 }
+#[tokio::test]
+async fn unoffered_local_model_refuses_with_circle_capacity_explanation() {
+    let identity = NodeIdentity::generate();
+    let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
+    registry
+        .mark_model_unoffered(
+            "gemma4-26b",
+            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        )
+        .await;
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    // No local worker and no peer serving the model.
+    let router = Router::new(None, registry, policy, identity, build_test_discovery());
+    let decision = router.route("gemma4-26b", false).await;
+    assert!(
+        matches!(
+            decision.via,
+            RouteVia::Refused { ref reason }
+                if reason.contains("no computer in the circle can run model 'gemma4-26b'")
+                    && reason.contains("short by 10 GiB")
+        ),
+        "unexpected decision: {:?}",
+        decision.via
+    );
+}

@@ -1594,6 +1594,10 @@ impl Router {
         }
 
         // 5. Nobody can serve.
+        // A locally installed model withheld because it does not fit this
+        // computer and that no peer serves gets an explicit explanation,
+        // rather than the generic "no peers serving" refusal.
+        let unoffered = self.registry.unoffered_reason(model_id).await;
         (
             RouteDecision {
                 local_only,
@@ -1602,6 +1606,10 @@ impl Router {
                         vision_backend_refusal(model_id)
                     } else if tool_filtered {
                         tools::tool_backend_refusal(model_id)
+                    } else if let Some(shortfall) = unoffered {
+                        format!(
+                            "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
+                        )
                     } else if filtered {
                         format!("no authorized peers serving model '{model_id}'")
                     } else {

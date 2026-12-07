@@ -869,6 +869,7 @@ enum WatcherEvent {
     /// Filesystem said the config file changed — re-read.
     ConfigChanged,
     /// SIGHUP (Unix only) — re-read.
+    #[cfg_attr(not(unix), allow(dead_code))]
     SighupReload,
     /// Periodic tick — refresh system state.
     PollState,

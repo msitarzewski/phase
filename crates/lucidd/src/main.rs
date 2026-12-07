@@ -3446,7 +3446,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 approved_sources,
             }) = deferred_llama_hydration
             {
+                // Probe the hardware before importing so a model this computer
+                // cannot run is imported and listed but never advertised.
+                let hydration_cfg = node_config_for_hydration.snapshot();
+                let probe = lucidd::runtime_manager::probe_system(&hydration_cfg).await;
                 let mut advertised = 0usize;
+                let mut not_offered = 0usize;
                 for dir in &scan_dirs {
                     let Ok(entries) = std::fs::read_dir(dir) else {
                         tracing::warn!(dir = %dir.display(), "cannot read model directory during startup hydration");
@@ -3465,6 +3470,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
                             continue;
                         }
+                        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let offer = lucidd::ollama::local_model_offer(
+                            &probe.hardware,
+                            &hydration_cfg,
+                            size_bytes,
+                        );
                         match registry_for_hydration
                             .import_verified_gguf(
                                 artifact_store.clone(),
@@ -3475,17 +3486,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 llama_ctx_size_for_hydration,
                                 1,
                                 "llama.cpp",
+                                offer.offer,
                             )
                             .await
                         {
                             Ok(caps) => {
-                                advertised += 1;
-                                tracing::info!(
-                                    model = %model_id,
-                                    cid = %caps.model_cid.to_hex(),
-                                    dht_published = registry_for_hydration.dht_publish_enabled(),
-                                    "verified and registered local model"
-                                );
+                                if offer.offer {
+                                    advertised += 1;
+                                    tracing::info!(
+                                        model = %model_id,
+                                        cid = %caps.model_cid.to_hex(),
+                                        dht_published = registry_for_hydration.dht_publish_enabled(),
+                                        "verified and registered local model"
+                                    );
+                                } else {
+                                    not_offered += 1;
+                                    tracing::info!(
+                                        model = %model_id,
+                                        "local model not offered: {model_id} does not fit this computer"
+                                    );
+                                    if let Some(reason) = offer.reason {
+                                        registry_for_hydration
+                                            .mark_model_unoffered(&model_id, reason)
+                                            .await;
+                                    }
+                                }
                             }
                             Err(error) => {
                                 tracing::warn!(
@@ -3544,6 +3569,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(parent) = approved.path.parent().map(PathBuf::from) else {
                         continue;
                     };
+                    let size_bytes = std::fs::metadata(&approved.path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let offer = lucidd::ollama::local_model_offer(
+                        &probe.hardware,
+                        &hydration_cfg,
+                        size_bytes,
+                    );
                     match registry_for_hydration
                         .import_verified_gguf_file(
                             artifact_store.clone(),
@@ -3555,10 +3588,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             llama_ctx_size_for_hydration,
                             1,
                             "llama.cpp",
+                            offer.offer,
                         )
                         .await
                     {
                         Ok(caps) => {
+                            if !offer.offer {
+                                not_offered += 1;
+                                tracing::info!(
+                                    model = %approved.name,
+                                    "local model not offered: {} does not fit this computer",
+                                    approved.name
+                                );
+                                if let Some(reason) = offer.reason {
+                                    registry_for_hydration
+                                        .mark_model_unoffered(&approved.name, reason)
+                                        .await;
+                                }
+                                continue;
+                            }
                             if approved.source == lucidd::starter_models::STARTER_SOURCE {
                                 let expected = lucidd::starter_models::expected_starter_cid_hex(
                                     &approved.name,
@@ -3596,6 +3644,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 tracing::info!(
                     count = advertised,
+                    not_offered = not_offered,
                     source_dir = ?model_dir,
                     verified_dir = ?verified_model_dir,
                     "verified local models"

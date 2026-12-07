@@ -6115,3 +6115,47 @@ async fn control_models_report_the_keep_warm_pin_per_model() {
     let by_cid = send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
     assert_eq!(pinned_flag(&by_cid.json()), true);
 }
+
+fn test_hardware(recommended_max_model_bytes: u64) -> crate::runtime_manager::HardwareCapability {
+    serde_json::from_value(serde_json::json!({
+        "os": "windows",
+        "arch": "x86_64",
+        "cpu_cores": 8,
+        "total_memory_bytes": 34u64 * 1024 * 1024 * 1024,
+        "available_memory_bytes": 20u64 * 1024 * 1024 * 1024,
+        "gpu_backend": "cuda",
+        "gpu_name": "Test GPU",
+        "gpu_vram_bytes": 16u64 * 1024 * 1024 * 1024,
+        "recommended_max_model_bytes": recommended_max_model_bytes,
+        "summary": "test"
+    }))
+    .expect("decode test hardware")
+}
+
+#[test]
+fn offer_rule_withholds_a_local_model_that_does_not_fit() {
+    let hardware = test_hardware(16u64 * 1024 * 1024 * 1024);
+    let cfg = crate::node_config::NodeConfig::default();
+
+    let too_big = local_model_offer(&hardware, &cfg, 16u64 * 1024 * 1024 * 1024);
+    assert!(!too_big.offer, "16 GiB model must not fit a 16 GiB budget");
+    let reason = too_big.reason.expect("withheld model has a reason");
+    assert!(reason.contains("short by"), "unexpected reason: {reason}");
+
+    let fits = local_model_offer(&hardware, &cfg, 4u64 * 1024 * 1024 * 1024);
+    assert!(fits.offer, "4 GiB model must fit a 16 GiB budget");
+    assert!(fits.reason.is_none());
+}
+
+#[test]
+fn pool_fit_only_widens_the_rule_when_cluster_is_enabled() {
+    // Startup has no helper offers yet, so the pool is this computer's own
+    // budget; turning the circle on cannot offer a model this computer cannot
+    // run. This pins the conservative startup behaviour.
+    let hardware = test_hardware(16u64 * 1024 * 1024 * 1024);
+    let cfg = crate::node_config::NodeConfig {
+        cluster_enabled: true,
+        ..Default::default()
+    };
+    assert!(!local_model_offer(&hardware, &cfg, 16u64 * 1024 * 1024 * 1024).offer);
+}

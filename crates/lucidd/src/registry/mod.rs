@@ -1446,6 +1446,11 @@ pub struct ModelRegistry {
     /// that an inference worker has loaded the model.
     installed: Arc<RwLock<HashMap<String, InstalledModel>>>,
 
+    /// Locally installed models deliberately not offered to the network or
+    /// used as a local route, keyed by normalized alias, with a plain-language
+    /// reason (for example, the model does not fit this computer).
+    unoffered: Arc<RwLock<HashMap<String, String>>>,
+
     /// Serializes alias conflict checks with installed-catalog insertion so
     /// concurrent pulls cannot both pass the check and race to rebind a name.
     install_registration: Arc<Mutex<()>>,
@@ -2391,6 +2396,7 @@ impl ModelRegistry {
             transport,
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
+            unoffered: Arc::new(RwLock::new(HashMap::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2480,6 +2486,7 @@ impl ModelRegistry {
             transport,
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
+            unoffered: Arc::new(RwLock::new(HashMap::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2778,11 +2785,13 @@ impl ModelRegistry {
             .await
             .context("initial advertisement put_record")?;
 
-        // 2. Update the in-memory loaded set.
+        // 2. Update the in-memory loaded set. A model that starts being
+        //    offered is no longer withheld, so drop any "not offered" note.
         {
             let mut loaded = self.loaded.write().await;
             loaded.insert(cid, caps.clone());
         }
+        self.unoffered.write().await.remove(&caps.model_id);
 
         // 3. Spawn (or replace) the refresh task. The task owns clones
         //    of the bits it needs — registry doesn't have to live as
@@ -2962,6 +2971,34 @@ impl ModelRegistry {
         records
     }
 
+    /// Record that a verified local model was imported and listed but is
+    /// deliberately not offered to the network or used as a local route,
+    /// with a plain-language explanation.
+    pub async fn mark_model_unoffered(&self, model_id: &str, reason: String) {
+        if let Ok(alias) = normalize_model_alias(model_id) {
+            self.unoffered.write().await.insert(alias, reason);
+        }
+    }
+
+    /// The explanation recorded by [`Self::mark_model_unoffered`], if this
+    /// locally installed model was withheld. Accepts the alias or the CID.
+    pub async fn unoffered_reason(&self, model_id: &str) -> Option<String> {
+        if let Ok(normalized) = normalize_model_alias(model_id) {
+            if let Some(reason) = self.unoffered.read().await.get(&normalized) {
+                return Some(reason.clone());
+            }
+        }
+        let cid = ModelCid::from_hex(model_id).ok()?;
+        let alias = self
+            .installed
+            .read()
+            .await
+            .values()
+            .find(|installed| installed.model_cid == cid)
+            .map(|installed| installed.model_id.clone())?;
+        self.unoffered.read().await.get(&alias).cloned()
+    }
+
     /// Resolve a request-facing alias to the exact immutable content CID.
     /// Direct CIDs and locally verified aliases take precedence; otherwise a
     /// signed network alias must resolve without publisher conflict. This API
@@ -3060,6 +3097,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
+        advertise: bool,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
@@ -3095,6 +3133,7 @@ impl ModelRegistry {
             } else {
                 backend
             },
+            advertise,
         )
         .await
     }
@@ -3115,6 +3154,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
+        advertise: bool,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
@@ -3155,6 +3195,7 @@ impl ModelRegistry {
             } else {
                 backend
             },
+            advertise,
         )
         .await
     }
@@ -3391,6 +3432,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
+        advertise: bool,
     ) -> Result<ModelCapabilities> {
         self.register_installed_content(normalized_alias, model_cid, "gguf", size_bytes)
             .await?;
@@ -3421,7 +3463,9 @@ impl ModelRegistry {
             max_concurrent,
             backend,
         );
-        self.advertise_loaded(caps.clone()).await?;
+        if advertise {
+            self.advertise_loaded(caps.clone()).await?;
+        }
         Ok(caps)
     }
 

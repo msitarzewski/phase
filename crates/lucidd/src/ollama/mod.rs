@@ -3343,6 +3343,30 @@ async fn current_or_fresh_probe(state: &AppState) -> crate::runtime_manager::Sys
     probe
 }
 
+/// Bind-first startup: serve the HTTP API from an already-bound listener while
+/// `import` (the local-model verify/import/advertise step) runs in the
+/// background. The import never delays the first API response; requests for a
+/// model that is still importing route like any not-yet-known model.
+pub async fn serve_with_deferred_import(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    import: impl std::future::Future<Output = ()> + Send + 'static,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    tokio::spawn(import);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// Apply the same offer rule used at startup to a model imported at runtime.
+async fn local_model_offer_for_path(state: &AppState, path: &std::path::Path) -> LocalModelOffer {
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let cfg = state.node_config.snapshot();
+    let probe = current_or_fresh_probe(state).await;
+    local_model_offer(&probe.hardware, &cfg, size_bytes)
+}
+
 async fn handle_control_probe(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
@@ -3364,7 +3388,7 @@ async fn handle_control_probe_refresh(
     control_response(StatusCode::OK, serde_json::json!(probe))
 }
 
-struct ModelPoolFit {
+pub(crate) struct ModelPoolFit {
     fits_local: bool,
     fits_pool: bool,
     fits_hardware: bool,
@@ -3372,6 +3396,55 @@ struct ModelPoolFit {
     required_slices: Option<u32>,
     online_slices: Option<u32>,
     shortfall_bytes: u64,
+    estimated_runtime_bytes: u64,
+}
+
+/// Result of the startup "should this local model be offered?" decision.
+pub struct LocalModelOffer {
+    /// Offer the model to the network and as a local route.
+    pub offer: bool,
+    /// Plain-language explanation when `offer` is false.
+    pub reason: Option<String>,
+}
+
+/// True when a local GGUF of `size_bytes` should be offered to the network and
+/// used as a local route. This is the same fit rule `/api/lucid/models` reports:
+/// a model that does not fit this computer is imported and listed but never
+/// advertised, so a chat for it routes to a peer or fails clearly.
+///
+/// At startup no helper offers have been counted yet, so the pool is this
+/// computer's own budget. `fits_pool` therefore only widens the rule when the
+/// trusted circle is enabled; quorum planning advertises sharded models on its
+/// own once helpers are online.
+pub fn local_model_offer(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    size_bytes: u64,
+) -> LocalModelOffer {
+    let local_usable_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
+        node_cfg.cluster_helper_budget_bytes,
+        hardware.recommended_max_model_bytes,
+        hardware.max_memory_budget_bytes,
+    );
+    let fallback_fits_local = hardware.recommended_max_model_bytes == 0
+        || size_bytes <= hardware.recommended_max_model_bytes;
+    let fit = evaluate_model_pool_fit(
+        size_bytes,
+        true,
+        fallback_fits_local,
+        None,
+        local_usable_bytes,
+        local_usable_bytes,
+        node_cfg.cluster_spread_mode,
+        false,
+    );
+    let offer = fit.fits_local || (node_cfg.cluster_enabled && fit.fits_pool);
+    let reason = (!offer).then(|| {
+        let needed = fit.estimated_runtime_bytes.div_ceil(1024 * 1024 * 1024);
+        let shortfall = fit.shortfall_bytes.div_ceil(1024 * 1024 * 1024);
+        format!("it needs about {needed} GiB but this computer is short by {shortfall} GiB")
+    });
+    LocalModelOffer { offer, reason }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3470,6 +3543,7 @@ fn evaluate_model_pool_fit(
         required_slices,
         online_slices,
         shortfall_bytes,
+        estimated_runtime_bytes,
     }
 }
 
@@ -4402,6 +4476,7 @@ async fn handle_control_provide(
                 .as_deref()
                 .map(std::path::PathBuf::from)
                 .filter(|p| p.is_absolute());
+            let offer = local_model_offer_for_path(&state, &src_path).await;
             if let Some(parent) = src_path.parent().map(std::path::Path::to_path_buf) {
                 let context_length = state
                     .content_plane
@@ -4420,10 +4495,22 @@ async fn handle_control_provide(
                         context_length,
                         1,
                         "llama.cpp",
+                        offer.offer,
                     )
                     .await
                 {
                     Ok(caps) => {
+                        if let Some(reason) = &offer.reason {
+                            tracing::info!(
+                                model = %sanitize_for_log(&model_name),
+                                "local model not offered: {} does not fit this computer",
+                                sanitize_for_log(&model_name)
+                            );
+                            state
+                                .registry
+                                .mark_model_unoffered(&model_name, reason.clone())
+                                .await;
+                        }
                         imported_cid = Some(caps.model_cid.to_hex());
                     }
                     Err(err) => {
@@ -8252,6 +8339,7 @@ async fn handle_pull(State(state): State<AppState>, Json(req): Json<PullRequest>
         (Some(dir), Some(artifact_store), Some(verified_model_dir)) => {
             let source_path = dir.join(format!("{name}.gguf"));
             if selection == PullSelection::default() && source_path.is_file() {
+                let offer = local_model_offer_for_path(&state, &source_path).await;
                 return match state
                     .registry
                     .import_verified_gguf(
@@ -8263,10 +8351,24 @@ async fn handle_pull(State(state): State<AppState>, Json(req): Json<PullRequest>
                         8192,
                         1,
                         "llama.cpp",
+                        offer.offer,
                     )
                     .await
                 {
-                    Ok(caps) => pull_success_response(stream_mode, Some(&caps.model_cid.to_hex())),
+                    Ok(caps) => {
+                        if let Some(reason) = &offer.reason {
+                            tracing::info!(
+                                model = %sanitize_for_log(&name),
+                                "local model not offered: {} does not fit this computer",
+                                sanitize_for_log(&name)
+                            );
+                            state
+                                .registry
+                                .mark_model_unoffered(&name, reason.clone())
+                                .await;
+                        }
+                        pull_success_response(stream_mode, Some(&caps.model_cid.to_hex()))
+                    }
                     Err(error) => {
                         tracing::error!(
                             model = %sanitize_for_log(&name),

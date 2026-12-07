@@ -1954,7 +1954,7 @@ async fn verified_gguf_import_binds_alias_worker_path_and_blob_cid() {
 
     let store = Arc::new(ArtifactStore::new(artifact_root).unwrap());
     let transport = Arc::new(MockTransport::default());
-    let registry = ModelRegistry::new(NodeIdentity::generate(), transport as _);
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
     let caps = registry
         .import_verified_gguf(
             store.clone(),
@@ -1965,9 +1965,19 @@ async fn verified_gguf_import_binds_alias_worker_path_and_blob_cid() {
             4096,
             1,
             "llama.cpp",
+            true,
         )
         .await
         .unwrap();
+
+    // A model that fits is still advertised exactly as before.
+    assert_eq!(registry.local_models_async().await.len(), 1);
+    assert!(transport
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(key, _)| key.starts_with(MODEL_KEY_PREFIX)));
 
     let expected_blob = BlobId::from_content(bytes);
     assert_eq!(caps.model_id, "tiny");
@@ -2008,6 +2018,7 @@ async fn verified_gguf_import_refuses_silent_alias_replacement() {
             4096,
             1,
             "llama.cpp",
+            true,
         )
         .await
         .unwrap();
@@ -2022,6 +2033,7 @@ async fn verified_gguf_import_refuses_silent_alias_replacement() {
             4096,
             1,
             "llama.cpp",
+            true,
         )
         .await
         .expect_err("an existing alias must not be silently rebound");
@@ -2428,4 +2440,63 @@ async fn dht_publish_disabled_keeps_local_models_without_dht_writes() {
         puts_before_c,
         "later unapproved imports must NOT publish to DHT while only model A is approved"
     );
+}
+
+#[tokio::test]
+async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_root = artifact_root.join("verified-models");
+    fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join("gemma4-26b.gguf");
+    fs::write(&source_path, b"too-big-for-this-computer").unwrap();
+
+    let store = Arc::new(ArtifactStore::new(artifact_root).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+
+    registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_root,
+            "gemma4-26b",
+            4096,
+            1,
+            "llama.cpp",
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Imported and listed...
+    let installed = registry.local_installed_async().await;
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].model_id, "gemma4-26b");
+    assert!(registry
+        .resolve_model_cid("gemma4-26b")
+        .await
+        .unwrap()
+        .is_some());
+
+    // ...but not in the loaded set (so never a local route) and never
+    // advertised as a serving model.
+    assert!(registry.local_models_async().await.is_empty());
+    assert!(transport
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(key, _)| !key.starts_with(MODEL_KEY_PREFIX)));
+
+    registry
+        .mark_model_unoffered(
+            "gemma4-26b",
+            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        )
+        .await;
+    let reason = registry.unoffered_reason("GEMMA4-26B").await.unwrap();
+    assert!(reason.contains("short by"), "unexpected reason: {reason}");
 }
