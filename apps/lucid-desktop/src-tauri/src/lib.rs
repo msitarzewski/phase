@@ -429,6 +429,7 @@ fn is_verified_lucidd_pid(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn is_verified_lucidd_pid(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("tasklist");
     cmd.creation_flags(CREATE_NO_WINDOW);
     let Ok(output) = cmd
@@ -510,6 +511,7 @@ fn terminate_lucidd_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("taskkill");
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.args(["/PID", &pid.to_string()]).status();
