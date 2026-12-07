@@ -1440,7 +1440,7 @@ async fn echo_mode_serves_openai_surface_and_refuses_tools_with_clean_400s() {
     .expect("OpenAI surface checks finish in time");
 }
 #[tokio::test]
-async fn status_api_answers_while_local_model_import_is_still_running() {
+async fn status_api_answers_while_catalog_restore_and_import_are_still_running() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -1514,20 +1514,27 @@ async fn status_api_answers_while_local_model_import_is_still_running() {
     let token = std::fs::read_to_string(&token_path).unwrap();
     let token = token.trim().to_string();
 
-    // Blocked import stub: the deferred task does not finish until the test
-    // releases it, so the status call below happens while import is running.
+    // Blocked startup stub: the deferred task now does catalog restore and
+    // then the local-model import. Neither finishes until the test releases
+    // it, so the status calls below happen while restore and import are still
+    // running — exactly the pre-bind work that used to delay the API.
+    let restore_finished = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
-    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let (restore_release, restore_wait) = tokio::sync::oneshot::channel::<()>();
+    let (import_release, import_wait) = tokio::sync::oneshot::channel::<()>();
+    let restore_flag = restore_finished.clone();
     let import_finished = finished.clone();
-    let import = async move {
-        let _ = wait.await;
+    let startup = async move {
+        let _ = restore_wait.await;
+        restore_flag.store(true, Ordering::SeqCst);
+        let _ = import_wait.await;
         import_finished.store(true, Ordering::SeqCst);
     };
     let server = tokio::spawn(async move {
         lucidd::ollama::serve_with_deferred_import(
             listener,
             app,
-            import,
+            startup,
             std::future::pending::<()>(),
         )
         .await
@@ -1542,11 +1549,25 @@ async fn status_api_answers_while_local_model_import_is_still_running() {
     let response = client.get(&url).bearer_auth(&token).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
+        !restore_finished.load(Ordering::SeqCst),
+        "status must answer while the catalog restore is still running"
+    );
+
+    // Release restore only; the import is still blocked.
+    restore_release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !restore_finished.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "restore task did not finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let response = client.get(&url).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
         !finished.load(Ordering::SeqCst),
         "status must answer while the local-model import is still running"
     );
 
-    release.send(()).unwrap();
+    import_release.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !finished.load(Ordering::SeqCst) {
         assert!(Instant::now() < deadline, "import task did not finish");

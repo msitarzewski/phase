@@ -3102,35 +3102,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fit gate for every path that can activate an installed GGUF (startup
     // catalog restore and runtime pulls). A model this computer cannot run is
     // installed and listed but never advertised as loaded.
-    let local_gguf_offer = match startup_probe_task {
-        Some(task) => {
-            let probe = match task.await {
-                Ok(probe) => probe,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "startup hardware probe task failed; probing inline for the local-model fit gate"
-                    );
-                    lucidd::runtime_manager::probe_system(&node_cfg).await
-                }
+    //
+    // The hardware probe runs in the deferred startup task after the API is
+    // bound. Until it finishes this slot stays empty and the gate rejects
+    // every GGUF, so nothing can be activated before the fit check exists.
+    let gguf_hardware: Option<
+        Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
+    > = startup_probe_task
+        .as_ref()
+        .map(|_| Arc::new(std::sync::RwLock::new(None)));
+    let local_gguf_offer = gguf_hardware.as_ref().map(|slot| {
+        let slot = slot.clone();
+        let cfg = node_cfg.clone();
+        lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
+            let guard = slot
+                .read()
+                .map_err(|_| "the local-model fit check is unavailable".to_string())?;
+            let Some(hardware) = guard.as_ref() else {
+                return Err("the local-model fit check is still running".to_string());
             };
-            let cfg = node_cfg.clone();
-            let hardware = probe.hardware;
-            Some(lucidd::content::LocalGgufOfferGate::new(
-                move |size_bytes| {
-                    let offer = lucidd::ollama::local_model_offer(&hardware, &cfg, size_bytes);
-                    if offer.offer {
-                        Ok(())
-                    } else {
-                        Err(offer
-                            .reason
-                            .unwrap_or_else(|| "it does not fit this computer".to_string()))
-                    }
-                },
-            ))
-        }
-        None => None,
-    };
+            let offer = lucidd::ollama::local_model_offer(hardware, &cfg, size_bytes);
+            if offer.offer {
+                Ok(())
+            } else {
+                Err(offer
+                    .reason
+                    .unwrap_or_else(|| "it does not fit this computer".to_string()))
+            }
+        })
+    });
     let content_plane = match content_storage.as_ref() {
         Some((verified_model_dir, artifact_store)) => Some(Arc::new(ContentPlane::new(
             discovery.clone(),
@@ -3489,7 +3489,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Probe the hardware before importing so a model this computer
                 // cannot run is imported and listed but never advertised.
                 let hydration_cfg = node_config_for_hydration.snapshot();
-                let probe = lucidd::runtime_manager::probe_system(&hydration_cfg).await;
+                let probe = match startup_probe_task {
+                    Some(task) => match task.await {
+                        Ok(probe) => probe,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "startup hardware probe task failed; probing inline for the local-model fit gate"
+                            );
+                            lucidd::runtime_manager::probe_system(&hydration_cfg).await
+                        }
+                    },
+                    None => lucidd::runtime_manager::probe_system(&hydration_cfg).await,
+                };
+                // Install the fit gate before the catalog restore below so a
+                // restored GGUF cannot be activated before the probe exists.
+                if let Some(slot) = &gguf_hardware {
+                    match slot.write() {
+                        Ok(mut guard) => *guard = Some(probe.hardware.clone()),
+                        Err(_) => tracing::warn!(
+                            "local-model fit gate lock was poisoned; GGUF activation stays withheld"
+                        ),
+                    }
+                }
                 let mut advertised = 0usize;
                 let mut not_offered = 0usize;
                 for dir in &scan_dirs {

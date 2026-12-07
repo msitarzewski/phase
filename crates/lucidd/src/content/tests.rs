@@ -1226,3 +1226,83 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertise
         .keys()
         .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
 }
+
+/// The hardware probe now runs after the HTTP API is bound, so the fit gate
+/// can exist before the hardware is known. Until the probe lands the gate
+/// withholds every GGUF: the deferred catalog restore must not activate
+/// anything before the fit check exists.
+#[tokio::test]
+async fn deferred_gate_withholds_gguf_until_the_hardware_probe_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dht = Arc::new(TestDht::default());
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    let verified_dir = temp.path().join("verified");
+    let bytes = b"local model blob";
+    let blob = store.add_blob(bytes).unwrap();
+    let cid = ModelCid::from_hex(blob.as_str()).unwrap();
+
+    // A previous run installed the model and checkpointed the catalog.
+    let seed_registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let seed_plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        seed_registry,
+        store.clone(),
+        verified_dir.clone(),
+        ContentPlaneConfig::default(),
+    )
+    .unwrap();
+    seed_plane
+        .register_installed("gemma4-26b", cid, bytes.len() as u64, &None)
+        .await
+        .unwrap();
+    seed_plane.persist_installed_catalog().await.unwrap();
+
+    // Same deferred gate `main` builds: the slot stays empty until the
+    // background hardware probe finishes, and an empty slot withholds.
+    let hardware: Arc<std::sync::RwLock<Option<()>>> = Arc::new(std::sync::RwLock::new(None));
+    let gate_hardware = hardware.clone();
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        registry.clone(),
+        store,
+        verified_dir,
+        ContentPlaneConfig {
+            local_gguf_activation: Some(LocalGgufActivation {
+                context_length: 8_192,
+                max_concurrent: 1,
+                backend: "llama.cpp".to_string(),
+            }),
+            local_gguf_offer: Some(LocalGgufOfferGate::new(
+                move |_size_bytes| match gate_hardware.read().unwrap().as_ref() {
+                    Some(()) => Ok(()),
+                    None => Err("the local-model fit check is still running".to_string()),
+                },
+            )),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let restored = plane.restore_installed_catalog().await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+    assert!(
+        registry.local_models_async().await.is_empty(),
+        "no GGUF may be activated before the fit gate exists"
+    );
+    let reason = registry
+        .unoffered_reason("gemma4-26b")
+        .await
+        .expect("unoffered reason should be recorded");
+    assert!(
+        reason.contains("still running"),
+        "unexpected reason: {reason}"
+    );
+    assert!(dht
+        .records
+        .lock()
+        .unwrap()
+        .keys()
+        .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
+}
