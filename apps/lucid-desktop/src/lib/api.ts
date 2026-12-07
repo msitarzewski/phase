@@ -63,6 +63,8 @@ export interface DaemonStatus {
   cluster_enabled?: boolean;
   cluster_helper_budget_bytes?: number | null;
   disk_budget_bytes?: number | null;
+  model_storage_dir?: string | null;
+  model_storage_is_custom?: boolean;
   device_name?: string | null;
   peer_labels?: Record<string, string>;
   cluster_auto_split?: boolean;
@@ -389,6 +391,7 @@ export interface DesktopUpdateInstall {
 
 export const lucidApi = {
   getOverview: () => invoke<OverviewPayload>("get_overview"),
+  takeoverExistingEngine: () => invoke<OverviewPayload>("takeover_existing_engine"),
   getTelemetry: () => invoke<TelemetryPayload>("get_telemetry"),
   openMonitorWindow: () => invoke<void>("open_monitor_window"),
   setMonitorAlwaysOnTop: (alwaysOnTop: boolean) =>
@@ -437,6 +440,10 @@ export const lucidApi = {
     }),
   addModelFolder: (path: string) => invoke<OverviewPayload>("add_model_folder", { path }),
   removeModelFolder: (path: string) => invoke<OverviewPayload>("remove_model_folder", { path }),
+  chooseModelStorageDir: () => invoke<OverviewPayload | null>("choose_model_storage_dir"),
+  resetModelStorageDir: () => invoke<OverviewPayload>("reset_model_storage_dir"),
+  openAboutLink: (key: "github" | "donate" | "website") =>
+    invoke<void>("open_about_link", { key }),
   updateSettings: (settings: {
     onboarding_completed?: boolean;
     providing_enabled?: boolean;

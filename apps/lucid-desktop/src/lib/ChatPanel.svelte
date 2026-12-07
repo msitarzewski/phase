@@ -42,7 +42,6 @@
     type ContextUsage,
     type TranscriptMessageKind,
   } from "./contextManager";
-  import LumenControls from "./LumenControls.svelte";
   import RichMessage from "./RichMessage.svelte";
   import ToolsHubModal from "./ToolsHubModal.svelte";
 
@@ -119,6 +118,9 @@
     onCopy: (text: string, label: string) => Promise<void>;
     onClose?: () => void;
     onOpenSettings?: () => void;
+    onOpenImageSettings?: () => void;
+    lumenToolsEnabled?: boolean;
+    lumenRefreshKey?: number;
     headerRight?: Snippet;
     historyVersion?: number;
     bare?: boolean;
@@ -139,6 +141,9 @@
     onCopy,
     onClose,
     onOpenSettings,
+    onOpenImageSettings,
+    lumenToolsEnabled = false,
+    lumenRefreshKey = 0,
     headerRight,
     historyVersion = 0,
     bare = false,
@@ -160,7 +165,6 @@
   let lumenSeed = $state("");
   let lumenExecution = $state<"auto" | "local" | "distributed">("auto");
   let lumenReference = $state<string | null>(null);
-  let lumenToolsEnabled = $state(false);
   let imageCommand = $derived(/^\/image(?:\s|$)/i.test(draft.trim()));
   let lumenCanEdit = $derived(lumenStatus.models.some((model) => model.alias === lumenModel && model.profile === "flux3-klein"));
   let lumenReady = $derived(lumenStatus.configured && lumenStatus.models.some((m) => m.alias === lumenModel));
@@ -172,13 +176,26 @@
     if (effectiveTorLocked) return;
     try { applyLumenStatus(await lumenApi.status()); } catch (e) { error = String(e); }
   }
-  function openLumen() {
-    lumenOpen = !lumenOpen;
-    if (lumenOpen) {
-      void refreshLumen();
-      if (!draft.trim()) draft = "/image ";
-    }
+  function closeLumen() {
+    lumenOpen = false;
+    lumenReference = null;
+    if (/^\/image\s*$/i.test(draft.trim())) draft = "";
   }
+  function openLumen() {
+    if (lumenOpen || imageCommand) {
+      closeLumen();
+      return;
+    }
+    lumenOpen = true;
+    void refreshLumen();
+    if (!draft.trim()) draft = "/image ";
+    requestAnimationFrame(() => textareaEl?.focus());
+  }
+  $effect(() => {
+    if (lumenRefreshKey > 0 && !effectiveTorLocked) {
+      void refreshLumen();
+    }
+  });
   function imageToolDefinition() {
     return {
       name: "generate_image", display_name: "Generate image", source: "LUMEN · Engine", safe_auto_approve: false,
@@ -242,6 +259,12 @@
     }
   }
   let localOnly = $state(false);
+  let lumenDistributedUnsupported = $derived(
+    !localOnly &&
+      lumenReady &&
+      (lumenExecution === "distributed" || (lumenExecution === "auto" && lumenStatus.cluster_enabled)) &&
+      lumenStatus.models.find((m) => m.alias === lumenModel)?.profile !== "qwen-image-2.1-turbo"
+  );
   let busy = $state(false);
   let stopping = $state(false);
   let error = $state<string | null>(null);
@@ -2634,56 +2657,164 @@
 
 {#snippet composerCard()}
   <div class="composer-card" class:expanded={composerExpanded}>
-    {#if !effectiveTorLocked}
-      <div class="lumen-bar">
-        <button type="button" class="lumen-button" onclick={openLumen} disabled={busy} aria-expanded={lumenOpen}>✦ Image</button>
-        {#if lumenOpen || imageCommand}
-          <select aria-label="Image model" bind:value={lumenModel} disabled={busy || !lumenStatus.models.length}>
-            {#if !lumenStatus.models.length}<option value="">Import model</option>{/if}
-            {#each lumenStatus.models as model (model.alias)}<option value={model.alias}>{model.alias}</option>{/each}
-          </select>
-          <select aria-label="Image dimensions" bind:value={lumenSize} disabled={busy}>
-            <option value="512x512">512 × 512</option>
-            <option value="768x768">768 × 768</option>
-            <option value="1024x1024">1024 × 1024</option>
-            <option value="1024x768">1024 × 768 · landscape</option>
-            <option value="768x1024">768 × 1024 · portrait</option>
-            <option value="1024x576">1024 × 576 · wide</option>
-            <option value="576x1024">576 × 1024 · tall</option>
-            {#if !["512x512", "768x768", "1024x1024", "1024x768", "768x1024", "1024x576", "576x1024"].includes(lumenSize)}
-              <option value={lumenSize}>{lumenSize.replace("x", " × ")} · custom</option>
-            {/if}
-          </select>
-          <select aria-label="Image execution route" bind:value={lumenExecution} disabled={busy || localOnly}>
-            <option value="auto">Auto (engine policy)</option>
-            <option value="local">Local only</option>
-            <option value="distributed">Trusted Circle · distributed</option>
-          </select>
-          {#if !localOnly && (lumenExecution === "distributed" || (lumenExecution === "auto" && lumenStatus.cluster_enabled)) && lumenStatus.models.find((m) => m.alias === lumenModel)?.profile !== "qwen-image-2.1-turbo"}
-            <small>Distributed slicing currently supports Qwen Image Turbo. Choose Local only for other profiles.</small>
+    {#if !effectiveTorLocked && (lumenOpen || imageCommand)}
+      <div class="lumen-strip" aria-label="Image generation options">
+        {#if !lumenReady}
+          <div class="lumen-setup-row">
+            <div class="lumen-setup-copy">
+              <span class="lumen-status-dot warn" aria-hidden="true"></span>
+              <span>
+                {lumenStatus.configured
+                  ? "Import an image model in Settings to generate images."
+                  : "Image generation isn’t set up yet."}
+              </span>
+            </div>
+            <div class="lumen-strip-actions">
+              <button
+                type="button"
+                class="primary small"
+                disabled={busy}
+                onclick={() => (onOpenImageSettings ?? onOpenSettings)?.()}
+              >
+                Set up in Settings…
+              </button>
+              <button
+                type="button"
+                class="lumen-icon-btn"
+                onclick={closeLumen}
+                disabled={busy}
+                aria-label="Close image mode"
+                title="Exit image mode"
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                  <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        {:else}
+          <div class="lumen-controls-row">
+            <div class="lumen-controls-fields">
+              <span class="lumen-mode-pill">Image</span>
+              <select
+                class="lumen-pill-select"
+                aria-label="Image model"
+                bind:value={lumenModel}
+                disabled={busy || !lumenStatus.models.length}
+              >
+                {#each lumenStatus.models as model (model.alias)}
+                  <option value={model.alias}>{model.alias}</option>
+                {/each}
+              </select>
+              <select
+                class="lumen-pill-select"
+                aria-label="Image dimensions"
+                bind:value={lumenSize}
+                disabled={busy}
+              >
+                <option value="512x512">512 × 512</option>
+                <option value="768x768">768 × 768</option>
+                <option value="1024x1024">1024 × 1024</option>
+                <option value="1024x768">1024 × 768 · Landscape</option>
+                <option value="768x1024">768 × 1024 · Portrait</option>
+                <option value="1024x576">1024 × 576 · Wide</option>
+                <option value="576x1024">576 × 1024 · Tall</option>
+                {#if !["512x512", "768x768", "1024x1024", "1024x768", "768x1024", "1024x576", "576x1024"].includes(lumenSize)}
+                  <option value={lumenSize}>{lumenSize.replace("x", " × ")} · Custom</option>
+                {/if}
+              </select>
+              <select
+                class="lumen-pill-select"
+                aria-label="Image execution route"
+                bind:value={lumenExecution}
+                disabled={busy || localOnly}
+              >
+                <option value="auto">Auto</option>
+                <option value="local">Local Only</option>
+                <option value="distributed">Trusted Circle</option>
+              </select>
+              <input
+                class="lumen-seed-input"
+                type="text"
+                inputmode="numeric"
+                maxlength="10"
+                aria-label="Seed"
+                placeholder="Seed: Auto"
+                bind:value={lumenSeed}
+                disabled={busy}
+              />
+              {#if lumenCanEdit}
+                <button
+                  type="button"
+                  class="lumen-pill-btn"
+                  disabled={busy}
+                  onclick={async () => {
+                    try {
+                      lumenReference = (await lumenApi.pickReference()) ?? lumenReference;
+                      if (lumenReference && !imageCommand) draft = "/image ";
+                    } catch (e) {
+                      error = String(e);
+                    }
+                  }}
+                >
+                  {lumenReference ? "Change PNG…" : "Reference PNG…"}
+                </button>
+              {/if}
+            </div>
+
+            <div class="lumen-strip-actions">
+              <button
+                type="button"
+                class="lumen-icon-btn"
+                onclick={() => (onOpenImageSettings ?? onOpenSettings)?.()}
+                disabled={busy}
+                aria-label="Image settings"
+                title="Image Settings…"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="lumen-icon-btn"
+                onclick={closeLumen}
+                disabled={busy}
+                aria-label="Close image mode"
+                title="Exit image mode"
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                  <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          {#if lumenDistributedUnsupported}
+            <div class="lumen-strip-hint">
+              Distributed slicing currently supports Qwen Image 2.1 Turbo. Choose Local Only for this model.
+            </div>
           {/if}
-          <label>Seed <input class="lumen-seed" type="text" inputmode="numeric" maxlength="10" placeholder="Random" bind:value={lumenSeed} disabled={busy} /></label>
-          <label><input type="checkbox" bind:checked={lumenToolsEnabled} disabled={!lumenReady || busy} /> Allow chat to request images</label>
-          {#if lumenCanEdit}
-            <button type="button" disabled={busy} onclick={async () => {
-              try { lumenReference = (await lumenApi.pickReference()) ?? lumenReference; if (lumenReference && !imageCommand) draft = "/image "; }
-              catch (e) { error = String(e); }
-            }}>Choose reference PNG</button>
+
+          {#if lumenReference}
+            <div class="lumen-ref-strip">
+              <img src={lumenReference} alt="Reference artwork" class="lumen-reference" />
+              <span class="lumen-ref-copy">
+                {lumenCanEdit ? "Editing reference PNG with FLUX.3 Klein" : "Select a FLUX.3 Klein model to edit this reference"}
+              </span>
+              <button
+                type="button"
+                class="lumen-pill-btn ghost"
+                disabled={busy}
+                onclick={() => (lumenReference = null)}
+              >
+                Remove
+              </button>
+            </div>
           {/if}
-          {#if imageCommand && !lumenReady}<small>Configure LUMEN and import a model below.</small>{/if}
         {/if}
       </div>
-      {#if lumenReference && (lumenOpen || imageCommand)}
-        <div class="lumen-bar">
-          <img src={lumenReference} alt="Reference artwork" class="lumen-reference"/>
-          <span>{lumenCanEdit ? "Editing reference with FLUX.3 Klein" : "Select a FLUX.3 Klein model to edit"}</span>
-          <button type="button" disabled={busy} onclick={() => (lumenReference = null)}>Remove reference</button>
-        </div>
-      {/if}
-      {#if lumenOpen || (imageCommand && !lumenReady)}
-        <LumenControls status={lumenStatus} onStatus={applyLumenStatus} disabled={busy} />
-        <div class="lumen-note">Engine-managed image generation · FLUX.3 PNG editing · transient results · save to keep.</div>
-      {/if}
     {/if}
     {#if compacting || contextNotice}
       <div class="context-notice" role="status">
@@ -2784,7 +2915,7 @@
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M6 12.5l4-4 4 4" />
         </svg>
-        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt)}
+        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt || lumenOpen || imageCommand)}
           <span class="tray-active-dot" aria-hidden="true"></span>
         {/if}
       </button>
@@ -2910,6 +3041,27 @@
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
           </button>
+
+          {#if !effectiveTorLocked}
+            <button
+              type="button"
+              class="tray-icon-btn"
+              class:active={lumenOpen || imageCommand}
+              onclick={openLumen}
+              disabled={busy}
+              aria-pressed={lumenOpen || imageCommand}
+              title={lumenOpen || imageCommand
+                ? "Exit Image Generation mode"
+                : "Generate Image (/image)"}
+              aria-label="Generate Image"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+            </button>
+          {/if}
 
           <button
             type="button"
@@ -4662,14 +4814,182 @@
 {/if}
 
 <style>
-  .lumen-bar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; padding: .4rem .65rem; font-size: .75rem; }
-  .lumen-bar button, .lumen-bar select { color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 7px; padding: .3rem .45rem; font: inherit; }
-  .lumen-note { padding: .25rem .65rem .5rem; opacity: .75; font-size: .7rem; }
-  .lumen-result { margin: .5rem 0; max-width: 540px; }
-  .lumen-result img { width: 100%; max-height: 540px; object-fit: contain; border-radius: 10px; }
-  .lumen-result figcaption { font-size: .75rem; opacity: .85; display: flex; flex-wrap: wrap; gap: .5rem; }
-  .lumen-reference { width: 48px; height: 48px; object-fit: contain; border-radius: 5px; }
-  .lumen-seed { width: 6.5rem; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 7px; padding: .3rem; font: inherit; }
+  .lumen-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+
+  .lumen-setup-row,
+  .lumen-controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .lumen-setup-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .lumen-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-secondary);
+  }
+
+  .lumen-status-dot.warn {
+    background: var(--amber);
+  }
+
+  .lumen-controls-fields {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .lumen-mode-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(0, 113, 227, 0.14);
+    color: var(--accent);
+    letter-spacing: 0.01em;
+    flex-shrink: 0;
+  }
+
+  .lumen-pill-select,
+  input.lumen-seed-input,
+  .lumen-pill-btn {
+    height: 28px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    padding: 0 8px;
+    outline: none;
+  }
+
+  .lumen-pill-select:focus,
+  input.lumen-seed-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.16);
+  }
+
+  input.lumen-seed-input {
+    width: 96px;
+  }
+
+  .lumen-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 10px;
+    font-weight: 500;
+  }
+
+  .lumen-strip-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .lumen-icon-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .lumen-icon-btn svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+  }
+
+  .lumen-icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .lumen-strip-hint {
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--amber);
+  }
+
+  .lumen-ref-strip {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+
+  .lumen-reference {
+    width: 34px;
+    height: 34px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .lumen-ref-copy {
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex: 1;
+    min-width: 0;
+  }
+
+  .lumen-result {
+    margin: 8px 0;
+    max-width: 540px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .lumen-result img {
+    width: 100%;
+    max-height: 540px;
+    object-fit: contain;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    display: block;
+  }
+
+  .lumen-result figcaption {
+    font-size: 12px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
 
   .chat-shell {
     display: flex;

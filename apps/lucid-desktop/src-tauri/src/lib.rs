@@ -223,6 +223,8 @@ struct DesktopPrefs {
     window_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_storage_dir: Option<PathBuf>,
 }
 
 impl DesktopPrefs {
@@ -231,6 +233,15 @@ impl DesktopPrefs {
             (Some(w), Some(h)) => sanitize_saved_window_size(w, h),
             _ => None,
         }
+    }
+
+    fn effective_artifact_dir(&self, state_dir: &Path) -> (PathBuf, bool) {
+        if let Some(ref custom) = self.model_storage_dir {
+            if let Ok(valid) = validate_model_storage_dir(custom) {
+                return (valid, true);
+            }
+        }
+        (state_dir.join("artifacts"), false)
     }
 }
 
@@ -247,6 +258,7 @@ impl Default for DesktopPrefs {
             save_chat_history: false,
             window_width: None,
             window_height: None,
+            model_storage_dir: None,
         }
     }
 }
@@ -295,6 +307,10 @@ fn emit_boot_stage(app: &AppHandle, step: &str, pct: u8, label: &str) {
     );
 }
 
+/// Static, PII-free error returned when another `lucidd` holds `identity.key.lock`.
+const ENGINE_ALREADY_RUNNING_MSG: &str =
+    "Another LUCID instance is already running on this device.";
+
 /// Map newly appended `lucidd.log` milestones to static, PII-free boot stage
 /// descriptions without ever surfacing raw log lines, PeerIds, or IP addresses.
 fn classify_boot_log_stage(tail: &str) -> Option<(&'static str, u8, &'static str)> {
@@ -322,6 +338,184 @@ fn classify_boot_log_stage(tail: &str) -> Option<(&'static str, u8, &'static str
     } else {
         None
     }
+}
+
+/// Map newly appended `lucidd.log` startup failure lines to clear, PII-free messages.
+fn classify_boot_error(tail: &str) -> Option<&'static str> {
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("another lucidd instance is already running") {
+        Some(ENGINE_ALREADY_RUNNING_MSG)
+    } else if lower.contains("address already in use") {
+        Some("LUCID's local port is already in use by another process.")
+    } else if lower.contains("permission denied") {
+        Some("LUCID could not access its private data folder (permission denied).")
+    } else {
+        None
+    }
+}
+
+fn read_log_tail_since(log_path: &Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(log_path) else {
+        return String::new();
+    };
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(16 * 1024).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn identity_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("identity.key.lock")
+}
+
+fn identity_pid_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("identity.key.pid")
+}
+
+/// Non-blocking probe checking whether another `lucidd` currently holds
+/// `identity.key.lock`. Never creates the lock file or retains the lock.
+fn is_identity_lock_held(state_dir: &Path) -> bool {
+    let lock_path = identity_lock_path(state_dir);
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+async fn wait_for_identity_lock_release(state_dir: &Path, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if !is_identity_lock_held(state_dir) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    !is_identity_lock_held(state_dir)
+}
+
+fn parse_pid_text(raw: &str) -> Option<u32> {
+    let pid = raw.trim().parse::<u32>().ok()?;
+    if pid <= 1 || pid == std::process::id() {
+        return None;
+    }
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn is_verified_lucidd_pid(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let comm = String::from_utf8_lossy(&output.stdout);
+    let basename = Path::new(comm.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    basename == "lucidd"
+}
+
+#[cfg(windows)]
+fn is_verified_lucidd_pid(pid: u32) -> bool {
+    let mut cmd = std::process::Command::new("tasklist");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(output) = cmd
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    stdout.contains("lucidd.exe")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_verified_lucidd_pid(_pid: u32) -> bool {
+    false
+}
+
+/// Find verified `lucidd` PIDs holding this desktop app's `state_dir` identity.
+/// Checks `identity.key.pid` first, then falls back on Unix to `ps` matching
+/// both `comm == lucidd` and our exact `identity.key` path so older `lucidd`
+/// builds (before `.pid` sidecars) can still be stopped safely.
+fn find_conflicting_lucidd_pids(state_dir: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    if let Ok(raw) = fs::read_to_string(identity_pid_path(state_dir)) {
+        if let Some(pid) = parse_pid_text(&raw) {
+            if is_verified_lucidd_pid(pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    #[cfg(unix)]
+    if pids.is_empty() {
+        let identity_marker = state_dir.join("identity.key");
+        let identity_str = identity_marker.to_string_lossy();
+        if let Ok(output) = std::process::Command::new("/bin/ps")
+            .args(["-axo", "pid=,comm=,args="])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim_start();
+                    let mut parts = trimmed.split_whitespace();
+                    let Some(pid_token) = parts.next() else {
+                        continue;
+                    };
+                    let Some(comm_token) = parts.next() else {
+                        continue;
+                    };
+                    let Some(pid) = parse_pid_text(pid_token) else {
+                        continue;
+                    };
+                    let basename = Path::new(comm_token)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if basename == "lucidd"
+                        && line.contains(identity_str.as_ref())
+                        && !pids.contains(&pid)
+                    {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+    }
+    pids
+}
+
+fn terminate_lucidd_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.args(["/PID", &pid.to_string()]).status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 impl AppController {
@@ -381,6 +575,12 @@ impl AppController {
         }
 
         emit_boot_stage(app, "engine", 14, "Verifying local engine");
+        if is_identity_lock_held(&self.state_dir) {
+            emit_boot_stage(app, "engine", 18, "Waiting for previous engine to finish");
+            if !wait_for_identity_lock_release(&self.state_dir, Duration::from_millis(2500)).await {
+                bail!("{ENGINE_ALREADY_RUNNING_MSG}");
+            }
+        }
         let prefs = self.prefs.lock().await.clone();
         let port = choose_available_loopback_port(prefs.api_port)?;
         let binary = resolve_sidecar_binary(app)?;
@@ -399,8 +599,17 @@ impl AppController {
         let identity_path = self.state_dir.join("identity.key");
         let policy_path = self.state_dir.join("policy.toml");
         let node_config_path = self.state_dir.join("node.toml");
-        let artifact_dir = self.state_dir.join("artifacts");
-        ensure_private_dir(&artifact_dir)?;
+        let (artifact_dir, is_custom_storage) = prefs.effective_artifact_dir(&self.state_dir);
+        if is_custom_storage {
+            fs::create_dir_all(&artifact_dir).with_context(|| {
+                format!(
+                    "failed to prepare model storage directory {}",
+                    artifact_dir.display()
+                )
+            })?;
+        } else {
+            ensure_private_dir(&artifact_dir)?;
+        }
 
         let mut cmd = Command::new(&binary);
         cmd.env_clear();
@@ -502,26 +711,23 @@ impl AppController {
         while tokio::time::Instant::now() < deadline {
             if let Some(d) = guard.as_mut() {
                 if let Some(status) = d.child.try_wait()? {
+                    let tail = read_log_tail_since(&log_path, log_start_offset);
                     drop(guard);
                     self.stop_daemon().await;
+                    if let Some(reason) = classify_boot_error(&tail) {
+                        bail!("{reason}");
+                    }
                     bail!(
                         "LUCID local engine exited during startup ({status}). See {}",
                         log_path.display()
                     );
                 }
             }
-            if let Ok(mut file) = fs::File::open(&log_path) {
-                use std::io::{Read, Seek, SeekFrom};
-                if file.seek(SeekFrom::Start(log_start_offset)).is_ok() {
-                    let mut buf = Vec::new();
-                    let _ = file.take(16 * 1024).read_to_end(&mut buf);
-                    let tail = String::from_utf8_lossy(&buf);
-                    if let Some((step, pct, label)) = classify_boot_log_stage(&tail) {
-                        if pct > last_stage_pct {
-                            last_stage_pct = pct;
-                            emit_boot_stage(app, step, pct, label);
-                        }
-                    }
+            let tail = read_log_tail_since(&log_path, log_start_offset);
+            if let Some((step, pct, label)) = classify_boot_log_stage(&tail) {
+                if pct > last_stage_pct {
+                    last_stage_pct = pct;
+                    emit_boot_stage(app, step, pct, label);
                 }
             }
             if let Ok(resp) = self.http.get(&health_url).send().await {
@@ -1486,6 +1692,31 @@ async fn get_overview(
     build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn takeover_existing_engine(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let _update = ctrl.settings_update.lock().await;
+    ctrl.stop_daemon().await;
+    if is_identity_lock_held(&ctrl.state_dir) {
+        emit_boot_stage(&app, "engine", 16, "Stopping previous LUCID engine");
+        let pids = find_conflicting_lucidd_pids(&ctrl.state_dir);
+        for pid in pids {
+            terminate_lucidd_pid(pid);
+        }
+        if !wait_for_identity_lock_release(&ctrl.state_dir, Duration::from_secs(4)).await {
+            return Err(
+                "Could not stop the other LUCID engine automatically. Quit the other LUCID window and try again."
+                    .to_string(),
+            );
+        }
+    }
+    build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
+}
+
 async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_json::Value> {
     let (port, _token) = ctrl.ensure_started(app).await?;
     let prefs = ctrl.prefs.lock().await.clone();
@@ -1547,6 +1778,15 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         obj.insert(
             "chat_auto_compact".to_string(),
             serde_json::json!(prefs.chat_auto_compact),
+        );
+        let (active_storage_dir, storage_is_custom) = prefs.effective_artifact_dir(&ctrl.state_dir);
+        obj.insert(
+            "model_storage_dir".to_string(),
+            serde_json::json!(active_storage_dir.display().to_string()),
+        );
+        obj.insert(
+            "model_storage_is_custom".to_string(),
+            serde_json::json!(storage_is_custom),
         );
     }
 
@@ -1737,6 +1977,117 @@ async fn remove_model_folder(
     build_overview(&app, &ctrl).await.map_err(|e| e.to_string())
 }
 
+fn validate_model_storage_dir(path: &Path) -> Result<PathBuf> {
+    if !path.is_dir() {
+        bail!("Selected model storage folder does not exist or is not a directory.");
+    }
+    let canonical = path
+        .canonicalize()
+        .context("Failed to resolve selected model storage folder.")?;
+    if canonical.parent().is_none() {
+        bail!("Please choose a folder inside a drive rather than the filesystem root.");
+    }
+    #[cfg(unix)]
+    {
+        let forbidden = [
+            "/System",
+            "/Library/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/var",
+            "/dev",
+            "/proc",
+            "/sys",
+        ];
+        for prefix in forbidden {
+            if canonical == Path::new(prefix) || canonical.starts_with(prefix) {
+                bail!("System directories cannot be used for model storage.");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let lower = canonical.to_string_lossy().to_ascii_lowercase();
+        for forbidden in ["\\windows", "\\program files", "\\programdata"] {
+            if lower.contains(forbidden) {
+                bail!("System directories cannot be used for model storage.");
+            }
+        }
+    }
+    let probe = canonical.join(format!(
+        ".lucid-write-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&probe, b"ok")
+        .context("Selected folder is not writable. Choose a writable folder or drive.")?;
+    let _ = fs::remove_file(&probe);
+    Ok(canonical)
+}
+
+#[tauri::command]
+async fn choose_model_storage_dir(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<Option<serde_json::Value>, String> {
+    require_main_window(&window)?;
+    let dialog_app = app.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let Some(folder) = dialog_app
+            .dialog()
+            .file()
+            .set_title("Choose Model Storage Folder")
+            .blocking_pick_folder()
+        else {
+            return Ok::<Option<PathBuf>, anyhow::Error>(None);
+        };
+        let path = folder
+            .into_path()
+            .map_err(|_| anyhow!("Selected folder must be a local filesystem path."))?;
+        Ok(Some(validate_model_storage_dir(&path)?))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let Some(valid_dir) = picked else {
+        return Ok(None);
+    };
+
+    let _update = ctrl.settings_update.lock().await;
+    let mut next = ctrl.prefs.lock().await.clone();
+    next.model_storage_dir = Some(valid_dir);
+    let overview = ctrl
+        .restart_with_prefs(next, || async {
+            ctrl.stop_daemon().await;
+            build_overview(&app, &ctrl).await
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(overview))
+}
+
+#[tauri::command]
+async fn reset_model_storage_dir(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let _update = ctrl.settings_update.lock().await;
+    let mut next = ctrl.prefs.lock().await.clone();
+    next.model_storage_dir = None;
+    ctrl.restart_with_prefs(next, || async {
+        ctrl.stop_daemon().await;
+        build_overview(&app, &ctrl).await
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 fn settings_response_requires_restart(response: &serde_json::Value) -> bool {
     response.get("restart_required").and_then(|v| v.as_bool()) == Some(true)
 }
@@ -1879,6 +2230,38 @@ async fn join_invite(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+const ABOUT_GITHUB_URL: &str = "https://github.com/msitarzewski/phase";
+const ABOUT_DONATE_URL: &str = "https://github.com/sponsors/msitarzewski";
+const ABOUT_WEBSITE_URL: &str = "https://msitarzewski.com";
+
+fn resolve_about_link_url(key: &str) -> Result<&'static str> {
+    match key {
+        "github" => Ok(ABOUT_GITHUB_URL),
+        "donate" => Ok(ABOUT_DONATE_URL),
+        "website" => Ok(ABOUT_WEBSITE_URL),
+        _ => bail!("Unsupported About link key."),
+    }
+}
+
+#[tauri::command]
+async fn open_about_link(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    key: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    if configured_tor_socks5_proxy()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("External links are disabled in Tor mode. Copy the URL instead.".to_string());
+    }
+    let url = resolve_about_link_url(key.trim()).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser: {e}"))
 }
 
 #[tauri::command]
@@ -3311,6 +3694,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,
+            takeover_existing_engine,
             get_popover_state,
             toggle_sharing,
             complete_onboarding,
@@ -3330,9 +3714,12 @@ pub fn run() {
             setup_runtime,
             add_model_folder,
             remove_model_folder,
+            choose_model_storage_dir,
+            reset_model_storage_dir,
             update_settings,
             create_invite,
             join_invite,
+            open_about_link,
             open_chat,
             lumen::lumen_status,
             lumen::lumen_configure_runtime,
@@ -4101,5 +4488,89 @@ mod tests {
         let encoded = serde_json::to_string(&prefs).unwrap();
         let decoded: DesktopPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.saved_window_size(), Some((1280, 860)));
+    }
+
+    #[test]
+    fn identity_lock_probe_and_boot_error_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !is_identity_lock_held(dir.path()),
+            "missing lock file must not report held"
+        );
+
+        let lock_path = identity_lock_path(dir.path());
+        let holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().expect("acquire test lock");
+        assert!(
+            is_identity_lock_held(dir.path()),
+            "actively locked identity.key.lock must report held"
+        );
+        drop(holder);
+        assert!(
+            !is_identity_lock_held(dir.path()),
+            "released lock must no longer report held"
+        );
+
+        assert_eq!(
+            classify_boot_error(
+                r#"Error: "another lucidd instance is already running for this identity""#
+            ),
+            Some(ENGINE_ALREADY_RUNNING_MSG)
+        );
+        assert_eq!(
+            classify_boot_error("failed to bind: Address already in use"),
+            Some("LUCID's local port is already in use by another process.")
+        );
+        assert_eq!(classify_boot_error("unrelated startup log line"), None);
+
+        assert_eq!(parse_pid_text("0"), None);
+        assert_eq!(parse_pid_text("1"), None);
+        assert_eq!(parse_pid_text(&std::process::id().to_string()), None);
+        assert_eq!(parse_pid_text("99999\n"), Some(99999));
+    }
+
+    #[test]
+    fn model_storage_dir_validation_and_prefs_fallback() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let custom_dir = tempfile::tempdir().unwrap();
+
+        let valid = validate_model_storage_dir(custom_dir.path()).expect("writable temp dir ok");
+        assert_eq!(valid, custom_dir.path().canonicalize().unwrap());
+
+        let missing = custom_dir.path().join("does-not-exist");
+        assert!(validate_model_storage_dir(&missing).is_err());
+
+        #[cfg(unix)]
+        assert!(validate_model_storage_dir(Path::new("/")).is_err());
+
+        let prefs = DesktopPrefs {
+            model_storage_dir: Some(valid.clone()),
+            ..Default::default()
+        };
+        let (resolved, is_custom) = prefs.effective_artifact_dir(state_dir.path());
+        assert!(is_custom);
+        assert_eq!(resolved, valid);
+
+        // If a previously selected external drive is disconnected, fall back cleanly.
+        let disconnected = DesktopPrefs {
+            model_storage_dir: Some(missing),
+            ..Default::default()
+        };
+        let (fallback, fallback_custom) = disconnected.effective_artifact_dir(state_dir.path());
+        assert!(!fallback_custom);
+        assert_eq!(fallback, state_dir.path().join("artifacts"));
+
+        assert_eq!(resolve_about_link_url("github").unwrap(), ABOUT_GITHUB_URL);
+        assert_eq!(resolve_about_link_url("donate").unwrap(), ABOUT_DONATE_URL);
+        assert_eq!(
+            resolve_about_link_url("website").unwrap(),
+            ABOUT_WEBSITE_URL
+        );
+        assert!(resolve_about_link_url("https://evil.example").is_err());
     }
 }

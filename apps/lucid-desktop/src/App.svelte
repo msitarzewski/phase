@@ -26,12 +26,36 @@
     statusPillText,
   } from "./lib/format";
   import ChatPanel from "./lib/ChatPanel.svelte";
-  let imageWorkspace = $state(false);
+  import LumenControls from "./lib/LumenControls.svelte";
+  import { lumenApi, type LumenStatus } from "./lib/lumenClient";
   import { chatHistoryApi, type ChatHistoryConfig } from "./lib/chatClient";
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
+  let imageWorkspace = $state(false);
+  let settingsTab = $state<"general" | "resources" | "chat" | "images" | "about">("general");
+  let deviceNameDraft = $state("");
+  let savingDeviceName = $state(false);
+  let changingModelStorage = $state(false);
+  let modelStorageError = $state<string | null>(null);
+  let lumenStatus = $state<LumenStatus>({
+    configured: false,
+    max_vram_gib: 8,
+    cluster_enabled: false,
+    distributed_ready: false,
+    models: [],
+  });
+  let lumenLoading = $state(false);
+  let lumenError = $state<string | null>(null);
+  let lumenToolsEnabled = $state(false);
+  let lumenRefreshKey = $state(0);
+
   let overview = $state<OverviewPayload | null>(null);
   let loading = $state(true);
+  let bootError = $state<string | null>(null);
+  let replacingEngine = $state(false);
+  let engineConflict = $derived(
+    Boolean(bootError && bootError.toLowerCase().includes("already running"))
+  );
   let busy = $state(false);
   let runtimeBusy = $state(false);
   let errorBanner = $state<string | null>(null);
@@ -374,10 +398,10 @@
   });
 
   $effect(() => {
-    if (showBootLoading && !loading) {
+    if (showBootLoading && !loading && !bootError) {
       if (!bootPollTimer) {
         bootPollTimer = setInterval(() => {
-          if (document.hidden) return;
+          if (document.hidden || bootError) return;
           void refresh(true);
           if (overview?.status.cluster_enabled) {
             void loadClusterStatus(true);
@@ -401,16 +425,51 @@
     try {
       const data = await lucidApi.getOverview();
       overview = data;
+      bootError = null;
       if (!showSettingsModal) chatUrlDraft = data.status.chat_app_url;
       if (!selectedId || !data.models.some((m) => m.id === selectedId)) {
         selectedId = data.models[0]?.id ?? null;
       }
       if (!silent) errorBanner = null;
     } catch (err) {
-      if (!silent) {
-        errorBanner = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!overview) {
+        bootError = msg;
+      } else if (!silent) {
+        errorBanner = msg;
       }
     } finally {
+      loading = false;
+    }
+  }
+
+  async function handleRetryBoot() {
+    bootError = null;
+    errorBanner = null;
+    liveBootStage = null;
+    loading = true;
+    await refresh(false);
+  }
+
+  async function handleTakeoverEngine() {
+    replacingEngine = true;
+    bootError = null;
+    errorBanner = null;
+    liveBootStage = { step: "engine", pct: 16, label: "Stopping previous LUCID engine" };
+    loading = true;
+    try {
+      const data = await lucidApi.takeoverExistingEngine();
+      overview = data;
+      bootError = null;
+      if (!showSettingsModal) chatUrlDraft = data.status.chat_app_url;
+      if (!selectedId || !data.models.some((m) => m.id === selectedId)) {
+        selectedId = data.models[0]?.id ?? null;
+      }
+      showToast("Connected to local engine");
+    } catch (err) {
+      bootError = err instanceof Error ? err.message : String(err);
+    } finally {
+      replacingEngine = false;
       loading = false;
     }
   }
@@ -477,7 +536,7 @@
       void handleCheckForUpdate(true);
     }
     pollTimer = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || bootError) return;
       void refresh(true);
       if (showClusterModal || showSettingsModal) void loadClusterStatus(true);
     }, 10000);
@@ -503,9 +562,9 @@
       } else if (action === "pair") {
         showJoinModal = true;
       } else if (action === "onboarding") {
-        showAdjustOnboarding = true;
+        handleOpenSettings("resources");
       } else if (action === "settings") {
-        handleOpenSettings();
+        handleOpenSettings("general");
       }
     });
   });
@@ -846,12 +905,21 @@
     }
   }
 
+  let lumenOnboardProbed = $state(false);
+  $effect(() => {
+    if (showOnboarding && !overview?.status.tor_socks5_active && !lumenOnboardProbed) {
+      lumenOnboardProbed = true;
+      void refreshLumenStatus();
+    }
+  });
+
   async function handleCompleteOnboarding(args: {
     sharing_enabled: boolean;
     memory_budget_bytes: number | null;
     disk_budget_bytes: number | null;
     device_name: string | null;
     open_pairing?: boolean;
+    install_image_runtime?: boolean;
   }) {
     try {
       busy = true;
@@ -863,19 +931,67 @@
         device_name: args.device_name,
       });
       showAdjustOnboarding = false;
+      let imageRuntimeInstalled = false;
+      let imageRuntimeFailed = false;
+      if (args.install_image_runtime && !overview?.status.tor_socks5_active) {
+        try {
+          const nextLumen = await lumenApi.installRuntime();
+          handleLumenStatusUpdate(nextLumen);
+          imageRuntimeInstalled = true;
+        } catch {
+          imageRuntimeFailed = true;
+        }
+      }
       if (args.open_pairing) {
         showJoinModal = true;
       }
       showToast(
-        args.sharing_enabled
-          ? "LUCID is ready — running quietly in your menubar"
-          : "LUCID is ready in Client Mode"
+        showSettingsModal
+          ? args.sharing_enabled
+            ? "Saved memory & disk limits"
+            : "Saved — switched to Client Mode"
+          : imageRuntimeInstalled
+            ? "LUCID is ready with local image generation"
+            : imageRuntimeFailed
+              ? "LUCID is ready — retry Image Runtime in Settings → Images"
+              : args.sharing_enabled
+                ? "LUCID is ready — running quietly in your menubar"
+                : "LUCID is ready in Client Mode"
       );
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
       runtimeBusy = false;
+    }
+  }
+
+  async function handleChooseModelStorageDir() {
+    changingModelStorage = true;
+    modelStorageError = null;
+    try {
+      const updated = await lucidApi.chooseModelStorageDir();
+      if (updated) {
+        overview = updated;
+        showToast("Model storage location updated");
+      }
+    } catch (err) {
+      modelStorageError = err instanceof Error ? err.message : String(err);
+    } finally {
+      changingModelStorage = false;
+    }
+  }
+
+  async function handleResetModelStorageDir() {
+    changingModelStorage = true;
+    modelStorageError = null;
+    try {
+      overview = await lucidApi.resetModelStorageDir();
+      showToast("Model storage reset to default folder");
+    } catch (err) {
+      modelStorageError = err instanceof Error ? err.message : String(err);
+    } finally {
+      changingModelStorage = false;
     }
   }
 
@@ -1127,11 +1243,77 @@
     showTourModal = true;
   }
 
-  function handleOpenSettings() {
+  async function refreshLumenStatus() {
+    if (overview?.status.tor_socks5_active) return;
+    lumenLoading = true;
+    lumenError = null;
+    try {
+      lumenStatus = await lumenApi.status();
+    } catch (err) {
+      lumenError = err instanceof Error ? err.message : String(err);
+    } finally {
+      lumenLoading = false;
+    }
+  }
+
+  function handleLumenStatusUpdate(next: LumenStatus) {
+    lumenStatus = next;
+    lumenError = null;
+    lumenRefreshKey += 1;
+  }
+
+  async function handleSaveDeviceName() {
+    if (!overview || overview.status.tor_socks5_active) return;
+    const trimmed = deviceNameDraft.trim();
+    savingDeviceName = true;
+    errorBanner = null;
+    try {
+      const status = await lucidApi.updateSettings({ device_name: trimmed || null });
+      if (overview) overview = { ...overview, status };
+      deviceNameDraft = (status.device_name ?? overview?.probe?.hardware.device_name ?? "").trim();
+      showToast(
+        trimmed ? `Saved device name (${trimmed})` : "Reset device name to system default"
+      );
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingDeviceName = false;
+    }
+  }
+
+  async function handleOpenAboutLink(
+    key: "github" | "donate" | "website",
+    fallbackUrl: string,
+    label: string
+  ) {
+    if (overview?.status.tor_socks5_active) {
+      await copyText(fallbackUrl, label);
+      return;
+    }
+    try {
+      await lucidApi.openAboutLink(key);
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function handleOpenSettings(
+    tab: "general" | "resources" | "chat" | "images" | "about" = "general"
+  ) {
     chatUrlDraft = overview?.status.chat_app_url ?? chatUrlDraft;
+    deviceNameDraft = (
+      overview?.status.device_name ??
+      overview?.probe?.hardware.device_name ??
+      ""
+    ).trim();
+    modelStorageError = null;
+    settingsTab = overview?.status.tor_socks5_active && tab === "images" ? "general" : tab;
     showSettingsModal = true;
     void loadClusterStatus(true);
     void refreshChatHistoryConfig();
+    if (!overview?.status.tor_socks5_active) {
+      void refreshLumenStatus();
+    }
   }
 
   function handleOpenCluster() {
@@ -1754,7 +1936,11 @@
           role="menuitem"
           onclick={() => {
             showAppMenu = false;
-            showAboutModal = true;
+            if (overview) {
+              handleOpenSettings("about");
+            } else {
+              showAboutModal = true;
+            }
           }}
         >
           <span>About LUCID</span>
@@ -1784,7 +1970,10 @@
         {visionModels}
         initialModel={chatInitialModel}
         onCopy={copyText}
-        onOpenSettings={handleOpenSettings}
+        onOpenSettings={() => handleOpenSettings("general")}
+        onOpenImageSettings={() => handleOpenSettings("images")}
+        {lumenToolsEnabled}
+        {lumenRefreshKey}
         headerRight={appMenuDropdown}
         {historyVersion}
         bare
@@ -1794,6 +1983,56 @@
         outputTokenLimit={overview?.status.chat_max_output_tokens}
         autoCompact={overview?.status.chat_auto_compact ?? true}
       />
+    {:else if bootError && !overview}
+      <div class="welcome-stage">
+        <div class="welcome-topbar">
+          {@render appMenuDropdown()}
+        </div>
+        <div class="consumer-empty">
+          <div class="consumer-card welcome-hero-card boot-error-card" role="alert">
+            <div class="welcome-logo-tile" aria-hidden="true">
+              <img src={lucidLogo} alt="" width="48" height="48" />
+            </div>
+            <h1>{engineConflict ? "LUCID is Already Running" : "Couldn’t Start Local Engine"}</h1>
+            <p class="subtitle">
+              {#if engineConflict}
+                Another LUCID window or background engine is currently using this device’s identity.
+                Switch to the open window, or replace the running engine to continue here.
+              {:else}
+                {bootError}
+              {/if}
+            </p>
+            <div class="consumer-actions">
+              {#if engineConflict}
+                <button
+                  type="button"
+                  class="primary"
+                  onclick={handleTakeoverEngine}
+                  disabled={replacingEngine || loading}
+                >
+                  {replacingEngine ? "Replacing Engine…" : "Replace Running Engine"}
+                </button>
+                <button
+                  type="button"
+                  onclick={handleRetryBoot}
+                  disabled={replacingEngine || loading}
+                >
+                  Try Again
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="primary"
+                  onclick={handleRetryBoot}
+                  disabled={loading}
+                >
+                  Try Again
+                </button>
+              {/if}
+            </div>
+          </div>
+        </div>
+      </div>
     {:else if showBootLoading}
       <div class="welcome-stage">
         <div class="welcome-topbar">
@@ -1852,7 +2091,16 @@
     {:else}
       <div class="welcome-stage">
         <div class="welcome-topbar">
-          <button type="button" class="ghost" onclick={() => (imageWorkspace = true)}>✦ Create image</button>
+          {#if !overview?.status.tor_socks5_active}
+            <button type="button" class="ghost welcome-image-btn" onclick={() => (imageWorkspace = true)}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+              <span>Create Image</span>
+            </button>
+          {/if}
           {@render appMenuDropdown()}
         </div>
         <div class="consumer-empty">
@@ -1971,7 +2219,7 @@
         <button
           type="button"
           class="footer-link-btn accent"
-          onclick={handleOpenSettings}
+          onclick={() => handleOpenSettings("general")}
           title={`Update available: ${updateCheck.latest_tag}`}
         >
           Update {updateCheck.latest_tag}
@@ -2495,6 +2743,16 @@
     status={overview.status}
     {busy}
     adjustMode={showAdjustOnboarding && overview.status.onboarding_completed}
+    canInstallImageRuntime={Boolean(
+      !overview.status.tor_socks5_active &&
+        lumenStatus.managed_runtime_available &&
+        !lumenStatus.configured
+    )}
+    storageDir={overview.status.model_storage_dir ?? null}
+    storageIsCustom={Boolean(overview.status.model_storage_is_custom)}
+    storageBusy={changingModelStorage}
+    onChooseStorageDir={handleChooseModelStorageDir}
+    onResetStorageDir={handleResetModelStorageDir}
     onComplete={handleCompleteOnboarding}
     onCancel={() => (showAdjustOnboarding = false)}
   />
@@ -3261,313 +3519,590 @@
   </div>
 {/if}
 
-<!-- Settings & Safety Modal -->
+<!-- Settings & Safety Modal (macOS System Settings Sidebar Layout) -->
 {#if showSettingsModal && overview}
   <div class="backdrop">
-    <div class="modal wide settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-      <div class="modal-head">
-        <h2 id="settings-title">{clientOnlyMode ? "Settings" : "Settings & Safety"}</h2>
-        {@render modalCloseBtn(() => (showSettingsModal = false))}
-      </div>
-
-      {#if !clientOnlyMode}
-        <div class="card compact">
-          <div class="toggle-row">
-            <div>
-              <div class="row-label">Pause all providing</div>
-              <div class="row-help">Immediately refuse remote requests while keeping local chat working</div>
-            </div>
-            <button
-              onclick={() =>
-                handleTogglePolicy(
-                  { manual_pause: !overview?.status.policy.manual_pause },
-                  overview?.status.policy.manual_pause ? "Providing resumed" : "Providing paused"
-                )}
-            >
-              {overview.status.policy.manual_pause ? "Resume" : "Pause"}
-            </button>
-          </div>
-
-          <div class="divider"></div>
-
-          <div class="toggle-row">
-            <div>
-              <div class="row-label">Auto-pause on battery</div>
-              <div class="row-help">Protects laptop battery life automatically</div>
-            </div>
-            <button
-              onclick={() =>
-                handleTogglePolicy(
-                  { auto_pause_on_battery: !overview?.status.policy.auto_pause_on_battery },
-                  "Updated battery protection"
-                )}
-            >
-              {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
-            </button>
-          </div>
-        </div>
-      {/if}
-
-      <div class="card compact">
-        <div class="toggle-row">
-          <div>
-            <div class="row-label">Appearance</div>
-            <div class="row-help">Choose Light, Dark, or match your system appearance</div>
-          </div>
-          <div class="theme-segmented" role="radiogroup" aria-label="Appearance">
-            {#each (["system", "light", "dark"] as const) as option (option)}
-              <button
-                type="button"
-                class="theme-seg-btn"
-                class:active={themePref === option}
-                role="radio"
-                aria-checked={themePref === option}
-                disabled={savingTheme}
-                onclick={() => handleThemeChange(option)}
-              >
-                {option === "system" ? "System" : option === "light" ? "Light" : "Dark"}
-              </button>
-            {/each}
-          </div>
+    <div class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <aside class="settings-sidebar" aria-label="Settings categories">
+        <div class="settings-sidebar-head">
+          <h2 id="settings-title">{clientOnlyMode ? "Settings" : "Settings"}</h2>
         </div>
 
-        <div class="divider"></div>
-
-        <div class="toggle-row">
-          <div>
-            <div class="row-label">Save chats locally</div>
-            <div class="row-help">
-              {#if chatHistoryConfig.tor_locked || overview.status.tor_socks5_active}
-                Disabled in Tor / TailsOS mode — chats stay strictly in RAM.
-              {:else if chatHistoryConfig.enabled}
-                Conversations and folders are saved privately on this device ({chatHistoryConfig.thread_count} saved).
-              {:else}
-                Off by default — chats stay in RAM unless you enable local history.
-              {/if}
-            </div>
-          </div>
-          <div class="settings-inline-actions">
-            <button
-              type="button"
-              disabled={savingChatHistory || chatHistoryConfig.tor_locked || Boolean(overview.status.tor_socks5_active)}
-              onclick={() => handleToggleSaveChats(!chatHistoryConfig.enabled)}
-            >
-              {chatHistoryConfig.enabled ? "On" : "Off"}
-            </button>
-            {#if !chatHistoryConfig.tor_locked && !overview.status.tor_socks5_active && chatHistoryConfig.thread_count > 0}
-              <button
-                type="button"
-                class="ghost danger-text"
-                disabled={savingChatHistory}
-                onclick={handleClearChatHistory}
-              >
-                Clear
-              </button>
+        <div class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+          <button
+            type="button"
+            role="tab"
+            class="settings-nav-item"
+            class:active={settingsTab === "general"}
+            aria-selected={settingsTab === "general"}
+            onclick={() => (settingsTab = "general")}
+          >
+            <span class="settings-nav-icon general" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">General</span>
+            {#if updateCheck?.update_available}
+              <span class="settings-nav-badge" aria-label="Update available"></span>
             {/if}
-          </div>
-        </div>
-      </div>
+          </button>
 
-      {#if !clientOnlyMode}
-        <div class="card compact">
-          <div class="toggle-row">
-            <div>
-              <div class="row-label">Memory &amp; Disk Comfort Limits</div>
-              <div class="row-help">
-                Adjust how much memory and disk space LUCID is allowed to use on this device.
+          <button
+            type="button"
+            role="tab"
+            class="settings-nav-item"
+            class:active={settingsTab === "resources"}
+            aria-selected={settingsTab === "resources"}
+            onclick={() => (settingsTab = "resources")}
+          >
+            <span class="settings-nav-icon resources" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="2" />
+                <rect x="9" y="9" width="6" height="6" />
+                <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Memory &amp; Disk</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="settings-nav-item"
+            class:active={settingsTab === "chat"}
+            aria-selected={settingsTab === "chat"}
+            onclick={() => (settingsTab = "chat")}
+          >
+            <span class="settings-nav-icon chat" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14" />
+                <line x1="4" y1="10" x2="4" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12" y2="3" />
+                <line x1="20" y1="21" x2="20" y2="16" />
+                <line x1="20" y1="12" x2="20" y2="3" />
+                <line x1="2" y1="14" x2="6" y2="14" />
+                <line x1="10" y1="8" x2="14" y2="8" />
+                <line x1="18" y1="16" x2="22" y2="16" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">{clientOnlyMode ? "Chat" : "Chat & Engine"}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="settings-nav-item"
+            class:active={settingsTab === "images"}
+            aria-selected={settingsTab === "images"}
+            onclick={() => {
+              settingsTab = "images";
+              if (!overview?.status.tor_socks5_active) void refreshLumenStatus();
+            }}
+          >
+            <span class="settings-nav-icon images" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m21 15-5-5L5 21" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">Images</span>
+            {#if !overview.status.tor_socks5_active && lumenStatus.configured && lumenStatus.models.length > 0}
+              <span class="settings-nav-dot ready" aria-hidden="true"></span>
+            {/if}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            class="settings-nav-item"
+            class:active={settingsTab === "about"}
+            aria-selected={settingsTab === "about"}
+            onclick={() => (settingsTab = "about")}
+          >
+            <span class="settings-nav-icon about" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9" />
+                <line x1="12" y1="16" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12.01" y2="8" />
+              </svg>
+            </span>
+            <span class="settings-nav-label">About</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="settings-main">
+        <div class="settings-pane-header">
+          <h3>
+            {settingsTab === "general"
+              ? "General"
+              : settingsTab === "resources"
+                ? "Memory & Disk"
+                : settingsTab === "chat"
+                  ? clientOnlyMode
+                    ? "Chat"
+                    : "Chat & Engine"
+                  : settingsTab === "images"
+                    ? "Images"
+                    : "About LUCID"}
+          </h3>
+          {@render modalCloseBtn(() => (showSettingsModal = false))}
+        </div>
+
+        <div class="settings-body" role="tabpanel">
+          {#if settingsTab === "general"}
+            {#if !overview.status.tor_socks5_active}
+              <div class="card compact">
+                <div class="toggle-row">
+                  <div>
+                    <label class="row-label" for="settings-device-name">Device Name</label>
+                    <div class="row-help">
+                      Shown to devices in your Trusted Circle (defaults to this system’s name).
+                    </div>
+                  </div>
+                  <div class="settings-device-name-field">
+                    <input
+                      id="settings-device-name"
+                      type="text"
+                      class="device-label-input"
+                      maxlength="64"
+                      placeholder={overview.probe?.hardware.device_name ?? "This Device"}
+                      bind:value={deviceNameDraft}
+                      disabled={savingDeviceName || busy}
+                      onkeydown={(e) => {
+                        if (e.key === "Enter") void handleSaveDeviceName();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={savingDeviceName || busy}
+                      onclick={() => void handleSaveDeviceName()}
+                    >
+                      {savingDeviceName ? "Saving…" : "Save"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            {/if}
+
+            {#if !clientOnlyMode}
+              <div class="card compact">
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label">Pause all providing</div>
+                    <div class="row-help">Immediately refuse remote requests while keeping local chat working</div>
+                  </div>
+                  <button
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { manual_pause: !overview?.status.policy.manual_pause },
+                        overview?.status.policy.manual_pause ? "Providing resumed" : "Providing paused"
+                      )}
+                  >
+                    {overview.status.policy.manual_pause ? "Resume" : "Pause"}
+                  </button>
+                </div>
+
+                <div class="divider"></div>
+
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label">Auto-pause on battery</div>
+                    <div class="row-help">Protects laptop battery life automatically</div>
+                  </div>
+                  <button
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { auto_pause_on_battery: !overview?.status.policy.auto_pause_on_battery },
+                        "Updated battery protection"
+                      )}
+                  >
+                    {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            <div class="card compact">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Appearance</div>
+                  <div class="row-help">Choose Light, Dark, or match your system appearance</div>
+                </div>
+                <div class="theme-segmented" role="radiogroup" aria-label="Appearance">
+                  {#each (["system", "light", "dark"] as const) as option (option)}
+                    <button
+                      type="button"
+                      class="theme-seg-btn"
+                      class:active={themePref === option}
+                      role="radio"
+                      aria-checked={themePref === option}
+                      disabled={savingTheme}
+                      onclick={() => handleThemeChange(option)}
+                    >
+                      {option === "system" ? "System" : option === "light" ? "Light" : "Dark"}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Save chats locally</div>
+                  <div class="row-help">
+                    {#if chatHistoryConfig.tor_locked || overview.status.tor_socks5_active}
+                      Disabled in Tor / TailsOS mode — chats stay strictly in RAM.
+                    {:else if chatHistoryConfig.enabled}
+                      Conversations and folders are saved privately on this device ({chatHistoryConfig.thread_count} saved).
+                    {:else}
+                      Off by default — chats stay in RAM unless you enable local history.
+                    {/if}
+                  </div>
+                </div>
+                <div class="settings-inline-actions">
+                  <button
+                    type="button"
+                    disabled={savingChatHistory || chatHistoryConfig.tor_locked || Boolean(overview.status.tor_socks5_active)}
+                    onclick={() => handleToggleSaveChats(!chatHistoryConfig.enabled)}
+                  >
+                    {chatHistoryConfig.enabled ? "On" : "Off"}
+                  </button>
+                  {#if !chatHistoryConfig.tor_locked && !overview.status.tor_socks5_active && chatHistoryConfig.thread_count > 0}
+                    <button
+                      type="button"
+                      class="ghost danger-text"
+                      disabled={savingChatHistory}
+                      onclick={handleClearChatHistory}
+                    >
+                      Clear
+                    </button>
+                  {/if}
+                </div>
               </div>
             </div>
-            <button
-              onclick={() => {
-                showSettingsModal = false;
-                showAdjustOnboarding = true;
-              }}
-            >
-              Adjust Sliders…
-            </button>
-          </div>
-        </div>
 
-        <div class="field context-window">
-          <label for="context-window">Context Window</label>
-          <select
-            id="context-window"
-            value={pendingContextSize ?? overview.status.llama_ctx_size}
-            disabled={pendingContextSize !== null || pendingKvCacheQ8 !== null}
-            aria-describedby="context-window-help"
-            onchange={(event) => handleContextSizeChange(Number(event.currentTarget.value))}
-          >
-            <option value={8192}>8K (Default)</option>
-            <option value={16384}>16K</option>
-            <option value={32768}>32K (Coding)</option>
-            <option value={65536}>64K</option>
-            <option value={131072}>128K (High VRAM)</option>
-            <option value={262144}>256K (Max VRAM)</option>
-          </select>
-          <div class="row-help" id="context-window-help" aria-live="polite">
-            {pendingContextSize === null ? "Changing the context window restarts the local engine." : "Restarting the local engine…"}
-            {#if (pendingContextSize ?? overview.status.llama_ctx_size) >= 131072}
-              <div class="context-vram-warning">FP16 KV cache at 128K–256K uses ~16–64+ GiB extra RAM/VRAM and may OOM smaller cluster helpers.</div>
-            {/if}
-          </div>
-          {#if contextSizeError}<div class="row-help" role="alert">{contextSizeError}</div>{/if}
-        </div>
-
-        <div class="field kv-cache-field">
-          <label class="kv-toggle-label" for="kv-cache-q8">
-            <input
-              id="kv-cache-q8"
-              type="checkbox"
-              checked={pendingKvCacheQ8 ?? Boolean(overview.status.llama_kv_cache_q8)}
-              disabled={pendingKvCacheQ8 !== null || pendingContextSize !== null}
-              aria-describedby="kv-cache-q8-help"
-              onchange={(event) => handleKvCacheQ8Change(event.currentTarget.checked)}
-            />
-            <span>Quantized KV Cache (<span class="mono">q8_0</span>)</span>
-          </label>
-          <div class="row-help" id="kv-cache-q8-help" aria-live="polite">
-            {pendingKvCacheQ8 === null
-              ? "Roughly doubles how much context fits per slice with minor precision trade-off (restarts local engine)."
-              : "Restarting the local engine…"}
-          </div>
-          {#if kvCacheQ8Error}<div class="row-help" role="alert">{kvCacheQ8Error}</div>{/if}
-        </div>
-
-        <div class="field">
-          <label for="chat-url">Chat App URL (Open WebUI)</label>
-          <div class="inline-field">
-            <input id="chat-url" type="text" bind:value={chatUrlDraft} />
-            <button
-              onclick={() =>
-                handleTogglePolicy({ chat_app_url: chatUrlDraft }, "Saved chat app URL")}
-            >
-              Save
-            </button>
-          </div>
-        </div>
-      {/if}
-
-      <div class="field">
-        <label for="reply-length">Reply Length Limit</label>
-        <select
-          id="reply-length"
-          value={pendingOutputTokens ?? overview.status.chat_max_output_tokens ?? 4096}
-          disabled={pendingOutputTokens !== null || pendingContextSize !== null}
-          aria-describedby="reply-length-help"
-          onchange={(event) => handleOutputTokensChange(Number(event.currentTarget.value))}
-        >
-          <option value={1024}>1K tokens</option>
-          <option value={2048}>2K tokens</option>
-          <option value={4096}>4K tokens (Default)</option>
-          <option value={8192}>8K tokens</option>
-          <option value={16384} disabled={overview.status.llama_ctx_size < 32768}>
-            16K tokens{overview.status.llama_ctx_size < 32768 ? " (needs a 32K Context Window)" : ""}
-          </option>
-        </select>
-        <div class="row-help" id="reply-length-help">
-          Longest reply Desktop Chat asks for. Room for it stays free in the context window, up to a quarter of the window, and a request never asks for more than the window has left. A reply that reaches the limit offers Continue. Replies served by network peers stay capped at 8K.
-        </div>
-        {#if outputTokensError}<div class="row-help" role="alert">{outputTokensError}</div>{/if}
-      </div>
-
-      <div class="field kv-cache-field">
-        <label class="kv-toggle-label" for="chat-auto-compact">
-          <input
-            id="chat-auto-compact"
-            type="checkbox"
-            checked={pendingAutoCompact ?? overview.status.chat_auto_compact ?? true}
-            disabled={pendingAutoCompact !== null}
-            aria-describedby="chat-auto-compact-help"
-            onchange={(event) => handleAutoCompactChange(event.currentTarget.checked)}
-          />
-          <span>Auto-compact long chats</span>
-        </label>
-        <div class="row-help" id="chat-auto-compact-help">
-          When the next request would crowd out room for the reply (at 75 to 85% of the context window), the active model summarizes earlier turns; your full scrollback stays visible. When off, the oldest turns are left out of the request instead.
-        </div>
-        {#if autoCompactError}<div class="row-help" role="alert">{autoCompactError}</div>{/if}
-      </div>
-
-      <div class="card compact">
-        <div class="toggle-row">
-          <div>
-            <div class="row-label">Software Updates (SHA-256 Verified)</div>
-            <div class="row-help">
-              {#if overview.status.tor_socks5_active}
-                Disabled in Tor SOCKS5 mode to prevent clearnet GitHub requests
-              {:else if updateCheck}
-                Current {formatVersionLabel(updateCheck.current_version)} · Latest {updateCheck.latest_tag}
-                {#if updateCheck.prerelease} (prerelease){/if}
-              {:else}
-                Checks GitHub Releases and verifies SHA-256 + OS signature before installing
+            <div class="card compact">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Software Updates (SHA-256 Verified)</div>
+                  <div class="row-help">
+                    {#if overview.status.tor_socks5_active}
+                      Disabled in Tor SOCKS5 mode to prevent clearnet GitHub requests
+                    {:else if updateCheck}
+                      Current {formatVersionLabel(updateCheck.current_version)} · Latest {updateCheck.latest_tag}
+                      {#if updateCheck.prerelease} (prerelease){/if}
+                    {:else}
+                      Checks GitHub Releases and verifies SHA-256 + OS signature before installing
+                    {/if}
+                  </div>
+                </div>
+                {#if !overview.status.tor_socks5_active}
+                  <div class="actions">
+                    <button
+                      class="ghost"
+                      onclick={() => handleCheckForUpdate(false)}
+                      disabled={checkingUpdate || installingUpdate}
+                    >
+                      {checkingUpdate ? "Checking…" : "Check Now"}
+                    </button>
+                    {#if updateCheck?.update_available && updateCheck.asset_name}
+                      <button
+                        class="primary"
+                        onclick={handleInstallUpdate}
+                        disabled={installingUpdate}
+                      >
+                        {installingUpdate
+                          ? "Verifying…"
+                          : updateCheck.can_auto_install
+                            ? `Install ${updateCheck.latest_tag}`
+                            : `Download ${updateCheck.latest_tag}`}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              {#if updateNotice}
+                <div class="row-help mono">{updateNotice}</div>
               {/if}
             </div>
-          </div>
-          {#if !overview.status.tor_socks5_active}
-            <div class="actions">
-              <button
-                class="ghost"
-                onclick={() => handleCheckForUpdate(false)}
-                disabled={checkingUpdate || installingUpdate}
-              >
-                {checkingUpdate ? "Checking…" : "Check Now"}
-              </button>
-              {#if updateCheck?.update_available && updateCheck.asset_name}
-                <button
-                  class="primary"
-                  onclick={handleInstallUpdate}
-                  disabled={installingUpdate}
+
+            {#if clientOnlyMode && !overview.status.tor_socks5_active}
+              <div class="card compact">
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label">Advanced Node View</div>
+                    <div class="row-help">
+                      Show the technical models list, loopback API address, and activity monitor.
+                    </div>
+                  </div>
+                  <button
+                    onclick={() => {
+                      showAdvancedConsole = !showAdvancedConsole;
+                      showSettingsModal = false;
+                    }}
+                  >
+                    {showAdvancedConsole ? "Back to Simple Chat" : "Open Node Console"}
+                  </button>
+                </div>
+              </div>
+            {/if}
+          {:else if settingsTab === "resources"}
+            {#if modelStorageError}
+              <div class="modal-error" role="alert">{modelStorageError}</div>
+            {/if}
+            {#if overview.probe}
+              <OnboardingSheet
+                hardware={overview.probe.hardware}
+                status={overview.status}
+                {busy}
+                adjustMode
+                embedded
+                storageDir={overview.status.model_storage_dir ?? null}
+                storageIsCustom={Boolean(overview.status.model_storage_is_custom)}
+                storageBusy={changingModelStorage}
+                onChooseStorageDir={handleChooseModelStorageDir}
+                onResetStorageDir={handleResetModelStorageDir}
+                onComplete={handleCompleteOnboarding}
+              />
+            {:else}
+              <div class="card compact">
+                <div class="row-label">Hardware details loading…</div>
+                <div class="row-help">Wait a moment for the device probe to complete.</div>
+              </div>
+            {/if}
+          {:else if settingsTab === "chat"}
+            {#if !clientOnlyMode}
+              <div class="field context-window">
+                <label for="context-window">Context Window</label>
+                <select
+                  id="context-window"
+                  value={pendingContextSize ?? overview.status.llama_ctx_size}
+                  disabled={pendingContextSize !== null || pendingKvCacheQ8 !== null}
+                  aria-describedby="context-window-help"
+                  onchange={(event) => handleContextSizeChange(Number(event.currentTarget.value))}
                 >
-                  {installingUpdate
-                    ? "Verifying…"
-                    : updateCheck.can_auto_install
-                      ? `Install ${updateCheck.latest_tag}`
-                      : `Download ${updateCheck.latest_tag}`}
-                </button>
+                  <option value={8192}>8K (Default)</option>
+                  <option value={16384}>16K</option>
+                  <option value={32768}>32K (Coding)</option>
+                  <option value={65536}>64K</option>
+                  <option value={131072}>128K (High VRAM)</option>
+                  <option value={262144}>256K (Max VRAM)</option>
+                </select>
+                <div class="row-help" id="context-window-help" aria-live="polite">
+                  {pendingContextSize === null ? "Changing the context window restarts the local engine." : "Restarting the local engine…"}
+                  {#if (pendingContextSize ?? overview.status.llama_ctx_size) >= 131072}
+                    <div class="context-vram-warning">FP16 KV cache at 128K–256K uses ~16–64+ GiB extra RAM/VRAM and may OOM smaller cluster helpers.</div>
+                  {/if}
+                </div>
+                {#if contextSizeError}<div class="row-help" role="alert">{contextSizeError}</div>{/if}
+              </div>
+
+              <div class="field kv-cache-field">
+                <label class="kv-toggle-label" for="kv-cache-q8">
+                  <input
+                    id="kv-cache-q8"
+                    type="checkbox"
+                    checked={pendingKvCacheQ8 ?? Boolean(overview.status.llama_kv_cache_q8)}
+                    disabled={pendingKvCacheQ8 !== null || pendingContextSize !== null}
+                    aria-describedby="kv-cache-q8-help"
+                    onchange={(event) => handleKvCacheQ8Change(event.currentTarget.checked)}
+                  />
+                  <span>Quantized KV Cache (<span class="mono">q8_0</span>)</span>
+                </label>
+                <div class="row-help" id="kv-cache-q8-help" aria-live="polite">
+                  {pendingKvCacheQ8 === null
+                    ? "Roughly doubles how much context fits per slice with minor precision trade-off (restarts local engine)."
+                    : "Restarting the local engine…"}
+                </div>
+                {#if kvCacheQ8Error}<div class="row-help" role="alert">{kvCacheQ8Error}</div>{/if}
+              </div>
+            {/if}
+
+            <div class="field">
+              <label for="reply-length">Reply Length Limit</label>
+              <select
+                id="reply-length"
+                value={pendingOutputTokens ?? overview.status.chat_max_output_tokens ?? 4096}
+                disabled={pendingOutputTokens !== null || pendingContextSize !== null}
+                aria-describedby="reply-length-help"
+                onchange={(event) => handleOutputTokensChange(Number(event.currentTarget.value))}
+              >
+                <option value={1024}>1K tokens</option>
+                <option value={2048}>2K tokens</option>
+                <option value={4096}>4K tokens (Default)</option>
+                <option value={8192}>8K tokens</option>
+                <option value={16384} disabled={overview.status.llama_ctx_size < 32768}>
+                  16K tokens{overview.status.llama_ctx_size < 32768 ? " (needs a 32K Context Window)" : ""}
+                </option>
+              </select>
+              <div class="row-help" id="reply-length-help">
+                Longest reply Desktop Chat asks for. Room for it stays free in the context window, up to a quarter of the window, and a request never asks for more than the window has left. A reply that reaches the limit offers Continue. Replies served by network peers stay capped at 8K.
+              </div>
+              {#if outputTokensError}<div class="row-help" role="alert">{outputTokensError}</div>{/if}
+            </div>
+
+            <div class="field kv-cache-field">
+              <label class="kv-toggle-label" for="chat-auto-compact">
+                <input
+                  id="chat-auto-compact"
+                  type="checkbox"
+                  checked={pendingAutoCompact ?? overview.status.chat_auto_compact ?? true}
+                  disabled={pendingAutoCompact !== null}
+                  aria-describedby="chat-auto-compact-help"
+                  onchange={(event) => handleAutoCompactChange(event.currentTarget.checked)}
+                />
+                <span>Auto-compact long chats</span>
+              </label>
+              <div class="row-help" id="chat-auto-compact-help">
+                When the next request would crowd out room for the reply (at 75 to 85% of the context window), the active model summarizes earlier turns; your full scrollback stays visible. When off, the oldest turns are left out of the request instead.
+              </div>
+              {#if autoCompactError}<div class="row-help" role="alert">{autoCompactError}</div>{/if}
+            </div>
+
+            {#if !clientOnlyMode}
+              <div class="field">
+                <label for="chat-url">Chat App URL (Open WebUI)</label>
+                <div class="inline-field">
+                  <input id="chat-url" type="text" bind:value={chatUrlDraft} />
+                  <button
+                    onclick={() =>
+                      handleTogglePolicy({ chat_app_url: chatUrlDraft }, "Saved chat app URL")}
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+
+              {#if overview.model_dirs.length > 0}
+                <div class="field">
+                  <div class="section-title">Approved model folders</div>
+                  {#each overview.model_dirs as dir (dir)}
+                    <div class="peer-row">
+                      <span class="mono">{dir}</span>
+                      <button class="ghost" onclick={() => handleRemoveFolder(dir)}>Remove</button>
+                    </div>
+                  {/each}
+                </div>
               {/if}
+            {/if}
+          {:else if settingsTab === "images"}
+            {#if overview.status.tor_socks5_active}
+              <div class="card compact">
+                <div class="row-label">Image generation unavailable in Tor mode</div>
+                <div class="row-help">
+                  LUMEN runtime downloads and image generation are disabled while Tor / TailsOS mode is active.
+                </div>
+              </div>
+            {:else}
+              {#if lumenError}
+                <div class="modal-error" role="alert">{lumenError}</div>
+              {/if}
+              <LumenControls
+                status={lumenStatus}
+                onStatus={handleLumenStatusUpdate}
+                disabled={lumenLoading}
+                chatImageToolEnabled={lumenToolsEnabled}
+                onToggleChatImageTool={(enabled) => (lumenToolsEnabled = enabled)}
+              />
+            {/if}
+          {:else}
+            <div class="settings-about-hero">
+              <div class="about-logo-tile" aria-hidden="true">
+                <img src={lucidLogo} alt="" width="48" height="48" />
+              </div>
+              <div class="settings-about-title">
+                <h4>LUCID</h4>
+                <p class="about-version">
+                  Version {formatVersionLabel(updateCheck?.current_version ?? "0.2.0")} · Private Peer-to-Peer AI
+                </p>
+              </div>
+            </div>
+
+            <div class="card compact">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">GitHub Repository</div>
+                  <div class="row-help mono">github.com/msitarzewski/phase</div>
+                </div>
+                <button
+                  type="button"
+                  onclick={() =>
+                    handleOpenAboutLink("github", "https://github.com/msitarzewski/phase", "GitHub URL")}
+                >
+                  {overview.status.tor_socks5_active ? "Copy Link" : "Open"}
+                </button>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Donate &amp; Sponsor</div>
+                  <div class="row-help">Support open-source LUCID development on GitHub Sponsors</div>
+                </div>
+                <button
+                  type="button"
+                  class="primary"
+                  onclick={() =>
+                    handleOpenAboutLink(
+                      "donate",
+                      "https://github.com/sponsors/msitarzewski",
+                      "Donate URL"
+                    )}
+                >
+                  {overview.status.tor_socks5_active ? "Copy Link" : "Sponsor"}
+                </button>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">More Tools by Michael</div>
+                  <div class="row-help mono">msitarzewski.com</div>
+                </div>
+                <button
+                  type="button"
+                  onclick={() =>
+                    handleOpenAboutLink("website", "https://msitarzewski.com", "Website URL")}
+                >
+                  {overview.status.tor_socks5_active ? "Copy Link" : "Open"}
+                </button>
+              </div>
+            </div>
+
+            <div class="card compact about-card">
+              <h3>About Phase &amp; LUCID</h3>
+              <p>
+                LUCID pools idle GPUs and unified memory across your own devices and Trusted Circles
+                to run open-weight AI models privately—with end-to-end encryption, signed execution
+                receipts, and zero central servers or telemetry.
+              </p>
+              <div class="about-links">
+                <button
+                  type="button"
+                  class="ghost"
+                  onclick={() => {
+                    showSettingsModal = false;
+                    handleOpenTour();
+                  }}
+                >
+                  Take a Guided Tour
+                </button>
+              </div>
             </div>
           {/if}
         </div>
-        {#if updateNotice}
-          <div class="row-help mono">{updateNotice}</div>
-        {/if}
-      </div>
 
-      {#if !clientOnlyMode && overview.model_dirs.length > 0}
-        <div class="field">
-          <div class="section-title">Approved model folders</div>
-          {#each overview.model_dirs as dir (dir)}
-            <div class="peer-row">
-              <span class="mono">{dir}</span>
-              <button class="ghost" onclick={() => handleRemoveFolder(dir)}>Remove</button>
-            </div>
-          {/each}
+        <div class="settings-footer">
+          <button class="primary" onclick={() => (showSettingsModal = false)}>Done</button>
         </div>
-      {/if}
-
-      {#if clientOnlyMode && !overview.status.tor_socks5_active}
-        <div class="card compact">
-          <div class="toggle-row">
-            <div>
-              <div class="row-label">Advanced Node View</div>
-              <div class="row-help">
-                Show the technical models list, loopback API address, and activity monitor.
-              </div>
-            </div>
-            <button
-              onclick={() => {
-                showAdvancedConsole = !showAdvancedConsole;
-                showSettingsModal = false;
-              }}
-            >
-              {showAdvancedConsole ? "Back to Simple Chat" : "Open Node Console"}
-            </button>
-          </div>
-        </div>
-      {/if}
-
-      <div class="modal-actions">
-        <button class="primary" onclick={() => (showSettingsModal = false)}>Done</button>
       </div>
     </div>
   </div>
@@ -3632,16 +4167,30 @@
             <button
               type="button"
               class="ghost small"
-              onclick={() => copyText("https://phasebased.net", "Website URL")}
+              onclick={() =>
+                handleOpenAboutLink("github", "https://github.com/msitarzewski/phase", "GitHub URL")}
             >
-              Copy phasebased.net
+              GitHub Repository
             </button>
             <button
               type="button"
               class="ghost small"
-              onclick={() => copyText("https://github.com/phasebased/phase", "GitHub URL")}
+              onclick={() =>
+                handleOpenAboutLink(
+                  "donate",
+                  "https://github.com/sponsors/msitarzewski",
+                  "Donate URL"
+                )}
             >
-              Copy github.com/phasebased/phase
+              Sponsor
+            </button>
+            <button
+              type="button"
+              class="ghost small"
+              onclick={() =>
+                handleOpenAboutLink("website", "https://msitarzewski.com", "Website URL")}
+            >
+              msitarzewski.com
             </button>
           </div>
         </section>
@@ -4828,10 +5377,282 @@
 
   .cluster-modal,
   .peers-modal,
-  .settings-modal,
   .about-modal {
     max-height: calc(100vh - 40px);
     overflow-y: auto;
+  }
+
+  .settings-modal {
+    width: min(760px, 94vw);
+    max-width: 760px;
+    height: min(640px, calc(100vh - 48px));
+    max-height: calc(100vh - 40px);
+    display: flex;
+    flex-direction: row;
+    overflow: hidden;
+    padding: 0;
+    gap: 0;
+  }
+
+  .settings-sidebar {
+    width: 204px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 10px 14px;
+    gap: 10px;
+  }
+
+  .settings-sidebar-head {
+    padding: 2px 10px 4px;
+  }
+
+  .settings-sidebar-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+
+  .settings-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .settings-nav-item {
+    width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    text-align: left;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .settings-nav-item:hover:not(.active) {
+    background: var(--bg-hover);
+  }
+
+  .settings-nav-item.active {
+    background: var(--accent);
+    color: #ffffff;
+  }
+
+  .settings-nav-icon {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: #ffffff;
+  }
+
+  .settings-nav-icon svg {
+    width: 13px;
+    height: 13px;
+    display: block;
+  }
+
+  .settings-nav-icon.general {
+    background: #8e8e93;
+  }
+
+  .settings-nav-icon.resources {
+    background: #34c759;
+  }
+
+  .settings-nav-icon.chat {
+    background: #007aff;
+  }
+
+  .settings-nav-icon.images {
+    background: #af52de;
+  }
+
+  .settings-nav-icon.about {
+    background: #5856d6;
+  }
+
+  .settings-device-name-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .settings-about-hero {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 4px 2px 2px;
+  }
+
+  .settings-about-title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .settings-about-title h4 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--text);
+  }
+
+  .settings-nav-item.active .settings-nav-icon {
+    background: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+  }
+
+  .settings-nav-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .settings-nav-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .settings-nav-dot.ready {
+    background: var(--green);
+  }
+
+  .settings-nav-item.active .settings-nav-dot.ready {
+    background: #ffffff;
+  }
+
+  .settings-nav-badge {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .settings-nav-item.active .settings-nav-badge {
+    background: #ffffff;
+  }
+
+  .settings-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-elevated);
+  }
+
+  .settings-pane-header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 15px 18px 14px 22px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elevated);
+  }
+
+  .settings-pane-header h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+
+  .settings-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .settings-footer {
+    flex-shrink: 0;
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 12px 22px 15px;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border);
+  }
+
+  @media (max-width: 620px) {
+    .settings-modal {
+      flex-direction: column;
+      height: min(680px, calc(100vh - 36px));
+    }
+
+    .settings-sidebar {
+      width: 100%;
+      border-right: none;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 14px 10px;
+      gap: 8px;
+    }
+
+    .settings-sidebar-head {
+      padding: 0 2px;
+    }
+
+    .settings-nav {
+      flex-direction: row;
+      gap: 4px;
+    }
+
+    .settings-nav-item {
+      justify-content: center;
+      height: 32px;
+      padding: 0 10px;
+    }
+
+    .settings-nav-label {
+      flex: 0 1 auto;
+    }
+  }
+
+  .welcome-image-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .welcome-image-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+
+  .welcome-image-btn:hover:not(:disabled) {
+    color: var(--text);
   }
 
   .cluster-modal h3,

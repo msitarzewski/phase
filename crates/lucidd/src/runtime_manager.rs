@@ -220,6 +220,19 @@ pub struct HardwareCapability {
     pub max_disk_budget_bytes: u64,
 }
 
+impl HardwareCapability {
+    /// Total physical GPU / unified memory pool (unified RAM on Apple Silicon,
+    /// discrete VRAM on CUDA/Vulkan/ROCm). Explicit operator overrides on
+    /// dedicated machines may slide up to this physical ceiling.
+    pub fn physical_pool_bytes(&self) -> u64 {
+        if self.gpu_backend != "metal" && self.gpu_backend != "cpu" {
+            self.gpu_vram_bytes.unwrap_or(self.total_memory_bytes)
+        } else {
+            self.total_memory_bytes
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExistingInferenceStatus {
     pub ollama_running: bool,
@@ -1513,19 +1526,39 @@ fn detect_device_name_blocking(os: &str) -> String {
     "This Device".to_string()
 }
 
-fn detect_free_disk_bytes_blocking() -> u64 {
-    let target = dirs::data_local_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("/"));
+static STORAGE_PROBE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Configure the directory whose underlying filesystem volume is measured for
+/// `HardwareCapability.free_disk_bytes` and disk slider ceilings.
+pub fn set_storage_probe_dir(dir: PathBuf) {
+    let _ = STORAGE_PROBE_DIR.set(dir);
+}
+
+fn detect_free_disk_bytes_for_path(target: &Path) -> u64 {
+    let probe_path = target
+        .canonicalize()
+        .ok()
+        .or_else(|| target.parent().and_then(|p| p.canonicalize().ok()))
+        .unwrap_or_else(|| target.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .list()
         .iter()
-        .filter(|disk| target.starts_with(disk.mount_point()))
+        .filter(|disk| probe_path.starts_with(disk.mount_point()))
         .max_by_key(|disk| disk.mount_point().as_os_str().len())
         .or_else(|| disks.list().first())
         .map(|disk| disk.available_space())
         .unwrap_or(0)
+}
+
+fn detect_free_disk_bytes_blocking() -> u64 {
+    let target = STORAGE_PROBE_DIR
+        .get()
+        .cloned()
+        .or_else(dirs::data_local_dir)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    detect_free_disk_bytes_for_path(&target)
 }
 
 fn probe_hardware_blocking() -> HardwareCapability {

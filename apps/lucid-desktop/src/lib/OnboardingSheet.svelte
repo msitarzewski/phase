@@ -7,12 +7,20 @@
     status: DaemonStatus;
     busy: boolean;
     adjustMode?: boolean;
+    embedded?: boolean;
+    canInstallImageRuntime?: boolean;
+    storageDir?: string | null;
+    storageIsCustom?: boolean;
+    storageBusy?: boolean;
+    onChooseStorageDir?: () => Promise<void> | void;
+    onResetStorageDir?: () => Promise<void> | void;
     onComplete: (args: {
       sharing_enabled: boolean;
       memory_budget_bytes: number | null;
       disk_budget_bytes: number | null;
       device_name: string | null;
       open_pairing?: boolean;
+      install_image_runtime?: boolean;
     }) => Promise<void> | void;
     onCancel?: () => void;
   }
@@ -20,7 +28,21 @@
   const GIB = 1024 ** 3;
   const TIB = 1024 ** 4;
 
-  let { hardware, status, busy, adjustMode = false, onComplete, onCancel }: Props = $props();
+  let {
+    hardware,
+    status,
+    busy,
+    adjustMode = false,
+    embedded = false,
+    canInstallImageRuntime = false,
+    storageDir = null,
+    storageIsCustom = false,
+    storageBusy = false,
+    onChooseStorageDir,
+    onResetStorageDir,
+    onComplete,
+    onCancel,
+  }: Props = $props();
 
   const torActive = $derived(Boolean(status.tor_socks5_active));
   const canContribute = $derived(
@@ -36,17 +58,20 @@
     isDiscreteGpu ? (hardware.gpu_vram_bytes ?? hardware.total_memory_bytes) : hardware.total_memory_bytes
   );
   const totalPoolGb = $derived(Math.max(1, Math.round(totalPoolBytes / GIB)));
-  const maxMemGb = $derived(
-    Math.max(
-      1,
-      Math.floor(
-        (hardware.max_memory_budget_bytes ?? Math.floor(totalPoolBytes * 0.75)) / GIB
+  const recommendedMaxMemGb = $derived(
+    Math.min(
+      totalPoolGb,
+      Math.max(
+        1,
+        Math.floor(
+          (hardware.max_memory_budget_bytes ?? Math.floor(totalPoolBytes * 0.75)) / GIB
+        )
       )
     )
   );
   const recommendedMemGb = $derived(
     Math.min(
-      maxMemGb,
+      recommendedMaxMemGb,
       Math.max(
         1,
         Math.round(
@@ -57,28 +82,35 @@
   );
 
   const freeDiskBytes = $derived(hardware.free_disk_bytes ?? 0);
-  const maxDiskGb = $derived(
-    Math.max(
-      0,
-      Math.floor((hardware.max_disk_budget_bytes ?? Math.max(0, freeDiskBytes - 20 * GIB)) / GIB)
+  const totalFreeDiskGb = $derived(Math.max(0, Math.floor(freeDiskBytes / GIB)));
+  const recommendedMaxDiskGb = $derived(
+    Math.min(
+      totalFreeDiskGb,
+      Math.max(
+        0,
+        Math.floor((hardware.max_disk_budget_bytes ?? Math.max(0, freeDiskBytes - 20 * GIB)) / GIB)
+      )
     )
   );
   const recommendedDiskGb = $derived(
     Math.min(
-      maxDiskGb,
-      Math.round((hardware.recommended_disk_budget_bytes ?? Math.min(maxDiskGb * GIB, 100 * GIB)) / GIB)
+      recommendedMaxDiskGb,
+      Math.round((hardware.recommended_disk_budget_bytes ?? Math.min(recommendedMaxDiskGb * GIB, 100 * GIB)) / GIB)
     )
   );
 
   const initialMemGb = () => {
+    if (!status.providing_enabled && adjustMode && (status.cluster_helper_budget_bytes ?? 0) === 0) {
+      return 0;
+    }
     if (status.cluster_helper_budget_bytes && status.cluster_helper_budget_bytes > 0) {
-      return Math.min(maxMemGb, Math.max(0, Math.round(status.cluster_helper_budget_bytes / GIB)));
+      return Math.min(totalPoolGb, Math.max(0, Math.round(status.cluster_helper_budget_bytes / GIB)));
     }
     return recommendedMemGb;
   };
   const initialDiskGb = () => {
     if (status.disk_budget_bytes !== undefined && status.disk_budget_bytes !== null) {
-      return Math.min(maxDiskGb, Math.max(0, Math.round(status.disk_budget_bytes / GIB)));
+      return Math.min(totalFreeDiskGb, Math.max(0, Math.round(status.disk_budget_bytes / GIB)));
     }
     return recommendedDiskGb;
   };
@@ -86,14 +118,26 @@
   let memoryGb = $state(0);
   let diskGb = $state(0);
   let deviceNameDraft = $state("");
+  let onboardingStep = $state<"limits" | "images">("limits");
   let initialized = $state(false);
+  let lastStorageDir = $state<string | null>(null);
 
   $effect(() => {
     if (!initialized) {
       memoryGb = initialMemGb();
       diskGb = initialDiskGb();
       deviceNameDraft = (status.device_name ?? hardware.device_name ?? "This Device").trim();
+      lastStorageDir = storageDir ?? null;
       initialized = true;
+    }
+  });
+
+  // When the user switches model storage to another drive, clamp/re-sync disk slider range.
+  $effect(() => {
+    const currentDir = storageDir ?? null;
+    if (initialized && currentDir !== lastStorageDir) {
+      lastStorageDir = currentDir;
+      diskGb = Math.min(totalFreeDiskGb, diskGb > 0 ? diskGb : recommendedDiskGb);
     }
   });
 
@@ -121,23 +165,53 @@
     return `${chip} · ${memPart}${diskPart}`;
   });
 
-  const memPercent = $derived(maxMemGb > 0 ? Math.min(100, Math.round((memoryGb / maxMemGb) * 100)) : 0);
-  const diskStep = $derived(maxDiskGb >= 500 ? 10 : maxDiskGb >= 100 ? 5 : 1);
-  const diskPercent = $derived(maxDiskGb > 0 ? Math.min(100, Math.round((diskGb / maxDiskGb) * 100)) : 0);
+  const memPercent = $derived(totalPoolGb > 0 ? Math.min(100, (memoryGb / totalPoolGb) * 100) : 0);
+  const memRecMaxFrac = $derived(totalPoolGb > 0 ? Math.min(1, recommendedMaxMemGb / totalPoolGb) : 1);
+  const memRecMaxPct = $derived(memRecMaxFrac * 100);
+  const isOverRecommendedMem = $derived(memoryGb > recommendedMaxMemGb);
+
+  const diskSliderMax = $derived(Math.max(1, totalFreeDiskGb));
+  const diskStep = $derived(totalFreeDiskGb >= 500 ? 10 : totalFreeDiskGb >= 100 ? 5 : 1);
+  const diskPercent = $derived(totalFreeDiskGb > 0 ? Math.min(100, (diskGb / totalFreeDiskGb) * 100) : 0);
+  const diskRecMaxFrac = $derived(totalFreeDiskGb > 0 ? Math.min(1, recommendedMaxDiskGb / totalFreeDiskGb) : 1);
+  const diskRecMaxPct = $derived(diskRecMaxFrac * 100);
+  const isOverRecommendedDisk = $derived(totalFreeDiskGb > 0 && diskGb > recommendedMaxDiskGb);
+  const leavesDiskGb = $derived(Math.max(0, totalFreeDiskGb - diskGb));
+
   const leavesGb = $derived(Math.max(0, totalPoolGb - memoryGb));
   const isRecommendedMem = $derived(memoryGb === recommendedMemGb);
   const deviceLabel = $derived(
     deviceNameDraft.trim() || status.device_name || hardware.device_name || "This Device"
   );
 
-  async function submitShare() {
+  function sliderTrackStyle(pct: number, recPct: number, over: boolean): string {
+    if (over) {
+      return `background: linear-gradient(to right, var(--accent) 0%, var(--accent) ${recPct}%, var(--amber) ${recPct}%, var(--amber) ${pct}%, rgba(217, 119, 6, 0.16) ${pct}%, rgba(217, 119, 6, 0.16) 100%)`;
+    }
+    return `background: linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct}%, var(--onboard-track-bg) ${pct}%, var(--onboard-track-bg) ${recPct}%, rgba(217, 119, 6, 0.14) ${recPct}%, rgba(217, 119, 6, 0.14) 100%)`;
+  }
+
+  const shouldOfferImageRuntime = $derived(
+    !embedded && !adjustMode && !torActive && canContribute && canInstallImageRuntime
+  );
+
+  async function finishShare(installImageRuntime: boolean) {
     const sharing = memoryGb > 0;
     await onComplete({
       sharing_enabled: sharing,
       memory_budget_bytes: sharing ? memoryGb * GIB : null,
       disk_budget_bytes: diskGb * GIB,
-      device_name: torActive ? null : deviceLabel,
+      device_name: embedded || torActive ? null : deviceLabel,
+      install_image_runtime: sharing && installImageRuntime,
     });
+  }
+
+  async function submitShare() {
+    if (shouldOfferImageRuntime && memoryGb > 0 && onboardingStep === "limits") {
+      onboardingStep = "images";
+      return;
+    }
+    await finishShare(false);
   }
 
   async function submitClientOnly(openPairing: boolean) {
@@ -145,42 +219,98 @@
       sharing_enabled: false,
       memory_budget_bytes: null,
       disk_budget_bytes: 0,
-      device_name: torActive ? null : deviceLabel,
+      device_name: embedded || torActive ? null : deviceLabel,
       open_pairing: openPairing,
     });
   }
 </script>
 
-<div class="onboard-backdrop">
-  <div class="onboard-sheet">
-    <div class="emblem" aria-hidden="true">
-      <img class="emblem-logo" src={lucidLogo} alt="" width="44" height="44" />
-    </div>
+<div class:onboard-backdrop={!embedded} class:onboard-embedded={embedded}>
+  <div class:onboard-sheet={!embedded} class:onboard-embedded-inner={embedded}>
+    {#if !embedded}
+      <div class="emblem" aria-hidden="true">
+        <img class="emblem-logo" src={lucidLogo} alt="" width="44" height="44" />
+      </div>
+    {/if}
 
-    {#if canContribute}
-      <div class="eyebrow">LUCID</div>
-      <h1>{adjustMode ? "Adjust your comfort level." : "Share what feels comfortable."}</h1>
-      <div class="hw-pill">{hardwarePill}</div>
+    {#if canContribute && onboardingStep === "images" && !embedded && !adjustMode}
+      <div class="eyebrow">STEP 2 OF 2 · OPTIONAL</div>
+      <h1>Enable local image generation?</h1>
+      <p class="client-sub">
+        Download and verify the pinned <span class="mono">stable-diffusion.cpp</span> runtime so you can create images privately on this device.
+      </p>
 
-      <section class="slider-card name-card">
-        <div class="name-row">
-          <div class="name-label-col">
-            <label class="card-title" for="onboard-device-name">Device Name</label>
-            <div class="card-question">
-              Shown to devices in your Trusted Circle (defaults to this system’s name).
-            </div>
-          </div>
-          <input
-            id="onboard-device-name"
-            type="text"
-            class="name-input"
-            maxlength="64"
-            placeholder={hardware.device_name ?? "This Device"}
-            bind:value={deviceNameDraft}
-            disabled={busy}
-          />
+      <section class="client-card">
+        <div class="client-top">
+          <div class="client-hw">Local Image Runtime</div>
+          <span class="client-badge">SHA-256 Verified</span>
         </div>
+        <p class="client-explain">
+          Runs locally on your GPU through LUCID’s shared workload scheduler. You can also install or verify it anytime in Settings → Images.
+        </p>
+        <ul class="client-checks">
+          <li>Private local generation — never leaves your device</li>
+          <li>Stays inactive until you import a SafeTensors image model</li>
+          <li>Does not share image GPU capacity unless you opt in later</li>
+        </ul>
       </section>
+
+      <div class="sheet-footer">
+        <div class="step-left-actions">
+          <button
+            type="button"
+            class="ghost-btn"
+            onclick={() => (onboardingStep = "limits")}
+            disabled={busy}
+          >
+            Back
+          </button>
+          <button
+            type="button"
+            class="ghost-btn"
+            onclick={() => void finishShare(false)}
+            disabled={busy}
+          >
+            Skip
+          </button>
+        </div>
+        <button
+          type="button"
+          class="apple-primary"
+          onclick={() => void finishShare(true)}
+          disabled={busy}
+        >
+          {busy ? "Setting up…" : "Install & Finish"}
+        </button>
+      </div>
+    {:else if canContribute}
+      {#if !embedded}
+        <div class="eyebrow">LUCID</div>
+        <h1>{adjustMode ? "Adjust your comfort level." : "Share what feels comfortable."}</h1>
+      {/if}
+      <div class="hw-pill" class:embedded-pill={embedded}>{hardwarePill}</div>
+
+      {#if !embedded}
+        <section class="slider-card name-card">
+          <div class="name-row">
+            <div class="name-label-col">
+              <label class="card-title" for="onboard-device-name">Device Name</label>
+              <div class="card-question">
+                Shown to devices in your Trusted Circle (defaults to this system’s name).
+              </div>
+            </div>
+            <input
+              id="onboard-device-name"
+              type="text"
+              class="name-input"
+              maxlength="64"
+              placeholder={hardware.device_name ?? "This Device"}
+              bind:value={deviceNameDraft}
+              disabled={busy || storageBusy}
+            />
+          </div>
+        </section>
+      {/if}
 
       <section class="slider-card">
         <div class="card-top">
@@ -191,35 +321,50 @@
             </div>
           </div>
           <div class="value-col">
-            <span class="value-big">{formatGb(memoryGb)}</span>
-            {#if isRecommendedMem}
+            <span class="value-big" class:amber={isOverRecommendedMem}>{formatGb(memoryGb)}</span>
+            {#if isOverRecommendedMem}
+              <span class="rec-tag warn">Dedicated</span>
+            {:else if isRecommendedMem}
               <span class="rec-tag">Recommended</span>
             {/if}
           </div>
         </div>
 
         <div class="slider-wrap">
-          <input
-            type="range"
-            min="0"
-            max={maxMemGb}
-            step="1"
-            bind:value={memoryGb}
-            disabled={busy}
-            style={`--pct: ${memPercent}%`}
-            aria-label="Memory budget in gigabytes"
-          />
+          <div class="slider-track-box">
+            <input
+              type="range"
+              min="0"
+              max={totalPoolGb}
+              step="1"
+              bind:value={memoryGb}
+              disabled={busy || storageBusy}
+              style={sliderTrackStyle(memPercent, memRecMaxPct, isOverRecommendedMem)}
+              aria-label="Memory budget in gigabytes"
+            />
+            {#if recommendedMaxMemGb < totalPoolGb}
+              <span
+                class="rec-max-marker"
+                style={`--rec-frac: ${memRecMaxFrac}`}
+                title={`Recommended ceiling: ${formatGb(recommendedMaxMemGb)}`}
+                aria-hidden="true"
+              ></span>
+            {/if}
+          </div>
           <div class="ticks">
             <span>0 GB</span>
-            <span>{Math.round(maxMemGb / 3)} GB</span>
-            <span class:active={isRecommendedMem}>{Math.round((maxMemGb * 2) / 3)} GB</span>
-            <span>{maxMemGb} GB max</span>
+            <span class="tick-rec" class:active={memoryGb === recommendedMaxMemGb}>
+              Rec. max {formatGb(recommendedMaxMemGb)}
+            </span>
+            <span>{formatGb(totalPoolGb)} total</span>
           </div>
         </div>
 
-        <p class="card-note">
+        <p class="card-note" class:warn-note={isOverRecommendedMem}>
           {#if memoryGb === 0}
             Sharing is off — this device will run in Chat &amp; Client Mode only.
+          {:else if isOverRecommendedMem}
+            Dedicated mode — above the recommended {formatGb(recommendedMaxMemGb)} ceiling ({formatGb(leavesGb)} left for {osFriendly}). Ideal for a dedicated AI machine; other apps may slow down.
           {:else if isDiscreteGpu}
             Reserves {leavesGb} GB VRAM for your display and apps. Auto-pauses on battery.
           {:else}
@@ -241,50 +386,108 @@
             </div>
           </div>
           <div class="value-col">
-            <span class="value-big">{formatGb(diskGb)}</span>
+            <span class="value-big" class:amber={isOverRecommendedDisk}>{formatGb(diskGb)}</span>
+            {#if isOverRecommendedDisk}
+              <span class="rec-tag warn">Over recommended</span>
+            {/if}
           </div>
         </div>
 
         <div class="slider-wrap">
-          <input
-            type="range"
-            min="0"
-            max={Math.max(1, maxDiskGb)}
-            step={diskStep}
-            bind:value={diskGb}
-            disabled={busy || maxDiskGb === 0}
-            style={`--pct: ${diskPercent}%`}
-            aria-label="Disk budget in gigabytes"
-          />
+          <div class="slider-track-box">
+            <input
+              type="range"
+              min="0"
+              max={diskSliderMax}
+              step={diskStep}
+              bind:value={diskGb}
+              disabled={busy || storageBusy || totalFreeDiskGb === 0}
+              style={sliderTrackStyle(diskPercent, diskRecMaxPct, isOverRecommendedDisk)}
+              aria-label="Disk budget in gigabytes"
+            />
+            {#if totalFreeDiskGb > 0 && recommendedMaxDiskGb < totalFreeDiskGb}
+              <span
+                class="rec-max-marker"
+                style={`--rec-frac: ${diskRecMaxFrac}`}
+                title={`Recommended ceiling: ${formatGb(recommendedMaxDiskGb)}`}
+                aria-hidden="true"
+              ></span>
+            {/if}
+          </div>
           <div class="ticks">
             <span>0 GB</span>
-            {#if maxDiskGb >= 50}
-              <span>{formatGb(Math.round(maxDiskGb / 3))}</span>
-              <span>{formatGb(Math.round((maxDiskGb * 2) / 3))}</span>
+            {#if recommendedMaxDiskGb > 0 && recommendedMaxDiskGb < totalFreeDiskGb}
+              <span class="tick-rec" class:active={diskGb === recommendedMaxDiskGb}>
+                Rec. max {formatGb(recommendedMaxDiskGb)}
+              </span>
             {/if}
-            <span>{formatGb(maxDiskGb)}</span>
+            <span>{formatGb(totalFreeDiskGb)} free</span>
           </div>
         </div>
 
-        <p class="card-note">
+        <p class="card-note" class:warn-note={isOverRecommendedDisk}>
           {#if diskGb === 0}
             Helper-only storage — LUCID won’t save model files on this disk.
+          {:else if isOverRecommendedDisk}
+            Above the recommended {formatGb(recommendedMaxDiskGb)} ceiling — leaves {formatGb(leavesDiskGb)} free on this volume.
           {:else}
             Used only for local AI models. Clear or change anytime.
           {/if}
         </p>
+
+        {#if onChooseStorageDir && !torActive}
+          <div class="storage-divider"></div>
+          <div class="storage-row">
+            <div class="storage-info">
+              <div class="storage-label">
+                Model Storage Disk
+                {#if storageIsCustom}
+                  <span class="rec-tag">Custom</span>
+                {/if}
+              </div>
+              <div class="storage-path mono" title={storageDir ?? "Default LUCID folder"}>
+                {storageDir ?? "Default LUCID folder"}
+              </div>
+            </div>
+            <div class="storage-actions">
+              <button
+                type="button"
+                class="storage-btn"
+                disabled={busy || storageBusy}
+                onclick={() => void onChooseStorageDir?.()}
+              >
+                {storageBusy ? "Restarting…" : "Change Disk…"}
+              </button>
+              {#if storageIsCustom && onResetStorageDir}
+                <button
+                  type="button"
+                  class="storage-btn ghost"
+                  disabled={busy || storageBusy}
+                  onclick={() => void onResetStorageDir?.()}
+                >
+                  Reset
+                </button>
+              {/if}
+            </div>
+          </div>
+          <p class="card-note">
+            Changing storage location restarts the local engine. Previously downloaded models stay on their original disk.
+          </p>
+        {/if}
       </section>
 
-      <div class="sheet-footer">
-        {#if adjustMode && onCancel}
-          <button class="ghost-btn" onclick={onCancel} disabled={busy}>Cancel</button>
+      <div class="sheet-footer" class:embedded-footer={embedded}>
+        {#if embedded}
+          <span class="embedded-hint">Changes apply immediately across your Trusted Circle.</span>
+        {:else if adjustMode && onCancel}
+          <button class="ghost-btn" onclick={onCancel} disabled={busy || storageBusy}>Cancel</button>
         {:else}
-          <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy}>
+          <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy || storageBusy}>
             Just use Chat (don’t share)
           </button>
         {/if}
-        <button class="apple-primary" onclick={submitShare} disabled={busy}>
-          {busy ? "Setting up…" : adjustMode ? "Save Changes" : "Continue"}
+        <button class="apple-primary" onclick={submitShare} disabled={busy || storageBusy}>
+          {busy ? "Saving…" : adjustMode || embedded ? "Save Changes" : "Continue"}
         </button>
       </div>
     {:else if torActive}
@@ -332,18 +535,20 @@
           <div class="client-hw">{hardwarePill}</div>
           <span class="client-badge">Client Mode</span>
         </div>
-        <div class="name-row client-name-row">
-          <label class="card-title" for="onboard-client-device-name">Device Name</label>
-          <input
-            id="onboard-client-device-name"
-            type="text"
-            class="name-input"
-            maxlength="64"
-            placeholder={hardware.device_name ?? "This Device"}
-            bind:value={deviceNameDraft}
-            disabled={busy}
-          />
-        </div>
+        {#if !embedded}
+          <div class="name-row client-name-row">
+            <label class="card-title" for="onboard-client-device-name">Device Name</label>
+            <input
+              id="onboard-client-device-name"
+              type="text"
+              class="name-input"
+              maxlength="64"
+              placeholder={hardware.device_name ?? "This Device"}
+              bind:value={deviceNameDraft}
+              disabled={busy}
+            />
+          </div>
+        {/if}
         <p class="client-explain">
           {hardware.contribute_reason ??
             "This computer doesn't have enough graphics memory to host AI models smoothly — so LUCID won't slow it down by asking it to share."}
@@ -354,23 +559,150 @@
         </ul>
       </section>
 
-      <div class="sheet-footer">
-        {#if adjustMode && onCancel}
-          <button class="ghost-btn" onclick={onCancel} disabled={busy}>Close</button>
-        {:else}
-          <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy}>
-            Skip for Now
+      {#if !embedded}
+        <div class="sheet-footer">
+          {#if adjustMode && onCancel}
+            <button class="ghost-btn" onclick={onCancel} disabled={busy}>Close</button>
+          {:else}
+            <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy}>
+              Skip for Now
+            </button>
+          {/if}
+          <button class="apple-primary" onclick={() => submitClientOnly(true)} disabled={busy}>
+            {busy ? "Starting…" : "Connect to My Devices"}
           </button>
-        {/if}
-        <button class="apple-primary" onclick={() => submitClientOnly(true)} disabled={busy}>
-          {busy ? "Starting…" : "Connect to My Devices"}
-        </button>
-      </div>
+        </div>
+      {/if}
     {/if}
   </div>
 </div>
 
 <style>
+  .onboard-embedded {
+    width: 100%;
+  }
+
+  .onboard-embedded-inner {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    color: var(--text);
+  }
+
+  .embedded-pill {
+    align-self: flex-start;
+    margin-bottom: 0;
+  }
+
+  .value-big.amber {
+    color: var(--amber);
+  }
+
+  .rec-tag.warn {
+    color: var(--amber);
+    background: rgba(217, 119, 6, 0.14);
+  }
+
+  .slider-track-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    height: 22px;
+  }
+
+  .rec-max-marker {
+    position: absolute;
+    left: calc(10px + (100% - 20px) * var(--rec-frac, 0.75));
+    top: 50%;
+    height: 12px;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--text);
+    opacity: 0.45;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .tick-rec {
+    color: var(--text-secondary);
+  }
+
+  .card-note.warn-note {
+    color: var(--amber);
+  }
+
+  .storage-divider {
+    height: 1px;
+    background: var(--onboard-divider);
+    margin: 2px 0;
+  }
+
+  .storage-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .storage-info {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .storage-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--onboard-text-strong);
+  }
+
+  .storage-path {
+    font-size: 11.5px;
+    color: var(--onboard-text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .storage-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .storage-btn {
+    padding: 5px 11px;
+    font-size: 12px;
+    border-radius: 8px;
+    white-space: nowrap;
+  }
+
+  .embedded-footer {
+    margin-top: 2px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .embedded-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .step-left-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .onboard-backdrop {
     position: fixed;
     inset: 0;
@@ -561,15 +893,10 @@
     width: 100%;
     height: 6px;
     border-radius: 999px;
-    background: linear-gradient(
-      to right,
-      var(--accent) 0%,
-      var(--accent) var(--pct, 50%),
-      var(--onboard-track-bg) var(--pct, 50%),
-      var(--onboard-track-bg) 100%
-    );
     outline: none;
     cursor: pointer;
+    position: relative;
+    z-index: 1;
   }
 
   input[type="range"]::-webkit-slider-thumb {

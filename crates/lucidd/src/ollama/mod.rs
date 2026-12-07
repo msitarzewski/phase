@@ -2475,7 +2475,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
     let probe_local_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
         node_cfg.cluster_helper_budget_bytes,
         probe.hardware.recommended_max_model_bytes,
-        probe.hardware.max_memory_budget_bytes,
+        probe.hardware.physical_pool_bytes(),
     );
     let (pool_summary, quorum_views_map) = match state.router.cluster_quorum() {
         Some(quorum) => {

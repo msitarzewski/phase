@@ -629,7 +629,7 @@ fn probed_capacity(
         Some(lucidd::cluster::offer::HelperCapacity {
             backend: hardware.gpu_backend.clone(),
             safe_working_set_bytes: hardware.recommended_max_model_bytes,
-            max_budget_bytes: hardware.max_memory_budget_bytes,
+            max_budget_bytes: hardware.physical_pool_bytes(),
             devices: u8::try_from(hardware.gpu_count).unwrap_or(u8::MAX),
         })
     })
@@ -942,14 +942,28 @@ fn identity_sidecar_path(identity_path: &std::path::Path, suffix: &str) -> PathB
     identity_path.with_file_name(name)
 }
 
+/// Guard holding the advisory exclusive OS lock beside `identity_path` and its
+/// companion `.pid` file so another launcher can identify a running instance.
+/// The kernel releases the lock automatically on normal exit or SIGKILL.
+#[derive(Debug)]
+struct IdentityInstanceLock {
+    _file: std::fs::File,
+    pid_path: std::path::PathBuf,
+}
+
+impl Drop for IdentityInstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.pid_path);
+    }
+}
+
 /// Acquire an advisory exclusive OS lock beside `identity_path` so two `lucidd`
 /// daemons can never run simultaneously under the same PeerId / state files.
-/// The returned `File` must remain alive for the duration of the daemon; the
-/// kernel releases the lock automatically on normal exit or SIGKILL.
 fn acquire_identity_instance_lock(
     identity_path: &std::path::Path,
-) -> Result<std::fs::File, String> {
+) -> Result<IdentityInstanceLock, String> {
     let lock_path = identity_sidecar_path(identity_path, ".lock");
+    let pid_path = identity_sidecar_path(identity_path, ".pid");
     if let Some(parent) = lock_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -967,7 +981,23 @@ fn acquire_identity_instance_lock(
         .open(&lock_path)
         .map_err(|e| format!("open identity lock ({lock_path:?}): {e}"))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => {
+            let mut pid_opts = std::fs::OpenOptions::new();
+            pid_opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                pid_opts.mode(0o600);
+            }
+            if let Ok(mut pid_file) = pid_opts.open(&pid_path) {
+                use std::io::Write;
+                let _ = writeln!(pid_file, "{}", std::process::id());
+            }
+            Ok(IdentityInstanceLock {
+                _file: file,
+                pid_path,
+            })
+        }
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "another lucidd instance is already running for this identity ({lock_path:?})"
         )),
@@ -1392,6 +1422,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     // Migrate legacy `node.toml` files that recorded `approved_provide_models`
     // before `approved_model_sources` existed: resolve the user's already-
+    if let Some(ref artifact_dir) = cli.artifact_dir {
+        lucidd::runtime_manager::set_storage_probe_dir(artifact_dir.clone());
+    }
+
     // approved model names from read-only disk discovery so Auto mode boots
     // the local worker instead of silently dropping to ConsumeOnly.
     if cli.mode == NodeMode::Auto
@@ -3803,11 +3837,16 @@ mod tests {
     fn identity_instance_lock_prevents_concurrent_daemons() {
         let dir = tempfile::tempdir().unwrap();
         let id_path = dir.path().join("identity.key");
+        let pid_path = identity_sidecar_path(&id_path, ".pid");
         let first = acquire_identity_instance_lock(&id_path).expect("first lock succeeds");
+        let recorded_pid =
+            std::fs::read_to_string(&pid_path).expect("pid sidecar written while locked");
+        assert_eq!(recorded_pid.trim(), std::process::id().to_string());
         let second = acquire_identity_instance_lock(&id_path)
             .expect_err("second concurrent lock on same identity must fail");
         assert!(second.contains("already running"), "{second}");
         drop(first);
+        assert!(!pid_path.exists(), "pid sidecar removed on drop");
         let third = acquire_identity_instance_lock(&id_path)
             .expect("lock succeeds again after first holder drops");
         drop(third);
