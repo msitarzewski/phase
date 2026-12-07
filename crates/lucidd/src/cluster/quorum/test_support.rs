@@ -49,6 +49,16 @@ pub(crate) enum Behavior {
     },
     /// Asked again inside the helper's rate-limit interval.
     RateLimited,
+    /// Answers v2 offers with custom human-readable device metadata.
+    NamedOffer {
+        slices: u32,
+        device_name: &'static str,
+        hardware_summary: &'static str,
+    },
+    /// Legacy v1-only (`rc42`) helper: refuses schema v2 requests and answers v1.
+    V1Only {
+        slices: u32,
+    },
 }
 
 pub(crate) struct FakeHelper {
@@ -95,12 +105,40 @@ impl OfferTransport for FakeTransport {
             (helper.identity.clone(), helper.behavior.clone())
         };
         let (mut backend, mut devices) = ("cuda", 1);
+        let (mut device_name, mut hardware_summary): (Option<String>, Option<String>) =
+            (None, None);
         let (slices, serving, runtime) = match behavior {
             Behavior::Offer { slices, serving } => (
                 slices,
                 serving,
                 crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
             ),
+            Behavior::NamedOffer {
+                slices,
+                device_name: name,
+                hardware_summary: hw,
+            } => {
+                device_name = Some(name.to_string());
+                hardware_summary = Some(hw.to_string());
+                (
+                    slices,
+                    true,
+                    crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
+                )
+            }
+            Behavior::V1Only { slices } => {
+                if request.schema_version != crate::cluster::offer::CAPACITY_OFFER_PAYLOAD_SCHEMA {
+                    return Ok(CapacityOfferReply::Refused(format!(
+                        "invalid capacity offer request: capacity offer schema {} is not the supported schema 1",
+                        request.schema_version
+                    )));
+                }
+                (
+                    slices,
+                    true,
+                    crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
+                )
+            }
             Behavior::OtherRuntime { slices } => (slices, true, "cd".repeat(32)),
             Behavior::Hardware {
                 slices,
@@ -144,6 +182,8 @@ impl OfferTransport for FakeTransport {
                 operator_budget: Some(usable),
                 serving,
                 rpc_runtime_sha256: Some(runtime),
+                device_name,
+                hardware_summary,
                 now_ms: unix_time_ms(),
             },
         )?;

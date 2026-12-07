@@ -38,7 +38,7 @@
 //! Public views carry labels (`Helper 1`), slice counts and backend names
 //! only: never PeerIds or addresses.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -58,8 +58,8 @@ use super::offer::{
 };
 use crate::node_config::{ClusterSpreadMode, NodeConfigStore};
 use crate::shard_plan::{
-    inspect_gguf_shard_spec, plan_slice_quorum, GgufModelShardSpec, HelperSliceOffer, QuorumState,
-    SliceQuorumPlan,
+    inspect_gguf_shard_spec, plan_slice_quorum_with_options, GgufModelShardSpec, HelperSliceOffer,
+    QuorumState, SliceQuorumPlan,
 };
 
 /// Poll interval for helpers that already count.
@@ -92,7 +92,29 @@ pub const MAX_QUORUM_HELPERS: usize = 15;
 pub const WAN_RTT_THRESHOLD_MS: u32 = 35;
 /// How often the engine wakes to check which helpers are due.
 const ENGINE_TICK: Duration = Duration::from_secs(2);
+/// How often connected authorized non-helper circle candidates are probed for
+/// display metadata (`device_name`, `hardware_summary`, `usable_bytes`).
+const CANDIDATE_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_PEER_METADATA: usize = 64;
+const MAX_CANDIDATE_PROBES_PER_TICK: usize = 4;
 const MAX_CONCURRENT_OFFER_REQUESTS: usize = phase_net::MAX_OUTBOUND_CAPACITY_OFFERS;
+
+/// Peer-reported display and capacity metadata learned from trusted-circle
+/// capacity offers (strictly point-to-point, never published on DHT).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerClusterMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    pub usable_bytes: u64,
+    pub serving: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+}
 
 /// What a helper looks like from the coordinator, for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -129,6 +151,8 @@ pub struct HelperQuorumView {
     pub status: HelperStatus,
     /// Usable memory (bytes) advertised by the helper's latest capacity offer.
     pub usable_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_summary: Option<String>,
 }
 
 /// The `/api/lucid/cluster` `quorum[]` entry for one model.
@@ -168,6 +192,8 @@ pub struct PoolHelperSummary {
     pub peer_id: String,
     pub usable_bytes: u64,
     pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_summary: Option<String>,
     pub path: String,
     pub state: PoolHelperState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +205,7 @@ pub struct PoolHelperSummary {
 pub struct PoolSummary {
     pub local_usable_bytes: u64,
     pub local_backend: String,
+    pub local_excluded: bool,
     pub total_pool_bytes: u64,
     pub spread_mode: ClusterSpreadMode,
     pub pause_on_relayed: bool,
@@ -368,8 +395,18 @@ struct EngineState {
     /// When true, helpers currently reachable only via `"relayed"` paths are
     /// excluded so roaming onto cellular falls back cleanly to local-only.
     pause_on_relayed: bool,
+    /// When true, this coordinator's GPU holds zero transformer slices
+    /// (`local_slices = 0`, output head only) so all layers run on helpers.
+    exclude_local: bool,
     /// Operator-assigned friendly names per helper PeerId.
     peer_labels: BTreeMap<String, String>,
+    /// Peer-reported display/hardware metadata learned from circle capacity
+    /// offers (both selected helpers and connected authorized candidates).
+    peer_metadata: BTreeMap<String, PeerClusterMetadata>,
+    /// Last lazy probe timestamp for connected non-helper circle candidates.
+    candidate_probed_at: HashMap<PeerId, Instant>,
+    /// Peers known to only speak schema v1 (e.g. `rc42` helpers).
+    prefer_v1: HashSet<PeerId>,
     /// Operator rebalances asked for, and the last one carried out.
     rebalance_requested: u64,
     rebalance_completed: u64,
@@ -500,9 +537,11 @@ struct ModelEntry {
 
 /// One poll result for one helper.
 enum PollOutcome {
-    Offer(VerifiedCapacityOffer, u32),
-    Refused,
+    Offer(Box<VerifiedCapacityOffer>, u32),
+    Refused(String),
     UpdateRequired,
+    /// Peer only speaks capacity-offer schema v1; retry on next poll with v1.
+    SchemaFallback,
     /// Asked again inside the helper's rate-limit interval: no news.
     RateLimited,
     Missed,
@@ -555,7 +594,11 @@ impl QuorumHandle {
                     local_budget: None,
                     spread_mode: ClusterSpreadMode::LocalFirst,
                     pause_on_relayed: false,
+                    exclude_local: false,
                     peer_labels: BTreeMap::new(),
+                    peer_metadata: BTreeMap::new(),
+                    candidate_probed_at: HashMap::new(),
+                    prefer_v1: HashSet::new(),
                     rebalance_requested: 0,
                     rebalance_completed: 0,
                     in_flight: HashMap::new(),
@@ -692,6 +735,24 @@ impl QuorumHandle {
         self.lock().pause_on_relayed
     }
 
+    /// Whether this coordinator's GPU is excluded from cluster slice placement.
+    pub fn exclude_local(&self) -> bool {
+        self.lock().exclude_local
+    }
+
+    /// Peer-reported display/hardware metadata for connected circle devices.
+    pub fn peer_metadata(&self) -> BTreeMap<String, PeerClusterMetadata> {
+        self.lock().peer_metadata.clone()
+    }
+
+    /// Resolve a human-readable display name for `peer_id`:
+    /// local operator override (`peer_labels`) -> peer's reported system name
+    /// (`peer_metadata.device_name`) -> `fallback`.
+    pub fn resolve_peer_label(&self, peer_id: &str, fallback: &str) -> String {
+        let state = self.lock();
+        resolve_label_from_state(&state, peer_id, fallback)
+    }
+
     /// Update the live slice spread mode without restarting the daemon,
     /// immediately re-evaluating every model's slice plan.
     pub fn set_spread_mode(&self, mode: ClusterSpreadMode) {
@@ -736,16 +797,42 @@ impl QuorumHandle {
         }
     }
 
+    /// Exclude or include this coordinator's GPU in cluster slice placement
+    /// without restarting the daemon, immediately replanning all models.
+    pub fn set_exclude_local(&self, exclude: bool) {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let changed = {
+            let mut state = self.lock();
+            if state.exclude_local == exclude {
+                false
+            } else {
+                state.exclude_local = exclude;
+                let settings = self.shared.settings.clone();
+                reevaluate(&settings, &mut state, now, now_ms, true);
+                true
+            }
+        };
+        if changed {
+            self.publish();
+            self.shared.rebalance.notify_one();
+        }
+    }
+
     /// Live memory pool summary across the coordinator and configured helpers.
     pub fn pool_summary(&self) -> PoolSummary {
         let now = Instant::now();
         let now_ms = self.now_ms();
         let state = self.lock();
-        let local_usable_bytes = state
-            .local
-            .as_ref()
-            .map(|cap| cap.effective_budget(state.local_budget))
-            .unwrap_or(0);
+        let local_usable_bytes = if state.exclude_local {
+            0
+        } else {
+            state
+                .local
+                .as_ref()
+                .map(|cap| cap.effective_budget(state.local_budget))
+                .unwrap_or(0)
+        };
         let local_backend = state
             .local
             .as_ref()
@@ -759,15 +846,22 @@ impl QuorumHandle {
             .enumerate()
             .map(|(index, helper)| {
                 let peer_id = helper.peer.to_string();
-                let label = state
-                    .peer_labels
-                    .get(&peer_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Helper {}", index + 1));
+                let fallback = format!("Helper {}", index + 1);
+                let label = resolve_label_from_state(&state, &peer_id, &fallback);
                 let backend = helper
                     .offer
                     .as_ref()
                     .map(|offer| offer.offer().backend.clone());
+                let hardware_summary = helper
+                    .offer
+                    .as_ref()
+                    .and_then(|offer| offer.offer().hardware_summary.clone())
+                    .or_else(|| {
+                        state
+                            .peer_metadata
+                            .get(&peer_id)
+                            .and_then(|meta| meta.hardware_summary.clone())
+                    });
                 let usable_bytes = helper
                     .offer
                     .as_ref()
@@ -799,6 +893,7 @@ impl QuorumHandle {
                     peer_id,
                     usable_bytes,
                     backend,
+                    hardware_summary,
                     path,
                     state: helper_state,
                     rtt_ms: helper.rtt_ms,
@@ -808,6 +903,7 @@ impl QuorumHandle {
         PoolSummary {
             local_usable_bytes,
             local_backend,
+            local_excluded: state.exclude_local,
             total_pool_bytes,
             spread_mode: state.spread_mode,
             pause_on_relayed: state.pause_on_relayed,
@@ -1050,6 +1146,29 @@ fn refusal_reason(entry: &ModelEntry) -> String {
     }
 }
 
+fn resolve_label_from_state(state: &EngineState, peer_id: &str, fallback: &str) -> String {
+    if let Some(custom) = state.peer_labels.get(peer_id) {
+        return custom.clone();
+    }
+    if let Some(remote_name) = state
+        .peer_metadata
+        .get(peer_id)
+        .and_then(|meta| meta.device_name.as_ref())
+    {
+        return remote_name.clone();
+    }
+    if let Some(remote_name) = state
+        .helpers
+        .iter()
+        .find(|helper| helper.peer.to_string() == peer_id)
+        .and_then(|helper| helper.offer.as_ref())
+        .and_then(|offer| offer.offer().device_name.as_ref())
+    {
+        return remote_name.clone();
+    }
+    fallback.to_string()
+}
+
 fn model_view(
     settings: &QuorumSettings,
     state: &EngineState,
@@ -1102,8 +1221,20 @@ fn model_view(
                 HelperStatus::Online if live.is_none() => HelperStatus::Stale,
                 status => status,
             };
+            let fallback = format!("Helper {}", index + 1);
+            let label = resolve_label_from_state(state, &peer, &fallback);
+            let hardware_summary = helper
+                .offer
+                .as_ref()
+                .and_then(|offer| offer.offer().hardware_summary.clone())
+                .or_else(|| {
+                    state
+                        .peer_metadata
+                        .get(&peer)
+                        .and_then(|meta| meta.hardware_summary.clone())
+                });
             HelperQuorumView {
-                label: format!("Helper {}", index + 1),
+                label,
                 slices,
                 backend: helper
                     .offer
@@ -1114,6 +1245,7 @@ fn model_view(
                     .offer
                     .as_ref()
                     .map_or(0, |offer| offer.usable_bytes()),
+                hardware_summary,
             }
         })
         .collect();
@@ -1163,11 +1295,13 @@ fn reevaluate(
         local_budget,
         spread_mode,
         pause_on_relayed,
+        exclude_local,
         in_flight,
         ..
     } = state;
     let spread_mode = *spread_mode;
     let pause_on_relayed = *pause_on_relayed;
+    let exclude_local = *exclude_local;
     let local_usable = local
         .as_ref()
         .map(|cap| cap.effective_budget(*local_budget))
@@ -1184,6 +1318,7 @@ fn reevaluate(
             *local_budget,
             spread_mode,
             pause_on_relayed,
+            exclude_local,
             entry,
             now,
             now_ms,
@@ -1204,6 +1339,7 @@ fn reevaluate(
                     .is_none_or(|device| local_usable >= device.estimated_bytes);
                 let reshaped = active.plan.required_slices != plan.required_slices
                     || active.plan.slice_bytes != plan.slice_bytes
+                    || (active.plan.local_slices == 0) != exclude_local
                     || !local_fits_active;
                 // Never idle while a generation is still streaming.
                 let idle = !in_flight.contains_key(cid)
@@ -1410,6 +1546,9 @@ pub struct QuorumEngine {
     /// SHA-256 of this node's pinned RPC server binary, when known. Helpers
     /// reporting a different build are not planned with.
     runtime_sha256: Option<String>,
+    /// Optional provider of authorized trusted-circle PeerIds so connected
+    /// non-helper peers can also be lazily probed for display metadata.
+    candidate_peers: Arc<dyn Fn() -> Vec<PeerId> + Send + Sync>,
 }
 
 impl QuorumEngine {
@@ -1426,6 +1565,7 @@ impl QuorumEngine {
             let mut state = handle.lock();
             state.spread_mode = cfg.cluster_spread_mode;
             state.pause_on_relayed = cfg.cluster_pause_on_relayed;
+            state.exclude_local = cfg.cluster_exclude_local;
             state.peer_labels = cfg.peer_labels;
         }
         Self {
@@ -1435,7 +1575,19 @@ impl QuorumEngine {
             local,
             node_config,
             runtime_sha256,
+            candidate_peers: Arc::new(Vec::new),
         }
+    }
+
+    /// Attach a source of enrolled trusted-circle peers so connected
+    /// candidates outside `cluster_rpc_peers` are lazily probed for human
+    /// display names and hardware summaries.
+    pub fn with_candidate_peers(
+        mut self,
+        candidate_peers: Arc<dyn Fn() -> Vec<PeerId> + Send + Sync>,
+    ) -> Self {
+        self.candidate_peers = candidate_peers;
+        self
     }
 
     /// Run until the process exits.
@@ -1487,28 +1639,57 @@ impl QuorumEngine {
     }
 
     async fn poll_selected(&self, select: impl Fn(&HelperRecord) -> bool, repack: bool) {
-        let due: Vec<PeerId> = {
+        let peer_paths = self.transport.peer_transport_paths().await;
+        let now = Instant::now();
+        let (due, candidate_due, prefer_v1_snapshot): (Vec<PeerId>, Vec<PeerId>, HashSet<PeerId>) = {
             let state = self.handle.lock();
-            state
+            let due: Vec<PeerId> = state
                 .helpers
                 .iter()
                 .filter(|helper| select(helper))
                 .map(|helper| helper.peer)
-                .collect()
+                .collect();
+            let helper_set: HashSet<PeerId> = state.helpers.iter().map(|h| h.peer).collect();
+            let candidate_due = if let Some(paths) = peer_paths.as_ref() {
+                (self.candidate_peers)()
+                    .into_iter()
+                    .filter(|peer| {
+                        !helper_set.contains(peer)
+                            && paths.contains_key(peer)
+                            && state.candidate_probed_at.get(peer).is_none_or(|last| {
+                                now.duration_since(*last) >= CANDIDATE_POLL_INTERVAL
+                            })
+                    })
+                    .take(MAX_CANDIDATE_PROBES_PER_TICK)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (due, candidate_due, state.prefer_v1.clone())
         };
         let settings = self.handle.settings().clone();
         let outcomes: Vec<(PeerId, PollOutcome)> = futures::stream::iter(due)
             .map(|peer| {
                 let settings = &settings;
-                async move { (peer, self.poll_helper(settings, peer).await) }
+                let use_v1 = prefer_v1_snapshot.contains(&peer);
+                async move { (peer, self.poll_helper(settings, peer, use_v1).await) }
             })
             .buffer_unordered(MAX_CONCURRENT_OFFER_REQUESTS)
             .collect()
             .await;
-        let peer_paths = self.transport.peer_transport_paths().await;
+        let candidate_outcomes: Vec<(PeerId, PollOutcome)> = futures::stream::iter(candidate_due)
+            .map(|peer| {
+                let settings = &settings;
+                let use_v1 = prefer_v1_snapshot.contains(&peer);
+                async move { (peer, self.poll_helper(settings, peer, use_v1).await) }
+            })
+            .buffer_unordered(MAX_CONCURRENT_OFFER_REQUESTS)
+            .collect()
+            .await;
         let node_snapshot = self.node_config.snapshot();
         let overrides = node_snapshot.cluster_slice_overrides;
         let local_budget = node_snapshot.cluster_helper_budget_bytes;
+        let exclude_local = node_snapshot.cluster_exclude_local;
         let peer_labels = node_snapshot.peer_labels;
         let models = self.models.sliceable_models().await;
         let local = (self.local)();
@@ -1522,9 +1703,28 @@ impl QuorumEngine {
                 }
             }
             for (peer, outcome) in outcomes {
+                if matches!(outcome, PollOutcome::SchemaFallback) {
+                    state.prefer_v1.insert(peer);
+                }
+                record_peer_metadata(&mut state.peer_metadata, peer, &outcome);
                 if let Some(helper) = state.helpers.iter_mut().find(|h| h.peer == peer) {
                     helper.last_polled = Some(polled_at);
                     apply_outcome(helper, outcome);
+                }
+            }
+            for (peer, outcome) in candidate_outcomes {
+                if matches!(outcome, PollOutcome::SchemaFallback) {
+                    state.prefer_v1.insert(peer);
+                    // Let the next tick retry immediately once the 5s rate limit expires.
+                    state.candidate_probed_at.insert(
+                        peer,
+                        polled_at
+                            .checked_sub(CANDIDATE_POLL_INTERVAL - CAPACITY_OFFER_MIN_INTERVAL)
+                            .unwrap_or(polled_at),
+                    );
+                } else {
+                    state.candidate_probed_at.insert(peer, polled_at);
+                    record_peer_metadata(&mut state.peer_metadata, peer, &outcome);
                 }
             }
             // A probe that is momentarily locked (or being refreshed) keeps
@@ -1533,6 +1733,7 @@ impl QuorumEngine {
                 state.local = local;
             }
             state.local_budget = local_budget;
+            state.exclude_local = exclude_local;
             state.peer_labels = peer_labels;
             let mut next_models = BTreeMap::new();
             for model in models {
@@ -1589,8 +1790,18 @@ impl QuorumEngine {
         self.handle.publish();
     }
 
-    async fn poll_helper(&self, settings: &QuorumSettings, peer: PeerId) -> PollOutcome {
-        let Ok(request) = CapacityOfferRequest::random() else {
+    async fn poll_helper(
+        &self,
+        settings: &QuorumSettings,
+        peer: PeerId,
+        use_v1: bool,
+    ) -> PollOutcome {
+        let request = if use_v1 {
+            CapacityOfferRequest::random()
+        } else {
+            CapacityOfferRequest::random_v2()
+        };
+        let Ok(request) = request else {
             return PollOutcome::Missed;
         };
         let Ok(bytes) = request.encode() else {
@@ -1618,10 +1829,13 @@ impl QuorumEngine {
                             _ => true,
                         };
                         if runtime_matches {
-                            PollOutcome::Offer(offer, rtt_ms)
+                            PollOutcome::Offer(Box::new(offer), rtt_ms)
                         } else {
                             PollOutcome::UpdateRequired
                         }
+                    }
+                    Err(super::offer::CapacityOfferError::VersionMismatch { .. }) if !use_v1 => {
+                        PollOutcome::SchemaFallback
                     }
                     Err(super::offer::CapacityOfferError::VersionMismatch { .. }) => {
                         PollOutcome::UpdateRequired
@@ -1637,7 +1851,14 @@ impl QuorumEngine {
             {
                 PollOutcome::RateLimited
             }
-            Ok(CapacityOfferReply::Refused(_)) => PollOutcome::Refused,
+            Ok(CapacityOfferReply::Refused(reason))
+                if !use_v1
+                    && (reason.contains("schema 2")
+                        || reason.contains("not the supported schema")) =>
+            {
+                PollOutcome::SchemaFallback
+            }
+            Ok(CapacityOfferReply::Refused(reason)) => PollOutcome::Refused(reason),
             Err(error) => {
                 let text = error.to_string().to_ascii_lowercase();
                 if text.contains("unsupported") || text.contains("not support") {
@@ -1648,6 +1869,65 @@ impl QuorumEngine {
                 }
             }
         }
+    }
+}
+
+fn record_peer_metadata(
+    table: &mut BTreeMap<String, PeerClusterMetadata>,
+    peer: PeerId,
+    outcome: &PollOutcome,
+) {
+    let key = peer.to_string();
+    let entry = match outcome {
+        PollOutcome::Offer(offer, _) => {
+            let inner = offer.offer();
+            Some(PeerClusterMetadata {
+                device_name: inner.device_name.clone(),
+                hardware_summary: inner.hardware_summary.clone(),
+                backend: Some(inner.backend.clone()),
+                usable_bytes: inner.usable_bytes,
+                serving: inner.serving,
+                status: if inner.serving {
+                    "ready".to_string()
+                } else {
+                    "stale".to_string()
+                },
+                refusal_reason: None,
+            })
+        }
+        PollOutcome::Refused(reason) => {
+            let existing = table.get(&key);
+            Some(PeerClusterMetadata {
+                device_name: existing.and_then(|e| e.device_name.clone()),
+                hardware_summary: existing.and_then(|e| e.hardware_summary.clone()),
+                backend: existing.and_then(|e| e.backend.clone()),
+                usable_bytes: 0,
+                serving: false,
+                status: "refused".to_string(),
+                refusal_reason: Some(reason.chars().take(160).collect()),
+            })
+        }
+        PollOutcome::UpdateRequired => {
+            let existing = table.get(&key);
+            Some(PeerClusterMetadata {
+                device_name: existing.and_then(|e| e.device_name.clone()),
+                hardware_summary: existing.and_then(|e| e.hardware_summary.clone()),
+                backend: existing.and_then(|e| e.backend.clone()),
+                usable_bytes: 0,
+                serving: false,
+                status: "update_required".to_string(),
+                refusal_reason: None,
+            })
+        }
+        PollOutcome::SchemaFallback | PollOutcome::RateLimited | PollOutcome::Missed => None,
+    };
+    if let Some(meta) = entry {
+        if table.len() >= MAX_PEER_METADATA && !table.contains_key(&key) {
+            if let Some(oldest) = table.keys().next().cloned() {
+                table.remove(&oldest);
+            }
+        }
+        table.insert(key, meta);
     }
 }
 
@@ -1669,7 +1949,7 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             helper.missed = 0;
             helper.consecutive_ok = helper.consecutive_ok.saturating_add(1);
             helper.record_rtt(sample_rtt_ms);
-            helper.offer = Some(offer);
+            helper.offer = Some(*offer);
             if helper.consecutive_ok >= STABLE_OFFERS_TO_COUNT {
                 helper.counted = true;
             }
@@ -1683,10 +1963,10 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             // The helper answers but its RPC server is down: it cannot hold
             // slices right now.
             helper.record_rtt(sample_rtt_ms);
-            helper.offer = Some(offer);
+            helper.offer = Some(*offer);
             helper.drop_now(HelperStatus::Stale);
         }
-        PollOutcome::Refused => {
+        PollOutcome::Refused(_) => {
             helper.offer = None;
             helper.clear_rtt();
             helper.drop_now(HelperStatus::Refused);
@@ -1696,7 +1976,7 @@ fn apply_outcome(helper: &mut HelperRecord, outcome: PollOutcome) {
             helper.clear_rtt();
             helper.drop_now(HelperStatus::UpdateRequired);
         }
-        PollOutcome::RateLimited => {}
+        PollOutcome::SchemaFallback | PollOutcome::RateLimited => {}
         PollOutcome::Missed => {
             helper.consecutive_ok = 0;
             helper.missed = helper.missed.saturating_add(1);
@@ -1723,6 +2003,7 @@ fn plan_model(
     local_budget: Option<u64>,
     spread_mode: ClusterSpreadMode,
     pause_on_relayed: bool,
+    exclude_local: bool,
     entry: &ModelEntry,
     now: Instant,
     now_ms: u64,
@@ -1763,7 +2044,7 @@ fn plan_model(
             .filter(|(rtt, _)| rtt.is_none_or(|ms| ms <= WAN_RTT_THRESHOLD_MS))
             .map(|(_, offer)| offer.clone())
             .collect();
-        let lan_plan = plan_slice_quorum(
+        let lan_plan = plan_slice_quorum_with_options(
             spec,
             settings.ctx_size,
             settings.kv_cache_q8,
@@ -1772,6 +2053,7 @@ fn plan_model(
             &local.backend,
             &lan_offers,
             spread_mode,
+            exclude_local,
         )
         .map_err(|error| error.to_string())?;
         if lan_plan.state == QuorumState::Ready {
@@ -1779,7 +2061,7 @@ fn plan_model(
         } else {
             let offers: Vec<HelperSliceOffer> =
                 all_offers.into_iter().map(|(_, offer)| offer).collect();
-            plan_slice_quorum(
+            plan_slice_quorum_with_options(
                 spec,
                 settings.ctx_size,
                 settings.kv_cache_q8,
@@ -1788,13 +2070,14 @@ fn plan_model(
                 &local.backend,
                 &offers,
                 spread_mode,
+                exclude_local,
             )
             .map_err(|error| error.to_string())?
         }
     } else {
         let offers: Vec<HelperSliceOffer> =
             all_offers.into_iter().map(|(_, offer)| offer).collect();
-        plan_slice_quorum(
+        plan_slice_quorum_with_options(
             spec,
             settings.ctx_size,
             settings.kv_cache_q8,
@@ -1803,6 +2086,7 @@ fn plan_model(
             &local.backend,
             &offers,
             spread_mode,
+            exclude_local,
         )
         .map_err(|error| error.to_string())?
     };

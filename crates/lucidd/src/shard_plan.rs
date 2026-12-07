@@ -337,6 +337,31 @@ pub fn plan_slice_quorum(
     helpers: &[HelperSliceOffer],
     spread_mode: crate::node_config::ClusterSpreadMode,
 ) -> Result<SliceQuorumPlan> {
+    plan_slice_quorum_with_options(
+        spec,
+        ctx_size,
+        kv_cache_q8,
+        override_slices,
+        local_usable_bytes,
+        local_backend,
+        helpers,
+        spread_mode,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_slice_quorum_with_options(
+    spec: &impl SliceModelSpec,
+    ctx_size: u32,
+    kv_cache_q8: bool,
+    override_slices: Option<u32>,
+    local_usable_bytes: u64,
+    local_backend: &str,
+    helpers: &[HelperSliceOffer],
+    spread_mode: crate::node_config::ClusterSpreadMode,
+    exclude_local: bool,
+) -> Result<SliceQuorumPlan> {
     let model = spec.shard_spec();
     if model.model_cid_hex.len() != 64
         || !model.model_cid_hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -346,9 +371,16 @@ pub fn plan_slice_quorum(
     let layout = slice_layout(spec, ctx_size, kv_cache_q8, override_slices)?;
     let n = layout.required_slices;
     let capacity = |bytes: u64| (bytes / layout.slice_bytes).min(u64::from(n)) as u32;
-    let local_effective_bytes =
-        local_usable_bytes.saturating_sub(layout.coordinator_overhead_bytes);
-    let local_slices = capacity(local_effective_bytes);
+    let local_effective_bytes = if exclude_local {
+        0
+    } else {
+        local_usable_bytes.saturating_sub(layout.coordinator_overhead_bytes)
+    };
+    let local_slices = if exclude_local {
+        0
+    } else {
+        capacity(local_effective_bytes)
+    };
 
     let mut seen = HashSet::new();
     let mut eligible = Vec::new();
@@ -364,7 +396,19 @@ pub fn plan_slice_quorum(
         }
     }
 
-    let state = if local_slices == 0 {
+    let state = if exclude_local {
+        if local_usable_bytes < layout.coordinator_overhead_bytes {
+            QuorumState::Blocked {
+                reason: "coordinator cannot fit fixed output overhead".into(),
+            }
+        } else if online_slices < n {
+            QuorumState::Waiting {
+                missing_slices: n - online_slices,
+            }
+        } else {
+            QuorumState::Ready
+        }
+    } else if local_slices == 0 {
         // The output head must stay on the coordinator, which needs a
         // nonempty final device assignment in the layer split.
         QuorumState::Blocked {
@@ -418,7 +462,104 @@ pub fn plan_slice_quorum(
             plan.tensor_split_weights.push(layer_count);
             Ok(())
         };
-        if spread_mode == crate::node_config::ClusterSpreadMode::Spread
+        if exclude_local {
+            if spread_mode == crate::node_config::ClusterSpreadMode::Spread
+                && eligible.len() > 1
+                && n > 1
+            {
+                let participating_helpers = eligible.len().min(n as usize);
+                let count = participating_helpers;
+                let mut caps: Vec<u32> = Vec::with_capacity(count);
+                let mut weights: Vec<u64> = Vec::with_capacity(count);
+                for (avail, helper) in &eligible[..participating_helpers] {
+                    caps.push(*avail);
+                    weights.push(helper.usable_bytes.max(1));
+                }
+                let mut assigned = vec![1_u32; count];
+                let mut remaining = n - (count as u32);
+                while remaining > 0 {
+                    let mut active: Vec<usize> =
+                        (0..count).filter(|&i| assigned[i] < caps[i]).collect();
+                    if active.is_empty() {
+                        break;
+                    }
+                    let (active_budget, weight_sum) = loop {
+                        let weight_sum: u128 = active.iter().map(|&i| u128::from(weights[i])).sum();
+                        let active_assigned: u32 = active.iter().map(|&i| assigned[i]).sum();
+                        let active_budget = active_assigned + remaining;
+                        let before = active.len();
+                        active.retain(|&i| {
+                            u128::from(assigned[i]) * weight_sum
+                                < u128::from(active_budget) * u128::from(weights[i])
+                        });
+                        if active.len() == before || active.is_empty() {
+                            break (active_budget, weight_sum);
+                        }
+                    };
+                    if active.is_empty() || weight_sum == 0 {
+                        break;
+                    }
+                    let mut granted_any = false;
+                    for &i in &active {
+                        let ideal_floor = ((u128::from(active_budget) * u128::from(weights[i]))
+                            / weight_sum) as u32;
+                        if ideal_floor > assigned[i] {
+                            let headroom = caps[i] - assigned[i];
+                            let add = (ideal_floor - assigned[i]).min(headroom).min(remaining);
+                            if add > 0 {
+                                assigned[i] += add;
+                                remaining -= add;
+                                granted_any = true;
+                            }
+                        }
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                    if !granted_any {
+                        active.sort_unstable_by(|&a, &b| {
+                            let rem_a =
+                                (u128::from(active_budget) * u128::from(weights[a])) % weight_sum;
+                            let rem_b =
+                                (u128::from(active_budget) * u128::from(weights[b])) % weight_sum;
+                            rem_b
+                                .cmp(&rem_a)
+                                .then_with(|| weights[b].cmp(&weights[a]))
+                                .then_with(|| a.cmp(&b))
+                        });
+                        for i in active {
+                            if remaining == 0 {
+                                break;
+                            }
+                            if assigned[i] < caps[i] {
+                                assigned[i] += 1;
+                                remaining -= 1;
+                            }
+                        }
+                    }
+                }
+                for (idx, (_, helper)) in eligible[..participating_helpers].iter().enumerate() {
+                    assign(
+                        Some(helper.peer_id.clone()),
+                        assigned[idx],
+                        &helper.backend,
+                        0,
+                    )?;
+                }
+            } else {
+                let mut remaining = n;
+                for (available, helper) in eligible {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let slices = remaining.min(available);
+                    assign(Some(helper.peer_id.clone()), slices, &helper.backend, 0)?;
+                    remaining -= slices;
+                }
+            }
+            plan.local_slices = 0;
+            assign(None, 0, local_backend, layout.coordinator_overhead_bytes)?;
+        } else if spread_mode == crate::node_config::ClusterSpreadMode::Spread
             && !eligible.is_empty()
             && n > 1
         {
@@ -532,8 +673,17 @@ pub fn plan_slice_quorum(
                 layout.coordinator_overhead_bytes,
             )?;
         }
+        let weights_valid = if exclude_local {
+            plan.tensor_split_weights.len() >= 2
+                && plan.tensor_split_weights[..plan.tensor_split_weights.len() - 1]
+                    .iter()
+                    .all(|&w| w > 0)
+                && *plan.tensor_split_weights.last().unwrap_or(&1) == 0
+        } else {
+            !plan.tensor_split_weights.contains(&0)
+        };
         if next_slice != n
-            || plan.tensor_split_weights.contains(&0)
+            || !weights_valid
             || plan.tensor_split_weights.iter().sum::<u32>() != layout.total_layers
         {
             bail!("slice assignments do not cover all model layers");

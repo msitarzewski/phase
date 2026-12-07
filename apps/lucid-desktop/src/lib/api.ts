@@ -19,6 +19,7 @@ export interface PoolHelperInfo {
   peer_id: string;
   usable_bytes: number;
   backend: string;
+  hardware_summary?: string | null;
   path: string;
   state: string;
 }
@@ -27,10 +28,21 @@ export interface ClusterPoolSummary {
   cluster_enabled: boolean;
   spread_mode: ClusterSpreadMode;
   pause_on_relayed: boolean;
+  local_excluded?: boolean;
   local_usable_bytes: number;
   local_backend: string;
   total_pool_bytes: number;
   online_helpers: PoolHelperInfo[];
+}
+
+export interface PeerClusterMetadata {
+  device_name?: string | null;
+  hardware_summary?: string | null;
+  backend?: string | null;
+  usable_bytes: number;
+  serving: boolean;
+  status: "ready" | "warming" | "refused" | "update_required" | "stale" | string;
+  refusal_reason?: string | null;
 }
 
 export interface DaemonStatus {
@@ -56,6 +68,7 @@ export interface DaemonStatus {
   cluster_auto_split?: boolean;
   cluster_spread_mode?: ClusterSpreadMode;
   cluster_pause_on_relayed?: boolean;
+  cluster_exclude_local?: boolean;
   onboarding_completed: boolean;
   providing_enabled: boolean;
   providing_models: string[];
@@ -191,6 +204,7 @@ export interface ClusterQuorumHelper {
   backend: string | null;
   status: "online" | "stale" | "refused" | "update_required" | string;
   usable_bytes?: number;
+  hardware_summary?: string | null;
 }
 
 export interface ClusterQuorumModel {
@@ -213,9 +227,11 @@ export interface ClusterStatus {
   cluster_helper_budget_bytes?: number | null;
   disk_budget_bytes?: number | null;
   peer_labels?: Record<string, string>;
+  peer_metadata?: Record<string, PeerClusterMetadata>;
   cluster_auto_split?: boolean;
   cluster_spread_mode?: ClusterSpreadMode;
   cluster_pause_on_relayed?: boolean;
+  cluster_exclude_local?: boolean;
   quorum?: ClusterQuorumModel[];
   active_rpc_offload?: boolean | null;
   trust_label?: string | null;
@@ -246,6 +262,7 @@ export interface ClusterStatusResponse {
   cluster_auto_split?: boolean;
   cluster_spread_mode?: ClusterSpreadMode;
   cluster_pause_on_relayed?: boolean;
+  cluster_exclude_local?: boolean;
 }
 
 export interface TelemetryQuorum {
@@ -314,6 +331,7 @@ export interface TelemetryPayload {
   recent_requests: TelemetryRequest[];
   cluster: {
     cluster_enabled: boolean;
+    local_excluded?: boolean;
     active_rpc_offload: boolean;
     tensor_split: string | null;
     local_backend: string;
@@ -435,6 +453,7 @@ export const lucidApi = {
     cluster_auto_split?: boolean;
     cluster_spread_mode?: ClusterSpreadMode;
     cluster_pause_on_relayed?: boolean;
+    cluster_exclude_local?: boolean;
     chat_app_url?: string;
     llama_ctx_size?: number;
     llama_kv_cache_q8?: boolean;

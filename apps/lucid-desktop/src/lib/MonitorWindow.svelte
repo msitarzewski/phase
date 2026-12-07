@@ -36,6 +36,7 @@
   let telemetry = $state<TelemetryPayload | null>(null);
   let error = $state<string | null>(null);
   let viewMode = $state<"metrics" | "flow">("flow");
+  let flowScaleToFit = $state(false);
   let tokHistory = $state<number[]>(Array(HISTORY_LEN).fill(0));
   let helperSeries = $state<HelperSeries[]>([]);
   let cancellingLoad = $state(false);
@@ -287,9 +288,11 @@
     telemetry?.quorum ?? telemetry?.cluster.quorum ?? activeReq?.quorum ?? null,
   );
   let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
+  let localExcluded = $derived(Boolean(telemetry?.cluster.local_excluded));
   let localActive = $derived(Boolean(activeReq && activeReq.route !== "peer"));
   let localReady = $derived(
     !isRemoteDelegated &&
+      !localExcluded &&
       Boolean(
         (localSlices ?? 0) > 0 ||
           (telemetry?.cluster.resident_models.length ?? 0) > 0 ||
@@ -409,47 +412,91 @@
               hydration: h.hydration,
             };
           })
-        : circlePeers.map((peer, idx) => ({
-            key: `circle-${idx}-${peer.label}`,
-            label: peer.label,
-            isLocal: false,
-            isCirclePeer: true,
-            online: peer.online,
-            slicePct: null,
-            slices: null,
-            backend: null,
-            layers: null,
-            path: peer.path,
-            pathText: peer.online ? `Circle · ${flowPathBadge(peer.path)}` : "Circle · Offline",
-            activeTunnels: peer.online ? 1 : 0,
-            txRate: 0,
-            rxRate: 0,
-            txTotal: 0,
-            rxTotal: 0,
-            dedupHits: 0,
-            dedupSavedBytes: 0,
-            hydration: null,
-          }));
+        : (() => {
+            const onlinePeers = circlePeers.filter((p) => p.online);
+            const offlinePeers = circlePeers.filter((p) => !p.online);
+            const ordered =
+              circlePeers.length <= 3
+                ? [...onlinePeers, ...offlinePeers]
+                : onlinePeers.slice(0, 3);
+            const rows: Omit<FlowNode, "x" | "width">[] = ordered.map((peer, idx) => ({
+              key: `circle-${idx}-${peer.label}`,
+              label: peer.label,
+              isLocal: false,
+              isCirclePeer: true,
+              online: peer.online,
+              slicePct: null,
+              slices: null,
+              backend: null,
+              layers: null,
+              path: peer.path,
+              pathText: peer.online ? `Circle · ${flowPathBadge(peer.path)}` : "Circle · Offline",
+              activeTunnels: peer.online ? 1 : 0,
+              txRate: 0,
+              rxRate: 0,
+              txTotal: 0,
+              rxTotal: 0,
+              dedupHits: 0,
+              dedupSavedBytes: 0,
+              hydration: null,
+            }));
+            const hiddenOnline = Math.max(0, onlinePeers.length - ordered.filter((p) => p.online).length);
+            const collapsedOffline =
+              circlePeers.length > 3 ? offlinePeers.length + hiddenOnline : 0;
+            if (collapsedOffline > 0) {
+              rows.push({
+                key: "circle-collapsed-offline",
+                label: `+${collapsedOffline} more`,
+                isLocal: false,
+                isCirclePeer: true,
+                online: hiddenOnline > 0,
+                slicePct: null,
+                slices: null,
+                backend: null,
+                layers: null,
+                path: hiddenOnline > 0 ? "direct" : "offline",
+                pathText:
+                  hiddenOnline > 0
+                    ? `${hiddenOnline} online · ${offlinePeers.length} offline`
+                    : `${offlinePeers.length} offline`,
+                activeTunnels: hiddenOnline > 0 ? 1 : 0,
+                txRate: 0,
+                rxRate: 0,
+                txTotal: 0,
+                rxTotal: 0,
+                dedupHits: 0,
+                dedupSavedBytes: 0,
+                hydration: null,
+              });
+            }
+            return rows;
+          })();
     const items: Omit<FlowNode, "x" | "width">[] = [
       ...remoteItems,
       {
         key: "local",
-        label: localSlices !== null ? "This Device" : `This Device · ${localBackend}`,
+        label: localExcluded
+          ? "Coordinator"
+          : localSlices !== null
+            ? "This Device"
+            : `This Device · ${localBackend}`,
         isLocal: true,
         isCirclePeer: false,
         online: true,
-        slicePct: localPct,
-        slices: localSlices,
+        slicePct: localExcluded ? 0 : localPct,
+        slices: localExcluded ? 0 : localSlices,
         backend: localBackend,
-        layers: localLayers,
+        layers: localExcluded ? 0 : localLayers,
         path: "local",
-        pathText: [
-          formatBackendName(localBackend) ?? localBackend,
-          formatLayersShort(localLayers, totalLayers),
-          localPct !== null ? `${Math.round(localPct)}%` : null,
-        ]
-          .filter(Boolean)
-          .join(" · "),
+        pathText: localExcluded
+          ? "Helpers only · 0 layers"
+          : [
+              formatBackendName(localBackend) ?? localBackend,
+              formatLayersShort(localLayers, totalLayers),
+              localPct !== null ? `${Math.round(localPct)}%` : null,
+            ]
+              .filter(Boolean)
+              .join(" · "),
         activeTunnels: activeReq ? 1 : 0,
         txRate: 0,
         rxRate: 0,
@@ -618,6 +665,17 @@
               {cancellingLoad ? "Cancelling…" : "Cancel load"}
             </button>
           {/if}
+          <button
+            type="button"
+            class="flow-zoom-btn"
+            class:active={flowScaleToFit}
+            onclick={() => (flowScaleToFit = !flowScaleToFit)}
+            title={flowScaleToFit
+              ? "Return flowchart to native 100% scale"
+              : "Scale flowchart up to fill window width"}
+          >
+            {flowScaleToFit ? "Fit" : "100%"}
+          </button>
           {#if latestReq}
             <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
               {routeBadge(latestReq.route, activeHelperCount)}
@@ -628,8 +686,10 @@
         </div>
       </div>
 
+      <div class="flow-stage">
       <svg
         class="flow-svg"
+        class:fit={flowScaleToFit}
         viewBox="0 0 420 338"
         role="img"
         aria-label="Live LUCID inference topology flowchart"
@@ -647,6 +707,17 @@
           <marker id="arrow-dim" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto">
             <path d="M0,1 L7,4 L0,7 z" fill="#4b5563" />
           </marker>
+          {#each flowNodes as node, idx (node.key)}
+            <clipPath id={`flow-card-clip-${idx}`}>
+              <rect
+                x={node.x - node.width / 2 + 4}
+                y="236"
+                width={Math.max(0, node.width - 8)}
+                height="90"
+                rx="6"
+              />
+            </clipPath>
+          {/each}
         </defs>
 
         <!-- Client -> Router downward Send link -->
@@ -830,8 +901,17 @@
         <!-- Bottom Compute Nodes: Helpers + Local GPU -->
         {#each flowNodes as node, idx (node.key)}
           {@const left = node.x - node.width / 2}
+          {@const showRightBadge =
+            node.width >= 106 &&
+            ((node.isLocal && node.slices !== null) ||
+              (node.slices === null && node.slicePct !== null))}
+          {@const titleMaxChars = Math.max(
+            6,
+            Math.floor((node.width - (showRightBadge ? 64 : 26)) / 6.2),
+          )}
+          {@const subMaxChars = Math.max(8, Math.floor((node.width - 18) / 5.2))}
           {@const idleHelper = node.isLocal
-            ? isRemoteDelegated
+            ? isRemoteDelegated || localExcluded
             : node.slices === 0 && node.activeTunnels === 0}
           <g class="flow-node" class:idle-helper-node={idleHelper}>
             <rect
@@ -846,13 +926,14 @@
               class:helper-b-box={!node.isLocal && idx % 2 === 1}
               class:offline-box={!node.isLocal && (node.path === "unknown" || node.path === "offline")}
             />
+            <g clip-path={`url(#flow-card-clip-${idx})`}>
             <circle
               cx={left + 12}
               cy="252"
               r="3.8"
               class="flow-led"
               class:led-live={node.isLocal
-                ? localActive
+                ? localActive && !localExcluded
                 : node.isCirclePeer
                   ? Boolean(activeReq && activeReq.route === "peer" && node.online)
                   : node.txRate > 0 || node.rxRate > 0}
@@ -862,46 +943,52 @@
                   ? Boolean(node.online && !(activeReq && activeReq.route === "peer"))
                   : node.activeTunnels > 0 && node.txRate === 0 && node.rxRate === 0}
               class:led-warn={!node.isLocal && node.path === "relayed"}
-              class:led-off={!node.isLocal && node.activeTunnels === 0 && (node.path === "unknown" || node.path === "offline")}
+              class:led-off={(node.isLocal && localExcluded) || (!node.isLocal && node.activeTunnels === 0 && (node.path === "unknown" || node.path === "offline"))}
             />
             <text x={left + 21} y="256" class="flow-node-title">
               {truncateLabel(
-                !node.isLocal && node.slices !== null
+                !node.isLocal && node.slices !== null && node.width >= 115
                   ? `${node.label} · ${formatSliceCount(node.slices)}`
-                  : node.isLocal && node.slices !== null && node.width < 150
-                    ? "Local"
+                  : node.isLocal && node.width < 120
+                    ? localExcluded
+                      ? "Coord"
+                      : "Local"
                     : node.label,
-                !node.isLocal && node.slices !== null
-                  ? node.width < 140
-                    ? 18
-                    : 24
-                  : node.width < 140
-                    ? 10
-                    : 20,
+                titleMaxChars,
               )}
             </text>
-            {#if node.isLocal && node.slices !== null}
+            {#if showRightBadge && node.isLocal && node.slices !== null}
               <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
                 {formatSliceCount(node.slices)}
               </text>
-            {:else if node.slices === null && node.slicePct !== null}
+            {:else if showRightBadge && node.slices === null && node.slicePct !== null}
               <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
                 {node.slicePct}%
               </text>
             {/if}
             <text x={left + 10} y="274" class="flow-node-sub">
-              {truncateLabel(node.pathText, node.width < 140 ? 26 : 34)}
+              {truncateLabel(node.pathText, subMaxChars)}
             </text>
             {#if node.isLocal}
-              {#if isRemoteDelegated}
+              {#if localExcluded}
+                <text x={left + 10} y="292" class="flow-node-mono">Excluded</text>
+                <text x={left + 10} y="310" class="flow-node-sub">
+                  {truncateLabel("Output head only", subMaxChars)}
+                </text>
+              {:else if isRemoteDelegated}
                 <text x={left + 10} y="292" class="flow-node-mono">Standby</text>
-                <text x={left + 10} y="310" class="flow-node-sub">Delegated to home peer</text>
+                <text x={left + 10} y="310" class="flow-node-sub">
+                  {truncateLabel("Delegated to home peer", subMaxChars)}
+                </text>
               {:else}
                 <text x={left + 10} y="292" class="flow-node-mono">
                   {currentTokS > 0 ? `${currentTokS.toFixed(1)} tok/s` : "Ready"}
                 </text>
                 <text x={left + 10} y="310" class="flow-node-sub">
-                  {telemetry?.cluster.resident_models.length ? "Model resident" : "On-demand load"}
+                  {truncateLabel(
+                    telemetry?.cluster.resident_models.length ? "Model resident" : "On-demand load",
+                    subMaxChars,
+                  )}
                 </text>
               {/if}
             {:else if node.isCirclePeer}
@@ -917,11 +1004,14 @@
                   : "Offline"}
               </text>
               <text x={left + 10} y="310" class="flow-node-sub">
-                {node.online
-                  ? isRemoteDelegated
-                    ? "Coordinated at home"
-                    : pathBadge(node.path)
-                  : "Not connected"}
+                {truncateLabel(
+                  node.online
+                    ? isRemoteDelegated
+                      ? "Coordinated at home"
+                      : pathBadge(node.path)
+                    : "Not connected",
+                  subMaxChars,
+                )}
               </text>
             {:else if node.hydration && node.hydration.state === "hydrating"}
               <text x={left + 10} y="292" class="flow-node-mono tx-fill">
@@ -938,7 +1028,7 @@
                 Standby
               </text>
               <text x={left + 10} y="310" class="flow-node-sub">
-                {node.online ? "Idle / offer pending" : "Offline"}
+                {truncateLabel(node.online ? "Idle / offer pending" : "Offline", subMaxChars)}
               </text>
             {:else}
               <text x={left + 10} y="292" class="flow-node-mono tx-fill">
@@ -955,9 +1045,11 @@
                 {/if}
               </text>
             {/if}
+            </g>
           </g>
         {/each}
       </svg>
+      </div>
 
       <!-- Compact connector legend -->
       <div class="flow-legend">
@@ -1109,18 +1201,20 @@
           {/if}
         </div>
       {/each}
-      <div
-        class="slice-seg local"
-        style={`flex-grow: ${localSlices !== null ? Math.max(localSlices, 0.5) : Math.max(localPct ?? 80, 12)};`}
-        title={`This Device (${localBackend}): ${localSlices !== null ? formatSliceCount(localSlices) : localPct !== null ? `${localPct}%` : "auto"}`}
-      >
-        <span>This Device · {localBackend}</span>
-        {#if localSlices !== null}
-          <span class="mono">{formatSliceCount(localSlices)}</span>
-        {:else if localPct !== null}
-          <span class="mono">{localPct}%</span>
-        {/if}
-      </div>
+      {#if !localExcluded}
+        <div
+          class="slice-seg local"
+          style={`flex-grow: ${localSlices !== null ? Math.max(localSlices, 0.5) : Math.max(localPct ?? 80, 12)};`}
+          title={`This Device (${localBackend}): ${localSlices !== null ? formatSliceCount(localSlices) : localPct !== null ? `${localPct}%` : "auto"}`}
+        >
+          <span>This Device · {localBackend}</span>
+          {#if localSlices !== null}
+            <span class="mono">{formatSliceCount(localSlices)}</span>
+          {:else if localPct !== null}
+            <span class="mono">{localPct}%</span>
+          {/if}
+        </div>
+      {/if}
     </div>
 
     <!-- Per-helper Activity Monitor I/O graphs -->
@@ -1404,13 +1498,43 @@
     gap: 6px;
   }
 
-  .flow-svg {
+  .flow-zoom-btn {
+    border: 1px solid var(--hud-pill-border);
+    background: var(--hud-pill-bg);
+    color: var(--hud-dim);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    line-height: 1.4;
+  }
+
+  .flow-zoom-btn:hover,
+  .flow-zoom-btn.active {
+    color: var(--hud-text);
+    border-color: var(--hud-accent);
+  }
+
+  .flow-stage {
     width: 100%;
-    height: auto;
-    display: block;
     background: var(--hud-canvas-bg);
     border: 1px solid var(--hud-canvas-border);
     border-radius: 8px;
+    display: flex;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .flow-svg {
+    width: 100%;
+    max-width: 460px;
+    height: auto;
+    display: block;
+  }
+
+  .flow-svg.fit {
+    max-width: none;
   }
 
   .flow-box {

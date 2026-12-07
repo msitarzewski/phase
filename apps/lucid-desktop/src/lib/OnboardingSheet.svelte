@@ -85,12 +85,14 @@
 
   let memoryGb = $state(0);
   let diskGb = $state(0);
+  let deviceNameDraft = $state("");
   let initialized = $state(false);
 
   $effect(() => {
     if (!initialized) {
       memoryGb = initialMemGb();
       diskGb = initialDiskGb();
+      deviceNameDraft = (status.device_name ?? hardware.device_name ?? "This Device").trim();
       initialized = true;
     }
   });
@@ -124,7 +126,9 @@
   const diskPercent = $derived(maxDiskGb > 0 ? Math.min(100, Math.round((diskGb / maxDiskGb) * 100)) : 0);
   const leavesGb = $derived(Math.max(0, totalPoolGb - memoryGb));
   const isRecommendedMem = $derived(memoryGb === recommendedMemGb);
-  const deviceLabel = $derived(status.device_name ?? hardware.device_name ?? "This Device");
+  const deviceLabel = $derived(
+    deviceNameDraft.trim() || status.device_name || hardware.device_name || "This Device"
+  );
 
   async function submitShare() {
     const sharing = memoryGb > 0;
@@ -132,7 +136,7 @@
       sharing_enabled: sharing,
       memory_budget_bytes: sharing ? memoryGb * GIB : null,
       disk_budget_bytes: diskGb * GIB,
-      device_name: deviceLabel,
+      device_name: torActive ? null : deviceLabel,
     });
   }
 
@@ -141,7 +145,7 @@
       sharing_enabled: false,
       memory_budget_bytes: null,
       disk_budget_bytes: 0,
-      device_name: deviceLabel,
+      device_name: torActive ? null : deviceLabel,
       open_pairing: openPairing,
     });
   }
@@ -157,6 +161,26 @@
       <div class="eyebrow">LUCID</div>
       <h1>{adjustMode ? "Adjust your comfort level." : "Share what feels comfortable."}</h1>
       <div class="hw-pill">{hardwarePill}</div>
+
+      <section class="slider-card name-card">
+        <div class="name-row">
+          <div class="name-label-col">
+            <label class="card-title" for="onboard-device-name">Device Name</label>
+            <div class="card-question">
+              Shown to devices in your Trusted Circle (defaults to this system’s name).
+            </div>
+          </div>
+          <input
+            id="onboard-device-name"
+            type="text"
+            class="name-input"
+            maxlength="64"
+            placeholder={hardware.device_name ?? "This Device"}
+            bind:value={deviceNameDraft}
+            disabled={busy}
+          />
+        </div>
+      </section>
 
       <section class="slider-card">
         <div class="card-top">
@@ -308,6 +332,18 @@
           <div class="client-hw">{hardwarePill}</div>
           <span class="client-badge">Client Mode</span>
         </div>
+        <div class="name-row client-name-row">
+          <label class="card-title" for="onboard-client-device-name">Device Name</label>
+          <input
+            id="onboard-client-device-name"
+            type="text"
+            class="name-input"
+            maxlength="64"
+            placeholder={hardware.device_name ?? "This Device"}
+            bind:value={deviceNameDraft}
+            disabled={busy}
+          />
+        </div>
         <p class="client-explain">
           {hardware.contribute_reason ??
             "This computer doesn't have enough graphics memory to host AI models smoothly — so LUCID won't slow it down by asking it to share."}
@@ -422,6 +458,42 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .name-card {
+    padding: 12px 16px;
+  }
+
+  .name-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .client-name-row {
+    margin: 8px 0 10px;
+  }
+
+  .name-label-col {
+    min-width: 0;
+  }
+
+  .name-input {
+    width: 210px;
+    max-width: 100%;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--onboard-card-border);
+    background: var(--onboard-pill-bg);
+    color: var(--onboard-text-strong);
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .name-input:focus {
+    outline: 2px solid #0a84ff;
+    outline-offset: 1px;
   }
 
   .tor-card {

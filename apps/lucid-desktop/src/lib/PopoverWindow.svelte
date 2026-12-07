@@ -162,11 +162,15 @@
       popoverState.status.device_name ??
       popoverState.probe?.hardware.device_name ??
       "This Device";
-    const localBytes =
-      popoverState.status.cluster_helper_budget_bytes ??
-      popoverState.cluster?.local_node?.available_memory_bytes ??
-      popoverState.probe?.hardware.recommended_max_model_bytes ??
-      0;
+    const localExcluded = Boolean(
+      popoverState.cluster?.cluster_exclude_local ?? popoverState.status.cluster_exclude_local
+    );
+    const localBytes = localExcluded
+      ? 0
+      : (popoverState.status.cluster_helper_budget_bytes ??
+          popoverState.cluster?.local_node?.available_memory_bytes ??
+          popoverState.probe?.hardware.recommended_max_model_bytes ??
+          0);
     const localBackend = formatBackend(
       popoverState.cluster?.local_node?.backend ?? popoverState.probe?.hardware.gpu_backend ?? "cpu"
     );
@@ -176,9 +180,11 @@
         name: localName,
         detail: torActive
           ? "Tor Client Mode"
-          : localGb > 0
-            ? `${localGb} GB · ${localBackend}`
-            : "Client Mode",
+          : localExcluded
+            ? "Coordinator only (excluded)"
+            : localGb > 0
+              ? `${localGb} GB · ${localBackend}`
+              : "Client Mode",
         status: "online",
       });
     }
@@ -188,13 +194,16 @@
       quorumList.find((q) => q.helpers.some((h) => h.status === "online")) ?? quorumList[0];
     const peers = popoverState.cluster?.cluster_rpc_peers ?? [];
     const labels = popoverState.cluster?.peer_labels ?? popoverState.status.peer_labels ?? {};
+    const peerMeta = popoverState.cluster?.peer_metadata ?? {};
     const helpers = firstQuorum?.helpers ?? [];
 
     for (let i = 0; i < Math.max(peers.length, helpers.length); i++) {
       const peerId = peers[i];
       const h = helpers[i];
+      const meta = peerId ? peerMeta[peerId] : undefined;
       const name =
         (peerId && labels[peerId]) ||
+        meta?.device_name ||
         h?.label ||
         `Device ${i + 2}`;
       const gb = h?.usable_bytes ? Math.round(h.usable_bytes / GIB) : 0;
@@ -216,12 +225,16 @@
 
     for (let i = 0; i < extraCirclePeers.length; i++) {
       const peer = extraCirclePeers[i];
+      const meta = peerMeta[peer.peer_id];
       const name =
         labels[peer.peer_id] ||
+        meta?.device_name ||
         (extraCirclePeers.length === 1 ? "Circle Device" : `Circle Device ${i + 1}`);
       rows.push({
         name,
-        detail: formatCirclePathDetail(peer.path, peer.online),
+        detail: meta?.hardware_summary
+          ? `${meta.hardware_summary} · ${formatCirclePathDetail(peer.path, peer.online)}`
+          : formatCirclePathDetail(peer.path, peer.online),
         status: peer.online ? "online" : "offline",
       });
     }
@@ -230,11 +243,15 @@
 
   const totalPoolGb = $derived.by(() => {
     if (!popoverState) return 0;
-    let bytes = canContribute
-      ? (popoverState.status.cluster_helper_budget_bytes ??
-          popoverState.cluster?.local_node?.available_memory_bytes ??
-          0)
-      : 0;
+    const localExcluded = Boolean(
+      popoverState.cluster?.cluster_exclude_local ?? popoverState.status.cluster_exclude_local
+    );
+    let bytes =
+      canContribute && !localExcluded
+        ? (popoverState.status.cluster_helper_budget_bytes ??
+            popoverState.cluster?.local_node?.available_memory_bytes ??
+            0)
+        : 0;
     for (const h of popoverState.cluster?.quorum?.[0]?.helpers ?? []) {
       if (h.status === "online" && h.usable_bytes) {
         bytes += h.usable_bytes;

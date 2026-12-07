@@ -431,7 +431,7 @@ impl ConsumerControl {
 
     /// Circle membership includes active invitations and explicit submitter
     /// allowlist entries. The development override does not enroll a peer.
-    pub(crate) fn authorized_circle_peers(&self, policy: &PolicyEngine) -> HashSet<PeerId> {
+    pub fn authorized_circle_peers(&self, policy: &PolicyEngine) -> HashSet<PeerId> {
         let mut peers: HashSet<_> = self.authorized_issuer_peers().collect();
         let peer_from_key = |key: &str| {
             // The operator's allowlist accepts either case. Signed enrollment

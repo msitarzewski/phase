@@ -30,8 +30,12 @@ use phase_net::PeerId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Payload schema spoken inside `/phase/capacity-offer/1.0.0`.
+/// Legacy payload schema v1 spoken inside `/phase/capacity-offer/1.0.0`.
 pub const CAPACITY_OFFER_PAYLOAD_SCHEMA: u16 = 1;
+/// Extended payload schema v2 spoken inside `/phase/capacity-offer/1.0.0`,
+/// adding optional sanitized `device_name` and `hardware_summary` for
+/// human-readable trusted-circle display while keeping v1 backward compatibility.
+pub const CAPACITY_OFFER_PAYLOAD_SCHEMA_V2: u16 = 2;
 /// Longest validity an offer may claim.
 pub const CAPACITY_OFFER_TTL_MS: u64 = 60_000;
 /// Clock skew tolerated between helper and coordinator.
@@ -96,19 +100,33 @@ pub struct CapacityOfferRequest {
 }
 
 impl CapacityOfferRequest {
-    /// A request with a fresh random nonce.
+    /// A v1 request with a fresh random nonce (for backward-compatible peers).
     pub fn random() -> anyhow::Result<Self> {
+        Self::random_with_schema(CAPACITY_OFFER_PAYLOAD_SCHEMA)
+    }
+
+    /// A v2 request with a fresh random nonce (asks for optional human-readable
+    /// `device_name` and `hardware_summary` alongside capacity).
+    pub fn random_v2() -> anyhow::Result<Self> {
+        Self::random_with_schema(CAPACITY_OFFER_PAYLOAD_SCHEMA_V2)
+    }
+
+    fn random_with_schema(schema_version: u16) -> anyhow::Result<Self> {
         use ring::rand::SecureRandom as _;
         let mut nonce = [0_u8; 32];
         ring::rand::SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| anyhow::anyhow!("system RNG failed while creating an offer nonce"))?;
-        Ok(Self::with_nonce(nonce))
+        Ok(Self::with_nonce_and_schema(nonce, schema_version))
     }
 
     pub fn with_nonce(nonce: [u8; 32]) -> Self {
+        Self::with_nonce_and_schema(nonce, CAPACITY_OFFER_PAYLOAD_SCHEMA)
+    }
+
+    pub fn with_nonce_and_schema(nonce: [u8; 32], schema_version: u16) -> Self {
         Self {
-            schema_version: CAPACITY_OFFER_PAYLOAD_SCHEMA,
+            schema_version,
             nonce_hex: hex::encode(nonce),
         }
     }
@@ -117,7 +135,7 @@ impl CapacityOfferRequest {
         Ok(serde_json::to_vec(self)?)
     }
 
-    /// Strictly parse a request a peer sent.
+    /// Strictly parse a request a peer sent (supports v1 and v2).
     pub fn decode(bytes: &[u8]) -> Result<Self, CapacityOfferError> {
         if bytes.len() > MAX_REQUEST_WIRE_BYTES {
             return Err(CapacityOfferError::Oversize {
@@ -126,10 +144,12 @@ impl CapacityOfferRequest {
         }
         let request: Self =
             serde_json::from_slice(bytes).map_err(|_| CapacityOfferError::Malformed)?;
-        if request.schema_version != CAPACITY_OFFER_PAYLOAD_SCHEMA {
+        if request.schema_version != CAPACITY_OFFER_PAYLOAD_SCHEMA
+            && request.schema_version != CAPACITY_OFFER_PAYLOAD_SCHEMA_V2
+        {
             return Err(CapacityOfferError::VersionMismatch {
                 actual: request.schema_version,
-                expected: CAPACITY_OFFER_PAYLOAD_SCHEMA,
+                expected: CAPACITY_OFFER_PAYLOAD_SCHEMA_V2,
             });
         }
         if !is_lower_hex(&request.nonce_hex, 64) {
@@ -164,6 +184,14 @@ pub struct CapacityOffer {
     /// SHA-256 of the helper's pinned RPC server binary, when lucidd manages
     /// it. A coordinator only plans with helpers on its own runtime build.
     pub rpc_runtime_sha256: Option<String>,
+    /// Schema v2 only: sanitized human-readable device name (e.g. "Michael's iMac").
+    /// Always omitted in v1 wire serialization for strict `deny_unknown_fields`
+    /// compatibility with v1 coordinators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Schema v2 only: sanitized compact hardware summary (e.g. "Apple M1 · 16 GB").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_summary: Option<String>,
 }
 
 /// A [`CapacityOffer`] signed by the helper's node identity.
@@ -276,6 +304,8 @@ pub struct OfferContext<'a> {
     pub operator_budget: Option<u64>,
     pub serving: bool,
     pub rpc_runtime_sha256: Option<String>,
+    pub device_name: Option<String>,
+    pub hardware_summary: Option<String>,
     pub now_ms: u64,
 }
 
@@ -284,8 +314,27 @@ pub fn build_capacity_offer(
     identity: &NodeIdentity,
     context: OfferContext<'_>,
 ) -> anyhow::Result<SignedCapacityOffer> {
+    let schema_version = if context.request.schema_version == CAPACITY_OFFER_PAYLOAD_SCHEMA_V2 {
+        CAPACITY_OFFER_PAYLOAD_SCHEMA_V2
+    } else {
+        CAPACITY_OFFER_PAYLOAD_SCHEMA
+    };
+    let (device_name, hardware_summary) = if schema_version == CAPACITY_OFFER_PAYLOAD_SCHEMA_V2 {
+        (
+            context
+                .device_name
+                .as_deref()
+                .and_then(crate::node_config::sanitize_device_name),
+            context
+                .hardware_summary
+                .as_deref()
+                .and_then(crate::node_config::sanitize_hardware_summary),
+        )
+    } else {
+        (None, None)
+    };
     let offer = CapacityOffer {
-        schema_version: CAPACITY_OFFER_PAYLOAD_SCHEMA,
+        schema_version,
         helper_peer_id: peer_id_of(identity).to_string(),
         coordinator_peer_id: context.coordinator.to_string(),
         nonce_hex: context.request.nonce_hex.clone(),
@@ -298,6 +347,8 @@ pub fn build_capacity_offer(
         serving: context.serving,
         lucid_version: env!("CARGO_PKG_VERSION").to_string(),
         rpc_runtime_sha256: context.rpc_runtime_sha256,
+        device_name,
+        hardware_summary,
     };
     validate_offer_fields(&offer)?;
     sign_capacity_offer(identity, offer)
@@ -332,10 +383,14 @@ pub fn verify_capacity_offer(
     let signed: SignedCapacityOffer =
         serde_json::from_slice(bytes).map_err(|_| CapacityOfferError::Malformed)?;
     let offer = &signed.offer;
-    if offer.schema_version != CAPACITY_OFFER_PAYLOAD_SCHEMA {
+    let expected_schema = request.schema_version;
+    if (expected_schema != CAPACITY_OFFER_PAYLOAD_SCHEMA
+        && expected_schema != CAPACITY_OFFER_PAYLOAD_SCHEMA_V2)
+        || offer.schema_version != expected_schema
+    {
         return Err(CapacityOfferError::VersionMismatch {
             actual: offer.schema_version,
-            expected: CAPACITY_OFFER_PAYLOAD_SCHEMA,
+            expected: expected_schema,
         });
     }
     if offer.helper_peer_id != helper.to_string() {
@@ -396,7 +451,22 @@ fn validate_offer_fields(offer: &CapacityOffer) -> Result<(), CapacityOfferError
         .rpc_runtime_sha256
         .as_deref()
         .is_none_or(|sha| is_lower_hex(sha, 64));
-    if !version_ok || !runtime_ok || !is_lower_hex(&offer.nonce_hex, 64) {
+    let metadata_ok = if offer.schema_version == CAPACITY_OFFER_PAYLOAD_SCHEMA {
+        offer.device_name.is_none() && offer.hardware_summary.is_none()
+    } else {
+        let name_ok = offer.device_name.as_deref().is_none_or(|name| {
+            !name.is_empty()
+                && name.chars().count() <= crate::node_config::MAX_DEVICE_NAME_LEN
+                && !name.chars().any(char::is_control)
+        });
+        let hw_ok = offer.hardware_summary.as_deref().is_none_or(|hw| {
+            !hw.is_empty()
+                && hw.chars().count() <= crate::node_config::MAX_HARDWARE_SUMMARY_LEN
+                && !hw.chars().any(char::is_control)
+        });
+        name_ok && hw_ok
+    };
+    if !version_ok || !runtime_ok || !metadata_ok || !is_lower_hex(&offer.nonce_hex, 64) {
         return Err(CapacityOfferError::InvalidVersionTag);
     }
     Ok(())
@@ -471,6 +541,8 @@ mod tests {
                 operator_budget: None,
                 serving: true,
                 rpc_runtime_sha256: Some("ab".repeat(32)),
+                device_name: Some("Helper Box".to_string()),
+                hardware_summary: Some("RTX 5060 Ti · 16 GB".to_string()),
                 now_ms: NOW,
             },
         )
@@ -674,7 +746,7 @@ mod tests {
             CapacityOfferRequest::decode(&request.encode().unwrap()),
             Ok(request.clone())
         );
-        request.schema_version += 1;
+        request.schema_version = CAPACITY_OFFER_PAYLOAD_SCHEMA_V2 + 1;
         assert!(matches!(
             CapacityOfferRequest::decode(&request.encode().unwrap()),
             Err(CapacityOfferError::VersionMismatch { .. })
@@ -745,5 +817,47 @@ mod tests {
         assert_eq!(cap.effective_budget(Some(70 << 30)), 70 << 30);
         assert_eq!(cap.effective_budget(Some(90 << 30)), 90 << 30);
         assert_eq!(cap.effective_budget(Some(120 << 30)), 96 << 30);
+    }
+
+    #[test]
+    fn v2_offers_carry_sanitized_device_metadata_while_v1_omits_it_for_compatibility() {
+        let mut ex = exchange();
+        let v1_signed = answer(&ex);
+        let v1_json = String::from_utf8(v1_signed.encode().unwrap()).unwrap();
+        assert!(!v1_json.contains("device_name"));
+        assert!(!v1_json.contains("hardware_summary"));
+        let v1_verified = verify(&ex, &v1_signed, NOW).unwrap();
+        assert_eq!(
+            v1_verified.offer().schema_version,
+            CAPACITY_OFFER_PAYLOAD_SCHEMA
+        );
+        assert_eq!(v1_verified.offer().device_name, None);
+        assert_eq!(v1_verified.offer().hardware_summary, None);
+
+        ex.request =
+            CapacityOfferRequest::with_nonce_and_schema([9; 32], CAPACITY_OFFER_PAYLOAD_SCHEMA_V2);
+        let v2_signed = answer(&ex);
+        let v2_verified = verify(&ex, &v2_signed, NOW).unwrap();
+        assert_eq!(
+            v2_verified.offer().schema_version,
+            CAPACITY_OFFER_PAYLOAD_SCHEMA_V2
+        );
+        assert_eq!(
+            v2_verified.offer().device_name.as_deref(),
+            Some("Helper Box")
+        );
+        assert_eq!(
+            v2_verified.offer().hardware_summary.as_deref(),
+            Some("RTX 5060 Ti · 16 GB")
+        );
+
+        // Control chars in v2 metadata must fail strict verification.
+        let mut bad = v2_signed.offer.clone();
+        bad.device_name = Some("Bad\x07Name".to_string());
+        let bad_signed = sign_capacity_offer(&ex.helper, bad).unwrap();
+        assert_eq!(
+            verify(&ex, &bad_signed, NOW),
+            Err(CapacityOfferError::InvalidVersionTag)
+        );
     }
 }

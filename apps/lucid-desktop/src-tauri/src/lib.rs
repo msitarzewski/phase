@@ -722,6 +722,8 @@ struct SettingsPatch {
     cluster_spread_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster_pause_on_relayed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster_exclude_local: Option<bool>,
     #[serde(skip_serializing)]
     chat_app_url: Option<String>,
     #[serde(skip_serializing)]

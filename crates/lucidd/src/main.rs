@@ -635,6 +635,47 @@ fn probed_capacity(
     })
 }
 
+fn probed_device_metadata(
+    probe: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
+) -> Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync> {
+    Arc::new(move || {
+        let Ok(guard) = probe.try_read() else {
+            return (None, None);
+        };
+        let Some(probe_ref) = guard.as_ref() else {
+            return (None, None);
+        };
+        let hw = &probe_ref.hardware;
+        let device_name = lucidd::node_config::sanitize_device_name(&hw.device_name);
+        let mem_bytes = if hw.gpu_backend != "metal" && hw.gpu_backend != "cpu" {
+            hw.gpu_vram_bytes.unwrap_or(hw.total_memory_bytes)
+        } else {
+            hw.total_memory_bytes
+        };
+        let mem_gb = (mem_bytes as f64 / (1024_f64 * 1024_f64 * 1024_f64)).round() as u64;
+        let chip = hw
+            .gpu_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match hw.gpu_backend.as_str() {
+                "metal" => "Apple Silicon".to_string(),
+                "cuda" => "NVIDIA GPU".to_string(),
+                "vulkan" => "Vulkan GPU".to_string(),
+                "rocm" => "AMD GPU".to_string(),
+                _ => format!("{}-core CPU", hw.cpu_cores),
+            });
+        let raw_summary = if mem_gb > 0 {
+            format!("{chip} · {mem_gb} GB")
+        } else {
+            chip
+        };
+        let hardware_summary = lucidd::node_config::sanitize_hardware_summary(&raw_summary);
+        (device_name, hardware_summary)
+    })
+}
+
 /// SEC-09: validate one TXT-derived bootstrap string. Returns `Some` only
 /// for a multiaddr that (a) starts with `/` (multiaddr shape) and (b)
 /// pins a `/p2p/<peer-id>` component. The PeerID pin is what makes a
@@ -1969,6 +2010,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     quorum_handle.set_spread_mode(startup_cfg.cluster_spread_mode);
                     quorum_handle.set_pause_on_relayed(startup_cfg.cluster_pause_on_relayed);
+                    quorum_handle.set_exclude_local(startup_cfg.cluster_exclude_local);
                     cluster_quorum = Some(quorum_handle);
                 }
                 let config = LlamaCppConfig {
@@ -2414,6 +2456,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capacity: probed_capacity(cached_probe.clone()),
             serving,
             rpc_runtime_sha256: managed_rpc_sha256.clone(),
+            device_metadata: probed_device_metadata(cached_probe.clone()),
         };
         text_capacity_handler = Some(lucidd::shard_worker::make_capacity_offer_handler(
             node_identity.clone(),
@@ -2446,6 +2489,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             helpers = quorum.settings().helpers.len(),
             "automatic trusted-circle slice planning is active"
         );
+        let candidate_consumer = consumer.clone();
+        let candidate_policy = policy.clone();
         lucidd::cluster::quorum::QuorumEngine::new(
             quorum,
             discovery.clone(),
@@ -2457,6 +2502,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node_config_store.clone(),
             managed_rpc_sha256.clone(),
         )
+        .with_candidate_peers(Arc::new(move || {
+            candidate_consumer
+                .authorized_circle_peers(&candidate_policy)
+                .into_iter()
+                .collect()
+        }))
         .spawn();
     }
 

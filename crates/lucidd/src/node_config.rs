@@ -44,12 +44,24 @@ pub const MIN_CLUSTER_HELPER_BUDGET_BYTES: u64 = 1 << 30;
 pub const MAX_DISK_BUDGET_BYTES: u64 = 16 * (1 << 40);
 /// Maximum length (in characters) of a friendly device name or peer label.
 pub const MAX_DEVICE_NAME_LEN: usize = 64;
+/// Maximum length (in characters) of a compact peer hardware summary (e.g. "Apple M1 · 16 GB").
+pub const MAX_HARDWARE_SUMMARY_LEN: usize = 96;
 /// Maximum number of saved peer device labels in `node.toml`.
 pub const MAX_PEER_LABELS: usize = 64;
 
 /// Sanitize a human-friendly device name: collapse whitespace, reject control
 /// characters, and trim to `MAX_DEVICE_NAME_LEN`. Returns `None` if empty.
 pub fn sanitize_device_name(raw: &str) -> Option<String> {
+    sanitize_bounded_label(raw, MAX_DEVICE_NAME_LEN)
+}
+
+/// Sanitize a compact hardware summary string (same control-char and whitespace
+/// rules as [`sanitize_device_name`], bounded to `MAX_HARDWARE_SUMMARY_LEN`).
+pub fn sanitize_hardware_summary(raw: &str) -> Option<String> {
+    sanitize_bounded_label(raw, MAX_HARDWARE_SUMMARY_LEN)
+}
+
+fn sanitize_bounded_label(raw: &str, max_len: usize) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
@@ -60,7 +72,7 @@ pub fn sanitize_device_name(raw: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    Some(cleaned.chars().take(MAX_DEVICE_NAME_LEN).collect())
+    Some(cleaned.chars().take(max_len).collect())
 }
 
 fn default_true() -> bool {
@@ -165,6 +177,11 @@ pub struct NodeConfig {
     /// local-only without burning metered data.
     #[serde(default)]
     pub cluster_pause_on_relayed: bool,
+    /// Coordinator side: exclude this coordinator's GPU from slice placement
+    /// (`local_slices = 0`, keeping only the output head here) so all model
+    /// transformer layers run strictly on online helpers.
+    #[serde(default)]
+    pub cluster_exclude_local: bool,
     /// Optional custom relay/bootstrap multiaddrs (empty = use default
     /// `bootstrap.phasebased.net` DNS TXT discovery).
     pub bootstrap_peers: Vec<String>,
@@ -203,6 +220,7 @@ impl Default for NodeConfig {
             cluster_auto_split: true,
             cluster_spread_mode: ClusterSpreadMode::LocalFirst,
             cluster_pause_on_relayed: false,
+            cluster_exclude_local: false,
             bootstrap_peers: Vec::new(),
             device_name: None,
             disk_budget_bytes: None,

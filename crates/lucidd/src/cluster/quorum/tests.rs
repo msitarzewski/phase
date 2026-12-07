@@ -1064,3 +1064,127 @@ async fn spread_mode_repacks_unused_model_immediately_when_lan_helper_warms_up()
         "unused model in Spread mode must repack onto newly-online LAN helper immediately"
     );
 }
+
+#[test]
+fn launch_split_supports_zero_local_layers_keeping_only_output_head_on_coordinator() {
+    for (layers, helper_layers) in [
+        (40, vec![20, 10, 10]),
+        (40, vec![40]),
+        (61, vec![21, 20, 20]),
+        (80, vec![30, 25, 25]),
+    ] {
+        let plan = plan_with(layers, &helper_layers, 0);
+        let split: Vec<u32> = plan
+            .launch_tensor_split()
+            .unwrap()
+            .split(',')
+            .map(|weight| weight.parse().unwrap())
+            .collect();
+        let devices = llama_cpp_devices(&split, layers);
+        let mut expected = helper_layers.clone();
+        expected.push(0);
+        assert_eq!(
+            layer_counts(&devices, layers, split.len()),
+            expected,
+            "{layers} layers, helpers-only split {split:?}"
+        );
+        assert_eq!(
+            devices[layers as usize],
+            split.len() - 1,
+            "the output head stays on the coordinator"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exclude_local_runs_all_slices_strictly_on_helpers_and_reports_zero_local_pool() {
+    let cluster = cluster(CID, 12, &[6, 6]);
+    cluster.handle.set_spread_mode(ClusterSpreadMode::Spread);
+    cluster.poll().await;
+    cluster.poll().await;
+
+    let with_local = ready_plan_of(&cluster);
+    assert!(with_local.plan.local_slices > 0);
+    assert!(!cluster.handle.pool_summary().local_excluded);
+    assert!(cluster.handle.pool_summary().local_usable_bytes > 0);
+
+    // Excluding this coordinator moves 100% of transformer slices onto the two helpers.
+    cluster.handle.set_exclude_local(true);
+    let helpers_only = ready_plan_of(&cluster);
+    assert_eq!(helpers_only.plan.local_slices, 0);
+    assert_eq!(helpers_only.helpers.len(), 2);
+    assert_eq!(*helpers_only.plan.tensor_split_weights.last().unwrap(), 0);
+    let split = helpers_only.launch_tensor_split().unwrap();
+    assert!(
+        split.ends_with(",1"),
+        "coordinator keeps output slot only: {split}"
+    );
+
+    let pool = cluster.handle.pool_summary();
+    assert!(pool.local_excluded);
+    assert_eq!(pool.local_usable_bytes, 0);
+    assert_eq!(
+        pool.total_pool_bytes,
+        pool.online_helpers
+            .iter()
+            .map(|h| h.usable_bytes)
+            .sum::<u64>()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn v2_peer_device_names_and_v1_fallback_work_together_with_local_label_overrides() {
+    let cluster = cluster(CID, 4, &[4, 4]);
+    let peer_v2 = cluster.helpers[0];
+    let peer_v1 = cluster.helpers[1];
+    cluster.transport.set(
+        peer_v2,
+        Behavior::NamedOffer {
+            slices: 4,
+            device_name: "Michael's iMac",
+            hardware_summary: "Apple M1 · 16 GB",
+        },
+    );
+    cluster
+        .transport
+        .set(peer_v1, Behavior::V1Only { slices: 4 });
+
+    // Poll 1: peer_v2 answers v2 with metadata; peer_v1 refuses v2 and triggers v1 fallback.
+    cluster.poll().await;
+    // Poll 2: peer_v2 becomes counted; peer_v1 answers v1 (1st ok).
+    cluster.poll().await;
+    // Poll 3: peer_v1 becomes counted too!
+    cluster.poll().await;
+
+    let pool = cluster.handle.pool_summary();
+    assert_eq!(pool.online_helpers[0].label, "Michael's iMac");
+    assert_eq!(
+        pool.online_helpers[0].hardware_summary.as_deref(),
+        Some("Apple M1 · 16 GB")
+    );
+    assert_eq!(pool.online_helpers[0].state, PoolHelperState::Counted);
+    assert_eq!(pool.online_helpers[1].label, "Helper 2");
+    assert_eq!(pool.online_helpers[1].state, PoolHelperState::Counted);
+
+    let meta = cluster.handle.peer_metadata();
+    assert_eq!(
+        meta.get(&peer_v2.to_string())
+            .and_then(|m| m.device_name.as_deref()),
+        Some("Michael's iMac")
+    );
+
+    // Local operator override (`peer_labels`) takes precedence over peer-reported name.
+    cluster
+        .node_config
+        .update(|cfg| {
+            cfg.peer_labels
+                .insert(peer_v2.to_string(), "Studio iMac".to_string());
+            Ok(())
+        })
+        .unwrap();
+    cluster.poll().await;
+    assert_eq!(
+        cluster.handle.pool_summary().online_helpers[0].label,
+        "Studio iMac"
+    );
+}

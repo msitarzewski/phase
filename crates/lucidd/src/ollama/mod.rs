@@ -1984,6 +1984,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
+            "cluster_exclude_local": node_cfg.cluster_exclude_local,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
@@ -2160,11 +2161,17 @@ async fn handle_control_telemetry(
         .filter(|peer_id| !helper_peer_ids.contains(peer_id))
         .collect();
     authorized_non_helpers.sort_by_key(|peer_id| peer_id.to_string());
+    let peer_metadata = state
+        .router
+        .cluster_quorum()
+        .map(|quorum| quorum.peer_metadata())
+        .unwrap_or_default();
     let circle_peer_count = authorized_non_helpers.len();
     let circle_peers: Vec<serde_json::Value> = authorized_non_helpers
         .into_iter()
         .enumerate()
         .map(|(idx, peer_id)| {
+            let peer_key = peer_id.to_string();
             let path = peer_paths
                 .get(&peer_id)
                 .cloned()
@@ -2172,8 +2179,13 @@ async fn handle_control_telemetry(
             let online = path != "offline";
             let label = node_cfg
                 .peer_labels
-                .get(&peer_id.to_string())
+                .get(&peer_key)
                 .cloned()
+                .or_else(|| {
+                    peer_metadata
+                        .get(&peer_key)
+                        .and_then(|meta| meta.device_name.clone())
+                })
                 .unwrap_or_else(|| {
                     if circle_peer_count == 1 {
                         "Circle Device".to_string()
@@ -2193,14 +2205,20 @@ async fn handle_control_telemetry(
         .into_iter()
         .enumerate()
         .map(|(idx, row)| {
+            let peer_key = row.peer_id.to_string();
             let path = peer_paths
                 .get(&row.peer_id)
                 .cloned()
                 .unwrap_or_else(|| "offline".to_string());
             let label = node_cfg
                 .peer_labels
-                .get(&row.peer_id.to_string())
+                .get(&peer_key)
                 .cloned()
+                .or_else(|| {
+                    peer_metadata
+                        .get(&peer_key)
+                        .and_then(|meta| meta.device_name.clone())
+                })
                 .unwrap_or_else(|| format!("Helper {}", idx + 1));
             let slices = quorum
                 .as_ref()
@@ -2275,6 +2293,7 @@ async fn handle_control_telemetry(
             "wasm_activity": wasm_activity,
             "cluster": {
                 "cluster_enabled": node_cfg.cluster_enabled,
+                "local_excluded": node_cfg.cluster_exclude_local,
                 "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),
                 "tensor_split": node_cfg.cluster_tensor_split,
                 "local_backend": local_backend,
@@ -2466,7 +2485,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
                     helper.label = custom.clone();
                 }
             }
-            if summary.local_usable_bytes == 0 && probe_local_bytes > 0 {
+            if !summary.local_excluded && summary.local_usable_bytes == 0 && probe_local_bytes > 0 {
                 let helper_bytes = summary
                     .total_pool_bytes
                     .saturating_sub(summary.local_usable_bytes);
@@ -2484,17 +2503,25 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
                     .collect();
             (summary, views)
         }
-        None => (
-            crate::cluster::quorum::PoolSummary {
-                local_usable_bytes: probe_local_bytes,
-                local_backend: probe.hardware.gpu_backend.clone(),
-                total_pool_bytes: probe_local_bytes,
-                spread_mode: node_cfg.cluster_spread_mode,
-                pause_on_relayed: node_cfg.cluster_pause_on_relayed,
-                online_helpers: Vec::new(),
-            },
-            std::collections::HashMap::new(),
-        ),
+        None => {
+            let local_bytes = if node_cfg.cluster_exclude_local {
+                0
+            } else {
+                probe_local_bytes
+            };
+            (
+                crate::cluster::quorum::PoolSummary {
+                    local_usable_bytes: local_bytes,
+                    local_backend: probe.hardware.gpu_backend.clone(),
+                    local_excluded: node_cfg.cluster_exclude_local,
+                    total_pool_bytes: local_bytes,
+                    spread_mode: node_cfg.cluster_spread_mode,
+                    pause_on_relayed: node_cfg.cluster_pause_on_relayed,
+                    online_helpers: Vec::new(),
+                },
+                std::collections::HashMap::new(),
+            )
+        }
     };
     let has_counted_helpers = pool_summary
         .online_helpers
@@ -2744,6 +2771,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
                 "cluster_enabled": node_cfg.cluster_enabled,
                 "spread_mode": pool_summary.spread_mode,
                 "pause_on_relayed": pool_summary.pause_on_relayed,
+                "local_excluded": pool_summary.local_excluded,
                 "local_usable_bytes": pool_summary.local_usable_bytes,
                 "local_backend": pool_summary.local_backend,
                 "total_pool_bytes": pool_summary.total_pool_bytes,
@@ -3385,6 +3413,9 @@ struct SettingsUpdateRequest {
     /// Pause sharding onto helpers whose live transport path is `"relayed"`.
     #[serde(default)]
     cluster_pause_on_relayed: Option<bool>,
+    /// Exclude this coordinator's GPU from slice placement (helpers-only pool).
+    #[serde(default)]
+    cluster_exclude_local: Option<bool>,
     /// Replaces every per-model slice-count override (`model CID → N`).
     #[serde(default)]
     cluster_slice_overrides: Option<std::collections::BTreeMap<String, u32>>,
@@ -3484,6 +3515,9 @@ async fn handle_control_settings(
         if let Some(pause_on_relayed) = req.cluster_pause_on_relayed {
             cfg.cluster_pause_on_relayed = pause_on_relayed;
         }
+        if let Some(exclude_local) = req.cluster_exclude_local {
+            cfg.cluster_exclude_local = exclude_local;
+        }
         if let Some(budget) = req.cluster_helper_budget_bytes {
             cfg.cluster_helper_budget_bytes = budget.filter(|bytes| *bytes > 0);
         }
@@ -3543,6 +3577,9 @@ async fn handle_control_settings(
         if node_cfg.cluster_pause_on_relayed != prev_cfg.cluster_pause_on_relayed {
             quorum.set_pause_on_relayed(node_cfg.cluster_pause_on_relayed);
         }
+        if node_cfg.cluster_exclude_local != prev_cfg.cluster_exclude_local {
+            quorum.set_exclude_local(node_cfg.cluster_exclude_local);
+        }
     }
 
     if !rpc_config_changed
@@ -3595,6 +3632,7 @@ async fn handle_control_settings(
             ),
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
+            "cluster_exclude_local": node_cfg.cluster_exclude_local,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "restart_required": rpc_config_changed,
             "policy": {
@@ -3736,6 +3774,11 @@ async fn handle_control_cluster(
         .as_ref()
         .map(|p| p.hardware.summary.clone())
         .unwrap_or_default();
+    let peer_metadata = state
+        .router
+        .cluster_quorum()
+        .map(|quorum| quorum.peer_metadata())
+        .unwrap_or_default();
     let mut quorum_views = state
         .router
         .cluster_quorum()
@@ -3746,6 +3789,11 @@ async fn handle_control_cluster(
             if let Some(peer_id) = node_cfg.cluster_rpc_peers.get(idx) {
                 if let Some(custom) = node_cfg.peer_labels.get(peer_id) {
                     helper.label = custom.clone();
+                } else if let Some(remote_name) = peer_metadata
+                    .get(peer_id)
+                    .and_then(|meta| meta.device_name.as_ref())
+                {
+                    helper.label = remote_name.clone();
                 }
             }
         }
@@ -3760,12 +3808,14 @@ async fn handle_control_cluster(
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
+            "peer_metadata": peer_metadata,
             "cluster_auto_split": matches!(
                 node_cfg.cluster_split_mode(),
                 crate::node_config::ClusterSplitMode::Auto
             ),
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
+            "cluster_exclude_local": node_cfg.cluster_exclude_local,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
             "quorum": quorum_views,
             "active_rpc_offload": state.router.local_worker_uses_rpc_offload(),

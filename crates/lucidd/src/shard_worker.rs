@@ -1646,6 +1646,10 @@ pub struct CapacityOfferSource {
     pub serving: Arc<dyn Fn() -> bool + Send + Sync>,
     /// SHA-256 of the pinned RPC server binary lucidd manages, if any.
     pub rpc_runtime_sha256: Option<String>,
+    /// Optional fallback `(device_name, hardware_summary)` from the local
+    /// hardware probe (used for v2 circle offers; `node_config.device_name`
+    /// takes precedence over the probed computer name when set).
+    pub device_metadata: Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync>,
 }
 
 impl std::fmt::Debug for CapacityOfferSource {
@@ -1696,15 +1700,20 @@ pub fn make_capacity_offer_handler(
                     "helper capacity has not been measured yet".to_string(),
                 );
             };
+            let cfg_snapshot = node_config.snapshot();
+            let (probed_name, hardware_summary) = (source.device_metadata)();
+            let device_name = cfg_snapshot.device_name.or(probed_name);
             let offer = build_capacity_offer(
                 &identity,
                 OfferContext {
                     coordinator: caller,
                     request: &request,
                     capacity: &capacity,
-                    operator_budget: node_config.snapshot().cluster_helper_budget_bytes,
+                    operator_budget: cfg_snapshot.cluster_helper_budget_bytes,
                     serving: (source.serving)(),
                     rpc_runtime_sha256: source.rpc_runtime_sha256.clone(),
+                    device_name,
+                    hardware_summary,
                     now_ms: unix_time_ms(),
                 },
             )
@@ -4221,6 +4230,12 @@ mod capacity_offer_tests {
             capacity: Arc::new(move || capacity.clone()),
             serving: Arc::new(move || serving.load(Ordering::SeqCst)),
             rpc_runtime_sha256: Some("cd".repeat(32)),
+            device_metadata: Arc::new(|| {
+                (
+                    Some("Michael's iMac".to_string()),
+                    Some("Apple M1 · 16 GB".to_string()),
+                )
+            }),
         }
     }
 

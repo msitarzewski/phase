@@ -66,6 +66,7 @@
   let clusterAutoSplit = $state(true);
   let clusterSpreadMode = $state<ClusterSpreadMode>("local_first");
   let clusterPauseOnRelayed = $state<boolean>(true);
+  let clusterExcludeLocal = $state<boolean>(false);
   let savingClusterPolicy = $state(false);
   let clusterHelperBudgetPreset = $state<string>("auto");
   let clusterHelperBudgetCustomGb = $state<string>("");
@@ -108,8 +109,64 @@
         map.set(savedId, { peer_id: savedId, path: null, authorized: true });
       }
     }
-    return [...map.values()];
+    return [...map.values()].sort((a, b) => {
+      const aOnline = a.path !== null && a.path !== undefined;
+      const bOnline = b.path !== null && b.path !== undefined;
+      if (aOnline !== bOnline) return aOnline ? -1 : 1;
+      const aSelected = Boolean(clusterSelectedPeers[a.peer_id]);
+      const bSelected = Boolean(clusterSelectedPeers[b.peer_id]);
+      if (aSelected !== bSelected) return aSelected ? -1 : 1;
+      return a.peer_id.localeCompare(b.peer_id);
+    });
   });
+
+  function peerMetadataFor(peerId: string) {
+    return clusterStatus?.peer_metadata?.[peerId] ?? null;
+  }
+
+  function peerDisplayPlaceholder(peerId: string): string {
+    const remoteName = peerMetadataFor(peerId)?.device_name?.trim();
+    if (remoteName) return remoteName;
+    return `Name device (${shortPeerId(peerId)})`;
+  }
+
+  function peerHardwareChip(peerId: string): string | null {
+    const meta = peerMetadataFor(peerId);
+    if (!meta) return null;
+    const parts: string[] = [];
+    if (meta.hardware_summary) {
+      parts.push(meta.hardware_summary);
+    } else if (meta.backend) {
+      parts.push(meta.backend.toUpperCase());
+    }
+    if (meta.usable_bytes > 0) {
+      const gb = Math.round(meta.usable_bytes / GIB_BYTES);
+      if (gb > 0) parts.push(`${gb} GB usable`);
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  function peerStatusHint(peerId: string): { text: string; tone: "warn" | "danger" } | null {
+    const meta = peerMetadataFor(peerId);
+    if (!meta) return null;
+    if (meta.status === "refused") {
+      const reason = (meta.refusal_reason ?? "").toLowerCase();
+      if (reason.includes("not an enrolled")) {
+        return { text: "Needs reciprocal invite", tone: "warn" };
+      }
+      if (reason.includes("cluster mode is disabled")) {
+        return { text: "Cluster off on device", tone: "warn" };
+      }
+      if (reason.includes("paused") || reason.includes("battery")) {
+        return { text: "Paused", tone: "warn" };
+      }
+      return { text: "Refused", tone: "danger" };
+    }
+    if (meta.status === "update_required") {
+      return { text: "Update needed", tone: "warn" };
+    }
+    return null;
+  }
   interface CircleDeviceItem {
     peer_id: string;
     path: string | null;
@@ -1160,6 +1217,12 @@
           overview?.pool?.pause_on_relayed ??
           overview?.status.cluster_pause_on_relayed;
         clusterPauseOnRelayed = typeof rawPauseOnRelayed === "boolean" ? rawPauseOnRelayed : true;
+        const rawExcludeLocal =
+          response.status.cluster_exclude_local ??
+          response.cluster_exclude_local ??
+          overview?.pool?.local_excluded ??
+          overview?.status.cluster_exclude_local;
+        clusterExcludeLocal = typeof rawExcludeLocal === "boolean" ? rawExcludeLocal : false;
       }
     } catch {
       if (!preserveDrafts && request === clusterRequest) {
@@ -1302,6 +1365,33 @@
       if (showClusterModal) {
         clusterError =
           err instanceof Error ? err.message : "Could not update relayed-link guard setting.";
+      }
+    } finally {
+      savingClusterPolicy = false;
+    }
+  }
+
+  async function handleToggleExcludeLocal(enabled: boolean) {
+    if (savingClusterPolicy || busy) return;
+    const prev = clusterExcludeLocal;
+    clusterExcludeLocal = enabled;
+    savingClusterPolicy = true;
+    clusterError = null;
+    try {
+      const status = await lucidApi.updateSettings({ cluster_exclude_local: enabled });
+      if (overview) overview = { ...overview, status };
+      await refresh(true);
+      if (showClusterModal) await loadClusterStatus();
+      showToast(
+        enabled
+          ? "This device is excluded from the GPU pool (helpers only)"
+          : "This device rejoined the cluster GPU pool",
+      );
+    } catch (err) {
+      clusterExcludeLocal = prev;
+      if (showClusterModal) {
+        clusterError =
+          err instanceof Error ? err.message : "Could not update local GPU pool exclusion.";
       }
     } finally {
       savingClusterPolicy = false;
@@ -2563,13 +2653,16 @@
       {:else}
         <ul class="peer-list connection-list">
           {#each trustedPeers as peer (peer.peer_id)}
+            {@const peerMeta = peerMetadataFor(peer.peer_id)}
+            {@const hwChip = peerHardwareChip(peer.peer_id)}
+            {@const friendly = labels[peer.peer_id] || peerMeta?.device_name || null}
             <li class="peer-row trusted-row">
               <div class="peer-identity">
                 {#if editableLabels}
                   <input
                     type="text"
                     class="device-label-input"
-                    placeholder={`Name device (${shortPeerId(peer.peer_id)})`}
+                    placeholder={peerDisplayPlaceholder(peer.peer_id)}
                     value={peerLabelsDraft[peer.peer_id] ?? ""}
                     oninput={(e) => {
                       peerLabelsDraft = {
@@ -2581,14 +2674,17 @@
                     aria-label="Friendly device name"
                   />
                   <span class="mono peer-id-sub">{shortPeerId(peer.peer_id)}</span>
-                {:else if labels[peer.peer_id]}
-                  <span class="peer-friendly">{labels[peer.peer_id]}</span>
+                {:else if friendly}
+                  <span class="peer-friendly">{friendly}</span>
                   <span class="mono peer-id-sub">{shortPeerId(peer.peer_id)}</span>
                 {:else}
                   <span class="mono">{shortPeerId(peer.peer_id)}</span>
                 {/if}
               </div>
               <span class="peer-badges">
+                {#if hwChip}
+                  <span class="chip">{hwChip}</span>
+                {/if}
                 <span class="chip sharing">Circle authorized</span>
                 {#if peer.online}
                   <span class="chip">{connectionPathLabel(peer.path)}</span>
@@ -2830,7 +2926,14 @@
                     {#if item.ctx_size > 0}
                       <span>· {Math.round(item.ctx_size / 1024)}K ctx</span>
                     {/if}
-                    <span>· This Device: {formatSliceCount(item.local_slices)}</span>
+                    <span>
+                      · This Device:
+                      {#if clusterExcludeLocal && item.local_slices === 0}
+                        Excluded (coordinator only)
+                      {:else}
+                        {formatSliceCount(item.local_slices)}
+                      {/if}
+                    </span>
                   </div>
 
                   {#if item.helpers.length > 0}
@@ -2950,6 +3053,29 @@
 
           <div class="divider compact-divider"></div>
 
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Exclude this device from GPU pool (helpers only)</div>
+              <p class="row-help">
+                Run all transformer layers strictly on online helpers so you can test the cluster without this machine’s GPU (keeps only the tiny coordinator output head here).
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={clusterExcludeLocal}
+              aria-label="Exclude this device from GPU pool"
+              class="hig-switch"
+              class:on={clusterExcludeLocal}
+              disabled={savingClusterPolicy || busy}
+              onclick={() => handleToggleExcludeLocal(!clusterExcludeLocal)}
+            >
+              <span class="hig-switch-knob"></span>
+            </button>
+          </div>
+
+          <div class="divider compact-divider"></div>
+
           <div class="toggle-row helper-budget-row">
             <div>
               <label class="row-label" for="helper-budget-select">Share up to X GB as helper</label>
@@ -3010,6 +3136,8 @@
           {:else}
             <ul class="peer-list connection-list">
               {#each clusterHelperCandidates as peer (peer.peer_id)}
+                {@const hwChip = peerHardwareChip(peer.peer_id)}
+                {@const hint = peerStatusHint(peer.peer_id)}
                 <li class="peer-row">
                   <label class="toggle-row" style="gap: 8px; cursor: pointer; flex: 1;">
                     <input
@@ -3026,7 +3154,7 @@
                     <input
                       type="text"
                       class="device-label-input"
-                      placeholder={`Name device (${shortPeerId(peer.peer_id)})`}
+                      placeholder={peerDisplayPlaceholder(peer.peer_id)}
                       value={peerLabelsDraft[peer.peer_id] ?? ""}
                       oninput={(e) => {
                         peerLabelsDraft = {
@@ -3039,11 +3167,17 @@
                     />
                   </label>
                   <span class="peer-badges">
+                    {#if hwChip}
+                      <span class="chip">{hwChip}</span>
+                    {/if}
+                    {#if hint}
+                      <span class="chip" class:warn={hint.tone === "warn"} class:danger={hint.tone === "danger"}>{hint.text}</span>
+                    {/if}
                     <span class="chip sharing">Circle authorized</span>
                     {#if peer.path}
                       <span class="chip">{connectionPathLabel(peer.path)}</span>
                     {:else}
-                      <span class="chip">Saved</span>
+                      <span class="chip">Offline</span>
                     {/if}
                   </span>
                 </li>
