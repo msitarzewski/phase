@@ -1279,6 +1279,30 @@ impl Router {
                 .as_deref()
                 .and_then(|alias| find_local_model_by_alias(local_models, alias)),
         };
+        // Last guard: a model recorded as withheld (it does not fit this
+        // computer) is never a local route, even if a stale or unexpected
+        // path left it in the loaded snapshot. Look it up by both the loaded
+        // alias and its CID so tagged aliases resolve too.
+        let mut withheld_local_reason = None;
+        let local_model = match local_model {
+            Some(caps) => {
+                let reason = match self.registry.unoffered_reason(&caps.model_id).await {
+                    Some(reason) => Some(reason),
+                    None => {
+                        self.registry
+                            .unoffered_reason(&caps.model_cid.to_hex())
+                            .await
+                    }
+                };
+                if reason.is_some() {
+                    withheld_local_reason = reason;
+                    None
+                } else {
+                    Some(caps)
+                }
+            }
+            None => None,
+        };
         let local_has_model = local_model.is_some();
         let local_vision_filtered =
             requires_vision && local_model.is_some_and(|caps| !caps.supports_vision());
@@ -1597,7 +1621,10 @@ impl Router {
         // A locally installed model withheld because it does not fit this
         // computer and that no peer serves gets an explicit explanation,
         // rather than the generic "no peers serving" refusal.
-        let unoffered = self.registry.unoffered_reason(model_id).await;
+        let unoffered = match withheld_local_reason {
+            Some(reason) => Some(reason),
+            None => self.registry.unoffered_reason(model_id).await,
+        };
         (
             RouteDecision {
                 local_only,

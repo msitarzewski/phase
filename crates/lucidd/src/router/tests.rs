@@ -5169,3 +5169,59 @@ async fn unoffered_local_model_refuses_with_circle_capacity_explanation() {
         decision.via
     );
 }
+
+/// Last guard: even if a stale or unexpected startup path left an oversized
+/// model in the loaded set, a recorded "does not fit" note keeps it off the
+/// local route. The decision must fall through to peers and then refuse with
+/// the circle-capacity explanation, never `RouteVia::Local`.
+#[tokio::test]
+async fn loaded_but_unoffered_model_is_never_a_local_route() {
+    let identity = NodeIdentity::generate();
+    let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
+    let caps = sample_caps("gemma4-26b", 7);
+    registry
+        .advertise_loaded(caps)
+        .await
+        .expect("advertise loaded model");
+    registry
+        .mark_model_unoffered(
+            "gemma4-26b",
+            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        )
+        .await;
+    assert_eq!(
+        registry.local_models_async().await.len(),
+        1,
+        "the stale loaded entry is present"
+    );
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
+    let router = Router::new(
+        Some(worker),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    );
+    let decision = router.route("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "unoffered model must never route local: {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(
+            decision.via,
+            RouteVia::Refused { ref reason }
+                if reason.contains("no computer in the circle can run model 'gemma4-26b'")
+                    && reason.contains("short by 10 GiB")
+        ),
+        "unexpected decision: {:?}",
+        decision.via
+    );
+}
