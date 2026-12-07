@@ -8,6 +8,11 @@
 
 ## Major Deliverables
 
+### Four-lane delivery: Chat Context Management, LUMEN Managed `sd-cli`, PLASM Trusted Circle & Phase Boot Step 1 (`79af763`, 2026-12-06)
+
+- Merged all four independently audited tracks (**4/4 `PASS — MERGE`**, zero conflicts) into `main` at `79af763`: Desktop Chat context management + configurable local reply length (`1K–16K` local / `8192` strict remote peer cap), LUMEN compile-time SHA-256-pinned managed `sd-cli` runtime distribution & lifecycle hardening (Windows & Tor fail-closed), PLASM default-deny Trusted Circle WASM sharing (**7/7 live two-Mac physical verification PASS** via `scripts/plasm-circle-two-host.sh`), and Phase Boot Step 1 renewal + daemon consolidation inventories.
+- Combined QA: **1,137 Rust tests passed, 0 failed, 9 pre-existing ignored**; **38/38** frontend tests; `svelte-check` 0/0; `check-managed-runtimes.py --verify-local` PASS. Website live on `https://phasebased.net/`. See [261206 task record](tasks/2026-12/261206_four-lane-context-lumen-plasm-boot.md).
+
 ### Phase Boot renewal and compute consolidation (2026-12-06)
 
 **Safe. Open. Global compute.** Preserve Phase Boot as a dedicated portable privacy-focused product in the monorepo, with its own roadmap and release/hardware/security qualification. Its original November 2025 boot/provider functionality and PHP/boot compatibility remain protected. The existing managed `lucidd` engine is the primary operational path; preserve workload libraries and migrate redundant standalone compute-serving entry points only after parity. Keep the LUCID public distribution track moving independently. See [accepted decision](decisions.md#2026-12-06-safe-open-global-compute-and-phase-boot-renewal) and [Boot roadmap](releases/boot/README.md#december-2026-renewal-roadmap). No Boot renewal implementation or release is claimed yet.

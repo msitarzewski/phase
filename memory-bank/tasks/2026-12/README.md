@@ -2,6 +2,15 @@
 
 ## Tasks Completed
 
+### 2026-12-06: Four-lane delivery — Chat Context Management, LUMEN Managed `sd-cli`, PLASM Trusted Circle & Phase Boot Baseline (`79af763`)
+
+- **Chat Context Management & Configurable Reply Length (`51dad7d`):** Isolated `contextManager.ts` (38/38 unit tests), live SVG token gauge (`75%`/`90%`), non-destructive `/compact` keeping summaries in untrusted history (never `system`), old-image pruning, pre-flight & tool-loop guard, `1K–16K` local reply limits (when `ctx >= 32K`) capped to remaining window capacity, `Continue` on length stop, and strict `8192` remote peer ceiling across Ollama, OpenAI, and inbound admission.
+- **LUMEN Managed `sd-cli` Distribution & Hardening (`2b44513`):** Compile-time SHA-256-pinned `stable-diffusion.cpp` (`master-1195-f036d77`) in `managed-runtimes.json` (3 distributions / 70 member digests independently re-verified), consent-gated atomic install with Unix dir `sync_all()`, pre-spawn full distribution verification, Auto-route local fallback when Cluster is enabled, helper lease retention until reap confirms, and fail-closed Tor + Windows ACL gates.
+- **PLASM Trusted Circle WASM Sharing (`57fa0c4`):** Default-deny `share_wasm = false`, workload-scoped peer grants, pre-approved local CID allowlist, Ed25519 `verify_strict`, server-side fuel/memory/output clamping, revocation-aware pending publication, fail-closed Windows & Linux privacy detection (`CircleWasmServer::install()`), `plasmd circle` CLI, and **live two-Mac physical verification via `scripts/plasm-circle-two-host.sh` (`7/7 PASS`, 0 failed)**.
+- **Phase Boot Step 1 Renewal & Daemon Consolidation (`6f2adc4`):** Completed `memory-bank/releases/boot/renewal-inventory.md` and `daemon-consolidation-inventory.md`, fixed 7 `boot/` scripts (`shellcheck -S error` 6/6 PASS, static Linux ELF helper linkage check, QEMU x86_64/ARM64 EDK2 dry-run PASS), with zero legacy deletions or `php-sdk`/Boot regressions.
+- **Website & Custom Domain (`5e14358`, `0913158`, `e1f30c0`):** Overhauled `https://phasebased.net/` (`phasebased.com` 301 redirect) with interactive tethered-bubble globe hero, LUMEN/PLASM/Research (Phase Boot) pages, multi-column branded footer, `/llms.txt`, `/llms-full.txt`, and raw `.md` mirrors; notarized & stapled `v0.2.0-rc42` macOS bundles.
+- **Combined QA:** Independent Codex security audit **4/4 `PASS — MERGE`**; **1,137 Rust tests passed (0 failed, 9 pre-existing ignored)**; **38/38 frontend tests**; `svelte-check` 0/0; `check-managed-runtimes.py --verify-local` PASS. See [261206_four-lane-context-lumen-plasm-boot.md](./261206_four-lane-context-lumen-plasm-boot.md).
+
 ### 2026-12-06: Ecosystem direction and Phase Boot renewal planned
 
 - Recorded **Safe. Open. Global compute.** as the mission, with one primary managed compute engine and distinct workload libraries; preserve the existing standalone boot-provider and SDK contracts before retiring redundant compute-serving entry points.

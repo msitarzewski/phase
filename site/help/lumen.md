@@ -3,7 +3,7 @@
 **LUMEN** is Phase's decentralized image generation and reference-image editing workload. Built directly on the Apache-2.0 Phase substrate alongside [LUCID](install.md), LUMEN brings verified local and Trusted Circle diffusion into LUCID Desktop using the same Ed25519 node identities, signed job manifests, streaming progress commitments, and default-deny peer authorization.
 
 > [!NOTE]
-> **Merged on `main` (`7e3547a`) — active qualification / preview:** First-party LUMEN image compute (`crates/lumend`, `lucidd` `image_engine` + trusted-circle cluster offload with default `share_images = false`, and LUCID Desktop `LumenControls`) is merged into `main` and passed physical two-Mac qualification (`Qwen-Image 2.1 Turbo` at `1024x1024`, `31+1` blocks, `255.445 s`, plus opt-in refusal, mid-job revocation without publishing, and re-enable recovery). It is **not yet shipped in default `v0.2.0-rc42` public installers** while signed runtime distribution, cross-platform/Tor qualification, and distributed FLUX editing remain open.
+> **Merged on `main` (`7e3547a`, hardened at `79af763`) — active qualification / preview:** First-party LUMEN image compute (`crates/lumend`, `lucidd` `image_engine` + trusted-circle cluster offload with default `share_images = false`, compile-time SHA-256-pinned managed `sd-cli` runtime distribution in `managed-runtimes.json` across 3 distributions / 70 verified member digests, and LUCID Desktop `LumenControls`) is merged into `main` and passed physical two-Mac qualification (`Qwen-Image 2.1 Turbo` at `1024x1024`, `31+1` blocks, `255.445 s`, plus opt-in refusal, mid-job revocation without publishing, and re-enable recovery). It is **not yet shipped in default `v0.2.0-rc42` public installers** while native Windows/Linux qualification, Windows owner-private ACL qualification (Windows managed provisioning currently fails closed), signed public CI bundles, and distributed FLUX editing remain open.
 
 ## Architecture on the Phase substrate
 
@@ -43,13 +43,16 @@ LUMEN integrates directly into LUCID Desktop's chat workspace rather than forcin
 
 ## Current qualification status
 
-LUMEN is integrated on `main` (`7e3547a`, `crates/lumend` retained as a standalone CLI/worker alongside `lucidd` first-party orchestration) with **physical two-Mac qualification passing** (`Qwen-Image 2.1 Turbo` `1024x1024`, `31+1` blocks, `255.445 s`, plus default-deny refusal, mid-job revocation without publishing, and re-enable recovery), and is **not yet bundled in default `v0.2.0-rc42` public desktop installers**.
+LUMEN is integrated on `main` (`7e3547a`, hardened with compile-time SHA-256-pinned managed `sd-cli` runtime distribution at `79af763`) with **physical two-Mac qualification passing** (`Qwen-Image 2.1 Turbo` `1024x1024`, `31+1` blocks, `255.445 s`, plus default-deny refusal, mid-job revocation without publishing, and re-enable recovery), and is **not yet bundled in default `v0.2.0-rc42` public desktop installers**.
+
+What is now verified on `main` (`79af763`):
+- **Compile-time SHA-256-pinned managed `sd-cli` distribution (`managed-runtimes.json`):** 3 upstream distributions (`master-1195-f036d77`) with 70 verified archive & per-member digests, strict HTTPS origin allowlist, zip-slip/symlink/size-bomb defenses, explicit `confirm_permission: true` + native Desktop dialog, Unix directory `sync_all()` durability, and pre-spawn full distribution verification. Arbitrary executable URLs or paths over HTTP/IPC remain strictly rejected.
+- **Auto-route local fallback & lifecycle hardening:** When Cluster mode is enabled with a local-only managed runtime, `Auto` routes cleanly to local execution while explicit distributed requests are refused; helper GPU leases remain held until child process reaping succeeds; Tor / TailsOS mode fails closed across image APIs and runtime downloads; Windows managed provisioning fails closed pending native Windows ACL qualification.
 
 Remaining qualification gates before promoting LUMEN into default public LUCID installers:
 
-1. Signed runtime distribution and real sidecar packaging across Apple Silicon Metal, Windows (CUDA/Vulkan), and Linux (CUDA/Vulkan).
-2. Cross-platform verification of `SD 1.5`, distributed `FLUX.3 Klein` PNG reference-image editing, and model fragment residency.
-3. Private helper transport hardening, resource/file lifecycle & crash recovery, and stress testing `SlotQueue::try_acquire_exclusive` handoffs between continuous LUCID text chat and concurrent `/image` jobs.
-4. Explicit Tor-mode gating checks confirming zero unintended binary downloads or non-Tor connections when Tor / TailsOS mode is enabled.
+1. Native Windows and Linux image-generation qualification and Windows owner-private filesystem ACL qualification.
+2. Signed public CI installer bundles and clean-machine installation testing across macOS, Windows, and Linux.
+3. Distributed `FLUX.3 Klein` PNG reference-image editing, model fragment residency, and abrupt host/daemon termination recovery for upstream `sd-cli`.
 
 For the underlying Phase protocol, receipt cryptography, and workspace crate layout, see [Phase network protocols](protocols.md), [Cryptography, receipts and verification](cryptography-and-receipts.md), and [Workspace architecture, crates and Plasm](architecture-and-crates.md).

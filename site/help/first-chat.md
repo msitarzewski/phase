@@ -9,7 +9,7 @@ LUCID starts in **consume-only** mode by default: it never shares your GPU or up
 
 1. Open **LUCID** and complete the brief welcome screen (click **Start Privately (Don't Share)** to stay consume-only).
 2. On Client Mode devices (under 6 GB VRAM) and Tor / TailsOS sessions, LUCID opens straight into the clean **Chat-first Consumer UI** (Simple Mode) with zero provider screens. On provider devices, pick any **On Device** or **Circle** model and click **Chat**.
-3. Type a message (or start with a slash skill like `/diagram`, `/research`, or `/concise`) and press Enter or **Send**. Replies stream live token by token (up to `4096` output tokens per Desktop Chat turn).
+3. Type a message (or start with a slash command like `/compact`, `/diagram`, `/research`, or `/concise`) and press Enter or **Send**. Replies stream live token by token (default `4096` output tokens, configurable from `1K` to `16K` locally when Context Window is `32K+`, with an automatic **Continue** prompt whenever a reply reaches the length limit).
 
 What the chat panel includes:
 
@@ -66,6 +66,16 @@ By default, LUCID runs local `llama.cpp` models with an **`8K` context window** 
 | **32K (Coding)** | **Recommended for coding agents** (Pi, OpenCode) | Comfortable room for repo context and multi-step tool calls. |
 | **64K** | Long documents & large codebases | Moderate extra RAM/VRAM; check headroom on 16 GB GPUs. |
 | **128K (High VRAM)** / **256K (Max VRAM)** | Very long transcripts & full-book analysis | **High memory:** FP16 KV cache at `128K`–`256K` uses ~`16`–`64+ GiB` extra RAM/VRAM and may OOM smaller cluster helpers. |
+
+### Built-in context management & reply length limits
+
+Long conversations, pasted screenshots, and multi-step Web Browser / MCP tool loops are managed automatically inside Desktop Chat:
+
+- **Live Context Gauge:** The composer bar and **Chat Info** modal display live `used / max` tokens calibrated from each reply's real `prompt_tokens` count (excluding image-bearing calibration samples so vision token spikes never skew text estimates), transitioning neutral → amber (`>= 75%`) → warning (`>= 90%`).
+- **One-click Compact & `/compact`:** Summarize earlier turns with the active model while keeping the most recent turns verbatim. Your full scrollback stays intact behind a non-destructive **"Compacted earlier turns"** divider, and the generated summary is strictly sent as untrusted conversation history—never elevated to `system` authority.
+- **Old image pruning:** Only the most recent image-bearing message re-sends its base64 image payload; earlier image turns pass a compact text placeholder so vision chats stay fast over both local GPUs and encrypted peer links.
+- **Pre-flight & tool-loop guard:** Optional auto-compaction (reserving room for your configured reply length) plus in-flight tool-result trimming keep multi-page Web Browser and MCP loops inside `8K`/`16K` windows; if a request still cannot fit, Chat stops cleanly with an actionable message instead of failing mid-stream.
+- **Configurable Reply Length (`1K`–`16K`) & Continue:** Open **Settings & Safety → Reply Length** to set your local reply cap (`1024`–`16384` tokens; `16K` requires a `32K+` Context Window, and every wire request automatically caps output to the room left in the window). Remote peer relays remain strictly bounded to **`8192`** tokens. Whenever a reply hits its cap (`done_reason: "length"`), Chat displays a subtle notice with a one-click **Continue** action.
 
 ### Quantized KV Cache (`q8_0`) — opt-in
 

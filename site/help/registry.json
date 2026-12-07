@@ -12,7 +12,7 @@
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the Chat-first Consumer UI with Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history (RAM-only in Tor/TailsOS), Tools & Skills Hub (MCP 2026-07-28, Web Browser auto-launcher, managed portable Node.js v24.23.0 LTS, Tor .onion search), compact resizable Activity Monitor with Pin toggle, Prompt Queue, and Context Window (8K–256K + q8_0)."
+          "summary": "Use the Chat-first Consumer UI with live Context Gauge, /compact summarization (untrusted history isolation), old-image pruning, tool-loop guard, configurable 1K–16K local reply limits + Continue, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, Tools & Skills Hub (MCP 2026-07-28, Web Browser auto-launcher, managed Node.js v24.23.0 LTS), compact Pin-able Activity Monitor, and Context Window (8K–256K + q8_0)."
         },
         {
           "slug": "apps-and-agents",
@@ -32,12 +32,12 @@
         {
           "slug": "lumen",
           "title": "LUMEN: decentralized image generation and editing",
-          "summary": "Active qualification preview of decentralized image generation and PNG reference-image editing on Phase (JobSpec::ImageGen, stable-diffusion.cpp sd-cli, SD 1.5 / FLUX.3 Klein / Qwen-Image 2.1 Turbo, SlotQueue exclusive GPU arbitration, and /phase/shard-rpc/leased/1.0.0)."
+          "summary": "Merged on main in active qualification: decentralized image generation and PNG reference-image editing (JobSpec::ImageGen, compile-time SHA-256-pinned sd-cli managed runtimes across 3 distributions / 70 member digests, SD 1.5 / FLUX.3 Klein / Qwen-Image 2.1 Turbo, SlotQueue exclusive GPU arbitration, Tor & Windows fail-closed gates)."
         },
         {
           "slug": "plasm",
           "title": "PLASM: globally distributed verifiable WebAssembly compute",
-          "summary": "Apache-2.0 cross-platform WebAssembly compute daemon (plasmd, WasmtimeWorker on Wasmtime 36 LTS) enabling deterministic, sandboxed JobSpec::Wasm workloads with Ed25519 SignedManifests and SignedReceipts on consumer hardware."
+          "summary": "Apache-2.0 cross-platform WebAssembly compute (plasmd, plasmd circle, WasmtimeWorker on Wasmtime 36 LTS) with default-deny Trusted Circle WASM sharing (share_wasm=false, pre-approved local CID allowlist, live revocation, Ed25519 verify_strict receipts — verified 7/7 live across two physical Macs)."
         }
       ]
     },

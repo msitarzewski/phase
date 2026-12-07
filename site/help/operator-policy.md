@@ -50,7 +50,8 @@ authorized_submitters = []
 # Ignored completely by /phase/shard-rpc/1.0.0 (which requires explicit enrollment).
 allow_unauthenticated_jobs = false
 
-# Server-side clamp on requested max tokens (1..=max_tokens_ceiling).
+# Server-side clamp on local requested max tokens (default 8192; local/circle may raise up to 16384;
+# inbound remote peer admission and outbound remote peer relays remain hard-capped at 8192).
 max_tokens_ceiling = 8192
 ```
 
