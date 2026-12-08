@@ -1062,7 +1062,7 @@
   }
 
   function formatRouteShort(ev: StoredChatMessage["evidence"]): string {
-    if (!ev) return "Local";
+    if (!ev) return "Unknown Route";
     if (ev.trust_label === "trusted-circle-sharded" || ev.routed_via === "trusted-circle-sharded") {
       return "Trusted Circle (Sharded)";
     }
@@ -1070,7 +1070,10 @@
     if (ev.trust_label === "remote-receipt-verified" || ev.routed_via === "peer") {
       return ev.receipt_verified ? "Verified Peer (Ed25519)" : "Peer";
     }
-    return "Local";
+    if (ev.trust_label === "local" || ev.routed_via === "local") {
+      return "Local";
+    }
+    return "Unknown Route";
   }
 
   interface ChatInfoModelStat {
@@ -1320,18 +1323,33 @@
   }
 
   function provenanceChipLabel(message: ChatMessage): string {
-    const verified = message.evidence?.receipt_verified;
-    const prefix =
-      verified === true ? "Verified" : verified === false ? "Unverified" : "Local";
-    if (message.shardSummary) {
-      const m = message.shardSummary.match(/^(\d+-GPU)/);
-      if (m) return `${prefix} · ${m[1]}`;
-      return `${prefix} · Sharded`;
+    const ev = message.evidence;
+    const verified = ev?.receipt_verified;
+    if (ev?.routed_via === "local") {
+      if (message.shardSummary) {
+        const m = message.shardSummary.match(/^(\d+-GPU)/);
+        return m ? `Local · ${m[1]}` : "Local · Sharded";
+      }
+      return verified === true ? "Verified · Local" : "Local GPU";
     }
-    if (message.evidence?.routed_via === "local") {
-      return prefix === "Local" ? "Local GPU" : `${prefix} · Local`;
+    if (ev?.routed_via === "trusted-circle-sharded" || message.shardSummary) {
+      const prefix =
+        verified === true ? "Verified" : verified === false ? "Unverified" : "Sharded";
+      const m = message.shardSummary?.match(/^(\d+-GPU)/);
+      return m ? `${prefix} · ${m[1]}` : `${prefix} · Sharded`;
     }
-    return prefix;
+    if (ev?.routed_via === "peer") {
+      return verified === true
+        ? "Verified Peer"
+        : verified === false
+          ? "Unverified Peer"
+          : "Peer";
+    }
+    return verified === true
+      ? "Verified · Unknown Route"
+      : verified === false
+        ? "Unverified · Unknown Route"
+        : "Unknown Route";
   }
 
   function folderThreadCount(folderName: string): number {
@@ -2475,16 +2493,21 @@
             },
           ];
 
+          const turnIsLocal = reply.evidence?.routed_via === "local";
           const alwaysAllowedTools = toolsHub?.state.always_allowed_tools ?? [];
-          const autoApproved = !isImageTool && (
+          const autoApproved = turnIsLocal && !isImageTool && (
             Boolean(spec?.safe_auto_approve) ||
             alwaysAllowedTools.includes(call.function.name) ||
             sessionApprovedTools.has(call.function.name));
 
           let allowed = autoApproved;
           if (!autoApproved && (!isImageTool || spec?.source === "LUMEN · Engine")) {
-            const decision = await requestToolApproval(call, displayName, source);
-            if (isImageTool && decision !== "deny") {
+            const approvalSource = turnIsLocal ? source : `${source} · Requested by Remote Peer`;
+            const decision = await requestToolApproval(call, displayName, approvalSource);
+            if (!turnIsLocal) {
+              // Remote-requested tool calls are never persisted to session or always-allow lists.
+              allowed = decision !== "deny";
+            } else if (isImageTool && decision !== "deny") {
               allowed = true;
             } else if (decision === "always") {
               sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
@@ -3729,7 +3752,7 @@
           </h1>
           <p class="welcome-sub">
             {#if effectiveTorLocked}
-              Routed over Tor · strictly in RAM
+              Routed over Tor · chat history stays in memory
             {:else if localOnly}
               Inference pinned strictly to this device
             {:else if activeShardBanner}

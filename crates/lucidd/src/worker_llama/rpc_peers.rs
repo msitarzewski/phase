@@ -1164,6 +1164,20 @@ where
             }
             let digest_hex = hex::encode(digest);
             let cache_path = slice_cache_dir.join(&digest_hex);
+            let link_meta = tokio::fs::symlink_metadata(&cache_path)
+                .await
+                .map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("hydrated slice {digest_hex} missing on helper: {err}"),
+                    )
+                })?;
+            if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("hydrated slice {digest_hex} is not a regular file"),
+                ));
+            }
             let mut file = tokio::fs::File::open(&cache_path).await.map_err(|err| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,

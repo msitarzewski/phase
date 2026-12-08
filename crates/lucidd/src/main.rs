@@ -165,6 +165,9 @@ enum Command {
         /// Explicitly confirm replacing the installed `lucidd` executable after SHA-256 verification.
         #[arg(long)]
         yes: bool,
+        /// Opt in to prerelease / release-candidate builds when resolving the latest tag.
+        #[arg(long, default_value_t = false)]
+        prerelease: bool,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -470,6 +473,12 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_autonat_server: bool,
 
+    /// Explicitly opt in to registering this node's relay address in the
+    /// public worker rendezvous namespace (`phase-lucid-workers`). Default OFF
+    /// so Trusted Circle nodes never silently self-list in public directories.
+    #[arg(long, default_value_t = false)]
+    register_public_rendezvous: bool,
+
     /// Exit gracefully when stdin reaches EOF (used by parent launchers such as
     /// LUCID Desktop so force-quitting the GUI never orphans `lucidd` or leaves
     /// the identity lock held).
@@ -510,6 +519,8 @@ const RELAY_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_
 const RELAY_RESERVE_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15);
 const RELAY_RESERVE_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
 const REACHABILITY_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const DNS_BOOTSTRAP_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const DNS_BOOTSTRAP_EMPTY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 struct PreparedMlxStartup {
@@ -1023,9 +1034,62 @@ fn next_relay_backoff(failures: u32, relay_peer: &PeerId) -> std::time::Duration
     std::time::Duration::from_secs(base_secs.saturating_add(jitter_secs))
 }
 
+#[derive(Debug, Clone, Default)]
+struct BootstrapDnsRefreshConfig {
+    domains: Vec<String>,
+    allow_fallback: bool,
+    static_relay_targets: Vec<(PeerId, String)>,
+}
+
+/// Reconcile static (`--relay-peer` / `node.toml`) and DNS-discovered relay
+/// targets. A transient empty DNS answer preserves `last_dns_targets` so an
+/// intermittent DNS outage never drops working relays; a non-empty fresh DNS
+/// answer replaces `last_dns_targets` so relay rotations retire old targets.
+fn reconcile_relay_targets(
+    static_targets: &[(PeerId, String)],
+    last_dns_targets: &[(PeerId, String)],
+    fresh_dns_raw: &[String],
+    cap: usize,
+) -> (Vec<(PeerId, String)>, Vec<(PeerId, String)>) {
+    let mut parsed_dns = Vec::new();
+    let mut seen_dns = HashSet::new();
+    for raw in fresh_dns_raw {
+        match relay_reservation_target(raw) {
+            Ok((peer, addr)) => {
+                if seen_dns.insert(peer) {
+                    parsed_dns.push((peer, addr));
+                }
+            }
+            Err(error) => {
+                tracing::debug!(candidate = %raw, %error, "DNS bootstrap entry is not a relay candidate");
+            }
+        }
+    }
+    let active_dns = if parsed_dns.is_empty() {
+        last_dns_targets.to_vec()
+    } else {
+        parsed_dns
+    };
+
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for (peer, addr) in static_targets.iter().chain(active_dns.iter()) {
+        if !seen.insert(*peer) {
+            continue;
+        }
+        if merged.len() >= cap {
+            break;
+        }
+        merged.push((*peer, addr.clone()));
+    }
+    (merged, active_dns)
+}
+
 fn start_reachability_maintenance(
     discovery: Arc<Discovery>,
-    relay_targets: Vec<(PeerId, String)>,
+    mut relay_targets: Vec<(PeerId, String)>,
+    mut last_dns_targets: Vec<(PeerId, String)>,
+    dns_refresh: BootstrapDnsRefreshConfig,
     register_worker: bool,
     reserve_circuits: bool,
 ) -> tokio::task::JoinHandle<()> {
@@ -1044,8 +1108,56 @@ fn start_reachability_maintenance(
             .map(|(peer, _)| (*peer, now))
             .collect::<std::collections::HashMap<_, _>>();
         let mut reserve_failures = std::collections::HashMap::<PeerId, u32>::new();
+        let mut next_dns_refresh = if relay_targets.is_empty() {
+            now + DNS_BOOTSTRAP_EMPTY_RETRY_INTERVAL
+        } else {
+            now + DNS_BOOTSTRAP_REFRESH_INTERVAL
+        };
 
         loop {
+            let now = tokio::time::Instant::now();
+            if !dns_refresh.domains.is_empty() && now >= next_dns_refresh {
+                let fresh_dns =
+                    resolve_dns_bootstrap_peers(&dns_refresh.domains, dns_refresh.allow_fallback)
+                        .await;
+                let (updated_targets, updated_dns) = reconcile_relay_targets(
+                    &dns_refresh.static_relay_targets,
+                    &last_dns_targets,
+                    &fresh_dns,
+                    MAX_RELAY_CLIENT_CANDIDATES,
+                );
+                if updated_targets != relay_targets {
+                    let old_peers: HashSet<PeerId> =
+                        relay_targets.iter().map(|(p, _)| *p).collect();
+                    let new_peers: HashSet<PeerId> =
+                        updated_targets.iter().map(|(p, _)| *p).collect();
+                    for (peer, _) in &updated_targets {
+                        if !old_peers.contains(peer) {
+                            reserve_due.insert(*peer, now);
+                            registration_due.insert(*peer, now);
+                            discovery_due.insert(*peer, now);
+                        }
+                    }
+                    reserve_due.retain(|peer, _| new_peers.contains(peer));
+                    registration_due.retain(|peer, _| new_peers.contains(peer));
+                    discovery_due.retain(|peer, _| new_peers.contains(peer));
+                    reserve_failures.retain(|peer, _| new_peers.contains(peer));
+                    tracing::info!(
+                        previous = relay_targets.len(),
+                        current = updated_targets.len(),
+                        "refreshed relay targets from bootstrap DNS"
+                    );
+                    relay_targets = updated_targets;
+                }
+                last_dns_targets = updated_dns;
+                next_dns_refresh = now
+                    + if relay_targets.is_empty() {
+                        DNS_BOOTSTRAP_EMPTY_RETRY_INTERVAL
+                    } else {
+                        DNS_BOOTSTRAP_REFRESH_INTERVAL
+                    };
+            }
+
             let mut listen_addrs = match discovery.listen_addrs().await {
                 Ok(addresses) => addresses,
                 Err(error) => {
@@ -1328,8 +1440,24 @@ async fn resolve_dns_bootstrap_peers(domains: &[String], allow_fallback: bool) -
     out
 }
 
+fn disable_core_dumps() {
+    #[cfg(unix)]
+    unsafe {
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    disable_core_dumps();
     // Default to `info` so the per-request lines are visible without needing
     // to set RUST_LOG; respect the env if it's set.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1468,8 +1596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if cli.no_local_worker {
                     NodeMode::ConsumeOnly
                 } else if cli.worker.is_some()
-                    || (node_cfg.providing_enabled
-                        && node_llama_binary_ready
+                    || (node_llama_binary_ready
                         && (!node_cfg.model_dirs.is_empty()
                             || !node_cfg.approved_model_sources.is_empty()))
                 {
@@ -1510,10 +1637,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     } else if let Some(explicit) = cli.worker {
         Some(explicit)
-    } else if cli.mode == NodeMode::Auto
-        && node_cfg.providing_enabled
-        && node_cfg.llama_server_binary.is_some()
-    {
+    } else if cli.mode == NodeMode::Auto && node_cfg.llama_server_binary.is_some() {
         Some(WorkerChoice::LlamaCpp)
     } else {
         return Err(
@@ -1557,11 +1681,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "identity loaded (phase-net will log the libp2p peer-id on swarm init)"
     );
 
-    // Merge explicit --bootstrap-peer args with DNS-resolved ones from
-    // --bootstrap-dns. In --tor-socks5 mode, clearnet DNS bootstrap is skipped
+    // Merge explicit --bootstrap-peer args, persisted node.toml bootstrap_peers
+    // fallback, and DNS-resolved records from --bootstrap-dns. In --tor-socks5
+    // mode, clearnet DNS bootstrap and clearnet node.toml fallbacks are skipped
     // completely (zero DNS leaks) and only explicit bootstrap/relay peers apply.
     let mut bootstrap_peers = cli.bootstrap_peers.clone();
+    let mut active_bootstrap_domains = Vec::new();
+    let mut startup_dns_peers = Vec::new();
     if !tor_socks5_active {
+        for configured_peer in &node_cfg.bootstrap_peers {
+            if !bootstrap_peers
+                .iter()
+                .any(|existing| existing == configured_peer)
+            {
+                bootstrap_peers.push(configured_peer.clone());
+            }
+        }
         let mut bootstrap_domains = cli.bootstrap_dns.clone();
         if !cli.no_default_bootstrap
             && !bootstrap_domains
@@ -1570,6 +1705,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             bootstrap_domains.push(DEFAULT_BOOTSTRAP_DOMAIN.to_string());
         }
+        active_bootstrap_domains = bootstrap_domains.clone();
         let dns_peers = resolve_dns_bootstrap_peers(&bootstrap_domains, cli.dns_fallback).await;
         if !dns_peers.is_empty() {
             tracing::info!(
@@ -1577,10 +1713,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 domains = bootstrap_domains.len(),
                 "merged DNS-resolved bootstrap peers"
             );
+            startup_dns_peers = dns_peers.clone();
             bootstrap_peers.extend(dns_peers);
         }
     }
-    let resolved_bootstrap_peers = bootstrap_peers.clone();
+    let static_bootstrap_peers: Vec<String> = if tor_socks5_active {
+        cli.bootstrap_peers.clone()
+    } else {
+        let mut merged = cli.bootstrap_peers.clone();
+        for configured_peer in &node_cfg.bootstrap_peers {
+            if !merged.iter().any(|existing| existing == configured_peer) {
+                merged.push(configured_peer.clone());
+            }
+        }
+        merged
+    };
 
     // Build the phase-net discovery layer. mDNS may be denied in
     // restricted CI envs — that's expected; the daemon still serves
@@ -1663,13 +1810,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         let explicit_count = cli.relay_peers.len();
-        let mut raw_candidates = cli.relay_peers.clone();
+        let mut raw_static_candidates = cli.relay_peers.clone();
         if !cli.no_bootstrap_relays {
-            raw_candidates.extend(resolved_bootstrap_peers);
+            raw_static_candidates.extend(static_bootstrap_peers);
         }
-        let mut seen = HashSet::new();
-        let mut relay_targets = Vec::new();
-        for (index, raw) in raw_candidates.into_iter().enumerate() {
+        let mut static_seen = HashSet::new();
+        let mut static_relay_targets = Vec::new();
+        for (index, raw) in raw_static_candidates.into_iter().enumerate() {
             let target = relay_reservation_target(&raw);
             let (relay_peer, reservation_addr) = match target {
                 Ok(target) => target,
@@ -1681,18 +1828,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             };
-            if !seen.insert(relay_peer) {
+            if !static_seen.insert(relay_peer) {
                 continue;
             }
-            if relay_targets.len() >= MAX_RELAY_CLIENT_CANDIDATES {
+            if static_relay_targets.len() >= MAX_RELAY_CLIENT_CANDIDATES {
                 tracing::warn!(
                     cap = MAX_RELAY_CLIENT_CANDIDATES,
                     "relay candidate set truncated at the client cap"
                 );
                 break;
             }
-            if !tor_socks5_active {
-                match discovery.listen(&reservation_addr).await {
+            static_relay_targets.push((relay_peer, reservation_addr));
+        }
+        let dns_refresh_domains = if !tor_socks5_active && !cli.no_bootstrap_relays {
+            active_bootstrap_domains
+        } else {
+            Vec::new()
+        };
+        let initial_dns_raw = if !cli.no_bootstrap_relays {
+            startup_dns_peers
+        } else {
+            Vec::new()
+        };
+        let (relay_targets, last_dns_targets) = reconcile_relay_targets(
+            &static_relay_targets,
+            &[],
+            &initial_dns_raw,
+            MAX_RELAY_CLIENT_CANDIDATES,
+        );
+        if !tor_socks5_active {
+            for (relay_peer, reservation_addr) in &relay_targets {
+                match discovery.listen(reservation_addr).await {
                     Ok(()) => {
                         tracing::info!(relay = %relay_peer, "circuit-relay reservation requested");
                     }
@@ -1705,15 +1871,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            relay_targets.push((relay_peer, reservation_addr));
         }
-        if relay_targets.is_empty() {
+        if relay_targets.is_empty() && dns_refresh_domains.is_empty() {
             None
         } else {
             Some(start_reachability_maintenance(
                 discovery.clone(),
                 relay_targets,
-                !no_local_worker,
+                last_dns_targets,
+                BootstrapDnsRefreshConfig {
+                    domains: dns_refresh_domains,
+                    allow_fallback: cli.dns_fallback,
+                    static_relay_targets,
+                },
+                !no_local_worker && cli.register_public_rendezvous,
                 !tor_socks5_active,
             ))
         }
@@ -1736,6 +1907,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
     // on first run with a fully-commented default.
     let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
+    if cli.mode == NodeMode::Auto && cli.worker.is_none() && !node_cfg.providing_enabled {
+        // Local-only Auto mode runs a local worker for the owner without
+        // permitting any inbound remote jobs until Provide is explicitly on.
+        if let Err(err) = policy.update_config(|pol| {
+            pol.serve_models.clear();
+        }) {
+            tracing::warn!(
+                error = %err,
+                "could not clear serve_models in policy.toml for local-only Auto mode"
+            );
+        }
+    }
     match policy.reconcile_approved_provide_models(
         node_cfg.providing_enabled,
         &node_cfg.approved_provide_models,
@@ -3211,9 +3394,12 @@ async fn run_cli_subcommand(
             tag,
             repo,
             yes,
+            prerelease,
             json,
         } => {
-            let status = lucidd::updater::check_for_update(&repo, tag.as_deref()).await?;
+            let status =
+                lucidd::updater::check_for_update_with_channel(&repo, tag.as_deref(), prerelease)
+                    .await?;
             if check || !yes {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&status)?);
@@ -4026,5 +4212,50 @@ mod tests {
         assert!(validate_local_wasm_cli(&both, NodeMode::Worker, false)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn reconcile_relay_targets_recovers_from_empty_dns_caches_outages_and_rotates() {
+        let peer_static = PeerId::random();
+        let peer_a = PeerId::random();
+        let peer_b = PeerId::random();
+        let static_raw = format!("/ip4/198.51.100.1/tcp/4001/p2p/{peer_static}");
+        let dns_a = format!("/ip4/198.51.100.2/tcp/4001/p2p/{peer_a}");
+        let dns_b = format!("/ip4/198.51.100.3/tcp/4001/p2p/{peer_b}");
+
+        let static_target = relay_reservation_target(&static_raw).unwrap();
+
+        // 1. Offline cold start: empty DNS yields empty dynamic list.
+        let (merged, cached) = reconcile_relay_targets(&[], &[], &[], 8);
+        assert!(merged.is_empty());
+        assert!(cached.is_empty());
+
+        // 2. Connectivity returns: DNS discovers relay A.
+        let (merged, cached) =
+            reconcile_relay_targets(&[static_target.clone()], &cached, &[dns_a.clone()], 8);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].0, peer_static);
+        assert_eq!(merged[1].0, peer_a);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].0, peer_a);
+
+        // 3. Transient empty DNS refresh preserves cached relay A.
+        let (merged, cached) = reconcile_relay_targets(&[static_target.clone()], &cached, &[], 8);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].0, peer_a);
+        assert_eq!(cached.len(), 1);
+
+        // 4. DNS rotation replaces relay A with relay B while preserving static target.
+        let (merged, cached) =
+            reconcile_relay_targets(&[static_target.clone()], &cached, &[dns_b], 8);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].0, peer_static);
+        assert_eq!(merged[1].0, peer_b);
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].0, peer_b);
+
+        // 5. Default CLI leaves public rendezvous registration OFF.
+        let default_cli = Cli::try_parse_from(["lucidd"]).unwrap();
+        assert!(!default_cli.register_public_rendezvous);
     }
 }

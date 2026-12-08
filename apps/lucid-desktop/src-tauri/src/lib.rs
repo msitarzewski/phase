@@ -586,7 +586,7 @@ impl AppController {
         let prefs = self.prefs.lock().await.clone();
         let port = choose_available_loopback_port(prefs.api_port)?;
         let binary = resolve_sidecar_binary(app)?;
-        let daemon_sha256 = sha256_file_hex(&binary)?;
+        let daemon_sha256 = verify_sidecar_binary_integrity(&binary)?;
 
         let token = format!(
             "{}{}",
@@ -814,7 +814,7 @@ impl AppController {
                 let _ = tokio::time::timeout(Duration::from_secs(2), d.child.wait()).await;
             }
             let _ = fs::remove_file(&d.token_path);
-            let _ = d.daemon_sha256; // retained for diagnostics
+            let _ = &d.daemon_sha256;
         }
     }
 
@@ -1472,15 +1472,21 @@ async fn toggle_sharing(
         );
     }
     let _update = ctrl.settings_update.lock().await;
+    let mut payload = serde_json::json!({
+        "providing_enabled": enabled,
+        "manual_pause": false,
+    });
+    // Turning sharing OFF disables both model providing and cluster helper
+    // sharing immediately; turning sharing ON never silently enables raw
+    // cluster RPC unless the operator enabled it explicitly.
+    if !enabled {
+        payload["cluster_enabled"] = serde_json::json!(false);
+    }
     let response = ctrl
         .api_post(
             &app,
             "/api/lucid/settings",
-            serde_json::json!({
-                "providing_enabled": enabled,
-                "cluster_enabled": enabled,
-                "manual_pause": false,
-            }),
+            payload,
             Duration::from_secs(10),
         )
         .await
@@ -1574,7 +1580,7 @@ async fn complete_onboarding(
             serde_json::json!({
                 "onboarding_completed": true,
                 "providing_enabled": args.sharing_enabled,
-                "cluster_enabled": args.sharing_enabled,
+                "cluster_enabled": args.sharing_enabled && mem_budget.is_some(),
                 "cluster_auto_split": true,
                 "cluster_helper_budget_bytes": mem_budget,
                 "disk_budget_bytes": disk_budget,
@@ -2564,6 +2570,30 @@ async fn read_bounded_reqwest_bytes(
     Ok(out)
 }
 
+fn select_desktop_release(releases: Vec<GhRelease>, include_prerelease: bool) -> Result<GhRelease> {
+    let release = releases
+        .into_iter()
+        .find(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .ok_or_else(|| {
+            if include_prerelease {
+                anyhow!("no published LUCID releases found")
+            } else {
+                anyhow!("no published stable LUCID releases found")
+            }
+        })?;
+    validate_release_tag(&release.tag_name)?;
+    Ok(release)
+}
+
+fn desktop_include_prereleases() -> bool {
+    std::env::var("LUCID_UPDATE_CHANNEL").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "prerelease" | "preview"
+        )
+    })
+}
+
 #[tauri::command]
 async fn check_for_update(window: tauri::WebviewWindow) -> Result<DesktopUpdateCheck, String> {
     require_main_window(&window)?;
@@ -2580,7 +2610,7 @@ async fn check_for_update_inner() -> Result<DesktopUpdateCheck> {
     let client = build_desktop_update_client(Duration::from_secs(15))?;
     let resp = client
         .get(format!(
-            "https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=5"
+            "https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=20"
         ))
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -2592,11 +2622,7 @@ async fn check_for_update_inner() -> Result<DesktopUpdateCheck> {
     let bytes = read_bounded_reqwest_bytes(resp, MAX_UPDATE_META_BYTES).await?;
     let releases: Vec<GhRelease> =
         serde_json::from_slice(&bytes).context("parse GitHub Releases JSON")?;
-    let release = releases
-        .into_iter()
-        .find(|r| !r.draft)
-        .ok_or_else(|| anyhow!("no published LUCID releases found"))?;
-    validate_release_tag(&release.tag_name)?;
+    let release = select_desktop_release(releases, desktop_include_prereleases())?;
     let asset_name = release
         .assets
         .iter()
@@ -3177,9 +3203,9 @@ async fn install_verified_macos_app(
         );
     }
 
-    // Fail-closed macOS Developer ID + bundle identifier + Gatekeeper check on
+    // Fail-closed macOS Developer ID + Team ID + bundle identifier + Gatekeeper check on
     // the FINAL staged sibling bundle (rejects ad-hoc and wrong-publisher apps).
-    const DEV_ID_REQ: &str = r#"=identifier "net.phasebased.lucid" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"#;
+    const DEV_ID_REQ: &str = r#"=identifier "net.phasebased.lucid" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "7JQGQ7CRH8""#;
     let verify_status = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict", "-R", DEV_ID_REQ])
         .arg(&staged_sibling)
@@ -3243,6 +3269,87 @@ fn resolve_state_dir() -> Result<PathBuf> {
 
 fn sidecar_binary_name(exe_suffix: &str) -> String {
     format!("lucidd{exe_suffix}")
+}
+
+/// Fail-closed pre-spawn integrity check for the resolved `lucidd` sidecar.
+/// Rejects world-writable binaries/directories on Unix, verifies against an
+/// optional pinned `LUCID_DAEMON_SHA256` digest, and on macOS enforces matching
+/// Team ID Developer ID signing whenever the host desktop executable is itself
+/// Developer ID signed.
+fn verify_sidecar_binary_integrity(binary: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(binary)
+        .with_context(|| format!("inspect sidecar binary {}", binary.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing to launch non-regular or symlinked sidecar binary {}",
+            binary.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o002 != 0 {
+            bail!(
+                "refusing to launch world-writable sidecar binary {}",
+                binary.display()
+            );
+        }
+        if let Some(parent) = binary.parent() {
+            if let Ok(parent_meta) = fs::metadata(parent) {
+                let pmode = parent_meta.permissions().mode();
+                if pmode & 0o002 != 0 && pmode & 0o1000 == 0 {
+                    bail!(
+                        "refusing to launch sidecar from world-writable directory {}",
+                        parent.display()
+                    );
+                }
+            }
+        }
+    }
+    let actual_sha256 = sha256_file_hex(binary)?;
+    if let Ok(expected) = std::env::var("LUCID_DAEMON_SHA256") {
+        let trimmed = expected.trim().to_ascii_lowercase();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("LUCID_DAEMON_SHA256 must be a 64-character hex SHA-256 digest");
+        }
+        if actual_sha256 != trimmed {
+            bail!("sidecar SHA-256 mismatch: expected {trimmed}, got {actual_sha256}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const TEAM_REQ: &str = r#"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "7JQGQ7CRH8""#;
+        let self_signed_by_team = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                std::process::Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict", "-R", TEAM_REQ])
+                    .arg(&exe)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .ok()
+            })
+            .is_some_and(|s| s.success());
+        if self_signed_by_team {
+            let sidecar_ok = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "-R", TEAM_REQ])
+                .arg(binary)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .context("verify macOS Developer ID signature on lucidd sidecar")?
+                .success();
+            if !sidecar_ok {
+                bail!(
+                    "refusing to launch sidecar {} that fails Developer ID Team 7JQGQ7CRH8 verification",
+                    binary.display()
+                );
+            }
+        }
+    }
+    Ok(actual_sha256)
 }
 
 fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
@@ -3485,8 +3592,47 @@ fn refuse_root_execution() -> Result<()> {
     Ok(())
 }
 
+#[tauri::command]
+async fn revoke_peer(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    peer_id: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let trimmed = peer_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Invalid peer ID.".to_string());
+    }
+    ctrl.api_post(
+        &app,
+        "/api/lucid/peers/revoke",
+        serde_json::json!({ "peer_id": trimmed }),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[allow(unsafe_code)]
+fn disable_core_dumps() {
+    #[cfg(unix)]
+    unsafe {
+        let zero = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    disable_core_dumps();
     if let Err(err) = refuse_root_execution() {
         eprintln!("ERROR: {err}");
         std::process::exit(1);
@@ -3771,6 +3917,7 @@ pub fn run() {
             rebalance_cluster,
             check_for_update,
             install_update,
+            revoke_peer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LUCID desktop app");
@@ -4574,5 +4721,51 @@ mod tests {
             ABOUT_WEBSITE_URL
         );
         assert!(resolve_about_link_url("https://evil.example").is_err());
+    }
+
+    #[test]
+    fn desktop_update_selector_filters_drafts_and_prereleases_by_default() {
+        let make = |tag: &str, draft: bool, prerelease: bool| GhRelease {
+            tag_name: tag.to_string(),
+            draft,
+            prerelease,
+            html_url: format!("https://github.com/msitarzewski/phase/releases/tag/{tag}"),
+            assets: Vec::new(),
+        };
+        let list = vec![
+            make("v0.3.0-draft", true, false),
+            make("v0.3.0-rc1", false, true),
+            make("v0.2.0", false, false),
+        ];
+        let stable = select_desktop_release(list, false).unwrap();
+        assert_eq!(stable.tag_name, "v0.2.0");
+
+        let preview_list = vec![
+            make("v0.3.0-draft", true, false),
+            make("v0.3.0-rc1", false, true),
+            make("v0.2.0", false, false),
+        ];
+        let preview = select_desktop_release(preview_list, true).unwrap();
+        assert_eq!(preview.tag_name, "v0.3.0-rc1");
+
+        let only_pre = vec![make("v0.2.0-rc46", false, true)];
+        assert!(select_desktop_release(only_pre, false).is_err());
+    }
+
+    #[test]
+    fn sidecar_integrity_rejects_world_writable_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("lucidd");
+        fs::write(&bin, b"dummy-sidecar").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let digest = verify_sidecar_binary_integrity(&bin).unwrap();
+            assert_eq!(digest.len(), 64);
+
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(verify_sidecar_binary_integrity(&bin).is_err());
+        }
     }
 }

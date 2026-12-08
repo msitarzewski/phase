@@ -7,6 +7,7 @@ param(
     [string]$FromDir = "",
     [Alias("App")][switch]$Desktop,
     [switch]$Silent,
+    [switch]$Prerelease,
     [switch]$AllowUnsigned,
     [string]$ExpectedPublisher = "",
     [string]$InstallDir = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "LUCID\bin" } else { throw "LOCALAPPDATA is not set" })
@@ -43,20 +44,37 @@ function Invoke-LucidDownload {
 }
 
 function Resolve-LucidTag {
-    param([Parameter(Mandatory = $true)][string]$Repository)
+    param(
+        [Parameter(Mandatory = $true)][string]$Repository,
+        [switch]$IncludePrerelease
+    )
 
-    Write-Host "Resolving the latest published LUCID release..."
-    $releases = @(
-        Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/$Repository/releases?per_page=1" `
+    if ($IncludePrerelease) {
+        Write-Host "Resolving the latest published LUCID release (including prereleases)..."
+        $releases = @(
+            Invoke-RestMethod `
+                -Uri "https://api.github.com/repos/$Repository/releases?per_page=20" `
+                -Headers @{
+                    Accept = "application/vnd.github+json"
+                    "User-Agent" = "LUCID-Installer"
+                }
+        )
+        $release = $releases | Where-Object { -not $_.draft } | Select-Object -First 1
+    }
+    else {
+        Write-Host "Resolving the latest stable LUCID release..."
+        $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$Repository/releases/latest" `
             -Headers @{
                 Accept = "application/vnd.github+json"
                 "User-Agent" = "LUCID-Installer"
             }
-    )
-    $release = $releases | Where-Object { -not $_.draft } | Select-Object -First 1
+        if ($null -ne $release -and ($release.draft -or $release.prerelease)) {
+            $release = $null
+        }
+    }
     if ($null -eq $release -or [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
-        throw "GitHub did not return a latest release tag for $Repository"
+        throw "GitHub did not return a latest release tag for $Repository (pass -Prerelease for preview builds)"
     }
     return [string]$release.tag_name
 }
@@ -304,7 +322,7 @@ try {
     }
     else {
         if ($Tag -eq "latest") {
-            $Tag = Resolve-LucidTag -Repository $Repo
+            $Tag = Resolve-LucidTag -Repository $Repo -IncludePrerelease:$Prerelease
         }
         if ($Tag -notmatch "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
             throw "Release tag contains unsupported characters: $Tag"

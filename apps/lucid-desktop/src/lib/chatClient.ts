@@ -25,7 +25,7 @@ export interface ChatRequestMessage {
 }
 
 export interface ChatEvidence {
-  routed_via: "local" | "peer" | "trusted-circle-sharded" | null;
+  routed_via: "local" | "peer" | "trusted-circle-sharded" | "unknown" | null;
   receipt_verified: boolean | null;
   trust_label: TrustLabel | null;
 }

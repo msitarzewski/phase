@@ -136,6 +136,13 @@ pub struct EnrollmentStore {
     ledger: Mutex<Ledger>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct RevokePeerSummary {
+    pub removed_issued_grants: usize,
+    pub removed_received_grants: usize,
+    pub removed_pending_invitations: usize,
+}
+
 impl EnrollmentStore {
     fn open(path: PathBuf, owner: String) -> Result<Self> {
         ensure_parent(&path)?;
@@ -170,6 +177,45 @@ impl EnrollmentStore {
         };
         let mut grants = ledger.active_issued_grants();
         grants.any(|grant| grant.requester.eq_ignore_ascii_case(requester))
+    }
+
+    /// Durable per-peer revocation: removes all issued grants, received grants,
+    /// and claimed invitations belonging to `target_peer` and persists atomically.
+    pub fn revoke_peer(&self, target_peer: &PeerId) -> Result<RevokePeerSummary> {
+        let peer_matches_hex = |key_hex: &str| -> bool {
+            decode_key(key_hex)
+                .ok()
+                .and_then(|raw| peer_id_from_ed25519_pubkey(&raw).ok())
+                .is_some_and(|peer| &peer == target_peer)
+        };
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| anyhow!("enrollment ledger unavailable"))?;
+        let mut next = ledger.clone();
+        let before_grants = next.grants.len();
+        next.grants.retain(|g| !peer_matches_hex(&g.requester));
+        let removed_issued_grants = before_grants.saturating_sub(next.grants.len());
+
+        let before_received = next.received.len();
+        next.received.retain(|a| !peer_matches_hex(&a.body.issuer));
+        let removed_received_grants = before_received.saturating_sub(next.received.len());
+
+        let before_issued = next.issued.len();
+        next.issued.retain(|inv| {
+            !inv.claimed_requester
+                .as_deref()
+                .is_some_and(peer_matches_hex)
+        });
+        let removed_pending_invitations = before_issued.saturating_sub(next.issued.len());
+
+        self.persist(&next)?;
+        *ledger = next;
+        Ok(RevokePeerSummary {
+            removed_issued_grants,
+            removed_received_grants,
+            removed_pending_invitations,
+        })
     }
 
     fn persist(&self, ledger: &Ledger) -> Result<()> {
@@ -455,6 +501,55 @@ impl ConsumerControl {
             );
         }
         peers
+    }
+
+    /// Directional enrollment classification from this device's perspective:
+    /// - `"mutual"`: both devices can route to / pool with each other.
+    /// - `"outbound_only"`: this device holds a grant from `peer`, but has not
+    ///   granted `peer` access back (this device can mint a return invite).
+    /// - `"inbound_only"`: this device granted `peer` access (via invite or
+    ///   manual allowlist), but holds no grant from `peer` (the other device
+    ///   must mint a return invite).
+    /// - `"none"`: neither direction is enrolled.
+    pub fn peer_enrollment_direction(&self, peer: &PeerId, policy: &PolicyEngine) -> &'static str {
+        let peer_from_key = |key: &str| {
+            let mut raw = [0; 32];
+            hex::decode_to_slice(key, &mut raw).ok()?;
+            peer_id_from_ed25519_pubkey(&raw).ok()
+        };
+        let has_outbound = self.authorized_issuer_peers().any(|p| &p == peer);
+        let has_manual_inbound = policy
+            .config()
+            .authorized_submitters
+            .iter()
+            .filter_map(|key| peer_from_key(key))
+            .any(|p| &p == peer);
+        let has_issued_inbound = self.store.ledger.lock().ok().is_some_and(|ledger| {
+            ledger
+                .active_issued_grants()
+                .filter_map(|grant| peer_from_key(&grant.requester))
+                .any(|p| &p == peer)
+        });
+        let has_inbound = has_manual_inbound || has_issued_inbound;
+        match (has_outbound, has_inbound) {
+            (true, true) => "mutual",
+            (true, false) => "outbound_only",
+            (false, true) => "inbound_only",
+            (false, false) => "none",
+        }
+    }
+
+    /// Revoke all persisted enrollment grants (issued and received) for `peer`.
+    pub fn revoke_peer(&self, peer: &PeerId) -> Result<RevokePeerSummary> {
+        let summary = self.store.revoke_peer(peer)?;
+        if !self.store.has_received_grant() {
+            if let Ok(mut status) = self.enrollment.write() {
+                if status.state == "authorized" {
+                    *status = EnrollmentStatus::new("idle", "No active enrollment.");
+                }
+            }
+        }
+        Ok(summary)
     }
 
     fn set_status(&self, state: &str, message: &str) {
@@ -1412,5 +1507,28 @@ mod tests {
         assert!(!consumer
             .enrolling
             .load(std::sync::atomic::Ordering::Acquire));
+
+        // Verify directional classification and durable revocation.
+        let empty_policy =
+            PolicyEngine::new_for_tests(PolicyConfig::default(), PolicyState::default());
+        let issuer_peer = peer_id_from_ed25519_pubkey(&issuer.peer_id_bytes()).unwrap();
+        let client_peer = peer_id_from_ed25519_pubkey(&consumer.identity.peer_id_bytes()).unwrap();
+        assert_eq!(
+            consumer.peer_enrollment_direction(&issuer_peer, &empty_policy),
+            "outbound_only"
+        );
+        assert_eq!(
+            server.peer_enrollment_direction(&client_peer, &empty_policy),
+            "inbound_only"
+        );
+        let revoked = server.revoke_peer(&client_peer).unwrap();
+        assert_eq!(revoked.removed_issued_grants, 1);
+        assert!(!server
+            .store
+            .is_authorized(&hex::encode(consumer.identity.peer_id_bytes())));
+        assert_eq!(
+            server.peer_enrollment_direction(&client_peer, &empty_policy),
+            "none"
+        );
     }
 }

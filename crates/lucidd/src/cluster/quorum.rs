@@ -405,8 +405,9 @@ struct EngineState {
     peer_metadata: BTreeMap<String, PeerClusterMetadata>,
     /// Last lazy probe timestamp for connected non-helper circle candidates.
     candidate_probed_at: HashMap<PeerId, Instant>,
-    /// Peers known to only speak schema v1 (e.g. `rc42` helpers).
-    prefer_v1: HashSet<PeerId>,
+    /// Peers known to only speak schema v1 (e.g. `rc42` helpers), with a
+    /// bounded TTL so upgraded helpers re-probe v2 automatically.
+    prefer_v1: HashMap<PeerId, Instant>,
     /// Operator rebalances asked for, and the last one carried out.
     rebalance_requested: u64,
     rebalance_completed: u64,
@@ -598,7 +599,7 @@ impl QuorumHandle {
                     peer_labels: BTreeMap::new(),
                     peer_metadata: BTreeMap::new(),
                     candidate_probed_at: HashMap::new(),
-                    prefer_v1: HashSet::new(),
+                    prefer_v1: HashMap::new(),
                     rebalance_requested: 0,
                     rebalance_completed: 0,
                     in_flight: HashMap::new(),
@@ -1665,7 +1666,15 @@ impl QuorumEngine {
             } else {
                 Vec::new()
             };
-            (due, candidate_due, state.prefer_v1.clone())
+            let prefer_v1_snapshot: HashSet<PeerId> = state
+                .prefer_v1
+                .iter()
+                .filter(|(_, recorded_at)| {
+                    now.duration_since(**recorded_at) < Duration::from_secs(5 * 60)
+                })
+                .map(|(peer, _)| *peer)
+                .collect();
+            (due, candidate_due, prefer_v1_snapshot)
         };
         let settings = self.handle.settings().clone();
         let outcomes: Vec<(PeerId, PollOutcome)> = futures::stream::iter(due)
@@ -1703,8 +1712,16 @@ impl QuorumEngine {
                 }
             }
             for (peer, outcome) in outcomes {
-                if matches!(outcome, PollOutcome::SchemaFallback) {
-                    state.prefer_v1.insert(peer);
+                match &outcome {
+                    PollOutcome::SchemaFallback => {
+                        state.prefer_v1.insert(peer, polled_at);
+                    }
+                    PollOutcome::Offer(_, _) | PollOutcome::RateLimited => {}
+                    PollOutcome::Missed | PollOutcome::Refused(_) | PollOutcome::UpdateRequired => {
+                        // Helper went offline, refused, or timed out: clear sticky
+                        // v1 fallback so a rolling upgrade probes v2 on reconnect.
+                        state.prefer_v1.remove(&peer);
+                    }
                 }
                 record_peer_metadata(&mut state.peer_metadata, peer, &outcome);
                 if let Some(helper) = state.helpers.iter_mut().find(|h| h.peer == peer) {
@@ -1714,7 +1731,7 @@ impl QuorumEngine {
             }
             for (peer, outcome) in candidate_outcomes {
                 if matches!(outcome, PollOutcome::SchemaFallback) {
-                    state.prefer_v1.insert(peer);
+                    state.prefer_v1.insert(peer, polled_at);
                     // Let the next tick retry immediately once the 5s rate limit expires.
                     state.candidate_probed_at.insert(
                         peer,
@@ -1723,6 +1740,12 @@ impl QuorumEngine {
                             .unwrap_or(polled_at),
                     );
                 } else {
+                    if matches!(
+                        outcome,
+                        PollOutcome::Missed | PollOutcome::Refused(_) | PollOutcome::UpdateRequired
+                    ) {
+                        state.prefer_v1.remove(&peer);
+                    }
                     state.candidate_probed_at.insert(peer, polled_at);
                     record_peer_metadata(&mut state.peer_metadata, peer, &outcome);
                 }

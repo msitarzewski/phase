@@ -598,10 +598,27 @@ impl ContentPlane {
         selection: PullSelection,
         progress: Option<mpsc::Sender<PullProgress>>,
     ) -> Result<InstalledModel, ContentError> {
+        self.pull_selected_with_trust(alias, selection, None, progress)
+            .await
+    }
+
+    pub async fn pull_selected_with_trust(
+        &self,
+        alias: &str,
+        selection: PullSelection,
+        trusted_publishers: Option<std::collections::HashSet<PeerId>>,
+        progress: Option<mpsc::Sender<PullProgress>>,
+    ) -> Result<InstalledModel, ContentError> {
         let deadline = tokio::time::Instant::now() + self.config.pull_deadline;
         tokio::time::timeout_at(
             deadline,
-            self.pull_before_deadline(alias, selection, progress, deadline),
+            self.pull_before_deadline(
+                alias,
+                selection,
+                trusted_publishers.as_ref(),
+                progress,
+                deadline,
+            ),
         )
         .await
         .map_err(|_| ContentError::DeadlineExceeded)?
@@ -611,6 +628,7 @@ impl ContentPlane {
         &self,
         alias: &str,
         selection: PullSelection,
+        trusted_publishers: Option<&std::collections::HashSet<PeerId>>,
         progress: Option<mpsc::Sender<PullProgress>>,
         pull_deadline: tokio::time::Instant,
     ) -> Result<InstalledModel, ContentError> {
@@ -631,7 +649,7 @@ impl ContentPlane {
             .await
             .map_err(|_| ContentError::Cancelled)?;
         let aliases = resolve_alias_before_deadline(&self.registry, alias, pull_deadline).await?;
-        let selected = select_alias_records(aliases, selection)?;
+        let selected = select_alias_records_with_trust(aliases, selection, trusted_publishers)?;
         let expected = reconcile_alias_records(&selected)?;
         if expected.size > self.config.max_model_bytes {
             return Err(ContentError::ModelTooLarge {
@@ -1270,12 +1288,31 @@ fn reconcile_alias_records(aliases: &[ResolvedAlias]) -> Result<ExpectedContent,
     })
 }
 
+#[cfg(test)]
 fn select_alias_records(
     aliases: Vec<ResolvedAlias>,
     selection: PullSelection,
 ) -> Result<Vec<ResolvedAlias>, ContentError> {
+    select_alias_records_with_trust(aliases, selection, None)
+}
+
+fn select_alias_records_with_trust(
+    aliases: Vec<ResolvedAlias>,
+    selection: PullSelection,
+    trusted_publishers: Option<&std::collections::HashSet<PeerId>>,
+) -> Result<Vec<ResolvedAlias>, ContentError> {
     if selection.exact_cid.is_none() && selection.publisher.is_none() {
-        return Ok(aliases);
+        let Some(allowed) = trusted_publishers else {
+            return Ok(aliases);
+        };
+        let filtered: Vec<ResolvedAlias> = aliases
+            .into_iter()
+            .filter(|candidate| allowed.contains(&candidate.publisher))
+            .collect();
+        if filtered.is_empty() {
+            return Err(ContentError::PinMismatch);
+        }
+        return Ok(filtered);
     }
     let selected = aliases
         .into_iter()

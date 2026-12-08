@@ -1321,6 +1321,10 @@ fn build_router(
             "/api/lucid/invitations",
             post(handle_create_invitation).layer(DefaultBodyLimit::max(1024)),
         )
+        .route(
+            "/api/lucid/peers/revoke",
+            post(handle_control_revoke_peer).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/lucid/cluster", get(handle_control_cluster))
         .route(
             "/api/lucid/cluster/rebalance",
@@ -2004,6 +2008,7 @@ struct ControlPeer {
     peer_id: String,
     path: String,
     authorized: bool,
+    enrollment_direction: String,
 }
 
 fn reachability_path_priority(path: ReachabilityPath) -> u8 {
@@ -2044,10 +2049,16 @@ fn control_peer_entries(
     let authorized = state.consumer.authorized_circle_peers(&state.policy);
     dedupe_peer_connections(connections)
         .into_iter()
-        .map(|connection| ControlPeer {
-            peer_id: connection.peer_id.to_string(),
-            path: format!("{:?}", connection.path).to_ascii_lowercase(),
-            authorized: authorized.contains(&connection.peer_id),
+        .map(|connection| {
+            let direction = state
+                .consumer
+                .peer_enrollment_direction(&connection.peer_id, &state.policy);
+            ControlPeer {
+                peer_id: connection.peer_id.to_string(),
+                path: format!("{:?}", connection.path).to_ascii_lowercase(),
+                authorized: authorized.contains(&connection.peer_id),
+                enrollment_direction: direction.to_string(),
+            }
         })
         .collect()
 }
@@ -3128,6 +3139,7 @@ async fn handle_control_provide(
                 .is_some_and(|p| p.trim() == m.path)
     });
 
+    let previous_cfg = state.node_config.snapshot();
     let updated = match state.node_config.update(|cfg| {
         cfg.onboarding_completed = true;
         if req.enable {
@@ -3189,17 +3201,26 @@ async fn handle_control_provide(
     };
 
     // Sync PolicyEngine allowlist immediately so remote authorization matches
-    // user-approved models with zero restart lag. Never set `manual_pause`
-    // here: an empty `serve_models` list already refuses inbound remote jobs
-    // without blocking this device from chatting with remote circle peers.
-    let serve_list = updated.approved_provide_models.clone();
+    // user-approved models with zero restart lag. If updating policy.toml fails,
+    // roll back node.toml and fail closed instead of returning HTTP 200 while
+    // the live policy still permits sharing. Never clear `manual_pause` here.
+    let serve_list = if updated.providing_enabled {
+        updated.approved_provide_models.clone()
+    } else {
+        Vec::new()
+    };
     if let Err(err) = state.policy.update_config(|pol| {
         pol.serve_models = serve_list;
-        if updated.providing_enabled {
-            pol.manual_pause = false;
-        }
     }) {
-        tracing::warn!(error = %err, "failed to sync policy after provide toggle");
+        tracing::error!(error = %err, "failed to sync policy after provide toggle; rolling back node.toml");
+        let _ = state.node_config.update(|cfg| {
+            *cfg = previous_cfg;
+            Ok(())
+        });
+        return control_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "Could not apply sharing policy change; previous settings restored."}),
+        );
     }
 
     // Hot-import into the content-addressed store when this daemon already has
@@ -4231,6 +4252,75 @@ fn default_invitation_ttl() -> u64 {
     15 * 60
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokePeerRequest {
+    peer_id: String,
+}
+
+async fn handle_control_revoke_peer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<RevokePeerRequest>,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let peer_id: phase_net::PeerId = match request.peer_id.trim().parse() {
+        Ok(id) => id,
+        Err(_) => {
+            return control_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "Invalid peer_id."}),
+            );
+        }
+    };
+    let summary = match state.consumer.revoke_peer(&peer_id) {
+        Ok(summary) => summary,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to persist peer revocation");
+            return control_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": "Could not persist peer revocation."}),
+            );
+        }
+    };
+    let mut removed_allowlist = 0usize;
+    if let Err(err) = state.policy.update_config(|pol| {
+        let before = pol.authorized_submitters.len();
+        pol.authorized_submitters.retain(|key_hex| {
+            let mut raw = [0_u8; 32];
+            if hex::decode_to_slice(key_hex, &mut raw).is_ok() {
+                if let Ok(mapped) = crate::registry::peer_id_from_ed25519_pubkey(&raw) {
+                    return mapped != peer_id;
+                }
+            }
+            true
+        });
+        removed_allowlist = before.saturating_sub(pol.authorized_submitters.len());
+    }) {
+        tracing::warn!(error = %err, "failed to prune revoked peer from policy allowlist");
+    }
+    let peer_str = peer_id.to_string();
+    let _ = state.node_config.update(|cfg| {
+        cfg.cluster_rpc_peers
+            .retain(|entry| !entry.contains(&peer_str));
+        cfg.peer_labels.remove(&peer_str);
+        Ok(())
+    });
+    control_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "revoked": true,
+            "peer_id": peer_str,
+            "removed_issued_grants": summary.removed_issued_grants,
+            "removed_received_grants": summary.removed_received_grants,
+            "removed_pending_invitations": summary.removed_pending_invitations,
+            "removed_allowlist": removed_allowlist,
+        }),
+    )
+}
+
 async fn handle_create_invitation(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4239,12 +4329,14 @@ async fn handle_create_invitation(
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
     }
+    let cluster_enabled = state.node_config.snapshot().cluster_enabled;
     if state.registry.local_models_async().await.is_empty()
         && state.shard_stage_bridge_port.is_none()
+        && !cluster_enabled
     {
         return control_response(
             StatusCode::CONFLICT,
-            serde_json::json!({"error": "This node is not serving models or shard stages."}),
+            serde_json::json!({"error": "This node is not serving models or Trusted Circle GPU capacity."}),
         );
     }
     match state.consumer.create_invitation(request.ttl_seconds).await {
@@ -6308,11 +6400,18 @@ async fn handle_pull(State(state): State<AppState>, Json(req): Json<PullRequest>
             stream_mode,
         );
     };
+    // Anchor unpinned alias pulls strictly to Trusted Circle peers (and self)
+    // so an arbitrary unknown signer on the public DHT cannot hijack a model name.
+    let mut trusted_publishers = state.consumer.authorized_circle_peers(&state.policy);
+    trusted_publishers.insert(*state.discovery.local_peer_id());
     if stream_mode {
-        return pull_network_stream(content_plane, name, selection);
+        return pull_network_stream(content_plane, name, selection, trusted_publishers);
     }
 
-    match content_plane.pull_selected(&name, selection, None).await {
+    match content_plane
+        .pull_selected_with_trust(&name, selection, Some(trusted_publishers), None)
+        .await
+    {
         Ok(installed) => pull_success_response(false, Some(&installed.model_cid.to_hex())),
         Err(error) => {
             tracing::warn!(
@@ -6329,11 +6428,17 @@ fn pull_network_stream(
     content_plane: Arc<crate::content::ContentPlane>,
     name: String,
     selection: PullSelection,
+    trusted_publishers: std::collections::HashSet<phase_net::PeerId>,
 ) -> Response {
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(16);
     let task = tokio::spawn(async move {
         content_plane
-            .pull_selected(&name, selection, Some(progress_tx))
+            .pull_selected_with_trust(
+                &name,
+                selection,
+                Some(trusted_publishers),
+                Some(progress_tx),
+            )
             .await
     });
     let abort_guard = AbortTaskOnDrop(task.abort_handle());

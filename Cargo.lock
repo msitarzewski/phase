@@ -2972,6 +2972,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "hyper",
+ "libc",
  "lumend",
  "notify",
  "phase-artifact-server",

@@ -305,17 +305,21 @@ async fn peer_and_cluster_status_distinguish_explicit_authorization_from_open_mo
         .await
         .expect("both loopback peers connected");
         let rows = status[field].as_array().unwrap();
-        for (id, authorized) in [(&authorized_peer, true), (&other_peer, false)] {
+        for (id, authorized, expected_dir) in [
+            (&authorized_peer, true, "inbound_only"),
+            (&other_peer, false, "none"),
+        ] {
             let peer = rows
                 .iter()
                 .find(|row| row["peer_id"].as_str() == Some(id.as_str()))
                 .unwrap();
             assert_eq!(peer["authorized"], authorized, "{path}");
+            assert_eq!(peer["enrollment_direction"], expected_dir, "{path}");
             assert!(peer["path"].is_string());
             assert_eq!(
                 peer.as_object().unwrap().len(),
-                3,
-                "only peer ID, path and authorization"
+                4,
+                "only peer ID, path, authorization and enrollment direction"
             );
         }
     }

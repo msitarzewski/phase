@@ -15,6 +15,7 @@ FROM_DIR=""
 INSTALL_APP=0
 INSTALL_SYSTEMD=0
 SETUP_RELAY_IP=""
+INCLUDE_PRERELEASE=0
 
 usage() {
     cat <<'EOF'
@@ -25,7 +26,8 @@ Usage:
 
 Options:
   --repo OWNER/REPO     GitHub repository (default: msitarzewski/phase)
-  --tag TAG             Release tag (e.g. v0.2.0-rc2) or 'latest' (default: latest)
+  --tag TAG             Release tag (e.g. v0.2.0) or 'latest' (default: latest stable)
+  --prerelease          Allow prerelease / release-candidate tags when --tag is 'latest'
   --from-dir PATH       Install from a local directory containing the archive + SHA256SUMS.txt
   --prefix DIR          Install prefix for `bin/lucidd` (default: ~/.local)
   --app                 macOS Apple Silicon only: install LUCID.app to ~/Applications/LUCID.app
@@ -39,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --repo) REPO="$2"; shift 2 ;;
         --tag) TAG="$2"; shift 2 ;;
+        --prerelease) INCLUDE_PRERELEASE=1; shift ;;
         --from-dir) FROM_DIR="$2"; shift 2 ;;
         --prefix) PREFIX="$2"; shift 2 ;;
         --app) INSTALL_APP=1; shift ;;
@@ -114,15 +117,21 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 SUMS_FILE="$TMP_DIR/SHA256SUMS.txt"
 
 if [[ -z "$FROM_DIR" && "$TAG" == "latest" ]]; then
-    echo "Resolving the latest published LUCID release..."
+    if [[ "$INCLUDE_PRERELEASE" -eq 1 ]]; then
+        echo "Resolving the latest published LUCID release (including prereleases)..."
+        RELEASES_URL="https://api.github.com/repos/${REPO}/releases?per_page=1"
+    else
+        echo "Resolving the latest stable LUCID release..."
+        RELEASES_URL="https://api.github.com/repos/${REPO}/releases/latest"
+    fi
     RELEASES_JSON="$(curl -fsSL --proto '=https' --tlsv1.2 \
         -H 'Accept: application/vnd.github+json' \
         -H 'User-Agent: LUCID-Installer' \
-        "https://api.github.com/repos/${REPO}/releases?per_page=1")"
+        "$RELEASES_URL")"
     TAG="$(printf '%s' "$RELEASES_JSON" | tr -d '\r\n' \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
     if [[ -z "$TAG" ]]; then
-        echo "ERROR: GitHub did not return a latest release tag for ${REPO}" >&2
+        echo "ERROR: GitHub did not return a latest release tag for ${REPO} (pass --prerelease for preview builds)" >&2
         exit 1
     fi
 fi

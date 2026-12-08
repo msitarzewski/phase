@@ -462,6 +462,27 @@ impl Drop for ActivityGuard {
         }
     }
 }
+fn sweep_orphaned_lumen_job_dirs(state: &Path) {
+    let Ok(entries) = fs::read_dir(state) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("lumen-job-") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
 pub struct ImageEngine {
     state: PathBuf,
     identity: NodeIdentity,
@@ -484,6 +505,7 @@ impl ImageEngine {
         text_activator: Option<ModelActivator>,
         cluster: ClusterContext,
     ) -> Self {
+        sweep_orphaned_lumen_job_dirs(&state);
         Self {
             state,
             identity,

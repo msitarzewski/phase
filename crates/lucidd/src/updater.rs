@@ -282,7 +282,32 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("build updater HTTP client")
 }
 
-async fn resolve_release(repo: &str, requested_tag: Option<&str>) -> Result<GitHubRelease> {
+fn select_release(
+    releases: Vec<GitHubRelease>,
+    include_prerelease: bool,
+    repo: &str,
+) -> Result<GitHubRelease> {
+    let release = releases
+        .into_iter()
+        .find(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .ok_or_else(|| {
+            if include_prerelease {
+                anyhow!("no published releases found for {repo}")
+            } else {
+                anyhow!(
+                    "no published stable releases found for {repo} (pass --prerelease to include preview builds)"
+                )
+            }
+        })?;
+    validate_tag(&release.tag_name)?;
+    Ok(release)
+}
+
+async fn resolve_release(
+    repo: &str,
+    requested_tag: Option<&str>,
+    include_prerelease: bool,
+) -> Result<GitHubRelease> {
     validate_repo(repo)?;
     let client = build_http_client(HTTP_TIMEOUT)?;
     if let Some(tag) = requested_tag.filter(|t| !t.trim().is_empty() && *t != "latest") {
@@ -300,11 +325,14 @@ async fn resolve_release(repo: &str, requested_tag: Option<&str>) -> Result<GitH
         let body = read_bounded_bytes(resp, MAX_RELEASE_META_BYTES).await?;
         let release: GitHubRelease =
             serde_json::from_slice(&body).context("parse GitHub release JSON")?;
+        if release.draft {
+            bail!("GitHub release {tag} is still a draft");
+        }
         validate_tag(&release.tag_name)?;
         return Ok(release);
     }
 
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -317,12 +345,7 @@ async fn resolve_release(repo: &str, requested_tag: Option<&str>) -> Result<GitH
     let body = read_bounded_bytes(resp, MAX_RELEASE_META_BYTES).await?;
     let releases: Vec<GitHubRelease> =
         serde_json::from_slice(&body).context("parse GitHub releases list")?;
-    let release = releases
-        .into_iter()
-        .find(|r| !r.draft)
-        .ok_or_else(|| anyhow!("no published releases found for {repo}"))?;
-    validate_tag(&release.tag_name)?;
-    Ok(release)
+    select_release(releases, include_prerelease, repo)
 }
 
 async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
@@ -338,13 +361,23 @@ async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result
     Ok(out)
 }
 
-/// Check GitHub Releases for a newer LUCID release for this platform.
+/// Check GitHub Releases for a newer stable LUCID release for this platform.
 pub async fn check_for_update(
     repo: &str,
     requested_tag: Option<&str>,
 ) -> Result<UpdateCheckResult> {
+    check_for_update_with_channel(repo, requested_tag, false).await
+}
+
+/// Check GitHub Releases for a newer LUCID release for this platform,
+/// optionally opting into prereleases.
+pub async fn check_for_update_with_channel(
+    repo: &str,
+    requested_tag: Option<&str>,
+    include_prerelease: bool,
+) -> Result<UpdateCheckResult> {
     let target = current_target_triple()?;
-    let release = resolve_release(repo, requested_tag).await?;
+    let release = resolve_release(repo, requested_tag, include_prerelease).await?;
     let archive_ext = if cfg!(windows) { ".zip" } else { ".tar.gz" };
     let expected_suffix = format!("-{target}{archive_ext}");
     let asset_name = release
@@ -451,15 +484,26 @@ pub async fn download_verified_asset(
     Ok((dest_path, asset_name, actual_sha256))
 }
 
-/// Download, SHA-256 verify, extract, smoke-test, and atomically install the
-/// latest (or requested) `lucidd` CLI binary for this platform.
+/// Download, SHA-256 verify, extract, verify platform signature, smoke-test,
+/// and atomically install the latest stable (or requested) `lucidd` CLI binary.
 pub async fn install_cli_update(
     repo: &str,
     requested_tag: Option<&str>,
     target_exe: Option<&Path>,
 ) -> Result<UpdateInstallResult> {
+    install_cli_update_with_channel(repo, requested_tag, target_exe, false).await
+}
+
+/// Download, SHA-256 verify, extract, verify platform signature, smoke-test,
+/// and atomically install `lucidd`, optionally opting into prereleases.
+pub async fn install_cli_update_with_channel(
+    repo: &str,
+    requested_tag: Option<&str>,
+    target_exe: Option<&Path>,
+    include_prerelease: bool,
+) -> Result<UpdateInstallResult> {
     let target = current_target_triple()?;
-    let release = resolve_release(repo, requested_tag).await?;
+    let release = resolve_release(repo, requested_tag, include_prerelease).await?;
     let tag = release.tag_name;
     let archive_ext = if cfg!(windows) { ".zip" } else { ".tar.gz" };
     let suffix = format!("-{target}{archive_ext}");
@@ -499,6 +543,9 @@ pub async fn install_cli_update(
                 .context("set executable permissions on staged lucidd")?;
         }
 
+        // Verify platform publisher signature before executing the staged binary.
+        verify_staged_binary_signature(&staged_bin)?;
+
         // Smoke test the staged binary before touching the live executable.
         let mut smoke_cmd = Command::new(&staged_bin);
         hide_windows_console(&mut smoke_cmd);
@@ -524,6 +571,90 @@ pub async fn install_cli_update(
 
     let _ = fs::remove_dir_all(&temp_dir);
     result
+}
+
+#[cfg(target_os = "macos")]
+const LUCID_APPLE_TEAM_ID: &str = "7JQGQ7CRH8";
+
+#[cfg(windows)]
+fn verify_staged_binary_signature(staged_bin: &Path) -> Result<()> {
+    if std::env::var("LUCID_UPDATE_ALLOW_UNSIGNED").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
+    let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+$file = $env:LUCID_STAGED_BIN
+$sig = Get-AuthenticodeSignature -LiteralPath $file
+if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or $null -eq $sig.SignerCertificate -or $null -eq $sig.TimeStamperCertificate) {
+    throw "Valid timestamped Authenticode signature required (status: $($sig.Status))"
+}
+$eku = $sig.SignerCertificate.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' }
+if ($null -eq $eku -or '1.3.6.1.5.5.7.3.3' -notin $eku.EnhancedKeyUsages.Value -or '1.3.6.1.4.1.311.97.1.0' -notin $eku.EnhancedKeyUsages.Value) {
+    throw 'Signer missing required Code Signing or Microsoft Artifact Signing EKU'
+}
+$chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+$sha256 = [Security.Cryptography.SHA256]::Create()
+$expectedPca = '3D29798CC5D3F0644A7E0DC9CB1CADE523EA5EC83B335109B605BFEAA7D5F5C1'
+try {
+    $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
+    $chain.ChainPolicy.RevocationMode = 'NoCheck'
+    if (-not $chain.Build($sig.SignerCertificate)) {
+        throw 'Failed to build Authenticode certificate chain'
+    }
+    $matched = $false
+    for ($i = 1; $i -lt $chain.ChainElements.Count; $i++) {
+        $fp = [BitConverter]::ToString($sha256.ComputeHash($chain.ChainElements[$i].Certificate.RawData)).Replace('-', '')
+        if ($fp -ceq $expectedPca) { $matched = $true; break }
+    }
+    if (-not $matched) {
+        throw 'Signer does not chain through Microsoft ID Verified Code Signing PCA 2021'
+    }
+} finally {
+    $sha256.Dispose()
+    $chain.Dispose()
+}
+"#;
+    let mut cmd = Command::new("powershell.exe");
+    hide_windows_console(&mut cmd);
+    let out = cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .env("LUCID_STAGED_BIN", staged_bin)
+        .output()
+        .context("verify Windows Authenticode signature on staged lucidd.exe")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "staged lucidd.exe failed Windows Authenticode publisher verification: {}",
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_staged_binary_signature(staged_bin: &Path) -> Result<()> {
+    if std::env::var("LUCID_UPDATE_ALLOW_UNSIGNED").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
+    let req = format!(
+        r#"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "{LUCID_APPLE_TEAM_ID}""#
+    );
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "-R", &req])
+        .arg(staged_bin)
+        .status()
+        .context("verify macOS Developer ID signature on staged lucidd")?;
+    if !status.success() {
+        bail!(
+            "staged lucidd failed macOS Developer ID Team {LUCID_APPLE_TEAM_ID} signature verification"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn verify_staged_binary_signature(_staged_bin: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn find_tar_binary() -> Result<PathBuf> {
@@ -769,5 +900,38 @@ mod tests {
         assert!(validate_tag("v0.2.0-rc12").is_ok());
         assert!(validate_tag("../v0.2.0").is_err());
         assert!(validate_tag("v0.2.0?foo=bar").is_err());
+    }
+
+    #[test]
+    fn select_release_skips_drafts_and_prereleases_on_stable_channel() {
+        let make = |tag: &str, draft: bool, prerelease: bool| GitHubRelease {
+            tag_name: tag.to_string(),
+            draft,
+            prerelease,
+            html_url: format!("https://github.com/msitarzewski/phase/releases/tag/{tag}"),
+            assets: Vec::new(),
+        };
+        let list = vec![
+            make("v0.3.0-draft", true, false),
+            make("v0.3.0-rc1", false, true),
+            make("v0.2.0", false, false),
+            make("v0.2.0-rc46", false, true),
+        ];
+        let stable = select_release(list, false, DEFAULT_RELEASE_REPO).unwrap();
+        assert_eq!(stable.tag_name, "v0.2.0");
+        assert!(!stable.prerelease);
+
+        let list_preview = vec![
+            make("v0.3.0-draft", true, false),
+            make("v0.3.0-rc1", false, true),
+            make("v0.2.0", false, false),
+        ];
+        let preview = select_release(list_preview, true, DEFAULT_RELEASE_REPO).unwrap();
+        assert_eq!(preview.tag_name, "v0.3.0-rc1");
+        assert!(preview.prerelease);
+
+        // Only prereleases available -> stable channel fails closed.
+        let only_pre = vec![make("v0.2.0-rc46", false, true)];
+        assert!(select_release(only_pre, false, DEFAULT_RELEASE_REPO).is_err());
     }
 }

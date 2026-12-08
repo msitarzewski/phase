@@ -27,9 +27,9 @@ const MAX_ERROR_BYTES: usize = 4096;
 const INTERRUPTED: &str = "The reply was interrupted before it finished. Try again.";
 const INVALID_STREAM: &str = "The LUCID service returned an invalid chat stream.";
 const OFFLINE_PEER: &str =
-    "No active device is serving this model right now. If it’s on this device, make sure Provide is enabled (or restart LUCID); otherwise ask its owner to check LUCID.";
+    "No active device is serving this model right now. If it’s on this device, make sure the local runtime and model are ready in Models (or restart LUCID); otherwise ask its owner to check LUCID.";
 const NO_LOCAL_MODEL: &str =
-    "This model isn’t loaded on this device right now. Enable Provide in Models (or restart LUCID), or turn off Local Only.";
+    "This model isn’t loaded on this device right now. Select a local model in Models (or restart LUCID), or turn off Local Only.";
 /// Prefix lucidd uses for slot-queue refusals (503 body or terminal frame error).
 const ROUTER_BUSY_PREFIX: &str = "router busy:";
 const ROUTER_BUSY: &str =
@@ -301,11 +301,16 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn response_routed_via(headers: &HeaderMap) -> Option<&'static str> {
-    match single_header(headers, "x-lucid-routed-via")? {
-        "local" => Some("local"),
-        "peer" => Some("peer"),
-        "trusted-circle-sharded" => Some("trusted-circle-sharded"),
-        _ => None,
+    let mut values = headers.get_all("x-lucid-routed-via").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some("unknown");
+    }
+    match first.to_str().ok() {
+        Some("local") => Some("local"),
+        Some("peer") => Some("peer"),
+        Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
+        _ => Some("unknown"),
     }
 }
 
@@ -821,23 +826,35 @@ mod tests {
 
     #[test]
     fn chat_headers_require_single_allowlisted_values() {
+        let empty = HeaderMap::new();
+        assert_eq!(response_routed_via(&empty), None);
+        assert_eq!(response_trust_label(&empty), None);
+
         let mut headers = HeaderMap::new();
         headers.insert("x-lucid-routed-via", HeaderValue::from_static("peer"));
         headers.insert("x-lucid-trust-label", HeaderValue::from_static("local"));
         assert_eq!(response_routed_via(&headers), Some("peer"));
         assert_eq!(response_trust_label(&headers), Some("local"));
 
+        // Duplicate or unrecognized route headers fail closed as "unknown"
+        // so the UI never mislabels future/foreign routes as "Local".
         headers.append("x-lucid-routed-via", HeaderValue::from_static("local"));
         headers.append(
             "x-lucid-trust-label",
             HeaderValue::from_static("remote-receipt-verified"),
         );
-        assert_eq!(response_routed_via(&headers), None);
+        assert_eq!(response_routed_via(&headers), Some("unknown"));
         assert_eq!(response_trust_label(&headers), None);
 
-        headers.insert("x-lucid-routed-via", HeaderValue::from_static("unknown"));
-        headers.insert("x-lucid-trust-label", HeaderValue::from_static("unknown"));
-        assert_eq!(response_routed_via(&headers), None);
+        headers.insert(
+            "x-lucid-routed-via",
+            HeaderValue::from_static("public-pool"),
+        );
+        headers.insert(
+            "x-lucid-trust-label",
+            HeaderValue::from_static("public-receipt-verified"),
+        );
+        assert_eq!(response_routed_via(&headers), Some("unknown"));
         assert_eq!(response_trust_label(&headers), None);
     }
 

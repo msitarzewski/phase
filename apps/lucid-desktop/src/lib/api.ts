@@ -168,6 +168,7 @@ export interface PeerEntry {
   peer_id: string;
   path?: string | null;
   authorized?: boolean;
+  enrollment_direction?: "mutual" | "outbound_only" | "inbound_only" | "none" | string;
 }
 
 export interface OverviewPayload {
@@ -489,6 +490,7 @@ export const lucidApi = {
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
   createInvite: (ttlSeconds = 1800) => invoke<InviteResponse>("create_invite", { ttlSeconds }),
   joinInvite: (invitation: string) => invoke<EnrollmentStatus>("join_invite", { invitation }),
+  revokePeer: (peerId: string) => invoke<Record<string, unknown>>("revoke_peer", { peerId }),
   openChat: (modelId: string) => invoke<void>("open_chat", { modelId }),
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),
   getClusterStatus: () => invoke<ClusterStatusResponse>("get_cluster_status"),

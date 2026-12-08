@@ -219,6 +219,29 @@
   });
   let savingPeerLabels = $state(false);
   let peerLabelsError = $state<string | null>(null);
+  let confirmRevokePeerId = $state<string | null>(null);
+  let revokingPeerId = $state<string | null>(null);
+
+  async function handleRevokePeer(peerId: string) {
+    if (confirmRevokePeerId !== peerId) {
+      confirmRevokePeerId = peerId;
+      return;
+    }
+    revokingPeerId = peerId;
+    peerLabelsError = null;
+    try {
+      await lucidApi.revokePeer(peerId);
+      confirmRevokePeerId = null;
+      await refresh(true);
+      if (showClusterModal) {
+        await loadClusterStatus();
+      }
+    } catch (err) {
+      peerLabelsError = err instanceof Error ? err.message : String(err);
+    } finally {
+      revokingPeerId = null;
+    }
+  }
   let clientOnlyMode = $derived(
     Boolean(overview?.status.tor_socks5_active) ||
       overview?.probe?.hardware.can_contribute === false,
@@ -2891,7 +2914,13 @@
       ...[...connectedTrustedMap.values()].map((p) => ({ ...p, online: true })),
       ...(enrolledPeers ?? [])
         .filter((id) => !connectedTrustedMap.has(id))
-        .map((peer_id) => ({ peer_id, path: null, authorized: true, online: false })),
+        .map((peer_id) => ({
+          peer_id,
+          path: null,
+          authorized: true,
+          enrollment_direction: undefined,
+          online: false,
+        })),
     ]}
     {@const meshPeers = connectedList.filter((p) => p.authorized !== true)}
     {@const labels = overview?.status.peer_labels ?? {}}
@@ -2943,12 +2972,34 @@
                 {#if hwChip}
                   <span class="chip">{hwChip}</span>
                 {/if}
-                <span class="chip sharing">Circle authorized</span>
+                {#if peer.enrollment_direction === "outbound_only"}
+                  <span class="chip warn" title="You hold an invite from this device, but it does not have yours yet.">One-way · Share return invite</span>
+                {:else if peer.enrollment_direction === "inbound_only"}
+                  <span class="chip warn" title="This device can call yours; ask its owner to share an invite back.">One-way · Needs their invite</span>
+                {:else}
+                  <span class="chip sharing">Circle authorized</span>
+                {/if}
                 {#if peer.online}
                   <span class="chip">{connectionPathLabel(peer.path)}</span>
                 {:else}
                   <span class="chip">Offline</span>
                 {/if}
+                <button
+                  type="button"
+                  class="chip"
+                  disabled={revokingPeerId === peer.peer_id}
+                  onclick={() => handleRevokePeer(peer.peer_id)}
+                  onblur={() => {
+                    if (confirmRevokePeerId === peer.peer_id) confirmRevokePeerId = null;
+                  }}
+                  title="Revoke Trusted Circle access for this device"
+                >
+                  {revokingPeerId === peer.peer_id
+                    ? "Revoking…"
+                    : confirmRevokePeerId === peer.peer_id
+                      ? "Confirm revoke"
+                      : "Revoke"}
+                </button>
               </span>
             </li>
           {/each}
