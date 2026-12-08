@@ -3936,6 +3936,8 @@ pub fn run() {
             lumen::lumen_configure_helper,
             lumen::lumen_share_images,
             lumen::lumen_import_model,
+            lumen::lumen_download_model,
+            lumen::lumen_cancel_download,
             lumen::lumen_set_budget,
             lumen::lumen_remove_model,
             lumen::lumen_export_png,

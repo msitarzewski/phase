@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
-  import { lumenApi, type LumenProfile, type LumenStatus } from "./lumenClient";
+  import { lumenApi, type LumenStatus } from "./lumenClient";
 
   interface Props {
     status: LumenStatus;
@@ -8,6 +7,7 @@
     disabled?: boolean;
     chatImageToolEnabled?: boolean;
     onToggleChatImageTool?: (enabled: boolean) => void;
+    onManageModels?: () => void;
   }
 
   let {
@@ -16,10 +16,10 @@
     disabled = false,
     chatImageToolEnabled = false,
     onToggleChatImageTool,
+    onManageModels,
   }: Props = $props();
 
-  let profile = $state<LumenProfile>("flux3-klein");
-  let busyAction = $state<"budget" | "runtime" | "import" | "remove" | "share" | null>(null);
+  let busyAction = $state<"budget" | "runtime" | "share" | null>(null);
   let error = $state("");
 
   const isBusy = $derived(busyAction !== null || disabled);
@@ -30,34 +30,11 @@
     )
   );
 
-  function formatProfileLabel(value: LumenProfile): string {
-    switch (value) {
-      case "flux3-klein":
-        return "FLUX.3 Klein";
-      case "qwen-image-2.1-turbo":
-        return "Qwen Image 2.1 Turbo";
-      case "sd15":
-        return "Stable Diffusion 1.5";
-    }
-  }
-
   async function setBudget(value: string) {
     busyAction = "budget";
     error = "";
     try {
       onStatus(await lumenApi.setBudget(Number(value)));
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-    } finally {
-      busyAction = null;
-    }
-  }
-
-  async function removeModel(modelAlias: string) {
-    busyAction = "remove";
-    error = "";
-    try {
-      onStatus(await lumenApi.removeModel(modelAlias));
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -82,20 +59,6 @@
     error = "";
     try {
       onStatus(await lumenApi.installRuntime());
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-    } finally {
-      busyAction = null;
-    }
-  }
-
-  async function importModel() {
-    busyAction = "import";
-    error = "";
-    try {
-      // The native command selects each file and derives the model name from
-      // the chosen weights filename; the WebView never supplies paths.
-      onStatus(await invoke<LumenStatus>("lumen_import_model", { model: { profile } }));
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -144,14 +107,21 @@
             type="button"
             class="hig-btn"
             class:primary={!status.configured}
+            class:verified={Boolean(status.managed_runtime)}
+            title={status.managed_runtime ? "Runtime verified — click to re-verify" : undefined}
             disabled={isBusy}
             onclick={installRuntime}
           >
-            {busyAction === "runtime"
-              ? "Working…"
-              : status.managed_runtime
-                ? "Verify Runtime"
-                : "Install Runtime"}
+            {#if busyAction === "runtime"}
+              {status.managed_runtime ? "Verifying…" : "Installing…"}
+            {:else if status.managed_runtime}
+              <svg class="verified-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m3.5 8.5 3 3 6-6.5" />
+              </svg>
+              <span>Verified</span>
+            {:else}
+              Install Runtime
+            {/if}
           </button>
         {/if}
       </div>
@@ -187,8 +157,10 @@
             <div class="hig-row-desc">
               {#if readyForChat}
                 Lets chat models request an image with your approval during a conversation.
+              {:else if status.configured}
+                Enabled for chat once you add an image model in Models → Images.
               {:else}
-                Install the runtime and import at least one model below to enable chat tool requests.
+                Install the runtime above and add an image model in Models → Images to generate images in chat.
               {/if}
             </div>
           </div>
@@ -196,10 +168,10 @@
             type="button"
             role="switch"
             class="hig-switch"
-            class:on={chatImageToolEnabled && readyForChat}
-            aria-checked={chatImageToolEnabled && readyForChat}
+            class:on={chatImageToolEnabled}
+            aria-checked={chatImageToolEnabled}
             aria-labelledby="lumen-chat-tool-label"
-            disabled={isBusy || !readyForChat}
+            disabled={isBusy}
             onclick={() => onToggleChatImageTool?.(!chatImageToolEnabled)}
           >
             <span class="hig-switch-knob"></span>
@@ -209,82 +181,44 @@
     </div>
   </section>
 
-  <!-- Models -->
+  <!-- Image Models Link -->
   <section class="hig-group" aria-labelledby="lumen-models-heading">
     <div class="hig-group-header">
       <h3 id="lumen-models-heading">Image Models</h3>
-      {#if status.models.length > 0}
-        <span class="hig-pill">{status.models.length} imported</span>
-      {/if}
+      <span class="hig-pill" class:ready={status.models.length > 0}>
+        {status.models.length === 0
+          ? "None installed"
+          : `${status.models.length} installed`}
+      </span>
     </div>
 
     <div class="hig-card">
-      {#if status.models.length > 0}
-        <div class="model-items">
-          {#each status.models as model, index (model.alias)}
-            {#if index > 0}
-              <div class="hig-divider"></div>
+      <div class="hig-row">
+        <div class="hig-row-copy">
+          <div class="hig-row-title">Local Image Models</div>
+          <div class="hig-row-desc">
+            {#if status.models.length === 0}
+              Download verified image models alongside your text models in the Models manager.
+            {:else if status.models.length === 1}
+              1 model ready: {status.models[0].alias}.
+            {:else}
+              {status.models.length} models ready: {status.models.map((m) => m.alias).join(", ")}.
             {/if}
-            <div class="hig-row">
-              <div class="hig-row-copy">
-                <div class="hig-row-title">{model.alias}</div>
-                <div class="hig-row-desc">{formatProfileLabel(model.profile)}</div>
-              </div>
-              <button
-                type="button"
-                class="hig-btn ghost danger-text"
-                disabled={isBusy}
-                onclick={() => void removeModel(model.alias)}
-              >
-                Remove
-              </button>
-            </div>
-          {/each}
+          </div>
         </div>
-        <div class="hig-divider"></div>
-      {/if}
-
-      <div class="import-section">
-        <div class="hig-row-title">Add Local Image Model</div>
-        <div class="hig-row-desc">
-          Pick an architecture and select your SafeTensors file(s). The model name is taken automatically from the file.
-        </div>
-
-        <div class="import-footer">
-          <select
-            id="lumen-model-profile"
-            class="hig-select"
-            aria-label="Image model architecture"
-            bind:value={profile}
-            disabled={isBusy}
-          >
-            <option value="flux3-klein">FLUX.3 Klein</option>
-            <option value="qwen-image-2.1-turbo">Qwen Image 2.1 Turbo</option>
-            <option value="sd15">Stable Diffusion 1.5</option>
-          </select>
+        {#if onManageModels}
           <button
             type="button"
             class="hig-btn"
-            class:primary={status.models.length === 0}
+            class:primary={status.configured && status.models.length === 0}
             disabled={isBusy}
-            onclick={importModel}
+            onclick={onManageModels}
           >
-            {busyAction === "import" ? "Importing…" : "Choose Files & Import…"}
+            Manage Models…
           </button>
-        </div>
-        <span class="hig-footnote">
-          {profile === "sd15"
-            ? "Select one SafeTensors checkpoint file."
-            : "Select SafeTensors denoiser, text encoder, and VAE files."}
-        </span>
+        {/if}
       </div>
     </div>
-
-    {#if status.models.length > 0}
-      <p class="hig-group-footnote">
-        Removing an imported model unregisters it from LUCID without deleting files on disk.
-      </p>
-    {/if}
   </section>
 
   <!-- Trusted Circle Sharing -->
@@ -441,14 +375,29 @@
 
   .hig-btn {
     flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 6px 12px;
     font-size: 12.5px;
     border-radius: 8px;
     white-space: nowrap;
   }
 
-  .danger-text {
-    color: var(--red);
+  .hig-btn.verified {
+    background: rgba(40, 167, 69, 0.14);
+    border-color: rgba(40, 167, 69, 0.3);
+    color: var(--green);
+  }
+
+  .hig-btn.verified:hover:not(:disabled) {
+    background: rgba(40, 167, 69, 0.22);
+  }
+
+  .verified-ico {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
   }
 
   .hig-select {
@@ -506,41 +455,12 @@
     transform: translateX(16px);
   }
 
-  .model-items {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .import-section {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .import-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding-top: 2px;
-  }
-
   .hig-footnote {
     font-size: 11.5px;
     line-height: 1.4;
     color: var(--text-secondary);
     flex: 1;
     min-width: 180px;
-  }
-
-  .hig-group-footnote {
-    margin: 0;
-    padding: 0 4px;
-    font-size: 11.5px;
-    line-height: 1.4;
-    color: var(--text-secondary);
   }
 
   .sharing-notes {

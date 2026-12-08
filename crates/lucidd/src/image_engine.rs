@@ -25,9 +25,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Seek},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 use tokio::sync::{mpsc, Mutex};
 
@@ -57,12 +60,15 @@ struct PinnedFile {
 }
 impl PinnedFile {
     fn import_model(path: PathBuf) -> Result<Self> {
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        let is_safetensors = ext.eq_ignore_ascii_case("safetensors");
+        let is_gguf = ext.eq_ignore_ascii_case("gguf");
         ensure!(
-            path.is_absolute()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors")),
-            "Choose a SafeTensors model file"
+            path.is_absolute() && (is_safetensors || is_gguf),
+            "Choose a SafeTensors or GGUF model file"
         );
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
@@ -75,9 +81,14 @@ impl PinnedFile {
             same_file(&metadata, &opened),
             "Model file changed during selection"
         );
-        validate_model_header(&mut file, opened.len())?;
+        if is_safetensors {
+            validate_model_header(&mut file, opened.len())?;
+        } else {
+            validate_gguf_header(&mut file, opened.len())?;
+        }
         // Hash the same descriptor whose tensor metadata was checked, not a
-        // reopened arbitrary path. Only the native selection can reach here.
+        // reopened arbitrary path. Only the native selection or verified
+        // managed download can reach here.
         file.rewind()?;
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
         let mut remaining = opened.len();
@@ -98,6 +109,26 @@ impl PinnedFile {
             sha256: hex::encode(hasher.finish().as_ref()),
         })
     }
+}
+
+fn validate_gguf_header(file: &mut impl Read, size: u64) -> Result<()> {
+    ensure!(size >= 24, "GGUF model file is truncated");
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header)
+        .context("Invalid GGUF model header")?;
+    ensure!(&header[0..4] == b"GGUF", "Invalid GGUF magic bytes");
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    ensure!(
+        matches!(version, 2 | 3),
+        "Unsupported GGUF version ({version})"
+    );
+    let tensor_count = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let kv_count = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    ensure!(
+        tensor_count > 0 && tensor_count <= 65_536 && kv_count <= 65_536,
+        "Invalid GGUF metadata counts"
+    );
+    Ok(())
 }
 
 fn same_file(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
@@ -329,6 +360,12 @@ pub enum ConfigUpdate {
     Share {
         enabled: bool,
     },
+    DownloadCurated {
+        id: String,
+        #[serde(default)]
+        confirm_permission: bool,
+    },
+    CancelDownload,
 }
 
 impl ConfigUpdate {
@@ -343,7 +380,200 @@ impl ConfigUpdate {
                 "Explicit user permission is required to install the image runtime"
             );
         }
+        if let Self::DownloadCurated {
+            confirm_permission, ..
+        } = self
+        {
+            ensure!(
+                *confirm_permission,
+                "Explicit user permission is required to download an image model"
+            );
+        }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CuratedFileSpec {
+    filename: &'static str,
+    url: &'static str,
+    size_bytes: u64,
+    sha256: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct CuratedModelSpec {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    profile: Profile,
+    recommended_vram_gib: u32,
+    weights: CuratedFileSpec,
+    text_encoder: Option<CuratedFileSpec>,
+    vae: Option<CuratedFileSpec>,
+}
+
+impl CuratedModelSpec {
+    fn total_bytes(self) -> u64 {
+        self.weights.size_bytes
+            + self.text_encoder.map_or(0, |f| f.size_bytes)
+            + self.vae.map_or(0, |f| f.size_bytes)
+    }
+
+    fn file_count(self) -> usize {
+        1 + usize::from(self.text_encoder.is_some()) + usize::from(self.vae.is_some())
+    }
+}
+
+const CURATED_IMAGE_MODELS: &[CuratedModelSpec] = &[
+    CuratedModelSpec {
+        id: "flux3-klein",
+        name: "FLUX.3 Klein",
+        description: "Fast 5.6B photorealistic generation & editing model (UD-Q4_K_XL).",
+        profile: Profile::Flux3Klein,
+        recommended_vram_gib: 12,
+        weights: CuratedFileSpec {
+            filename: "flux-3-image-klein-UD-Q4_K_XL.gguf",
+            url: "https://huggingface.co/unsloth/flux-3-image-klein-GGUF/resolve/main/flux-3-image-klein-UD-Q4_K_XL.gguf",
+            size_bytes: 3_929_944_992,
+            sha256: "0a057e07550a5b2169e344d686171a7dd3c7d82c7d8d1d1605d8d881c16e9fa7",
+        },
+        text_encoder: Some(CuratedFileSpec {
+            filename: "Qwen3-VL-4B-Instruct-UD-Q4_K_XL.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3-VL-4B-Instruct-UD-Q4_K_XL.gguf",
+            size_bytes: 2_546_342_176,
+            sha256: "a5563711a524defc06d67438a497ce4ba9a0fb126f28456a9f207e2ad104eb75",
+        }),
+        vae: Some(CuratedFileSpec {
+            filename: "flux2-vae.safetensors",
+            url: "https://huggingface.co/Comfy-Org/Flux-2-Dev/resolve/main/split_files/vae/flux2-vae.safetensors",
+            size_bytes: 336_213_556,
+            sha256: "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5",
+        }),
+    },
+    CuratedModelSpec {
+        id: "qwen-image-2.1-turbo",
+        name: "Qwen Image 2.1 Turbo",
+        description: "Sharp 8-step distilled model with strong text rendering (Q4_K_M).",
+        profile: Profile::QwenTurbo,
+        recommended_vram_gib: 16,
+        weights: CuratedFileSpec {
+            filename: "qwen-image-2.1-turbo-Q4_K_M.gguf",
+            url: "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/resolve/main/qwen-image-2.1-turbo-Q4_K_M.gguf",
+            size_bytes: 4_199_565_120,
+            sha256: "8940e8b522af886e0c0f5afddf720e82dd223cb9a43580b5f61c4d740452ac20",
+        },
+        text_encoder: Some(CuratedFileSpec {
+            filename: "Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf",
+            url: "https://huggingface.co/unsloth/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf",
+            size_bytes: 5_148_699_488,
+            sha256: "e3d1a6e87c5cb31e054f2c3bc0dd82ffde052f613de5eef3665b7bd33c9b703e",
+        }),
+        vae: Some(CuratedFileSpec {
+            filename: "qwen_image_2.1_vae_bf16.safetensors",
+            url: "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors",
+            size_bytes: 675_509_688,
+            sha256: "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+        }),
+    },
+    CuratedModelSpec {
+        id: "sd15",
+        name: "Stable Diffusion 1.5",
+        description: "Lightweight single-file classic checkpoint for low-memory devices.",
+        profile: Profile::Sd15,
+        recommended_vram_gib: 8,
+        weights: CuratedFileSpec {
+            filename: "v1-5-pruned-emaonly.safetensors",
+            url: "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/main/v1-5-pruned-emaonly.safetensors",
+            size_bytes: 4_265_146_304,
+            sha256: "6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa",
+        },
+        text_encoder: None,
+        vae: None,
+    },
+];
+
+fn curated_model_spec(id: &str) -> Option<&'static CuratedModelSpec> {
+    CURATED_IMAGE_MODELS.iter().find(|spec| spec.id == id)
+}
+
+fn hf_model_download_origin(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host == "huggingface.co" || host.ends_with(".huggingface.co") || host.ends_with(".hf.co")
+}
+
+#[derive(Clone, Serialize)]
+struct ImageDownloadState {
+    id: String,
+    name: String,
+    state: &'static str,
+    phase: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    file_index: usize,
+    file_count: usize,
+    current_file: String,
+    error: Option<String>,
+}
+
+struct DownloadTempGuard(Option<PathBuf>);
+impl DownloadTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn persist(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for DownloadTempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn sweep_orphaned_lumen_model_temps(models_root: &Path) {
+    let Ok(root_meta) = fs::symlink_metadata(models_root) else {
+        return;
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(models_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Ok(children) = fs::read_dir(&path) {
+                for child in children.flatten() {
+                    let cpath = child.path();
+                    if cpath.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                        if let Ok(cmeta) = fs::symlink_metadata(&cpath) {
+                            if cmeta.is_file() && !cmeta.file_type().is_symlink() {
+                                let _ = fs::remove_file(&cpath);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -494,6 +724,43 @@ fn sweep_orphaned_lumen_job_dirs(scratch_dir: &Path) {
     }
 }
 
+fn cleanup_unreferenced_managed_files(state: &Path, removed: &[Model], remaining: &[Model]) {
+    let Ok(managed_root) = state.join("lumen-models").canonicalize() else {
+        return;
+    };
+    let referenced: std::collections::HashSet<PathBuf> = remaining
+        .iter()
+        .flat_map(|m| {
+            std::iter::once(&m.weights.path)
+                .chain(m.text_encoder.as_ref().map(|p| &p.path))
+                .chain(m.vae.as_ref().map(|p| &p.path))
+                .cloned()
+        })
+        .collect();
+    let mut dirs_to_prune = std::collections::HashSet::new();
+    for model in removed {
+        for path in std::iter::once(&model.weights.path)
+            .chain(model.text_encoder.as_ref().map(|p| &p.path))
+            .chain(model.vae.as_ref().map(|p| &p.path))
+        {
+            if referenced.contains(path) {
+                continue;
+            }
+            if path.starts_with(&managed_root) {
+                let _ = fs::remove_file(path);
+                if let Some(parent) = path.parent() {
+                    if parent != managed_root && parent.starts_with(&managed_root) {
+                        dirs_to_prune.insert(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    for dir in dirs_to_prune {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
 pub struct ImageEngine {
     state: PathBuf,
     identity: NodeIdentity,
@@ -504,6 +771,8 @@ pub struct ImageEngine {
     config_lock: Mutex<()>,
     cluster: ImageCluster,
     activity: std::sync::Mutex<Option<ImageActivity>>,
+    download: std::sync::Mutex<Option<ImageDownloadState>>,
+    download_cancel: std::sync::Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl ImageEngine {
@@ -518,6 +787,7 @@ impl ImageEngine {
     ) -> Self {
         let scratch = lumen_scratch_dir(&state, &identity);
         sweep_orphaned_lumen_job_dirs(&scratch);
+        sweep_orphaned_lumen_model_temps(&state.join("lumen-models"));
         Self {
             state,
             identity,
@@ -528,6 +798,8 @@ impl ImageEngine {
             config_lock: Mutex::new(()),
             cluster: ImageCluster::new(cluster),
             activity: std::sync::Mutex::new(None),
+            download: std::sync::Mutex::new(None),
+            download_cancel: std::sync::Mutex::new(None),
         }
     }
 
@@ -579,6 +851,29 @@ impl ImageEngine {
     fn status_with(&self, config: &Config) -> Value {
         let availability = crate::runtime_manager::managed_sd_cli_available();
         let available = availability.is_ok();
+        let download_state = self
+            .download
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .and_then(|d| serde_json::to_value(d).ok())
+            .unwrap_or(Value::Null);
+        let catalog = CURATED_IMAGE_MODELS
+            .iter()
+            .map(|spec| {
+                let installed = config.models.iter().any(|m| m.alias == spec.id);
+                json!({
+                    "id": spec.id,
+                    "name": spec.name,
+                    "description": spec.description,
+                    "profile": spec.profile.as_str(),
+                    "total_bytes": spec.total_bytes(),
+                    "file_count": spec.file_count(),
+                    "recommended_vram_gib": spec.recommended_vram_gib,
+                    "installed": installed,
+                })
+            })
+            .collect::<Vec<_>>();
         json!({
             "configured": config.runtime.is_some() && (!config.managed_runtime || available),
             "managed_runtime": config.managed_runtime,
@@ -592,69 +887,99 @@ impl ImageEngine {
             "distributed_profiles": if config.managed_runtime { Vec::<&str>::new() } else { vec!["qwen-image-2.1-turbo"] },
             "helper_configured":config.helper.is_some(),
             "share_images":config.share_images,
-            "models": config.models.iter().map(|m| json!({"alias":m.alias, "profile":m.profile.as_str()})).collect::<Vec<_>>()
+            "models": config.models.iter().map(|m| json!({"alias":m.alias, "profile":m.profile.as_str()})).collect::<Vec<_>>(),
+            "catalog": catalog,
+            "download": download_state,
         })
     }
 
-    pub async fn update(&self, update: ConfigUpdate, tor_active: bool) -> Result<Value> {
+    pub async fn update(self: &Arc<Self>, update: ConfigUpdate, tor_active: bool) -> Result<Value> {
         // Refuse executable paths before touching configuration or disk, even
         // for an authenticated control-token caller.
         ensure!(!tor_active, "Image execution is disabled in Tor mode");
         update.check_provisioning()?;
-        let _guard = self.config_lock.lock().await;
-        if matches!(update, ConfigUpdate::InstallManagedRuntime { .. }) {
-            crate::runtime_manager::managed_sd_cli_available()?;
-            let _permit = self
-                .queue
-                .try_acquire_exclusive(QueueCaller::Local)
-                .context("GPU is busy with another workload")?;
-            let mut config = read_config(&self.state)?;
-            if config.managed_runtime {
-                if let Some(pin) = &config.runtime {
-                    let state = self.state.clone();
-                    let pin = pin.clone();
-                    if tokio::task::spawn_blocking(move || {
-                        crate::runtime_manager::verify_managed_sd_cli(
-                            &state,
-                            &pin.path,
-                            &pin.sha256,
-                        )
-                    })
-                    .await?
-                    .is_ok()
+        if matches!(update, ConfigUpdate::CancelDownload) {
+            if let Ok(mut cancel_slot) = self.download_cancel.lock() {
+                if let Some(flag) = cancel_slot.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            if let Ok(mut dl_slot) = self.download.lock() {
+                if dl_slot.as_ref().is_some_and(|d| d.state != "downloading") {
+                    *dl_slot = None;
+                }
+            }
+            return self.status();
+        }
+        if let ConfigUpdate::DownloadCurated { id, .. } = update {
+            let spec = curated_model_spec(&id).context("Unknown curated image model")?;
+            let config = read_config(&self.state)?;
+            ensure!(
+                config.models.len() < MAX_MODELS
+                    || config.models.iter().any(|m| m.alias == spec.id),
+                "Image catalog is full"
+            );
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            {
+                let mut dl_slot = self
+                    .download
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Download state lock poisoned"))?;
+                if dl_slot.as_ref().is_some_and(|d| d.state == "downloading") {
+                    bail!("Another image model download is already in progress");
+                }
+                *dl_slot = Some(ImageDownloadState {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    state: "downloading",
+                    phase: if config.runtime.is_none() {
+                        "runtime"
+                    } else {
+                        "weights"
+                    },
+                    downloaded_bytes: 0,
+                    total_bytes: spec.total_bytes(),
+                    file_index: 1,
+                    file_count: spec.file_count(),
+                    current_file: spec.weights.filename.to_string(),
+                    error: None,
+                });
+            }
+            if let Ok(mut cancel_slot) = self.download_cancel.lock() {
+                *cancel_slot = Some(cancel_flag.clone());
+            }
+            let engine = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(err) = engine
+                    .run_curated_download(*spec, cancel_flag.clone(), tor_active)
+                    .await
+                {
+                    let cancelled = cancel_flag.load(Ordering::SeqCst);
+                    if let Ok(mut dl_slot) = engine.download.lock() {
+                        if cancelled {
+                            *dl_slot = None;
+                        } else if let Some(state) = dl_slot.as_mut() {
+                            state.state = "error";
+                            state.error = Some(err.to_string());
+                        }
+                    }
+                } else if let Ok(mut dl_slot) = engine.download.lock() {
+                    *dl_slot = None;
+                }
+                if let Ok(mut cancel_slot) = engine.download_cancel.lock() {
+                    if cancel_slot
+                        .as_ref()
+                        .is_some_and(|f| Arc::ptr_eq(f, &cancel_flag))
                     {
-                        return Ok(self.status_with(&config));
+                        *cancel_slot = None;
                     }
                 }
-            }
-            let (stage, path, sha256) =
-                crate::runtime_manager::stage_managed_sd_cli(&self.state, tor_active)
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("Managed image runtime installation or verification failed")
-                    })?;
-            config.runtime = Some(PinnedFile {
-                path: path.clone(),
-                sha256,
             });
-            config.managed_runtime = true;
-            // Publish the new private config pointer only after full verification.
-            // Keep the previous distribution intact; no active job is replaced.
-            if save_config(&self.state, &config).is_err() {
-                // The atomic writer may report a directory sync error after rename.
-                // Never delete a runtime already referenced by durable configuration.
-                if read_config(&self.state).is_ok_and(|c| c.runtime.is_some_and(|p| p.path == path))
-                {
-                    let _ = stage.keep();
-                }
-                bail!("Managed image runtime configuration could not be activated");
-            }
-            // The pointer writer syncs its own parent after rename. Keep
-            // the published generation even if the final directory sync fails.
-            let committed_stage = stage.keep();
-            crate::runtime_manager::sync_managed_sd_cli_directories(&committed_stage).map_err(
-                |_| anyhow::anyhow!("Managed image runtime publication could not be synchronized"),
-            )?;
+            return self.status();
+        }
+        let _guard = self.config_lock.lock().await;
+        if matches!(update, ConfigUpdate::InstallManagedRuntime { .. }) {
+            let config = self.ensure_managed_runtime_locked(tor_active).await?;
             return Ok(self.status_with(&config));
         }
         let state = self.state.clone();
@@ -663,7 +988,9 @@ impl ImageEngine {
             match update {
                 ConfigUpdate::Runtime { .. }
                 | ConfigUpdate::Helper { .. }
-                | ConfigUpdate::InstallManagedRuntime { .. } => {
+                | ConfigUpdate::InstallManagedRuntime { .. }
+                | ConfigUpdate::DownloadCurated { .. }
+                | ConfigUpdate::CancelDownload => {
                     bail!(RUNTIME_PROVISIONING_ERROR)
                 }
                 ConfigUpdate::Budget { max_vram_gib } => {
@@ -680,7 +1007,16 @@ impl ImageEngine {
                     );
                     config.share_images = enabled;
                 }
-                ConfigUpdate::Remove { alias } => config.models.retain(|m| m.alias != alias),
+                ConfigUpdate::Remove { alias } => {
+                    let removed: Vec<Model> = config
+                        .models
+                        .iter()
+                        .filter(|m| m.alias == alias)
+                        .cloned()
+                        .collect();
+                    config.models.retain(|m| m.alias != alias);
+                    cleanup_unreferenced_managed_files(&state, &removed, &config.models);
+                }
                 ConfigUpdate::Import { selection_id } => {
                     let ModelSelection {
                         alias,
@@ -727,6 +1063,315 @@ impl ImageEngine {
         })
         .await??;
         Ok(self.status_with(&config))
+    }
+
+    async fn ensure_managed_runtime_locked(&self, tor_active: bool) -> Result<Config> {
+        crate::runtime_manager::managed_sd_cli_available()?;
+        let _permit = self
+            .queue
+            .try_acquire_exclusive(QueueCaller::Local)
+            .context("GPU is busy with another workload")?;
+        let mut config = read_config(&self.state)?;
+        if config.managed_runtime {
+            if let Some(pin) = &config.runtime {
+                let state = self.state.clone();
+                let pin = pin.clone();
+                if tokio::task::spawn_blocking(move || {
+                    crate::runtime_manager::verify_managed_sd_cli(&state, &pin.path, &pin.sha256)
+                })
+                .await?
+                .is_ok()
+                {
+                    return Ok(config);
+                }
+            }
+        }
+        let (stage, path, sha256) =
+            crate::runtime_manager::stage_managed_sd_cli(&self.state, tor_active)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Managed image runtime installation or verification failed")
+                })?;
+        config.runtime = Some(PinnedFile {
+            path: path.clone(),
+            sha256,
+        });
+        config.managed_runtime = true;
+        // Publish the new private config pointer only after full verification.
+        // Keep the previous distribution intact; no active job is replaced.
+        if save_config(&self.state, &config).is_err() {
+            // The atomic writer may report a directory sync error after rename.
+            // Never delete a runtime already referenced by durable configuration.
+            if read_config(&self.state).is_ok_and(|c| c.runtime.is_some_and(|p| p.path == path)) {
+                let _ = stage.keep();
+            }
+            bail!("Managed image runtime configuration could not be activated");
+        }
+        // The pointer writer syncs its own parent after rename. Keep
+        // the published generation even if the final directory sync fails.
+        let committed_stage = stage.keep();
+        crate::runtime_manager::sync_managed_sd_cli_directories(&committed_stage).map_err(
+            |_| anyhow::anyhow!("Managed image runtime publication could not be synchronized"),
+        )?;
+        Ok(config)
+    }
+
+    async fn run_curated_download(
+        &self,
+        spec: CuratedModelSpec,
+        cancel: Arc<AtomicBool>,
+        tor_active: bool,
+    ) -> Result<()> {
+        ensure!(!tor_active, "Image downloads are disabled in Tor mode");
+        // Ensure managed image runtime is ready first if none is configured.
+        {
+            let _guard = self.config_lock.lock().await;
+            let config = read_config(&self.state)?;
+            if config.runtime.is_none()
+                && crate::runtime_manager::managed_sd_cli_available().is_ok()
+            {
+                if let Ok(mut dl_slot) = self.download.lock() {
+                    if let Some(st) = dl_slot.as_mut() {
+                        st.phase = "runtime";
+                    }
+                }
+                self.ensure_managed_runtime_locked(tor_active).await?;
+            }
+        }
+        ensure!(!cancel.load(Ordering::SeqCst), "Download cancelled");
+
+        let models_root = self.state.join("lumen-models");
+        ensure_private_dir(&self.state)?;
+        ensure_private_dir(&models_root)?;
+        let model_dir = models_root.join(spec.id);
+        ensure_private_dir(&model_dir)?;
+
+        let mut files: Vec<CuratedFileSpec> = vec![spec.weights];
+        if let Some(te) = spec.text_encoder {
+            files.push(te);
+        }
+        if let Some(vae) = spec.vae {
+            files.push(vae);
+        }
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("Too many redirects while downloading image model")
+                } else if hf_model_download_origin(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("Unexpected redirect host while downloading image model")
+                }
+            }))
+            .build()
+            .context("Failed to create image model HTTP client")?;
+
+        let mut completed_bytes: u64 = 0;
+        let mut pinned_files: Vec<PinnedFile> = Vec::with_capacity(files.len());
+        let file_count = files.len();
+
+        for (idx, file_spec) in files.iter().enumerate() {
+            ensure!(!cancel.load(Ordering::SeqCst), "Download cancelled");
+            if let Ok(mut dl_slot) = self.download.lock() {
+                if let Some(st) = dl_slot.as_mut() {
+                    st.phase = "weights";
+                    st.file_index = idx + 1;
+                    st.file_count = file_count;
+                    st.current_file = file_spec.filename.to_string();
+                    st.downloaded_bytes = completed_bytes;
+                }
+            }
+            let pinned = self
+                .download_curated_file(&client, &model_dir, *file_spec, completed_bytes, &cancel)
+                .await?;
+            completed_bytes = completed_bytes.saturating_add(file_spec.size_bytes);
+            if let Ok(mut dl_slot) = self.download.lock() {
+                if let Some(st) = dl_slot.as_mut() {
+                    st.downloaded_bytes = completed_bytes;
+                }
+            }
+            pinned_files.push(pinned);
+        }
+
+        ensure!(!cancel.load(Ordering::SeqCst), "Download cancelled");
+        let mut iter = pinned_files.into_iter();
+        let weights = iter.next().context("Missing downloaded weights")?;
+        let text_encoder = if spec.text_encoder.is_some() {
+            iter.next()
+        } else {
+            None
+        };
+        let vae = if spec.vae.is_some() {
+            iter.next()
+        } else {
+            None
+        };
+
+        let _guard = self.config_lock.lock().await;
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut config = read_config(&state)?;
+            let model = Model {
+                alias: spec.id.to_string(),
+                profile: spec.profile,
+                weights,
+                text_encoder,
+                vae,
+            };
+            config.models.retain(|m| m.alias != model.alias);
+            config.models.push(model);
+            config.models.sort_by(|a, b| a.alias.cmp(&b.alias));
+            ensure_private_dir(&state)?;
+            save_config(&state, &config)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn download_curated_file(
+        &self,
+        client: &reqwest::Client,
+        model_dir: &Path,
+        file_spec: CuratedFileSpec,
+        prior_bytes: u64,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<PinnedFile> {
+        let final_path = model_dir.join(file_spec.filename);
+        // Reuse already-verified file on disk (supports resuming multi-file downloads).
+        if fs::symlink_metadata(&final_path)
+            .is_ok_and(|m| m.is_file() && m.len() == file_spec.size_bytes)
+        {
+            if let Ok(mut dl_slot) = self.download.lock() {
+                if let Some(st) = dl_slot.as_mut() {
+                    st.phase = "verifying";
+                }
+            }
+            let check_path = final_path.clone();
+            let expected_sha = file_spec.sha256;
+            if let Ok(Ok(pinned)) = tokio::task::spawn_blocking(move || {
+                let pinned = PinnedFile::import_model(check_path)?;
+                ensure!(pinned.sha256 == expected_sha, "Cached file digest mismatch");
+                Ok::<_, anyhow::Error>(pinned)
+            })
+            .await
+            {
+                return Ok(pinned);
+            }
+        }
+
+        let url = reqwest::Url::parse(file_spec.url).context("Invalid curated model URL")?;
+        ensure!(
+            hf_model_download_origin(&url),
+            "Curated model URL is not on an allowed HuggingFace origin"
+        );
+        let resp =
+            client.get(url).send().await.with_context(|| {
+                format!("Failed to reach HuggingFace for {}", file_spec.filename)
+            })?;
+        ensure!(
+            resp.status().is_success(),
+            "HuggingFace returned HTTP {} for {}",
+            resp.status(),
+            file_spec.filename
+        );
+
+        let tmp_path = model_dir.join(format!(
+            "{}.{}.tmp",
+            file_spec.filename,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut tmp_guard = DownloadTempGuard::new(tmp_path.clone());
+        let mut file = {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp_path)
+                .context("Failed to create temporary model download file")?
+        };
+
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut written: u64 = 0;
+        let mut last_reported: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            ensure!(!cancel.load(Ordering::SeqCst), "Download cancelled");
+            let chunk = chunk
+                .with_context(|| format!("Download interrupted for {}", file_spec.filename))?;
+            written = written
+                .checked_add(chunk.len() as u64)
+                .context("Downloaded file size overflow")?;
+            ensure!(
+                written <= file_spec.size_bytes,
+                "Downloaded file {} exceeded expected size",
+                file_spec.filename
+            );
+            file.write_all(&chunk)
+                .with_context(|| format!("Disk write failed for {}", file_spec.filename))?;
+            hasher.update(&chunk);
+            if written.saturating_sub(last_reported) >= 512 * 1024 {
+                last_reported = written;
+                if let Ok(mut dl_slot) = self.download.lock() {
+                    if let Some(st) = dl_slot.as_mut() {
+                        st.downloaded_bytes = prior_bytes.saturating_add(written);
+                    }
+                }
+            }
+        }
+        ensure!(!cancel.load(Ordering::SeqCst), "Download cancelled");
+        ensure!(
+            written == file_spec.size_bytes,
+            "Incomplete download for {} ({written} / {} bytes)",
+            file_spec.filename,
+            file_spec.size_bytes
+        );
+
+        if let Ok(mut dl_slot) = self.download.lock() {
+            if let Some(st) = dl_slot.as_mut() {
+                st.phase = "verifying";
+                st.downloaded_bytes = prior_bytes.saturating_add(written);
+            }
+        }
+        let actual_sha = hex::encode(hasher.finish().as_ref());
+        ensure!(
+            actual_sha == file_spec.sha256,
+            "SHA-256 verification failed for {}",
+            file_spec.filename
+        );
+        file.sync_all()
+            .context("Failed to flush downloaded model")?;
+        drop(file);
+
+        // Validate container header before publishing the file into place.
+        let header_check_path = tmp_path.clone();
+        let filename = file_spec.filename;
+        tokio::task::spawn_blocking(move || {
+            let mut f = fs::File::open(&header_check_path)?;
+            let len = f.metadata()?.len();
+            if filename.ends_with(".safetensors") {
+                validate_model_header(&mut f, len)?;
+            } else if filename.ends_with(".gguf") {
+                validate_gguf_header(&mut f, len)?;
+            } else {
+                bail!("Unsupported curated model file extension");
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        fs::rename(&tmp_path, &final_path).context("Failed to commit downloaded image model")?;
+        tmp_guard.persist();
+        Ok(PinnedFile {
+            path: final_path.canonicalize()?,
+            sha256: actual_sha,
+        })
     }
 
     /// Acquire shared GPU exclusivity before starting a background worker.
@@ -1354,5 +1999,85 @@ mod tests {
             "A".repeat(MAX_IMAGE.div_ceil(3) * 4 + 1)
         );
         assert!(reference_payload(&oversized).is_err());
+    }
+
+    #[test]
+    fn curated_image_catalog_pins_are_well_formed_and_origin_gated() {
+        let mut seen = std::collections::HashSet::new();
+        for spec in CURATED_IMAGE_MODELS {
+            assert!(valid_alias(spec.id), "invalid id {}", spec.id);
+            assert!(seen.insert(spec.id), "duplicate id {}", spec.id);
+            let mut files = vec![spec.weights];
+            if spec.profile == Profile::Sd15 {
+                assert!(spec.text_encoder.is_none() && spec.vae.is_none());
+            } else {
+                files.push(spec.text_encoder.expect("text encoder required"));
+                files.push(spec.vae.expect("vae required"));
+            }
+            for f in files {
+                assert!(f.size_bytes > 0);
+                assert_eq!(f.sha256.len(), 64);
+                assert!(f
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                let url = reqwest::Url::parse(f.url).expect("valid url");
+                assert!(hf_model_download_origin(&url), "disallowed url {}", f.url);
+                assert!(
+                    f.filename.ends_with(".safetensors") || f.filename.ends_with(".gguf"),
+                    "bad ext {}",
+                    f.filename
+                );
+            }
+        }
+        assert!(hf_model_download_origin(
+            &reqwest::Url::parse("https://us.aws.cdn.hf.co/xet-bridge-us/blob").unwrap()
+        ));
+        assert!(!hf_model_download_origin(
+            &reqwest::Url::parse("http://huggingface.co/file").unwrap()
+        ));
+        assert!(!hf_model_download_origin(
+            &reqwest::Url::parse("https://huggingface.co.evil.com/file").unwrap()
+        ));
+        assert!(!hf_model_download_origin(
+            &reqwest::Url::parse("https://evilhf.co/file").unwrap()
+        ));
+    }
+
+    #[test]
+    fn gguf_header_validation_accepts_v2_v3_and_rejects_malformed() {
+        let mut valid = Vec::new();
+        valid.extend_from_slice(b"GGUF");
+        valid.extend_from_slice(&3u32.to_le_bytes());
+        valid.extend_from_slice(&42u64.to_le_bytes());
+        valid.extend_from_slice(&12u64.to_le_bytes());
+        assert!(validate_gguf_header(&mut &valid[..], valid.len() as u64).is_ok());
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert!(validate_gguf_header(&mut &bad_magic[..], bad_magic.len() as u64).is_err());
+
+        let mut bad_ver = valid.clone();
+        bad_ver[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(validate_gguf_header(&mut &bad_ver[..], bad_ver.len() as u64).is_err());
+
+        let mut zero_tensors = valid.clone();
+        zero_tensors[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert!(validate_gguf_header(&mut &zero_tensors[..], zero_tensors.len() as u64).is_err());
+    }
+
+    #[test]
+    fn download_curated_update_requires_explicit_permission() {
+        let unconfirmed: ConfigUpdate =
+            serde_json::from_value(json!({"action":"download_curated","id":"sd15"})).unwrap();
+        assert!(unconfirmed.check_provisioning().is_err());
+        let confirmed: ConfigUpdate = serde_json::from_value(
+            json!({"action":"download_curated","id":"sd15","confirm_permission":true}),
+        )
+        .unwrap();
+        assert!(confirmed.check_provisioning().is_ok());
+        let cancel: ConfigUpdate =
+            serde_json::from_value(json!({"action":"cancel_download"})).unwrap();
+        assert!(cancel.check_provisioning().is_ok());
     }
 }

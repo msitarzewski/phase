@@ -199,15 +199,14 @@ fn select_model(app: &AppHandle, intent: ModelImportIntent) -> Result<serde_json
             .dialog()
             .file()
             .set_title(title)
-            .add_filter("SafeTensors model", &["safetensors"])
+            .add_filter("Image model", &["safetensors", "gguf"])
             .blocking_pick_file()
             .context("Model selection cancelled")?
             .into_path()?;
-        if !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
-        {
-            bail!("Choose a SafeTensors model file");
+        if !path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("gguf")
+        }) {
+            bail!("Choose a SafeTensors or GGUF model file");
         }
         ensure_regular(&path)?;
         Ok(path)
@@ -282,6 +281,40 @@ pub(crate) async fn lumen_remove_model(
         &app,
         &ctrl,
         serde_json::json!({"action":"remove","alias":alias}),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn lumen_download_model(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    if !matches!(id.as_str(), "sd15" | "flux3-klein" | "qwen-image-2.1-turbo") {
+        return Err("Unknown curated image model".into());
+    }
+    update(
+        &window,
+        &app,
+        &ctrl,
+        serde_json::json!({"action":"download_curated","id":id,"confirm_permission":true}),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn lumen_cancel_download(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    update(
+        &window,
+        &app,
+        &ctrl,
+        serde_json::json!({"action":"cancel_download"}),
     )
     .await
 }

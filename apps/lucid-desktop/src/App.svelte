@@ -27,7 +27,7 @@
   } from "./lib/format";
   import ChatPanel from "./lib/ChatPanel.svelte";
   import LumenControls from "./lib/LumenControls.svelte";
-  import { lumenApi, type LumenStatus } from "./lib/lumenClient";
+  import { lumenApi, type LumenProfile, type LumenStatus } from "./lib/lumenClient";
   import { chatHistoryApi, type ChatHistoryConfig } from "./lib/chatClient";
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
@@ -265,6 +265,11 @@
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
   let showModelsModal = $state(false);
+  let modelsTab = $state<"text" | "images">("text");
+  let lumenModalBusy = $state<string | null>(null);
+  let lumenModalError = $state("");
+  let showLocalImageImport = $state(false);
+  let localImportProfile = $state<LumenProfile>("flux3-klein");
   let reloadingModels = $state(false);
   let showTourModal = $state(false);
   let tourStep = $state(0);
@@ -1312,7 +1317,179 @@
   function handleLumenStatusUpdate(next: LumenStatus) {
     lumenStatus = next;
     lumenError = null;
+    lumenModalError = "";
     lumenRefreshKey += 1;
+  }
+
+  let lastTrackedImageDownload: { id: string; name: string } | null = null;
+
+  $effect(() => {
+    const dl = lumenStatus.download;
+    if (dl && dl.state === "downloading") {
+      lastTrackedImageDownload = { id: dl.id, name: dl.name };
+      const timer = setInterval(() => {
+        if (overview?.status.tor_socks5_active) return;
+        void lumenApi
+          .status()
+          .then((next) => {
+            const wasDownloading = lastTrackedImageDownload;
+            handleLumenStatusUpdate(next);
+            if (
+              wasDownloading &&
+              (!next.download || next.download.state !== "downloading")
+            ) {
+              lastTrackedImageDownload = null;
+              if (next.models.some((m) => m.alias === wasDownloading.id)) {
+                showToast(`${wasDownloading.name} downloaded and ready`);
+              }
+            }
+          })
+          .catch(() => {});
+      }, 750);
+      return () => clearInterval(timer);
+    }
+    if (dl && dl.state === "error" && dl.error) {
+      lastTrackedImageDownload = null;
+    }
+  });
+
+  const IMAGE_MODEL_CATALOG: Array<{
+    id: string;
+    profile: LumenProfile;
+    name: string;
+    description: string;
+    total_bytes: number;
+    recommended_vram_gib: number;
+    filesHint: string;
+  }> = [
+    {
+      id: "flux3-klein",
+      profile: "flux3-klein",
+      name: "FLUX.3 Klein",
+      description: "Fast 5.6B photorealistic generation & editing model (UD-Q4_K_XL).",
+      total_bytes: 6_812_500_724,
+      recommended_vram_gib: 12,
+      filesHint: "Select GGUF/SafeTensors denoiser, text encoder, and VAE files.",
+    },
+    {
+      id: "qwen-image-2.1-turbo",
+      profile: "qwen-image-2.1-turbo",
+      name: "Qwen Image 2.1 Turbo",
+      description: "Sharp 8-step distilled model with strong text rendering (Q4_K_M).",
+      total_bytes: 10_023_774_296,
+      recommended_vram_gib: 16,
+      filesHint: "Select GGUF/SafeTensors denoiser, text encoder, and VAE files.",
+    },
+    {
+      id: "sd15",
+      profile: "sd15",
+      name: "Stable Diffusion 1.5",
+      description: "Lightweight single-file classic checkpoint for low-memory devices.",
+      total_bytes: 4_265_146_304,
+      recommended_vram_gib: 8,
+      filesHint: "Select one SafeTensors or GGUF checkpoint file.",
+    },
+  ];
+
+  let curatedImageCatalog = $derived.by(() => {
+    if (lumenStatus.catalog && lumenStatus.catalog.length > 0) {
+      return lumenStatus.catalog;
+    }
+    return IMAGE_MODEL_CATALOG.map((item) => ({
+      id: item.id,
+      name: item.name,
+      description: item.description,
+      profile: item.profile,
+      total_bytes: item.total_bytes,
+      file_count: item.profile === "sd15" ? 1 : 3,
+      recommended_vram_gib: item.recommended_vram_gib,
+      installed: lumenStatus.models.some((m) => m.alias === item.id),
+    }));
+  });
+
+  let customInstalledImageModels = $derived.by(() => {
+    const catalogIds = new Set(curatedImageCatalog.map((c) => c.id));
+    return lumenStatus.models.filter((m) => !catalogIds.has(m.alias));
+  });
+
+  function formatImageProfileLabel(profile: LumenProfile): string {
+    return IMAGE_MODEL_CATALOG.find((item) => item.profile === profile)?.name ?? profile;
+  }
+
+  function handleOpenModels(tab: "text" | "images" = "text") {
+    modelsTab = overview?.status.tor_socks5_active ? "text" : tab;
+    lumenModalError = "";
+    showModelsModal = true;
+    void handleReloadModels(true);
+    if (!overview?.status.tor_socks5_active) {
+      void refreshLumenStatus();
+    }
+  }
+
+  async function handleInstallImageRuntime() {
+    lumenModalBusy = "runtime";
+    lumenModalError = "";
+    try {
+      handleLumenStatusUpdate(await lumenApi.installRuntime());
+      showToast("Image runtime verified and ready");
+    } catch (err) {
+      lumenModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      lumenModalBusy = null;
+    }
+  }
+
+  async function handleDownloadImageModel(id: string) {
+    lumenModalBusy = `download:${id}`;
+    lumenModalError = "";
+    try {
+      handleLumenStatusUpdate(await lumenApi.downloadModel(id));
+    } catch (err) {
+      lumenModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      lumenModalBusy = null;
+    }
+  }
+
+  async function handleCancelImageDownload() {
+    lumenModalBusy = "cancel-download";
+    lumenModalError = "";
+    try {
+      handleLumenStatusUpdate(await lumenApi.cancelDownload());
+      showToast("Image model download cancelled");
+    } catch (err) {
+      lumenModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      lumenModalBusy = null;
+    }
+  }
+
+  async function handleImportImageModel(profile: LumenProfile) {
+    lumenModalBusy = `import:${profile}`;
+    lumenModalError = "";
+    try {
+      const next = await lumenApi.importModel({ profile });
+      handleLumenStatusUpdate(next);
+      showLocalImageImport = false;
+      showToast(`Imported ${formatImageProfileLabel(profile)} model`);
+    } catch (err) {
+      lumenModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      lumenModalBusy = null;
+    }
+  }
+
+  async function handleRemoveImageModel(alias: string) {
+    lumenModalBusy = `remove:${alias}`;
+    lumenModalError = "";
+    try {
+      handleLumenStatusUpdate(await lumenApi.removeModel(alias));
+      showToast(`Removed ${alias}`);
+    } catch (err) {
+      lumenModalError = err instanceof Error ? err.message : String(err);
+    } finally {
+      lumenModalBusy = null;
+    }
   }
 
   async function handleSaveDeviceName() {
@@ -1893,8 +2070,7 @@
             disabled={!overview}
             onclick={() => {
               showAppMenu = false;
-              showModelsModal = true;
-              void handleReloadModels(true);
+              handleOpenModels("text");
             }}
           >
             <span>Models</span>
@@ -2191,7 +2367,7 @@
                 <button
                   type="button"
                   class="primary"
-                  onclick={() => (showModelsModal = true)}
+                  onclick={() => handleOpenModels("text")}
                   disabled={!overview}
                 >
                   Browse Models
@@ -2311,24 +2487,62 @@
   <div class="backdrop">
     <div class="modal models-modal" role="dialog" aria-modal="true" aria-labelledby="models-modal-title">
       <div class="modal-head models-modal-head">
-        <div>
+        <div class="models-modal-head-left">
           <h2 id="models-modal-title">Models</h2>
-          <p class="models-modal-sub">
-            Enable local models, manage folders, or download verified models from your Trusted Circle.
-          </p>
+          {#if !overview?.status.tor_socks5_active}
+            <div class="models-mode-tabs" role="tablist" aria-label="Model categories">
+              <button
+                type="button"
+                role="tab"
+                class="models-mode-tab"
+                class:active={modelsTab === "text"}
+                aria-selected={modelsTab === "text"}
+                onclick={() => (modelsTab = "text")}
+              >
+                <span>Text</span>
+                {#if overview && overview.models.length > 0}
+                  <span class="models-mode-count">{overview.models.length}</span>
+                {/if}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="models-mode-tab"
+                class:active={modelsTab === "images"}
+                aria-selected={modelsTab === "images"}
+                onclick={() => {
+                  modelsTab = "images";
+                  void refreshLumenStatus();
+                }}
+              >
+                <span>Images</span>
+                {#if lumenStatus.models.length > 0}
+                  <span class="models-mode-count">{lumenStatus.models.length}</span>
+                {/if}
+              </button>
+            </div>
+          {/if}
         </div>
         <div class="models-modal-head-actions">
           <button
             type="button"
             class="ghost small models-reload-btn"
-            onclick={() => void handleReloadModels(false)}
-            disabled={reloadingModels || busy}
-            title="Rescan local model folders, Ollama, LM Studio, and network catalog"
+            onclick={() => {
+              if (modelsTab === "images") {
+                void refreshLumenStatus();
+              } else {
+                void handleReloadModels(false);
+              }
+            }}
+            disabled={(modelsTab === "images" ? lumenLoading : reloadingModels) || busy}
+            title={modelsTab === "images"
+              ? "Refresh local image runtime and installed image models"
+              : "Rescan local model folders, Ollama, LM Studio, and network catalog"}
             aria-label="Reload models"
           >
             <svg
               class="reload-ico"
-              class:spinning={reloadingModels}
+              class:spinning={modelsTab === "images" ? lumenLoading : reloadingModels}
               viewBox="0 0 20 20"
               fill="none"
               stroke="currentColor"
@@ -2340,12 +2554,229 @@
               <path d="M16.5 10a6.5 6.5 0 1 1-1.7-4.4" />
               <path d="M16.5 3.8v3.6h-3.6" />
             </svg>
-            <span>{reloadingModels ? "Reloading…" : "Reload"}</span>
+            <span>{(modelsTab === "images" ? lumenLoading : reloadingModels) ? "Reloading…" : "Reload"}</span>
           </button>
           {@render modalCloseBtn(() => (showModelsModal = false))}
         </div>
       </div>
       <div class="models-modal-body">
+  {#if modelsTab === "images" && !overview?.status.tor_socks5_active}
+    {@const activeDownload = lumenStatus.download}
+    {@const isDownloadingAny = activeDownload?.state === "downloading"}
+    <div class="images-models-view">
+      {#if lumenModalError || lumenError || (activeDownload?.state === "error" && activeDownload.error)}
+        <div class="modal-error" role="alert">
+          {lumenModalError || lumenError || activeDownload?.error}
+        </div>
+      {/if}
+
+      {#if !lumenStatus.configured && !isDownloadingAny}
+        <div class="card compact images-runtime-banner">
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Local Image Runtime</div>
+              <div class="row-help">
+                {#if lumenStatus.managed_runtime_available}
+                  Downloading any model below will automatically install and verify the <span class="mono">stable-diffusion.cpp</span> runtime.
+                {:else}
+                  {lumenStatus.managed_runtime_unavailable_reason ??
+                    "No pinned managed runtime is available for this platform."}
+                {/if}
+              </div>
+            </div>
+            <div class="actions">
+              {#if lumenStatus.managed_runtime_available}
+                <button
+                  type="button"
+                  class="ghost"
+                  disabled={lumenModalBusy !== null || lumenLoading}
+                  onclick={() => void handleInstallImageRuntime()}
+                >
+                  {lumenModalBusy === "runtime" ? "Installing…" : "Install Runtime Only"}
+                </button>
+              {/if}
+            </div>
+          </div>
+        </div>
+      {/if}
+
+      <section class="images-section" aria-labelledby="curated-image-models-heading">
+        <div class="images-section-head">
+          <h3 id="curated-image-models-heading">Image Models</h3>
+          <span class="badge" class:on={lumenStatus.models.length > 0}>
+            {lumenStatus.models.length === 0
+              ? "None installed"
+              : `${lumenStatus.models.length} installed`}
+          </span>
+        </div>
+
+        <div class="card compact images-list-card">
+          {#each curatedImageCatalog as item, idx (item.id)}
+            {@const isThisDownloading = isDownloadingAny && activeDownload?.id === item.id}
+            {@const dlPct =
+              isThisDownloading && activeDownload && activeDownload.total_bytes > 0
+                ? Math.min(
+                    100,
+                    Math.round((activeDownload.downloaded_bytes / activeDownload.total_bytes) * 100)
+                  )
+                : 0}
+            {#if idx > 0}
+              <div class="divider compact"></div>
+            {/if}
+            <div class="image-catalog-row">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">{item.name}</div>
+                  <div class="row-help">
+                    {item.description} · {formatBytes(item.total_bytes)} · {item.recommended_vram_gib} GiB VRAM · SHA-256 verified
+                  </div>
+                </div>
+                <div class="actions">
+                  {#if item.installed}
+                    <span class="badge on">Installed</span>
+                    <button
+                      type="button"
+                      class="ghost danger-link"
+                      disabled={lumenModalBusy !== null || lumenLoading || isDownloadingAny}
+                      onclick={() => void handleRemoveImageModel(item.id)}
+                    >
+                      {lumenModalBusy === `remove:${item.id}` ? "Removing…" : "Remove"}
+                    </button>
+                  {:else if isThisDownloading}
+                    <button
+                      type="button"
+                      class="ghost"
+                      disabled={lumenModalBusy === "cancel-download"}
+                      onclick={() => void handleCancelImageDownload()}
+                    >
+                      Cancel
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class:primary={lumenStatus.models.length === 0 && idx === 0}
+                      disabled={lumenModalBusy !== null || lumenLoading || isDownloadingAny}
+                      onclick={() => void handleDownloadImageModel(item.id)}
+                    >
+                      {lumenModalBusy === `download:${item.id}` ? "Starting…" : "Download"}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if isThisDownloading && activeDownload}
+                <div class="image-dl-progress">
+                  <div class="image-dl-track" role="progressbar" aria-valuenow={dlPct} aria-valuemin={0} aria-valuemax={100}>
+                    <div class="image-dl-fill" style={`width: ${dlPct}%`}></div>
+                  </div>
+                  <div class="image-dl-meta">
+                    <span>
+                      {#if activeDownload.phase === "runtime"}
+                        Installing &amp; verifying image runtime…
+                      {:else if activeDownload.phase === "verifying"}
+                        Verifying SHA-256 ({activeDownload.file_index}/{activeDownload.file_count})…
+                      {:else}
+                        Downloading file {activeDownload.file_index}/{activeDownload.file_count} ({activeDownload.current_file})
+                      {/if}
+                    </span>
+                    <span class="mono">
+                      {dlPct}% · {formatBytes(activeDownload.downloaded_bytes)} / {formatBytes(activeDownload.total_bytes)}
+                    </span>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </section>
+
+      {#if customInstalledImageModels.length > 0}
+        <section class="images-section" aria-labelledby="custom-image-models-heading">
+          <div class="images-section-head">
+            <h3 id="custom-image-models-heading">Custom Local Models</h3>
+            <span class="badge on">{customInstalledImageModels.length} imported</span>
+          </div>
+          <div class="card compact images-list-card">
+            {#each customInstalledImageModels as model, idx (model.alias)}
+              {#if idx > 0}
+                <div class="divider compact"></div>
+              {/if}
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">{model.alias}</div>
+                  <div class="row-help">{formatImageProfileLabel(model.profile)}</div>
+                </div>
+                <div class="actions">
+                  <span class="badge on">Installed</span>
+                  <button
+                    type="button"
+                    class="ghost danger-link"
+                    disabled={lumenModalBusy !== null || lumenLoading || isDownloadingAny}
+                    onclick={() => void handleRemoveImageModel(model.alias)}
+                  >
+                    {lumenModalBusy === `remove:${model.alias}` ? "Removing…" : "Remove"}
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      <div class="images-footer">
+        <button
+          type="button"
+          class="ghost"
+          onclick={() => (showLocalImageImport = !showLocalImageImport)}
+        >
+          {showLocalImageImport ? "Hide local file import" : "Import local files…"}
+        </button>
+        <button
+          type="button"
+          class="ghost"
+          onclick={() => {
+            showModelsModal = false;
+            handleOpenSettings("images");
+          }}
+        >
+          Image Engine Settings…
+        </button>
+      </div>
+
+      {#if showLocalImageImport}
+        <div class="card compact images-local-import">
+          <div class="toggle-row">
+            <div>
+              <div class="row-label">Import Existing Local Weights</div>
+              <div class="row-help">
+                {IMAGE_MODEL_CATALOG.find((c) => c.profile === localImportProfile)?.filesHint ??
+                  "Select local SafeTensors or GGUF files."}
+              </div>
+            </div>
+            <div class="actions">
+              <select
+                class="local-import-select"
+                aria-label="Local model architecture"
+                bind:value={localImportProfile}
+                disabled={lumenModalBusy !== null || lumenLoading || isDownloadingAny}
+              >
+                <option value="flux3-klein">FLUX.3 Klein</option>
+                <option value="qwen-image-2.1-turbo">Qwen Image 2.1 Turbo</option>
+                <option value="sd15">Stable Diffusion 1.5</option>
+              </select>
+              <button
+                type="button"
+                disabled={lumenModalBusy !== null || lumenLoading || isDownloadingAny}
+                onclick={() => void handleImportImageModel(localImportProfile)}
+              >
+                {lumenModalBusy === `import:${localImportProfile}` ? "Importing…" : "Choose Files…"}
+              </button>
+            </div>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {:else}
   {#if gpuPool || trustedCircleDevices.length > 0}
     {@const poolSegs = gpuPool ? buildPoolSegments(gpuPool) : []}
     {@const pathInfo = gpuPool
@@ -2427,7 +2858,10 @@
             {#if !clientOnlyMode}
               <button
                 class="pool-action-btn"
-                onclick={() => (showAdjustOnboarding = true)}
+                onclick={() => {
+                  showModelsModal = false;
+                  handleOpenSettings("resources");
+                }}
                 disabled={!overview}
                 title="Adjust memory and disk allocation for this device"
               >
@@ -2804,6 +3238,7 @@
       {/if}
     </main>
   </div>
+  {/if}
       </div>
     </div>
   </div>
@@ -4111,6 +4546,10 @@
                 disabled={lumenLoading}
                 chatImageToolEnabled={lumenToolsEnabled}
                 onToggleChatImageTool={(enabled) => (lumenToolsEnabled = enabled)}
+                onManageModels={() => {
+                  showSettingsModal = false;
+                  handleOpenModels("images");
+                }}
               />
             {/if}
           {:else}
@@ -4649,21 +5088,71 @@
 
   .modal-head.models-modal-head {
     margin: 0;
-    padding: 20px 20px 16px 24px;
-    align-items: flex-start;
+    padding: 13px 16px 13px 20px;
+    align-items: center;
+    gap: 16px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
 
-  .modal-head.models-modal-head h2 {
-    margin: 0;
+  .models-modal-head-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
   }
 
-  .models-modal-sub {
-    margin: 4px 0 0;
-    font-size: 12.5px;
-    line-height: 1.45;
+  .modal-head.models-modal-head h2 {
+    margin: 0;
+    font-size: 16px;
+    line-height: 1.2;
+  }
+
+  .models-mode-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+  }
+
+  .models-mode-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
     color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+  .models-mode-tab:hover {
+    color: var(--text);
+    background: var(--bg-hover);
+  }
+
+  .models-mode-tab.active {
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  }
+
+  .models-mode-count {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
   }
 
   .models-modal-head-actions {
@@ -4678,11 +5167,127 @@
     align-items: center;
     gap: 6px;
     height: 30px;
-    margin-top: -3px;
     padding: 0 11px;
     border-radius: 8px;
     font-size: 12.5px;
     font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .images-models-view {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 20px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    max-width: 860px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .images-runtime-banner {
+    border-color: rgba(217, 119, 6, 0.35);
+    background: rgba(217, 119, 6, 0.08);
+  }
+
+  .images-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .images-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 2px;
+  }
+
+  .images-section-head h3 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+  }
+
+  .images-list-card {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .image-catalog-row {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .image-dl-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .image-dl-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    overflow: hidden;
+  }
+
+  .image-dl-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 180ms ease;
+  }
+
+  .image-dl-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    flex-wrap: wrap;
+  }
+
+  .images-local-import {
+    background: var(--bg-subtle);
+  }
+
+  .local-import-select {
+    flex-shrink: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .divider.compact {
+    margin: 10px 0;
+  }
+
+  .danger-link {
+    color: var(--red);
+  }
+
+  .images-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 4px;
+    flex-wrap: wrap;
   }
 
   .reload-ico {
@@ -5351,6 +5956,8 @@
     border-radius: 999px;
     background: var(--bg-subtle);
     color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .badge.on {
