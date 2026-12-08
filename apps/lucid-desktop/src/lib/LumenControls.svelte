@@ -18,7 +18,6 @@
     onToggleChatImageTool,
   }: Props = $props();
 
-  let alias = $state("");
   let profile = $state<LumenProfile>("flux3-klein");
   let busyAction = $state<"budget" | "runtime" | "import" | "remove" | "share" | null>(null);
   let error = $state("");
@@ -91,14 +90,12 @@
   }
 
   async function importModel() {
-    const trimmed = alias.trim();
-    if (!trimmed) return;
     busyAction = "import";
     error = "";
     try {
-      // The native command selects each file; the WebView never supplies paths.
-      onStatus(await invoke<LumenStatus>("lumen_import_model", { model: { alias: trimmed, profile } }));
-      alias = "";
+      // The native command selects each file and derives the model name from
+      // the chosen weights filename; the WebView never supplies paths.
+      onStatus(await invoke<LumenStatus>("lumen_import_model", { model: { profile } }));
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -248,50 +245,38 @@
       {/if}
 
       <div class="import-section">
-        <div class="hig-row-title">Import Model</div>
+        <div class="hig-row-title">Add Local Image Model</div>
         <div class="hig-row-desc">
-          Model components are selected via native macOS file dialogs and pinned before execution.
-        </div>
-
-        <div class="import-grid">
-          <div class="import-field">
-            <label for="lumen-model-alias">Model Name</label>
-            <input
-              id="lumen-model-alias"
-              type="text"
-              bind:value={alias}
-              placeholder="e.g. flux-klein"
-              maxlength="80"
-              disabled={isBusy}
-            />
-          </div>
-
-          <div class="import-field">
-            <label for="lumen-model-profile">Architecture</label>
-            <select id="lumen-model-profile" class="hig-select full" bind:value={profile} disabled={isBusy}>
-              <option value="flux3-klein">FLUX.3 Klein</option>
-              <option value="qwen-image-2.1-turbo">Qwen Image 2.1 Turbo</option>
-              <option value="sd15">Stable Diffusion 1.5</option>
-            </select>
-          </div>
+          Pick an architecture and select your SafeTensors file(s). The model name is taken automatically from the file.
         </div>
 
         <div class="import-footer">
-          <span class="hig-footnote">
-            {profile === "sd15"
-              ? "Select one SafeTensors checkpoint file."
-              : "Select SafeTensors denoiser, text encoder, and VAE files in sequence."}
-          </span>
+          <select
+            id="lumen-model-profile"
+            class="hig-select"
+            aria-label="Image model architecture"
+            bind:value={profile}
+            disabled={isBusy}
+          >
+            <option value="flux3-klein">FLUX.3 Klein</option>
+            <option value="qwen-image-2.1-turbo">Qwen Image 2.1 Turbo</option>
+            <option value="sd15">Stable Diffusion 1.5</option>
+          </select>
           <button
             type="button"
             class="hig-btn"
             class:primary={status.models.length === 0}
-            disabled={isBusy || !alias.trim()}
+            disabled={isBusy}
             onclick={importModel}
           >
             {busyAction === "import" ? "Importing…" : "Choose Files & Import…"}
           </button>
         </div>
+        <span class="hig-footnote">
+          {profile === "sd15"
+            ? "Select one SafeTensors checkpoint file."
+            : "Select SafeTensors denoiser, text encoder, and VAE files."}
+        </span>
       </div>
     </div>
 
@@ -483,11 +468,6 @@
     box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.18);
   }
 
-  .hig-select.full {
-    width: 100%;
-    padding: 8px 10px;
-  }
-
   .hig-switch {
     flex-shrink: 0;
     width: 40px;
@@ -536,36 +516,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-  }
-
-  .import-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 10px;
-  }
-
-  @media (max-width: 520px) {
-    .import-grid {
-      grid-template-columns: 1fr;
-    }
-  }
-
-  .import-field {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    min-width: 0;
-  }
-
-  .import-field label {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
-  }
-
-  .import-field input {
-    font-size: 12.5px;
-    padding: 7px 10px;
   }
 
   .import-footer {

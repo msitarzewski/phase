@@ -14,6 +14,10 @@
     storageBusy?: boolean;
     onChooseStorageDir?: () => Promise<void> | void;
     onResetStorageDir?: () => Promise<void> | void;
+    onAutoSave?: (args: {
+      memory_budget_bytes: number | null;
+      disk_budget_bytes: number;
+    }) => Promise<void> | void;
     onComplete: (args: {
       sharing_enabled: boolean;
       memory_budget_bytes: number | null;
@@ -40,6 +44,7 @@
     storageBusy = false,
     onChooseStorageDir,
     onResetStorageDir,
+    onAutoSave,
     onComplete,
     onCancel,
   }: Props = $props();
@@ -121,6 +126,30 @@
   let onboardingStep = $state<"limits" | "images">("limits");
   let initialized = $state(false);
   let lastStorageDir = $state<string | null>(null);
+  let autoSaveState = $state<"idle" | "saving" | "saved" | "error">("idle");
+  let autoSaveError = $state<string | null>(null);
+  let autoSaveSeq = 0;
+
+  async function commitEmbeddedBudgets() {
+    if (!embedded || !onAutoSave) return;
+    const seq = ++autoSaveSeq;
+    autoSaveState = "saving";
+    autoSaveError = null;
+    try {
+      await onAutoSave({
+        memory_budget_bytes: memoryGb > 0 ? memoryGb * GIB : null,
+        disk_budget_bytes: diskGb * GIB,
+      });
+      if (seq === autoSaveSeq) {
+        autoSaveState = "saved";
+      }
+    } catch (err) {
+      if (seq === autoSaveSeq) {
+        autoSaveState = "error";
+        autoSaveError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
 
   $effect(() => {
     if (!initialized) {
@@ -338,6 +367,7 @@
               max={totalPoolGb}
               step="1"
               bind:value={memoryGb}
+              onchange={() => void commitEmbeddedBudgets()}
               disabled={busy || storageBusy}
               style={sliderTrackStyle(memPercent, memRecMaxPct, isOverRecommendedMem)}
               aria-label="Memory budget in gigabytes"
@@ -401,6 +431,7 @@
               max={diskSliderMax}
               step={diskStep}
               bind:value={diskGb}
+              onchange={() => void commitEmbeddedBudgets()}
               disabled={busy || storageBusy || totalFreeDiskGb === 0}
               style={sliderTrackStyle(diskPercent, diskRecMaxPct, isOverRecommendedDisk)}
               aria-label="Disk budget in gigabytes"
@@ -477,18 +508,32 @@
       </section>
 
       <div class="sheet-footer" class:embedded-footer={embedded}>
-        {#if embedded}
-          <span class="embedded-hint">Changes apply immediately across your Trusted Circle.</span>
-        {:else if adjustMode && onCancel}
-          <button class="ghost-btn" onclick={onCancel} disabled={busy || storageBusy}>Cancel</button>
+        {#if embedded && onAutoSave}
+          <span class="embedded-hint" role={autoSaveState === "error" ? "alert" : "status"}>
+            {#if autoSaveState === "saving"}
+              Saving changes…
+            {:else if autoSaveState === "error"}
+              Could not save: {autoSaveError ?? "unknown error"}
+            {:else if autoSaveState === "saved"}
+              Saved · Changes apply immediately across your Trusted Circle.
+            {:else}
+              Changes save automatically and apply immediately across your Trusted Circle.
+            {/if}
+          </span>
         {:else}
-          <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy || storageBusy}>
-            Just use Chat (don’t share)
+          {#if embedded}
+            <span class="embedded-hint">Changes apply immediately across your Trusted Circle.</span>
+          {:else if adjustMode && onCancel}
+            <button class="ghost-btn" onclick={onCancel} disabled={busy || storageBusy}>Cancel</button>
+          {:else}
+            <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy || storageBusy}>
+              Just use Chat (don’t share)
+            </button>
+          {/if}
+          <button class="apple-primary" onclick={submitShare} disabled={busy || storageBusy}>
+            {busy ? "Saving…" : adjustMode || embedded ? "Save Changes" : "Continue"}
           </button>
         {/if}
-        <button class="apple-primary" onclick={submitShare} disabled={busy || storageBusy}>
-          {busy ? "Saving…" : adjustMode || embedded ? "Save Changes" : "Continue"}
-        </button>
       </div>
     {:else if torActive}
       <div class="eyebrow">LUCID · TOR SOCKS5</div>

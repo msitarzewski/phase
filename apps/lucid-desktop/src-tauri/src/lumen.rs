@@ -131,24 +131,63 @@ pub(crate) async fn lumen_import_model(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelImportIntent {
-    alias: String,
+    #[serde(default)]
+    alias: Option<String>,
     profile: String,
 }
 
+fn sanitize_derived_alias(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(80));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if out.len() >= 80 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.' || c == '_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn derive_model_alias_from_path(weights: &Path, profile: &str) -> String {
+    let stem = weights
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(profile);
+    sanitize_derived_alias(stem, profile)
+}
+
 fn model_import_intent(value: serde_json::Value) -> Result<ModelImportIntent> {
-    let intent: ModelImportIntent = serde_json::from_value(value)?;
-    if intent.alias.is_empty()
-        || intent.alias.len() > 80
-        || !intent
-            .alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        || !matches!(
-            intent.profile.as_str(),
-            "sd15" | "flux3-klein" | "qwen-image-2.1-turbo"
-        )
-    {
-        bail!("Invalid model alias or profile");
+    let mut intent: ModelImportIntent = serde_json::from_value(value)?;
+    if let Some(alias) = intent.alias.as_deref() {
+        let trimmed = alias.trim();
+        if trimmed.is_empty() {
+            intent.alias = None;
+        } else if trimmed.len() > 80
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            bail!("Invalid model alias");
+        } else {
+            intent.alias = Some(trimmed.to_string());
+        }
+    }
+    if !matches!(
+        intent.profile.as_str(),
+        "sd15" | "flux3-klein" | "qwen-image-2.1-turbo"
+    ) {
+        bail!("Invalid model profile");
     }
     Ok(intent)
 }
@@ -174,6 +213,9 @@ fn select_model(app: &AppHandle, intent: ModelImportIntent) -> Result<serde_json
         Ok(path)
     };
     let weights = pick("Choose diffusion weights")?;
+    let resolved_alias = intent
+        .alias
+        .unwrap_or_else(|| derive_model_alias_from_path(&weights, &intent.profile));
     let (text_encoder, vae) = if intent.profile == "sd15" {
         (None, None)
     } else {
@@ -183,7 +225,7 @@ fn select_model(app: &AppHandle, intent: ModelImportIntent) -> Result<serde_json
         )
     };
     Ok(
-        serde_json::json!({"alias":intent.alias,"profile":intent.profile,"weights":weights,"text_encoder":text_encoder,"vae":vae}),
+        serde_json::json!({"alias":resolved_alias,"profile":intent.profile,"weights":weights,"text_encoder":text_encoder,"vae":vae}),
     )
 }
 
@@ -619,9 +661,17 @@ mod tests {
     #[test]
     fn model_import_ipc_accepts_intent_but_not_paths() {
         assert!(model_import_intent(serde_json::json!({"alias":"model","profile":"sd15"})).is_ok());
+        assert!(model_import_intent(serde_json::json!({"profile":"flux3-klein"})).is_ok());
         assert!(model_import_intent(serde_json::json!({"alias":"model","profile":"sd15","weights":"/not-selected/model.safetensors"})).is_err());
         assert!(
             model_import_intent(serde_json::json!({"alias":"model","profile":"unknown"})).is_err()
+        );
+        assert_eq!(
+            derive_model_alias_from_path(
+                Path::new("/tmp/Flux 3 Klein (Q4).safetensors"),
+                "flux3-klein"
+            ),
+            "Flux-3-Klein-Q4"
         );
     }
 

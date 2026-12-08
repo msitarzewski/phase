@@ -33,6 +33,17 @@
 
   let imageWorkspace = $state(false);
   let settingsTab = $state<"general" | "resources" | "chat" | "images" | "about">("general");
+  let settingsBodyEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    // Reset Settings scroll position to top whenever Settings opens or tabs switch.
+    const open = showSettingsModal;
+    const _tab = settingsTab;
+    void _tab;
+    if (open && settingsBodyEl) {
+      settingsBodyEl.scrollTop = 0;
+    }
+  });
   let deviceNameDraft = $state("");
   let savingDeviceName = $state(false);
   let changingModelStorage = $state(false);
@@ -573,20 +584,38 @@
 
     unlistenPopoverAction = await listen<string>("lucid-popover-action", (event) => {
       const action = event.payload;
+      showAppMenu = false;
       if (action === "chat") {
         showSettingsModal = false;
         showModelsModal = false;
         showTourModal = false;
         showAboutModal = false;
-        showAppMenu = false;
         showJoinModal = false;
         showPeersModal = false;
         showClusterModal = false;
       } else if (action === "pair") {
+        showSettingsModal = false;
+        showModelsModal = false;
+        showTourModal = false;
+        showAboutModal = false;
+        showPeersModal = false;
+        showClusterModal = false;
         showJoinModal = true;
       } else if (action === "onboarding") {
+        showModelsModal = false;
+        showTourModal = false;
+        showAboutModal = false;
+        showJoinModal = false;
+        showPeersModal = false;
+        showClusterModal = false;
         handleOpenSettings("resources");
       } else if (action === "settings") {
+        showModelsModal = false;
+        showTourModal = false;
+        showAboutModal = false;
+        showJoinModal = false;
+        showPeersModal = false;
+        showClusterModal = false;
         handleOpenSettings("general");
       }
     });
@@ -947,12 +976,13 @@
     try {
       busy = true;
       errorBanner = null;
-      overview = await lucidApi.completeOnboarding({
+      const status = await lucidApi.completeOnboarding({
         sharing_enabled: args.sharing_enabled,
         memory_budget_bytes: args.memory_budget_bytes,
         disk_budget_bytes: args.disk_budget_bytes,
         device_name: args.device_name,
       });
+      overview = status;
       showAdjustOnboarding = false;
       let imageRuntimeInstalled = false;
       let imageRuntimeFailed = false;
@@ -1318,6 +1348,26 @@
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  async function handleAutoSaveResourceBudgets(args: {
+    memory_budget_bytes: number | null;
+    disk_budget_bytes: number;
+  }) {
+    if (!overview) return;
+    errorBanner = null;
+    const sharing = args.memory_budget_bytes !== null && args.memory_budget_bytes > 0;
+    const nextStatus = await lucidApi.updateSettings({
+      cluster_helper_budget_bytes: sharing ? args.memory_budget_bytes : null,
+      disk_budget_bytes: args.disk_budget_bytes,
+      ...(sharing
+        ? overview.status.providing_enabled
+          ? {}
+          : { providing_enabled: true }
+        : { providing_enabled: false, cluster_enabled: false }),
+    });
+    overview = { ...overview, status: nextStatus };
+    void loadClusterStatus(true);
   }
 
   function handleOpenSettings(
@@ -3704,7 +3754,7 @@
           {@render modalCloseBtn(() => (showSettingsModal = false))}
         </div>
 
-        <div class="settings-body" role="tabpanel">
+        <div class="settings-body" role="tabpanel" bind:this={settingsBodyEl}>
           {#if settingsTab === "general"}
             {#if !overview.status.tor_socks5_active}
               <div class="card compact">
@@ -3919,6 +3969,7 @@
                 storageBusy={changingModelStorage}
                 onChooseStorageDir={handleChooseModelStorageDir}
                 onResetStorageDir={handleResetModelStorageDir}
+                onAutoSave={handleAutoSaveResourceBudgets}
                 onComplete={handleCompleteOnboarding}
               />
             {:else}
@@ -5022,6 +5073,11 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .actions button {
+    white-space: nowrap;
   }
 
   .banner {
