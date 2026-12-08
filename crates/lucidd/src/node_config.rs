@@ -272,9 +272,16 @@ pub fn default_node_config_path() -> Result<PathBuf> {
 pub struct NodeConfigStore {
     path: Option<PathBuf>,
     config: RwLock<NodeConfig>,
+    mutation_lock: tokio::sync::Mutex<()>,
 }
 
 impl NodeConfigStore {
+    /// Serialize compound control mutations across `node.toml` and `policy.toml`
+    /// so a rollback on one endpoint cannot race with a concurrent peer revocation.
+    pub async fn lock_mutations(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutation_lock.lock().await
+    }
+
     /// Load `node.toml` from `path` (or platform default if `None`), creating a
     /// safe default config in memory (without mutating disk until first update)
     /// if absent.
@@ -302,6 +309,7 @@ impl NodeConfigStore {
         Ok(Arc::new(Self {
             path: Some(resolved),
             config: RwLock::new(config),
+            mutation_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -310,6 +318,7 @@ impl NodeConfigStore {
         Arc::new(Self {
             path: None,
             config: RwLock::new(config),
+            mutation_lock: tokio::sync::Mutex::new(()),
         })
     }
 

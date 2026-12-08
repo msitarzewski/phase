@@ -134,6 +134,10 @@ if [[ -z "$FROM_DIR" && "$TAG" == "latest" ]]; then
         echo "ERROR: GitHub did not return a latest release tag for ${REPO} (pass --prerelease for preview builds)" >&2
         exit 1
     fi
+    if [[ "$INCLUDE_PRERELEASE" -eq 0 && "$TAG" == *-* ]]; then
+        echo "ERROR: resolved tag ${TAG} is a prerelease; pass --prerelease to install preview builds" >&2
+        exit 1
+    fi
 fi
 
 if [[ -n "$FROM_DIR" || "$TAG" != "latest" ]]; then
@@ -183,7 +187,13 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
         echo "ERROR: archive did not contain LUCID.app" >&2
         exit 1
     fi
-    codesign --verify --deep --strict "$APP_STAGE/LUCID.app"
+    if [[ "${LUCID_INSTALL_ALLOW_UNSIGNED:-0}" != "1" ]]; then
+        codesign --verify --deep --strict \
+            -R '=identifier "net.phasebased.lucid" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "7JQGQ7CRH8"' \
+            "$APP_STAGE/LUCID.app"
+    else
+        codesign --verify --deep --strict "$APP_STAGE/LUCID.app"
+    fi
     rm -rf "$HOME/Applications/LUCID.app"
     mv "$APP_STAGE/LUCID.app" "$HOME/Applications/LUCID.app"
     echo "Installed: $HOME/Applications/LUCID.app"
@@ -198,6 +208,12 @@ BIN_SRC="$(find "$UNPACK" -type f -path '*/bin/lucidd' -print -quit)"
 if [[ -z "$BIN_SRC" || ! -x "$BIN_SRC" ]]; then
     echo "ERROR: archive did not contain executable bin/lucidd" >&2
     exit 1
+fi
+
+if [[ "$(uname -s)" == "Darwin" && "${LUCID_INSTALL_ALLOW_UNSIGNED:-0}" != "1" ]]; then
+    codesign --verify --strict \
+        -R '=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "7JQGQ7CRH8"' \
+        "$BIN_SRC"
 fi
 
 install -m 0755 "$BIN_SRC" "$PREFIX/bin/lucidd"

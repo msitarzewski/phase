@@ -55,7 +55,9 @@ jobs:
         uses: taiki-e/install-action@cargo-audit
 
       - name: cargo audit
-        run: cargo audit
+        run: |
+          cargo audit
+          cargo audit --file apps/lucid-desktop/src-tauri/Cargo.lock
 
       - name: cargo deny
         if: ${{ !cancelled() }}
@@ -611,6 +613,8 @@ jobs:
           Copy-Item `
             "target\x86_64-pc-windows-msvc\release\lucidd.exe" `
             "$stage\bin\lucidd.exe"
+          Copy-Item "LICENSE-AGPL-3.0" "$stage\LICENSE"
+          Copy-Item "LICENSE" "$stage\LICENSE-APACHE-2.0"
           & "$stage\bin\lucidd.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "lucidd.exe smoke test failed ($LASTEXITCODE)" }
           Compress-Archive `
@@ -656,7 +660,10 @@ jobs:
         run: |
           if [ -n "$INPUT_TAG" ]; then
             echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
-            echo "prerelease=$INPUT_PRERELEASE" >> "$GITHUB_OUTPUT"
+            case "$INPUT_TAG" in
+              *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+              *) echo "prerelease=$INPUT_PRERELEASE" >> "$GITHUB_OUTPUT" ;;
+            esac
           else
             TAG="${GITHUB_REF#refs/tags/}"
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -676,8 +683,19 @@ jobs:
           FLAGS=(--verify-tag=false --target "$GITHUB_SHA" --generate-notes)
           if [ "$PRERELEASE" = "true" ]; then
             FLAGS+=(--prerelease)
+          else
+            # Stage stable releases as drafts until signed/notarized macOS
+            # artifacts and final SHA256SUMS.txt are uploaded and published
+            # atomically by scripts/sign-macos-release.sh --publish.
+            FLAGS+=(--draft)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
+            EXISTING_META="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv')"
+            IFS=$'\t' read -r EXISTING_IS_DRAFT EXISTING_IS_PRERELEASE <<< "$EXISTING_META"
+            if [ "$EXISTING_IS_DRAFT" != "true" ] && [ "$EXISTING_IS_PRERELEASE" != "true" ]; then
+              echo "ERROR: refusing to clobber already-published stable release $TAG" >&2
+              exit 1
+            fi
             gh release upload "$TAG" release-artifacts/* --clobber
           else
             gh release create "$TAG" release-artifacts/* "${FLAGS[@]}"

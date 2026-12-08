@@ -602,21 +602,24 @@ pub fn make_opt_in_inbound_shard_rpc_handler_with_gate(
     Ok(handler.with_peer_filter(move |peer| is_enrolled_shard_rpc_peer(&filter_policy, peer)))
 }
 
-/// Derive the content-addressed `slice-cache` directory as a sibling of the
-/// managed `ggml-rpc-cache` directory (`<cache_dir>/lucidd/slice-cache`).
+/// Derive the content-addressed `slice-cache-v2` directory as a sibling of the
+/// managed `ggml-rpc-cache` directory (`<cache_dir>/lucidd/slice-cache-v2`).
+/// Using a versioned directory isolates SHA-256-verified v2 slices from any
+/// legacy `slice-cache` files or `ggml-rpc-server -c` hardlinks (including on
+/// rollback to pre-v0.2.0 builds).
 pub fn slice_cache_dir_for_rpc_cache(rpc_cache_dir: &Path) -> PathBuf {
     rpc_cache_dir
         .parent()
         .unwrap_or(rpc_cache_dir)
-        .join("slice-cache")
+        .join("slice-cache-v2")
 }
 
-/// Default content-addressed slice cache directory for this OS user.
+/// Default content-addressed v2 slice cache directory for this OS user.
 pub fn default_slice_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("lucidd")
-        .join("slice-cache")
+        .join("slice-cache-v2")
 }
 
 /// Default `ggml-rpc-server -c` FNV-1a-64 hash cache directory (`LLAMA_CACHE/rpc`).
@@ -657,9 +660,7 @@ pub fn make_opt_in_inbound_shard_rpc_dedup_handler_with_gate(
     if bridge_port == 0 {
         bail!("shard rpc dedup bridge port must be non-zero");
     }
-    if slice_cache_dir.exists() {
-        let _ = ensure_slice_cache_v2(&slice_cache_dir);
-    }
+    ensure_slice_cache_v2(&slice_cache_dir)?;
     let filter_policy = policy.clone();
     let handler = ShardRpcHandler::new(move |caller: PeerId, _open| {
         let policy = policy.clone();
@@ -804,14 +805,56 @@ impl HydrationJobState {
     }
 }
 
-/// Marker file indicating `slice-cache` has been migrated off legacy FNV-1a-64
-/// hardlinked entries so every file in `slice-cache` is an independent,
-/// SHA-256-verified regular file.
+/// RAII guard that unlinks a staging `.tmp` file on any early error,
+/// cancellation, or dropped future unless explicitly defused after rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn sweep_stale_slice_temp_files(slice_cache_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(slice_cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') && name.ends_with(".tmp") {
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() || meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Marker file indicating `slice-cache-v2` has been initialized and purged of
+/// any pre-v2 hardlinked entries so every file in the directory is an
+/// independent, SHA-256-verified regular file.
 const SLICE_CACHE_V2_MARKER: &str = ".slice-cache-v2";
 
-/// Purge pre-v2 `slice-cache` entries (which may have been hardlinked to the
-/// writable `ggml-rpc-server -c` FNV cache) once per directory before serving
-/// or admitting cached tensors.
+/// Purge pre-v2 entries (if any) once per directory before serving or
+/// admitting cached tensors. Never sweeps `.tmp` files when the v2 marker
+/// already exists so concurrent hydration jobs' in-flight staging files stay
+/// intact (stale `.tmp` files are swept once at startup).
 fn ensure_slice_cache_v2(slice_cache_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(slice_cache_dir)?;
     let marker = slice_cache_dir.join(SLICE_CACHE_V2_MARKER);
@@ -833,6 +876,7 @@ fn ensure_slice_cache_v2(slice_cache_dir: &Path) -> Result<()> {
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
+    let mut guard = TempFileGuard::new(tmp.clone());
     std::fs::write(&tmp, b"v2\n")?;
     #[cfg(unix)]
     {
@@ -840,6 +884,7 @@ fn ensure_slice_cache_v2(slice_cache_dir: &Path) -> Result<()> {
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
     std::fs::rename(&tmp, &marker)?;
+    guard.defuse();
     Ok(())
 }
 
@@ -862,6 +907,9 @@ impl ShardHydrationEngine {
         verified_models_dir: Option<PathBuf>,
         tor_mode: bool,
     ) -> Self {
+        if slice_cache_dir.exists() {
+            sweep_stale_slice_temp_files(&slice_cache_dir);
+        }
         Self {
             local_peer,
             slice_cache_dir,
@@ -1332,10 +1380,10 @@ fn slice_cache_total_bytes(slice_cache_dir: &Path) -> u64 {
     let mut total = 0_u64;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        if name == SLICE_CACHE_V2_MARKER {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
+        if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
@@ -1401,6 +1449,7 @@ fn hydrate_tensor_from_local_file(
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
+    let mut guard = TempFileGuard::new(tmp.clone());
     let mut out = std::fs::File::create(&tmp)?;
     let mut sha = Sha256::new();
     let mut buf = vec![0_u8; 4 * 1024 * 1024];
@@ -1416,7 +1465,6 @@ fn hydrate_tensor_from_local_file(
     drop(out);
     let actual_hex = hex::encode(sha.finalize());
     if actual_hex != entry.sha256_hex {
-        let _ = std::fs::remove_file(&tmp);
         bail!("local GGUF slice SHA-256 mismatch for {}", entry.name);
     }
     #[cfg(unix)]
@@ -1425,6 +1473,7 @@ fn hydrate_tensor_from_local_file(
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
     std::fs::rename(&tmp, &dst)?;
+    guard.defuse();
     Ok(())
 }
 
@@ -1507,6 +1556,7 @@ async fn hydrate_tensor_from_https_range(
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
+    let mut guard = TempFileGuard::new(tmp.clone());
     let mut out = tokio::fs::File::create(&tmp).await?;
     let mut sha = Sha256::new();
     let mut received = 0_u64;
@@ -1514,14 +1564,12 @@ async fn hydrate_tensor_from_https_range(
     while let Some(chunk) = stream.next().await {
         if *cancel_rx.borrow() {
             drop(out);
-            let _ = tokio::fs::remove_file(&tmp).await;
             bail!("hydration cancelled");
         }
         let chunk = chunk?;
         received = received.saturating_add(chunk.len() as u64);
         if received > entry.size {
             drop(out);
-            let _ = tokio::fs::remove_file(&tmp).await;
             bail!(
                 "HTTPS Range response exceeded expected byte length for {}",
                 entry.name
@@ -1534,7 +1582,6 @@ async fn hydrate_tensor_from_https_range(
     drop(out);
 
     if received != entry.size {
-        let _ = tokio::fs::remove_file(&tmp).await;
         bail!(
             "HTTPS Range truncated for {}: expected {} bytes, got {}",
             entry.name,
@@ -1544,7 +1591,6 @@ async fn hydrate_tensor_from_https_range(
     }
     let actual_hex = hex::encode(sha.finalize());
     if actual_hex != entry.sha256_hex {
-        let _ = tokio::fs::remove_file(&tmp).await;
         bail!(
             "SHA-256 verification failed for hydrated slice {} (fail-closed)",
             entry.name
@@ -1556,6 +1602,7 @@ async fn hydrate_tensor_from_https_range(
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
     tokio::fs::rename(&tmp, &dst).await?;
+    guard.defuse();
     Ok(())
 }
 
@@ -2431,7 +2478,6 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     for (key, value) in &config.extra_env {
         cmd.env(key, value);
     }
-    cmd.env("LLAMA_CACHE", &config.cache_dir);
     cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
     // ggml also searches the working directory for backend plugins; keep it
     // the verified binary directory rather than wherever lucidd started.
@@ -3875,8 +3921,8 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             let env = fixture.record(port, "env");
             assert!(env.contains(&"PATH=/usr/bin:/bin".to_string()), "{env:?}");
             assert!(
-                env.contains(&format!("LLAMA_CACHE={}", fixture.cache_dir().display())),
-                "{env:?}"
+                !env.iter().any(|entry| entry.starts_with("LLAMA_CACHE=")),
+                "managed ggml-rpc-server must not export LLAMA_CACHE without -c: {env:?}"
             );
             assert!(
                 !env.iter()
@@ -4587,10 +4633,42 @@ mod capacity_offer_tests {
         );
         assert!(slice_dir.join(SLICE_CACHE_V2_MARKER).is_file());
 
-        // Subsequent ensure_slice_cache_v2 preserves valid v2 files.
+        // Subsequent ensure_slice_cache_v2 preserves valid v2 files AND any
+        // in-flight concurrent job's `.tmp` staging file.
         std::fs::write(slice_dir.join(&sha_hex), &payload).unwrap();
+        let active_tmp = slice_dir.join(".active.1234.tmp");
+        std::fs::write(&active_tmp, b"partial-write").unwrap();
+        assert_eq!(
+            slice_cache_total_bytes(&slice_dir),
+            payload.len() as u64 + b"partial-write".len() as u64,
+            "slice_cache_total_bytes must include staging .tmp files in budget accounting"
+        );
         ensure_slice_cache_v2(&slice_dir).unwrap();
         assert_eq!(std::fs::read(slice_dir.join(&sha_hex)).unwrap(), payload);
+        assert!(
+            active_tmp.exists(),
+            "ensure_slice_cache_v2 must NOT delete another live job's in-flight .tmp file"
+        );
+        // Startup sweep removes orphaned stale .tmp files left by crashed runs.
+        sweep_stale_slice_temp_files(&slice_dir);
+        assert!(
+            !active_tmp.exists(),
+            "startup sweep must clean stale staging .tmp files"
+        );
+        assert!(
+            default_slice_cache_dir().ends_with("slice-cache-v2"),
+            "default slice cache must use isolated slice-cache-v2 directory"
+        );
+        // RAII TempFileGuard unlinks staging files on drop unless defused.
+        let guarded = slice_dir.join(".guarded.tmp");
+        std::fs::write(&guarded, b"temp").unwrap();
+        {
+            let _guard = TempFileGuard::new(guarded.clone());
+        }
+        assert!(
+            !guarded.exists(),
+            "TempFileGuard must unlink staging file on drop"
+        );
 
         let helper = NodeIdentity::generate();
         let helper_peer = peer_id_of(&helper);

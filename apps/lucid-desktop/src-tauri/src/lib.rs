@@ -1474,12 +1474,13 @@ async fn toggle_sharing(
     let _update = ctrl.settings_update.lock().await;
     let mut payload = serde_json::json!({
         "providing_enabled": enabled,
-        "manual_pause": false,
     });
-    // Turning sharing OFF disables both model providing and cluster helper
-    // sharing immediately; turning sharing ON never silently enables raw
-    // cluster RPC unless the operator enabled it explicitly.
-    if !enabled {
+    // Turning sharing ON explicitly resumes a paused node (including from the
+    // menubar popover switch); turning sharing OFF never lifts a manual pause
+    // and immediately disables cluster helper sharing.
+    if enabled {
+        payload["manual_pause"] = serde_json::json!(false);
+    } else {
         payload["cluster_enabled"] = serde_json::json!(false);
     }
     let response = ctrl
@@ -1585,7 +1586,6 @@ async fn complete_onboarding(
                 "cluster_helper_budget_bytes": mem_budget,
                 "disk_budget_bytes": disk_budget,
                 "device_name": args.device_name,
-                "manual_pause": false,
                 "auto_pause_on_battery": true,
             }),
             Duration::from_secs(10),
@@ -2570,10 +2570,18 @@ async fn read_bounded_reqwest_bytes(
     Ok(out)
 }
 
+fn is_prerelease_desktop_tag(tag: &str) -> bool {
+    tag.contains('-')
+}
+
 fn select_desktop_release(releases: Vec<GhRelease>, include_prerelease: bool) -> Result<GhRelease> {
     let release = releases
         .into_iter()
-        .find(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .find(|r| {
+            !r.draft
+                && (include_prerelease
+                    || (!r.prerelease && !is_prerelease_desktop_tag(&r.tag_name)))
+        })
         .ok_or_else(|| {
             if include_prerelease {
                 anyhow!("no published LUCID releases found")
@@ -2608,21 +2616,43 @@ async fn check_for_update_inner() -> Result<DesktopUpdateCheck> {
     }
     let (prefix, suffix, can_auto_install) = desktop_update_asset_pattern()?;
     let client = build_desktop_update_client(Duration::from_secs(15))?;
-    let resp = client
-        .get(format!(
-            "https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=20"
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("reach GitHub Releases API")?;
-    if !resp.status().is_success() {
-        bail!("GitHub Releases returned HTTP {}", resp.status());
-    }
-    let bytes = read_bounded_reqwest_bytes(resp, MAX_UPDATE_META_BYTES).await?;
-    let releases: Vec<GhRelease> =
-        serde_json::from_slice(&bytes).context("parse GitHub Releases JSON")?;
-    let release = select_desktop_release(releases, desktop_include_prereleases())?;
+    let include_prerelease = desktop_include_prereleases();
+    let release = if include_prerelease {
+        let resp = client
+            .get(format!(
+                "https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=20"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .context("reach GitHub Releases API")?;
+        if !resp.status().is_success() {
+            bail!("GitHub Releases returned HTTP {}", resp.status());
+        }
+        let bytes = read_bounded_reqwest_bytes(resp, MAX_UPDATE_META_BYTES).await?;
+        let releases: Vec<GhRelease> =
+            serde_json::from_slice(&bytes).context("parse GitHub Releases JSON")?;
+        select_desktop_release(releases, true)?
+    } else {
+        let resp = client
+            .get(format!(
+                "https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .context("reach GitHub Releases API")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("no published stable LUCID releases found");
+        }
+        if !resp.status().is_success() {
+            bail!("GitHub Releases returned HTTP {}", resp.status());
+        }
+        let bytes = read_bounded_reqwest_bytes(resp, MAX_UPDATE_META_BYTES).await?;
+        let latest: GhRelease =
+            serde_json::from_slice(&bytes).context("parse GitHub latest Release JSON")?;
+        select_desktop_release(vec![latest], false)?
+    };
     let asset_name = release
         .assets
         .iter()
@@ -3271,6 +3301,9 @@ fn sidecar_binary_name(exe_suffix: &str) -> String {
     format!("lucidd{exe_suffix}")
 }
 
+#[cfg(target_os = "macos")]
+const SIDECAR_TEAM_REQ: &str = r#"=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "7JQGQ7CRH8""#;
+
 /// Fail-closed pre-spawn integrity check for the resolved `lucidd` sidecar.
 /// Rejects world-writable binaries/directories on Unix, verifies against an
 /// optional pinned `LUCID_DAEMON_SHA256` digest, and on macOS enforces matching
@@ -3319,22 +3352,33 @@ fn verify_sidecar_binary_integrity(binary: &Path) -> Result<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        const TEAM_REQ: &str = r#"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "7JQGQ7CRH8""#;
+        // Inspect the host executable's own embedded Mach-O signature metadata
+        // (TeamIdentifier + Developer ID Authority) rather than verifying the
+        // whole .app bundle seal, so a tampered sibling sidecar cannot make
+        // the host probe fail and skip the sidecar signature check.
         let self_signed_by_team = std::env::current_exe()
             .ok()
             .and_then(|exe| {
                 std::process::Command::new("/usr/bin/codesign")
-                    .args(["--verify", "--strict", "-R", TEAM_REQ])
+                    .args(["--display", "--verbose=2"])
                     .arg(&exe)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
+                    .output()
                     .ok()
             })
-            .is_some_and(|s| s.success());
+            .is_some_and(|out| {
+                if !out.status.success() {
+                    return false;
+                }
+                let info = String::from_utf8_lossy(&out.stderr);
+                info.lines()
+                    .any(|l| l.trim() == "TeamIdentifier=7JQGQ7CRH8")
+                    && info
+                        .lines()
+                        .any(|l| l.trim().starts_with("Authority=Developer ID Application:"))
+            });
         if self_signed_by_team {
             let sidecar_ok = std::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "-R", TEAM_REQ])
+                .args(["--verify", "--strict", "-R", SIDECAR_TEAM_REQ])
                 .arg(binary)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -3352,24 +3396,44 @@ fn verify_sidecar_binary_integrity(binary: &Path) -> Result<String> {
     Ok(actual_sha256)
 }
 
+fn accept_regular_sidecar_candidate(path: &Path, label: &str) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to launch symlinked {label} binary {}",
+                    path.display()
+                );
+            }
+            if !meta.is_file() {
+                return Ok(None);
+            }
+            let canon = path
+                .canonicalize()
+                .with_context(|| format!("failed to canonicalize {label}"))?;
+            Ok(Some(canon))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("inspect {label} {}", path.display())),
+    }
+}
+
 fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
     let bin_name = sidecar_binary_name(std::env::consts::EXE_SUFFIX);
     if let Ok(override_path) = std::env::var("LUCID_DAEMON_PATH") {
         let p = PathBuf::from(override_path);
-        if p.is_absolute() && p.is_file() {
-            return p
-                .canonicalize()
-                .context("failed to canonicalize LUCID_DAEMON_PATH");
+        if p.is_absolute() {
+            if let Some(resolved) = accept_regular_sidecar_candidate(&p, "LUCID_DAEMON_PATH")? {
+                return Ok(resolved);
+            }
         }
     }
     // 1. Check sibling executable directory (Tauri bundled externalBin location).
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let direct = dir.join(&bin_name);
-            if direct.is_file() {
-                return direct
-                    .canonicalize()
-                    .context("failed to canonicalize sidecar");
+            if let Some(resolved) = accept_regular_sidecar_candidate(&direct, "sidecar")? {
+                return Ok(resolved);
             }
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -3379,11 +3443,11 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
                             && n.ends_with(std::env::consts::EXE_SUFFIX)
                             && !n.ends_with(".d")
                             && !n.ends_with(".pdb")
-                    }) && path.is_file()
-                    {
-                        return path
-                            .canonicalize()
-                            .context("failed to canonicalize sidecar");
+                    }) {
+                        if let Some(resolved) = accept_regular_sidecar_candidate(&path, "sidecar")?
+                        {
+                            return Ok(resolved);
+                        }
                     }
                 }
             }
@@ -3393,10 +3457,8 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
     if let Ok(res_dir) = app.path().resource_dir() {
         for dir in [res_dir.clone(), res_dir.join("binaries")] {
             let p = dir.join(&bin_name);
-            if p.is_file() {
-                return p
-                    .canonicalize()
-                    .context("failed to canonicalize resource lucidd");
+            if let Some(resolved) = accept_regular_sidecar_candidate(&p, "resource lucidd")? {
+                return Ok(resolved);
             }
         }
     }
@@ -3406,10 +3468,10 @@ fn resolve_sidecar_binary(app: &AppHandle) -> Result<PathBuf> {
     let local_bin = dirs::data_local_dir().map(|dir| dir.join("LUCID").join("bin").join(&bin_name));
     #[cfg(not(any(unix, windows)))]
     let local_bin: Option<PathBuf> = None;
-    if let Some(path) = local_bin.filter(|path| path.is_file()) {
-        return path
-            .canonicalize()
-            .context("failed to canonicalize local lucidd");
+    if let Some(path) = local_bin {
+        if let Some(resolved) = accept_regular_sidecar_candidate(&path, "local lucidd")? {
+            return Ok(resolved);
+        }
     }
     bail!("Bundled lucidd binary not found. Reinstall LUCID or set LUCID_DAEMON_PATH for development.")
 }
@@ -4750,6 +4812,9 @@ mod tests {
 
         let only_pre = vec![make("v0.2.0-rc46", false, true)];
         assert!(select_desktop_release(only_pre, false).is_err());
+
+        let mislabeled_pre = vec![make("v0.2.0-rc47", false, false)];
+        assert!(select_desktop_release(mislabeled_pre, false).is_err());
     }
 
     #[test]
@@ -4764,8 +4829,32 @@ mod tests {
             let digest = verify_sidecar_binary_integrity(&bin).unwrap();
             assert_eq!(digest.len(), 64);
 
+            // Symlinks must be rejected before canonicalization.
+            let link = dir.path().join("lucidd-link");
+            std::os::unix::fs::symlink(&bin, &link).unwrap();
+            assert!(accept_regular_sidecar_candidate(&link, "sidecar").is_err());
+
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o777)).unwrap();
             assert!(verify_sidecar_binary_integrity(&bin).is_err());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sidecar_codesign_requirement_parses_cleanly() {
+        let output = std::process::Command::new("/usr/bin/csreq")
+            .args(["-r", SIDECAR_TEAM_REQ, "-t"])
+            .output()
+            .expect("run /usr/bin/csreq");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "csreq rejected TEAM_REQ syntax: {stderr}"
+        );
+        assert!(
+            stdout.contains("7JQGQ7CRH8"),
+            "parsed requirement missing Team ID: {stdout}"
+        );
     }
 }

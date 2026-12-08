@@ -282,6 +282,10 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("build updater HTTP client")
 }
 
+fn is_prerelease_tag(tag: &str) -> bool {
+    tag.contains('-')
+}
+
 fn select_release(
     releases: Vec<GitHubRelease>,
     include_prerelease: bool,
@@ -289,7 +293,9 @@ fn select_release(
 ) -> Result<GitHubRelease> {
     let release = releases
         .into_iter()
-        .find(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .find(|r| {
+            !r.draft && (include_prerelease || (!r.prerelease && !is_prerelease_tag(&r.tag_name)))
+        })
         .ok_or_else(|| {
             if include_prerelease {
                 anyhow!("no published releases found for {repo}")
@@ -332,6 +338,31 @@ async fn resolve_release(
         return Ok(release);
     }
 
+    if !include_prerelease {
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .context("fetch latest stable GitHub release")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!(
+                "no published stable releases found for {repo} (pass --prerelease to include preview builds)"
+            );
+        }
+        if !resp.status().is_success() {
+            bail!(
+                "GitHub latest release lookup failed with HTTP {}",
+                resp.status()
+            );
+        }
+        let body = read_bounded_bytes(resp, MAX_RELEASE_META_BYTES).await?;
+        let release: GitHubRelease =
+            serde_json::from_slice(&body).context("parse GitHub latest release JSON")?;
+        return select_release(vec![release], false, repo);
+    }
+
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     let resp = client
         .get(&url)
@@ -345,7 +376,7 @@ async fn resolve_release(
     let body = read_bounded_bytes(resp, MAX_RELEASE_META_BYTES).await?;
     let releases: Vec<GitHubRelease> =
         serde_json::from_slice(&body).context("parse GitHub releases list")?;
-    select_release(releases, include_prerelease, repo)
+    select_release(releases, true, repo)
 }
 
 async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
@@ -609,18 +640,32 @@ try {
     if (-not $matched) {
         throw 'Signer does not chain through Microsoft ID Verified Code Signing PCA 2021'
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:LUCID_EXPECTED_PUBLISHER)) {
+        if ($sig.SignerCertificate.Subject -notlike "*$($env:LUCID_EXPECTED_PUBLISHER)*") {
+            throw "Signer subject '$($sig.SignerCertificate.Subject)' does not match expected publisher"
+        }
+    }
 } finally {
     $sha256.Dispose()
     $chain.Dispose()
 }
 "#;
-    let mut cmd = Command::new("powershell.exe");
+    let powershell_path = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(&powershell_path);
     hide_windows_console(&mut cmd);
     let out = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .env("LUCID_STAGED_BIN", staged_bin)
         .output()
-        .context("verify Windows Authenticode signature on staged lucidd.exe")?;
+        .with_context(|| {
+            format!(
+                "verify Windows Authenticode signature on staged lucidd.exe using {}",
+                powershell_path.display()
+            )
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
@@ -632,13 +677,18 @@ try {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_codesign_requirement() -> String {
+    format!(
+        r#"=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "{LUCID_APPLE_TEAM_ID}""#
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn verify_staged_binary_signature(staged_bin: &Path) -> Result<()> {
     if std::env::var("LUCID_UPDATE_ALLOW_UNSIGNED").ok().as_deref() == Some("1") {
         return Ok(());
     }
-    let req = format!(
-        r#"anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "{LUCID_APPLE_TEAM_ID}""#
-    );
+    let req = macos_codesign_requirement();
     let status = Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict", "-R", &req])
         .arg(staged_bin)
@@ -933,5 +983,33 @@ mod tests {
         // Only prereleases available -> stable channel fails closed.
         let only_pre = vec![make("v0.2.0-rc46", false, true)];
         assert!(select_release(only_pre, false, DEFAULT_RELEASE_REPO).is_err());
+
+        // Hyphenated prerelease tag mislabeled as prerelease=false -> stable channel fails closed.
+        let mislabeled_pre = vec![make("v0.2.0-rc47", false, false)];
+        assert!(select_release(mislabeled_pre, false, DEFAULT_RELEASE_REPO).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_codesign_requirement_parses_cleanly_in_codesign() {
+        let req = macos_codesign_requirement();
+        assert!(
+            req.starts_with('='),
+            "codesign -R literal requirement must begin with '='"
+        );
+        let output = Command::new("/usr/bin/csreq")
+            .args(["-r", &req, "-t"])
+            .output()
+            .expect("run /usr/bin/csreq");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "csreq rejected requirement syntax: {stderr}"
+        );
+        assert!(
+            stdout.contains(LUCID_APPLE_TEAM_ID),
+            "parsed requirement missing Team ID: {stdout}"
+        );
     }
 }

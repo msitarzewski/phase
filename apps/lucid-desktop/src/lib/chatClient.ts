@@ -30,6 +30,27 @@ export interface ChatEvidence {
   trust_label: TrustLabel | null;
 }
 
+function evidenceSeverityRank(ev: ChatEvidence): number {
+  if (ev.routed_via === "unknown" || ev.routed_via == null) return 3;
+  if (ev.routed_via === "peer") return 2;
+  if (ev.routed_via === "trusted-circle-sharded") return 1;
+  return 0;
+}
+
+/**
+ * Merge provenance across streaming chunks, tool rounds, or continuations
+ * within one assistant turn, preserving the least-local route so a later local
+ * round never overwrites an earlier remote or unknown route as "Local".
+ */
+export function mergeTurnEvidence(
+  prev: ChatEvidence | null | undefined,
+  next: ChatEvidence | null | undefined,
+): ChatEvidence | null {
+  if (!prev) return next ?? null;
+  if (!next) return prev;
+  return evidenceSeverityRank(prev) > evidenceSeverityRank(next) ? prev : next;
+}
+
 interface ChatChunk {
   request_id: string;
   delta: string;

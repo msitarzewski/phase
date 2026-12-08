@@ -18,11 +18,13 @@
 set -euo pipefail
 
 REPO="${PHASE_RELEASE_REPO:-msitarzewski/phase}"
-TAG="${PHASE_RELEASE_TAG:-v0.2.0-rc4}"
+TAG="${PHASE_RELEASE_TAG:-latest}"
+INCLUDE_PRERELEASE=0
 PUBLIC_IP=""
 RELAY_PORT=4001
 SKIP_FIREWALL=0
 ENABLE_ONION=0
+REINIT_IDENTITY=0
 PREFIX="${HOME}/.local"
 SERVICE_USER="lucid"
 
@@ -35,12 +37,14 @@ Usage:
 
 Options:
   --ip IPV4             Static public IPv4 address (auto-detected if omitted)
-  --tag TAG             GitHub Release tag to install (default: v0.2.0-rc4)
+  --tag TAG             GitHub Release tag to install or 'latest' (default: latest stable)
+  --prerelease          Allow prerelease / release-candidate tags when --tag is 'latest'
   --repo OWNER/REPO     GitHub repository (default: msitarzewski/phase)
   --port PORT           Relay TCP port: 4001 (default) or 443
   --prefix DIR          Install prefix for bin/lucidd (non-root mode, default: ~/.local)
   --no-firewall         Skip adding the relay TCP rule to ufw
   --enable-onion        Also expose the relay as a Tor v3 .onion hidden service (requires root + tor)
+  --reinit-identity     Allow minting a new relay identity when existing relay config/unit lacks identity.key
   -h, --help            Show this help
 EOF
 }
@@ -49,15 +53,29 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --ip) PUBLIC_IP="$2"; shift 2 ;;
         --tag) TAG="$2"; shift 2 ;;
+        --prerelease) INCLUDE_PRERELEASE=1; shift ;;
         --repo) REPO="$2"; shift 2 ;;
         --port) RELAY_PORT="$2"; shift 2 ;;
         --prefix) PREFIX="$2"; shift 2 ;;
         --no-firewall) SKIP_FIREWALL=1; shift ;;
         --enable-onion) ENABLE_ONION=1; shift ;;
+        --reinit-identity) REINIT_IDENTITY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
+
+guard_relay_identity_reprovision() {
+    local identity_file="$1"
+    local env_file="$2"
+    local unit_file="$3"
+    if [[ ! -f "$identity_file" && ( -f "$env_file" || -f "$unit_file" ) && "$REINIT_IDENTITY" -ne 1 ]]; then
+        echo "ERROR: existing relay configuration ($env_file or $unit_file) found, but identity key $identity_file is missing." >&2
+        echo "Refusing to silently generate a new relay PeerId on reprovision." >&2
+        echo "Restore $identity_file from backup or re-run with --reinit-identity to rotate intentionally." >&2
+        exit 1
+    fi
+}
 
 case "$RELAY_PORT" in
     4001|443) ;;
@@ -142,11 +160,20 @@ if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/install-lucid.sh" ]]; then
     INSTALLER="$SCRIPT_DIR/install-lucid.sh"
 else
     TMP_INSTALLER="$(mktemp)"
+    SCRIPT_REF="$TAG"
+    if [[ "$SCRIPT_REF" == "latest" ]]; then
+        SCRIPT_REF="main"
+    fi
     curl -fsSL --proto '=https' --tlsv1.2 \
-        "https://raw.githubusercontent.com/${REPO}/${TAG}/scripts/install-lucid.sh" \
+        "https://raw.githubusercontent.com/${REPO}/${SCRIPT_REF}/scripts/install-lucid.sh" \
         -o "$TMP_INSTALLER"
     chmod 0755 "$TMP_INSTALLER"
     INSTALLER="$TMP_INSTALLER"
+fi
+
+INSTALLER_EXTRA_ARGS=()
+if [[ "$INCLUDE_PRERELEASE" -eq 1 ]]; then
+    INSTALLER_EXTRA_ARGS+=(--prerelease)
 fi
 
 if [[ "$(id -u)" -eq 0 ]]; then
@@ -161,11 +188,20 @@ if [[ "$(id -u)" -eq 0 ]]; then
 
     # Install binary as unprivileged user (SHA-256 verified fail-closed).
     # `cd` out of `/root` first so `find` inside the installer can restore cwd.
+    PRERELEASE_ARG=""
+    if [[ "$INCLUDE_PRERELEASE" -eq 1 ]]; then
+        PRERELEASE_ARG=" --prerelease"
+    fi
     su -s /bin/bash "$SERVICE_USER" -c \
-        "cd $(printf '%q' "$SVC_HOME") && bash $(printf '%q' "$INSTALLER") --repo $(printf '%q' "$REPO") --tag $(printf '%q' "$TAG") --prefix $(printf '%q' "$SVC_PREFIX")"
+        "cd $(printf '%q' "$SVC_HOME") && bash $(printf '%q' "$INSTALLER") --repo $(printf '%q' "$REPO") --tag $(printf '%q' "$TAG") --prefix $(printf '%q' "$SVC_PREFIX")${PRERELEASE_ARG}"
 
     install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "${SVC_HOME}/.config/lucidd" "${SVC_HOME}/.config/phase"
+    IDENTITY_FILE="${SVC_HOME}/.config/phase/identity.key"
     ENV_FILE="${SVC_HOME}/.config/lucidd/infrastructure.env"
+    UNIT_FILE="/etc/systemd/system/lucidd-relay.service"
+    guard_relay_identity_reprovision "$IDENTITY_FILE" "$ENV_FILE" "$UNIT_FILE"
+    su -s /bin/bash "$SERVICE_USER" -c \
+        "HOME=$(printf '%q' "$SVC_HOME") $(printf '%q' "${SVC_PREFIX}/bin/lucidd") init-identity"
     cat > "$ENV_FILE" <<EOF
 # Configured by setup-cloud-relay.sh
 LUCIDD_EXTERNAL_ADDRESS=/ip4/${PUBLIC_IP}/tcp/${RELAY_PORT}
@@ -186,7 +222,7 @@ Documentation=https://github.com/msitarzewski/phase
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=600
-StartLimitBurst=10
+StartLimitBurst=20
 
 [Service]
 Type=simple
@@ -244,7 +280,13 @@ EOF
     JOURNAL_CMD=(journalctl -u lucidd-relay.service -n 80 --no-pager)
     STATUS_CMD=(systemctl --no-pager status lucidd-relay.service)
 else
-    bash "$INSTALLER" --repo "$REPO" --tag "$TAG" --prefix "$PREFIX" --setup-relay "$PUBLIC_IP"
+    IDENTITY_FILE="${HOME}/.config/phase/identity.key"
+    guard_relay_identity_reprovision \
+        "$IDENTITY_FILE" \
+        "${HOME}/.config/lucidd/infrastructure.env" \
+        "${HOME}/.config/systemd/user/lucidd-relay.service"
+    bash "$INSTALLER" --repo "$REPO" --tag "$TAG" --prefix "$PREFIX" "${INSTALLER_EXTRA_ARGS[@]}" --setup-relay "$PUBLIC_IP"
+    "${PREFIX}/bin/lucidd" init-identity
 
     if [[ "$SKIP_FIREWALL" -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
         if sudo ufw status 2>/dev/null | grep -qi '^Status: active'; then
@@ -321,10 +363,13 @@ if [[ -n "$PEER_ID" ]]; then
         echo "  ${ONION_MULTIADDR}"
     fi
     echo ""
-    echo "Add this single DNS TXT record for zero-config auto-discovery:"
+    echo "Add this single DNS TXT record for zero-config auto-discovery (IPv4 literal required):"
     echo "  Host:  bootstrap.phasebased.net"
     echo "  Type:  TXT"
     echo "  Value: ${MULTIADDR}"
+    echo ""
+    echo "IMPORTANT: Back up ${IDENTITY_FILE} offline (0600). Infrastructure mode refuses"
+    echo "to mint a replacement key on restart so DNS pins never break silently."
     echo "================================================================"
 else
     echo "Cloud Relay started, but PeerId was not spotted in logs yet. Inspect with:"

@@ -901,17 +901,19 @@ pub struct RelayServerLimits {
 impl Default for RelayServerLimits {
     fn default() -> Self {
         Self {
-            max_reservations: 128,
+            max_reservations: 512,
             // Matches upstream libp2p's default (4) within MAX_RELAY_RESERVATIONS_PER_PEER (8)
             // so Wi-Fi <-> Cellular roaming can re-reserve before stale pre-roam sockets time out.
             max_reservations_per_peer: 4,
             reservation_duration: Duration::from_secs(60 * 60),
-            max_circuits: 256,
+            max_circuits: 1_024,
             // Gives multi-peer roaming enough headroom within MAX_RELAY_CIRCUITS_PER_PEER (16)
             // while pre-roam circuits drain on idle/duration bounds.
             max_circuits_per_peer: 8,
-            max_circuit_duration: Duration::from_secs(2 * 60),
-            max_circuit_bytes: 64 * 1024 * 1024,
+            // 15 minutes / 256 MiB keeps relayed & Tor inference turns from
+            // dropping mid-stream while remaining well inside MAX_RELAY_CIRCUIT_* caps.
+            max_circuit_duration: Duration::from_secs(15 * 60),
+            max_circuit_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -1503,16 +1505,25 @@ impl Discovery {
                 .map(|limits| rendezvous::server::Behaviour::new(limits.to_libp2p_config()))
                 .into();
 
+            let conn_limits = match reachability.role {
+                ReachabilityRole::Infrastructure => connection_limits::ConnectionLimits::default()
+                    .with_max_pending_incoming(Some(128))
+                    .with_max_pending_outgoing(Some(64))
+                    .with_max_established_incoming(Some(1_024))
+                    .with_max_established_outgoing(Some(256))
+                    .with_max_established_per_peer(Some(8))
+                    .with_max_established(Some(1_280)),
+                ReachabilityRole::Peer => connection_limits::ConnectionLimits::default()
+                    .with_max_pending_incoming(Some(32))
+                    .with_max_pending_outgoing(Some(32))
+                    .with_max_established_incoming(Some(128))
+                    .with_max_established_outgoing(Some(128))
+                    .with_max_established_per_peer(Some(4))
+                    .with_max_established(Some(256)),
+            };
+
             Ok(CombinedBehaviour {
-                connection_limits: connection_limits::Behaviour::new(
-                    connection_limits::ConnectionLimits::default()
-                        .with_max_pending_incoming(Some(32))
-                        .with_max_pending_outgoing(Some(32))
-                        .with_max_established_incoming(Some(128))
-                        .with_max_established_outgoing(Some(128))
-                        .with_max_established_per_peer(Some(4))
-                        .with_max_established(Some(256)),
-                ),
+                connection_limits: connection_limits::Behaviour::new(conn_limits),
                 kademlia: kad_behaviour,
                 mdns: mdns_behaviour.into(),
                 relay_client,

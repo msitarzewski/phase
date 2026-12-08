@@ -4,11 +4,11 @@ Description=lucidd — bounded Phase relay/AutoNAT infrastructure node
 Documentation=https://github.com/msitarzewski/phase
 After=network-online.target
 Wants=network-online.target
-# Don't crash-loop forever if something is fundamentally broken: 10
+# Don't crash-loop forever if something is fundamentally broken: 20
 # restart attempts within 10 minutes, then give up until manual
 # intervention.
 StartLimitIntervalSec=600
-StartLimitBurst=10
+StartLimitBurst=20
 
 [Service]
 Type=simple

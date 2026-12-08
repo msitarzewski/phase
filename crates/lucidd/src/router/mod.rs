@@ -2911,6 +2911,9 @@ struct InboundRelayContext {
     telemetry: Option<Arc<crate::ollama::TelemetryTracker>>,
     /// Whether the local worker dispatches layers over trusted-circle shard-RPC.
     sharded_route: bool,
+    /// When set (Auto mode with implicit local worker), inbound remote jobs
+    /// fail closed unless `providing_enabled` is currently `true` in `node.toml`.
+    auto_providing_config: Option<Arc<crate::node_config::NodeConfigStore>>,
 }
 
 impl InboundRelayContext {
@@ -2937,7 +2940,19 @@ impl InboundRelayContext {
             replay_cache: Arc::new(RemoteReplayCache::default()),
             telemetry: None,
             sharded_route: false,
+            auto_providing_config: None,
         }
+    }
+
+    fn providing_allowed(&self) -> Result<(), &'static str> {
+        if self
+            .auto_providing_config
+            .as_ref()
+            .is_some_and(|cfg| !cfg.snapshot().providing_enabled)
+        {
+            return Err("compute sharing is disabled on this node");
+        }
+        Ok(())
     }
 
     fn route_label(&self) -> &'static str {
@@ -3109,6 +3124,7 @@ async fn prepare_inbound_relay<S>(
     {
         return Err("image inputs are not supported by this peer's model".to_string());
     }
+    context.providing_allowed().map_err(str::to_string)?;
     if let PolicyDecision::Pause { reason } = context.policy.should_serve(&local_model.model_id, 0)
     {
         return Err(pause_reason_string(&reason));
@@ -3161,6 +3177,9 @@ fn recheck_queued_inbound(
         return Err(QUEUED_MANIFEST_EXPIRED_REASON.to_string());
     }
     authorize_inbound_submitter(context, job, delivering_peer)
+        .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
+    context
+        .providing_allowed()
         .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
     if let PolicyDecision::Pause { reason } = context.policy.should_serve(model_id, 0) {
         return Err(format!(
@@ -3238,9 +3257,33 @@ pub fn make_inbound_relay_handlers_with_queue_and_telemetry(
     telemetry: Arc<crate::ollama::TelemetryTracker>,
     sharded_route: bool,
 ) -> InboundRelayHandlers {
+    make_inbound_relay_handlers_with_providing_gate(
+        worker,
+        registry,
+        policy,
+        queue,
+        telemetry,
+        sharded_route,
+        None,
+    )
+}
+
+/// Build v1 and v2 inbound relay handlers sharing `queue`, Activity Monitor
+/// `telemetry`, and an optional live `auto_providing_config` gate that fails
+/// closed whenever `providing_enabled == false` in Auto mode.
+pub fn make_inbound_relay_handlers_with_providing_gate(
+    worker: Arc<dyn DynWorker>,
+    registry: Arc<ModelRegistry>,
+    policy: Arc<PolicyEngine>,
+    queue: Arc<SlotQueue>,
+    telemetry: Arc<crate::ollama::TelemetryTracker>,
+    sharded_route: bool,
+    auto_providing_config: Option<Arc<crate::node_config::NodeConfigStore>>,
+) -> InboundRelayHandlers {
     let mut context = InboundRelayContext::with_queue(worker, registry, policy, queue);
     context.telemetry = Some(telemetry);
     context.sharded_route = sharded_route;
+    context.auto_providing_config = auto_providing_config;
     inbound_relay_handlers(context)
 }
 

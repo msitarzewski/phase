@@ -492,7 +492,9 @@ impl ImageCluster {
         })
         .await??;
         ensure_private_dir(&engine.state)?;
-        let helper_dir = worker::private_tempdir_in(&engine.state, "lumen-helper-")?;
+        let scratch = engine.scratch_dir();
+        ensure_private_dir(&scratch)?;
+        let helper_dir = worker::private_tempdir_in(&scratch, "lumen-helper-")?;
         // Helper binary implements stdin-EOF lifetime supervision; ensure
         // the exact ABI before launching its single selected loopback device.
         let mut probe = Command::new(&pending.config.binary.path);

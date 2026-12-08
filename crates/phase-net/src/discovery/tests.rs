@@ -487,8 +487,15 @@ fn ordinary_reachability_role_never_enables_servers() {
 #[test]
 fn infrastructure_limits_reject_unbounded_values() {
     let default_relay = RelayServerLimits::default();
+    assert_eq!(default_relay.max_reservations, 512);
     assert_eq!(default_relay.max_reservations_per_peer, 4);
+    assert_eq!(default_relay.max_circuits, 1_024);
     assert_eq!(default_relay.max_circuits_per_peer, 8);
+    assert_eq!(
+        default_relay.max_circuit_duration,
+        Duration::from_secs(15 * 60)
+    );
+    assert_eq!(default_relay.max_circuit_bytes, 256 * 1024 * 1024);
     ReachabilityConfig {
         role: ReachabilityRole::Infrastructure,
         relay_server: Some(default_relay),

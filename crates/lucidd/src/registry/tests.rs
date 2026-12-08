@@ -2360,3 +2360,72 @@ async fn catalog_slow_refresh_keeps_authorized_publisher() {
         "a slow catalog refresh must still surface the authorized publisher"
     );
 }
+
+#[tokio::test]
+async fn dht_publish_disabled_keeps_local_models_without_dht_writes() {
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+    registry.set_dht_publish_enabled(false);
+
+    let caps_a = sample_caps();
+    let mut caps_b = sample_caps();
+    caps_b.model_id = "private-local-model:7b".to_string();
+    caps_b.model_cid = ModelCid([0x77; 32]);
+
+    for caps in [&caps_a, &caps_b] {
+        registry
+            .register_installed_content(&caps.model_id, caps.model_cid, "gguf", 4096)
+            .await
+            .unwrap();
+        registry.advertise_loaded(caps.clone()).await.unwrap();
+    }
+
+    assert_eq!(
+        transport.put_count(),
+        0,
+        "local-only Auto mode must not publish aliases, advertisements, or catalogs to DHT"
+    );
+    assert_eq!(registry.local_models().len(), 2);
+    assert_eq!(registry.local_installed().len(), 2);
+
+    // Enabling Provide for only model A must publish model A without publishing model B.
+    registry
+        .sync_network_publication_for_models(true, Some(&[caps_a.model_id.clone()]))
+        .await
+        .unwrap();
+    let published_keys: Vec<Vec<u8>> = transport
+        .puts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert!(
+        published_keys.contains(&caps_a.model_cid.dht_key()),
+        "approved model A must be published"
+    );
+    assert!(
+        !published_keys.contains(&caps_b.model_cid.dht_key()),
+        "unapproved local-only model B must NOT be published when enabling model A"
+    );
+    assert!(
+        !published_keys.contains(&alias_dht_key(&caps_b.model_id).unwrap()),
+        "unapproved local-only model B alias must NOT be published when enabling model A"
+    );
+
+    // Subsequent imports after enabling model A must ALSO keep unapproved models local-only.
+    let puts_before_c = transport.put_count();
+    let mut caps_c = sample_caps();
+    caps_c.model_id = "later-private-model:8b".to_string();
+    caps_c.model_cid = ModelCid([0x88; 32]);
+    registry
+        .register_installed_content(&caps_c.model_id, caps_c.model_cid, "gguf", 4096)
+        .await
+        .unwrap();
+    registry.advertise_loaded(caps_c).await.unwrap();
+    assert_eq!(
+        transport.put_count(),
+        puts_before_c,
+        "later unapproved imports must NOT publish to DHT while only model A is approved"
+    );
+}

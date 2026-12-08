@@ -363,7 +363,9 @@ pub fn select_pinned_asset(os: &str, arch: &str, gpu_backend: &str) -> Option<Pi
         ("linux", "x86_64", "vulkan") => "linux-x86_64-vulkan",
         ("linux", "x86_64", _) => "linux-x86_64-cpu",
         ("linux", "aarch64", _) => "linux-aarch64-cpu",
-        ("windows", "x86_64", "vulkan") => "windows-x86_64-vulkan",
+        // Every modern Windows NVIDIA, AMD, and Intel driver ships `vulkan-1.dll`,
+        // so NVIDIA (`cuda`-probed) PCs use the pinned zero-CUDA-toolkit Vulkan build.
+        ("windows", "x86_64", "vulkan" | "cuda") => "windows-x86_64-vulkan",
         _ => return None,
     };
     PINNED_LLAMA_ASSETS
@@ -2469,9 +2471,11 @@ mod tests {
     }
 
     #[test]
-    fn windows_without_a_vulkan_gpu_still_has_no_pinned_download() {
+    fn windows_nvidia_uses_pinned_vulkan_while_cpu_and_arm64_stay_unpinned() {
+        let nvidia = select_pinned_asset("windows", "x86_64", "cuda").unwrap();
+        assert_eq!(nvidia.platform_id, "windows-x86_64-vulkan");
+        assert_eq!(nvidia.backend, "vulkan");
         assert!(select_pinned_asset("windows", "x86_64", "cpu").is_none());
-        assert!(select_pinned_asset("windows", "x86_64", "cuda").is_none());
         assert!(select_pinned_asset("windows", "aarch64", "vulkan").is_none());
     }
 

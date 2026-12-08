@@ -228,6 +228,7 @@ check_signed() {
     local info
     info="$(codesign -dvv "$target" 2>&1)" || die "$target is not signed"
     grep -q "Authority=Developer ID Application" <<<"$info" || die "$target is not signed with Developer ID Application"
+    grep -q "^TeamIdentifier=7JQGQ7CRH8$" <<<"$info" || die "$target is not signed with pinned Team ID 7JQGQ7CRH8"
     grep -q "^Timestamp=" <<<"$info" || die "$target has no secure timestamp"
     if [[ "$require_runtime" == "runtime" ]]; then
         grep -q "flags=.*runtime" <<<"$info" || die "$target is missing hardened runtime"
@@ -383,6 +384,15 @@ fi
 # ── Optional publish back to GitHub Release + refresh SHA256SUMS.txt ──────────
 
 if [[ -n "$PUBLISH_TAG" ]]; then
+    EXISTING_META="$(gh release view "$PUBLISH_TAG" --repo "$GH_REPO" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv')"
+    IFS=$'\t' read -r EXISTING_IS_DRAFT EXISTING_IS_PRERELEASE <<< "$EXISTING_META"
+    if [[ "$EXISTING_IS_DRAFT" != "true" && "$EXISTING_IS_PRERELEASE" != "true" ]]; then
+        die "refusing to clobber already-published stable release $PUBLISH_TAG"
+    fi
+    if [[ "$EXISTING_IS_DRAFT" == "true" && ( -z "$CLI_TARBALL" || -z "$APP_ZIP" ) ]]; then
+        die "refusing to publish draft release $PUBLISH_TAG unless both CLI tarball and Desktop LUCID.app were signed in this run"
+    fi
+
     step "Uploading signed macOS artifacts to $GH_REPO release $PUBLISH_TAG"
     gh release upload "$PUBLISH_TAG" "${SIGNED_ASSETS[@]}" --repo "$GH_REPO" --clobber
 
@@ -408,6 +418,10 @@ if [[ -n "$PUBLISH_TAG" ]]; then
     )
 
     gh release upload "$PUBLISH_TAG" "$ALL_ASSETS/SHA256SUMS.txt" --repo "$GH_REPO" --clobber
+    if [[ "$EXISTING_IS_DRAFT" == "true" ]]; then
+        step "Publishing draft release $PUBLISH_TAG atomically after signing and checksums"
+        gh release edit "$PUBLISH_TAG" --repo "$GH_REPO" --draft=false
+    fi
     step "Published signed macOS artifacts and updated SHA256SUMS.txt on $PUBLISH_TAG"
 else
     step "Done! Signed and notarized artifacts are in $OUT_DIR"

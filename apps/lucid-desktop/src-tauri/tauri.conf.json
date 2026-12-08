@@ -38,6 +38,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "licenseFile": "../../../LICENSE-AGPL-3.0",
+    "resources": {
+      "../../../LICENSE-AGPL-3.0": "LICENSE-AGPL-3.0",
+      "../../../LICENSE": "LICENSE-APACHE-2.0"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/64x64.png",

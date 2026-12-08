@@ -3,6 +3,7 @@
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
     chatHistoryApi,
+    mergeTurnEvidence,
     newUuid,
     streamChatMessage,
     toolsHubApi,
@@ -90,6 +91,7 @@
     call: ChatToolCall;
     displayName: string;
     source: string;
+    isRemote: boolean;
     resolve: (decision: ToolApprovalDecision) => void;
   }
 
@@ -1936,6 +1938,7 @@
     call: ChatToolCall,
     displayName: string,
     source: string,
+    isRemote = false,
   ): Promise<ToolApprovalDecision> {
     confirmingAlways = false;
     return new Promise((resolve) => {
@@ -1943,6 +1946,7 @@
         call,
         displayName,
         source,
+        isRemote,
         resolve: (decision) => {
           confirmingAlways = false;
           pendingApproval = null;
@@ -2407,7 +2411,9 @@
               assistant.content += chunk.delta;
               assistant.statusMessage = null;
             }
-            if (chunk.evidence) assistant.evidence = chunk.evidence;
+            if (chunk.evidence) {
+              assistant.evidence = mergeTurnEvidence(assistant.evidence, chunk.evidence);
+            }
           },
           activeTools,
           // Never ask for more output than the window has left after this
@@ -2424,7 +2430,7 @@
         noteCalibration(reply.usage?.prompt_tokens, fit.messages, activeTools, true);
         doneReason = reply.done_reason ?? null;
 
-        assistant.evidence = reply.evidence ?? (turn.continuation ? assistant.evidence : null);
+        assistant.evidence = mergeTurnEvidence(assistant.evidence, reply.evidence);
         assistant.model = selectedModel || assistant.model || null;
         if (reply.usage) {
           const prev = assistant.usage;
@@ -2503,7 +2509,7 @@
           let allowed = autoApproved;
           if (!autoApproved && (!isImageTool || spec?.source === "LUMEN · Engine")) {
             const approvalSource = turnIsLocal ? source : `${source} · Requested by Remote Peer`;
-            const decision = await requestToolApproval(call, displayName, approvalSource);
+            const decision = await requestToolApproval(call, displayName, approvalSource, !turnIsLocal);
             if (!turnIsLocal) {
               // Remote-requested tool calls are never persisted to session or always-allow lists.
               allowed = decision !== "deny";
@@ -4173,7 +4179,7 @@
               <div class="approval-head">
                 <div>
                   <strong>Allow tool: {pendingApproval.displayName}?</strong>
-                  <span class="tool-src">{pendingApproval.source} · {pendingApproval.call.function.name === "generate_image" ? "Approval required for this image" : "Approval required for this tool"}</span>
+                  <span class="tool-src">{pendingApproval.source} · {pendingApproval.isRemote ? "Explicit one-time approval required for remote peer" : pendingApproval.call.function.name === "generate_image" ? "Approval required for this image" : "Approval required for this tool"}</span>
                 </div>
               </div>
               {#if approvalArgs.length > 0}
@@ -4221,7 +4227,7 @@
                   >
                     Allow
                   </button>
-                  {#if pendingApproval.call.function.name !== "generate_image"}
+                  {#if !pendingApproval.isRemote && pendingApproval.call.function.name !== "generate_image"}
                   <button
                     type="button"
                     class="ghost small"

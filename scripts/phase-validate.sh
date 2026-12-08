@@ -93,7 +93,10 @@ sha256_file() {
 source_fingerprint() {
     (
         cd "$REPO_ROOT" || exit 1
-        local source_roots=(Cargo.toml Cargo.lock deny.toml crates scripts)
+        local source_roots=(Cargo.toml Cargo.lock deny.toml LICENSE LICENSE-AGPL-3.0 crates scripts)
+        if [[ -d apps/lucid-desktop ]]; then
+            source_roots+=(apps/lucid-desktop)
+        fi
         if [[ -d apps/lucid-macos ]]; then
             source_roots+=(apps/lucid-macos)
         fi
@@ -102,7 +105,7 @@ source_fingerprint() {
             hash_cmd=(sha256sum)
         fi
         find "${source_roots[@]}" \
-            -type d \( -name .build -o -name .swiftpm \) -prune \
+            -type d \( -name .build -o -name .swiftpm -o -name node_modules -o -name target -o -name dist -o -name gen -o -name binaries \) -prune \
             -o -type f -print0 \
             | LC_ALL=C sort -z \
             | xargs -0 "${hash_cmd[@]}" \
@@ -220,7 +223,8 @@ build_lucidd_release_bundle() {
     cp "$REPO_ROOT/target/release/lucidd" "$stage/bin/lucidd" || return 1
     cp "$REPO_ROOT/crates/lucidd/systemd/lucidd-relay.service" "$stage/systemd/" || return 1
     cp "$REPO_ROOT/crates/lucidd/systemd/infrastructure.env.example" "$stage/config/" || return 1
-    cp "$REPO_ROOT/LICENSE" "$stage/LICENSE" || return 1
+    cp "$REPO_ROOT/LICENSE-AGPL-3.0" "$stage/LICENSE" || return 1
+    cp "$REPO_ROOT/LICENSE" "$stage/LICENSE-APACHE-2.0" || return 1
     tar -C "$EVIDENCE_DIR" -czf "$EVIDENCE_DIR/$bundle_name.tar.gz" "$bundle_name"
 }
 
@@ -250,7 +254,11 @@ validate_lucidd_bundle_contents() {
     service_count="$(printf '%s\n' "$package_list" | awk '/\/systemd\/lucidd-relay.service$/ { count++ } END { print count + 0 }')"
     local config_count
     config_count="$(printf '%s\n' "$package_list" | awk '/\/config\/infrastructure.env.example$/ { count++ } END { print count + 0 }')"
-    [[ "$binary_count" -eq 1 && "$service_count" -eq 1 && "$config_count" -eq 1 ]] || return 1
+    local agpl_count
+    agpl_count="$(printf '%s\n' "$package_list" | awk '/\/LICENSE$/ { count++ } END { print count + 0 }')"
+    local apache_count
+    apache_count="$(printf '%s\n' "$package_list" | awk '/\/LICENSE-APACHE-2\.0$/ { count++ } END { print count + 0 }')"
+    [[ "$binary_count" -eq 1 && "$service_count" -eq 1 && "$config_count" -eq 1 && "$agpl_count" -eq 1 && "$apache_count" -eq 1 ]] || return 1
     printf '%s\n' "$package_list"
 }
 

@@ -35,7 +35,7 @@ use lucidd::reputation::{
 };
 use lucidd::router::queue::{SlotQueue, SlotQueueConfig};
 use lucidd::router::{
-    make_inbound_relay_handlers_with_queue_and_telemetry, RedundantVerificationConfig,
+    make_inbound_relay_handlers_with_providing_gate, RedundantVerificationConfig,
     Router as LucidRouter,
 };
 use lucidd::{
@@ -146,6 +146,10 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Generate or verify the persistent node identity file (without starting
+    /// the daemon) and print its PeerId. Used during one-time relay provisioning
+    /// so `--mode infrastructure` never silently mints a new identity on restart.
+    InitIdentity,
     /// Manage and preview Tier-1 Trusted-Circle pipeline sharding (`ShardWorker`).
     Cluster {
         #[command(subcommand)]
@@ -472,6 +476,12 @@ struct Cli {
     /// only with `--mode infrastructure`.
     #[arg(long, default_value_t = false)]
     no_autonat_server: bool,
+
+    /// Allow `--mode infrastructure` to create a brand-new identity file if
+    /// missing. Off by default in infrastructure mode so a missing key file on
+    /// a pinned cloud relay fails closed instead of silently rotating PeerId.
+    #[arg(long, default_value_t = false)]
+    init_identity: bool,
 
     /// Explicitly opt in to registering this node's relay address in the
     /// public worker rendezvous namespace (`phase-lucid-workers`). Default OFF
@@ -1673,8 +1683,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_identity_path()
             .map_err(|e| format!("could not resolve default identity path: {e}"))?,
     };
-    let node_identity = NodeIdentity::load_or_create(&identity_path)
-        .map_err(|e| format!("identity load_or_create({identity_path:?}): {e}"))?;
+    let node_identity = if effective_mode == NodeMode::Infrastructure && !cli.init_identity {
+        NodeIdentity::load(&identity_path).map_err(|e| {
+            format!(
+                "infrastructure mode requires an existing identity at {} (run `lucidd init-identity` or pass `--init-identity` once on initial setup): {e}",
+                identity_path.display()
+            )
+        })?
+    } else {
+        NodeIdentity::load_or_create(&identity_path)
+            .map_err(|e| format!("identity load_or_create({identity_path:?}): {e}"))?
+    };
     let _identity_lock = acquire_identity_instance_lock(&identity_path)?;
     tracing::info!(
         path = %identity_path.display(),
@@ -1903,22 +1922,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         transport.clone(),
         alias_replay_path,
     )?);
+    if matches!(effective_mode, NodeMode::ConsumeOnly) {
+        // Consume-only (including Tor Join-Only) permanently suppresses DHT
+        // publication so live control mutations can never advertise local models.
+        registry.lock_dht_publish_disabled();
+    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() && !node_cfg.providing_enabled {
+        // Local-only Auto mode keeps verified local models usable locally
+        // without publishing aliases or catalogs onto Kademlia until opted in.
+        registry.set_dht_publish_enabled(false);
+    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() {
+        // Auto mode with sharing enabled restricts DHT publication strictly to
+        // operator-approved models so private local models are never published
+        // on startup scans or subsequent imports.
+        registry.set_dht_allowed_models(Some(&node_cfg.approved_provide_models));
+    }
 
     // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
     // on first run with a fully-commented default.
     let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
-    if cli.mode == NodeMode::Auto && cli.worker.is_none() && !node_cfg.providing_enabled {
-        // Local-only Auto mode runs a local worker for the owner without
-        // permitting any inbound remote jobs until Provide is explicitly on.
-        if let Err(err) = policy.update_config(|pol| {
-            pol.serve_models.clear();
-        }) {
-            tracing::warn!(
-                error = %err,
-                "could not clear serve_models in policy.toml for local-only Auto mode"
-            );
-        }
-    }
     match policy.reconcile_approved_provide_models(
         node_cfg.providing_enabled,
         &node_cfg.approved_provide_models,
@@ -2400,13 +2421,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // consume-only nodes can't help anyone.
     let mut inference_stream_handler: Option<phase_net::JobRelayStreamHandler> = None;
     if let (Some(worker), Some(queue)) = (local_worker.clone(), slot_queue.clone()) {
-        let handlers = make_inbound_relay_handlers_with_queue_and_telemetry(
+        let auto_providing_gate =
+            (cli.mode == NodeMode::Auto && cli.worker.is_none()).then(|| node_config_store.clone());
+        let handlers = make_inbound_relay_handlers_with_providing_gate(
             worker,
             registry.clone(),
             policy.clone(),
             queue,
             monitor_telemetry.clone(),
             local_worker_uses_rpc_offload,
+            auto_providing_gate,
         );
         if let Err(e) = discovery.set_job_relay_handler(Some(handlers.batch)).await {
             tracing::warn!(error = %e, "set_job_relay_handler failed");
@@ -2925,7 +2949,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 tracing::info!(
                                     model = %model_id,
                                     cid = %caps.model_cid.to_hex(),
-                                    "verified and advertised local model"
+                                    dht_published = registry_for_hydration.dht_publish_enabled(),
+                                    "verified and registered local model"
                                 );
                             }
                             Err(error) => {
@@ -3101,6 +3126,25 @@ async fn run_cli_subcommand(
     node_config_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
+        Command::InitIdentity => {
+            let path = match identity_path {
+                Some(p) => p,
+                None => default_identity_path()
+                    .map_err(|e| format!("could not resolve default identity path: {e}"))?,
+            };
+            let existed = path.is_file();
+            let identity = NodeIdentity::load_or_create(&path)
+                .map_err(|e| format!("identity load_or_create({path:?}): {e}"))?;
+            let peer_id = lucidd::registry::peer_id_from_ed25519_pubkey(&identity.peer_id_bytes())
+                .map_err(|e| format!("derive peer id: {e}"))?;
+            println!(
+                "Identity {} : {}",
+                if existed { "verified" } else { "created " },
+                path.display()
+            );
+            println!("PeerId            : {peer_id}");
+            return Ok(());
+        }
         Command::Pi(args) => Ok(agent_launcher::run(agent_launcher::Agent::Pi, args).await?),
         Command::Opencode(args) => {
             Ok(agent_launcher::run(agent_launcher::Agent::OpenCode, args).await?)
@@ -4254,8 +4298,12 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].0, peer_b);
 
-        // 5. Default CLI leaves public rendezvous registration OFF.
+        // 5. Default CLI leaves public rendezvous registration and infrastructure init_identity OFF.
         let default_cli = Cli::try_parse_from(["lucidd"]).unwrap();
         assert!(!default_cli.register_public_rendezvous);
+        assert!(!default_cli.init_identity);
+
+        let init_cmd = Cli::try_parse_from(["lucidd", "init-identity"]).unwrap();
+        assert!(matches!(init_cmd.command, Some(Command::InitIdentity)));
     }
 }

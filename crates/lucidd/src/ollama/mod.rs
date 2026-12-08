@@ -3139,6 +3139,7 @@ async fn handle_control_provide(
                 .is_some_and(|p| p.trim() == m.path)
     });
 
+    let _mutation_guard = state.node_config.lock_mutations().await;
     let previous_cfg = state.node_config.snapshot();
     let updated = match state.node_config.update(|cfg| {
         cfg.onboarding_completed = true;
@@ -3213,15 +3214,38 @@ async fn handle_control_provide(
         pol.serve_models = serve_list;
     }) {
         tracing::error!(error = %err, "failed to sync policy after provide toggle; rolling back node.toml");
-        let _ = state.node_config.update(|cfg| {
-            *cfg = previous_cfg;
+        if let Err(rb_err) = state.node_config.update(|cfg| {
+            cfg.onboarding_completed = previous_cfg.onboarding_completed;
+            cfg.providing_enabled = previous_cfg.providing_enabled;
+            cfg.approved_provide_models = previous_cfg.approved_provide_models.clone();
+            cfg.approved_local_models = previous_cfg.approved_local_models.clone();
+            cfg.approved_model_sources = previous_cfg.approved_model_sources.clone();
             Ok(())
-        });
+        }) {
+            tracing::error!(error = %rb_err, "failed to roll back node.toml after policy sync failure");
+            return control_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": "Could not apply sharing policy change and rollback of node.toml also failed."}),
+            );
+        }
         return control_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error": "Could not apply sharing policy change; previous settings restored."}),
         );
     }
+    if let Err(err) = state
+        .registry
+        .sync_network_publication_for_models(
+            state.tor_socks5_proxy.is_none() && updated.providing_enabled,
+            Some(&updated.approved_provide_models),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "failed to sync DHT model publication after provide toggle");
+    }
+    // Release the config mutation lock before slow GGUF hashing/hot-import so
+    // concurrent Revoke, Pause, or Sharing-OFF requests are never blocked.
+    drop(_mutation_guard);
 
     // Hot-import into the content-addressed store when this daemon already has
     // an active store/worker so newly approved Ollama/LM-Studio/local models
@@ -3308,6 +3332,8 @@ async fn handle_control_pull(
             return control_response(StatusCode::BAD_REQUEST, serde_json::json!({"error": err}));
         }
     };
+    let mut trusted_publishers = state.consumer.authorized_circle_peers(&state.policy);
+    trusted_publishers.insert(*state.discovery.local_peer_id());
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PullProgress>(64);
     let drain = tokio::spawn(async move {
         let mut last = None;
@@ -3316,7 +3342,9 @@ async fn handle_control_pull(
         }
         last
     });
-    let result = plane.pull_selected(&req.model, selection, Some(tx)).await;
+    let result = plane
+        .pull_selected_with_trust(&req.model, selection, Some(trusted_publishers), Some(tx))
+        .await;
     let _ = drain.await;
     match result {
         Ok(installed) => control_response(
@@ -3494,6 +3522,7 @@ async fn handle_control_settings(
     }
 
     let local_peer_id = state.discovery.local_peer_id().to_string();
+    let _mutation_guard = state.node_config.lock_mutations().await;
     let prev_cfg = state.node_config.snapshot();
     let node_cfg = match state.node_config.update(|cfg| {
         if let Some(done) = req.onboarding_completed {
@@ -3615,6 +3644,13 @@ async fn handle_control_settings(
     }
 
     let pol_cfg = match state.policy.update_config(|pol| {
+        if let Some(enabled) = req.providing_enabled {
+            pol.serve_models = if enabled {
+                node_cfg.approved_provide_models.clone()
+            } else {
+                Vec::new()
+            };
+        }
         if let Some(pause) = req.manual_pause {
             pol.manual_pause = pause;
         }
@@ -3627,12 +3663,82 @@ async fn handle_control_settings(
     }) {
         Ok(cfg) => cfg,
         Err(err) => {
+            tracing::error!(error = %err, "failed to persist policy.toml in settings update; rolling back node.toml");
+            let rb_result = state.node_config.update(|cfg| {
+                if req.onboarding_completed.is_some() {
+                    cfg.onboarding_completed = prev_cfg.onboarding_completed;
+                }
+                if req.serve_model_content.is_some() {
+                    cfg.serve_model_content = prev_cfg.serve_model_content;
+                }
+                if req.cluster_enabled.is_some() {
+                    cfg.cluster_enabled = prev_cfg.cluster_enabled;
+                }
+                if req.cluster_rpc_peers.is_some() {
+                    cfg.cluster_rpc_peers = prev_cfg.cluster_rpc_peers.clone();
+                }
+                if req.cluster_tensor_split.is_some()
+                    || req.cluster_rpc_peers.is_some()
+                    || req.cluster_auto_split.is_some()
+                {
+                    cfg.cluster_tensor_split = prev_cfg.cluster_tensor_split.clone();
+                }
+                if req.cluster_auto_split.is_some() || req.cluster_tensor_split.is_some() {
+                    cfg.cluster_auto_split = prev_cfg.cluster_auto_split;
+                }
+                if req.cluster_spread_mode.is_some() {
+                    cfg.cluster_spread_mode = prev_cfg.cluster_spread_mode;
+                }
+                if req.cluster_pause_on_relayed.is_some() {
+                    cfg.cluster_pause_on_relayed = prev_cfg.cluster_pause_on_relayed;
+                }
+                if req.cluster_exclude_local.is_some() {
+                    cfg.cluster_exclude_local = prev_cfg.cluster_exclude_local;
+                }
+                if req.cluster_helper_budget_bytes.is_some() {
+                    cfg.cluster_helper_budget_bytes = prev_cfg.cluster_helper_budget_bytes;
+                }
+                if req.cluster_slice_overrides.is_some() {
+                    cfg.cluster_slice_overrides = prev_cfg.cluster_slice_overrides.clone();
+                }
+                if req.providing_enabled.is_some() {
+                    cfg.providing_enabled = prev_cfg.providing_enabled;
+                }
+                if req.device_name.is_some() {
+                    cfg.device_name = prev_cfg.device_name.clone();
+                }
+                if req.disk_budget_bytes.is_some() {
+                    cfg.disk_budget_bytes = prev_cfg.disk_budget_bytes;
+                }
+                if req.peer_labels.is_some() {
+                    cfg.peer_labels = prev_cfg.peer_labels.clone();
+                }
+                Ok(())
+            });
+            let msg = if let Err(rb_err) = rb_result {
+                tracing::error!(error = %rb_err, "failed to roll back node.toml after policy update failure");
+                format!("{err}; rollback of node.toml also failed: {rb_err}")
+            } else {
+                err.to_string()
+            };
             return control_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({"error": err.to_string()}),
+                serde_json::json!({"error": msg}),
             );
         }
     };
+    if node_cfg.providing_enabled != prev_cfg.providing_enabled {
+        if let Err(err) = state
+            .registry
+            .sync_network_publication_for_models(
+                state.tor_socks5_proxy.is_none() && node_cfg.providing_enabled,
+                Some(&node_cfg.approved_provide_models),
+            )
+            .await
+        {
+            tracing::warn!(error = %err, "failed to sync DHT model publication after settings update");
+        }
+    }
 
     control_response(
         StatusCode::OK,
@@ -4275,6 +4381,7 @@ async fn handle_control_revoke_peer(
             );
         }
     };
+    let _mutation_guard = state.node_config.lock_mutations().await;
     let summary = match state.consumer.revoke_peer(&peer_id) {
         Ok(summary) => summary,
         Err(err) => {
@@ -4299,15 +4406,31 @@ async fn handle_control_revoke_peer(
         });
         removed_allowlist = before.saturating_sub(pol.authorized_submitters.len());
     }) {
-        tracing::warn!(error = %err, "failed to prune revoked peer from policy allowlist");
+        tracing::error!(error = %err, "failed to prune revoked peer from policy allowlist");
+        return control_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "revoked": false,
+                "error": "Enrollment grants were cleared, but failed to update policy allowlist; peer revocation is incomplete."
+            }),
+        );
     }
     let peer_str = peer_id.to_string();
-    let _ = state.node_config.update(|cfg| {
+    if let Err(err) = state.node_config.update(|cfg| {
         cfg.cluster_rpc_peers
             .retain(|entry| !entry.contains(&peer_str));
         cfg.peer_labels.remove(&peer_str);
         Ok(())
-    });
+    }) {
+        tracing::error!(error = %err, "failed to prune revoked peer from node_config cluster_rpc_peers");
+        return control_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "revoked": false,
+                "error": "Enrollment and policy allowlist were cleared, but failed to update node cluster configuration; peer revocation is incomplete."
+            }),
+        );
+    }
     control_response(
         StatusCode::OK,
         serde_json::json!({

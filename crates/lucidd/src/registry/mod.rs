@@ -1408,6 +1408,23 @@ pub struct ModelRegistry {
     /// model CID from legacy single-key DHT queries, preventing repeated 10s
     /// Kademlia sweeps on back-to-back `/api/chat` requests.
     model_peers_cache: RwLock<HashMap<ModelCid, CachedModelPeers>>,
+    /// Controls whether locally loaded/installed models are published to the
+    /// Kademlia DHT (signed advertisements, signed aliases, and model catalog).
+    /// Local-only Auto mode and Consume-only mode disable publication until the
+    /// operator explicitly opts into sharing compute (`providing_enabled = true`).
+    dht_publish_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Hard process-lifetime lock preventing live toggles from re-enabling DHT
+    /// publication on a ConsumeOnly / Tor Join-Only daemon.
+    dht_publish_locked_off: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional allowlist of normalized model aliases permitted to be published
+    /// to the Kademlia DHT when `dht_publish_enabled` is true. `None` permits
+    /// all loaded/installed models (headless CLI `--worker` mode); `Some(set)`
+    /// restricts publication strictly to operator-approved models so private
+    /// local models are never published on startup or later imports.
+    dht_allowed_models: Arc<std::sync::RwLock<Option<HashSet<String>>>>,
+    /// Serializes DHT publication toggles against concurrent model imports so
+    /// disabling sharing cannot race an in-flight advertisement task insert.
+    dht_publish_gate: Arc<Mutex<()>>,
 }
 
 type CachedModelPeers = (Vec<(PeerId, ModelCapabilities)>, tokio::time::Instant);
@@ -1751,6 +1768,10 @@ impl ModelRegistry {
             known_publishers: Arc::new(std::sync::RwLock::new(None)),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
+            dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
+            dht_publish_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1831,7 +1852,234 @@ impl ModelRegistry {
             known_publishers: Arc::new(std::sync::RwLock::new(None)),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
+            dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
+            dht_publish_gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Permanently lock DHT publication off for the lifetime of this registry
+    /// (used for `ConsumeOnly` and `--tor-socks5` Join-Only nodes so live
+    /// control toggles can never re-enable DHT publication).
+    pub fn lock_dht_publish_disabled(&self) {
+        self.dht_publish_locked_off
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.dht_publish_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Control whether locally loaded/installed models publish advertisements,
+    /// signed aliases, and catalog records to the Kademlia DHT.
+    pub fn set_dht_publish_enabled(&self, enabled: bool) {
+        let effective = enabled
+            && !self
+                .dht_publish_locked_off
+                .load(std::sync::atomic::Ordering::Acquire);
+        self.dht_publish_enabled
+            .store(effective, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether DHT publication for local models is currently enabled.
+    pub fn dht_publish_enabled(&self) -> bool {
+        self.dht_publish_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Restrict DHT publication strictly to the given model aliases (or pass
+    /// `None` to allow all loaded/installed models when publication is enabled).
+    pub fn set_dht_allowed_models(&self, allowed_models: Option<&[String]>) {
+        let normalized = allowed_models.map(|list| {
+            list.iter()
+                .filter_map(|m| normalize_model_alias(m).ok())
+                .collect::<HashSet<String>>()
+        });
+        if let Ok(mut slot) = self.dht_allowed_models.write() {
+            *slot = normalized;
+        }
+    }
+
+    fn is_model_dht_publishable(&self, normalized_alias: &str) -> bool {
+        if !self.dht_publish_enabled() {
+            return false;
+        }
+        self.dht_allowed_models.read().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .is_none_or(|set| set.contains(normalized_alias))
+        })
+    }
+
+    /// Synchronize live DHT publication state when the operator toggles
+    /// sharing (`providing_enabled`) at runtime.
+    pub async fn sync_network_publication(&self, enabled: bool) -> Result<()> {
+        self.sync_network_publication_for_models(enabled, None)
+            .await
+    }
+
+    /// Synchronize live DHT publication state for a specific set of approved
+    /// model aliases (or all loaded/installed models when `allowed_models` is
+    /// `None`). Disabling cancels all active advertisement, alias, and catalog
+    /// refresh tasks (publishing an empty catalog only if this node had
+    /// previously advertised to the network). Enabling publishes only models
+    /// permitted by `allowed_models`, persists that allowlist for all future
+    /// imports, and stops advertising any non-approved models so enabling one
+    /// model never leaks metadata for other local-only models.
+    pub async fn sync_network_publication_for_models(
+        &self,
+        enabled: bool,
+        allowed_models: Option<&[String]>,
+    ) -> Result<()> {
+        let _gate = self.dht_publish_gate.lock().await;
+        self.set_dht_allowed_models(allowed_models);
+        let normalized_allowed: Option<HashSet<String>> = self
+            .dht_allowed_models
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let effective_enabled = enabled
+            && !self
+                .dht_publish_locked_off
+                .load(std::sync::atomic::Ordering::Acquire)
+            && normalized_allowed
+                .as_ref()
+                .is_none_or(|set| !set.is_empty());
+        self.set_dht_publish_enabled(effective_enabled);
+        if !effective_enabled {
+            let had_ads = {
+                let mut tasks = self.refresh_tasks.lock().await;
+                let had = !tasks.is_empty();
+                for (_, task) in tasks.drain() {
+                    task.abort();
+                }
+                had
+            };
+            {
+                let mut alias_tasks = self.alias_refresh_tasks.lock().await;
+                for (_, task) in alias_tasks.drain() {
+                    task.abort();
+                }
+            }
+            if let Some(task) = self.catalog_refresh_task.lock().await.take() {
+                task.abort();
+            }
+            if had_ads {
+                if let Err(error) = publish_model_catalog(
+                    &self.transport,
+                    &self.identity,
+                    &self.loaded,
+                    &self.installed,
+                    &self.refresh_tasks,
+                    &self.catalog_publication,
+                    &self.catalog_provider_announced,
+                )
+                .await
+                {
+                    if !error.is::<ProviderDiscoveryUnsupported>() {
+                        warn!(%error, "model catalog withdrawal publication failed");
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let is_allowed = |model_id: &str| {
+            normalized_allowed
+                .as_ref()
+                .is_none_or(|set| set.contains(model_id))
+        };
+
+        // Stop advertising any loaded or installed models not in the approved set.
+        let mut withdrew_any = false;
+        {
+            let loaded_map = self.loaded.read().await;
+            let mut tasks = self.refresh_tasks.lock().await;
+            let to_remove: Vec<ModelCid> = tasks
+                .keys()
+                .filter(|cid| {
+                    loaded_map
+                        .get(cid)
+                        .is_none_or(|caps| !is_allowed(&caps.model_id))
+                })
+                .copied()
+                .collect();
+            for cid in to_remove {
+                if let Some(task) = tasks.remove(&cid) {
+                    task.abort();
+                    withdrew_any = true;
+                }
+            }
+        }
+        {
+            let mut alias_tasks = self.alias_refresh_tasks.lock().await;
+            let to_remove: Vec<String> = alias_tasks
+                .keys()
+                .filter(|alias| !is_allowed(alias))
+                .cloned()
+                .collect();
+            for alias in to_remove {
+                if let Some(task) = alias_tasks.remove(&alias) {
+                    task.abort();
+                }
+            }
+        }
+
+        let installed_snapshot: Vec<InstalledModel> = self
+            .installed
+            .read()
+            .await
+            .values()
+            .filter(|installed| is_allowed(&installed.model_id))
+            .cloned()
+            .collect();
+        for installed in installed_snapshot {
+            let already_refreshing = self
+                .alias_refresh_tasks
+                .lock()
+                .await
+                .contains_key(&installed.model_id);
+            if !already_refreshing {
+                let sequence = {
+                    let mut sequences = self.local_alias_sequences.lock().await;
+                    next_local_sequence(&mut sequences, installed.model_id.clone())?
+                };
+                let alias_record = AliasRecord::new(
+                    &installed.model_id,
+                    installed.model_cid,
+                    &installed.format,
+                    installed.size_bytes,
+                    sequence,
+                )?;
+                self.publish_alias(alias_record).await?;
+                self.start_installed_alias_refresh(&installed).await?;
+            }
+        }
+
+        let loaded_snapshot: Vec<ModelCapabilities> = self
+            .loaded
+            .read()
+            .await
+            .values()
+            .filter(|caps| is_allowed(&caps.model_id))
+            .cloned()
+            .collect();
+        let mut published_any = false;
+        for mut caps in loaded_snapshot {
+            let already_advertising = self
+                .refresh_tasks
+                .lock()
+                .await
+                .contains_key(&caps.model_cid);
+            if !already_advertising {
+                caps.advertised_at = unix_ms_now();
+                caps.valid_until = caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
+                self.advertise_loaded_inner(caps).await?;
+                published_any = true;
+            }
+        }
+        if withdrew_any && !published_any {
+            self.refresh_network_catalog().await;
+        }
+        Ok(())
     }
 
     /// Mark `caps.model_cid` as loaded and start advertising. Returns
@@ -1842,6 +2090,11 @@ impl ModelRegistry {
     /// advertisement and restarts the refresh task — fine, since the
     /// new advertisement supersedes the old one anyway.
     pub async fn advertise_loaded(&self, caps: ModelCapabilities) -> Result<()> {
+        let _gate = self.dht_publish_gate.lock().await;
+        self.advertise_loaded_inner(caps).await
+    }
+
+    async fn advertise_loaded_inner(&self, caps: ModelCapabilities) -> Result<()> {
         if self
             .installed
             .read()
@@ -1855,6 +2108,12 @@ impl ModelRegistry {
             );
         }
         let cid = caps.model_cid;
+
+        if !self.is_model_dht_publishable(&caps.model_id) {
+            let mut loaded = self.loaded.write().await;
+            loaded.insert(cid, caps);
+            return Ok(());
+        }
 
         // 1. Sign + publish the initial advertisement.
         let ad = SignedModelAdvertisement::sign(caps.clone(), &self.identity)?;
@@ -1943,6 +2202,9 @@ impl ModelRegistry {
         advertised: bool,
     ) -> Result<()> {
         if advertised {
+            if !self.dht_publish_enabled() {
+                return Ok(());
+            }
             let running = self.refresh_tasks.lock().await.contains_key(model_cid);
             if running {
                 return Ok(());
@@ -1980,11 +2242,11 @@ impl ModelRegistry {
             loaded.remove(model_cid);
         }
         let mut tasks = self.refresh_tasks.lock().await;
-        if let Some(task) = tasks.remove(model_cid) {
-            task.abort();
-        }
+        let was_advertised = tasks.remove(model_cid).map(|task| task.abort()).is_some();
         drop(tasks);
-        self.refresh_network_catalog().await;
+        if was_advertised && self.dht_publish_enabled() {
+            self.refresh_network_catalog().await;
+        }
         Ok(())
     }
 
@@ -2282,6 +2544,7 @@ impl ModelRegistry {
         format: &str,
         size_bytes: u64,
     ) -> Result<InstalledModel> {
+        let _gate = self.dht_publish_gate.lock().await;
         let _registration = self.install_registration.lock().await;
         let normalized_alias = normalize_model_alias(alias)?;
         if let Some(existing) = self.installed.read().await.get(&normalized_alias) {
@@ -2332,22 +2595,25 @@ impl ModelRegistry {
             bail!("installed content size is outside the supported range");
         }
         validate_capability_token(format, "content format")?;
-        {
-            let tasks = self.alias_refresh_tasks.lock().await;
-            if tasks.len() >= MAX_LOCAL_CONTENT_REFRESH_TASKS {
-                bail!(
-                    "installed alias refresh task limit ({MAX_LOCAL_CONTENT_REFRESH_TASKS}) reached"
-                );
+        let publish_allowed = self.is_model_dht_publishable(&normalized_alias);
+        if publish_allowed {
+            {
+                let tasks = self.alias_refresh_tasks.lock().await;
+                if tasks.len() >= MAX_LOCAL_CONTENT_REFRESH_TASKS {
+                    bail!(
+                        "installed alias refresh task limit ({MAX_LOCAL_CONTENT_REFRESH_TASKS}) reached"
+                    );
+                }
             }
-        }
-        let sequence = {
-            let mut sequences = self.local_alias_sequences.lock().await;
-            next_local_sequence(&mut sequences, normalized_alias.clone())?
-        };
-        let alias_record =
-            AliasRecord::new(&normalized_alias, model_cid, format, size_bytes, sequence)?;
+            let sequence = {
+                let mut sequences = self.local_alias_sequences.lock().await;
+                next_local_sequence(&mut sequences, normalized_alias.clone())?
+            };
+            let alias_record =
+                AliasRecord::new(&normalized_alias, model_cid, format, size_bytes, sequence)?;
 
-        self.publish_alias(alias_record).await?;
+            self.publish_alias(alias_record).await?;
+        }
 
         let installed = InstalledModel {
             model_id: normalized_alias.clone(),
@@ -2360,7 +2626,9 @@ impl ModelRegistry {
             .write()
             .await
             .insert(normalized_alias, installed.clone());
-        self.start_installed_alias_refresh(&installed).await?;
+        if publish_allowed {
+            self.start_installed_alias_refresh(&installed).await?;
+        }
         Ok(installed)
     }
 

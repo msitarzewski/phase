@@ -462,8 +462,19 @@ impl Drop for ActivityGuard {
         }
     }
 }
-fn sweep_orphaned_lumen_job_dirs(state: &Path) {
-    let Ok(entries) = fs::read_dir(state) else {
+fn lumen_scratch_dir(state: &Path, identity: &NodeIdentity) -> PathBuf {
+    let key_hex = hex::encode(identity.verifying_key().to_bytes());
+    state.join(format!("lumen-jobs-{}", &key_hex[..16]))
+}
+
+fn sweep_orphaned_lumen_job_dirs(scratch_dir: &Path) {
+    let Ok(root_meta) = fs::symlink_metadata(scratch_dir) else {
+        return;
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(scratch_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -471,7 +482,7 @@ fn sweep_orphaned_lumen_job_dirs(state: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("lumen-job-") {
+        if !name_str.starts_with("lumen-job-") && !name_str.starts_with("lumen-helper-") {
             continue;
         }
         let path = entry.path();
@@ -505,7 +516,8 @@ impl ImageEngine {
         text_activator: Option<ModelActivator>,
         cluster: ClusterContext,
     ) -> Self {
-        sweep_orphaned_lumen_job_dirs(&state);
+        let scratch = lumen_scratch_dir(&state, &identity);
+        sweep_orphaned_lumen_job_dirs(&scratch);
         Self {
             state,
             identity,
@@ -517,6 +529,10 @@ impl ImageEngine {
             cluster: ImageCluster::new(cluster),
             activity: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn scratch_dir(&self) -> PathBuf {
+        lumen_scratch_dir(&self.state, &self.identity)
     }
 
     pub fn install_cluster_handlers(
@@ -790,7 +806,9 @@ impl ImageEngine {
             .try_send(json!({"type":"progress","fraction":null,"message":"Preparing image model"}));
         ensure!(!tx.is_closed(), "Image client cancelled");
         ensure_private_dir(&self.state)?;
-        let dir = worker::private_tempdir_in(&self.state, "lumen-job-")?;
+        let scratch = self.scratch_dir();
+        ensure_private_dir(&scratch)?;
+        let dir = worker::private_tempdir_in(&scratch, "lumen-job-")?;
         let runtime = config.runtime.context("Missing runtime")?;
         // Defer the distribution check until the worker's actual spawn
         // boundary rather than leaving a gap during model preparation.
@@ -1241,11 +1259,13 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            assert!(!fs::read_dir(state.path()).unwrap().any(|entry| entry
+            assert!(!fs::read_dir(engine.scratch_dir())
                 .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("lumen-job-")));
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("lumen-job-")));
             fs::remove_file(&marker).unwrap();
             drop(permit);
         }

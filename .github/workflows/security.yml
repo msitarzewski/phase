@@ -47,8 +47,10 @@ jobs:
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
 
-      - name: cargo audit
-        run: cargo audit
+      - name: cargo audit (workspace + desktop)
+        run: |
+          cargo audit
+          cargo audit --file apps/lucid-desktop/src-tauri/Cargo.lock
 
       # cargo-deny: advisories (mirrors audit), licenses, bans, sources.
       # `--warn unmaintained` downgrades unmaintained-crate findings from the
