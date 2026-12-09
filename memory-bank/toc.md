@@ -7,7 +7,7 @@
 
 ## Overview
 
-This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, the hardened LUCID v0.2 public-launch candidate (`main` at `8748f16` with verified one-click LUMEN image downloads and 3-machine/9-job live verification), the merged LUMEN and PLASM Trusted Circle integrations, and the 3-Wave Public Access & Open Compute Network Plan.
+This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, the hardened LUCID v0.2 public-launch candidate (`main` at `fd34cd1` with verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B3 default-OFF, stateless Web Chat Gateway, RTT/speed peer elevation, and pooled GPU telemetry), the merged LUMEN and PLASM Trusted Circle integrations, and the 3-Wave Public Access & Open Compute Network Plan.
 
 **Navigation**: This TOC is your starting point. Jump to specific files based on what you need.
 
@@ -25,8 +25,8 @@ This Memory Bank contains all project knowledge, decisions, patterns, plans, and
 | [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-08 |
 | [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-08 |
 | [plans/public-access-and-open-network-plan.md](./plans/public-access-and-open-network-plan.md) | 3-Wave Public Access & Open Network Plan | Milestone | 2026-12-08 |
-| [projectRules.md](./projectRules.md) | Coding standards | New patterns | 2025-11-08 |
-| [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-12-06 |
+| [projectRules.md](./projectRules.md) | Coding standards & Cross-Model Audit Protocol | New patterns | 2026-12-08 |
+| [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-12-08 |
 | [quick-start.md](./quick-start.md) | Common patterns, session data | Weekly | 2026-11-22 |
 
 ---

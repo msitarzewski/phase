@@ -1,7 +1,7 @@
 # Architectural Decisions: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-12-06
-**Version**: 0.7 (LUCID v0.2 — Pool-Aware Quorum, Two-Tier Memory Budget Ceiling, and Idle Subprocess Reaping)
+**Last Updated**: 2026-12-08
+**Version**: 0.8 (LUCID Public Access Waves 1–3, Total-Order Speed/RTT Elevation, Pooled GPU Telemetry, & Stateless Web Gateway)
 
 ---
 
@@ -1260,6 +1260,33 @@ Physical 3-GPU qualification of an 81 GB model (`deepseek-v4-flash:0731`) expose
 **Evidence**: The original November 2025 Phase Boot work included USB/VM media, discovery, signed manifests and content fetching, kexec and a Plasm hello-job path. Historical QEMU and hardware observations are documented in [progress](progress.md#2025-11-28-real-hardware-boot---extensive-testing). The current private-mode code intends ephemeral discovery and tmpfs state (`boot/initramfs/scripts/mode-handler.sh:249-329`), but historical implementation status is not December 2026 hardware/security acceptance. The merged LUMEN/PLASM development baseline is `7e3547a` (1,064 passing Rust tests and physical LUMEN qualification); the security gates from the preceding ADR still apply.
 
 **References**: [Mission](MISSION.md), [Phase Boot renewal roadmap](releases/boot/README.md#december-2026-renewal-roadmap), [multi-workload integration decision](#2026-12-06-multi-workload-engine-integration-opt-in-provision-and-staged-public-distribution).
+
+---
+
+### 2026-12-08: Three-Tier Public Pool Isolation, Total-Order Speed Elevation, Pooled GPU Telemetry & Stateless Web Gateway
+
+**Status**: Accepted (Waves 1–3 merged on `main` at `fd34cd1`; Public Pool toggles remain strictly default-OFF until Phase B4).
+
+**Context**:
+Enabling zero-friction public access ("download LUCID or open the web chat and start chatting immediately") requires exposing open community inference without ever weakening Local / Trusted Circle privacy, preemption guarantees, or Sybil resistance.
+
+**Decision**:
+- **Strict Tier Separation & Default-OFF Consent:** Keep `public_consume_enabled` and `public_donate_enabled` strictly independent and default-OFF (`crates/lucidd/src/node_config.rs`). Preempt public jobs immediately for Local and Trusted Circle callers via `SlotQueue::acquire_preempting_public` (`crates/lucidd/src/router/queue.rs`), enforce immutable `RouteVia::PublicPool` binding, isolate public replay state (`public_replay_cache`), restrict public execution to whole-model text-only requests, and require Desktop private chats to send `X-Lucid-No-Public-Fallback: true` so private prompts/tools/history never spill over to strangers.
+- **Total-Order Speed/RTT Ranking Within Reputation Bands:** Collect passive `libp2p::ping` RTT + reachability path (`Direct > DCUtR > Relayed`) in `phase-net` (`discovery/mod.rs`) and client-observed `token_chunks` throughput EWMA in `router/mod.rs`. Rank candidates with a pure total-order `CandidateRankKey` where integrity class tier, refusal-backoff status, and 10-point integrity score bands **strictly outrank** in-flight load, path, RTT, and throughput — mathematically preventing comparator cycles and preventing fast Sybils from displacing higher-reputation peers.
+- **Sybil-Capped, PII-Free Pooled GPU Telemetry:** Keep `SignedCatalog` wire format unchanged (public catalogs omit `size_bytes`). Compute `public_pool_network_stats` strictly over eligible, non-quarantined public peers by matching curated starter model CIDs first or parsing conservative parameter-scale footprints (capped at `128 GiB/peer`), and enforce a 3-provider privacy floor before surfacing aggregate `median_rtt_ms` / `avg_tok_per_s`.
+- **Stateless Web Chat Gateway Guardrails:** Require `--mode consume-only --ephemeral-identity` with private `0700` temporary sidecars whenever `--web-gateway-listen` is set (`crates/lucidd/src/main.rs`), enforcing SHA-256 hash-locked CSP, global (256) and per-IP (8) connection limits, 10s header/body timeouts, idle LRU rate-limit eviction, and a 5s `/health` + `/models` cache (`crates/lucidd/src/web_gateway.rs`).
+- **Phase B4 Boundary:** Dedicated per-session ephemeral libp2p transport swarms for Desktop nodes that simultaneously maintain a persistent Trusted Circle identity remain gated to Phase B4 before promoting Public Pool on by default.
+
+**Alternatives Considered**:
+1. Allowing self-reported VRAM fields in public catalogs — rejected (trivially spoofable by Sybils and breaks `postcard` wire compatibility).
+2. Pairwise `|score_a - score_b| <= 10` speed tie-breaking in `sort_by` — rejected (violates strict weak ordering / transitivity and can panic in Rust `slice::sort_by`).
+3. Allowing Desktop private chats to fall back to Public Pool automatically when local/circle peers are offline — rejected (could leak private system prompts, custom instructions, or conversation history to strangers).
+
+**Consequences**:
+- *Positive*: Zero-friction Day-0 local starter models and zero-login browser chat with honest provenance, live pooled GPU leader graphic, faster low-RTT peer elevation, and zero regression to Local/Trusted Circle security.
+- *Negative*: Desktop users opting into Public Pool prior to Phase B4 still share their node's transport PeerId at the libp2p layer (mitigated by keeping both public toggles OFF by default and clearly labeling Public Pool sessions pseudonymous; stateless web gateways are fully ephemeral today).
+
+**References**: `fd34cd1`; [public-access-and-open-network-plan.md](plans/public-access-and-open-network-plan.md); [261208_public-access-3waves.md](tasks/2026-12/261208_public-access-3waves.md); [projectRules.md](projectRules.md#cross-model-audit--hardening-protocol).
 
 ---
 

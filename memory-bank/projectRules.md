@@ -1,8 +1,8 @@
 # Project Rules: Phase Coding Standards
 
-**Last Updated**: 2025-11-08
-**Version**: 0.1
-**Status**: Initial Standards
+**Last Updated**: 2026-12-08
+**Version**: 0.2
+**Status**: Active Standards (updated with Cross-Model Audit & Hardening Protocol)
 
 ---
 
@@ -17,6 +17,7 @@
 7. [Documentation Standards](#documentation-standards)
 8. [Git & Version Control](#git--version-control)
 9. [Code Review Checklist](#code-review-checklist)
+10. [Cross-Model Audit & Hardening Protocol](#cross-model-audit--hardening-protocol)
 
 ---
 
@@ -718,6 +719,31 @@ As patterns emerge from code reviews, add them here with examples and rationale.
   decision recorded in `decisions.md`.
 - **Source policy**: only crates.io and path deps. Unknown registries and git
   sources are denied (supply-chain guard).
+
+---
+
+## Cross-Model Audit & Hardening Protocol
+
+**Context**: Every multi-wave feature integration, security-sensitive PR, or release-gating change using parallel worktrees, Glass tabs, and Agent Room.
+
+### 1. 3-Way Sharded Audit Slices (Fast ~2 min Passes)
+- **Never hand two auditors the entire diff.** Split read-only adversarial review across **three frontier models** on non-overlapping slices, instructing each auditor **not** to spawn recursive sub-reviewers unless its slice exceeds ~1,000 changed lines:
+  - **Codex** → state machines, cryptographic binding, TOCTOU / file-locking races, privacy & trust-tier boundaries
+  - **Claude Code** → systems, concurrency & preemption queues, network/rendezvous quotas, DoS & resource bounds
+  - **Gemini 4 Neon** → frontend/Svelte UX, Desktop IPC contracts, CLI/HTTP integration glue, accessibility & copy accuracy
+- Every finding must cite exact `file:line` and concrete exploit/failure mechanics.
+
+### 2. Red-to-Green Hardening Rule (No Uncovered Hardening Commits)
+- Every `BLOCKER` or `IMPORTANT` audit fix **must** land with a targeted regression test in the **same commit** (proving the bug before or asserting the exact invariant after).
+- Do not split security hardening into "patch now, write tests later" commits.
+- Follow-up verification re-audits must check both `fix_at` and `test_at` (`file:line`) for every closed finding.
+
+### 3. Agent Room Gate Contract
+- Before transitioning a wave's security gate task to `review`, posted evidence must record:
+  1. All 3 auditor handles and their assigned review slices.
+  2. A 1:1 mapping of `Finding → Fix (file:line) → Regression Test (file:line)`.
+  3. Clean automated QA counts across all affected crates and frontend suites.
+- Close all Glass tabs once audits are captured in Agent Room and merge only after explicit human approval.
 
 ---
 
