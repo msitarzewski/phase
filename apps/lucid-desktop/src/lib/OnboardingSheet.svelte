@@ -279,7 +279,7 @@
         </p>
         <ul class="client-checks">
           <li>Private local generation — never leaves your device</li>
-          <li>Stays inactive until you import a SafeTensors image model</li>
+          <li>Stays inactive until you download an image model in Models → Images</li>
           <li>Does not share image GPU capacity unless you opt in later</li>
         </ul>
       </section>

@@ -16,6 +16,8 @@
     type PeerEntry,
     type DesktopUpdateCheck,
     type ThemePreference,
+    type StarterModelItem,
+    type StarterModelsStatus,
   } from "./lib/api";
   import {
     connectionPathLabel,
@@ -650,6 +652,9 @@
     } else if (pendingProvideModel && !busy) {
       event.preventDefault();
       pendingProvideModel = null;
+    } else if (pendingStarterSetup && starterBusy === null) {
+      event.preventDefault();
+      pendingStarterSetup = null;
     } else if (showTourModal) {
       event.preventDefault();
       showTourModal = false;
@@ -969,6 +974,203 @@
       void refreshLumenStatus();
     }
   });
+
+  // Curated one-click starter text + vision models (verified by lucidd).
+  let starterStatus = $state<StarterModelsStatus | null>(null);
+  let starterBusy = $state<string | null>(null);
+  let starterError = $state<string | null>(null);
+  let starterExpanded = $state<boolean | null>(null);
+  let starterProbed = $state(false);
+  // Restarting the engine for a starter needs explicit consent, as providing does.
+  let pendingStarterSetup = $state<StarterModelItem | null>(null);
+  let starterPollInFlight = false;
+  // Responses apply in request order, so a slow reply never rolls the UI back
+  // to an older state or replays a completion.
+  let starterRequestSeq = 0;
+  let starterAppliedSeq = 0;
+  // Starters the user downloaded or set up this session; announced once ready.
+  const starterAwaitingReady = new Set<string>();
+  let starterDownload = $derived(starterStatus?.download ?? null);
+  let starterDownloadActive = $derived(starterDownload?.state === "downloading");
+  let starterLoading = $derived(
+    (starterStatus?.models ?? []).some((m) => m.setup === "loading"),
+  );
+  let recommendedStarter = $derived(
+    starterStatus?.models.find((m) => m.id === starterStatus?.recommended_id) ?? null,
+  );
+  // Welcome card: an in-flight/failed download, then one awaiting setup, then the pick.
+  let heroStarter = $derived.by(() => {
+    const models = starterStatus?.models ?? [];
+    const active = starterDownload
+      ? models.find((m) => m.id === starterDownload?.id)
+      : undefined;
+    return active ?? models.find((m) => m.installed && m.setup !== "ready") ?? recommendedStarter;
+  });
+  let starterInstalledCount = $derived(
+    (starterStatus?.models ?? []).filter((m) => m.installed).length,
+  );
+  // Expanded by default until this device has a local model of its own.
+  let starterSectionOpen = $derived(
+    starterExpanded ?? !(overview?.models ?? []).some((m) => m.on_device),
+  );
+
+  $effect(() => {
+    if (overview && !overview.status.tor_socks5_active && !starterProbed) {
+      starterProbed = true;
+      void refreshStarterModels();
+    }
+  });
+
+  $effect(() => {
+    // Fast while bytes move; slower while the engine verifies a saved model.
+    if (!starterDownloadActive && !starterLoading) return;
+    const timer = setInterval(
+      () => void pollStarterModels(),
+      starterDownloadActive ? 750 : 3000,
+    );
+    return () => clearInterval(timer);
+  });
+
+  async function loadStarterStatus(request: () => Promise<StarterModelsStatus>) {
+    const seq = ++starterRequestSeq;
+    const next = await request();
+    if (seq < starterAppliedSeq) return;
+    starterAppliedSeq = seq;
+    applyStarterStatus(next);
+  }
+
+  // Every status (poll, refresh or action reply) passes through here, so a
+  // finished download or a newly loaded model is noticed exactly once.
+  function applyStarterStatus(next: StarterModelsStatus) {
+    const previous = starterStatus;
+    starterStatus = next;
+    if (!previous) return;
+    const finished =
+      previous.download?.state === "downloading" && next.download?.state !== "downloading"
+        ? previous.download
+        : null;
+    if (finished && next.download?.state !== "error") {
+      const item = next.models.find((m) => m.id === finished.id);
+      if (item?.setup === "restart") {
+        showToast(`${item.name} is downloaded and verified. Choose Finish Setup to load it.`);
+      }
+    }
+    let becameReady = false;
+    for (const item of next.models) {
+      const before = previous.models.find((m) => m.id === item.id);
+      if (item.setup !== "ready" || !before || before.setup === "ready") continue;
+      becameReady = true;
+      if (starterAwaitingReady.delete(item.id)) {
+        showToast(`${item.name} is verified and ready to chat`);
+      }
+    }
+    if (becameReady) void handleReloadModels(true);
+  }
+
+  async function refreshStarterModels() {
+    if (overview?.status.tor_socks5_active) return;
+    try {
+      await loadStarterStatus(() => lucidApi.getStarterModels());
+      starterError = null;
+    } catch (err) {
+      starterError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function pollStarterModels() {
+    if (starterPollInFlight || overview?.status.tor_socks5_active) return;
+    starterPollInFlight = true;
+    try {
+      await loadStarterStatus(() => lucidApi.getStarterModels());
+    } catch {
+      // Transient while the engine restarts; the next tick retries.
+    } finally {
+      starterPollInFlight = false;
+    }
+  }
+
+  // Also finishes a `needs_register` model: lucidd re-verifies the files
+  // already on disk and registers them without touching the network.
+  async function handleStarterDownload(item: StarterModelItem) {
+    starterBusy = `download:${item.id}`;
+    starterError = null;
+    starterAwaitingReady.add(item.id);
+    try {
+      await loadStarterStatus(() => lucidApi.downloadStarterModel(item.id));
+    } catch (err) {
+      starterAwaitingReady.delete(item.id);
+      starterError = err instanceof Error ? err.message : String(err);
+    } finally {
+      starterBusy = null;
+    }
+  }
+
+  async function handleStarterCancel() {
+    starterBusy = "cancel";
+    starterError = null;
+    try {
+      await loadStarterStatus(() => lucidApi.cancelStarterModelDownload());
+      showToast("Starter model download cancelled");
+    } catch (err) {
+      starterError = err instanceof Error ? err.message : String(err);
+    } finally {
+      starterBusy = null;
+    }
+  }
+
+  async function handleStarterRemove(item: StarterModelItem) {
+    starterBusy = `remove:${item.id}`;
+    starterError = null;
+    starterAwaitingReady.delete(item.id);
+    try {
+      await loadStarterStatus(() => lucidApi.removeStarterModel(item.id));
+      await handleReloadModels(true);
+      showToast(`Removed ${item.name}`);
+    } catch (err) {
+      starterError = err instanceof Error ? err.message : String(err);
+    } finally {
+      starterBusy = null;
+    }
+  }
+
+  // Runs only from the consent dialog: a consume-only node loads a saved
+  // starter after the engine restarts with the pinned llama.cpp runtime
+  // (installed first if needed, as when providing).
+  async function finishStarterSetup(item: StarterModelItem) {
+    starterBusy = `finish:${item.id}`;
+    starterError = null;
+    try {
+      const runtime = overview?.probe?.runtime.status;
+      if (runtime && runtime !== "ready") {
+        runtimeBusy = true;
+        await lucidApi.setupRuntime(
+          runtime === "detected_unpinned" ? "pin_detected" : "download_pinned",
+          true,
+        );
+        runtimeBusy = false;
+      }
+      starterAwaitingReady.add(item.id);
+      overview = await lucidApi.restartDaemon();
+      pendingStarterSetup = null;
+      // The engine now verifies it ("loading"); polling announces "ready".
+      await loadStarterStatus(() => lucidApi.getStarterModels());
+      if (starterStatus?.models.find((m) => m.id === item.id)?.setup === "restart") {
+        starterAwaitingReady.delete(item.id);
+        starterError = `LUCID restarted, but its local llama.cpp engine did not start, so ${item.name} could not load.`;
+      }
+    } catch (err) {
+      starterError = err instanceof Error ? err.message : String(err);
+    } finally {
+      starterBusy = null;
+      runtimeBusy = false;
+    }
+  }
+
+  function starterProgressPct(item: StarterModelItem): number {
+    const dl = starterDownload;
+    if (!dl || dl.id !== item.id || dl.total_bytes <= 0) return 0;
+    return Math.min(100, Math.round((dl.downloaded_bytes / dl.total_bytes) * 100));
+  }
 
   async function handleCompleteOnboarding(args: {
     sharing_enabled: boolean;
@@ -1423,6 +1625,7 @@
     void handleReloadModels(true);
     if (!overview?.status.tor_socks5_active) {
       void refreshLumenStatus();
+      void refreshStarterModels();
     }
   }
 
@@ -2363,10 +2566,30 @@
                 Private, verifiable AI powered by your own devices and Trusted Circle. Enable a
                 model on this machine or join a circle invite to start chatting.
               </p>
+              {#if heroStarter && !overview?.status.tor_socks5_active}
+                <div class="starter-hero" role="group" aria-labelledby="starter-hero-name">
+                  <div class="starter-hero-eyebrow">
+                    {heroStarter.id === starterStatus?.recommended_id
+                      ? "Recommended for this device"
+                      : "Starter model"}
+                  </div>
+                  <div class="starter-hero-title">
+                    <span id="starter-hero-name" class="starter-hero-name">{heroStarter.name}</span>
+                    <span class="row-fit">{@render starterBadges(heroStarter)}</span>
+                  </div>
+                  <div class="starter-hero-meta">
+                    {heroStarter.description} · {formatBytes(heroStarter.total_bytes)} · SHA-256 verified
+                  </div>
+                  {@render starterControls(heroStarter, true)}
+                  {#if starterError}
+                    <div class="starter-error" role="alert">{starterError}</div>
+                  {/if}
+                </div>
+              {/if}
               <div class="consumer-actions">
                 <button
                   type="button"
-                  class="primary"
+                  class:primary={!heroStarter || Boolean(overview?.status.tor_socks5_active)}
                   onclick={() => handleOpenModels("text")}
                   disabled={!overview}
                 >
@@ -2939,6 +3162,63 @@
     </section>
   {/if}
 
+  {#if starterStatus && !overview?.status.tor_socks5_active}
+    <section class="starter-strip" aria-label="Starter models">
+      <button
+        type="button"
+        class="ghost starter-strip-head"
+        aria-expanded={starterSectionOpen}
+        aria-controls="starter-strip-grid"
+        onclick={() => (starterExpanded = !starterSectionOpen)}
+      >
+        <span class="starter-strip-title">Starter Models</span>
+        <span class="starter-strip-sub">One-click text + vision models · SHA-256 verified from Hugging Face</span>
+        <span class="badge" class:on={starterInstalledCount > 0}>
+          {starterDownloadActive
+            ? "Downloading…"
+            : starterInstalledCount === 0
+              ? "None installed"
+              : `${starterInstalledCount} installed`}
+        </span>
+        <svg
+          class="starter-chevron"
+          class:open={starterSectionOpen}
+          viewBox="0 0 20 20"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m6 8 4 4 4-4" />
+        </svg>
+      </button>
+      {#if starterSectionOpen}
+        {#if starterError}
+          <div class="starter-error" role="alert">{starterError}</div>
+        {/if}
+        <div class="starter-grid" id="starter-strip-grid">
+          {#each starterStatus.models as item (item.id)}
+            <div class="starter-tile" class:recommended={item.id === starterStatus.recommended_id}>
+              <div class="starter-tile-head">
+                <span class="starter-tile-name" title={item.description}>{item.name}</span>
+                {#if item.id === starterStatus.recommended_id}
+                  <span class="starter-reco">Recommended</span>
+                {/if}
+              </div>
+              <div class="row-fit">{@render starterBadges(item)}</div>
+              <div class="starter-tile-meta">
+                {formatBytes(item.total_bytes)} · {item.recommended_ram_gib} GB+ memory
+              </div>
+              {@render starterControls(item, false)}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
+
   <div class="workspace">
     <aside class="sidebar">
       <div class="sidebar-controls">
@@ -3281,6 +3561,139 @@
   </button>
 {/snippet}
 
+{#snippet starterBadges(item: StarterModelItem)}
+  {#if item.fits_local}
+    <span class="fit-chip local">Fits on this device</span>
+  {:else if item.fits_cluster}
+    <span class="fit-chip sharded" title="Runs across your Trusted Circle GPU pool">Cluster</span>
+  {:else}
+    <span class="fit-chip needs-memory">{item.recommended_ram_gib} GB+ memory</span>
+  {/if}
+  {#if item.supports_vision}
+    <span class="fit-chip vision" title="Understands images you attach in Chat">Vision</span>
+  {/if}
+{/snippet}
+
+{#snippet starterControls(item: StarterModelItem, prominent: boolean)}
+  {@const dl = starterDownload}
+  {@const isThis = starterDownloadActive && dl?.id === item.id}
+  {@const failed = dl?.state === "error" && dl.id === item.id}
+  {@const pct = starterProgressPct(item)}
+  {@const locked = starterBusy !== null || starterDownloadActive}
+  <div class="starter-controls">
+    {#if isThis && dl}
+      <div class="image-dl-progress">
+        <div
+          class="image-dl-track"
+          role="progressbar"
+          aria-label={`Downloading ${item.name}`}
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div class="image-dl-fill" style={`width: ${pct}%`}></div>
+        </div>
+        <div class="image-dl-meta">
+          <span>
+            {#if dl.phase === "cancelling"}
+              Cancelling…
+            {:else if dl.phase === "verifying"}
+              Verifying SHA-256 ({dl.file_index}/{dl.file_count})…
+            {:else if dl.phase === "registering"}
+              Adding to your models…
+            {:else}
+              Downloading file {dl.file_index}/{dl.file_count}
+            {/if}
+          </span>
+          <span class="mono">
+            {pct}% · {dl.downloaded_bytes > 0 ? formatBytes(dl.downloaded_bytes) : "0 B"} / {formatBytes(dl.total_bytes)}
+          </span>
+        </div>
+      </div>
+      <div class="starter-actions">
+        <button
+          type="button"
+          class="ghost small"
+          disabled={starterBusy === "cancel" || dl.phase === "cancelling" || dl.phase === "registering"}
+          onclick={() => void handleStarterCancel()}
+        >
+          Cancel
+        </button>
+      </div>
+    {:else}
+      {#if failed && dl?.error}
+        <div class="starter-error" role="alert">{dl.error}</div>
+      {/if}
+      <div class="starter-actions">
+        {#if item.setup === "ready"}
+          <span class="badge on">Installed</span>
+        {:else if item.setup === "loading"}
+          <span
+            class="badge"
+            title="LUCID’s engine is verifying the weights before listing the model in Chat"
+          >
+            Loading…
+          </span>
+        {:else if item.setup === "restart"}
+          <button
+            type="button"
+            class:primary={prominent}
+            disabled={locked}
+            title="Loads it on this device. LUCID asks before restarting its engine."
+            onclick={() => {
+              starterError = null;
+              pendingStarterSetup = item;
+            }}
+          >
+            {starterBusy === `finish:${item.id}` ? "Restarting…" : "Finish Setup"}
+          </button>
+        {:else if item.setup === "needs_register"}
+          <button
+            type="button"
+            class:primary={prominent}
+            disabled={locked}
+            title="Re-verifies the files already on this device and adds the model to Chat. Nothing is downloaded."
+            onclick={() => void handleStarterDownload(item)}
+          >
+            {starterBusy === `download:${item.id}` ? "Verifying…" : "Finish Setup"}
+          </button>
+        {:else}
+          <button
+            type="button"
+            class:primary={prominent}
+            disabled={locked || !item.fits_disk}
+            title={item.fits_disk
+              ? `Downloads ${formatBytes(item.total_bytes)} from Hugging Face; every file is SHA-256 verified`
+              : "Not enough free disk space"}
+            onclick={() => void handleStarterDownload(item)}
+          >
+            {#if starterBusy === `download:${item.id}`}
+              Starting…
+            {:else if failed}
+              Retry Download
+            {:else if prominent}
+              Download &amp; Chat
+            {:else}
+              Download
+            {/if}
+          </button>
+        {/if}
+        {#if item.installed || item.registered}
+          <button
+            type="button"
+            class="ghost small danger-link"
+            disabled={locked}
+            title="Removes it from LUCID and deletes its starter folder. A verified copy of the weights stays in LUCID’s local content store."
+            onclick={() => void handleStarterRemove(item)}
+          >
+            {starterBusy === `remove:${item.id}` ? "Removing…" : "Remove"}
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 <!-- Permission Confirmation Before Providing a Model -->
 {#if pendingProvideModel}
   <div class="backdrop">
@@ -3311,6 +3724,57 @@
           disabled={busy}
         >
           {runtimeBusy ? "Installing & verifying engine…" : "Allow & Start Providing"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Consent Before Restarting the Engine to Load a Starter Model -->
+{#if pendingStarterSetup}
+  {@const needsRuntime = Boolean(overview?.probe && overview.probe.runtime.status !== "ready")}
+  <div class="backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="starter-setup-title">
+      <div class="modal-head">
+        <h2 id="starter-setup-title">Load {pendingStarterSetup.name} on this device?</h2>
+        {@render modalCloseBtn(() => (pendingStarterSetup = null), starterBusy !== null)}
+      </div>
+      <p class="subtitle">
+        LUCID restarts its engine to load this verified model, so replies in progress will
+        stop. The model stays private to this device unless you choose to provide it.
+      </p>
+      {#if needsRuntime && overview?.probe}
+        <div class="card compact">
+          {#if overview.probe.runtime.status === "detected_unpinned"}
+            LUCID will verify and pin your existing <span class="mono">llama-server</span> by SHA-256.
+          {:else}
+            LUCID will download the official SHA-256-verified <span class="mono">llama-server</span>
+            ({overview.probe.runtime.downloadable_backend}, {formatBytes(overview.probe.runtime.downloadable_size_bytes ?? 0)})
+            into your private app sandbox.
+          {/if}
+        </div>
+      {/if}
+      {#if starterError}
+        <div class="starter-error" role="alert">{starterError}</div>
+      {/if}
+      <div class="modal-actions">
+        <button onclick={() => (pendingStarterSetup = null)} disabled={starterBusy !== null}>
+          Cancel
+        </button>
+        <button
+          class="primary"
+          onclick={() => pendingStarterSetup && finishStarterSetup(pendingStarterSetup)}
+          disabled={starterBusy !== null}
+        >
+          {#if runtimeBusy}
+            Installing &amp; verifying engine…
+          {:else if starterBusy !== null}
+            Restarting engine…
+          {:else if needsRuntime}
+            Install Engine &amp; Restart
+          {:else}
+            Restart &amp; Load
+          {/if}
         </button>
       </div>
     </div>
@@ -5279,6 +5743,170 @@
 
   .danger-link {
     color: var(--red);
+  }
+
+  /* Starter models: welcome recommendation card + Models → Text strip */
+  .starter-hero {
+    width: 100%;
+    box-sizing: border-box;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 14px 16px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-subtle);
+  }
+
+  .starter-hero-eyebrow {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+  }
+
+  .starter-hero-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .starter-hero-title .row-fit {
+    margin-top: 0;
+  }
+
+  .starter-hero-name {
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .starter-hero-meta,
+  .starter-tile-meta {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .starter-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .starter-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .starter-error {
+    font-size: 12px;
+    color: var(--red);
+    overflow-wrap: anywhere;
+  }
+
+  .starter-strip {
+    flex-shrink: 0;
+    padding: 8px 18px 12px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .starter-strip-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 4px 6px;
+    text-align: left;
+  }
+
+  .starter-strip-title {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .starter-strip-sub {
+    flex: 1;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .starter-chevron {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+    transition: transform 150ms ease;
+  }
+
+  .starter-chevron.open {
+    transform: rotate(180deg);
+  }
+
+  .starter-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+    max-height: 300px;
+    overflow-y: auto;
+  }
+
+  .starter-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+
+  .starter-tile.recommended {
+    border-color: var(--accent);
+  }
+
+  .starter-tile-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .starter-tile-name {
+    font-size: 13px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .starter-reco {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .starter-tile .starter-controls {
+    margin-top: auto;
   }
 
   .images-footer {

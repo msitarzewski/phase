@@ -188,6 +188,58 @@ export interface ProvideResponse {
   restart_required: boolean;
 }
 
+/** One pinned, SHA-256-verified starter text + vision model (lucidd catalog). */
+export interface StarterModelItem {
+  id: string;
+  name: string;
+  description: string;
+  recommended_ram_gib: number;
+  supports_vision: boolean;
+  total_bytes: number;
+  file_count: number;
+  /** Every pinned file is on disk at its exact size. */
+  installed: boolean;
+  /** Loaded in the local catalog and selectable in Chat. */
+  registered: boolean;
+  /** What this model needs next. */
+  setup: StarterSetupState;
+  fits_local: boolean;
+  fits_cluster: boolean;
+  fits_disk: boolean;
+}
+
+/**
+ * - `download`: not on disk yet.
+ * - `needs_register`: verified files without a saved registration; Finish
+ *   Setup re-verifies locally (no network) and adds it.
+ * - `restart`: saved; loads once the engine restarts with llama.cpp.
+ * - `loading`: saved; the engine is still verifying it after a start.
+ * - `ready`: listed in Chat.
+ */
+export type StarterSetupState = "download" | "needs_register" | "restart" | "loading" | "ready";
+
+export interface StarterDownloadState {
+  id: string;
+  name: string;
+  state: "downloading" | "error";
+  phase: "downloading" | "verifying" | "registering" | "cancelling";
+  downloaded_bytes: number;
+  total_bytes: number;
+  file_index: number;
+  file_count: number;
+  current_file: string;
+  error: string | null;
+}
+
+export interface StarterModelsStatus {
+  models: StarterModelItem[];
+  recommended_id: string;
+  download: StarterDownloadState | null;
+  local_worker_active: boolean;
+  /** Some installed starter has `setup: "restart"`. */
+  restart_required: boolean;
+}
+
 export interface InviteResponse {
   invitation: string;
   expires_at: number;
@@ -434,6 +486,12 @@ export const lucidApi = {
     }),
   cancelModelActivation: () =>
     invoke<{ status: string }>("cancel_model_activation"),
+  getStarterModels: () => invoke<StarterModelsStatus>("get_starter_models"),
+  downloadStarterModel: (id: string) =>
+    invoke<StarterModelsStatus>("download_starter_model", { id }),
+  cancelStarterModelDownload: () =>
+    invoke<StarterModelsStatus>("cancel_starter_model_download"),
+  removeStarterModel: (id: string) => invoke<StarterModelsStatus>("remove_starter_model", { id }),
   setupRuntime: (action: "pin_detected" | "download_pinned", confirmPermission: boolean) =>
     invoke<{ detail: string; runtime: RuntimeBinaryStatus }>("setup_runtime", {
       action,

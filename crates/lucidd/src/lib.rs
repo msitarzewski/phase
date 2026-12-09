@@ -33,6 +33,7 @@ pub mod router;
 pub mod runtime_manager;
 pub mod shard_plan;
 pub mod shard_worker;
+pub mod starter_models;
 pub mod updater;
 pub mod wasm_engine;
 pub mod web_gateway;
