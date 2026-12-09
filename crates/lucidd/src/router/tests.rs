@@ -4415,6 +4415,131 @@ async fn wan_sharded_model_delegates_to_enrolled_home_peer_unless_local_only_or_
     );
 }
 
+/// Exercise the actual Noise-authenticated public chat wire, including
+/// canary admission, with the persistent primary still connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_chat_and_canary_use_ephemeral_signer_and_never_fallback() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+    use crate::public_guard::{CanaryConfig, CanaryQualifier};
+    use phase_manifest::ManifestBuilder;
+
+    timeout(Duration::from_secs(15), async {
+        let client_identity = NodeIdentity::generate();
+        let worker_identity = NodeIdentity::generate();
+        let client_net = discovery_for(&client_identity);
+        let worker_net = discovery_for(&worker_identity);
+        let worker_peer = *worker_net.local_peer_id();
+        dial_loopback_fixture(&client_net, &worker_net).await;
+        let controller = Arc::new(EphemeralPublicTransport::dedicated(*client_net.local_peer_id()));
+        controller.reconcile(true).await.unwrap();
+        let ephemeral = controller.discovery().await.unwrap();
+        let ephemeral_peer = *ephemeral.local_peer_id();
+        assert_ne!(ephemeral_peer, *client_net.local_peer_id());
+        let address = worker_net.listen_addrs().await.unwrap().into_iter().next().unwrap();
+        ephemeral.dial_peer(&format!("{address}/p2p/{worker_peer}")).await.unwrap();
+
+        let dht = Arc::new(MockDht::default());
+        let worker_registry = Arc::new(ModelRegistry::new(worker_identity.clone(), dht.clone()));
+        worker_registry.set_dht_publish_enabled(false);
+        worker_registry.advertise_loaded(sample_caps("public-model", 1)).await.unwrap();
+        let donation = NodeConfigStore::in_memory(NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec!["public-model".into()],
+            ..Default::default()
+        });
+        assert!(worker_registry.publish_public_catalog(&donation.snapshot()).await.unwrap());
+        let registry = Arc::new(ModelRegistry::new(client_identity.clone(), dht));
+        registry.refresh_public_pool_peers(PeerId::random(), vec![
+            phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: worker_peer,
+                addresses: vec![address],
+                ttl_seconds: 120,
+            },
+        ]).await;
+        let config = NodeConfigStore::in_memory(NodeConfig {
+            public_consume_enabled: true,
+            ..Default::default()
+        });
+        let policy = Arc::new(PolicyEngine::new_for_tests(PolicyConfig::default(), PolicyState::default()));
+        let router = Router::new(None, registry, policy.clone(), client_identity.clone(), client_net)
+            .with_public_config(config.clone())
+            .with_public_transport(controller.clone());
+        let mut inbound = InboundRelayContext::new(
+            Arc::new(EchoWorker { identity: worker_identity.clone(), token_delay: Duration::ZERO }),
+            worker_registry,
+            policy,
+        );
+        inbound.public_config = Some(donation);
+        let handler = make_inbound_relay_stream_handler_with_context(inbound);
+        let (wire_tx, mut wire_rx) = tokio::sync::mpsc::unbounded_channel();
+        worker_net.set_job_relay_stream_handler(Some(Arc::new(move |peer, open, controls, frames| {
+            let manifest: SignedManifest<JobSpec> = serde_json::from_slice(&open.payload).unwrap();
+            wire_tx.send((peer, manifest)).unwrap();
+            handler(peer, open, controls, frames)
+        }))).unwrap();
+
+        let (decision, _) = router.route_public_only("public-model").await;
+        assert!(matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == worker_peer));
+        let job = inference_manifest(&client_identity, &loaded_test_model_cid(), Some(8));
+        let public_job = router.sign_for_route(
+            &decision,
+            ManifestBuilder::new(job.payload.clone())
+                .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5)),
+            &client_identity,
+        ).await.unwrap();
+        assert!(signer_matches_peer(&public_job.signer_pubkey, ephemeral_peer));
+
+        // A real canary reaches the worker from the ephemeral identity.
+        // EchoWorker reverses the challenge rather than answering, so
+        // qualification fails and the actual user prompt is withheld.
+        let qualified_router = router.clone().with_canary_qualifier(Arc::new(
+            CanaryQualifier::new(CanaryConfig { probe_timeout: Duration::from_secs(5), ..Default::default() }).unwrap()
+        ));
+        assert!(qualified_router.execute(&decision, public_job).await.is_err());
+        let (peer, canary) = wire_rx.recv().await.unwrap();
+        assert_eq!(peer, ephemeral_peer);
+        assert!(canary.verify_for_remote_execution().is_ok());
+        assert!(signer_matches_peer(&canary.signer_pubkey, ephemeral_peer));
+        assert_ne!(
+            serde_json::to_vec(&canary.payload).unwrap(),
+            serde_json::to_vec(&job.payload).unwrap(),
+        );
+        assert!(wire_rx.try_recv().is_err());
+
+        // Library callers may submit an already-signed local manifest.
+        // Its exact job hash and expiry survive the dispatch-bound re-sign.
+        let job_hash = job.manifest_hash().unwrap();
+        let (handle, mut events, _) = router.execute(&decision, job.clone()).await.unwrap();
+        let mut text = Vec::new();
+        while let Some(event) = futures::StreamExt::next(&mut events).await {
+            if let JobEvent::Output(chunk) = event {
+                text.extend_from_slice(&chunk.data);
+            }
+        }
+        assert_eq!(text, b"ih");
+        assert!(handle.finish().await.is_ok());
+        let (peer, sent_job) = wire_rx.recv().await.unwrap();
+        assert_eq!(peer, ephemeral_peer);
+        assert!(sent_job.verify_for_remote_execution().is_ok());
+        assert!(signer_matches_peer(&sent_job.signer_pubkey, ephemeral_peer));
+        assert!(!signer_matches_peer(&sent_job.signer_pubkey, peer_id_of(&client_identity)));
+        assert_eq!(sent_job.manifest_hash().unwrap(), job_hash);
+        assert_eq!(sent_job.expires_at, job.expires_at);
+
+        // Even with public consent and a routable cached provider, no
+        // public request may go out if transport is absent or stopped.
+        let mut missing = router.clone();
+        missing.public_transport = None;
+        assert!(matches!(missing.execute(&decision, job.clone()).await,
+            Err(RouterError::Refused { reason }) if reason.contains("ephemeral transport is unavailable")));
+        controller.reconcile(false).await.unwrap();
+        assert!(matches!(router.execute(&decision, job).await,
+            Err(RouterError::Refused { reason }) if reason.contains("ephemeral transport is unavailable")));
+        assert!(wire_rx.try_recv().is_err());
+    }).await.expect("public chat isolation integration deadline");
+}
+
 /// Real loopback Noise transport + bridge callback, with the namespace's
 /// signature-verified (empty) text catalog proving that bridge-only providers
 /// never become public inference candidates.
@@ -4431,6 +4556,16 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     let client_net = discovery_for(&client_identity);
     let worker_peer = *worker_net.local_peer_id();
     dial_loopback_fixture(&client_net, &worker_net).await;
+    let public_transport = Arc::new(EphemeralPublicTransport::dedicated(*client_net.local_peer_id()));
+    public_transport.reconcile(true).await.unwrap();
+    let ephemeral_net = public_transport.discovery().await.unwrap();
+    let ephemeral_peer = *ephemeral_net.local_peer_id();
+    assert_ne!(ephemeral_peer, *client_net.local_peer_id());
+    // The worker is already listening and the primary is connected. If
+    // public routing silently fell back to it, the observed signer/peer
+    // assertions below would catch the leak even if the RPC succeeded.
+    let addr = worker_net.listen_addrs().await.unwrap().into_iter().next().unwrap();
+    ephemeral_net.dial_peer(&format!("{addr}/p2p/{worker_peer}")).await.unwrap();
 
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_callback = calls.clone();
@@ -4494,16 +4629,32 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
         PolicyState::default(),
     ));
     let queue = SlotQueue::with_policy(SlotQueueConfig::default(), worker_policy.clone());
+    let handler = make_capability_relay_handler(
+        None,
+        bridge.clone(),
+        None,
+        queue,
+        worker_identity.clone(),
+        worker_policy.clone(),
+        worker_config.clone(),
+    );
+    let public_senders = Arc::new(StdMutex::new(Vec::new()));
+    let observed = public_senders.clone();
     worker_net
-        .set_job_relay_stream_handler(Some(make_capability_relay_handler(
-            None,
-            bridge.clone(),
-            None,
-            queue,
-            worker_identity.clone(),
-            worker_policy.clone(),
-            worker_config.clone(),
-        )))
+        .set_job_relay_stream_handler(Some(Arc::new(move |peer, open, controls, frames| {
+            let job: SignedManifest<JobSpec> = serde_json::from_slice(&open.payload).unwrap();
+            let is_public = matches!(&job.payload,
+                JobSpec::Capability(phase_protocol::CapabilityJobSpec::Catalog {
+                    requested_scope: ShareScope::PublicPool, ..
+                } | phase_protocol::CapabilityJobSpec::Invoke {
+                    requested_scope: ShareScope::PublicPool, ..
+                })
+            );
+            if is_public {
+                observed.lock().unwrap().push((peer, job));
+            }
+            handler(peer, open, controls, frames)
+        })))
         .unwrap();
 
     let client_registry = Arc::new(ModelRegistry::new(
@@ -4559,7 +4710,8 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
             client_net.clone(),
         )
         .with_remote_access(Some(consumer.clone()), false)
-        .with_public_config(client_config.clone()),
+        .with_public_config(client_config.clone())
+        .with_public_transport(public_transport.clone()),
     );
     let app = crate::ollama::router(
         crate::ollama::AppState {
@@ -4621,7 +4773,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     private_request.allow_public_pool = None;
     let mut invalid = private_request.clone();
     invalid.params = serde_json::json!({"text": "Hello", "unsupported": true});
-    assert!(router.preflight_remote_capability(&offers[0], &invalid).is_err());
+    assert!(router.preflight_remote_capability(&offers[0], &invalid).await.is_err());
     let invalid_request = axum::http::Request::builder()
         .method("POST")
         .uri("/api/lucid/capabilities/invoke")
@@ -4680,6 +4832,17 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     assert_eq!(body["provider_name"], "Public capability provider");
     assert_eq!(body["artifact_sha256"], hex::encode(Sha256::digest(b"Bonjour")));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    {
+        let public_senders = public_senders.lock().unwrap();
+        assert!(public_senders.iter().any(|(_, job)| matches!(&job.payload,
+            JobSpec::Capability(phase_protocol::CapabilityJobSpec::Invoke { .. }))));
+        for (peer, job) in public_senders.iter() {
+            assert_eq!(*peer, ephemeral_peer);
+            assert!(job.verify_for_remote_execution().is_ok());
+            assert!(signer_matches_peer(&job.signer_pubkey, ephemeral_peer));
+            assert!(!signer_matches_peer(&job.signer_pubkey, peer_id_of(&client_identity)));
+        }
+    }
 
     worker_config.update(|config| { config.public_donate_bridged_capabilities = false; Ok(()) }).unwrap();
     assert!(router
@@ -4689,6 +4852,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     assert!(router.remote_capabilities().await.is_empty());
     worker_config.set_public_donate_enabled(false).unwrap();
     client_config.set_public_consume_enabled(false).unwrap();
+    public_transport.reconcile(false).await.unwrap();
     assert!(router.remote_capabilities().await.is_empty());
     client_policy
         .update_config(|policy| {

@@ -1740,10 +1740,28 @@ impl ModelRegistry {
     /// queried rendezvous server. Namespace membership alone is not enough:
     /// every returned provider must publish a valid signer-bound public
     /// catalog before it is considered a candidate.
+    #[cfg(test)]
     pub async fn refresh_public_pool_peers(
         &self,
         rendezvous_server: PeerId,
         registrations: Vec<phase_net::discovery::RendezvousPeer>,
+    ) {
+        self.refresh_public_pool_peers_via(
+            rendezvous_server,
+            registrations,
+            self.transport.clone(),
+        )
+        .await;
+    }
+
+    /// The caller must supply the public consumer's transport, never the
+    /// persistent registry transport: Kademlia lookups can themselves dial
+    /// public providers, even before a chat is dispatched.
+    pub async fn refresh_public_pool_peers_via(
+        &self,
+        rendezvous_server: PeerId,
+        registrations: Vec<phase_net::discovery::RendezvousPeer>,
+        public_transport: Arc<dyn DhtTransport>,
     ) {
         let own_peer = peer_id_from_ed25519_pubkey(&self.identity.verifying_key().to_bytes()).ok();
         let now = unix_ms_now();
@@ -1768,7 +1786,7 @@ impl ModelRegistry {
         randomize_peer_window(&mut peers, MAX_CATALOG_PUBLISHERS);
         let mut fetches = stream::iter(peers)
             .map(|publisher| {
-                let transport = self.transport.clone();
+                let transport = public_transport.clone();
                 async move {
                     let res = tokio::time::timeout(
                         Duration::from_secs(5),
@@ -4894,6 +4912,12 @@ mod public_catalog_tests {
             .await;
         assert!(!consumer.is_public_pool_peer(&peer));
         registration.namespace = phase_net::discovery::PUBLIC_POOL_NAMESPACE.into();
+        // A dual-role node must never consume its own public donation.
+        donor
+            .refresh_public_pool_peers_via(relay, vec![registration.clone()], transport.clone())
+            .await;
+        assert!(!donor.is_public_pool_peer(&peer));
+        assert!(donor.public_capability_publishers().is_empty());
         consumer
             .refresh_public_pool_peers(relay, vec![registration.clone()])
             .await;

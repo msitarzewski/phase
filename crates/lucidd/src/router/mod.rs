@@ -86,6 +86,7 @@ const INBOUND_RELAY_JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 use crate::consumer::ConsumerControl;
 use crate::policy::{PauseReason, PolicyDecision, PolicyEngine};
+use crate::public_guard::{EphemeralPublicTransport, PublicTransportLease};
 use crate::registry::{
     normalize_model_alias, ModelCapabilities, ModelCid, ModelRegistry, PublicTextPlacement,
 };
@@ -502,6 +503,7 @@ pub struct Router {
     consumer: Option<Arc<ConsumerControl>>,
     allow_open_peers: bool,
     public_config: Option<Arc<crate::node_config::NodeConfigStore>>,
+    public_transport: Option<Arc<EphemeralPublicTransport>>,
     local_worker_uses_rpc_offload: bool,
     resident_models: ResidentModels,
     redundant_config: RedundantVerificationConfig,
@@ -594,6 +596,39 @@ impl Drop for InFlightPeerGuard {
     }
 }
 
+const PUBLIC_TRANSPORT_UNAVAILABLE: &str = "public pool ephemeral transport is unavailable";
+
+fn public_transport_unavailable() -> RouterError {
+    RouterError::Refused {
+        reason: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+    }
+}
+
+/// Preserve the job identifier and expiry when replacing a locally signed
+/// envelope at the dispatch boundary. Never refresh an expired manifest or
+/// turn an invalid signature into a valid one.
+fn bind_public_manifest(
+    job: SignedManifest<JobSpec>,
+    identity: &NodeIdentity,
+) -> Result<SignedManifest<JobSpec>, RouterError> {
+    job.verify_for_remote_execution()
+        .map_err(|_| RouterError::Refused {
+            reason: "invalid public job manifest".into(),
+        })?;
+    if job.signer_pubkey == hex::encode(identity.verifying_key().to_bytes()) {
+        return Ok(job);
+    }
+    let mut builder = phase_manifest::ManifestBuilder::new(job.payload)
+        .schema_version(job.schema_version)
+        .created_at(job.created_at);
+    if let Some(expires_at) = job.expires_at {
+        builder = builder.expires_at(expires_at);
+    }
+    builder
+        .sign_with(identity)
+        .map_err(|e| RouterError::Relay(format!("sign public job: {e}")))
+}
+
 impl Router {
     /// Build a router.
     ///
@@ -618,6 +653,7 @@ impl Router {
             consumer: None,
             allow_open_peers: false,
             public_config: None,
+            public_transport: None,
             local_worker_uses_rpc_offload: false,
             resident_models: ResidentModels::none(),
             redundant_config: RedundantVerificationConfig::default(),
@@ -675,6 +711,69 @@ impl Router {
         self
     }
 
+    /// Attach the dedicated public consumer transport. Absence is deliberately
+    /// fail-closed, including for library callers constructing a Router.
+    pub fn with_public_transport(mut self, transport: Arc<EphemeralPublicTransport>) -> Self {
+        self.public_transport = Some(transport);
+        self
+    }
+
+    pub(crate) fn public_transport(&self) -> Option<&Arc<EphemeralPublicTransport>> {
+        self.public_transport.as_ref()
+    }
+
+    async fn acquire_public_transport(&self) -> Result<PublicTransportLease, RouterError> {
+        if !self.public_consuming() {
+            return Err(RouterError::Refused {
+                reason: "public community pool consumption is disabled".into(),
+            });
+        }
+        let transport = self
+            .public_transport
+            .as_ref()
+            .ok_or_else(public_transport_unavailable)?;
+        transport
+            .acquire()
+            .await
+            .map_err(|_| public_transport_unavailable())
+    }
+
+    async fn public_transport_active(&self) -> bool {
+        if let Some(transport) = &self.public_transport {
+            self.public_consuming() && transport.active().await
+        } else {
+            false
+        }
+    }
+
+    async fn public_transport_metrics(&self) -> HashMap<PeerId, phase_net::PeerTransportMetrics> {
+        if let Some(transport) = &self.public_transport {
+            if let Some(discovery) = transport.discovery().await {
+                return discovery.peer_transport_metrics();
+            }
+        }
+        HashMap::new()
+    }
+
+    /// Use the selected route's signing identity before creating any HTTP
+    /// job envelope; dispatch rechecks this identity at the wire boundary.
+    pub(crate) async fn sign_for_route(
+        &self,
+        decision: &RouteDecision,
+        builder: phase_manifest::ManifestBuilder<JobSpec>,
+        local_identity: &NodeIdentity,
+    ) -> Result<SignedManifest<JobSpec>, RouterError> {
+        if matches!(decision.via, RouteVia::PublicPool { .. }) {
+            let transport = self.acquire_public_transport().await?;
+            return builder
+                .sign_with(&transport.identity)
+                .map_err(|e| RouterError::Relay(format!("sign public job: {e}")));
+        }
+        builder
+            .sign_with(local_identity)
+            .map_err(|e| RouterError::Relay(format!("sign job: {e}")))
+    }
+
     /// Attach a budgeted canary qualifier so new public-pool providers pass
     /// a deterministic probe before receiving real user prompts.
     pub fn with_canary_qualifier(
@@ -720,18 +819,27 @@ impl Router {
                 None,
             );
         }
+        if !self.public_transport_active().await {
+            return (
+                RouteDecision {
+                    local_only: false,
+                    via: RouteVia::Refused {
+                        reason: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+                    },
+                    model_id: model_id.to_string(),
+                    fallback_peers: Vec::new(),
+                    explanation: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+                },
+                None,
+            );
+        }
         let remote_alias = normalize_model_alias(model_id).unwrap_or_else(|_| model_id.to_string());
         let authorized_issuers = self.authorized_issuers();
-        let offers: Vec<_> = self
+        let offers = self
             .registry
             .find_public_pool_peers_by_model_id(&remote_alias)
-            .await
-            .into_iter()
-            .filter(|(peer, _)| {
-                self.peer_tier(peer, &authorized_issuers) == Some(PeerTier::PublicPool)
-            })
-            .collect();
-        let candidates = self.eligible_remote_candidates(offers, &authorized_issuers, true);
+            .await;
+        let candidates = self.eligible_public_candidates(offers, &authorized_issuers);
         let (peers, ranking_explanation) = self.rank_remote_candidates(candidates).await;
         if let Some((peer_id, caps)) = peers.into_iter().next() {
             return (
@@ -782,6 +890,7 @@ impl Router {
         if cfg!(test)
             && self.public_config.is_none()
             && self.allow_open_peers
+            && !self.registry.is_public_pool_peer(peer)
             && self.remote_peer_allowed(peer, issuers, true)
         {
             return Some(PeerTier::TrustedCircle);
@@ -789,29 +898,19 @@ impl Router {
         None
     }
 
-    fn eligible_remote_candidates(
+    fn eligible_public_candidates(
         &self,
         offers: Vec<(PeerId, ModelCapabilities)>,
         issuers: &HashSet<PeerId>,
-        public_text: bool,
     ) -> Vec<(PeerId, ModelCapabilities)> {
-        let mut trusted = Vec::new();
-        let mut public = Vec::new();
-        for offer in offers {
-            match self.peer_tier(&offer.0, issuers) {
-                Some(PeerTier::TrustedCircle) => trusted.push(offer),
-                Some(PeerTier::PublicPool) if public_text && offer.1.supports_chat() => {
-                    public.push(offer)
-                }
-                _ => {}
-            }
-        }
-        // Never include public strangers in a Trusted Circle failover chain.
-        if trusted.is_empty() {
-            public
-        } else {
-            trusted
-        }
+        // Public rendezvous metadata may not authorize a trusted-circle
+        // dispatch — even if a grant changes while ranking these offers.
+        offers
+            .into_iter()
+            .filter(|(peer, caps)| {
+                self.peer_tier(peer, issuers) == Some(PeerTier::PublicPool) && caps.supports_chat()
+            })
+            .collect()
     }
 
     /// Mark the local worker as using Tier-1 RPC layer offload (`--llama-rpc-servers`).
@@ -966,13 +1065,18 @@ impl Router {
         offers.retain(|(_, caps)| {
             eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
         });
-        if offers.is_empty() && !requires_tools && !requires_vision && self.public_consuming() {
+        let public_candidates =
+            offers.is_empty() && !requires_tools && !requires_vision && self.public_consuming();
+        if public_candidates {
+            if !self.public_transport_active().await {
+                return None;
+            }
             offers = self.registry.public_pool_offers().await;
             let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
             offers.retain(|(_, caps)| {
                 eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
             });
-            offers = self.eligible_remote_candidates(offers, &authorized, true);
+            offers = self.eligible_public_candidates(offers, &authorized);
         }
         // A model alias used by two authorized publishers for different
         // weights is ambiguous. CID requests can still select either one.
@@ -1006,7 +1110,7 @@ impl Router {
         let (peers, explanation) = self.rank_remote_candidates(peers).await;
         let mut peers = peers.into_iter();
         let (peer_id, caps) = peers.next()?;
-        let is_public = self.peer_tier(&peer_id, &authorized) == Some(PeerTier::PublicPool);
+        let is_public = public_candidates;
         Some(ReadyChatModel {
             decision: RouteDecision {
                 local_only,
@@ -1360,16 +1464,31 @@ impl Router {
             after_tools > peers.len() || (local_vision_filtered && has_local_worker);
         let tool_filtered = authorized > after_tools
             || (requires_tools && local_has_model && has_local_worker && !local_vision_filtered);
-        let peers =
-            if peers.is_empty() && !requires_tools && !requires_vision && self.public_consuming() {
-                let offers = self
-                    .registry
-                    .find_public_pool_peers_by_model_id(remote_alias)
-                    .await;
-                self.eligible_remote_candidates(offers, &authorized_issuers, true)
-            } else {
-                peers
-            };
+        let public_candidates =
+            peers.is_empty() && !requires_tools && !requires_vision && self.public_consuming();
+        let peers = if public_candidates {
+            if !self.public_transport_active().await {
+                return (
+                    RouteDecision {
+                        local_only,
+                        via: RouteVia::Refused {
+                            reason: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+                        },
+                        model_id: model_id.to_string(),
+                        fallback_peers: Vec::new(),
+                        explanation: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+                    },
+                    None,
+                );
+            }
+            let offers = self
+                .registry
+                .find_public_pool_peers_by_model_id(remote_alias)
+                .await;
+            self.eligible_public_candidates(offers, &authorized_issuers)
+        } else {
+            peers
+        };
         let (peers, ranking_explanation) = self.rank_remote_candidates(peers).await;
         let mut iter = peers.into_iter();
         if let Some((peer_id, caps)) = iter.next() {
@@ -1384,9 +1503,21 @@ impl Router {
             // fails. Public pool routes bind immutably to `RouteVia::PublicPool`
             // with an empty failover chain so prompts never spray to multiple
             // strangers.
-            let is_public =
-                self.peer_tier(&peer_id, &authorized_issuers) == Some(PeerTier::PublicPool);
-            let (via, fallback_peers) = if is_public {
+            let (via, fallback_peers) = if public_candidates {
+                if !self.public_transport_active().await {
+                    return (
+                        RouteDecision {
+                            local_only,
+                            via: RouteVia::Refused {
+                                reason: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+                            },
+                            model_id: model_id.to_string(),
+                            fallback_peers: Vec::new(),
+                            explanation: PUBLIC_TRANSPORT_UNAVAILABLE.into(),
+                        },
+                        None,
+                    );
+                }
                 (RouteVia::PublicPool { peer_id }, Vec::new())
             } else {
                 (RouteVia::Peer { peer_id }, iter.map(|(p, _)| p).collect())
@@ -1463,7 +1594,7 @@ impl Router {
     /// Summarize live, routable Public Community Pool capacity and latency
     /// without exposing any PeerIds, IPs, or raw hardware identifiers.
     pub async fn public_pool_network_stats(&self) -> PublicPoolNetworkStats {
-        if !self.public_consuming() {
+        if !self.public_transport_active().await {
             return PublicPoolNetworkStats::default();
         }
         let catalog = self.registry.public_pool_catalog_stats().await;
@@ -1498,7 +1629,7 @@ impl Router {
             pooled_gpu_bytes = pooled_gpu_bytes.saturating_add(*bytes);
             unique_models.extend(models.iter().copied());
         }
-        let transport = self.phase_net.peer_transport_metrics();
+        let transport = self.public_transport_metrics().await;
         let mut rtts: Vec<u64> = eligible
             .iter()
             .filter_map(|(peer, _, _)| transport.get(peer).and_then(|m| m.rtt_ms))
@@ -1585,6 +1716,8 @@ impl Router {
             .map(|m| m.clone())
             .unwrap_or_default();
         let transport_snapshot = self.phase_net.peer_transport_metrics();
+        let public_transport_snapshot = self.public_transport_metrics().await;
+        let authorized_issuers = self.authorized_issuers();
         let perf_now = std::time::Instant::now();
         let perf_snapshot: std::collections::HashMap<(PeerId, ModelCid), PeerPerfSample> = self
             .peer_perf
@@ -1600,7 +1733,13 @@ impl Router {
             .unwrap_or_default();
         allowed.sort_by_cached_key(|(candidate, assessment)| {
             let load = in_flight_snapshot.get(&candidate.0).copied().unwrap_or(0);
-            let tx = transport_snapshot.get(&candidate.0);
+            let tx = if self.peer_tier(&candidate.0, &authorized_issuers)
+                == Some(PeerTier::PublicPool)
+            {
+                public_transport_snapshot.get(&candidate.0)
+            } else {
+                transport_snapshot.get(&candidate.0)
+            };
             let perf = perf_snapshot.get(&(candidate.0, candidate.1.model_cid));
             candidate_rank_key(assessment, load, tx, perf)
         });
@@ -2031,6 +2170,7 @@ impl Router {
         &self,
         peer_id: PeerId,
         model_cid: &str,
+        transport: Arc<PublicTransportLease>,
     ) -> Result<(), RouterError> {
         let Some(qualifier) = &self.canary_qualifier else {
             if self.evidence.is_some() {
@@ -2084,7 +2224,7 @@ impl Router {
                 });
                 let probe_manifest = phase_manifest::ManifestBuilder::new(probe_spec)
                     .expires_at(chrono::Utc::now() + chrono::Duration::minutes(2))
-                    .sign_with(&self.identity)
+                    .sign_with(&transport.identity)
                     .map_err(|e| RouterError::Relay(format!("sign canary probe: {e}")))?;
                 let probe_timeout = qualifier.config().probe_timeout;
                 let (text, completion, receipt_verified) = match self
@@ -2094,6 +2234,7 @@ impl Router {
                         probe_timeout,
                         PeerTier::PublicPool,
                         false,
+                        Some(transport),
                     )
                     .await
                 {
@@ -2234,7 +2375,12 @@ impl Router {
                 reason: "public pool accepts whole-model text-only jobs".into(),
             });
         }
-        if tier == PeerTier::PublicPool {
+        let public_transport = if tier == PeerTier::PublicPool {
+            Some(Arc::new(self.acquire_public_transport().await?))
+        } else {
+            None
+        };
+        if let Some(transport) = &public_transport {
             let JobSpec::Inference(spec) = &job.payload else {
                 unreachable!("text job validated")
             };
@@ -2277,7 +2423,7 @@ impl Router {
                 }
             }
             let _ = matched_model_id;
-            self.ensure_public_canary_qualified(peer_id, &spec.model_cid)
+            self.ensure_public_canary_qualified(peer_id, &spec.model_cid, transport.clone())
                 .await?;
             // Re-check reputation after awaiting canary qualification so a
             // concurrent integrity strike or quarantine is enforced fail-closed.
@@ -2302,7 +2448,14 @@ impl Router {
             }
         }
         match self
-            .execute_via_peer_live(peer_id, job.clone(), RELAY_TIMEOUT, tier)
+            .execute_via_peer_live_inner(
+                peer_id,
+                job.clone(),
+                RELAY_TIMEOUT,
+                tier,
+                true,
+                public_transport,
+            )
             .await
         {
             Ok(stream) => Ok(stream),
@@ -2394,7 +2547,7 @@ impl Router {
         job_timeout: Duration,
         tier: PeerTier,
     ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
-        self.execute_via_peer_live_inner(peer_id, job, job_timeout, tier, true)
+        self.execute_via_peer_live_inner(peer_id, job, job_timeout, tier, true, None)
             .await
     }
 
@@ -2405,6 +2558,7 @@ impl Router {
         job_timeout: Duration,
         tier: PeerTier,
         record_evidence: bool,
+        public_transport: Option<Arc<PublicTransportLease>>,
     ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
         // Recheck after any catalog/reputation awaits, before opening a stream.
         if self.peer_tier(&peer_id, &self.authorized_issuers()) != Some(tier) {
@@ -2412,6 +2566,23 @@ impl Router {
                 reason: "peer trust tier changed before dispatch".into(),
             });
         }
+        let (discovery, job) = match tier {
+            PeerTier::PublicPool => {
+                let transport = public_transport
+                    .as_ref()
+                    .ok_or_else(public_transport_unavailable)?;
+                (
+                    transport.discovery.clone(),
+                    bind_public_manifest(job, &transport.identity)?,
+                )
+            }
+            PeerTier::TrustedCircle => (self.phase_net.clone(), job),
+            PeerTier::Local => {
+                return Err(RouterError::Refused {
+                    reason: "local route cannot open a peer relay".into(),
+                })
+            }
+        };
         let manifest_hash = job
             .manifest_hash()
             .map_err(|e| RouterError::Relay(format!("manifest hash: {e}")))?;
@@ -2438,8 +2609,7 @@ impl Router {
         let payload = serde_json::to_vec(&job)
             .map_err(|e| RouterError::Relay(format!("encode SignedManifest: {e}")))?;
         let deadline_unix_ms = unix_time_ms().saturating_add(job_timeout.as_millis() as u64);
-        let mut remote = self
-            .phase_net
+        let mut remote = discovery
             .open_job_relay_stream(
                 peer_id,
                 JobRelayStreamOpen {
@@ -2504,6 +2674,8 @@ impl Router {
         let stream_started = std::time::Instant::now();
         let (handle, mut producer) = JobHandle::new(job_id);
         let stream: JobStream = Box::pin(stream! {
+            // Keep the identity's session lease for the entire remote stream.
+            let _public_transport = public_transport;
             let mut commitment = CommitmentAccumulator::new();
             let mut expected_output_sequence = 0_u64;
             let mut terminal: Option<(JobResult, Option<String>)> = None;
@@ -5779,9 +5951,15 @@ mod public_pool_tests {
             PolicyConfig::default(),
             PolicyState::default(),
         ));
+        let public_transport = Arc::new(EphemeralPublicTransport::primary(
+            discovery.clone(),
+            own.clone(),
+        ));
+        public_transport.reconcile(true).await.unwrap();
         let router = Router::new(None, registry, policy, own, discovery)
             .with_remote_access(None, true) // legacy flag must NOT opt into public
-            .with_public_config(config.clone());
+            .with_public_config(config.clone())
+            .with_public_transport(public_transport);
         assert!(matches!(
             router.route("test-model", false).await.via,
             RouteVia::Refused { .. }

@@ -686,6 +686,188 @@ async fn outbound_only_refuses_direct_tcp_and_udp_listeners() {
     .is_err());
 }
 
+#[test]
+fn dedicated_public_consumer_requires_outbound_clearnet_peer_mode() {
+    let config = ReachabilityConfig {
+        public_consumer_only: true,
+        outbound_only: true,
+        ..ReachabilityConfig::default()
+    };
+    config.validate().unwrap();
+    assert!(ReachabilityConfig {
+        outbound_only: false,
+        ..config.clone()
+    }
+    .validate()
+    .is_err());
+    assert!(ReachabilityConfig {
+        tor_socks5: Some(TorSocks5Config::new("127.0.0.1:9050".parse().unwrap())),
+        ..config.clone()
+    }
+    .validate()
+    .is_err());
+    assert!(ReachabilityConfig {
+        role: ReachabilityRole::Infrastructure,
+        ..config
+    }
+    .validate()
+    .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedicated_public_consumer_discovers_only_other_public_peers_and_never_serves() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let server = Discovery::new_with_reachability(
+        DiscoveryConfig::default(),
+        ReachabilityConfig {
+            role: ReachabilityRole::Infrastructure,
+            rendezvous_server: Some(RendezvousServerLimits::default()),
+            ..ReachabilityConfig::default()
+        },
+    )
+    .unwrap();
+    let persistent = Discovery::new(DiscoveryConfig::default()).unwrap();
+    let donor = Discovery::new(DiscoveryConfig::default()).unwrap();
+    let own_peer = *persistent.local_peer_id();
+    let donor_peer = *donor.local_peer_id();
+    let server_peer = *server.local_peer_id();
+    server.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    let mut server_addr = loopback_dial_addr(&server).await;
+    server_addr.push(Protocol::P2p(server_peer));
+
+    for registrant in [&persistent, &donor] {
+        registrant.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+        let address = loopback_dial_addr(registrant).await;
+        registrant.add_external_address(address).await.unwrap();
+        registrant
+            .dial_peer(&server_addr.to_string())
+            .await
+            .unwrap();
+        wait_for_peer_path(registrant, server_peer, &[ReachabilityPath::Direct]).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            registrant.register_rendezvous(
+                server_peer,
+                PUBLIC_POOL_NAMESPACE,
+                Some(rendezvous::DEFAULT_TTL),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    let consumer = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                bootstrap_peers: vec![server_addr.to_string()],
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                public_consumer_only: true,
+                public_consumer_excluded_peer: Some(own_peer),
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    assert_ne!(*consumer.local_peer_id(), own_peer);
+    wait_for_peer_path(&consumer, server_peer, &[ReachabilityPath::Direct]).await;
+    let mut reservation = server_addr.clone();
+    reservation.push(Protocol::P2pCircuit);
+    assert!(consumer.listen(&reservation.to_string()).await.is_err());
+    assert!(consumer.listen("/ip4/127.0.0.1/tcp/0").await.is_err());
+    assert!(consumer.listen_addrs().await.unwrap().is_empty());
+    assert!(consumer
+        .add_external_address(server_addr.clone())
+        .await
+        .is_err());
+    assert!(consumer.advertise_capabilities().await.is_err());
+    assert!(consumer
+        .publish_kad_record(b"public".to_vec(), vec![1])
+        .await
+        .is_err());
+    assert!(consumer
+        .start_providing_key(b"public".to_vec())
+        .await
+        .is_err());
+    assert!(consumer
+        .register_rendezvous(server_peer, PUBLIC_POOL_NAMESPACE, None)
+        .await
+        .is_err());
+    assert!(consumer
+        .unregister_rendezvous(server_peer, PUBLIC_POOL_NAMESPACE)
+        .await
+        .is_err());
+    assert!(consumer
+        .discover_rendezvous(server_peer, None, 16)
+        .await
+        .is_err());
+    assert!(consumer
+        .discover_rendezvous(server_peer, Some("phase-workers"), 16)
+        .await
+        .is_err());
+
+    let peers = tokio::time::timeout(
+        Duration::from_secs(5),
+        consumer.discover_rendezvous(server_peer, Some(PUBLIC_POOL_NAMESPACE), 16),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(peers.iter().any(|peer| peer.peer_id == donor_peer));
+    assert!(!peers.iter().any(|peer| peer.peer_id == own_peer));
+    inspect_kademlia(&consumer, move |driver| {
+        assert!(kademlia_peer_addresses(driver, own_peer).is_empty());
+        let behaviour = driver.swarm.behaviour();
+        assert_eq!(behaviour.kademlia.mode(), KademliaMode::Client);
+        assert!(!behaviour.mdns.is_enabled());
+        assert!(!behaviour.dcutr.is_enabled());
+        assert!(!behaviour.autonat_client.is_enabled());
+        assert!(behaviour.blocked_peers.blocked_peers().contains(&own_peer));
+    })
+    .await;
+    let mut own_addr = loopback_dial_addr(&persistent).await;
+    own_addr.push(Protocol::P2p(own_peer));
+    assert!(consumer.dial_peer(&own_addr.to_string()).await.is_err());
+
+    let old = consumer.clone();
+    // Concurrent shutdown callers await a single actual teardown. An Arc to
+    // the retired consumer cannot reactivate or dispatch further commands.
+    tokio::join!(consumer.shutdown(), old.shutdown());
+    assert!(!old.is_active());
+    assert!(old.listen_addrs().await.is_err());
+    assert!(old
+        .discover_rendezvous(server_peer, Some(PUBLIC_POOL_NAMESPACE), 16)
+        .await
+        .is_err());
+    assert!(old.outbound_stream_tasks.lock().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_shutdown_releases_bound_socket_even_with_other_arc_holders() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let discovery = Arc::new(Discovery::new(DiscoveryConfig::default()).unwrap());
+    discovery.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    let addr = loopback_dial_addr(&discovery).await;
+    let port = addr
+        .iter()
+        .find_map(|p| match p {
+            Protocol::Tcp(port) => Some(port),
+            _ => None,
+        })
+        .unwrap();
+    let other = discovery.clone();
+    discovery.shutdown().await;
+    assert!(!other.is_active());
+    assert!(other.reachability_snapshot().await.is_err());
+    let rebound = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    assert_eq!(rebound.local_addr().unwrap().port(), port);
+}
+
 #[tokio::test]
 async fn provider_lookup_deduplicates_and_bounds_untrusted_results() {
     let (reply, receiver) = oneshot::channel();

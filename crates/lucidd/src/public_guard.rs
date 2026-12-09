@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Public-pool safety primitives (Wave 2, B2 + B3).
+//! Public-pool safety primitives (Wave 2, B2 through B4).
 //!
 //! Self-contained building blocks for routing chats to volunteer strangers.
 //! Nothing here changes routing on its own; the router and HTTP layer opt in:
@@ -15,6 +15,8 @@
 //!   and wrong answers.
 //! - [`EphemeralSessionIdentity`]: an in-memory Ed25519 identity per public
 //!   chat session, so providers cannot link one user's sessions together.
+//! - [`EphemeralPublicTransport`]: the live, separately authenticated public
+//!   consumer swarm and its matching in-memory signing identity.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -27,6 +29,7 @@ use phase_identity::NodeIdentity;
 use phase_manifest::{ManifestBuilder, ManifestError, SignedManifest};
 use phase_net::libp2p_identity::{self, Keypair};
 use phase_net::PeerId;
+use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,6 +48,251 @@ pub const LEGACY_HEADER_ROUTED_VIA: &str = "x-lucid-routed-via";
 pub const LEGACY_HEADER_TRUST_LABEL: &str = "x-lucid-trust-label";
 /// Legacy (pre-B2) receipt header.
 pub const LEGACY_HEADER_RECEIPT_VERIFIED: &str = "x-lucid-receipt-verified";
+
+/// Idle time between real public sessions before replacing the transport key.
+const PUBLIC_TRANSPORT_IDLE: Duration = Duration::from_secs(30 * 60);
+
+enum PublicTransportMode {
+    Disabled,
+    Primary(Arc<PublicTransportSession>),
+    Dedicated(PeerId),
+}
+
+struct PublicTransportSession {
+    discovery: Arc<Discovery>,
+    identity: NodeIdentity,
+    sessions: Mutex<(usize, tokio::time::Instant)>,
+}
+
+impl PublicTransportSession {
+    fn new(discovery: Arc<Discovery>, identity: NodeIdentity) -> Self {
+        Self {
+            discovery,
+            identity,
+            sessions: Mutex::new((0, tokio::time::Instant::now())),
+        }
+    }
+
+    fn idle(&self) -> bool {
+        let state = self.sessions.lock().expect("public session lock poisoned");
+        state.0 == 0 && state.1.elapsed() >= PUBLIC_TRANSPORT_IDLE
+    }
+}
+
+/// Keep a public transport alive for the entire logical request, including
+/// streamed responses. Explicit disable/rotation overrides outstanding leases.
+pub struct PublicTransportLease {
+    pub discovery: Arc<Discovery>,
+    pub identity: NodeIdentity,
+    session: Arc<PublicTransportSession>,
+}
+
+impl Drop for PublicTransportLease {
+    fn drop(&mut self) {
+        let mut state = self
+            .session
+            .sessions
+            .lock()
+            .expect("public session lock poisoned");
+        state.0 -= 1;
+        if state.0 == 0 {
+            state.1 = tokio::time::Instant::now();
+        }
+    }
+}
+
+#[derive(Default)]
+struct PublicTransportState {
+    enabled: bool,
+    terminated: bool,
+    bootstrap_peers: Vec<String>,
+    session: Option<Arc<PublicTransportSession>>,
+}
+
+/// Owns the public consumer's transport and signing key as one indivisible
+/// pair. Persistent nodes have no path to the primary swarm through this
+/// controller; a missing or stopped session fails closed.
+pub struct EphemeralPublicTransport {
+    mode: PublicTransportMode,
+    state: tokio::sync::Mutex<PublicTransportState>,
+}
+
+impl EphemeralPublicTransport {
+    pub fn dedicated(persistent_peer: PeerId) -> Self {
+        Self::new(PublicTransportMode::Dedicated(persistent_peer))
+    }
+
+    /// Only for daemons explicitly started with an ephemeral primary identity.
+    pub fn primary(discovery: Arc<Discovery>, identity: NodeIdentity) -> Self {
+        Self::new(PublicTransportMode::Primary(Arc::new(
+            PublicTransportSession::new(discovery, identity),
+        )))
+    }
+
+    pub fn disabled() -> Self {
+        Self::new(PublicTransportMode::Disabled)
+    }
+
+    fn new(mode: PublicTransportMode) -> Self {
+        Self {
+            mode,
+            state: tokio::sync::Mutex::new(PublicTransportState::default()),
+        }
+    }
+
+    pub async fn set_bootstrap_peers(&self, peers: Vec<String>) {
+        self.state.lock().await.bootstrap_peers = peers;
+    }
+
+    fn start(&self, state: &mut PublicTransportState) -> anyhow::Result<()> {
+        let session = match &self.mode {
+            PublicTransportMode::Disabled => {
+                anyhow::bail!("public ephemeral transport is unavailable in this node mode")
+            }
+            PublicTransportMode::Primary(session) => {
+                anyhow::ensure!(
+                    session.discovery.is_active(),
+                    "public ephemeral primary transport is stopped"
+                );
+                anyhow::ensure!(
+                    peer_id_of_key(&session.identity.verifying_key())
+                        == Some(*session.discovery.local_peer_id()),
+                    "public identity does not match transport"
+                );
+                session.clone()
+            }
+            PublicTransportMode::Dedicated(persistent_peer) => {
+                let identity = NodeIdentity::generate();
+                anyhow::ensure!(
+                    peer_id_of_key(&identity.verifying_key())
+                        .is_some_and(|peer| peer != *persistent_peer),
+                    "public transport identity derivation or collision"
+                );
+                let discovery = Arc::new(Discovery::new_with_reachability(
+                    DiscoveryConfig {
+                        identity: Some(identity.clone()),
+                        bootstrap_peers: state.bootstrap_peers.clone(),
+                        ..DiscoveryConfig::default()
+                    },
+                    ReachabilityConfig {
+                        outbound_only: true,
+                        public_consumer_only: true,
+                        public_consumer_excluded_peer: Some(*persistent_peer),
+                        ..ReachabilityConfig::default()
+                    },
+                )?);
+                anyhow::ensure!(
+                    discovery.local_peer_id() != persistent_peer,
+                    "public transport identity collision"
+                );
+                Arc::new(PublicTransportSession::new(discovery, identity))
+            }
+        };
+        state.session = Some(session);
+        Ok(())
+    }
+
+    async fn stop(&self, state: &mut PublicTransportState) {
+        if let Some(session) = state.session.take() {
+            if matches!(self.mode, PublicTransportMode::Dedicated(_)) {
+                session.discovery.shutdown().await;
+            }
+        }
+    }
+
+    /// Apply live consent and expire idle dedicated identities; discovery
+    /// maintenance does not count as a user session.
+    pub async fn reconcile(&self, enabled: bool) -> anyhow::Result<()> {
+        let mut state = self.state.lock().await;
+        anyhow::ensure!(
+            !state.terminated || !enabled,
+            "public ephemeral transport has shut down"
+        );
+        state.enabled = enabled;
+        if !enabled {
+            self.stop(&mut state).await;
+            return Ok(());
+        }
+        if state.session.as_ref().is_some_and(|session| {
+            !session.discovery.is_active()
+                || (matches!(self.mode, PublicTransportMode::Dedicated(_)) && session.idle())
+        }) {
+            self.stop(&mut state).await;
+        }
+        if state.session.is_none() {
+            self.start(&mut state)?;
+        }
+        Ok(())
+    }
+
+    /// Permanently stop this controller during daemon shutdown, including
+    /// against an HTTP settings request racing the graceful shutdown signal.
+    pub async fn shutdown(&self) {
+        let mut state = self.state.lock().await;
+        state.terminated = true;
+        state.enabled = false;
+        self.stop(&mut state).await;
+    }
+
+    /// Manual rotation deliberately stops the previous swarm even when a
+    /// request is in flight. An ephemeral primary cannot be rotated separately.
+    pub async fn rotate(&self) -> anyhow::Result<()> {
+        let mut state = self.state.lock().await;
+        anyhow::ensure!(state.enabled, "public consumption is disabled");
+        anyhow::ensure!(
+            matches!(self.mode, PublicTransportMode::Dedicated(_)),
+            "no dedicated public transport to rotate"
+        );
+        self.stop(&mut state).await;
+        self.start(&mut state)
+    }
+
+    pub async fn acquire(&self) -> anyhow::Result<PublicTransportLease> {
+        let mut state = self.state.lock().await;
+        anyhow::ensure!(state.enabled, "public consumption is disabled");
+        let session = state
+            .session
+            .as_ref()
+            .filter(|session| session.discovery.is_active())
+            .ok_or_else(|| anyhow::anyhow!("public ephemeral transport is unavailable"))?;
+        if matches!(self.mode, PublicTransportMode::Dedicated(_)) && session.idle() {
+            self.stop(&mut state).await;
+            self.start(&mut state)?;
+        }
+        let session = state
+            .session
+            .as_ref()
+            .expect("public session initialized")
+            .clone();
+        session
+            .sessions
+            .lock()
+            .expect("public session lock poisoned")
+            .0 += 1;
+        Ok(PublicTransportLease {
+            discovery: session.discovery.clone(),
+            identity: session.identity.clone(),
+            session,
+        })
+    }
+
+    /// A non-session handle for rendezvous/catalog maintenance and metrics.
+    pub async fn discovery(&self) -> Option<Arc<Discovery>> {
+        let state = self.state.lock().await;
+        if !state.enabled {
+            return None;
+        }
+        state
+            .session
+            .as_ref()
+            .filter(|session| session.discovery.is_active())
+            .map(|session| session.discovery.clone())
+    }
+
+    pub async fn active(&self) -> bool {
+        self.discovery().await.is_some()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Provenance
@@ -1255,6 +1503,67 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn dedicated_public_transport_rotates_and_stops_even_with_old_leases() {
+        let persistent = PeerId::random();
+        let transport = EphemeralPublicTransport::dedicated(persistent);
+        assert!(transport.acquire().await.is_err());
+        assert!(!transport.active().await);
+        transport.reconcile(true).await.unwrap();
+        let first = transport.acquire().await.unwrap();
+        let first_peer = *first.discovery.local_peer_id();
+        assert_ne!(first_peer, persistent);
+        assert_eq!(
+            peer_id_of_key(&first.identity.verifying_key()),
+            Some(first_peer)
+        );
+        assert!(first.discovery.listen_addrs().await.unwrap().is_empty());
+
+        transport.rotate().await.unwrap();
+        assert!(!first.discovery.is_active());
+        assert!(first.discovery.listen_addrs().await.is_err());
+        let second = transport.acquire().await.unwrap();
+        assert_ne!(*second.discovery.local_peer_id(), first_peer);
+        transport.reconcile(false).await.unwrap();
+        assert!(!second.discovery.is_active());
+        assert!(transport.acquire().await.is_err());
+        transport.reconcile(true).await.unwrap();
+        let third = transport.acquire().await.unwrap();
+        assert_ne!(
+            third.discovery.local_peer_id(),
+            second.discovery.local_peer_id()
+        );
+        third.discovery.shutdown().await;
+        assert!(transport.acquire().await.is_err());
+        assert!(!transport.active().await);
+        transport.reconcile(false).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dedicated_identity_idle_timeout_counts_only_real_sessions() {
+        let transport = EphemeralPublicTransport::dedicated(PeerId::random());
+        transport.reconcile(true).await.unwrap();
+        let lease = transport.acquire().await.unwrap();
+        let old = lease.discovery.clone();
+        tokio::time::advance(PUBLIC_TRANSPORT_IDLE).await;
+        transport.reconcile(true).await.unwrap();
+        assert_eq!(
+            transport.discovery().await.unwrap().local_peer_id(),
+            old.local_peer_id()
+        );
+        drop(lease);
+        tokio::time::advance(PUBLIC_TRANSPORT_IDLE).await;
+        // Background discovery handles do not keep an identity alive.
+        let _ = transport.discovery().await.unwrap();
+        transport.reconcile(true).await.unwrap();
+        assert!(!old.is_active());
+        assert_ne!(
+            transport.discovery().await.unwrap().local_peer_id(),
+            old.local_peer_id()
+        );
+        transport.reconcile(false).await.unwrap();
+    }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();

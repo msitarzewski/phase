@@ -153,12 +153,14 @@ impl Router {
         // Include reachable pinned peers; the actual tier filter rejects
         // all unpinned strangers outside the verified public namespace.
         peers.extend(self.phase_net.peer_transport_metrics().keys().copied());
-        if self.public_consuming() {
+        let public_transport_active = self.public_transport_active().await;
+        if public_transport_active {
             peers.extend(self.registry.public_capability_publishers());
         }
         let mut eligible: Vec<_> = peers
             .into_iter()
             .filter_map(|peer| self.capability_peer_tier(&peer).map(|tier| (peer, tier)))
+            .filter(|(_, tier)| *tier != PeerTier::PublicPool || public_transport_active)
             .collect();
         eligible.sort_by_key(|(peer, tier)| (scope_rank(*tier), peer.to_string()));
         eligible.truncate(MAX_QUERY_PEERS);
@@ -245,12 +247,17 @@ impl Router {
             .map(|load| load.clone())
             .unwrap_or_default();
         let metrics = self.phase_net.peer_transport_metrics();
+        let public_metrics = self.public_transport_metrics().await;
         capabilities.sort_by_cached_key(|candidate| {
             capability_rank_key(
                 candidate,
                 &assessments[&candidate.peer],
                 load.get(&candidate.peer).copied().unwrap_or(0),
-                metrics.get(&candidate.peer),
+                if candidate.tier == PeerTier::PublicPool {
+                    public_metrics.get(&candidate.peer)
+                } else {
+                    metrics.get(&candidate.peer)
+                },
             )
         });
         capabilities
@@ -282,13 +289,21 @@ impl Router {
 
     /// Check the same signed envelope and size cap used for dispatch before
     /// offering a public fallback decision to the operator.
-    pub(crate) fn preflight_remote_capability(
+    pub(crate) async fn preflight_remote_capability(
         &self,
         candidate: &RemoteCapability,
         request: &CapabilityRequest,
     ) -> Result<(), String> {
         let operation = self.remote_invoke_operation(candidate, request.clone())?;
-        signed_capability_job(&self.identity, operation, RELAY_TIMEOUT)?;
+        if candidate.tier == PeerTier::PublicPool {
+            let transport = self
+                .acquire_public_transport()
+                .await
+                .map_err(|e| e.to_string())?;
+            signed_capability_job(&transport.identity, operation, RELAY_TIMEOUT)?;
+        } else {
+            signed_capability_job(&self.identity, operation, RELAY_TIMEOUT)?;
+        }
         Ok(())
     }
 
@@ -353,14 +368,34 @@ impl Router {
         } else {
             deadline_after
         };
-        let (job, payload) = signed_capability_job(&self.identity, operation, ttl)?;
+        // The identity and wire transport are selected together and held for
+        // the entire round-trip. A public call never reaches the primary swarm.
+        let transport = if tier == PeerTier::PublicPool {
+            Some(
+                self.acquire_public_transport()
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        // Re-check tier after awaiting transport acquisition (consent may
+        // have been revoked or the provider's registration may have expired).
+        if self.capability_peer_tier(&peer) != Some(tier) {
+            return Err("Capability provider is no longer eligible".into());
+        }
+        let (discovery, identity) = match (tier, transport.as_ref()) {
+            (PeerTier::PublicPool, Some(transport)) => (&transport.discovery, &transport.identity),
+            (PeerTier::TrustedCircle, None) => (&self.phase_net, &self.identity),
+            _ => return Err("Capability transport is not available for this tier".into()),
+        };
+        let (job, payload) = signed_capability_job(identity, operation, ttl)?;
         let job_id = job
             .manifest_hash()
             .map_err(|_| "Could not hash capability job")?;
         let deadline = TokioInstant::now() + deadline_after;
         let run = async {
-            let mut remote = self
-                .phase_net
+            let mut remote = discovery
                 .open_job_relay_stream(
                     peer,
                     JobRelayStreamOpen {
