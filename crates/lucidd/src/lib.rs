@@ -26,6 +26,7 @@ pub mod image_engine;
 pub mod node_config;
 pub mod ollama;
 pub mod policy;
+pub mod public_guard;
 pub mod registry;
 pub mod reputation;
 pub mod router;

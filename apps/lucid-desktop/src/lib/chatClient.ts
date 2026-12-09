@@ -24,23 +24,287 @@ export interface ChatRequestMessage {
   tool_call_id?: string;
 }
 
+/** `X-Lucid-Route`: who ran a reply. */
+export type RouteClass =
+  | "local"
+  | "trusted-circle"
+  | "trusted-circle-sharded"
+  | "public-pool"
+  | "unknown";
+
+/** `X-Lucid-Verification`: what was verified about a reply. */
+export type VerificationState =
+  | "local"
+  | "receipt-verified"
+  | "canary-qualified"
+  | "spot-checked"
+  | "unknown";
+
+type LegacyRoutedVia = "local" | "peer" | "trusted-circle-sharded" | "unknown";
+
 export interface ChatEvidence {
-  routed_via: "local" | "peer" | "trusted-circle-sharded" | "unknown" | null;
+  /** Legacy `X-Lucid-Routed-Via`, kept for older daemons and saved chats. */
+  routed_via: LegacyRoutedVia | null;
   receipt_verified: boolean | null;
+  /** Legacy `X-Lucid-Trust-Label`. */
   trust_label: TrustLabel | null;
+  route: RouteClass;
+  /** Never more than `route` and the receipt earned. */
+  verification: VerificationState;
 }
 
-function evidenceSeverityRank(ev: ChatEvidence): number {
-  if (ev.routed_via === "unknown" || ev.routed_via == null) return 3;
-  if (ev.routed_via === "peer") return 2;
-  if (ev.routed_via === "trusted-circle-sharded") return 1;
-  return 0;
+/** Shown whenever a chat uses a Public Pool model or route. */
+export const PUBLIC_POOL_DISCLOSURE =
+  "Public Pool · Pseudonymous — a volunteer provider can read this conversation";
+
+/** Recorded on any tool call a Public Pool or unverified reply asks for. */
+export const PUBLIC_TOOL_REFUSAL =
+  "Refused: tools never run on this device for Public Pool or unverified replies.";
+
+const ROUTE_CLASSES: readonly RouteClass[] = [
+  "local",
+  "trusted-circle",
+  "trusted-circle-sharded",
+  "public-pool",
+  "unknown",
+];
+const VERIFICATION_STATES: readonly VerificationState[] = [
+  "local",
+  "receipt-verified",
+  "canary-qualified",
+  "spot-checked",
+  "unknown",
+];
+const LEGACY_ROUTED_VIA: readonly LegacyRoutedVia[] = ["local", "peer", "trusted-circle-sharded", "unknown"];
+const TRUST_LABELS: readonly TrustLabel[] = [
+  "local",
+  "remote-pending",
+  "remote-receipt-verified",
+  "remote-spot-checked",
+  "trusted-circle-sharded",
+];
+
+function allowlisted<T extends string>(value: unknown, allowed: readonly T[]): T | null {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value) ? (value as T) : null;
+}
+
+/** Exact match only: anything else is `unknown`, never `local`. */
+export function parseRouteClass(value: unknown): RouteClass {
+  return allowlisted(value, ROUTE_CLASSES) ?? "unknown";
+}
+
+/** Exact match only: anything else is `unknown`. */
+export function parseVerificationState(value: unknown): VerificationState {
+  return allowlisted(value, VERIFICATION_STATES) ?? "unknown";
 }
 
 /**
- * Merge provenance across streaming chunks, tool rounds, or continuations
- * within one assistant turn, preserving the least-local route so a later local
- * round never overwrites an earlier remote or unknown route as "Local".
+ * Route from a legacy `routed_via`. Before the Public Pool, a remote `peer`
+ * was a Trusted Circle or operator-pinned peer.
+ */
+export function legacyRoute(routedVia: unknown): RouteClass {
+  switch (routedVia) {
+    case "local":
+      return "local";
+    case "peer":
+      return "trusted-circle";
+    case "trusted-circle-sharded":
+      return "trusted-circle-sharded";
+    default:
+      return "unknown";
+  }
+}
+
+/** The claim a legacy trust label makes; {@link earnedVerification} decides it. */
+export function legacyVerification(trustLabel: unknown): VerificationState {
+  switch (trustLabel) {
+    case "local":
+      return "local";
+    case "remote-receipt-verified":
+    case "trusted-circle-sharded":
+      return "receipt-verified";
+    case "remote-spot-checked":
+      return "spot-checked";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * `claimed` when `route` could have earned it with this receipt result,
+ * otherwise `unknown`. Mirrors the native check, so a saved or edited chat
+ * can never show more than its route earned.
+ */
+export function earnedVerification(
+  route: RouteClass,
+  claimed: VerificationState,
+  receiptVerified: boolean | null | undefined,
+): VerificationState {
+  const remote = route === "trusted-circle" || route === "public-pool";
+  let earned: boolean;
+  switch (claimed) {
+    case "local":
+      earned = route === "local";
+      break;
+    case "receipt-verified":
+      earned = (remote || route === "trusted-circle-sharded") && receiptVerified === true;
+      break;
+    case "spot-checked":
+      earned = remote && receiptVerified === true;
+      break;
+    case "canary-qualified":
+      earned = route === "public-pool" && receiptVerified !== false;
+      break;
+    default:
+      earned = false;
+  }
+  return earned ? claimed : "unknown";
+}
+
+/** Tools run on this device only for replies from a known, non-public route. */
+export function routePermitsLocalTools(route: RouteClass): boolean {
+  return route === "local" || route === "trusted-circle" || route === "trusted-circle-sharded";
+}
+
+export function routeLabel(route: RouteClass): string {
+  switch (route) {
+    case "local":
+      return "Local";
+    case "trusted-circle":
+      return "Trusted Circle";
+    case "trusted-circle-sharded":
+      return "Trusted Circle · Sharded";
+    case "public-pool":
+      return "Public Pool";
+    default:
+      return "Unknown";
+  }
+}
+
+export function verificationLabel(verification: VerificationState): string {
+  switch (verification) {
+    case "local":
+      return "Local";
+    case "receipt-verified":
+      return "Receipt Verified";
+    case "canary-qualified":
+      return "Canary Qualified";
+    case "spot-checked":
+      return "Spot-Checked";
+    default:
+      return "Unverified";
+  }
+}
+
+interface WireChatEvidence {
+  routed_via?: unknown;
+  receipt_verified?: unknown;
+  trust_label?: unknown;
+  route?: unknown;
+  verification?: unknown;
+}
+
+function receiptOf(value: unknown): boolean | null {
+  return value === true ? true : value === false ? false : null;
+}
+
+/**
+ * Evidence from the native layer, re-checked: route and verification are
+ * allowlisted (legacy fields fill in when absent) and verification must be
+ * earned.
+ */
+export function normalizeEvidence(raw: WireChatEvidence | null | undefined): ChatEvidence | null {
+  if (!raw || typeof raw !== "object") return null;
+  const receipt = receiptOf(raw.receipt_verified);
+  const route = raw.route != null ? parseRouteClass(raw.route) : legacyRoute(raw.routed_via);
+  const claimed =
+    raw.verification != null ? parseVerificationState(raw.verification) : legacyVerification(raw.trust_label);
+  return {
+    routed_via: allowlisted(raw.routed_via, LEGACY_ROUTED_VIA),
+    receipt_verified: receipt,
+    trust_label: allowlisted(raw.trust_label, TRUST_LABELS),
+    route,
+    verification: earnedVerification(route, claimed, receipt),
+  };
+}
+
+type StoredEvidence = NonNullable<StoredChatMessage["evidence"]>;
+
+/**
+ * Saved chats keep the route in `routed_via` and the verification in
+ * `trust_label`, so a Public Pool chat stays Public Pool after reload.
+ */
+export function storeEvidence(evidence: ChatEvidence): StoredEvidence {
+  return {
+    routed_via: evidence.route,
+    receipt_verified: evidence.receipt_verified,
+    trust_label: evidence.verification,
+  };
+}
+
+function storedRoute(value: unknown): RouteClass {
+  return value === "peer" ? "trusted-circle" : parseRouteClass(value);
+}
+
+function storedVerification(value: unknown): VerificationState {
+  const current = allowlisted(value, VERIFICATION_STATES);
+  return current ?? legacyVerification(value);
+}
+
+/** Read saved evidence in either the current or the legacy shape. */
+export function restoreStoredEvidence(stored: StoredChatMessage["evidence"]): ChatEvidence | null {
+  if (!stored || typeof stored !== "object") return null;
+  const receipt = receiptOf(stored.receipt_verified);
+  const route = storedRoute(stored.routed_via);
+  return {
+    routed_via: allowlisted(stored.routed_via, LEGACY_ROUTED_VIA),
+    receipt_verified: receipt,
+    trust_label: allowlisted(stored.trust_label, TRUST_LABELS),
+    route,
+    verification: earnedVerification(route, storedVerification(stored.trust_label), receipt),
+  };
+}
+
+/**
+ * A chat is Public Pool once its model is a Public Pool model or any reply
+ * came from the pool, and it stays so: its tool output must never reach a
+ * volunteer provider.
+ */
+export function isPublicPoolChat(
+  model: string | null | undefined,
+  publicPoolModels: readonly string[],
+  evidence: Iterable<ChatEvidence | null | undefined>,
+): boolean {
+  if (model && publicPoolModels.includes(model)) return true;
+  for (const ev of evidence) {
+    if (ev?.route === "public-pool") return true;
+  }
+  return false;
+}
+
+/** How far a reply left this device: higher is more exposed. */
+const ROUTE_EXPOSURE: Record<RouteClass, number> = {
+  local: 0,
+  "trusted-circle-sharded": 1,
+  "trusted-circle": 2,
+  unknown: 3,
+  "public-pool": 4,
+};
+
+/** Higher is weaker. */
+const VERIFICATION_WEAKNESS: Record<VerificationState, number> = {
+  local: 0,
+  "spot-checked": 1,
+  "receipt-verified": 2,
+  "canary-qualified": 3,
+  unknown: 4,
+};
+
+/**
+ * Merge the evidence of finished rounds (tool rounds, continuations) of one
+ * assistant turn: the most exposed route wins, then the weakest verification,
+ * so a later local or verified round never upgrades the whole turn. Within a
+ * round, the terminal evidence replaces the evidence its chunks carried.
  */
 export function mergeTurnEvidence(
   prev: ChatEvidence | null | undefined,
@@ -48,12 +312,15 @@ export function mergeTurnEvidence(
 ): ChatEvidence | null {
   if (!prev) return next ?? null;
   if (!next) return prev;
-  return evidenceSeverityRank(prev) > evidenceSeverityRank(next) ? prev : next;
+  const exposure = ROUTE_EXPOSURE[prev.route] - ROUTE_EXPOSURE[next.route];
+  if (exposure !== 0) return exposure > 0 ? prev : next;
+  return VERIFICATION_WEAKNESS[prev.verification] > VERIFICATION_WEAKNESS[next.verification] ? prev : next;
 }
 
 interface ChatChunk {
   request_id: string;
   delta: string;
+  /** Normalized with {@link normalizeEvidence} before the caller sees it. */
   evidence: ChatEvidence | null;
   /** Derived natively from structured queue fields; never remote free text. */
   status_message?: string | null;
@@ -80,6 +347,11 @@ export interface ChatDone {
 export interface StreamChatOptions {
   /** Lowers (never raises) the reply length configured in Settings. */
   maxOutputTokens?: number;
+  /**
+   * A Public Pool turn: no tools are offered, tool history is not sent, and
+   * the native layer refuses any tool call the reply asks for.
+   */
+  publicPool?: boolean;
 }
 
 interface ChatError {
@@ -325,12 +597,16 @@ export async function streamChatMessage(
     // Subscribe before starting so even an immediate response reaches this turn.
     unlisten.push(
       await window.listen<ChatChunk>("lucid://chat-chunk", ({ payload }) => {
-        if (payload.request_id === requestId) onChunk(payload);
+        if (payload.request_id === requestId) {
+          onChunk({ ...payload, evidence: normalizeEvidence(payload.evidence) });
+        }
       }),
     );
     unlisten.push(
       await window.listen<ChatDone>("lucid://chat-done", ({ payload }) => {
-        if (payload.request_id === requestId) finish(payload);
+        if (payload.request_id === requestId) {
+          finish({ ...payload, evidence: normalizeEvidence(payload.evidence) });
+        }
       }),
     );
     unlisten.push(
@@ -342,13 +618,15 @@ export async function streamChatMessage(
       return { request_id: requestId, cancelled: true, evidence: null, tool_calls: [] };
     }
 
+    const publicPool = options?.publicPool === true;
     await invoke("send_chat_message", {
       requestId,
       model,
       messages,
       localOnly,
-      tools: tools && tools.length > 0 ? tools : null,
+      tools: !publicPool && tools && tools.length > 0 ? tools : null,
       maxOutputTokens: options?.maxOutputTokens ?? null,
+      publicPool,
     });
     // Wait for the native command to register the request before asking it to stop.
     signal.addEventListener("abort", cancel, { once: true });
