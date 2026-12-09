@@ -675,6 +675,23 @@ impl QuorumHandle {
         }
     }
 
+    /// Every selected helper must have a current verified offer explicitly
+    /// consenting to public work. A missing, expired or legacy offer refuses.
+    pub fn helpers_consent_to_public_work(&self, plan: &ActiveSlicePlan) -> bool {
+        let now = Instant::now();
+        let now_ms = self.now_ms();
+        let state = self.lock();
+        plan.uses_helpers()
+            && plan.helpers.iter().all(|peer| {
+                state
+                    .helpers
+                    .iter()
+                    .find(|helper| &helper.peer == peer)
+                    .and_then(|helper| helper.live_offer(now, now_ms, state.pause_on_relayed))
+                    .is_some_and(|offer| offer.offer().public_cluster_work)
+            })
+    }
+
     /// What the router should do with local model `model_cid`.
     pub fn route_quorum(&self, model_cid: &str) -> RouteQuorum {
         match self.spawn_plan(model_cid) {

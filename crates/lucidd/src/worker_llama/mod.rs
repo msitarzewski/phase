@@ -1079,65 +1079,99 @@ impl LlamaCppWorker {
         !self.inner.config.rpc_servers.is_empty() || self.inner.config.rpc_peer_offload.is_some()
     }
 
-    /// Describe only the effective whole-model route. Raw local tunnel
-    /// endpoints cannot prove the helper's enrolled identity and are never
-    /// eligible for public work. Automatic plans must currently have quorum;
-    /// manual peer splits require an already healthy, fully attached model.
+    /// Describe the effective whole-model route, never a merely configured
+    /// cluster. Public work needs current signed helper consent and a warm
+    /// instance of that exact plan, with all actual attachments healthy.
     pub fn public_text_placement(&self, model_cid: &str) -> crate::registry::PublicTextPlacement {
         use crate::registry::PublicTextPlacement;
         let config = &self.inner.config;
         if !config.rpc_servers.is_empty() {
             return PublicTextPlacement::Unavailable;
         }
-        let uses_helpers = if let Some(quorum) = &config.cluster_quorum {
-            match quorum.spawn_plan(model_cid) {
-                SpawnPlan::Ready(plan) => {
-                    if plan.uses_helpers()
-                        && !config.rpc_peer_offload.as_ref().is_some_and(|offload| {
-                            plan.helpers
-                                .iter()
-                                .all(|peer| offload.peers().contains(peer))
-                        })
-                    {
-                        return PublicTextPlacement::Unavailable;
-                    }
-                    plan.uses_helpers()
-                }
-                SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => {
-                    return PublicTextPlacement::Unavailable
-                }
+        let Some(quorum) = &config.cluster_quorum else {
+            // Manual RPC placement has no verified capacity offers: warm
+            // attachment alone cannot establish helpers' public consent.
+            return if config.rpc_peer_offload.is_some() {
+                PublicTextPlacement::Unavailable
+            } else {
+                PublicTextPlacement::Local
+            };
+        };
+        match quorum.spawn_plan(model_cid) {
+            SpawnPlan::Ready(plan) if !plan.uses_helpers() => PublicTextPlacement::Local,
+            SpawnPlan::Ready(plan)
+                if self.rpc_gate().is_open()
+                    && config.rpc_peer_offload.as_ref().is_some_and(|offload| {
+                        plan.helpers
+                            .iter()
+                            .all(|peer| offload.peer_is_enrolled(peer))
+                    })
+                    && quorum.helpers_consent_to_public_work(&plan)
+                    && self
+                        .inner
+                        .loaded_models
+                        .get(model_cid)
+                        .is_some_and(|model| {
+                            Self::is_warm_cluster_instance(&model, plan.fingerprint())
+                        }) =>
+            {
+                PublicTextPlacement::TrustedCluster
             }
-        } else if config.rpc_peer_offload.is_some() {
-            // Manual placement has no signed capacity-offer/quorum proof. Use
-            // the exact CID's healthy warm instance and its actual attachments
-            // instead of claiming that a merely configured peer can serve.
-            if !self
+            _ => PublicTextPlacement::Unavailable,
+        }
+    }
+
+    fn is_warm_cluster_instance(model: &LoadedModel, fingerprint: [u8; 32]) -> bool {
+        !model.is_failed()
+            && model.uses_rpc_offload
+            && model.plan_fingerprint == Some(fingerprint)
+            && model.residency.healthy_since().is_some()
+            && model
+                .rpc_attachment_probe
+                .as_ref()
+                .is_some_and(|ready| ready())
+    }
+
+    /// Public cluster dispatch may only borrow an already warm instance. It
+    /// never enters the cold-load path, retires a stale instance, changes the
+    /// plan or waits behind another model's load.
+    async fn ensure_public_cluster_warm(
+        &self,
+        model_cid: &str,
+    ) -> Result<Arc<LoadedModel>, WorkerError> {
+        let unavailable = || WorkerError::Other("public cluster placement unavailable".into());
+        let Some(quorum) = &self.inner.config.cluster_quorum else {
+            return Err(unavailable());
+        };
+        if self.public_text_placement(model_cid)
+            != crate::registry::PublicTextPlacement::TrustedCluster
+        {
+            return Err(unavailable());
+        }
+        let SpawnPlan::Ready(plan) = quorum.spawn_plan(model_cid) else {
+            return Err(unavailable());
+        };
+        let Some(model) = self
+            .inner
+            .loaded_models
+            .get(model_cid)
+            .filter(|model| Self::is_warm_cluster_instance(model, plan.fingerprint()))
+            .map(|model| model.clone())
+        else {
+            return Err(unavailable());
+        };
+        *model.last_used.lock().await = Instant::now();
+        if !Self::is_warm_cluster_instance(&model, plan.fingerprint())
+            || !quorum.helpers_consent_to_public_work(&plan)
+            || !self
                 .inner
                 .loaded_models
                 .get(model_cid)
-                .is_some_and(|model| {
-                    !model.is_failed()
-                        && model.uses_rpc_offload
-                        && model.residency.healthy_since().is_some()
-                        && model
-                            .rpc_attachment_probe
-                            .as_ref()
-                            .is_some_and(|ready| ready())
-                })
-            {
-                return PublicTextPlacement::Unavailable;
-            }
-            true
-        } else {
-            false
-        };
-        if !uses_helpers {
-            PublicTextPlacement::Local
-        } else if self.rpc_gate().is_open() {
-            PublicTextPlacement::TrustedCluster
-        } else {
-            PublicTextPlacement::Unavailable
+                .is_some_and(|current| current.instance == model.instance)
+        {
+            return Err(unavailable());
         }
+        Ok(model)
     }
 
     /// Models resident right now: every loaded instance whose current
@@ -1323,6 +1357,15 @@ impl LlamaCppWorker {
         };
         if local_only && offloads {
             return Err(local_only_offload_refused(model_id));
+        }
+        if let (true, Some(offload)) = (offloads, &self.inner.config.rpc_peer_offload) {
+            let peers = match &spawn_plan {
+                SpawnPlan::Ready(plan) => &plan.helpers,
+                _ => offload.peers(),
+            };
+            if !peers.iter().all(|peer| offload.peer_is_enrolled(peer)) {
+                return Err(WorkerError::Other("RPC peer is not enrolled".into()));
+            }
         }
 
         // Fast path: warm hits avoid serializing behind an unrelated cold
@@ -2063,7 +2106,11 @@ async fn hydrate_plan_helpers(
         let tracker = tracker.clone();
         let cid = model_cid_hex.to_ascii_lowercase();
         let mut peer_cancel = cancel_rx.clone();
+        let offload = offload.clone();
         tasks.spawn(async move {
+            if !offload.peer_is_enrolled(&peer) {
+                return (peer, None);
+            }
             let start_req = crate::shard_worker::ShardHydrateControlRequest::Start {
                 signed_manifest: signed,
             };
@@ -2350,14 +2397,6 @@ impl Worker for LlamaCppWorker {
                 // themselves cannot select helpers or escape local-only.
                 let local_only = crate::router::local_only_dispatch();
                 if public_pool && !local_only {
-                    if self.public_text_placement(&inference.model_cid)
-                        != crate::registry::PublicTextPlacement::TrustedCluster
-                    {
-                        return Err(WorkerError::Other(
-                            "public cluster placement unavailable".into(),
-                        ));
-                    }
-                    // Live consent is checked again after a potentially long load.
                     if !self
                         .inner
                         .config
@@ -2369,8 +2408,15 @@ impl Worker for LlamaCppWorker {
                             "public cluster donation disabled".into(),
                         ));
                     }
+                    if self.public_text_placement(&inference.model_cid)
+                        != crate::registry::PublicTextPlacement::TrustedCluster
+                    {
+                        return Err(WorkerError::Other(
+                            "public cluster placement unavailable".into(),
+                        ));
+                    }
                 }
-                if !public_pool || !local_only {
+                if !public_pool {
                     self.require_rpc_offload_allowed()?;
                 }
 
@@ -2387,9 +2433,13 @@ impl Worker for LlamaCppWorker {
                     .cluster_quorum
                     .as_ref()
                     .map(|quorum| quorum.begin_generation(&inference.model_cid));
-                let model = self
-                    .ensure_loaded(&inference.model_cid, false, local_only)
-                    .await?;
+                let model = if public_pool && !local_only {
+                    self.ensure_public_cluster_warm(&inference.model_cid)
+                        .await?
+                } else {
+                    self.ensure_loaded(&inference.model_cid, false, local_only)
+                        .await?
+                };
                 require_local_instance(&model, local_only)?;
                 if public_pool
                     && !local_only
@@ -2401,7 +2451,12 @@ impl Worker for LlamaCppWorker {
                             .as_ref()
                             .is_some_and(RpcClusterGate::is_open)
                         || self.public_text_placement(&inference.model_cid)
-                            != crate::registry::PublicTextPlacement::TrustedCluster)
+                            != crate::registry::PublicTextPlacement::TrustedCluster
+                        || !self
+                            .inner
+                            .loaded_models
+                            .get(&inference.model_cid)
+                            .is_some_and(|current| current.instance == model.instance))
                 {
                     return Err(WorkerError::Other(
                         "public cluster placement unavailable".into(),
@@ -5388,6 +5443,66 @@ mod public_pool_tests {
         );
         assert_eq!(worker.public_text_placement(cid), Unavailable);
         fixture.poll().await;
+        fixture.poll().await;
+        assert_eq!(
+            worker.public_text_placement(cid),
+            Unavailable,
+            "legacy offers are not consent"
+        );
+        for peer in &fixture.helpers {
+            fixture.transport.set(
+                *peer,
+                crate::cluster::quorum::test_support::Behavior::PublicOffer { slices: 4 },
+            );
+        }
+        fixture.poll().await;
+        let SpawnPlan::Ready(plan) = fixture.handle.spawn_plan(cid) else {
+            panic!("ready");
+        };
+        assert_eq!(
+            worker.public_text_placement(cid),
+            Unavailable,
+            "cold placement must not advertise"
+        );
+        assert!(worker.ensure_public_cluster_warm(cid).await.is_err());
+        assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
+        let (model, _stopped) = tests::fake_instance(Some(plan.fingerprint()), 1, true);
+        let mut model = Arc::into_inner(model).unwrap();
+        let attached = Arc::new(AtomicBool::new(false));
+        let probe = attached.clone();
+        model.rpc_attachment_probe = Some(Arc::new(move || probe.load(Ordering::Acquire)));
+        let model = Arc::new(model);
+        worker.inner.loaded_models.insert(cid.into(), model.clone());
+        assert_eq!(worker.public_text_placement(cid), Unavailable);
+        attached.store(true, Ordering::Release);
+        assert_eq!(worker.public_text_placement(cid), TrustedCluster);
+        assert!(Arc::ptr_eq(
+            &model,
+            &worker.ensure_public_cluster_warm(cid).await.unwrap()
+        ));
+
+        fixture.transport.set(
+            plan.helpers[0],
+            crate::cluster::quorum::test_support::Behavior::Offer {
+                slices: 4,
+                serving: true,
+            },
+        );
+        fixture.poll().await;
+        assert_eq!(
+            worker.public_text_placement(cid),
+            Unavailable,
+            "one unsigned consent refuses the entire plan"
+        );
+        assert!(worker.ensure_public_cluster_warm(cid).await.is_err());
+        assert!(
+            worker.inner.loaded_models.contains_key(cid),
+            "public refusal may not retire the model"
+        );
+        fixture.transport.set(
+            plan.helpers[0],
+            crate::cluster::quorum::test_support::Behavior::PublicOffer { slices: 4 },
+        );
         fixture.poll().await;
         assert_eq!(worker.public_text_placement(cid), TrustedCluster);
         enrolled.store(false, Ordering::Release);

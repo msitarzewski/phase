@@ -138,6 +138,9 @@ pub struct NodeConfig {
     /// Separate opt-in to donate coordinator-served Trusted Circle sharded models.
     #[serde(default)]
     pub public_donate_cluster_models: bool,
+    /// Separate operator consent for public donation of local bridge capabilities.
+    #[serde(default)]
+    pub public_donate_bridged_capabilities: bool,
     /// Explicit allowlist of model names/CIDs the user granted permission to
     /// provide to peers. Never implicitly populated by probing disk.
     pub approved_provide_models: Vec<String>,
@@ -222,6 +225,7 @@ impl Default for NodeConfig {
             public_consume_enabled: false,
             public_donate_enabled: false,
             public_donate_cluster_models: false,
+            public_donate_bridged_capabilities: false,
             approved_provide_models: Vec::new(),
             approved_model_sources: Vec::new(),
             approved_local_models: Vec::new(),
@@ -259,6 +263,11 @@ impl NodeConfig {
     /// the existing trusted-circle cluster opt-in.
     pub fn public_cluster_donation_enabled(&self) -> bool {
         self.public_donate_enabled && self.public_donate_cluster_models && self.cluster_enabled
+    }
+
+    /// A bridge registration alone never grants public donation consent.
+    pub fn public_bridged_donation_enabled(&self) -> bool {
+        self.public_donate_enabled && self.public_donate_bridged_capabilities
     }
 
     pub fn set_public_consume_enabled(&mut self, enabled: bool) {
@@ -393,6 +402,7 @@ impl NodeConfigStore {
         if self.public_donate_locked_off.load(Ordering::Acquire) {
             cfg.public_donate_enabled = false;
             cfg.public_donate_cluster_models = false;
+            cfg.public_donate_bridged_capabilities = false;
         }
         cfg
     }
@@ -444,6 +454,7 @@ impl NodeConfigStore {
         let mut next = guard.clone();
         let saved_donate = next.public_donate_enabled;
         let saved_cluster_donate = next.public_donate_cluster_models;
+        let saved_bridge_donate = next.public_donate_bridged_capabilities;
         mutate(&mut next)?;
         if self.public_donate_locked_off.load(Ordering::Acquire)
             && next.public_donate_enabled
@@ -457,6 +468,12 @@ impl NodeConfigStore {
         {
             next.public_donate_cluster_models = false;
         }
+        if self.public_donate_locked_off.load(Ordering::Acquire)
+            && next.public_donate_bridged_capabilities
+            && !saved_bridge_donate
+        {
+            next.public_donate_bridged_capabilities = false;
+        }
         validate_node_config(&next)?;
         if let Some(path) = &self.path {
             write_private_toml(path, &next)?;
@@ -465,6 +482,7 @@ impl NodeConfigStore {
         if self.public_donate_locked_off.load(Ordering::Acquire) {
             next.public_donate_enabled = false;
             next.public_donate_cluster_models = false;
+            next.public_donate_bridged_capabilities = false;
         }
         Ok(next)
     }
@@ -751,6 +769,33 @@ mod tests {
         reopened.lock_public_donate_disabled();
         assert!(!reopened.snapshot().public_donate_cluster_models);
         assert!(!reopened.snapshot().public_cluster_donation_enabled());
+    }
+
+    #[test]
+    fn bridged_public_donation_requires_both_opt_ins_and_persists() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+        assert!(
+            !toml::from_str::<NodeConfig>("schema = 1")
+                .unwrap()
+                .public_donate_bridged_capabilities
+        );
+        assert!(!store.snapshot().public_bridged_donation_enabled());
+        store
+            .update(|cfg| {
+                cfg.public_donate_bridged_capabilities = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.snapshot().public_bridged_donation_enabled());
+        store.set_public_donate_enabled(true).unwrap();
+        let reopened = NodeConfigStore::load_or_default(Some(path)).unwrap();
+        assert!(reopened.snapshot().public_bridged_donation_enabled());
+        reopened.set_public_donate_enabled(false).unwrap();
+        assert!(!reopened.snapshot().public_bridged_donation_enabled());
+        reopened.lock_public_donate_disabled();
+        assert!(!reopened.snapshot().public_donate_bridged_capabilities);
     }
 
     #[test]

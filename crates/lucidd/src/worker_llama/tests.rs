@@ -2753,7 +2753,7 @@ async fn idle_model_watcher_unloads_only_unused_models_after_timeout() {
 
 /// A fake instance with the given plan, instance id and offload flag whose
 /// child "stops" when `stopped` is sent `true` (or dropped).
-fn fake_instance(
+pub(super) fn fake_instance(
     plan: Option<[u8; 32]>,
     instance: u64,
     offloads: bool,
@@ -2784,7 +2784,7 @@ fn fake_instance(
 }
 
 #[tokio::test]
-async fn static_public_rpc_requires_healthy_cid_and_live_attached_helpers() {
+async fn static_public_rpc_never_proves_helper_consent() {
     use crate::registry::PublicTextPlacement::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     let cid = "6262626262626262626262626262626262626262626262626262626262626262";
@@ -2821,7 +2821,7 @@ async fn static_public_rpc_requires_healthy_cid_and_live_attached_helpers() {
     worker.inner.loaded_models.insert(cid.into(), model.clone());
     assert_eq!(worker.public_text_placement(cid), Unavailable);
     attached.store(true, Ordering::Release);
-    assert_eq!(worker.public_text_placement(cid), TrustedCluster);
+    assert_eq!(worker.public_text_placement(cid), Unavailable);
     assert_eq!(worker.public_text_placement("other-cid"), Unavailable);
     attached.store(false, Ordering::Release);
     assert_eq!(worker.public_text_placement(cid), Unavailable);

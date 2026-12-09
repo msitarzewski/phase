@@ -17,12 +17,58 @@ use phase_receipt::ReceiptBuilder;
 use tokio::sync::mpsc;
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+const CATALOG_MANIFEST_TTL: Duration = Duration::from_secs(30);
+// Decoded input and serialized params share this budget. Reserve room for
+// the signed JSON envelope, descriptor and Base64 padding.
+const MAX_REMOTE_INPUT_BYTES: u64 = ((JOB_RELAY_STREAM_MAX_OPEN_BYTES - 16 * 1024) / 4 * 3) as u64;
+const MAX_REMOTE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_QUERY_PEERS: usize = 32;
 const MAX_OFFERS_PER_PEER: usize = 128;
 const MAX_CATALOG_BYTES: usize = 256 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
 const CATALOG_KIND: &str = "capability_catalog";
 const OUTPUT_KIND: &str = "capability_output";
+
+fn is_text_output(descriptor: &CapabilityDescriptor) -> bool {
+    descriptor.output_mime.starts_with("text/") || descriptor.output_mime == "application/json"
+}
+
+fn remote_descriptor(mut descriptor: CapabilityDescriptor) -> CapabilityDescriptor {
+    descriptor.max_input_bytes = descriptor.max_input_bytes.min(MAX_REMOTE_INPUT_BYTES);
+    if is_text_output(&descriptor) {
+        descriptor.max_output_bytes = descriptor.max_output_bytes.min(MAX_REMOTE_TEXT_BYTES);
+    }
+    descriptor
+}
+
+fn remote_output_wire_cap(descriptor: &CapabilityDescriptor) -> usize {
+    // JSON escaping can expand UTF-8 text output by up to six times.
+    let bytes = if is_text_output(descriptor) {
+        descriptor.max_output_bytes.min(MAX_REMOTE_TEXT_BYTES) * 6 + 4096
+    } else {
+        descriptor.max_output_bytes.div_ceil(3) * 4 + 4096
+    };
+    bytes as usize
+}
+
+fn signed_capability_job(
+    identity: &NodeIdentity,
+    operation: CapabilityJobSpec,
+    ttl: Duration,
+) -> Result<(SignedManifest<JobSpec>, Vec<u8>), String> {
+    let job = ManifestBuilder::new(JobSpec::Capability(operation))
+        .expires_at(
+            chrono::Utc::now()
+                + chrono::Duration::from_std(ttl).map_err(|_| "Invalid relay deadline")?,
+        )
+        .sign_with(identity)
+        .map_err(|_| "Could not sign capability job")?;
+    let payload = serde_json::to_vec(&job).map_err(|_| "Could not encode capability job")?;
+    if payload.len() > JOB_RELAY_STREAM_MAX_OPEN_BYTES {
+        return Err("Capability request exceeds relay size limit".into());
+    }
+    Ok((job, payload))
+}
 
 /// Candidate metadata for the local control API. Transport identity remains
 /// internal and is never serialized to clients.
@@ -77,20 +123,9 @@ fn capability_rank_key(
 
 impl Router {
     fn capability_trusted_peers(&self) -> HashSet<PeerId> {
-        let mut peers = self
-            .consumer
-            .as_ref()
-            .map(|consumer| consumer.authorized_circle_peers(&self.policy))
-            .unwrap_or_else(|| self.authorized_issuers());
-        // Explicit operator ACLs can also be present in library-only routers.
-        peers.extend(
-            self.policy
-                .config()
-                .authorized_submitters
-                .iter()
-                .filter_map(|key| worker_pubkey_to_peer_id(key)),
-        );
-        peers
+        // Inbound submitter grants do not authorize sending our inputs to
+        // that peer. Only active outbound grants authorize trusted routing.
+        self.authorized_issuers()
     }
 
     fn capability_peer_tier(&self, peer: &PeerId) -> Option<PeerTier> {
@@ -187,7 +222,7 @@ impl Router {
                             ))
                     })
                     .map(|offer| RemoteCapability {
-                        descriptor: offer.descriptor,
+                        descriptor: remote_descriptor(offer.descriptor),
                         provider_name: if tier == PeerTier::PublicPool {
                             "Public capability provider".into()
                         } else {
@@ -221,16 +256,48 @@ impl Router {
         capabilities
     }
 
-    pub async fn invoke_remote_capability(
+    fn remote_invoke_operation(
         &self,
         candidate: &RemoteCapability,
         mut request: CapabilityRequest,
-    ) -> Result<CapabilityOutput, String> {
+    ) -> Result<CapabilityJobSpec, String> {
         if self.capability_peer_tier(&candidate.peer) != Some(candidate.tier)
             || !scope_allows(&candidate.descriptor, candidate.tier)
         {
             return Err("Capability provider is no longer eligible".into());
         }
+        let descriptor = remote_descriptor(candidate.descriptor.clone());
+        request.validate_remote_for(&descriptor)?;
+        request.model_id = Some(descriptor.model_id.clone());
+        // Consent is a local routing decision and must not be treated as
+        // authority at the serving peer.
+        request.allow_public_pool = None;
+        Ok(CapabilityJobSpec::Invoke {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request,
+            descriptor: Box::new(descriptor),
+            requested_scope: scope_for_tier(candidate.tier),
+        })
+    }
+
+    /// Check the same signed envelope and size cap used for dispatch before
+    /// offering a public fallback decision to the operator.
+    pub(crate) fn preflight_remote_capability(
+        &self,
+        candidate: &RemoteCapability,
+        request: &CapabilityRequest,
+    ) -> Result<(), String> {
+        let operation = self.remote_invoke_operation(candidate, request.clone())?;
+        signed_capability_job(&self.identity, operation, RELAY_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub async fn invoke_remote_capability(
+        &self,
+        candidate: &RemoteCapability,
+        request: CapabilityRequest,
+    ) -> Result<CapabilityOutput, String> {
+        let operation = self.remote_invoke_operation(candidate, request)?;
         if let Some(runtime) = &self.evidence {
             let assessment = runtime
                 .assess_peers(&[candidate.peer], unix_time_ms())
@@ -240,26 +307,7 @@ impl Router {
                 return Err("Capability provider is not eligible".into());
             }
         }
-        request.validate_remote_for(&candidate.descriptor)?;
-        request.model_id = Some(candidate.descriptor.model_id.clone());
-        // Consent is a local routing decision and must not be treated as
-        // authority at the serving peer.
-        request.allow_public_pool = None;
-        let max_wire = candidate.descriptor.max_output_bytes.div_ceil(3) * 4 + 4096;
-        // JSON escaping can expand UTF-8 text output by up to six times.
-        let max_wire = if candidate.descriptor.output_mime.starts_with("text/")
-            || candidate.descriptor.output_mime == "application/json"
-        {
-            candidate.descriptor.max_output_bytes.saturating_mul(6) + 4096
-        } else {
-            max_wire
-        };
-        let operation = CapabilityJobSpec::Invoke {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            request,
-            descriptor: Box::new(candidate.descriptor.clone()),
-            requested_scope: scope_for_tier(candidate.tier),
-        };
+        let max_wire = remote_output_wire_cap(&candidate.descriptor);
         let _in_flight = {
             if let Ok(mut load) = self.in_flight_by_peer.lock() {
                 *load.entry(candidate.peer).or_default() += 1;
@@ -275,13 +323,13 @@ impl Router {
                 candidate.tier,
                 operation,
                 RELAY_TIMEOUT,
-                max_wire as usize,
+                max_wire,
                 OUTPUT_KIND,
             )
             .await?;
         let output: CapabilityOutput =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid capability result")?;
-        output.validate_for(&candidate.descriptor)?;
+        output.validate_for(&remote_descriptor(candidate.descriptor.clone()))?;
         if self.capability_peer_tier(&candidate.peer) != Some(candidate.tier) {
             return Err("Capability provider is no longer eligible".into());
         }
@@ -300,21 +348,15 @@ impl Router {
         if self.capability_peer_tier(&peer) != Some(tier) {
             return Err("Capability provider is no longer eligible".into());
         }
-        let job = ManifestBuilder::new(JobSpec::Capability(operation))
-            .expires_at(
-                chrono::Utc::now()
-                    + chrono::Duration::from_std(deadline_after)
-                        .map_err(|_| "Invalid relay deadline")?,
-            )
-            .sign_with(&self.identity)
-            .map_err(|_| "Could not sign capability job")?;
+        let ttl = if kind == CATALOG_KIND {
+            CATALOG_MANIFEST_TTL
+        } else {
+            deadline_after
+        };
+        let (job, payload) = signed_capability_job(&self.identity, operation, ttl)?;
         let job_id = job
             .manifest_hash()
             .map_err(|_| "Could not hash capability job")?;
-        let payload = serde_json::to_vec(&job).map_err(|_| "Could not encode capability job")?;
-        if payload.len() > JOB_RELAY_STREAM_MAX_OPEN_BYTES {
-            return Err("Capability request exceeds relay size limit".into());
-        }
         let deadline = TokioInstant::now() + deadline_after;
         let run = async {
             let mut remote = self
@@ -325,8 +367,7 @@ impl Router {
                         schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
                         job_id,
                         payload,
-                        deadline_unix_ms: unix_time_ms()
-                            .saturating_add(deadline_after.as_millis() as u64),
+                        deadline_unix_ms: unix_time_ms().saturating_add(ttl.as_millis() as u64),
                         idle_timeout_ms: deadline_after.as_millis().clamp(250, 30_000) as u64,
                     },
                 )
@@ -425,7 +466,10 @@ impl CapabilityRelay {
             .policy
             .is_explicitly_enrolled_submitter(&job.signer_pubkey)
         {
-            Some(PeerTier::TrustedCircle)
+            self.config
+                .snapshot()
+                .providing_enabled
+                .then_some(PeerTier::TrustedCircle)
         } else if self.config.public_donate_enabled() {
             Some(PeerTier::PublicPool)
         } else {
@@ -446,15 +490,14 @@ impl CapabilityRelay {
                     }),
             );
         }
-        offers.extend(
-            self.bridge
-                .all_candidates()
-                .into_iter()
-                .map(|candidate| CapabilityOffer {
+        if self.bridge_sharing_enabled(tier) {
+            offers.extend(self.bridge.all_candidates().into_iter().map(|candidate| {
+                CapabilityOffer {
                     descriptor: candidate.descriptor,
                     provider_name: candidate.provider_name,
-                }),
-        );
+                }
+            }));
+        }
         let mut unique = HashSet::new();
         offers.retain(|offer| {
             scope_allows(&offer.descriptor, tier)
@@ -463,6 +506,9 @@ impl CapabilityRelay {
                     offer.descriptor.model_id.clone(),
                 ))
         });
+        for offer in &mut offers {
+            offer.descriptor = remote_descriptor(offer.descriptor.clone());
+        }
         offers.truncate(MAX_OFFERS_PER_PEER);
         if tier == PeerTier::PublicPool {
             for offer in &mut offers {
@@ -470,6 +516,15 @@ impl CapabilityRelay {
             }
         }
         offers
+    }
+
+    fn bridge_sharing_enabled(&self, tier: PeerTier) -> bool {
+        let config = self.config.snapshot();
+        match tier {
+            PeerTier::TrustedCircle => config.providing_enabled,
+            PeerTier::PublicPool => config.public_bridged_donation_enabled(),
+            PeerTier::Local => true,
+        }
     }
 
     async fn invoke(
@@ -496,24 +551,32 @@ impl CapabilityRelay {
                     .find(|descriptor| {
                         descriptor.capability_id == request.capability_id
                             && descriptor.model_id == model
-                            && descriptor == expected
+                            && &remote_descriptor(descriptor.clone()) == expected
                             && scope_allows(descriptor, tier)
                     })
             {
-                request.validate_remote_for(&descriptor)?;
-                return images.invoke_capability(&descriptor, request, caller).await;
+                request.validate_remote_for(expected)?;
+                let output = images
+                    .invoke_capability(&descriptor, request, caller)
+                    .await?;
+                output.validate_for(expected)?;
+                return Ok(output);
             }
+        }
+        if !self.bridge_sharing_enabled(tier) {
+            return Err("Capability is not available to this caller".into());
         }
         if let Some(candidate) = self
             .bridge
             .candidates(&request.capability_id, Some(model))
             .into_iter()
             .find(|candidate| {
-                &candidate.descriptor == expected && scope_allows(&candidate.descriptor, tier)
+                &remote_descriptor(candidate.descriptor.clone()) == expected
+                    && scope_allows(&candidate.descriptor, tier)
             })
         {
-            request.validate_remote_for(&candidate.descriptor)?;
-            return self
+            request.validate_remote_for(expected)?;
+            let output = self
                 .bridge
                 .invoke(
                     &candidate,
@@ -524,7 +587,9 @@ impl CapabilityRelay {
                     caller,
                 )
                 .await
-                .map_err(|_| "Bridged capability execution failed".into());
+                .map_err(|_| "Bridged capability execution failed")?;
+            output.validate_for(expected)?;
+            return Ok(output);
         }
         Err("Capability is not available to this caller".into())
     }
@@ -819,6 +884,106 @@ pub fn make_capability_relay_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn large_descriptor() -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            capability_id: "image.describe".into(),
+            model_id: "vision-model".into(),
+            display_name: "Vision".into(),
+            input_mimes: vec!["image/png".into()],
+            output_mime: "text/plain".into(),
+            max_input_bytes: phase_protocol::MAX_CAPABILITY_INPUT_BYTES,
+            max_output_bytes: phase_protocol::MAX_CAPABILITY_OUTPUT_BYTES,
+            estimated_memory_mib: 1,
+            public_share_eligible: true,
+            share_scope: ShareScope::PublicPool,
+        }
+    }
+
+    #[test]
+    fn remote_input_budget_fits_open_frame_and_checks_exact_signed_manifest() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let identity = NodeIdentity::generate();
+        let raw = large_descriptor();
+        let descriptor = remote_descriptor(raw.clone());
+        assert_eq!(descriptor.max_input_bytes, 180 * 1024);
+        let make_request = |len| {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.resize(len, 0);
+            CapabilityRequest {
+                capability_id: descriptor.capability_id.clone(),
+                model_id: Some(descriptor.model_id.clone()),
+                params: serde_json::json!({}),
+                input_mime: Some("image/png".into()),
+                input_base64: Some(STANDARD.encode(png)),
+                allow_public_pool: None,
+            }
+        };
+        let operation = |request, descriptor| CapabilityJobSpec::Invoke {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request,
+            descriptor: Box::new(descriptor),
+            requested_scope: ShareScope::PublicPool,
+        };
+        let fits = make_request(MAX_REMOTE_INPUT_BYTES as usize);
+        assert!(fits.validate_remote_for(&descriptor).is_ok());
+        let (_, wire) = signed_capability_job(
+            &identity,
+            operation(fits, descriptor.clone()),
+            RELAY_TIMEOUT,
+        )
+        .unwrap();
+        assert!(wire.len() <= JOB_RELAY_STREAM_MAX_OPEN_BYTES);
+        let exceeds = make_request(MAX_REMOTE_INPUT_BYTES as usize + 1);
+        assert!(exceeds.validate_remote_for(&descriptor).is_err());
+        let oversize_manifest = make_request(JOB_RELAY_STREAM_MAX_OPEN_BYTES);
+        assert!(oversize_manifest.validate_remote_for(&raw).is_ok());
+        assert!(
+            signed_capability_job(&identity, operation(oversize_manifest, raw), RELAY_TIMEOUT,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_text_output_buffer_and_decoded_artifact_are_locally_bounded() {
+        let mut raw = large_descriptor();
+        for mime in ["text/plain", "text/markdown", "application/json"] {
+            raw.output_mime = mime.into();
+            let descriptor = remote_descriptor(raw.clone());
+            assert_eq!(descriptor.max_output_bytes, MAX_REMOTE_TEXT_BYTES);
+            assert_eq!(
+                remote_output_wire_cap(&raw),
+                (MAX_REMOTE_TEXT_BYTES * 6 + 4096) as usize
+            );
+        }
+        raw.output_mime = "text/plain".into();
+        let output = CapabilityOutput::from_payload(
+            &raw,
+            raw.output_mime.clone(),
+            Some("a".repeat(MAX_REMOTE_TEXT_BYTES as usize + 1)),
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(output.validate_for(&remote_descriptor(raw)).is_err());
+    }
+
+    #[test]
+    fn catalog_expiry_tolerates_clock_skew_with_short_consumer_timeout() {
+        let (job, _) = signed_capability_job(
+            &NodeIdentity::generate(),
+            CapabilityJobSpec::Catalog {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                requested_scope: ShareScope::TrustedCircle,
+            },
+            CATALOG_MANIFEST_TTL,
+        )
+        .unwrap();
+        let actual_ttl = job.expires_at.unwrap() - job.created_at;
+        assert!(actual_ttl >= chrono::Duration::seconds(29));
+        assert!(actual_ttl <= chrono::Duration::seconds(30));
+        assert_eq!(CATALOG_TIMEOUT, Duration::from_secs(5));
+    }
 
     #[test]
     fn capability_rank_prefers_scope_then_shared_candidate_rank_key() {
