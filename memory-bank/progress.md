@@ -1,12 +1,23 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-12-06
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 (`v0.2.0-rc19`, `snow 0.10.3` clean — 81 GB 3-GPU Cross-OS/Cross-Vendor DeepSeek Sharding Live!)
-**Phase**: LUCID v0.2 physical fleet qualification achieved its flagship heterogeneous GPU pooling milestone on `main` (`v0.2.0-rc18`, `7b0f59a` + `52ab8a3`): an 81 GB model (`deepseek-v4-flash:0731`) running live across 3 GPUs spanning macOS Apple Silicon Metal and Linux NVIDIA RTX 5060 Ti CUDA over zero-SSH Noise-encrypted `/phase/shard-rpc/1.0.0`, streaming directly into Open WebUI with automatic 10-min idle unloading and macOS AC-power sleep protection. Full scorecard & benchmark trend live in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
+**Last Updated**: 2026-12-08
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 shipped + LUCID v0.2 (`main` at `8748f16`, post-`v0.2.0-rc46` — Phase A hardening dual-validated, verified one-click LUMEN image downloads & 9-job E2E live)
+**Phase**: Phase A1/A2/A4 security & release hardening, 3-machine physical verification, Desktop Apple HIG Settings/Models unification, and curated one-click LUMEN image model downloads are complete on `main` (`8748f16`). Next up per [public-access-and-open-network-plan.md](plans/public-access-and-open-network-plan.md): **Wave 1** (curated one-click starter Text/Vision GGUF downloads + Relay B multi-site failover → final signed/notarized `v0.2.0`), **Wave 2** (Open Public Compute Network B1–B4 → `v0.3.0`), and **Wave 3** (Instant Web Chat Gateway on `getlucid.com`). Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---
 
 ## Major Deliverables
+
+### `v0.2.0` Phase A Hardening, 3-Machine Verification, Curated LUMEN Downloads & 9-Job E2E (`c998833` → `8748f16`, 2026-12-07 → 2026-12-08)
+
+- **Dual-Validated Phase A Security & Release Hardening (`c998833`, `8757081`):** Independent audits by Codex GPT-6.2-Astra and Claude Opus 5.5 converged to unanimous `PASS` across all 11 release blockers and follow-up regressions — macOS `codesign -R` leading `=` + Team ID `7JQGQ7CRH8` pinning + Mach-O host check + pre-canonicalize symlink rejection; `/releases/latest` stable channel lookup + prerelease rejection; live `auto_providing_config` fail-closed inbound relay gate; persisted `dht_allowed_models` + permanent `lock_dht_publish_disabled()` in `ConsumeOnly`/Tor; Trusted-Circle-anchored `/api/lucid/pull`; fail-closed HTTP 500 peer revocation; `NodeConfigStore::lock_mutations()` serialized config/policy mutations with symmetric rollback; `ggml-rpc-server -c` & FNV hardlink removal + isolated `slice-cache-v2` with RAII temp cleanup + startup sweep; `RLIMIT_CORE = 0`; scoped LUMEN scratch directories; bundled `LICENSE-AGPL-3.0` + `LICENSE-APACHE-2.0`; and draft-until-signed release & security CI workflows.
+- **Desktop Apple HIG Settings, Popover & Unified `Models` Modal (`cb068ac`, `1c817ca`, `8748f16`):** Apple HIG Settings sidebar with scroll-to-top + auto-saving Memory & Disk sliders, full-range disk picker, engine conflict recovery, nowrap Software Updates actions, working menubar popover `Settings…`, green `Verified` LUMEN runtime badge, unlocked `Allow Chat to Generate Images` switch, and unified `Models` modal (`Text | Images`).
+- **Curated One-Click Verified LUMEN Image Downloads (`8748f16`):** Compile-time SHA-256-pinned ungated HuggingFace catalog (`FLUX.3 Klein` 6.35 GiB, `Qwen Image 2.1 Turbo` 9.34 GiB, `Stable Diffusion 1.5` 3.97 GiB) in `crates/lucidd/src/image_engine.rs` with HTTPS origin/redirect allowlist (`huggingface.co`, `*.huggingface.co`, `*.hf.co`), Tor fail-closed, live progress & cancel, GGUF v2/v3 + SafeTensors header validation, and automatic managed disk cleanup on remove.
+- **QA & Physical Verification:**
+  - Automated QA: `phase-net` 68/68, `lucidd` 696/696 (plus 3 new `image_engine` catalog/GGUF/permission tests → 16/16 `image_engine`), `lucid-desktop` Rust 88/88, `svelte-check` 0/0, Desktop `npm test` 38/38, `vite build`, `rustfmt` clean; Developer ID signed (`7JQGQ7CRH8`) and verified via `codesign --verify --deep --strict -R`.
+  - Live 3-machine physical verification (`8757081` across Mac M5 Max, Mac M1 Max, Ubuntu Desktop RTX 5060 Ti CUDA): cross-OS 3-machine chain verified (`qwen3.8-iq3xxs:latest` `18.4 tok/s`, `X-Lucid-Receipt-Verified: true`; `gemma-4-12b` warm `0.29s` / `23.9 tok/s`; `433` `slice-cache-v2` dedup hits saving `16.0 GiB`).
+  - Live 9-job all-workload E2E (`8748f16`): peer-relayed text, 12B & 35B MoE sharded text, local-only fail-closed guard (`HTTP 503`), verified HF downloads + generations for `sd15` (512×512), `flux3-klein` (1024×1024), `flux3-klein` reference edit (`img2img`), `qwen-image-2.1-turbo` (1024×1024), and multimodal Vision (`gemma-4-12b-it-qat-q4_0` inspecting the generated prism PNG) all passed.
+- **3-Wave Public Access Plan Recorded:** [public-access-and-open-network-plan.md](plans/public-access-and-open-network-plan.md) & [261208 task record](tasks/2026-12/261208_v020-hardening-lumen-curated-downloads-and-e2e.md).
 
 ### Four-lane delivery: Chat Context Management, LUMEN Managed `sd-cli`, PLASM Trusted Circle & Phase Boot Step 1 (`79af763`, 2026-12-06)
 
