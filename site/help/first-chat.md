@@ -107,7 +107,7 @@ In **`v0.2.0`**, LUCID Desktop also separates **Route** (`Local`, `Trusted Circl
 
 ## Try LUCID in your browser (Web Chat)
 
-Want to try live LUCID community inference immediately with zero installation or login? Open **[https://chat.phasebased.net/](https://chat.phasebased.net/)** on desktop or mobile:
+Want to try live LUCID community inference immediately with zero installation or login? Open **[https://chat.phasebased.net/](https://chat.phasebased.net/)** (US East) or **[https://eu.chat.phasebased.net/](https://eu.chat.phasebased.net/)** (EU Frankfurt) on desktop or mobile:
 
 - **Zero login, zero prompt logging:** The hosted gateway runs `lucidd --mode consume-only --ephemeral-identity --web-gateway-listen` with no accounts, no cookies, no analytics, and no server-side chat logs.
 - **Live SSE catalog & `Cluster Verified` pulse:** New volunteer providers and opted-in Trusted Circle clusters appear automatically in the composer's **Model menu** over `/api/gateway/events`, alongside live pooled GPU capacity.
@@ -121,13 +121,14 @@ Want to try live LUCID community inference immediately with zero installation or
 
 ## Using the Open Public Community Pool (optional, default-OFF)
 
-Both public-pool controls start strictly **OFF** (`false`) in `v0.2.0` and are completely independent from your private Trusted Circle:
+Both public-pool controls start strictly **OFF** (`false`) in `v0.3.0` and are completely independent from your private Trusted Circle:
 
 ### 1. Chat using community GPUs (great for thin laptops / zero local downloads)
 1. Open **Settings → General** (or the Welcome onboarding sheet) and enable **Chat using the public community pool** (`public_consume_enabled = true`).
-2. In the Chat model picker, select any model labeled **`Public Pool · Pseudonymous`**.
-3. Type your prompt—LUCID routes strictly to canary-qualified, non-quarantined community peers ranked by integrity & reputation band first, then load, direct connection path, ping RTT, and throughput.
-4. Safety lockouts on public turns: local tool execution, custom private system instructions, images, and multi-stranger prompt spraying are hard-disabled on public turns, and your private Local / Trusted Circle chats still carry `X-Lucid-No-Public-Fallback: true`.
+2. **Phase B4 Ephemeral Transport:** LUCID Desktop automatically spins up a dedicated outbound-only in-memory `libp2p` transport with a fresh ephemeral identity (`Ephemeral transport active · PeerId isolated`)—so volunteer providers never see your persistent Trusted Circle `PeerId`.
+3. In the Chat model picker, select any model labeled **`Public Pool · Pseudonymous`**.
+4. Type your prompt—LUCID routes strictly to canary-qualified, non-quarantined community peers ranked by integrity & reputation band first, then load, direct connection path, ping RTT, and throughput.
+5. Safety lockouts on public turns: local tool execution, custom private system instructions, images/WAV/PDF attachments, and multi-stranger prompt spraying are hard-disabled on public turns, and your private Local / Trusted Circle chats still carry `X-Lucid-No-Public-Fallback: true`.
 
 ### 2. Contribute idle GPU capacity to the community pool
 1. Make sure you have at least one local text model installed (e.g. via **Models → Text** one-click starter downloads) and GPU sharing enabled.

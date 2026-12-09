@@ -8,9 +8,9 @@ Phase and LUCID handle local AI runtimes, peer-to-peer networking, and optional 
 
 | Version | Status | Security Fixes |
 |---|---|---|
-| **`v0.2.x`** (`v0.2.0`+) | Active stable release | Yes |
-| `v0.2.0-rc*` | Pre-release snapshots | No — upgrade to `v0.2.0`+ |
-| `v0.1.x` | Legacy | No — upgrade to `v0.2.0`+ |
+| **`v0.3.x`** (`v0.3.0`+) | Active stable release | Yes |
+| `v0.2.x` | Previous stable | No — upgrade to `v0.3.0`+ |
+| `v0.1.x` | Legacy | No — upgrade to `v0.3.0`+ |
 
 ---
 
@@ -70,18 +70,19 @@ Every control below is enforced directly in code and verified in CI (`.github/wo
    - Noise XX (TCP & Circuit Relay v2), TLS 1.3 (QUIC v1), and native zero-`unsafe` `--tor-socks5` (SOCKS5h remote DNS + v3 `.onion` relays).
    - `phase-manifest` and `phase-receipt` enforce `verify_strict` (weak-key rejection, `signer_pubkey` ↔ `PeerId` binding, 15-minute max TTL, 5-minute clock-skew window).
    - Default-deny policy (`providing_enabled = false`, `authorized_submitters = []`, `share_images = false`, `share_wasm = false`) with 250 ms live revocation checks across active shard-RPC tunnels.
-5. **Open Public Pool & Stateless Web Gateway Isolation (`v0.2.0`, Default-OFF):**
+5. **Open Public Pool, Phase B4 Ephemeral Desktop Transport & Stateless Web Gateways (`v0.3.0`, Default-OFF):**
    - `public_consume_enabled` and `public_donate_enabled` are strictly `false` by default and independent from Trusted Circle sharing.
+   - **Phase B4 Isolated Ephemeral Public Transport (Desktop & persistent daemons):** Persistent nodes isolate all Public Pool discovery (`phase-lucid-public-v1`), canary probes, chat, and public capability invocations onto a dedicated outbound-only in-memory `libp2p` swarm backed by a fresh `NodeIdentity::generate()` (zero disk writes, zero direct listeners, zero DHT/mDNS publication, automatic 30-minute idle rotation, `POST /api/lucid/public-identity/rotate`, self-PeerId exclusion, and strict fail-closed refusal without persistent-swarm fallback).
    - Strict 3-tier GPU preemption (`Local > Trusted Circle > Public Pool`) via `SlotQueue::acquire_preempting_public`.
-   - Whole-model text-only isolation on public routes (rejects tools, tool history, images, GPU sharding, blob pulls, and WASM; strips raw backend errors; separate `public_replay_cache`).
-   - Desktop attaches `X-Lucid-No-Public-Fallback: true` on all private Local / Trusted Circle chats so private prompts, custom instructions, skills, or history can never spill over to strangers.
-   - Persisted `Quarantined` reputation, CID-keyed canary probes with live-stream integrity revocation, reputation-first total-order ranking (`CandidateRankKey`), namespace-isolated relay rendezvous quotas, and `--web-gateway-listen` fail-closed enforcement (`--mode consume-only --ephemeral-identity`, isolated `0700` temp sidecars, SHA-256 CSP, global/per-IP connection & rate caps, and a 3-provider privacy floor).
+   - Whole-model text-only isolation on public text routes (rejects tools, tool history, images, GPU sharding, blob pulls, and WASM; strips raw backend errors; separate `public_replay_cache`); Virtual Cluster Public Provider (`public_donate_cluster_models`) requires dual helper consent and warm-instance admission so strangers never reach helpers or trigger cold-load evictions.
+   - Desktop attaches `X-Lucid-No-Public-Fallback: true` on all private Local / Trusted Circle chats and locks attachment-bearing chats (WAV/PDF) strictly private so private prompts, custom instructions, skills, or filenames can never spill over to strangers.
+   - Persisted `Quarantined` reputation, CID-keyed canary probes with live-stream integrity revocation, reputation-first total-order ranking (`CandidateRankKey`), namespace-isolated relay rendezvous quotas, and `--web-gateway-listen` fail-closed enforcement (`--mode consume-only --ephemeral-identity`, isolated `0700` temp sidecars, SHA-256 CSP, global/per-IP connection & rate caps, SSRF-hardened opt-in web grounding + hop-0-only tab-ephemeral BYOK search keys, and a 3-provider privacy floor).
 
 ---
 
 ## Adversarial Review History (Transparent & Honest)
 
-Before shipping `v0.2.0`, we subjected the codebase—especially the authentication boundaries, updater/downloader pipelines, Trusted Circle / LUMEN / PLASM revocation paths, Public Pool isolation, and Web Chat Gateway—to **multi-round adversarial code review across three independent frontier model families** (Google Gemini / Antigravity, OpenAI Codex, and Anthropic Claude Opus), with findings triaged, fixed, and locked behind automated regression tests (**962+ passing automated tests** across workspace + Desktop + frontend).
+Before shipping `v0.2.0` and `v0.3.0`, we subjected the codebase—especially the authentication boundaries, updater/downloader pipelines, Trusted Circle / LUMEN / PLASM revocation paths, Capability Mesh & bridged studios, Phase B4 ephemeral public transport, multimodal chat attachment boundaries, and Web Chat Gateways—to **multi-round adversarial code review across three independent frontier model families** (Google Gemini / Antigravity, OpenAI Codex, and Anthropic Claude Opus), with every confirmed finding triaged, fixed, and locked behind failing-then-passing regression tests (**1,160+ passing automated tests** across workspace + Desktop + frontend).
 
 Examples of real security and robustness bugs caught and fixed through those adversarial rounds (visible in git history across commits `8757081`, `ae74fd1`, `fd34cd1`, and `6fc0ffd`):
 - Removing a relay-wide rendezvous lockout vector by enforcing per-namespace caps (`phase-lucid-public-v1` cannot starve Trusted Circle namespaces).
@@ -101,7 +102,7 @@ We explicitly document what Phase and LUCID do **not** guarantee today so nobody
 - **Plaintext prompts at the serving peer:** Transport encryption (Noise/QUIC/Tor) hides your prompt from relays, ISPs, and network observers—*not* from the machine executing your inference. Keep sensitive prompts strictly local (`X-Lucid-Local-Only: true` or local models).
 - **Receipts prove attribution, not enclave secrecy or model faithfulness:** A verified `SignedReceipt` proves which `PeerId` signed the exact output bytes for a `SignedManifest`, not that the remote machine ran unquantized weights inside a hardware TEE.
 - **Trusted Circle GPU pooling carries SSH-equivalent peer trust:** Sharing raw GPU memory over `/phase/shard-rpc/*` is strictly for devices you own or people you deeply trust. Untrusted public GPU sharding remains fail-closed.
-- **Desktop Public Pool per-session transport identity (Phase B4):** The stateless Web Chat Gateway already enforces fresh `--ephemeral-identity` per instance with zero persistent keys. On Desktop nodes that simultaneously maintain a persistent Trusted Circle identity, spinning up a separate ephemeral libp2p transport swarm per public chat session is scoped to **Phase B4**; both public-pool toggles remain strictly `false` by default in `v0.2.0`.
+- **Network-layer IP correlation without Tor:** In `v0.3.0`, persistent Desktop nodes isolate Public Pool consumption onto a dedicated ephemeral libp2p transport swarm (Phase B4) so volunteer providers never see your Trusted Circle `PeerId`. However, relay operators and directly-dialed peers still observe your IP address on clearnet; use Tor (`--tor-socks5`) when IP-level anonymity is required. Both Desktop public-pool toggles remain strictly `false` by default.
 - **DNS bootstrap without DNSSEC:** Default `TXT` lookups on `bootstrap.phasebased.net` pin each relay's `PeerId` in the multiaddr, but do not enforce DNSSEC. Pass `--no-default-bootstrap --relay-peer <multiaddr>` for strict out-of-band pinning.
 - **In-memory short-lived replay cache & whole-file blob verification:** Job replay protection is process-local within the 15-minute manifest TTL, and large P2P blob transfers verify exact whole-file SHA-256 on completion (per-chunk Merkle proofs are planned, not yet shipped).
 

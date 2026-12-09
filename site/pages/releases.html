@@ -10,22 +10,23 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
   <p class="tagline">Simple, signed installers for Mac, Windows, and Linux.</p>
   <p class="lede">Pick your computer below, download the installer, and open LUCID. No account to create, no subscription, and every download is automatically checked to make sure it has not been tampered with.</p>
   <div class="cta">
-    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.2.0">Download LUCID v0.2.0</a>
+    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.0">Download LUCID v0.3.0</a>
+    <a class="button" href="https://chat.phasebased.net/">Try Web Chat</a>
     <a class="button" href="help/install.html">Step-by-step install guide</a>
     <a class="button" href="help/first-chat.html">Your first chat</a>
   </div>
-  <p class="facts">Latest stable release: v0.2.0 · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux · Multi-region relays (US + EU)</p>
+  <p class="facts">Latest stable release: v0.3.0 · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux · Multi-region relays &amp; web gateways (US + EU)</p>
 </header>
 
 <section class="band" id="downloads">
   <h2>Choose your computer</h2>
-  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.2.0</code></strong> (<a href="#v020">read what's new in <code>v0.2.0</code></a>).</p>
+  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.0</code></strong> (<a href="#v030">read what's new in <code>v0.3.0</code></a>).</p>
 
   <div class="grid">
     <div class="card">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg></span>
       <h3>Mac (Apple Silicon) <span class="pill ok">Desktop + CLI</span></h3>
-      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.2.0_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
+      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.0_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app</code></div>
     </div>
 
@@ -64,10 +65,22 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.2.0</code></strong> (Latest Stable Release) and earlier <code>v0.2.0-rc*</code> beta milestones.</p>
+  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.0</code></strong> (Latest Stable Release) and earlier <code>v0.2.0</code> milestones.</p>
+
+  <article class="release-entry" id="v030">
+    <h3>LUCID <code>v0.3.0</code> <span class="pill ok">Latest Stable Release · v0.3.0</span></h3>
+    <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Verified Linux) · Dual-Region US + EU Web Chat Gateways · December 2026</p>
+    <p>Major privacy, multimodal, and live web-gateway milestone audited across three independent frontier models (<strong>1,160+ passing automated tests</strong>):</p>
+    <ul class="list">
+      <li><strong>Phase B4 — Ephemeral Public-Pool Transport Swarm on Desktop:</strong> Persistent Desktop and daemon nodes now isolate all Public Pool discovery, canary probes, chat, and public capability invocations onto a dedicated outbound-only in-memory <code>libp2p</code> transport backed by a fresh <code>NodeIdentity::generate()</code>—zero disk writes, zero persistent <code>PeerId</code> leakage, 30-minute idle rotation, authenticated manual rotation (<code>POST /api/lucid/public-identity/rotate</code>), self-PeerId filtering, and strict fail-closed isolation.</li>
+      <li><strong>Unified Multimodal Chat, Capability Mesh &amp; Bridged Local Studios:</strong> Chat transparently invokes local, Trusted Circle, or consent-gated peer capabilities (image generation, speech synthesis, audio transcription, OCR, 3D meshes, video) with inline verified <code>CapabilityArtifactCard</code> previews, magic-byte-validated <strong>WAV audio &amp; PDF attachments</strong> (25 MiB per file / 64 MiB thread budget, strict Public Pool privacy lock), a live <strong>Mesh Capabilities</strong> popover in Chat, and loopback bridged studios (including Racksworth's <em>Share with LUCID</em> toggle).</li>
+      <li><strong>Virtual Cluster Public Provider (<code>public_donate_cluster_models</code>):</strong> Share a warm multi-GPU Trusted Circle cluster as a single whole-model Public Pool provider with dual helper consent and zero stranger access to helper nodes (verified live serving a 35B 3-GPU sharded model over public HTTPS in 365 ms with Ed25519 receipt verification).</li>
+      <li><strong>Live Dual-Region Stateless Web Chat Gateways (<a href="https://chat.phasebased.net/">US East</a> &amp; <a href="https://eu.chat.phasebased.net/">EU Frankfurt</a>):</strong> Official Phase/LUCID Sparkle Crimson &amp; Graphite design, live SSE model pub-sub (<code>/api/gateway/events</code>), <code>Cluster Verified</code> &amp; <code>Ed25519 Receipt Verified</code> shield emblems, SSRF-hardened opt-in <code>web_search</code> / <code>web_fetch</code> + ephemeral tab-only BYOK Brave/Tavily search keys, opt-in browser IndexedDB history, hardened streaming Markdown parser, and 100% attempt-#1 canary seed qualification.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v020">
-    <h3>LUCID <code>v0.2.0</code> <span class="pill ok">Latest Stable Release · v0.2.0</span></h3>
+    <h3>LUCID <code>v0.2.0</code> <span class="pill">Previous stable · v0.2.0</span></h3>
     <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Verified Linux) · Multi-region Relays (US + EU) · December 2026</p>
     <p>Signed, notarized stable release combining 3-wave Public Access, one-click verified Starter Text/Vision &amp; LUMEN image models, multi-round adversarial hardening (962+ tests passing), and dual-region US/EU relay failover:</p>
     <ul class="list">
