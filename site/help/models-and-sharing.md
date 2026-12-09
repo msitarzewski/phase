@@ -1,6 +1,13 @@
 # Models, Ollama import and sharing your GPU
 
-LUCID discovers existing local GGUF models without copying or modifying them, lets you opt in to serving specific models to your circle, and can download verified models peer-to-peer with exact-offset resume.
+LUCID offers one-click SHA-256-verified starter model downloads, discovers existing local GGUF models without copying or modifying them, lets you opt in to serving specific models to your Trusted Circle (or, on `main`, the default-OFF Public Community Pool), and can download verified models peer-to-peer with exact-offset resume.
+
+## One-click verified Starter Text & Vision models (on `main`)
+
+Brand-new installs with zero local models do not need to hunt for GGUF files manually. Inside the unified **Models (`Text | Images`)** modal or directly on the empty Chat welcome screen, LUCID recommends a hardware-appropriate starter pack across tiers (Small/Fast, Balanced Text+Vision with companion `mmproj`, and Power MoE):
+
+- **Compile-time SHA-256 & GGUF verification:** Every starter download streams over HTTPS strictly from allowlisted HuggingFace origins (`huggingface.co`, `*.huggingface.co`, `*.hf.co`), enforces exact byte length + SHA-256 + GGUF header checks, holds advisory `.tmp` locks through atomic rename, and re-verifies pinned CIDs on startup hydration.
+- **Instant hot-import & cancel:** Downloads stream directly into `<artifact_dir>/starter-models/` with live progress and instant cancellation, then hot-import straight into Chat with zero restart. In Tor mode, clearnet starter downloads fail closed.
 
 ## Automatic read-only model discovery
 
@@ -23,9 +30,9 @@ Importing a 27 GB GGUF file hashes the entire file once to verify its `ModelCid`
 
 ## Installing or pinning the `llama.cpp` runtime
 
-To run GGUF models locally, LUCID uses a SHA-256-pinned `llama.cpp` release (`b12651`):
+To run GGUF models locally, LUCID uses a SHA-256-pinned `llama.cpp` release (`b12977` on current releases):
 
-- **Desktop app:** Clicking **Provide…** or **Set up runtime** prompts for explicit confirmation (`confirm_permission: true`), then either pins an already-installed `llama-server` binary or downloads the official `b12651` archive for your hardware (`macos-arm64-metal`, `linux-x86_64-cuda`, `linux-x86_64-vulkan`, `linux-x86_64-cpu`, `linux-aarch64-cpu`, or `windows-x86_64-vulkan`). On Windows, LUCID uses the Vulkan build for AMD Radeon (including APUs such as Strix Halo), Intel Arc and NVIDIA GPUs without `nvidia-smi`, detected from the display-adapter registry and the driver's `vulkan-1.dll`.
+- **Desktop app:** Clicking **Provide…** or **Set up runtime** prompts for explicit confirmation (`confirm_permission: true`), then either pins an already-installed `llama-server` binary or downloads the official pinned archive for your hardware (`macos-arm64-metal`, `linux-x86_64-cuda`, `linux-x86_64-vulkan`, `linux-x86_64-cpu`, `linux-aarch64-cpu`, or `windows-x86_64-vulkan`). On Windows, LUCID uses the Vulkan build for AMD Radeon (including APUs such as Strix Halo), Intel Arc and NVIDIA GPUs without `nvidia-smi`, detected from the display-adapter registry and the driver's `vulkan-1.dll`.
 - **Verification:** Downloads require HTTPS, enforce a 320 MiB cap, verify exact SHA-256 **before** extracting, inspect every `tar` entry for traversal, extract into a mode-`0700` directory, and record `llama_server_binary` and `llama_server_sha256` in `node.toml`.
 - **Tamper detection:** On every startup, `lucidd` re-hashes the configured `llama-server` binary and refuses to start the worker if the SHA-256 does not match (probe status reports `"tampered"`).
 
@@ -43,7 +50,7 @@ Sharing is off by default (`providing_enabled = false` in `node.toml`).
     --llama-server-binary /absolute/path/to/llama-server
   ```
 
-Even when sharing is enabled, only peers you explicitly invite (or list in `policy.toml`'s `authorized_submitters`) can run jobs on your machine. See [Operator policy and safety controls](operator-policy.md).
+Even when Trusted Circle sharing is enabled, only peers you explicitly invite (or list in `policy.toml`'s `authorized_submitters`) can run jobs on your machine. On `main`, contributing idle GPU capacity to the **Public Community Pool** (`public_donate_enabled = false` by default) is a separate opt-in toggle that accepts strictly whole-model text-only requests and is immediately preempted whenever your own local chats or Trusted Circle peers need the GPU. See [Operator policy and safety controls](operator-policy.md).
 
 ## Peer-to-peer model pull and resume
 

@@ -24,13 +24,17 @@
 | Header | Values | Effect |
 |---|---|---|
 | `X-Lucid-Local-Only` | `1`, `true`, `yes`, `on` (case-insensitive) | Refuses remote peer routing **and** refuses RPC-offloaded (`trusted-circle-sharded`) execution (`503`). Under automatic Slice Quorum, enforced per model: models whose active plan fits 100% locally still run locally; models whose active plan uses helpers are refused. |
+| `X-Lucid-Public-Only` | `1`, `true`, `yes`, `on` (case-insensitive) | Routes chat (`/api/chat`, `/v1/chat/completions`, `/v1/models`) strictly to eligible, canary-qualified, non-quarantined Public Community Pool providers; refuses local/Trusted Circle fallback, tools, images, `/api/generate`, and embeddings. Mutually exclusive with `X-Lucid-Local-Only`. |
+| `X-Lucid-No-Public-Fallback` | `1`, `true`, `yes`, `on` (case-insensitive) | Prevents silent fallback to Public Pool providers on private Local/Trusted Circle chats (sent automatically by LUCID Desktop on every non-public turn so private prompts, custom instructions, skills, or history never spill to strangers). |
 | `Authorization` | `Bearer <64-hex-token>` | Required on all `/api/lucid/*` control endpoints (`401` on failure). |
 
 ### Response headers, HTTP trailers, and terminal fields
 
 | Header / Field | Where Sent | Values & Meaning |
 |---|---|---|
-| `X-Lucid-Routed-Via` | Response header | `"local"`, `"peer"`, or `"trusted-circle-sharded"` (omitted on refusal; never leaks a peer ID). |
+| `X-Lucid-Routed-Via` | Response header | `"local"`, `"peer"`, `"trusted-circle-sharded"`, or `"public-pool"` (omitted on refusal; never leaks a peer ID). |
+| `X-Lucid-Route` | Response header | Canonical route class (`"local"`, `"trusted_circle"`, `"public_pool"`, or `"unknown"`). |
+| `X-Lucid-Verification` | Response header | Canonical verification state (`"local"`, `"receipt_verified"`, `"canary_qualified"`, or `"unverified"`), kept distinct from route class. |
 | `X-Lucid-Route-Explanation` | Response header | Sanitized ASCII routing summary (≤192 B; alphanumeric runs >32 chars redacted to `[redacted]`). |
 | `X-Lucid-Receipt-Verified` | Response header & terminal NDJSON (`x_lucid_receipt_verified`) | `"pending"` on initial peer stream headers; final verdict `"true"`, `"false"`, or `"unverifiable"` (omitted on local path). |
 | `X-Lucid-Trust-Label` | Initial header, HTTP trailer (`Trailer: x-lucid-trust-label`), & terminal NDJSON (`x_lucid_trust_label`) | One of the five canonical `TrustLabel` values below. |
@@ -103,13 +107,14 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 
 | Method & Path | Cap | Request | Response |
 |---|---|---|---|
-| `GET /api/lucid/status` | — | None | `{state ("connected"\|"connecting"\|"offline"), peer_count, active_path, model_count, enrollment: {state, message}, onboarding_completed, providing_enabled, cluster_enabled, providing_models, paused_reason, policy}` |
+| `GET /api/lucid/status` | — | None | `{state ("connected"\|"connecting"\|"offline"), peer_count, active_path, model_count, enrollment: {state, message}, onboarding_completed, providing_enabled, cluster_enabled, public_consume_enabled, public_donate_enabled, public_pool_stats, providing_models, paused_reason, policy}` |
+| `GET /api/lucid/public-pool-stats` | — | None (loopback-only, PII-free aggregate) | `{providers_online, models_available, pooled_gpu_bytes, median_rtt_ms?, avg_tok_per_s?}` — excludes quarantined/blocked peers; caps per-peer GPU estimate at `128 GiB`. |
 | `GET /api/lucid/peers` | — | None | `{peer_count, active_path, nat, peers: [{peer_id, path, authorized}]}` |
 | `GET /api/lucid/telemetry` | — | None | Strictly metadata-only live Activity Monitor snapshot (never includes prompts, replies, PeerIds, or IPs): `{timestamp_ms, active_requests, recent_requests (max 16), queue (SlotQueue counters), cluster: {cluster_enabled, active_rpc_offload, tensor_split, local_backend, local_slice_pct, local_slices (u32 \| null), quorum ({required, online, state} \| null), resident_models, helpers: [{label ("Helper 1"..), slice_pct, slices? (u32 when quorum active), path, active_tunnels, tx_bytes, rx_bytes}]}}` |
 | `GET /api/lucid/probe` | — | None | `SystemProbe` (`{hardware, existing_inference, runtime, discovered_models, onboarding_completed, providing_enabled}`) |
 | `POST /api/lucid/probe/refresh` | `1 KiB` | Empty | Fresh `SystemProbe` |
 | `GET /api/lucid/models` | — | None | `{models: [{id, name, cid, source ("local"\|"ollama"\|"lmstudio"\|"network"), size_bytes, quantization, peer_count, on_device, available_locally, providing, can_request, fits_hardware, local_path}], model_dirs, providing_enabled, onboarding_completed}` |
-| `GET /api/lucid/runtime` | — | None | `{hardware, runtime}` (pinned `llama.cpp b12651` status) |
+| `GET /api/lucid/runtime` | — | None | `{hardware, runtime}` (pinned `llama.cpp b12977` status) |
 
 ### Permission-gated mutations and settings
 
@@ -130,7 +135,7 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 
 #### `POST /api/lucid/settings`
 - **Cap:** `4 KiB` (read current values via `GET /api/lucid/status` and `GET /api/lucid/cluster`)
-- **Request:** `{onboarding_completed?, manual_pause?, auto_pause_on_battery?, thermal_limit_c?: f32 | null (40..=105), serve_model_content?, cluster_enabled?, cluster_rpc_peers?, cluster_tensor_split?: string | null, cluster_helper_budget_bytes?: u64 | null, cluster_auto_split?: bool, cluster_slice_overrides?: {"<64-hex-cid>": 2..=16}}`
+- **Request:** `{onboarding_completed?, manual_pause?, auto_pause_on_battery?, thermal_limit_c?: f32 | null (40..=105), serve_model_content?, public_consume_enabled?, public_donate_enabled?, cluster_enabled?, cluster_rpc_peers?, cluster_tensor_split?: string | null, cluster_helper_budget_bytes?: u64 | null, cluster_auto_split?: bool, cluster_slice_overrides?: {"<64-hex-cid>": 2..=16}}`
   - **Nullable clears:** Omitting `cluster_tensor_split` or `cluster_helper_budget_bytes` leaves the current value unchanged. Passing `cluster_tensor_split: null` (or `""`) clears a manual split; setting a non-empty manual split turns `cluster_auto_split` off, while setting `cluster_auto_split: true` clears `cluster_tensor_split`. Passing `cluster_helper_budget_bytes: null` or `0` returns the helper to `Auto` (measured safe budget minus `1 GiB`); otherwise validated in `1 GiB..=1 TiB`.
   - **Live vs restart:** `cluster_helper_budget_bytes` and `cluster_slice_overrides` (max `64` entries) apply live; changing `cluster_enabled`, `cluster_rpc_peers`, `cluster_tensor_split`, or `cluster_auto_split` sets `restart_required: true`.
 - **Response:** `{onboarding_completed, serve_model_content, cluster_enabled, cluster_rpc_peers, cluster_tensor_split, cluster_helper_budget_bytes, cluster_auto_split, cluster_slice_overrides, restart_required, policy: {manual_pause, auto_pause_on_battery, thermal_limit_c}}`
@@ -171,6 +176,17 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 - **Cap:** `4 MiB` · **Gate:** requires live `cluster_enabled == true` and `trust_tier == "trusted-circle"` (else `403`).
 - **Request:** `{job_id?, signed_plan, input_base64, per_stage_timeout_ms? (default 30000, clamped 500..=60000)}`
 - **Response:** `{verified: true, trust_label, job_id, output_base64, verification, receipts}` + `X-Lucid-Trust-Label: trusted-circle-sharded`.
+
+## Stateless Public Web Chat Gateway (`/api/gateway/*`, on `main`)
+
+Enabled only when `lucidd` runs with `--mode consume-only --ephemeral-identity --web-gateway-listen <HOST:PORT>` (behind HTTPS in production). Zero login, zero prompt logging, strict SHA-256 hash-locked CSP, global (`256`) and per-IP (`8`) connection caps, `10s` header/body read timeouts, IPv6 `/64` rate limiting with idle LRU eviction, and a `5s` health/catalog cache:
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Minimal static zero-login browser chat UI with live `#pool-pulse` pooled GPU capacity banner and strict CSP / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer` / `Cache-Control: no-store`. |
+| `GET /api/gateway/health` | Cached gateway health + PII-free pooled capacity (`status`, `mode`, `models_available`, `providers_online`, `pooled_gpu_bytes`, plus `median_rtt_ms` & `avg_tok_per_s` only when `providers_online >= 3`). |
+| `GET /api/gateway/models` | Sanitized list of currently available Public Community Pool text-only models (rejects paths, PeerIds, and CIDs). |
+| `POST /api/gateway/chat` | Bounded text-only SSE streaming chat (`64 KiB` body cap, `16,384` chars, `20` messages, `max_tokens <= 1024`, rejects tools/images) routing strictly with `X-Lucid-Public-Only: true` and emitting terminal `{done: true, route: "public_pool", verification, latency_ms}`. |
 
 ## Phase Artifact Server HTTP API (`phase-artifact-server`)
 

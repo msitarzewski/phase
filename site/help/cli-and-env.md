@@ -34,7 +34,8 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 |---|---|---|
 | `--mode <auto\|worker\|consume-only\|infrastructure>` | `auto` | Operating mode (`relay` aliases `consume-only`). `auto` starts consume-only unless `--worker` is set or `node.toml` has `providing_enabled = true` with a valid pinned runtime and approved models. |
 | `--no-local-worker` | `false` | Force consume-only mode. |
-| `--identity-path <PATH>` | `<config_dir>/phase/identity.key` | Persistent 32-byte Ed25519 identity key (`0600`). |
+| `--identity-path <PATH>` | `<config_dir>/phase/identity.key` (or `tor-identity.key` under `--tor-socks5`) | Persistent 32-byte Ed25519 identity key (`0600`). Under `--tor-socks5`, explicit reuse of `identity.key` fails closed. |
+| `--ephemeral-identity` | `false` | Use a fresh in-memory Ed25519 identity with isolated `0700` temporary sidecars (requires `--mode consume-only`; rejects explicit persistent sidecar paths). |
 | `--node-config <PATH>` | `<config_dir>/lucidd/node.toml` | Path to `node.toml`. |
 | `--policy-config <PATH>` | `<config_dir>/lucidd/policy.toml` | Path to hot-reloadable `policy.toml`. |
 | `--control-token-file <PATH>` | `<identity>.control-token` | Private Bearer token file for `/api/lucid/*`. |
@@ -68,6 +69,9 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `--libp2p-port <U16>` | `0` (ephemeral) | TCP/QUIC listen port (use `4001` or `443` for relays). |
 | `--listen-address <MULTIADDR>` | — | Explicit listen multiaddr (repeatable, max 4; incompatible with `--outbound-only`). |
 | `--outbound-only` | `false` | Disable direct listeners, mDNS, DCUtR, and AutoNAT client (outbound + relay circuits only). |
+| `--tor-socks5 <HOST:PORT>` | — | Fail-closed Tor SOCKS5h Join-Only mode (v3 `.onion` relays, remote DNS, separate `tor-identity.key`, locks off clearnet downloads/providing/MCP). |
+| `--web-gateway-listen <HOST:PORT>` | — | Start the stateless public-pool browser chat gateway (requires `--mode consume-only --ephemeral-identity`). |
+| `--web-gateway-trusted-proxy <IP>` | — | Optional immediate reverse-proxy IP trusted for rightmost `X-Forwarded-For` extraction on `--web-gateway-listen`. |
 | `--bootstrap-peer <MULTIADDR>` | — | Explicit PeerID-pinned bootstrap peer (repeatable). |
 | `--relay-peer <MULTIADDR>` | — | Explicit PeerID-pinned Circuit Relay v2 candidate (repeatable, max 8). |
 | `--no-bootstrap-relays` | `false` | Do not treat bootstrap peers as relay candidates. |
@@ -88,7 +92,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `--shard-stage-bridge-port <U16>` | Loopback port for `/phase/shard-stage/1.0.0` pipeline stage runner. |
 
 > [!NOTE]
-> **Slice Quorum settings in `node.toml`:** When you manage Tier-1 pooling via `node.toml` (instead of explicit `--llama-rpc-*` CLI flags), automatic Discrete Slice Quorum is configured by `cluster_auto_split` (bool, default `true`; cleared if a manual `cluster_tensor_split` is set), `cluster_helper_budget_bytes` (optional `u64` in `1 GiB..=1 TiB`; omitted = `Auto` safe working set minus `1 GiB`), and `cluster_slice_overrides` (table mapping 64-hex model CID → `2..=16` slices, max 64 entries). See [Operator policy and safety controls](operator-policy.md#nodetoml-reference) and [Pool GPUs across machines](trusted-circle-sharding.md).
+> **Slice Quorum & Public Pool settings in `node.toml`:** Automatic Discrete Slice Quorum uses `cluster_auto_split` (bool, default `true`), `cluster_helper_budget_bytes` (optional `u64` in `1 GiB..=1 TiB`), and `cluster_slice_overrides` (CID → `2..=16` slices, max 64 entries). On `main`, the Open Public Community Pool uses two independent default-OFF booleans: `public_consume_enabled = false` and `public_donate_enabled = false`. See [Operator policy and safety controls](operator-policy.md#nodetoml-reference) and [Pool GPUs across machines](trusted-circle-sharding.md).
 
 ## Environment variables
 

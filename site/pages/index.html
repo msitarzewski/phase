@@ -7,9 +7,9 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
 <header class="hero-globe">
   <div class="hero-globe-inner">
     <div class="hero-copy">
-      <p class="hero-eyebrow">The Open Phase Network</p>
+      <p class="hero-eyebrow">A Data Center of One · The Open Phase Network</p>
       <h1>Private AI on your own machines. Shared compute when you need more.</h1>
-      <p class="lede">Install LUCID on your Mac, Windows PC, or Linux computer in a few clicks. Run powerful AI privately on hardware you own, pool GPUs with people you trust, create images with LUMEN, and tap into distributed compute with PLASM—all powered by the open Phase network.</p>
+      <p class="lede">Install LUCID on your Mac, Windows PC, or Linux computer in a few clicks. Download verified AI models in one click, chat privately on hardware you own, pool GPUs with people you trust, create images with LUMEN, and tap into distributed compute with PLASM—all powered by the open Phase network.</p>
       <div class="hero-actions">
         <a class="button primary" href="releases.html">Get LUCID</a>
         <div class="hero-links">
@@ -42,15 +42,15 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
   <ol class="steps">
     <li>
       <h3>Install in 60 seconds</h3>
-      <p>Download the signed desktop installer for macOS, Windows, or Linux—no accounts, no cloud subscriptions, and built-in verified updates. Local chats stay on your machine; nothing is sent to or shared with other devices unless you join or enable a Trusted Circle. <a href="help/install.html">60-second setup guide →</a></p>
+      <p>Download the signed desktop installer for macOS, Windows, or Linux—no accounts, no cloud subscriptions, and built-in verified updates. Grab a SHA-256-verified starter Text or Vision model in one click right from the welcome screen—nothing is shared with other devices unless you turn it on. <a href="help/install.html">60-second setup guide →</a></p>
     </li>
     <li>
-      <h3>Chat privately or join a circle</h3>
-      <p>Start chatting with your own local models right away, or accept a one-time invitation link to pool GPUs with friends, family, or teammates. Uninvited strangers are refused by default. <a href="help/first-chat.html">First chat &amp; circles →</a></p>
+      <h3>Chat privately, join a circle, or opt into the public pool</h3>
+      <p>Start chatting locally right away, or accept a one-time invitation link to pool GPUs with friends, family, or teammates. Uninvited strangers are refused by default; on <code>main</code>, opt-in Public Community Pool routing and a zero-login stateless Web Chat Gateway are ready for qualification. <a href="help/first-chat.html">First chat &amp; circles →</a></p>
     </li>
     <li>
-      <h3>Connect your tools &amp; agents</h3>
-      <p>Use built-in <strong>Web Browser</strong> control, <strong>Vision</strong>, <strong>MCP</strong> tools, and coding agents like Open WebUI, Pi, and OpenCode on your own hardware. LUCID also generates and edits images right inside chat through LUMEN. <a href="help/apps-and-agents.html">Tools, MCP &amp; agents →</a></p>
+      <h3>Connect your tools, images &amp; agents</h3>
+      <p>Use built-in <strong>Web Browser</strong> control, <strong>Vision</strong>, <strong>MCP</strong> tools, and coding agents like Open WebUI, Pi, and OpenCode on your own hardware—plus one-click verified image generation and editing right inside chat through LUMEN. <a href="help/apps-and-agents.html">Tools, MCP &amp; agents →</a></p>
     </li>
   </ol>
 
@@ -68,8 +68,8 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
 
   <div class="act-split">
     <div>
-      <p>Generate concepts locally on your own GPU or spread heavier diffusion passes across trusted machines in your circle. No watermarks, no cloud upload queues, and no switching between separate web apps just to iterate on a visual idea.</p>
-      <p><strong>Honest status:</strong> LUMEN is currently in <strong>active qualification / preview</strong> while we finalize cross-platform runtime testing and multi-peer diffusion scheduling.</p>
+      <p>Download SHA-256-verified image models in one click inside LUCID's unified <strong>Models (Text | Images)</strong> modal, render locally on your own GPU, or spread heavier diffusion passes across trusted machines in your circle—with no watermarks, no cloud upload queues, and no per-render fees.</p>
+      <p><strong>Honest status:</strong> LUMEN is merged on <code>main</code> and live-verified end-to-end across all three models (including <code>flux3-klein</code> reference editing and multimodal Vision inspection) while we finish final cross-platform installer packaging.</p>
       <div class="act-actions">
         <a class="button" href="lumen.html">Explore LUMEN</a>
         <a href="help/lumen.html">LUMEN guide &amp; current models →</a>
@@ -162,8 +162,8 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
       <span class="lbl">Remote answers verified with tamper-evident digital receipts (100%)</span>
     </div>
     <div class="metric">
-      <span class="val">37.5 tok/s</span>
-      <span class="lbl">Smooth multi-computer replies across mixed Mac and NVIDIA graphics cards</span>
+      <span class="val">16.0 GiB saved</span>
+      <span class="lbl">433 live wire-deduplicated slice hits across two Macs and an NVIDIA Linux PC</span>
     </div>
     <div class="metric">
       <span class="val">71.3 tok/s</span>
@@ -196,7 +196,8 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
       <ul class="list">
         <li><strong>Friends' computers see what they compute:</strong> Encryption protects your messages from internet providers and relays, but the computer answering a remote prompt or image request has to see it to run it. Keep deeply sensitive prompts local.</li>
         <li><strong>Receipts prove who answered, not hidden settings:</strong> A digital receipt confirms which peer sent the exact output you received—it cannot mathematically inspect a remote computer's hardware.</li>
-        <li><strong>Still in active work:</strong> LUMEN image generation and local PLASM compute are merged in source for preview (not yet in default installers); Phase Boot and open public pools are active <a href="research.html">Research</a> tracks.</li>
+        <li><strong>Clear route &amp; verification provenance:</strong> Every reply separates <em>where</em> it ran (<code>Local</code>, <code>Trusted Circle</code>, or opt-in <code>Public Pool</code>) from its verification state (<code>Receipt Verified</code>, <code>Canary Qualified</code>, or <code>Unverified</code>), and your own chats and Trusted Circle always preempt public jobs immediately.</li>
+        <li><strong>Still in active qualification:</strong> Curated starter Text/Vision downloads, one-click LUMEN image models, opt-in default-OFF Public Community Pool routing (B1–B3), and the stateless Web Chat Gateway are merged on <code>main</code> for the upcoming <code>v0.2.0</code> release; per-session ephemeral Desktop transport swarms (Phase B4) and Phase Boot remain active <a href="research.html">Research</a> tracks.</li>
       </ul>
     </div>
   </div>

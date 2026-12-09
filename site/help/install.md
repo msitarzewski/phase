@@ -5,9 +5,9 @@ Install LUCID in under a minute on **macOS Apple Silicon**, **Windows 11 / 10 (`
 Every GitHub Release ships a unified `SHA256SUMS.txt`, and every installer verifies checksums and platform code signatures before unpacking anything.
 
 > [!NOTE]
-> Download the latest beta **`v0.2.0-rc42`** for pinned **`llama.cpp b12977`** (Metal, CUDA, Vulkan, CPU), cross-platform day-one installers (including signed Windows CUDA/Vulkan Desktop setup and 1-click managed portable Node.js `v24.23.0` LTS), the **MCP `2026-07-28`** dual-era engine and **Web Browser auto-launcher**, compact resizable **Activity Monitor** with Pin toggle, **Discrete Slice Quorum** with trusted-source slice hydration and `/phase/shard-rpc/2.0.0` wire-dedup, Multimodal Vision, and verified in-app Software Updates.
+> Download the latest published beta **`v0.2.0-rc46`** for pinned **`llama.cpp b12977`** (Metal, CUDA, Vulkan, CPU), cross-platform day-one installers (including signed Windows CUDA/Vulkan Desktop setup and 1-click managed portable Node.js `v24.23.0` LTS), Chat Context Management (`/compact`, live token gauge, `1K–16K` local reply limits), the **MCP `2026-07-28`** dual-era engine and **Web Browser auto-launcher**, compact resizable **Activity Monitor** with Pin toggle, **Discrete Slice Quorum**, Multimodal Vision, and verified in-app Software Updates. On `main` (staging for **`v0.2.0`** final), one-click verified Starter Text/Vision & LUMEN Image downloads, default-OFF Public Community Pool (B1–B3), and the stateless Web Chat Gateway are merged and audited.
 
-## Cross-platform day-one matrix (`v0.2.0-rc42`)
+## Cross-platform day-one matrix (`v0.2.0-rc46`)
 
 | Platform | Desktop Installer | Standalone CLI | Pinned `llama.cpp b12977` Backends | Verification |
 |---|---|---|---|---|
@@ -20,7 +20,7 @@ Every GitHub Release ships a unified `SHA256SUMS.txt`, and every installer verif
 
 ### Desktop app (recommended)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download `LUCID_0.2.0_aarch64.dmg` from **`v0.2.0-rc42`**.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download `LUCID_0.2.0_aarch64.dmg` from **`v0.2.0-rc46`**.
 2. Open the disk image and drag **LUCID** into **Applications**.
 3. Open **LUCID** from Applications. Release builds are signed with Apple Developer ID and Apple-notarized, so they open cleanly with Gatekeeper.
 
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 ### Desktop app (recommended — zero UAC prompt, CUDA & Vulkan ready)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download the signed `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from **`v0.2.0-rc42`**.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases) and download the signed `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from **`v0.2.0-rc46`**.
 2. Run the setup wizard—it installs per user with **no administrator / UAC prompt**, downloads the Microsoft WebView2 bootstrapper only if needed, and registers `lucid://` links and `.lucidinvite` files automatically.
 3. Open **LUCID** from the Start menu. The bundled `lucidd.exe` runs silently in the background with no console window and supports pinned `llama.cpp b12977` **CUDA** (NVIDIA) and **Vulkan** (AMD / Intel / cross-vendor) GPU acceleration.
 4. Optional: inside **Tools & Skills Hub**, click **Install Node.js LTS** to fetch a private, SHA-256-verified portable **Node.js `v24.23.0` LTS** runtime so `npx`-based MCP tools (including the **Web Browser auto-launcher**, which auto-detects Microsoft Edge when Chrome is not installed) work immediately with no system Node.js install.
@@ -62,7 +62,7 @@ Useful `install-lucid.ps1` flags:
 
 - `-Desktop` (alias `-App`) — downloads, verifies, and launches the signed Desktop NSIS setup `.exe`. Omit `-Desktop` to install only the standalone `lucidd.exe` CLI into `%LOCALAPPDATA%\LUCID\bin` and add it to your user `PATH` (open a new terminal afterward).
 - `-Silent` — runs the Desktop NSIS setup unattended.
-- `-Tag <release-tag>` — installs a specific release tag (e.g. `v0.2.0-rc42`) instead of the latest published tag.
+- `-Tag <release-tag>` — installs a specific release tag (e.g. `v0.2.0-rc46`) instead of the latest published tag.
 - `-FromDir <folder>` — installs offline from a local folder containing the release asset and `SHA256SUMS.txt`.
 - `-ExpectedPublisher '<exact certificate subject>'` — pins a specific trusted certificate subject in place of the default Microsoft Azure Artifact Signing chain check.
 - `-AllowUnsigned` — only for intentionally unsigned local developer test builds (never needed for releases).
@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 Useful installer flags in `scripts/install-lucid.sh`:
 
-- `--tag vX.Y.Z` — pin an exact GitHub release tag (e.g. `v0.2.0-rc42`) instead of `latest`
+- `--tag vX.Y.Z` — pin an exact GitHub release tag (e.g. `v0.2.0-rc46`) instead of `latest`
 - `--from-dir /path/to/dir` — install offline from a local directory containing the archive and `SHA256SUMS.txt`
 - `--prefix ~/.local` — choose the install root (default `~/.local`, binary in `~/.local/bin/lucidd`)
 - `--install-systemd` — install the user-level `lucidd-relay.service` unit
@@ -117,7 +117,7 @@ Install the latest verified release (or pin a specific tag with `--tag`):
 
 ```bash
 lucidd update --yes
-lucidd update --tag v0.2.0-rc42 --yes
+lucidd update --tag v0.2.0-rc46 --yes
 lucidd update --check --json
 ```
 
@@ -125,8 +125,8 @@ lucidd update --check --json
 
 Every update path enforces strict verification before extracting or executing a single byte:
 
-- **All platforms (CLI & Desktop):** Fetches the release's `SHA256SUMS.txt` over HTTPS, requires an exact single SHA-256 match for the target archive/installer, rejects archive path traversal, and (for CLI updates) smoke-tests the staged binary (`--help`) before atomically replacing the running executable (using a `.old` rename swap on Windows).
-- **macOS Desktop:** Verifies SHA-256, Apple Developer ID signature (`codesign --verify --deep --strict`), and Apple Gatekeeper assessment (`spctl --assess`) before applying.
+- **All platforms (CLI & Desktop):** Fetches stable `/releases/latest` (rejecting drafts and prereleases by default unless pinned via `--tag`) and the release's `SHA256SUMS.txt` over HTTPS, requires an exact single SHA-256 match for the target archive/installer, rejects archive path traversal and symlinks before canonicalization, and (for CLI updates) smoke-tests the staged binary (`--help`) before atomically replacing the running executable (using a `.old` rename swap on Windows).
+- **macOS Desktop:** Verifies SHA-256, Apple Developer ID signature pinned via `codesign -R` (`=identifier ...` and Apple Team ID `7JQGQ7CRH8`), Mach-O host architecture check, and Apple Gatekeeper assessment (`spctl --assess`) before applying.
 - **Windows Desktop & `install-lucid.ps1`:** Verifies SHA-256, Windows Authenticode signature (`Get-AuthenticodeSignature`), Code Signing EKU, an **RFC 3161** trusted timestamp (rejecting legacy countersignatures), and—for Desktop auto-updates—exact publisher pinning against both the running executable and the release publisher subject embedded at build time (`LUCID_WINDOWS_PUBLISHER_SUBJECT`). Unsigned development builds refuse to launch auto-updates.
 
 ## Verify checksums manually

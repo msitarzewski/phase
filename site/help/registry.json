@@ -7,12 +7,12 @@
         {
           "slug": "install",
           "title": "Install LUCID",
-          "summary": "Download, verify, and auto-update LUCID v0.2.0-rc42 on macOS Apple Silicon (.dmg or CLI), Windows x86_64 (per-user signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
+          "summary": "Download, verify, and auto-update LUCID (published beta v0.2.0-rc46; v0.2.0 final staging on main) on macOS Apple Silicon (.dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
         },
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the Chat-first Consumer UI with live Context Gauge, /compact summarization (untrusted history isolation), old-image pruning, tool-loop guard, configurable 1K–16K local reply limits + Continue, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, Tools & Skills Hub (MCP 2026-07-28, Web Browser auto-launcher, managed Node.js v24.23.0 LTS), compact Pin-able Activity Monitor, and Context Window (8K–256K + q8_0)."
+          "summary": "Use the Chat-first Consumer UI with one-click verified starter Text/Vision models, honest Route vs. Verification provenance badges, default-OFF Public Community Pool opt-in, live Context Gauge, /compact summarization, configurable 1K–16K local reply limits, Multimodal Vision, Tools & Skills Hub, and compact Pin-able Activity Monitor."
         },
         {
           "slug": "apps-and-agents",
@@ -22,7 +22,7 @@
         {
           "slug": "models-and-sharing",
           "title": "Models, Ollama import and sharing your GPU",
-          "summary": "Read-only local GGUF discovery from Ollama and LM Studio, fast restarts with signed hash caching, permission-gated GPU sharing, verified P2P pulls with exact-offset resume, and pinning llama.cpp b12977."
+          "summary": "One-click SHA-256-verified Starter Text & Vision GGUF downloads in the unified Models (Text | Images) modal, read-only Ollama and LM Studio discovery, signed hash caching, permission-gated Trusted Circle and opt-in Public Pool sharing, verified P2P pulls, and pinned llama.cpp b12977."
         }
       ]
     },
@@ -32,7 +32,7 @@
         {
           "slug": "lumen",
           "title": "LUMEN: decentralized image generation and editing",
-          "summary": "Merged on main in active qualification: decentralized image generation and PNG reference-image editing (JobSpec::ImageGen, compile-time SHA-256-pinned sd-cli managed runtimes across 3 distributions / 70 member digests, SD 1.5 / FLUX.3 Klein / Qwen-Image 2.1 Turbo, SlotQueue exclusive GPU arbitration, Tor & Windows fail-closed gates)."
+          "summary": "Live-verified on main (staging for v0.2.0): one-click SHA-256-verified downloads for SD 1.5, FLUX.3 Klein (txt2img + img2img editing), and Qwen-Image 2.1 Turbo inside the unified Models modal, compile-time pinned sd-cli runtimes (70 digests), SlotQueue preemption/arbitration, and Tor & Windows fail-closed gates."
         },
         {
           "slug": "plasm",
@@ -72,12 +72,12 @@
         {
           "slug": "http-api",
           "title": "HTTP API reference",
-          "summary": "Every Ollama /api/* and OpenAI /v1/* endpoint (including native tool calling, quorum 503 + Retry-After, and queue heartbeats), Bearer-authenticated /api/lucid/* control, cluster rebalance & telemetry endpoints, caps, and all five X-Lucid-Trust-Label values."
+          "summary": "Every Ollama /api/* and OpenAI /v1/* endpoint (including X-Lucid-Public-Only, X-Lucid-No-Public-Fallback, native tool calling, quorum 503 + Retry-After, and queue heartbeats), Bearer-authenticated /api/lucid/* control & /api/lucid/public-pool-stats, stateless /api/gateway/* web chat endpoints, and trust/route headers."
         },
         {
           "slug": "cli-and-env",
           "title": "CLI, subcommands and environment variables",
-          "summary": "Every lucidd subcommand (probe, models, peers, invite, join, update, bench, cluster), all daemon flags including --llama-kv-cache-q8, node.toml Slice Quorum keys, and runtime/desktop/signing environment variables."
+          "summary": "Every lucidd subcommand (probe, models, peers, invite, join, update, bench, cluster), daemon flags including --web-gateway-listen, --web-gateway-trusted-proxy, --ephemeral-identity, --llama-kv-cache-q8, node.toml Public Pool & Slice Quorum keys, and runtime/signing env vars."
         }
       ]
     },
@@ -87,12 +87,12 @@
         {
           "slug": "protocols",
           "title": "Phase network protocols and wire formats",
-          "summary": "Wire specifications for all /phase/* libp2p protocols (including /phase/capacity-offer/1.0.0, slice hydration, and wire-dedup /phase/shard-rpc/2.0.0), fair FIFO SlotQueue heartbeats, self-healing roaming, Kademlia/Relay v2/DCUtR/Ping/AutoNAT behaviours, and all ten DHT key namespaces."
+          "summary": "Wire specifications for all /phase/* libp2p protocols (including /phase/capacity-offer/1.0.0, slice-cache-v2 wire-dedup, and 3-tier SlotQueue preemption), namespace-isolated rendezvous quotas (phase-lucid-public-v1), passive ping RTT/speed peer ranking, and all Kademlia DHT key namespaces."
         },
         {
           "slug": "cryptography-and-receipts",
           "title": "Cryptography, receipts and verification",
-          "summary": "Ed25519 NodeIdentity and PeerId binding, SignedManifest, SignedReceipt, streaming CommitmentAccumulator replay, composite shard chains, DHT rollback and equivocation protection, and verification limits."
+          "summary": "Ed25519 NodeIdentity and PeerId binding, SignedManifest, SignedReceipt, streaming CommitmentAccumulator replay, persisted Quarantine reputation and CID-keyed canary qualification, composite shard chains, DHT rollback protection, and verification limits."
         },
         {
           "slug": "architecture-and-crates",

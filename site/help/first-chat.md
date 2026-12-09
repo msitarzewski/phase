@@ -3,7 +3,7 @@
 LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, OpenCode, and Hermes Agent.
 
 > [!NOTE]
-> Pinned `llama.cpp b12977`, the **MCP `2026-07-28`** dual-era engine, the **Web Browser auto-launcher** (Chrome, Edge, Brave, Vivaldi, Chromium), 1-click **managed portable Node.js `v24.23.0` LTS**, compact resizable **Activity Monitor** with Pin toggle, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, and slice hydration / wire-dedup telemetry are included in **`v0.2.0-rc42`**. See [Download & Release Notes](../releases.html#release-notes) to upgrade.
+> Pinned `llama.cpp b12977`, Chat Context Management, the **MCP `2026-07-28`** dual-era engine, the **Web Browser auto-launcher** (Chrome, Edge, Brave, Vivaldi, Chromium), 1-click **managed portable Node.js `v24.23.0` LTS**, compact resizable **Activity Monitor** with Pin toggle, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, and slice hydration / wire-dedup telemetry are included in **`v0.2.0-rc46`** (with one-click verified Starter Text/Vision & LUMEN downloads, Public Pool opt-in, and Route/Verification badges staged on `main` for `v0.2.0`). See [Download & Release Notes](../releases.html#release-notes) to upgrade.
 
 ## Using the built-in Desktop Chat
 
@@ -96,6 +96,12 @@ Every reply displays provenance badges derived directly from verified HTTP heade
 | `remote-receipt-verified` | Stream completed and the peer's Ed25519 `SignedReceipt` matched the job manifest, delivering `PeerId`, and replayed SHA-256 token commitment. |
 | `remote-spot-checked` | Verified receipt **plus** a deterministic redundant spot-check peer returned an agreeing commitment. |
 | `trusted-circle-sharded` | Executed across your own opted-in Tier-1 Trusted-Circle GPUs. |
+
+On `main` (staging for `v0.2.0`), LUCID Desktop also separates **Route** (`Local`, `Trusted Circle`, or opt-in `Public Pool · Pseudonymous`) from **Verification** (`Receipt Verified`, `Canary Qualified`, or `Unverified`) so you always see both *where* a prompt went and *what* was verified:
+
+- **Private chats never spill to strangers:** Desktop sends `X-Lucid-No-Public-Fallback: true` on every Local and Trusted Circle chat so private system prompts, custom instructions, skills, or history can never silently fall back to a public provider.
+- **Public Community Pool (default-OFF):** If you opt into **Chat using the public community pool** in **Settings → General**, public models appear clearly labeled as `Public Pool · Pseudonymous`, send a stripped public-safe system prompt with zero local tool execution or image uploads, and route strictly to canary-qualified, non-quarantined providers (`X-Lucid-Public-Only: true`).
+- **One-click Starter Models:** On a fresh install with zero local models, the empty welcome screen and **Models → Text** recommend a SHA-256-verified starter Text or Vision model sized for your device's RAM.
 
 > [!NOTE]
 > A verified receipt proves *which peer* generated the exact tokens you received and that they were not modified in transit. It does not hide your prompt from the serving peer or prove the peer's hidden weight quantization. See [Cryptography, receipts and verification](cryptography-and-receipts.md).

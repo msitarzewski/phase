@@ -67,7 +67,8 @@ Because Kademlia storage is unauthenticated, `lucidd` verifies Ed25519 signature
 - **Delegated circle enrollment:** `phase/lucid-enrollment/{invitation,request,approval}/v1` (`Invitation` signed by issuer, `EnrollmentRequest` dual-signed by ephemeral delegation key and requester, `Approval` signed by issuer binding `request_hash`).
 - **MLX canonical bundle CID:** `b"phase/mlx-bundle-root/v1\0"` over sorted ASCII paths, sizes, and file SHA-256s.
 - **Deterministic spot-check sampling:** `b"lucid-redundant-sample:v1\0"`.
-- **Local evidence store:** Magic `b"LUCEV001"`, per-record checksum `b"lucid-evidence-record:v1\0"`, event ID `b"lucid-evidence-event-id:v1\0"` (stores protocol outcomes only, never prompts or outputs).
+- **Local evidence store & Quarantine reputation:** Magic `b"LUCEV001"`, per-record checksum `b"lucid-evidence-record:v1\0"`, event ID `b"lucid-evidence-event-id:v1\0"` (stores protocol outcomes only, never prompts or outputs). On `main`, integrity strikes persist a `Quarantined` state with exponential backoff and probation enforced fail-closed at dispatch; new Public Pool providers pass budgeted CID-keyed canary probes (`CanaryQualifier`) isolated from normal receipt evidence and revoked immediately on any live-stream integrity strike.
+- **Public catalog domain separation:** Public-pool offers sign over `PUBLIC_CATALOG_SIGNING_DOMAIN` and prohibit blob/content metadata (`size_bytes`/`format`), keeping public compute catalogs strictly separated from private Trusted Circle alias and content resolution.
 
 ## What verification does NOT prove
 
