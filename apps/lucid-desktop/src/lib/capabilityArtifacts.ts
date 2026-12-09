@@ -51,6 +51,8 @@ export function decodeBase64(value: string): Uint8Array {
 }
 
 export function encodeBase64(bytes: Uint8Array): string {
+  const native = (bytes as unknown as { toBase64?: () => string }).toBase64;
+  if (typeof native === "function") return native.call(bytes);
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -65,7 +67,10 @@ function startsWith(bytes: Uint8Array, prefix: readonly number[], at = 0): boole
 
 const ascii = (text: string) => Array.from(text, (ch) => ch.charCodeAt(0));
 
-/** Magic bytes for every binary type an artifact card renders. */
+/**
+ * Magic bytes for every binary type an artifact card renders, and for PDF,
+ * which is a capability input only (never rendered: `artifactKind` is null).
+ */
 export function bytesMatchMime(mime: string, bytes: Uint8Array): boolean {
   const riff = (form: string) => startsWith(bytes, ascii("RIFF")) && startsWith(bytes, ascii(form), 8);
   switch (mime) {
@@ -92,6 +97,9 @@ export function bytesMatchMime(mime: string, bytes: Uint8Array): boolean {
       return startsWith(bytes, [0x1a, 0x45, 0xdf, 0xa3]);
     case "model/gltf-binary":
       return validateGlb(bytes).ok;
+    case "application/pdf":
+      // Same rule as the native layer (`capabilities.rs`): the header first.
+      return startsWith(bytes, ascii("%PDF-"));
     default:
       return false;
   }
