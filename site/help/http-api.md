@@ -183,10 +183,12 @@ Enabled only when `lucidd` runs with `--mode consume-only --ephemeral-identity -
 
 | Route | Purpose |
 |---|---|
-| `GET /` | Minimal static zero-login browser chat UI with live `#pool-pulse` pooled GPU capacity banner and strict CSP / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer` / `Cache-Control: no-store`. |
+| `GET /` | Branded zero-login browser chat UI (`100dvh` bottom-pinned composer with model menu, icon-only New Chat, opt-in browser IndexedDB history, pure-DOM Markdown + collapsible `<think>`, live `Cluster Verified` pool pulse, and strict SHA-256 CSP / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer` / `Cache-Control: no-store`). |
+| `GET /assets/icon-dark.png`, `/assets/icon-light.png`, `/favicon.png` | Embedded official LUCID PNG icons served under `img-src 'self'`. |
 | `GET /api/gateway/health` | Cached gateway health + PII-free pooled capacity (`status`, `mode`, `models_available`, `providers_online`, `pooled_gpu_bytes`, plus `median_rtt_ms` & `avg_tok_per_s` only when `providers_online >= 3`). |
 | `GET /api/gateway/models` | Sanitized list of currently available Public Community Pool text-only models (rejects paths, PeerIds, and CIDs). |
-| `POST /api/gateway/chat` | Bounded text-only SSE streaming chat (`64 KiB` body cap, `16,384` chars, `20` messages, `max_tokens <= 1024`, rejects tools/images) routing strictly with `X-Lucid-Public-Only: true` and emitting terminal `{done: true, route: "public_pool", verification, latency_ms}`. |
+| `GET /api/gateway/events` | Bounded live Server-Sent Events (SSE) catalog stream (`128` max subscribers, `5s` diff push, `25s` keepalive, `90s` clean reconnect) pushing `event: catalog` JSON (`models` + `health`). |
+| `POST /api/gateway/chat` | Bounded text-only SSE streaming chat (`64 KiB` body cap, `16,384` chars, `20` messages, `max_tokens <= 1024`, rejects tools/images) routing strictly with `X-Lucid-Public-Only: true`. Supports optional `web_search: true` (SSRF-hardened HTTPS port-443 DNS-pinned `web_fetch` + public search grounding, independent per-IP web rate limit burst `3` / `5/min`, global concurrency cap `4`, optional hop-0-only `X-Lucid-Search-Provider: brave\|tavily` + `X-Lucid-Search-Key` headers never logged or forwarded to peers), emits early `sources`/`web_provider`/`web_notice` frames, safe categorized failure statuses (`400`/`429`/`502`/`503`/`504`), and terminal `{done: true, route: "public_pool", verification, latency_ms}`. |
 
 ## Phase Artifact Server HTTP API (`phase-artifact-server`)
 

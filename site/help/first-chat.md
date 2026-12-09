@@ -105,6 +105,20 @@ In **`v0.2.0`**, LUCID Desktop also separates **Route** (`Local`, `Trusted Circl
 > [!NOTE]
 > A verified receipt proves *which peer* generated the exact tokens you received and that they were not modified in transit. It does not hide your prompt from the serving peer or prove the peer's hidden weight quantization. See [Cryptography, receipts and verification](cryptography-and-receipts.md).
 
+## Try LUCID in your browser (Web Chat)
+
+Want to try live LUCID community inference immediately with zero installation or login? Open **[https://chat.phasebased.net/](https://chat.phasebased.net/)** on desktop or mobile:
+
+- **Zero login, zero prompt logging:** The hosted gateway runs `lucidd --mode consume-only --ephemeral-identity --web-gateway-listen` with no accounts, no cookies, no analytics, and no server-side chat logs.
+- **Live SSE catalog & `Cluster Verified` pulse:** New volunteer providers and opted-in Trusted Circle clusters appear automatically in the composer's **Model menu** over `/api/gateway/events`, alongside live pooled GPU capacity.
+- **Cryptographic `Ed25519 Receipt Verified` badges:** Every completed reply verifies the serving peer's Ed25519 `SignedReceipt` and SHA-256 token commitment, displaying an emerald shield badge (`Receipt Verified` or `Spot-Checked`) and exact latency.
+- **Opt-in `Web` search, `https://` URL fetch & BYOK search keys:**
+  - Toggle **Web** in the composer to let the gateway fetch public `https://` URLs you paste (e.g. *"Load https://phasebased.net and summarize"*) or retrieve live public news/reference excerpts—displayed as clickable source chips above the reply.
+  - Volunteer AI peers stay **100% text-only**: web grounding runs strictly on the gateway behind DNS-pinned HTTPS port-443 SSRF guards and an `<untrusted_web_context>` prompt-injection boundary.
+  - Click **Key** next to **Web** to optionally bring your own **Brave Search** or **Tavily** API key for full-web results. Keys live strictly in your browser tab's `sessionStorage`, are sent only on hop 0 to the hardcoded provider API host, and are **never stored, logged, or sent to AI peers**.
+- **Opt-in local browser history (IndexedDB):** Open the top-left **Chats** sidebar and flip **Save chats in browser** ON to store conversations privately in your browser's local IndexedDB (`lucid_web_chats_v1`). It is **OFF by default**, and toggling it off wipes saved chats immediately.
+- **Privacy note:** Just like any public pool turn, the volunteer node running your model sees your prompt and active chat history—do not paste sensitive data into the public web chat. Click **Get LUCID** to run privately on your own hardware and invited Trusted Circle.
+
 ## Using the Open Public Community Pool (optional, default-OFF)
 
 Both public-pool controls start strictly **OFF** (`false`) in `v0.2.0` and are completely independent from your private Trusted Circle:

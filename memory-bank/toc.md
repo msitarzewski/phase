@@ -7,7 +7,7 @@
 
 ## Overview
 
-This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, **shipped & notarized LUCID `v0.2.0` stable** (verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B3 default-OFF, stateless Web Chat Gateway, RTT/speed peer elevation, pooled GPU telemetry, multi-region US+EU relays, `SECURITY.md` + GitHub Private Vulnerability Reporting), the merged LUMEN and PLASM Trusted Circle integrations, and the `v0.3.0` Capability Mesh & Racksworth Bridge RFC.
+This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, **shipped & notarized LUCID `v0.2.0` stable** (verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B3 default-OFF, stateless Web Chat Gateway, RTT/speed peer elevation, pooled GPU telemetry, multi-region US+EU relays, `SECURITY.md` + GitHub Private Vulnerability Reporting), the merged LUMEN and PLASM Trusted Circle integrations, and **`v0.3.0-dev` on `main`** (Capability Mesh, Virtual Cluster Public Provider, Racksworth `"Share with LUCID"` Bridge, and live hosted Web Chat at `https://chat.phasebased.net/` with SSE catalog, SSRF-hardened web search/fetch + BYOK Brave/Tavily keys, and opt-in browser IndexedDB history).
 
 **Navigation**: This TOC is your starting point. Jump to specific files based on what you need.
 

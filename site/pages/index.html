@@ -12,6 +12,7 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
       <p class="lede">Install LUCID on your Mac, Windows PC, or Linux computer in a few clicks. Download verified AI models in one click, chat privately on hardware you own, pool GPUs with people you trust, create images with LUMEN, and tap into distributed compute with PLASM—all powered by the open Phase network.</p>
       <div class="hero-actions">
         <a class="button primary" href="releases.html">Get LUCID</a>
+        <a class="button" href="https://chat.phasebased.net/">Try Web Chat</a>
         <div class="hero-links">
           <a href="help/install.html">60-second setup</a>
           <a href="lumen.html">LUMEN</a>
@@ -56,8 +57,36 @@ description: Install LUCID on your Mac, Windows PC, or Linux computer in a few c
 
   <div class="act-actions">
     <a class="button primary" href="releases.html">Get LUCID</a>
+    <a class="button" href="https://chat.phasebased.net/">Try Live Web Chat →</a>
     <a href="help/trusted-circle-sharding.html">How GPU pooling works →</a>
     <a href="help/operator-policy.html">Battery, thermal &amp; sharing limits →</a>
+  </div>
+</section>
+
+<section class="band" id="web-chat">
+  <p class="act-kicker">Zero Install · Browser Access <span class="pill ok">Live at chat.phasebased.net</span></p>
+  <h2>Try the LUCID Public Pool right in your browser—no account, no download</h2>
+  <p class="intro">Open <a href="https://chat.phasebased.net/"><strong>chat.phasebased.net</strong></a> from any laptop or phone to chat on volunteer LUCID community GPUs and opted-in Trusted Circle clusters with cryptographic Ed25519 receipts—zero login and zero prompt logging on the gateway.</p>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Live SSE Models &amp; Cluster Verified Pulse</h3>
+      <p>Available community models and pooled GPU capacity stream live via Server-Sent Events (<code>/api/gateway/events</code>) with a <strong>Cluster Verified</strong> banner and emerald <strong>Ed25519 Receipt Verified</strong> badges on every completed reply.</p>
+    </div>
+    <div class="card">
+      <h3>SSRF-Hardened Web Search, URL Fetch &amp; BYOK Keys</h3>
+      <p>Toggle <strong>Web</strong> to ground answers with live public news/reference results or paste any <code>https://</code> URL to summarize—while keeping volunteer AI peers 100% text-only. Optionally bring your own <strong>Brave Search</strong> or <strong>Tavily</strong> API key (stored in your browser tab's <code>sessionStorage</code> only, never logged or sent to peers).</p>
+    </div>
+    <div class="card">
+      <h3>Opt-In Browser Chat History &amp; Strict CSP</h3>
+      <p>Keep conversations strictly ephemeral, or flip on <strong>Save chats in browser</strong> to store threads locally in your browser's <strong>IndexedDB</strong> (turning it off wipes local history immediately). Served with a SHA-256 hash-locked CSP, zero <code>innerHTML</code>, and zero cookies or trackers.</p>
+    </div>
+  </div>
+
+  <div class="act-actions">
+    <a class="button primary" href="https://chat.phasebased.net/">Open Web Chat</a>
+    <a href="help/first-chat.html#try-lucid-in-your-browser-web-chat">Web Chat guide →</a>
+    <a href="help/http-api.html#stateless-public-web-chat-gateway">Gateway API &amp; self-hosting →</a>
   </div>
 </section>
 
