@@ -808,9 +808,12 @@ async fn web_gateway_web_search_grounds_prompt_sanitizes_sources_and_keeps_text_
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].messages[0].role, "system");
     let sys = &recorded[0].messages[0].content;
-    assert!(sys.contains("<untrusted_web_context>"));
-    assert!(sys.contains("[redacted-tag]"));
-    assert_eq!(sys.matches("</untrusted_web_context>").count(), 1);
+    assert!(sys.contains("Current UTC date:"));
+    assert!(sys.contains("supersede") || sys.contains("even if an earlier turn"));
+    let user_msg = &recorded[0].messages[1].content;
+    assert!(user_msg.contains("<untrusted_web_context>"));
+    assert!(user_msg.contains("[redacted-tag]"));
+    assert_eq!(user_msg.matches("</untrusted_web_context>").count(), 1);
 }
 
 #[tokio::test]
