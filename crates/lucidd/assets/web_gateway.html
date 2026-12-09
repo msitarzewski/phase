@@ -117,27 +117,39 @@ function reset() {
   status.textContent = loaded ? "Ready" : "No public models available.";
   updateControls();
 }
+function applyModels(models) {
+  const prev = model.value;
+  model.replaceChildren();
+  if (Array.isArray(models)) {
+    for (const item of models) {
+      if (!item || typeof item.id !== "string") continue;
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = typeof item.display_name === "string" && item.display_name ? item.display_name : item.id;
+      model.append(option);
+    }
+  }
+  loaded = model.options.length > 0;
+  if (loaded) {
+    if (prev && Array.from(model.options).some(opt => opt.value === prev)) {
+      model.value = prev;
+    }
+  } else {
+    model.replaceChildren(new Option("No public models", ""));
+  }
+  if (!controller) {
+    status.textContent = loaded ? "Ready" : "Waiting for public models…";
+  }
+  updateControls();
+}
 async function loadModels() {
   try {
     const res = await fetch("/api/gateway/models", {cache:"no-store"});
     if (!res.ok) throw new Error();
-    const models = await res.json();
-    model.replaceChildren();
-    for (const item of models) {
-      const option = document.createElement("option");
-      option.value = item.id;
-      option.textContent = item.display_name;
-      model.append(option);
-    }
-    loaded = model.options.length > 0;
+    applyModels(await res.json());
   } catch (_) {
-    loaded = false;
+    applyModels([]);
   }
-  if (!loaded) {
-    model.replaceChildren(new Option("No public models", ""));
-  }
-  status.textContent = loaded ? "Ready" : "No public models available. Refresh to retry.";
-  updateControls();
 }
 async function chat() {
   if (send.disabled) return;
@@ -235,28 +247,68 @@ function formatPoolPower(bytes) {
   const gb = bytes / 1e9;
   return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + " GB of pooled GPU power";
 }
-async function loadPoolPulse() {
+function applyPoolPulse(h) {
   const pulse = byId("pool-pulse");
-  if (!pulse) return;
+  if (!pulse || !h || typeof h !== "object") return;
+  const parts = [];
+  const cap = formatPoolPower(h.pooled_gpu_bytes);
+  if (cap) parts.push(cap);
+  if (h.providers_online > 0) parts.push(h.providers_online + (h.providers_online === 1 ? " provider" : " providers"));
+  if (h.models_available > 0) parts.push(h.models_available + (h.models_available === 1 ? " model" : " models"));
+  if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(Math.round(h.median_rtt_ms) + " ms ping");
+  if (Number.isFinite(h.avg_tok_per_s) && h.avg_tok_per_s > 0) parts.push(h.avg_tok_per_s.toFixed(1) + " tok/s");
+  if (parts.length > 0) {
+    pulse.textContent = parts.join(" · ");
+    pulse.hidden = false;
+  } else {
+    pulse.textContent = "";
+    pulse.hidden = true;
+  }
+}
+async function loadPoolPulse() {
   try {
     const res = await fetch("/api/gateway/health", {cache:"no-store"});
     if (!res.ok) return;
-    const h = await res.json();
-    const parts = [];
-    const cap = formatPoolPower(h.pooled_gpu_bytes);
-    if (cap) parts.push(cap);
-    if (h.providers_online > 0) parts.push(h.providers_online + (h.providers_online === 1 ? " provider" : " providers"));
-    if (h.models_available > 0) parts.push(h.models_available + (h.models_available === 1 ? " model" : " models"));
-    if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(Math.round(h.median_rtt_ms) + " ms ping");
-    if (Number.isFinite(h.avg_tok_per_s) && h.avg_tok_per_s > 0) parts.push(h.avg_tok_per_s.toFixed(1) + " tok/s");
-    if (parts.length > 0) {
-      pulse.textContent = parts.join(" · ");
-      pulse.hidden = false;
-    }
+    applyPoolPulse(await res.json());
   } catch (_) {}
 }
-loadModels();
-loadPoolPulse();
+let fallbackTimer = null;
+function startFallbackPolling() {
+  if (fallbackTimer !== null) return;
+  fallbackTimer = window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      loadModels();
+      loadPoolPulse();
+    }
+  }, 15000);
+}
+function stopFallbackPolling() {
+  if (fallbackTimer !== null) {
+    window.clearInterval(fallbackTimer);
+    fallbackTimer = null;
+  }
+}
+function connectCatalogEvents() {
+  if (typeof window.EventSource !== "function") {
+    loadModels();
+    loadPoolPulse();
+    startFallbackPolling();
+    return;
+  }
+  const source = new EventSource("/api/gateway/events");
+  source.addEventListener("catalog", event => {
+    stopFallbackPolling();
+    try {
+      const payload = JSON.parse(event.data);
+      if (Array.isArray(payload.models)) applyModels(payload.models);
+      if (payload.health) applyPoolPulse(payload.health);
+    } catch (_) {}
+  });
+  source.onerror = () => {
+    startFallbackPolling();
+  };
+}
+connectCatalogEvents();
 }
 </script>
 </body>

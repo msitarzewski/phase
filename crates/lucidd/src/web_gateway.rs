@@ -44,10 +44,14 @@ const MAX_MODELS: usize = 256;
 const MAX_CATALOG_REQUESTS: usize = 32;
 const MAX_CHAT_CATALOG_REQUESTS: usize = 64;
 const MAX_GLOBAL_CONCURRENT_STREAMS: usize = 64;
+const MAX_GATEWAY_EVENT_SUBSCRIBERS: usize = 128;
 const MAX_GATEWAY_CONNECTIONS: usize = 256;
 const MAX_GATEWAY_CONNS_PER_IP: usize = 8;
 const GATEWAY_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const GATEWAY_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const GATEWAY_EVENTS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const GATEWAY_EVENTS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const GATEWAY_EVENTS_MAX_LIFETIME: Duration = Duration::from_secs(90);
 const GATEWAY_HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
 const MIN_PROVIDERS_FOR_AGGREGATE_SPEED: usize = 3;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -180,6 +184,7 @@ pub struct WebGatewayState {
     catalog_slots: Arc<Semaphore>,
     chat_catalog_slots: Arc<Semaphore>,
     global_stream_slots: Arc<Semaphore>,
+    event_slots: Arc<Semaphore>,
     snapshot_cache: Arc<tokio::sync::RwLock<Option<CachedGatewaySnapshot>>>,
 }
 
@@ -204,6 +209,7 @@ impl WebGatewayState {
             catalog_slots: Arc::new(Semaphore::new(MAX_CATALOG_REQUESTS)),
             chat_catalog_slots: Arc::new(Semaphore::new(MAX_CHAT_CATALOG_REQUESTS)),
             global_stream_slots: Arc::new(Semaphore::new(MAX_GLOBAL_CONCURRENT_STREAMS)),
+            event_slots: Arc::new(Semaphore::new(MAX_GATEWAY_EVENT_SUBSCRIBERS)),
             snapshot_cache: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
@@ -336,6 +342,7 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
         .route("/", get(|| async { Html(HTML) }))
         .route("/api/gateway/health", get(health))
         .route("/api/gateway/models", get(models))
+        .route("/api/gateway/events", get(events))
         .route("/api/gateway/chat", post(chat))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
@@ -455,29 +462,31 @@ async fn cached_snapshot(state: &WebGatewayState) -> Result<CachedGatewaySnapsho
     Ok(snapshot)
 }
 
+fn health_body(snapshot: &CachedGatewaySnapshot) -> Value {
+    let mut body = json!({
+        "status": "ok",
+        "mode": "public-web-gateway",
+        "models_available": snapshot.models.len()
+    });
+    if let Some(stats) = &snapshot.stats {
+        body["providers_online"] = json!(stats.providers_online);
+        body["pooled_gpu_bytes"] = json!(stats.pooled_gpu_bytes);
+        // Require at least 3 online providers before surfacing aggregate
+        // RTT/throughput so a 1-2 donor pool cannot leak one donor's speed.
+        if stats.providers_online >= MIN_PROVIDERS_FOR_AGGREGATE_SPEED {
+            body["median_rtt_ms"] = json!(stats.median_rtt_ms);
+            body["avg_tok_per_s"] = json!(stats.avg_tok_per_s);
+        } else {
+            body["median_rtt_ms"] = json!(null);
+            body["avg_tok_per_s"] = json!(null);
+        }
+    }
+    body
+}
+
 async fn health(State(state): State<WebGatewayState>) -> Response {
     match cached_snapshot(&state).await {
-        Ok(snapshot) => {
-            let mut body = json!({
-                "status": "ok",
-                "mode": "public-web-gateway",
-                "models_available": snapshot.models.len()
-            });
-            if let Some(stats) = snapshot.stats {
-                body["providers_online"] = json!(stats.providers_online);
-                body["pooled_gpu_bytes"] = json!(stats.pooled_gpu_bytes);
-                // Require at least 3 online providers before surfacing aggregate
-                // RTT/throughput so a 1-2 donor pool cannot leak one donor's speed.
-                if stats.providers_online >= MIN_PROVIDERS_FOR_AGGREGATE_SPEED {
-                    body["median_rtt_ms"] = json!(stats.median_rtt_ms);
-                    body["avg_tok_per_s"] = json!(stats.avg_tok_per_s);
-                } else {
-                    body["median_rtt_ms"] = json!(null);
-                    body["avg_tok_per_s"] = json!(null);
-                }
-            }
-            Json(body).into_response()
-        }
+        Ok(snapshot) => Json(health_body(&snapshot)).into_response(),
         Err(_) => upstream_error(),
     }
 }
@@ -487,6 +496,62 @@ async fn models(State(state): State<WebGatewayState>) -> Response {
         Ok(snapshot) => Json(snapshot.models).into_response(),
         Err(_) => upstream_error(),
     }
+}
+
+async fn events(State(state): State<WebGatewayState>) -> Response {
+    let Ok(permit) = Arc::clone(&state.event_slots).try_acquire_owned() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Public pool event stream is at capacity.",
+        );
+    };
+    let initial = match cached_snapshot(&state).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => return upstream_error(),
+    };
+    let stream = async_stream::stream! {
+        let _permit = permit;
+        let deadline = Instant::now() + GATEWAY_EVENTS_MAX_LIFETIME;
+        let mut last_payload = json!({
+            "models": initial.models,
+            "health": health_body(&initial),
+        })
+        .to_string();
+        yield Ok::<Event, Infallible>(Event::default().event("catalog").data(last_payload.clone()));
+
+        let mut poll = tokio::time::interval(GATEWAY_EVENTS_POLL_INTERVAL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        poll.tick().await;
+        let mut keepalive = tokio::time::interval(GATEWAY_EVENTS_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        keepalive.tick().await;
+
+        loop {
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = poll.tick() => {
+                    if let Ok(snapshot) = cached_snapshot(&state).await {
+                        let payload = json!({
+                            "models": snapshot.models,
+                            "health": health_body(&snapshot),
+                        })
+                        .to_string();
+                        if payload != last_payload {
+                            last_payload = payload.clone();
+                            yield Ok(Event::default().event("catalog").data(payload));
+                        }
+                    }
+                }
+                _ = keepalive.tick() => {
+                    yield Ok(Event::default().comment("keepalive"));
+                }
+            }
+        }
+    };
+    Sse::new(stream).into_response()
 }
 
 async fn chat(

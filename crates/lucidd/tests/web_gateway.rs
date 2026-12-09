@@ -695,3 +695,53 @@ async fn web_gateway_idle_lru_eviction_prevents_ip_table_lockout() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn web_gateway_events_emits_initial_sanitized_catalog_snapshot() {
+    use futures_util::StreamExt;
+
+    let router = app(
+        Arc::new(MockBackend {
+            stats: Some(PublicNetworkStats {
+                providers_online: 3,
+                models_available: 1,
+                pooled_gpu_bytes: 32_000_000_000,
+                median_rtt_ms: Some(24),
+                avg_tok_per_s: Some(42.5),
+            }),
+            ..Default::default()
+        }),
+        WebGatewayConfig::default(),
+    );
+    let response = router
+        .oneshot(request("/api/gateway/events", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/event-stream"),
+        "expected SSE content-type, got {content_type}"
+    );
+    let mut stream = response.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("initial catalog SSE frame")
+        .expect("chunk present")
+        .expect("valid chunk");
+    let text = String::from_utf8(chunk.to_vec()).unwrap();
+    assert!(text.contains("event: catalog"), "got: {text}");
+    let data_line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("data line");
+    let parsed: Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(parsed["models"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["models"][0]["id"], "public-model");
+    assert_eq!(parsed["health"]["providers_online"], 3);
+    assert_eq!(parsed["health"]["pooled_gpu_bytes"], 32_000_000_000u64);
+}
