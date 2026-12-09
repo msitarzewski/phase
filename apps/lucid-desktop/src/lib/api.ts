@@ -80,6 +80,12 @@ export interface DaemonStatus {
    * as one whole-model provider (default off; strangers never reach helpers).
    */
   public_donate_cluster_models?: boolean;
+  /**
+   * Operator approval for Bridged Local Studio capabilities their licence
+   * marks shareable to reach the Public Pool (default off). Absent when the
+   * daemon predates it; the setting is then never sent.
+   */
+  public_donate_bridged_capabilities?: boolean;
   public_pool_stats?: {
     providers_online: number;
     models_available: number;
@@ -524,6 +530,7 @@ export const lucidApi = {
     public_consume_enabled?: boolean;
     public_donate_enabled?: boolean;
     public_donate_cluster_models?: boolean;
+    public_donate_bridged_capabilities?: boolean;
     manual_pause?: boolean;
     auto_pause_on_battery?: boolean;
     thermal_limit_c?: number | null;

@@ -3,6 +3,8 @@
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
     EMPTY_CAPABILITY_CATALOG,
+    IMAGE_PROMPT_MAX_BYTES,
+    IMAGE_SEED_MAX,
     IMAGE_TOOL_NAME,
     MESH_TOOL_SOURCE,
     capabilityApi,
@@ -15,6 +17,7 @@
     chooseImageBackend,
     isPublicPoolChat,
     meshToolDefinitions,
+    parseImageToolArgs,
     parseMeshToolCall,
     publicSpilloverPrompt,
     runCapabilityWithConsent,
@@ -248,10 +251,10 @@
           ? "Generate one image on this device or the user's Trusted Circle. The verified image is shown to the user inline; returns its metadata, not image bytes."
           : "Generate one image through the LUCID engine using the user's selected image model. Returns verified image metadata, not image bytes.",
         parameters: { type: "object", properties: {
-          prompt: { type: "string", description: "Detailed visual description" },
-          width: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64 },
-          height: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64 },
-          seed: { type: "integer", minimum: 0, maximum: 4294967295 },
+          prompt: { type: "string", maxLength: IMAGE_PROMPT_MAX_BYTES, description: "Detailed visual description" },
+          width: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64, description: "Set together with height, or omit both" },
+          height: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64, description: "Set together with width, or omit both" },
+          seed: { type: "integer", minimum: 0, maximum: IMAGE_SEED_MAX },
         }, required: ["prompt"], additionalProperties: false }
       } }
     };
@@ -2812,29 +2815,22 @@
             try {
               let execResult: MeshExecution;
               if (isMeshTool) {
-                const parsed = parseMeshToolCall(call.function.name, call.function.arguments, capabilityInputs());
+                const parsed = parseMeshToolCall(call.function.name, call.function.arguments, capabilityInputs(), {
+                  catalog: capabilityCatalog,
+                  localOnly: chatLocalOnly(),
+                });
                 execResult = await runMeshCapability(parsed, call.function.arguments, assistant, request.signal);
               } else if (isImageTool) {
                 const args = call.function.arguments;
-                if (!args || typeof args !== "object" || Array.isArray(args) ||
-                    Object.keys(args).some((key) => !["prompt", "width", "height", "seed"].includes(key)) ||
-                    !("prompt" in args) || typeof args.prompt !== "string") {
-                  throw new Error("generate_image requires a prompt and optional width, height and seed");
-                }
-                const optionalInteger = (key: "width" | "height" | "seed") => {
-                  if (!(key in args)) return undefined;
-                  const value = (args as Record<string, unknown>)[key];
-                  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`Invalid image ${key}`);
-                  return value;
-                };
-                const width = optionalInteger("width");
-                const height = optionalInteger("height");
-                const seed = optionalInteger("seed");
+                // LUMEN's limits, for both the engine and the mesh path.
+                const { prompt, width, height, seed } = parseImageToolArgs(args);
                 if (imageBackend() === "mesh") {
                   // Cross-peer LUMEN and bridged studio image models, ranked by lucidd.
-                  const params: Record<string, unknown> = { prompt: args.prompt };
-                  if (width !== undefined) params.width = width;
-                  if (height !== undefined) params.height = height;
+                  const params: Record<string, unknown> = { prompt };
+                  if (width !== undefined && height !== undefined) {
+                    params.width = width;
+                    params.height = height;
+                  }
                   if (seed !== undefined) params.seed = seed;
                   execResult = await runMeshCapability(
                     { capability_id: capabilityIdForTool(IMAGE_TOOL_NAME)!, params, input: null },
@@ -2843,7 +2839,7 @@
                     request.signal,
                   );
                 } else {
-                  const image = await runImage(args.prompt, request.signal, assistant, { width, height, seed });
+                  const image = await runImage(prompt, request.signal, assistant, { width, height, seed });
                   execResult = { ok: true, source: "LUMEN · Engine", output: JSON.stringify({
                     model: image.model, width: image.width, height: image.height, verified: true,
                   }) };

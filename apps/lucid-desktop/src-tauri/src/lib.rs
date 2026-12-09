@@ -925,6 +925,12 @@ struct SettingsPatch {
     /// only ever reach the coordinator, never `ggml-rpc` helpers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public_donate_cluster_models: Option<bool>,
+    /// Operator approval for Bridged Local Studio capabilities their
+    /// licence marks shareable to reach the Public Pool. The bridge token
+    /// alone can't publish anything. Off unless explicitly enabled, and only
+    /// ever sent when set: older daemons refuse fields they don't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_donate_bridged_capabilities: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manual_pause: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2253,14 +2259,22 @@ fn settings_response_requires_restart(response: &serde_json::Value) -> bool {
     response.get("restart_required").and_then(|v| v.as_bool()) == Some(true)
 }
 
-const CLUSTER_DONATION_NEEDS_DONATION: &str =
-    "Turn on Contribute idle GPU to Public Pool before sharing pooled cluster models.";
+const DONATION_EXTRA_NEEDS_DONATION: &str =
+    "Turn on Contribute idle GPU to Public Pool before sharing pooled cluster models or bridged studio capabilities.";
 
-/// Pooled cluster models are shared only through Public Pool donation: a
-/// patch may turn cluster donation on only if donation is on after it.
-fn cluster_donation_permitted(settings: &SettingsPatch, donating_now: bool) -> bool {
-    settings.public_donate_cluster_models != Some(true)
-        || settings.public_donate_enabled.unwrap_or(donating_now)
+impl SettingsPatch {
+    /// Turns on something that is shared only through Public Pool donation.
+    fn enables_donation_extra(&self) -> bool {
+        self.public_donate_cluster_models == Some(true)
+            || self.public_donate_bridged_capabilities == Some(true)
+    }
+}
+
+/// Pooled cluster models and bridged studio capabilities are shared only
+/// through Public Pool donation: a patch may turn either on only if donation
+/// is on after it.
+fn donation_extra_permitted(settings: &SettingsPatch, donating_now: bool) -> bool {
+    !settings.enables_donation_extra() || settings.public_donate_enabled.unwrap_or(donating_now)
 }
 
 #[tauri::command]
@@ -2271,8 +2285,7 @@ async fn update_settings(
     settings: SettingsPatch,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
-    if (settings.public_donate_enabled == Some(true)
-        || settings.public_donate_cluster_models == Some(true))
+    if (settings.public_donate_enabled == Some(true) || settings.enables_donation_extra())
         && configured_tor_socks5_proxy()
             .map_err(|e| e.to_string())?
             .is_some()
@@ -2295,7 +2308,7 @@ async fn update_settings(
         .map_err(|e| e.to_string())?;
     let payload = settings.daemon_payload().map_err(|e| e.to_string())?;
     let _update = ctrl.settings_update.lock().await;
-    if settings.public_donate_cluster_models == Some(true) {
+    if settings.enables_donation_extra() {
         // Read under the settings lock so a concurrent change cannot slip between.
         let donating_now = match settings.public_donate_enabled {
             Some(_) => false,
@@ -2307,8 +2320,8 @@ async fn update_settings(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
         };
-        if !cluster_donation_permitted(&settings, donating_now) {
-            return Err(CLUSTER_DONATION_NEEDS_DONATION.to_string());
+        if !donation_extra_permitted(&settings, donating_now) {
+            return Err(DONATION_EXTRA_NEEDS_DONATION.to_string());
         }
     }
     // Validate the reply length against the window it will run with before
@@ -4493,22 +4506,73 @@ mod tests {
 
         let parse = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
         let on = parse(json!({"public_donate_cluster_models": true}));
-        assert!(cluster_donation_permitted(&on, true));
-        assert!(!cluster_donation_permitted(&on, false));
+        assert!(donation_extra_permitted(&on, true));
+        assert!(!donation_extra_permitted(&on, false));
         // The patch's own donation setting wins over the current one.
         let with_donation =
             parse(json!({"public_donate_enabled": true, "public_donate_cluster_models": true}));
-        assert!(cluster_donation_permitted(&with_donation, false));
+        assert!(donation_extra_permitted(&with_donation, false));
         let without =
             parse(json!({"public_donate_enabled": false, "public_donate_cluster_models": true}));
-        assert!(!cluster_donation_permitted(&without, true));
+        assert!(!donation_extra_permitted(&without, true));
         // Turning it off, or leaving it alone, is always allowed.
         for patch in [
             json!({"public_donate_cluster_models": false}),
             json!({"public_donate_enabled": false}),
         ] {
-            assert!(cluster_donation_permitted(&parse(patch), false));
+            assert!(donation_extra_permitted(&parse(patch), false));
         }
+    }
+
+    #[test]
+    fn bridged_capability_donation_defaults_off_and_needs_public_pool_donation() {
+        use serde_json::json;
+
+        let parse = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
+        // Omitted means unchanged, and is never sent: older daemons refuse
+        // settings fields they don't know.
+        let omitted = parse(json!({"public_donate_enabled": true}));
+        assert_eq!(omitted.public_donate_bridged_capabilities, None);
+        assert!(omitted
+            .daemon_payload()
+            .unwrap()
+            .unwrap()
+            .get("public_donate_bridged_capabilities")
+            .is_none());
+        for enabled in [true, false] {
+            let patch = json!({"public_donate_bridged_capabilities": enabled});
+            assert_eq!(parse(patch.clone()).daemon_payload().unwrap(), Some(patch));
+        }
+        // Turning donation off clears it in the same patch.
+        let both =
+            json!({"public_donate_enabled": false, "public_donate_bridged_capabilities": false});
+        assert_eq!(parse(both.clone()).daemon_payload().unwrap(), Some(both));
+        assert!(serde_json::from_value::<SettingsPatch>(
+            json!({"public_donate_bridged_capabilities": 1})
+        )
+        .is_err());
+
+        // On only with donation on after the patch, like cluster models.
+        let on = parse(json!({"public_donate_bridged_capabilities": true}));
+        assert!(on.enables_donation_extra());
+        assert!(donation_extra_permitted(&on, true));
+        assert!(!donation_extra_permitted(&on, false));
+        assert!(donation_extra_permitted(
+            &parse(
+                json!({"public_donate_enabled": true, "public_donate_bridged_capabilities": true})
+            ),
+            false
+        ));
+        assert!(!donation_extra_permitted(
+            &parse(
+                json!({"public_donate_enabled": false, "public_donate_bridged_capabilities": true})
+            ),
+            true
+        ));
+        assert!(donation_extra_permitted(
+            &parse(json!({"public_donate_bridged_capabilities": false})),
+            false
+        ));
     }
 
     #[test]

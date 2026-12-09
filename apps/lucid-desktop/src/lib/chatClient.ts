@@ -721,6 +721,40 @@ const CAPABILITY_VERIFICATIONS: readonly CapabilityVerification[] = [
   "canary-qualified",
 ];
 const CAPABILITY_SOURCES: readonly CapabilitySource[] = ["native", "bridge", "peer"];
+/** How far a provider declared its capability may be shared. */
+export type CapabilityShareScope = "local_only" | "trusted_circle" | "public_pool";
+const CAPABILITY_SHARE_SCOPES: readonly CapabilityShareScope[] = ["local_only", "trusted_circle", "public_pool"];
+
+/**
+ * Types lucidd can route today (`phase-protocol` `known_mime`). Desktop
+ * renders more (SVG in a sandboxed frame, WebP, MP3, ...), but only these
+ * are offered as tools, sent as inputs or accepted as results.
+ */
+export const ROUTABLE_INPUT_MIMES: readonly string[] = [
+  "image/png",
+  "image/jpeg",
+  "audio/wav",
+  "audio/x-wav",
+  "application/pdf",
+];
+export const ROUTABLE_OUTPUT_MIMES: readonly string[] = [
+  "image/png",
+  "image/jpeg",
+  "audio/wav",
+  "audio/x-wav",
+  "video/mp4",
+  "model/gltf-binary",
+  "text/plain",
+  "text/markdown",
+  "application/json",
+];
+/** `phase-protocol` caps: 25 MiB of input, 64 MiB of output. */
+export const MAX_CAPABILITY_INPUT_BYTES = 25 * 1024 * 1024;
+export const MAX_CAPABILITY_OUTPUT_BYTES = 64 * 1024 * 1024;
+
+export function isRoutableOutputMime(mime: unknown): mime is string {
+  return typeof mime === "string" && ROUTABLE_OUTPUT_MIMES.includes(mime) && artifactKind(mime) !== null;
+}
 
 export interface CapabilityEntry {
   capability_id: string;
@@ -728,11 +762,26 @@ export interface CapabilityEntry {
   display_name: string;
   input_mimes: string[];
   output_mime: string;
+  max_input_bytes: number;
+  max_output_bytes: number;
   estimated_memory_mib: number;
   public_share_eligible: boolean;
+  share_scope: CapabilityShareScope;
   route: CapabilityRoute;
   provider_name: string;
   source: CapabilitySource;
+}
+
+/** The provider's declared scope must allow the route it was reached by. */
+function scopeAllowsRoute(scope: CapabilityShareScope, route: CapabilityRoute, publicEligible: boolean): boolean {
+  switch (route) {
+    case "local":
+      return true;
+    case "trusted-circle":
+      return scope !== "local_only";
+    case "public-pool":
+      return scope === "public_pool" && publicEligible;
+  }
 }
 
 export interface BridgedProvider {
@@ -809,20 +858,29 @@ export function normalizeCapabilityCatalog(raw: unknown): CapabilityCatalog {
     if (!isRecord(item)) continue;
     const route = allowlisted(item.route, CAPABILITY_ROUTES);
     const source = allowlisted(item.source, CAPABILITY_SOURCES);
+    const shareScope = allowlisted(item.share_scope, CAPABILITY_SHARE_SCOPES);
     if (
       !route ||
       !source ||
+      !shareScope ||
       !isCapabilityId(item.capability_id) ||
       !boundedString(item.model_id, 192) ||
       !boundedString(item.display_name, 80) ||
       !boundedString(item.provider_name, 80) ||
-      !boundedString(item.output_mime, 64) ||
+      !isRoutableOutputMime(item.output_mime) ||
       !Array.isArray(item.input_mimes) ||
+      item.input_mimes.length > 8 ||
       !item.input_mimes.every((mime) => boundedString(mime, 64)) ||
+      !nonNegativeInt(item.max_input_bytes) ||
+      item.max_input_bytes > MAX_CAPABILITY_INPUT_BYTES ||
+      !nonNegativeInt(item.max_output_bytes) ||
+      item.max_output_bytes === 0 ||
+      item.max_output_bytes > MAX_CAPABILITY_OUTPUT_BYTES ||
       !nonNegativeInt(item.estimated_memory_mib) ||
       typeof item.public_share_eligible !== "boolean" ||
       (source === "peer" && route === "local") ||
-      (route === "public-pool" && !item.public_share_eligible)
+      (shareScope === "public_pool" && !item.public_share_eligible) ||
+      !scopeAllowsRoute(shareScope, route, item.public_share_eligible)
     ) {
       continue;
     }
@@ -830,10 +888,14 @@ export function normalizeCapabilityCatalog(raw: unknown): CapabilityCatalog {
       capability_id: item.capability_id,
       model_id: item.model_id,
       display_name: item.display_name,
-      input_mimes: (item.input_mimes as string[]).slice(0, 8),
+      // Types lucidd can't route are dropped; the rest of the entry stays usable.
+      input_mimes: (item.input_mimes as string[]).filter((mime) => ROUTABLE_INPUT_MIMES.includes(mime)),
       output_mime: item.output_mime,
+      max_input_bytes: item.max_input_bytes,
+      max_output_bytes: item.max_output_bytes,
       estimated_memory_mib: item.estimated_memory_mib,
       public_share_eligible: item.public_share_eligible,
+      share_scope: shareScope,
       route,
       provider_name: item.provider_name,
       source,
@@ -912,7 +974,7 @@ export function normalizeInvokeOutcome(
   if (request.local_only && route !== "local") {
     throw new Error("LUCID refused a capability result from another device in Local Only mode.");
   }
-  const kind = artifactKind(artifact.output_mime);
+  const kind = isRoutableOutputMime(artifact.output_mime) ? artifactKind(artifact.output_mime) : null;
   const text = artifact.output_text;
   const base64 = artifact.output_base64;
   const payloadOk =
@@ -1000,8 +1062,17 @@ export interface CapabilityInputRef {
   base64: string;
 }
 
+/**
+ * `phase-protocol` remote parameter rules: free text (prompt, text, style,
+ * lyrics) is at most 16 KiB of UTF-8 without NUL; names (voice, language,
+ * src, dst) are ASCII letters, digits, `_`, `.` and `-`, never `.` or `..`.
+ */
+export const MAX_CAPABILITY_TEXT_BYTES = 16 * 1024;
+const IDENTIFIER_ARG = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
+const utf8Length = (value: string) => new TextEncoder().encode(value).length;
+
 type ArgSpec =
-  | { type: "string"; max: number; description: string; required?: boolean }
+  | { type: "string"; max: number; description: string; required?: boolean; identifier?: boolean }
   | { type: "integer"; min: number; max: number; description: string; required?: boolean };
 
 interface CapabilityToolSpec {
@@ -1034,8 +1105,8 @@ const CAPABILITY_TOOLS: readonly CapabilityToolSpec[] = [
     description: "Translate text with a dedicated translation model on this device or the user's Trusted Circle. Returns the translated text.",
     args: {
       text: { type: "string", max: 16_000, description: "Text to translate", required: true },
-      target_language: { type: "string", max: 40, description: "Target language, e.g. English or es", required: true },
-      source_language: { type: "string", max: 40, description: "Source language, if known" },
+      target_language: { type: "string", max: 40, identifier: true, description: "Target language code, e.g. en, es or pt-BR", required: true },
+      source_language: { type: "string", max: 40, identifier: true, description: "Source language code, if known" },
     },
     params: (args) => pick(args, { text: "text", source_language: "src", target_language: "dst" }),
   },
@@ -1046,7 +1117,7 @@ const CAPABILITY_TOOLS: readonly CapabilityToolSpec[] = [
     description: "Synthesize speech from text. The audio clip is shown to the user inline with a player.",
     args: {
       text: { type: "string", max: 4_000, description: "Text to speak", required: true },
-      voice: { type: "string", max: 40, description: "Optional voice name" },
+      voice: { type: "string", max: 40, identifier: true, description: "Optional voice ID, e.g. en_US-lessac" },
     },
     params: (args) => pick(args, { text: "text", voice: "voice" }),
   },
@@ -1056,9 +1127,9 @@ const CAPABILITY_TOOLS: readonly CapabilityToolSpec[] = [
     displayName: "Transcribe",
     description: "Transcribe an audio clip from this chat to text.",
     args: {
-      language: { type: "string", max: 40, description: "Spoken language, if known" },
+      language: { type: "string", max: 40, identifier: true, description: "Spoken language code, if known, e.g. en" },
     },
-    inputMimes: ["audio/wav", "audio/x-wav", "audio/mpeg"],
+    inputMimes: ["audio/wav", "audio/x-wav"],
     params: (args) => pick(args, { language: "language" }),
   },
   {
@@ -1067,7 +1138,7 @@ const CAPABILITY_TOOLS: readonly CapabilityToolSpec[] = [
     displayName: "Read document (OCR)",
     description: "Extract the text of an image or document attached to this chat as Markdown.",
     args: {},
-    inputMimes: ["image/png", "image/jpeg", "image/webp", "application/pdf"],
+    inputMimes: ["image/png", "image/jpeg", "application/pdf"],
     params: () => ({}),
   },
   {
@@ -1076,10 +1147,15 @@ const CAPABILITY_TOOLS: readonly CapabilityToolSpec[] = [
     displayName: "Generate 3D model",
     description: "Generate a 3D model (.glb). The model is shown to the user inline with a preview and download.",
     args: {
-      prompt: { type: "string", max: 2_000, description: "Description of the object", required: true },
-      parts_spec: { type: "string", max: 2_000, description: "Optional description of its parts" },
+      // Parts go in the prompt: providers accept only `prompt` and `seed`.
+      prompt: {
+        type: "string",
+        max: 4_000,
+        description: "Description of the object, including its parts and how they fit together",
+        required: true,
+      },
     },
-    params: (args) => pick(args, { prompt: "prompt", parts_spec: "parts_spec" }),
+    params: (args) => pick(args, { prompt: "prompt" }),
   },
   {
     name: "mesh_generate_music",
@@ -1115,7 +1191,7 @@ export function isMeshToolName(name: string): boolean {
   return CAPABILITY_TOOLS.some((tool) => tool.name === name);
 }
 
-/** Catalog entries a chat may use: renderable output, and local in Local Only. */
+/** Catalog entries a chat may use: routable output, and local in Local Only. */
 export function usableCapabilityEntries(
   catalog: CapabilityCatalog,
   capabilityId: string,
@@ -1124,9 +1200,15 @@ export function usableCapabilityEntries(
   return catalog.capabilities.filter(
     (entry) =>
       entry.capability_id === capabilityId &&
-      artifactKind(entry.output_mime) !== null &&
+      isRoutableOutputMime(entry.output_mime) &&
       (!localOnly || entry.route === "local"),
   );
+}
+
+/** Decoded size of a Base64 payload, without decoding it. */
+export function base64DecodedLength(base64: string): number {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
 export interface MeshToolSpec {
@@ -1139,10 +1221,15 @@ export interface MeshToolSpec {
 
 export const MESH_TOOL_SOURCE = "LUCID Mesh";
 
+/** Chat inputs some provider accepts: its type, within its declared size limit. */
 function inputRefsFor(spec: CapabilityToolSpec, entries: CapabilityEntry[], inputs: CapabilityInputRef[]) {
   if (!spec.inputMimes) return [];
-  const accepted = spec.inputMimes.filter((mime) => entries.some((entry) => entry.input_mimes.includes(mime)));
-  return inputs.filter((input) => accepted.includes(input.mime));
+  const accepts = spec.inputMimes;
+  return inputs.filter((input) => {
+    if (!accepts.includes(input.mime) || !ROUTABLE_INPUT_MIMES.includes(input.mime)) return false;
+    const size = base64DecodedLength(input.base64);
+    return entries.some((entry) => entry.input_mimes.includes(input.mime) && size <= entry.max_input_bytes);
+  });
 }
 
 /**
@@ -1173,7 +1260,12 @@ export function meshToolDefinitions(
     for (const [key, arg] of Object.entries(spec.args)) {
       properties[key] =
         arg.type === "string"
-          ? { type: "string", maxLength: arg.max, description: arg.description }
+          ? {
+              type: "string",
+              maxLength: arg.max,
+              ...(arg.identifier ? { pattern: IDENTIFIER_ARG.source } : {}),
+              description: arg.description,
+            }
           : { type: "integer", minimum: arg.min, maximum: arg.max, description: arg.description };
       if (arg.required) required.push(key);
     }
@@ -1201,11 +1293,15 @@ export interface ParsedCapabilityCall {
   input: CapabilityInputRef | null;
 }
 
-/** Strictly validates a mesh tool call's arguments. Throws a model-readable error. */
+/**
+ * Strictly validates a mesh tool call's arguments. Throws a model-readable
+ * error. With `reach`, the input must also fit a provider in that catalog.
+ */
 export function parseMeshToolCall(
   name: string,
   rawArgs: unknown,
   inputs: CapabilityInputRef[],
+  reach?: { catalog: CapabilityCatalog; localOnly: boolean },
 ): ParsedCapabilityCall {
   const spec = CAPABILITY_TOOLS.find((tool) => tool.name === name);
   if (!spec) throw new Error(`Unknown capability tool ${name}`);
@@ -1222,8 +1318,17 @@ export function parseMeshToolCall(
       continue;
     }
     if (arg.type === "string") {
-      if (typeof value !== "string" || !value.trim() || value.length > arg.max) {
+      if (
+        typeof value !== "string" ||
+        !value.trim() ||
+        value.length > arg.max ||
+        value.includes("\u0000") ||
+        utf8Length(value.trim()) > MAX_CAPABILITY_TEXT_BYTES
+      ) {
         throw new Error(`${name} ${key} must be text of at most ${arg.max} characters`);
+      }
+      if (arg.identifier && !IDENTIFIER_ARG.test(value.trim())) {
+        throw new Error(`${name} ${key} must be a short code of letters, digits, '_', '.' or '-', e.g. en or pt-BR`);
       }
       values[key] = value.trim();
     } else {
@@ -1235,12 +1340,67 @@ export function parseMeshToolCall(
   }
   let input: CapabilityInputRef | null = null;
   if (spec.inputMimes) {
-    input = inputs.find((candidate) => candidate.ref === args.input) ?? null;
-    if (!input || !spec.inputMimes.includes(input.mime)) {
-      throw new Error(`${name} needs an input from this chat: ${inputs.map((i) => i.ref).join(", ") || "none available"}`);
+    const usable = reach
+      ? inputRefsFor(spec, usableCapabilityEntries(reach.catalog, spec.capabilityId, reach.localOnly), inputs)
+      : inputs.filter((candidate) => spec.inputMimes!.includes(candidate.mime));
+    input = usable.find((candidate) => candidate.ref === args.input) ?? null;
+    if (!input) {
+      throw new Error(`${name} needs an input from this chat: ${usable.map((i) => i.ref).join(", ") || "none available"}`);
     }
   }
   return { capability_id: spec.capabilityId, params: spec.params(values), input };
+}
+
+/** LUMEN limits, which both `generate_image` paths (engine and mesh) share. */
+export const IMAGE_PROMPT_MAX_BYTES = 4096;
+export const IMAGE_SEED_MAX = 4_294_967_295;
+
+export interface ImageToolArgs {
+  prompt: string;
+  width?: number;
+  height?: number;
+  seed?: number;
+}
+
+/**
+ * Strictly validates `generate_image` arguments against LUMEN: a prompt of
+ * 1-4096 UTF-8 bytes, width and height together (multiples of 64 from 64 to
+ * 1024) or neither, and a 32-bit seed. Throws a model-readable error.
+ */
+export function parseImageToolArgs(rawArgs: unknown): ImageToolArgs {
+  const usage =
+    `${IMAGE_TOOL_NAME} takes a prompt, optional width and height together ` +
+    `(multiples of 64 from 64 to 1024) and an optional seed from 0 to ${IMAGE_SEED_MAX}`;
+  if (!isRecord(rawArgs) || Object.keys(rawArgs).some((key) => !["prompt", "width", "height", "seed"].includes(key))) {
+    throw new Error(usage);
+  }
+  const prompt = rawArgs.prompt;
+  if (
+    typeof prompt !== "string" ||
+    !prompt.trim() ||
+    prompt.includes("\u0000") ||
+    utf8Length(prompt) > IMAGE_PROMPT_MAX_BYTES
+  ) {
+    throw new Error(`${IMAGE_TOOL_NAME} needs a prompt of at most ${IMAGE_PROMPT_MAX_BYTES} bytes`);
+  }
+  const integer = (key: "width" | "height" | "seed", valid: (n: number) => boolean) => {
+    const value = rawArgs[key];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || !valid(value)) throw new Error(usage);
+    return value;
+  };
+  const dimension = (n: number) => n >= 64 && n <= 1024 && n % 64 === 0;
+  const width = integer("width", dimension);
+  const height = integer("height", dimension);
+  if ((width === undefined) !== (height === undefined)) {
+    throw new Error(`${IMAGE_TOOL_NAME} needs width and height together, or neither`);
+  }
+  const seed = integer("seed", (n) => n >= 0 && n <= IMAGE_SEED_MAX);
+  return {
+    prompt,
+    ...(width !== undefined && height !== undefined ? { width, height } : {}),
+    ...(seed !== undefined ? { seed } : {}),
+  };
 }
 
 /**

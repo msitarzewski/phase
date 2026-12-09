@@ -1346,6 +1346,7 @@
       public_consume_enabled?: boolean;
       public_donate_enabled?: boolean;
       public_donate_cluster_models?: boolean;
+      public_donate_bridged_capabilities?: boolean;
     },
     label: string
   ) {
@@ -4889,6 +4890,8 @@
               </div>
 
               {#if !clientOnlyMode && !overview.status.tor_socks5_active}
+                <!-- Only a daemon that reports this setting accepts it. -->
+                {@const bridgedDonationSupported = typeof overview.status.public_donate_bridged_capabilities === "boolean"}
                 <div class="divider"></div>
 
                 <div class="toggle-row">
@@ -4909,6 +4912,10 @@
                               // Re-enabling donation later never silently resumes cluster sharing.
                               ...(overview?.status.public_donate_cluster_models
                                 ? { public_donate_cluster_models: false }
+                                : {}),
+                              // Nor bridged studio sharing.
+                              ...(overview?.status.public_donate_bridged_capabilities
+                                ? { public_donate_bridged_capabilities: false }
                                 : {}),
                             }
                           : { public_donate_enabled: true },
@@ -4952,6 +4959,42 @@
                       )}
                   >
                     {overview.status.public_donate_cluster_models ? "On" : "Off"}
+                  </button>
+                </div>
+
+                <div class="divider"></div>
+
+                <div
+                  class="toggle-row"
+                  class:disabled-row={!overview.status.public_donate_enabled || !bridgedDonationSupported}
+                >
+                  <div>
+                    <div class="row-label" id="bridged-donate-label">Share Bridged Studio Capabilities to Public Pool</div>
+                    <div class="row-help" id="bridged-donate-help">
+                      {#if !bridgedDonationSupported}
+                        Needs a newer LUCID service.
+                      {:else if !overview.status.public_donate_enabled}
+                        Turn on Contribute idle GPU first.
+                      {/if}
+                      Let capabilities from Bridged Local Studios reach the Public Pool when the studio marks the model's licence as shareable. A studio can't publish anything on its own: this switch is your approval. Off by default.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(overview.status.public_donate_bridged_capabilities)}
+                    aria-labelledby="bridged-donate-label"
+                    aria-describedby="bridged-donate-help"
+                    disabled={busy || !overview.status.public_donate_enabled || !bridgedDonationSupported}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_donate_bridged_capabilities: !overview?.status.public_donate_bridged_capabilities },
+                        overview?.status.public_donate_bridged_capabilities
+                          ? "Bridged studio capabilities no longer shared to the Public Pool"
+                          : "Shareable bridged studio capabilities offered to the Public Pool"
+                      )}
+                  >
+                    {overview.status.public_donate_bridged_capabilities ? "On" : "Off"}
                   </button>
                 </div>
               {/if}
