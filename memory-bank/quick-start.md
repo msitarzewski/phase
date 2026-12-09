@@ -48,7 +48,7 @@ scripts/phase-validate.sh linux          # Run on Ubuntu x86_64 & Ubuntu ARM64 V
 # Install verified GitHub Release artifacts (zero manual copy/paste)
 scripts/install-lucid.sh --tag v0.2.0-rc1                    # CLI -> ~/.local/bin/lucidd
 scripts/install-lucid.sh --tag v0.2.0-rc1 --install-systemd  # Linux relay user unit
-scripts/install-lucid.sh --tag v0.2.0-rc1 --app              # macOS Apple Silicon -> ~/Applications/LUCID.app
+scripts/install-lucid.sh --tag v0.2.0-rc1 --app              # macOS Apple Silicon -> /Applications/LUCID.app
 scripts/fleet-install.sh --tag v0.2.0-rc1                    # Reads gitignored .phase-fleet.local.env
 
 # Native macOS consumer app (local build on macOS 14+ with Xcode CLT)

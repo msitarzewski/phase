@@ -30,7 +30,7 @@ Options:
   --prerelease          Allow prerelease / release-candidate tags when --tag is 'latest'
   --from-dir PATH       Install from a local directory containing the archive + SHA256SUMS.txt
   --prefix DIR          Install prefix for `bin/lucidd` (default: ~/.local)
-  --app                 macOS Apple Silicon only: install LUCID.app to ~/Applications/LUCID.app
+  --app                 macOS Apple Silicon only: install LUCID.app to /Applications/LUCID.app
   --install-systemd     Linux only: install user systemd service + example env (never overwrites existing env)
   --setup-relay IP      Linux only: install systemd unit, write infrastructure.env with IP, and print next steps
   -h, --help            Show this help
@@ -181,7 +181,7 @@ verify_checksum "$SUMS_FILE" "$ARCHIVE_PATH"
 
 if [[ "$INSTALL_APP" -eq 1 ]]; then
     APP_STAGE="$TMP_DIR/app"
-    mkdir -p "$APP_STAGE" "$HOME/Applications"
+    mkdir -p "$APP_STAGE"
     ditto -x -k "$ARCHIVE_PATH" "$APP_STAGE"
     if [[ ! -d "$APP_STAGE/LUCID.app" ]]; then
         echo "ERROR: archive did not contain LUCID.app" >&2
@@ -194,9 +194,9 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
     else
         codesign --verify --deep --strict "$APP_STAGE/LUCID.app"
     fi
-    rm -rf "$HOME/Applications/LUCID.app"
-    mv "$APP_STAGE/LUCID.app" "$HOME/Applications/LUCID.app"
-    echo "Installed: $HOME/Applications/LUCID.app"
+    rm -rf "/Applications/LUCID.app"
+    mv "$APP_STAGE/LUCID.app" "/Applications/LUCID.app"
+    echo "Installed: /Applications/LUCID.app"
     exit 0
 fi
 
