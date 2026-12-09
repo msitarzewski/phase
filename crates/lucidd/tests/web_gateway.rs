@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{
+    body::{to_bytes, Body},
+    extract::ConnectInfo,
+    http::{header, Request, StatusCode},
+    response::Response,
+    Router,
+};
+use futures_util::{stream, Stream};
+use lucidd::web_gateway::{
+    build_web_gateway_router, GatewayBackend, GatewayError, GatewayEvent, GatewayRequest,
+    GatewayStream, PublicModel, Verification, WebGatewayConfig, WebGatewayState,
+};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct MockBackend {
+    requests: Mutex<Vec<GatewayRequest>>,
+    pending: bool,
+    fail: bool,
+    stream_error: bool,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct PendingStream(Arc<AtomicUsize>);
+
+impl Stream for PendingStream {
+    type Item = Result<GatewayEvent, GatewayError>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Pending
+    }
+}
+
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl GatewayBackend for MockBackend {
+    async fn models(&self) -> Result<Vec<PublicModel>, GatewayError> {
+        Ok(vec![
+            PublicModel {
+                id: "public-model".into(),
+                display_name: "Public Model".into(),
+            },
+            PublicModel {
+                id: "/private/path".into(),
+                display_name: "Private".into(),
+            },
+            PublicModel {
+                id: "12D3KooWPrivatePeer".into(),
+                display_name: "Peer".into(),
+            },
+            PublicModel {
+                id: "public-model".into(),
+                display_name: "Duplicate".into(),
+            },
+        ])
+    }
+
+    async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError> {
+        self.requests.lock().unwrap().push(request);
+        if self.fail {
+            return Err(GatewayError);
+        }
+        if self.pending {
+            return Ok(Box::pin(PendingStream(self.dropped.clone())));
+        }
+        let terminal = if self.stream_error {
+            Err(GatewayError)
+        } else {
+            Ok(GatewayEvent::Finished(Verification::ReceiptVerified))
+        };
+        Ok(Box::pin(stream::iter([
+            Ok(GatewayEvent::Token("Hello ".into())),
+            Ok(GatewayEvent::Token("<world>".into())),
+            terminal,
+        ])))
+    }
+}
+
+fn app(mock: Arc<MockBackend>, config: WebGatewayConfig) -> Router {
+    build_web_gateway_router(WebGatewayState::new(mock, config).unwrap())
+}
+
+fn request(uri: &str, ip: &str, payload: Option<Value>, forwarded: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .uri(uri)
+        .extension(ConnectInfo(ip.parse::<SocketAddr>().unwrap()));
+    if let Some(forwarded) = forwarded {
+        builder = builder.header("x-forwarded-for", forwarded);
+    }
+    if let Some(payload) = payload {
+        builder
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    }
+}
+
+fn input() -> Value {
+    json!({"model":"public-model","messages":[{"role":"user","content":"Hello"}]})
+}
+
+async fn post(router: &Router, ip: &str, payload: Value) -> Response {
+    router
+        .clone()
+        .oneshot(request("/api/gateway/chat", ip, Some(payload), None))
+        .await
+        .unwrap()
+}
+
+async fn body(response: Response) -> String {
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn frames(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+const IP: &str = "192.0.2.1:1234";
+
+#[tokio::test]
+async fn web_gateway_html_and_security_headers() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let response = router.oneshot(request("/", IP, None, None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let csp = headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("unsafe-inline"));
+    let html = body(response).await;
+    for tag in ["script", "style"] {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        let content = html
+            .split_once(&format!("<{tag}>"))
+            .unwrap()
+            .1
+            .split_once(&format!("</{tag}>"))
+            .unwrap()
+            .0;
+        assert!(csp.contains(&format!(
+            "{tag}-src 'sha256-{}'",
+            STANDARD.encode(Sha256::digest(content.as_bytes()))
+        )));
+    }
+    assert!(html.contains("Public Pool · Pseudonymous"));
+    assert!(html.contains("Download LUCID"));
+    assert!(html.contains("textContent"));
+    assert!(!html.contains("innerHTML"));
+}
+
+#[tokio::test]
+async fn web_gateway_models_and_health_are_sanitized() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let response = router
+        .clone()
+        .oneshot(request("/api/gateway/models", IP, None, None))
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(&body(response).await).unwrap();
+    assert_eq!(
+        value,
+        json!([{"id":"public-model","display_name":"Public Model"}])
+    );
+    let response = router
+        .oneshot(request("/api/gateway/health", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(response).await).unwrap(),
+        json!({
+            "status":"ok","mode":"public-web-gateway","models_available":1
+        })
+    );
+}
+
+#[tokio::test]
+async fn web_gateway_rejects_tool_and_multimodal_fields() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+    for (field, value) in [
+        ("tools", json!([])),
+        ("tool_choice", json!("none")),
+        ("images", json!([])),
+        ("tool_calls", Value::Null),
+        ("image_url", json!("image")),
+        ("stream", json!(false)),
+    ] {
+        let mut payload = input();
+        payload[field] = value;
+        assert_eq!(
+            post(&router, IP, payload).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for message in [
+        json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,abc"}}]}),
+        json!({"role":"user","content":[{"type":"text","text":"hello"}]}),
+        json!({"role":"assistant","content":"hello","tool_calls":[]}),
+        json!({"role":"user","content":"hello","images":[]}),
+        json!({"role":"tool","content":"hello"}),
+        json!({"role":"assistant","content":"hello","tool_call_id":"x"}),
+    ] {
+        assert_eq!(
+            post(
+                &router,
+                IP,
+                json!({"model":"public-model","messages":[message]})
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn web_gateway_bounds_body_and_prompt() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+    for (messages, expected) in [
+        (
+            json!([{"role":"user","content":"x".repeat(16_385)}]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!([{"role":"user","content":"x".repeat(65_536)}]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            json!(vec![json!({"role":"user","content":"x"}); 21]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!(vec![json!({"role":"user","content":"x".repeat(8193)}); 2]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!([]), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            post(
+                &router,
+                IP,
+                json!({"model":"public-model","messages":messages})
+            )
+            .await
+            .status(),
+            expected
+        );
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+    let response = post(
+        &router,
+        IP,
+        json!({"model":"public-model","messages":[{"role":"user","content":"é".repeat(16_384)}]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await;
+}
+
+#[tokio::test]
+async fn web_gateway_clamps_tokens_and_checks_public_catalog() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+    let mut payload = input();
+    payload["max_tokens"] = json!(99999);
+    assert_eq!(post(&router, IP, payload).await.status(), StatusCode::OK);
+    assert_eq!(mock.requests.lock().unwrap()[0].max_tokens, 1024);
+    let mut payload = input();
+    payload["model"] = json!("private-model");
+    assert_eq!(
+        post(&router, IP, payload).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut payload = input();
+    payload["max_tokens"] = json!(0);
+    assert_eq!(
+        post(&router, IP, payload).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_gateway_rate_limit_refills_and_is_per_ip() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig {
+            burst: 1,
+            refill_per_second: 0.5,
+            ..Default::default()
+        },
+    );
+    body(post(&router, IP, input()).await).await;
+    let denied = post(&router, IP, input()).await;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(denied.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(
+        post(&router, "192.0.2.2:1234", input()).await.status(),
+        StatusCode::OK
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(post(&router, IP, input()).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn web_gateway_concurrent_stream_cap_releases_on_disconnect() {
+    let mock = Arc::new(MockBackend {
+        pending: true,
+        ..Default::default()
+    });
+    let router = app(
+        mock.clone(),
+        WebGatewayConfig {
+            max_concurrent_streams_per_ip: 1,
+            ..Default::default()
+        },
+    );
+    let first = post(&router, IP, input()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let denied = post(&router, IP, input()).await;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(denied.headers().contains_key(header::RETRY_AFTER));
+    drop(first);
+    assert_eq!(mock.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(post(&router, IP, input()).await.status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_gateway_bounds_ip_map_without_evicting_active_streams() {
+    let router = app(
+        Arc::new(MockBackend {
+            pending: true,
+            ..Default::default()
+        }),
+        WebGatewayConfig {
+            max_tracked_ips: 1,
+            burst: 1,
+            refill_per_second: 1.0,
+            ..Default::default()
+        },
+    );
+    let first = post(&router, IP, input()).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        post(&router, "192.0.2.2:1234", input()).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(first);
+    assert_eq!(
+        post(&router, "192.0.2.2:1234", input()).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn web_gateway_forwarded_ip_is_opt_in_and_proxy_scoped() {
+    for trusted in [None, Some("192.0.2.1".parse().unwrap())] {
+        let router = app(
+            Arc::new(MockBackend::default()),
+            WebGatewayConfig {
+                trusted_proxy: trusted,
+                burst: 1,
+                ..Default::default()
+            },
+        );
+        let first = router
+            .clone()
+            .oneshot(request(
+                "/api/gateway/chat",
+                IP,
+                Some(input()),
+                Some("192.0.2.99, 203.0.113.10"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        drop(first);
+        let second = router
+            .clone()
+            .oneshot(request(
+                "/api/gateway/chat",
+                IP,
+                Some(input()),
+                Some("192.0.2.98, 203.0.113.10"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let third = router
+            .oneshot(request(
+                "/api/gateway/chat",
+                IP,
+                Some(input()),
+                Some("203.0.113.11"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            third.status(),
+            if trusted.is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn web_gateway_streams_text_and_terminal_provenance() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let response = post(&router, IP, input()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
+    let events = frames(&body(response).await);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], json!({"token":"Hello "}));
+    assert_eq!(events[1], json!({"token":"<world>"}));
+    assert_eq!(events[2]["done"], true);
+    assert_eq!(events[2]["route"], "public_pool");
+    assert_eq!(events[2]["verification"], "receipt_verified");
+    assert!(events[2]["latency_ms"].is_u64());
+}
+
+#[tokio::test]
+async fn web_gateway_sanitizes_backend_errors() {
+    let router = app(
+        Arc::new(MockBackend {
+            fail: true,
+            ..Default::default()
+        }),
+        WebGatewayConfig::default(),
+    );
+    let response = post(&router, IP, input()).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(response).await).unwrap(),
+        json!({"error":"Public pool temporarily unavailable."})
+    );
+    let router = app(
+        Arc::new(MockBackend {
+            stream_error: true,
+            ..Default::default()
+        }),
+        WebGatewayConfig::default(),
+    );
+    let events = frames(&body(post(&router, IP, input()).await).await);
+    assert_eq!(events[2]["error"], "Public pool stream interrupted.");
+    assert_eq!(events[2]["verification"], "unverified");
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_gateway_stream_timeout_is_terminal_and_releases_lease() {
+    let router = app(
+        Arc::new(MockBackend {
+            pending: true,
+            ..Default::default()
+        }),
+        WebGatewayConfig {
+            max_concurrent_streams_per_ip: 1,
+            request_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    let events = frames(&body(post(&router, IP, input()).await).await);
+    assert_eq!(events[0]["error"], "Request timed out.");
+    assert_eq!(events[0]["verification"], "unverified");
+    assert_eq!(post(&router, IP, input()).await.status(), StatusCode::OK);
+}
+
+/// Exercise the HTTP wire adapter against a real loopback test server, not
+/// the daemon's mixed local/circle API. This also checks upstream redaction.
+async fn loopback_fixture(
+    route: &'static str,
+    fail: bool,
+) -> (Router, tokio::task::JoinHandle<()>) {
+    use axum::{
+        routing::{get, post},
+        Json,
+    };
+    use lucidd::web_gateway::LoopbackGatewayBackend;
+    let upstream = Router::new()
+        .route("/v1/models", get(|| async {
+            Json(json!({"data":[
+                {"id":"public-model","vision":false,"x_lucid_access":"public-pool","peer_id":"secret-peer"},
+                {"id":"circle-only","vision":false,"x_lucid_access":"trusted-circle"},
+                {"id":"vision-only","vision":true,"x_lucid_access":"public-pool"},
+                {"id":"unclassified","vision":false}
+            ]}))
+        }))
+        .route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, Json(payload): Json<Value>| async move {
+            assert_eq!(headers["x-lucid-public-only"], "true");
+            assert_eq!(payload["store"], false);
+            assert_eq!(payload["max_tokens"], 1024);
+            if fail {
+                return Response::builder().status(StatusCode::BAD_GATEWAY)
+                    .body(Body::from("upstream secret /private/path peer_id raw error")).unwrap();
+            }
+            let chunks = [
+                ": queued\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"",
+                "Hello\"},\"finish_reason\":null}]}\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+                "\"x_lucid_receipt_verified\":\"true\",\"peer_id\":\"secret-peer\"}\n\ndata: [DONE]\n\n",
+            ];
+            Response::builder().header(header::CONTENT_TYPE, "text/event-stream")
+                .header("x-lucid-routed-via", route)
+                .body(Body::from_stream(stream::iter(chunks.map(Ok::<_, std::convert::Infallible>)))).unwrap()
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = LoopbackGatewayBackend::new(listener.local_addr().unwrap().port()).unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let router = build_web_gateway_router(
+        WebGatewayState::new(Arc::new(backend), WebGatewayConfig::default()).unwrap(),
+    );
+    (router, handle)
+}
+
+#[tokio::test]
+async fn web_gateway_loopback_filters_catalog_and_parses_fragmented_sse() {
+    let (router, server) = loopback_fixture("public-pool", false).await;
+    let response = router
+        .clone()
+        .oneshot(request("/api/gateway/models", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(response).await).unwrap(),
+        json!([{"id":"public-model","display_name":"public-model"}])
+    );
+    let response = post(&router, IP, input()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body(response).await;
+    assert!(!text.contains("secret-peer"));
+    let events = frames(&text);
+    assert_eq!(events[0], json!({"token":"Hello"}));
+    assert_eq!(events[1]["verification"], "receipt_verified");
+    server.abort();
+}
+
+#[tokio::test]
+async fn web_gateway_loopback_rejects_non_public_route_and_raw_error() {
+    for (route, fail) in [("trusted-circle", false), ("public-pool", true)] {
+        let (router, server) = loopback_fixture(route, fail).await;
+        let response = post(&router, IP, input()).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let text = body(response).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"error":"Public pool temporarily unavailable."})
+        );
+        server.abort();
+    }
+}

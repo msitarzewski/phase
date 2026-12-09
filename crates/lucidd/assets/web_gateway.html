@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>LUCID — Public Pool Chat</title>
+<style>
+:root { color-scheme: light dark; --bg: #f8f9fb; --panel: #fff; --ink: #171b22; --muted: #5e6977; --line: #dfe3e9; --accent: #1759c2; --soft: #edf3ff; }
+@media (prefers-color-scheme: dark) { :root { --bg:#101217; --panel:#181b21; --ink:#f3f4f7; --muted:#a4adbc; --line:#30343d; --accent:#8ab4ff; --soft:#202d45; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+header { background:var(--panel); border-bottom:1px solid var(--line); padding:14px clamp(16px,4vw,48px); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+.brand { display:flex; align-items:center; gap:9px; font-size:19px; font-weight:750; letter-spacing:.18em; }
+.brand svg { width:24px; height:24px; color:var(--accent); }
+select,textarea,button { font:inherit; color:inherit; }
+select,button,.download { border:1px solid var(--line); background:var(--panel); padding:8px 12px; border-radius:9px; }
+select { max-width: min(240px, 75vw); }
+button,.download { cursor:pointer; font-weight:600; text-decoration:none; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+button:focus-visible,a:focus-visible,select:focus-visible,textarea:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.pill,.meta { font-size:12px; font-weight:600; color:var(--muted); border:1px solid var(--line); padding:3px 10px; border-radius:999px; width:fit-content; }
+.download { margin-left:auto; border-color:transparent; background:var(--ink); color:var(--panel); }
+main { width:min(100% - 32px, 820px); margin:24px auto; }
+.notice { display:flex; gap:14px; align-items:flex-start; background:var(--soft); border:1px solid var(--line); padding:14px 16px; border-radius:12px; font-size:13px; }
+.notice p { margin:0; flex:1; }
+.notice button { padding:2px 9px; background:transparent; }
+[hidden] { display:none !important; }
+#transcript { min-height: min(48vh, 440px); display:flex; flex-direction:column; gap:24px; padding:32px 0; overflow-wrap:anywhere; }
+.empty { text-align:center; margin:auto; max-width:440px; color:var(--muted); }
+.empty h1 { font-size:clamp(28px,5vw,40px); letter-spacing:-.045em; line-height:1.15; color:var(--ink); margin:0 0 14px; }
+.turn { display:flex; flex-direction:column; gap:6px; }
+.turn.user { align-items:flex-end; }
+.turn .label { color:var(--muted); font-size:12px; font-weight:650; }
+.turn .text { white-space:pre-wrap; margin:0; max-width:100%; }
+.turn.user .text { padding:12px 16px; background:var(--soft); border-radius:16px 16px 4px 16px; }
+.turn.assistant .text { padding:4px 0 8px; }
+.composer { border:1px solid var(--line); background:var(--panel); padding:12px; border-radius:17px; box-shadow:0 8px 28px #00000008; }
+textarea { width:100%; min-height:88px; resize:vertical; border:0; background:transparent; padding:8px; }
+.controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+#status { flex:1; color:var(--muted); font-size:12px; }
+#send { background:var(--ink); color:var(--panel); border-color:transparent; }
+footer { text-align:center; margin:16px 0; font-size:12px; color:var(--muted); }
+footer a { color:var(--accent); }
+@media(max-width:600px) { header { gap:9px; } .download { margin-left:0; } main { margin-top:16px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2 22 8v8l-10 6L2 16V8zM2 8l10 6 10-6M12 14v8"/></svg>LUCID</div>
+  <label for="model" hidden>Model</label>
+  <select id="model" aria-label="Choose public model" disabled><option>Loading models…</option></select>
+  <span class="pill">Public Pool · Pseudonymous</span>
+  <a class="download" href="https://phasebased.net/">Download LUCID</a>
+</header>
+<main>
+  <aside id="notice" class="notice" aria-label="Privacy notice">
+    <p>Zero login, zero prompt logging on this gateway. Prompts run on volunteer LUCID community nodes with cryptographic receipts — download LUCID for private local &amp; Trusted Circle AI. Volunteer providers can read your prompt and chat history; do not share sensitive information.</p>
+    <button id="dismiss" type="button" aria-label="Dismiss privacy notice">Close</button>
+  </aside>
+  <section id="transcript" aria-label="Chat transcript">
+    <div class="empty" id="empty"><h1>Ask the community.</h1><p>Try live AI inference on the LUCID Public Pool. No installation or account required.</p></div>
+  </section>
+  <div class="composer">
+    <label for="prompt" hidden>Message</label>
+    <textarea id="prompt" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
+    <div class="controls">
+      <span id="status" role="status" aria-live="polite">Connecting to the Public Pool…</span>
+      <button id="clear" type="button">Clear chat</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="send" type="button" disabled>Send</button>
+    </div>
+  </div>
+  <footer>Want private AI? <a href="https://phasebased.net/">Download LUCID — run privately on your own hardware &amp; Circle.</a></footer>
+</main>
+<script>
+"use strict";
+{
+const byId = id => document.getElementById(id);
+const model = byId("model"), prompt = byId("prompt"), transcript = byId("transcript");
+const send = byId("send"), stop = byId("stop"), clear = byId("clear"), status = byId("status");
+const history = [];
+let controller = null, loaded = false;
+const textLimit = 16384;
+function updateControls() {
+  send.disabled = !loaded || controller !== null || !prompt.value.trim();
+  stop.disabled = controller === null;
+  model.disabled = !loaded || controller !== null;
+  clear.disabled = controller !== null;
+}
+function turn(role, label, content) {
+  const box = document.createElement("article");
+  box.className = "turn " + role;
+  const title = document.createElement("div");
+  title.className = "label";
+  title.textContent = label;
+  const text = document.createElement("p");
+  text.className = "text";
+  text.textContent = content;
+  box.append(title, text);
+  transcript.append(box);
+  return {box, text};
+}
+function reset() {
+  history.length = 0;
+  transcript.replaceChildren();
+  const box = document.createElement("div");
+  box.className = "empty";
+  const heading = document.createElement("h1");
+  heading.textContent = "Ask the community.";
+  const detail = document.createElement("p");
+  detail.textContent = "Try live AI inference on the LUCID Public Pool. No installation or account required.";
+  box.append(heading, detail);
+  transcript.append(box);
+  status.textContent = loaded ? "Ready" : "No public models available.";
+  updateControls();
+}
+async function loadModels() {
+  try {
+    const res = await fetch("/api/gateway/models", {cache:"no-store"});
+    if (!res.ok) throw new Error();
+    const models = await res.json();
+    model.replaceChildren();
+    for (const item of models) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = item.display_name;
+      model.append(option);
+    }
+    loaded = model.options.length > 0;
+  } catch (_) {
+    loaded = false;
+  }
+  if (!loaded) {
+    model.replaceChildren(new Option("No public models", ""));
+  }
+  status.textContent = loaded ? "Ready" : "No public models available. Refresh to retry.";
+  updateControls();
+}
+async function chat() {
+  if (send.disabled) return;
+  const content = prompt.value.trim();
+  const messages = [...history, {role:"user", content}];
+  if (messages.length > 20 || messages.reduce((n, m) => n + Array.from(m.content).length, 0) > textLimit) {
+    status.textContent = "Chat limit reached. Clear chat or shorten your message.";
+    return;
+  }
+  transcript.querySelector(".empty")?.remove();
+  const currentModel = model.value;
+  const label = model.selectedOptions[0].textContent;
+  turn("user", "You", content);
+  const reply = turn("assistant", label, "");
+  const chip = document.createElement("div");
+  chip.className = "meta";
+  chip.textContent = "Public Pool · Unverified · Streaming";
+  reply.box.append(chip);
+  controller = new AbortController();
+  prompt.value = "";
+  status.textContent = "Connecting…";
+  updateControls();
+  let complete = false;
+  try {
+    const res = await fetch("/api/gateway/chat", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({model:currentModel, messages}), signal:controller.signal, cache:"no-store"
+    });
+    if (!res.ok) {
+      status.textContent = res.status === 429 ? "Rate limit reached. Try again later." : "Public pool request failed.";
+      return;
+    }
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (!complete) {
+        const {value, done} = await reader.read();
+        buffer += decoder.decode(value, {stream:!done});
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const payload = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+          if (!payload) continue;
+          const event = JSON.parse(payload);
+          if (typeof event.token === "string") {
+            reply.text.append(document.createTextNode(event.token));
+            status.textContent = "Streaming…";
+          }
+          if (event.done === true) {
+            complete = true;
+            const labels = {receipt_verified:"Receipt Verified", canary_qualified:"Canary Qualified", spot_checked:"Spot-Checked"};
+            const verification = event.error ? "Unverified" : labels[event.verification] || "Unverified";
+            const elapsed = typeof event.latency_ms === "number" ? " · " + (event.latency_ms / 1000).toFixed(1) + "s" : "";
+            chip.textContent = "Public Pool · " + verification + elapsed;
+            if (event.error) {
+              status.textContent = "Response interrupted. Try again.";
+            } else {
+              history.push({role:"user", content}, {role:"assistant", content:reply.text.textContent});
+              status.textContent = "Ready";
+            }
+            break;
+          }
+        }
+        if (done) break;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (!complete) status.textContent = "Response interrupted. Try again.";
+  } catch (error) {
+    status.textContent = error.name === "AbortError" ? "Stopped" : "Connection interrupted. Try again.";
+  } finally {
+    if (!complete) {
+      chip.textContent = "Public Pool · Unverified · Incomplete";
+      if (!reply.text.textContent) reply.text.textContent = "No response received.";
+    }
+    controller = null;
+    updateControls();
+    prompt.focus();
+  }
+}
+byId("dismiss").addEventListener("click", () => { byId("notice").hidden = true; });
+clear.addEventListener("click", reset);
+stop.addEventListener("click", () => controller?.abort());
+send.addEventListener("click", chat);
+prompt.addEventListener("input", updateControls);
+prompt.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); chat(); }
+});
+loadModels();
+}
+</script>
+</body>
+</html>

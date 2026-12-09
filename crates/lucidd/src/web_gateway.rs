@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Stateless browser boundary for a dedicated public-pool consumer.
+//! Serve with `into_make_service_with_connect_info::<SocketAddr>()` behind HTTPS.
+//! Do not attach request/body tracing, access logs, or persistent chat storage.
+//! The backend must enforce public-only dispatch (no local/circle fallback),
+//! ephemeral consumer identities, cancellation and no prompt replay/logging.
+
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{
+    extract::{rejection::JsonRejection, ConnectInfo, DefaultBodyLimit, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{sse::Event, Html, IntoResponse, Response, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::{
+    sync::Semaphore,
+    time::{timeout, timeout_at, Instant},
+};
+
+const HTML: &str = include_str!("../assets/web_gateway.html");
+const MAX_BODY: usize = 64 * 1024;
+const MAX_MESSAGES: usize = 20;
+const MAX_CHARS: usize = 16_384;
+const MAX_TOKENS: u32 = 1024;
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_MODELS: usize = 256;
+const MAX_CATALOG_REQUESTS: usize = 32;
+const MAX_UPSTREAM_FRAME: usize = 64 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PublicModel {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatInput {
+    model: String,
+    messages: Vec<ChatMessage>,
+    max_tokens: Option<u64>,
+}
+
+/// Validated request, excluding all tools, uploads and user identifiers.
+#[derive(Serialize)]
+pub struct GatewayRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub max_tokens: u32,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verification {
+    ReceiptVerified,
+    CanaryQualified,
+    SpotChecked,
+    Unverified,
+}
+
+pub enum GatewayEvent {
+    Token(String),
+    /// Only report evidence finalized by the trusted public-only backend.
+    Finished(Verification),
+}
+
+/// Deliberately opaque: raw upstream errors must never reach clients or logs.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("public gateway operation failed")]
+pub struct GatewayError;
+
+pub type GatewayStream =
+    Pin<Box<dyn Stream<Item = Result<GatewayEvent, GatewayError>> + Send + 'static>>;
+
+/// Trusted adapter boundary. Implementations MUST list only explicitly public
+/// text models, use ephemeral consumer identities, and never fall back to local
+/// or Trusted Circle execution. Dropping the future/stream must cancel work.
+/// Never forward raw provider metadata, prompts or errors to a logger.
+#[async_trait]
+pub trait GatewayBackend: Send + Sync + 'static {
+    async fn models(&self) -> Result<Vec<PublicModel>, GatewayError>;
+    async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError>;
+}
+
+#[derive(Clone)]
+pub struct WebGatewayConfig {
+    pub burst: u32,
+    pub refill_per_second: f64,
+    pub max_concurrent_streams_per_ip: usize,
+    pub max_tracked_ips: usize,
+    pub request_timeout: Duration,
+    /// Exact immediate proxy IP; off by default. Proxy must overwrite or
+    /// append the real client IP as the rightmost X-Forwarded-For value.
+    pub trusted_proxy: Option<IpAddr>,
+}
+
+impl Default for WebGatewayConfig {
+    fn default() -> Self {
+        Self {
+            burst: 6,
+            refill_per_second: 0.1,
+            max_concurrent_streams_per_ip: 2,
+            max_tracked_ips: 4096,
+            request_timeout: Duration::from_secs(120),
+            trusted_proxy: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WebGatewayState {
+    backend: Arc<dyn GatewayBackend>,
+    config: WebGatewayConfig,
+    limits: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+    catalog_slots: Arc<Semaphore>,
+}
+
+impl WebGatewayState {
+    pub fn new(
+        backend: Arc<dyn GatewayBackend>,
+        config: WebGatewayConfig,
+    ) -> Result<Self, GatewayError> {
+        if config.burst == 0
+            || !config.refill_per_second.is_finite()
+            || config.refill_per_second <= 0.0
+            || config.max_concurrent_streams_per_ip == 0
+            || config.max_tracked_ips == 0
+            || config.request_timeout.is_zero()
+        {
+            return Err(GatewayError);
+        }
+        Ok(Self {
+            backend,
+            config,
+            limits: Arc::new(Mutex::new(HashMap::new())),
+            catalog_slots: Arc::new(Semaphore::new(MAX_CATALOG_REQUESTS)),
+        })
+    }
+
+    fn client_ip(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<IpAddr, GatewayError> {
+        if self.config.trusted_proxy == Some(peer.ip()) {
+            let mut values = headers.get_all("x-forwarded-for").iter();
+            let value = values.next().ok_or(GatewayError)?;
+            if values.next().is_some() {
+                return Err(GatewayError);
+            }
+            return value
+                .to_str()
+                .map_err(|_| GatewayError)?
+                .rsplit(',')
+                .next()
+                .ok_or(GatewayError)?
+                .trim()
+                .parse::<IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .map_err(|_| GatewayError);
+        }
+        Ok(peer.ip().to_canonical())
+    }
+
+    fn admit(&self, ip: IpAddr) -> Result<Lease, u64> {
+        let burst = f64::from(self.config.burst);
+        let refill = self.config.refill_per_second;
+        let mut buckets = self.limits.lock().map_err(|_| 1_u64)?;
+        let now = Instant::now();
+        if !buckets.contains_key(&ip) && buckets.len() >= self.config.max_tracked_ips {
+            // Evict only fully replenished inactive entries: rotating IPs must
+            // not reset a depleted bucket or lose an active stream lease.
+            let evict = buckets
+                .iter()
+                .filter(|(_, b)| b.active == 0 && b.available(now, refill, burst) >= burst)
+                .min_by_key(|(_, b)| b.updated)
+                .map(|(ip, _)| *ip);
+            if let Some(old) = evict {
+                buckets.remove(&old);
+            } else {
+                return Err(1);
+            }
+        }
+        let bucket = buckets.entry(ip).or_insert(Bucket {
+            tokens: burst,
+            updated: now,
+            active: 0,
+        });
+        bucket.tokens = bucket.available(now, refill, burst);
+        bucket.updated = now;
+        if bucket.active >= self.config.max_concurrent_streams_per_ip {
+            return Err(1);
+        }
+        if bucket.tokens < 1.0 {
+            return Err(((1.0 - bucket.tokens) / refill).ceil().max(1.0) as u64);
+        }
+        bucket.tokens -= 1.0;
+        bucket.active += 1;
+        Ok(Lease {
+            limits: Arc::clone(&self.limits),
+            ip,
+        })
+    }
+}
+
+struct Bucket {
+    tokens: f64,
+    updated: Instant,
+    active: usize,
+}
+
+impl Bucket {
+    fn available(&self, now: Instant, refill: f64, burst: f64) -> f64 {
+        (self.tokens + now.duration_since(self.updated).as_secs_f64() * refill).min(burst)
+    }
+}
+
+struct Lease {
+    limits: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+    ip: IpAddr,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Ok(mut buckets) = self.limits.lock() {
+            if let Some(bucket) = buckets.get_mut(&self.ip) {
+                bucket.active -= 1;
+            }
+        }
+    }
+}
+
+pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
+    // Hash the exact inline bytes; no unsafe-inline, external scripts or nonce
+    // reuse. The HTML is static, so these hashes are stable for each build.
+    let hash = |tag: &str| {
+        let start = format!("<{tag}>");
+        let end = format!("</{tag}>");
+        let content = HTML
+            .split_once(&start)
+            .and_then(|(_, rest)| rest.split_once(&end))
+            .expect("embedded gateway asset must contain its inline script/style")
+            .0;
+        STANDARD.encode(Sha256::digest(content.as_bytes()))
+    };
+    let csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+        hash("script"), hash("style")
+    ))
+    .expect("valid static CSP");
+    let request_timeout = state.config.request_timeout;
+    Router::new()
+        .route("/", get(|| async { Html(HTML) }))
+        .route("/api/gateway/health", get(health))
+        .route("/api/gateway/models", get(models))
+        .route("/api/gateway/chat", post(chat))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let csp = csp.clone();
+            async move {
+                let mut response = match timeout(request_timeout, next.run(request)).await {
+                    Ok(response) => response,
+                    Err(_) => error(StatusCode::GATEWAY_TIMEOUT, "Request timed out."),
+                };
+                let headers = response.headers_mut();
+                headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+                headers.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+                headers.insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+        }))
+        .with_state(state)
+}
+
+fn error(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+fn upstream_error() -> Response {
+    error(
+        StatusCode::BAD_GATEWAY,
+        "Public pool temporarily unavailable.",
+    )
+}
+
+fn safe_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with(['.', '-'])
+        && !id.starts_with("12D3Koo")
+        && !id.starts_with("Qm")
+        && !id.starts_with("sha256:")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+fn sanitize_models(models: Vec<PublicModel>) -> Vec<PublicModel> {
+    let mut seen = HashSet::new();
+    models
+        .into_iter()
+        .filter(|m| safe_model_id(&m.id) && seen.insert(m.id.clone()))
+        .take(MAX_MODELS)
+        .map(|mut m| {
+            // Invalid display names fall back to the already sanitized ID.
+            if m.display_name.is_empty()
+                || m.display_name.len() > 128
+                || m.display_name.starts_with("12D3Koo")
+                || m.display_name.starts_with("Qm")
+                || !m
+                    .display_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ._:+()-".contains(&b))
+            {
+                m.display_name = m.id.clone();
+            }
+            m
+        })
+        .collect()
+}
+
+async fn public_models(state: &WebGatewayState) -> Result<Vec<PublicModel>, GatewayError> {
+    let _slot = state
+        .catalog_slots
+        .try_acquire()
+        .map_err(|_| GatewayError)?;
+    state.backend.models().await.map(sanitize_models)
+}
+
+async fn health(State(state): State<WebGatewayState>) -> Response {
+    match public_models(&state).await {
+        Ok(models) => Json(json!({
+            "status": "ok", "mode": "public-web-gateway", "models_available": models.len()
+        }))
+        .into_response(),
+        Err(_) => upstream_error(),
+    }
+}
+
+async fn models(State(state): State<WebGatewayState>) -> Response {
+    match public_models(&state).await {
+        Ok(models) => Json(models).into_response(),
+        Err(_) => upstream_error(),
+    }
+}
+
+async fn chat(
+    State(state): State<WebGatewayState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    input: Result<Json<ChatInput>, JsonRejection>,
+) -> Response {
+    let Some(ConnectInfo(peer)) = peer else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Client address unavailable.",
+        );
+    };
+    let Ok(ip) = state.client_ip(peer, &headers) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid client address.");
+    };
+    let Json(input) = match input {
+        Ok(input) => input,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.");
+        }
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid text chat request."),
+    };
+    if !safe_model_id(&input.model)
+        || input.messages.is_empty()
+        || input.messages.len() > MAX_MESSAGES
+        || input.max_tokens == Some(0)
+        || input
+            .messages
+            .iter()
+            .any(|m| !matches!(m.role.as_str(), "user" | "assistant" | "system"))
+        || input
+            .messages
+            .iter()
+            .map(|m| m.content.chars().count())
+            .sum::<usize>()
+            > MAX_CHARS
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Invalid model, messages or prompt length.",
+        );
+    }
+    let lease = match state.admit(ip) {
+        Ok(lease) => lease,
+        Err(seconds) => {
+            let mut response = error(StatusCode::TOO_MANY_REQUESTS, "Please try again later.");
+            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            return response;
+        }
+    };
+    let start = Instant::now();
+    let deadline = start + state.config.request_timeout;
+    match public_models(&state).await {
+        Ok(models) if models.iter().any(|m| m.id == input.model) => {}
+        Ok(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Model is not available in the public pool.",
+            )
+        }
+        Err(_) => return upstream_error(),
+    }
+    let request = GatewayRequest {
+        model: input.model,
+        messages: input.messages,
+        max_tokens: input
+            .max_tokens
+            .unwrap_or(u64::from(MAX_TOKENS))
+            .min(u64::from(MAX_TOKENS)) as u32,
+    };
+    let upstream = match state.backend.chat(request).await {
+        Ok(stream) => stream,
+        Err(_) => return upstream_error(),
+    };
+    let events = async_stream::stream! {
+        // Moving the lease into the body releases concurrency even when the
+        // response is dropped without polling; no detached producer exists.
+        let mut upstream = upstream;
+        let mut bytes = 0_usize;
+        let (verification, failure) = loop {
+            if Instant::now() >= deadline {
+                break (Verification::Unverified, Some("Request timed out."));
+            }
+            match timeout_at(deadline, upstream.next()).await {
+                Ok(Some(Ok(GatewayEvent::Token(text)))) => {
+                    bytes = bytes.saturating_add(text.len());
+                    if bytes > MAX_OUTPUT_BYTES {
+                        break (Verification::Unverified, Some("Response exceeded the size limit."));
+                    }
+                    if !text.is_empty() {
+                        yield Ok::<_, Infallible>(Event::default().data(json!({"token": text}).to_string()));
+                    }
+                }
+                Ok(Some(Ok(GatewayEvent::Finished(verification)))) => break (verification, None),
+                Err(_) => break (Verification::Unverified, Some("Request timed out.")),
+                _ => break (Verification::Unverified, Some("Public pool stream interrupted.")),
+            }
+        };
+        drop(upstream);
+        drop(lease);
+        let mut terminal = json!({
+            "done": true, "route": "public_pool", "verification": verification,
+            "latency_ms": start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        });
+        if let Some(message) = failure {
+            terminal["error"] = json!(message);
+        }
+        yield Ok(Event::default().data(terminal.to_string()));
+    };
+    let mut response = Sse::new(events)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
+/// HTTP adapter for an explicitly dedicated Wave 2 public-only daemon.
+/// The daemon must enforce public-only routing *before dispatch* and provide a
+/// public-only catalog, ephemeral identities and cancellation. This adapter
+/// additionally requires explicit catalog access & route markers; legacy
+/// mixed local/circle OpenAI endpoints are deliberately incompatible.
+pub struct LoopbackGatewayBackend {
+    client: reqwest::Client,
+    base: String,
+}
+
+impl LoopbackGatewayBackend {
+    pub fn new(port: u16) -> Result<Self, GatewayError> {
+        if port == 0 {
+            return Err(GatewayError);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| GatewayError)?;
+        Ok(Self {
+            client,
+            base: format!("http://127.0.0.1:{port}"),
+        })
+    }
+}
+
+#[async_trait]
+impl GatewayBackend for LoopbackGatewayBackend {
+    async fn models(&self) -> Result<Vec<PublicModel>, GatewayError> {
+        let response = self
+            .client
+            .get(format!("{}/v1/models", self.base))
+            .send()
+            .await
+            .map_err(|_| GatewayError)?;
+        if !response.status().is_success() {
+            return Err(GatewayError);
+        }
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| GatewayError)?;
+            if bytes.len().saturating_add(chunk.len()) > 512 * 1024 {
+                return Err(GatewayError);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let catalog: Value = serde_json::from_slice(&bytes).map_err(|_| GatewayError)?;
+        let entries = catalog
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or(GatewayError)?;
+        Ok(entries
+            .iter()
+            .filter(|m| {
+                m.get("x_lucid_access").and_then(Value::as_str) == Some("public-pool")
+                    && m.get("vision").and_then(Value::as_bool) == Some(false)
+            })
+            .filter_map(|m| {
+                let id = m.get("id")?.as_str()?.to_owned();
+                Some(PublicModel {
+                    display_name: id.clone(),
+                    id,
+                })
+            })
+            .collect())
+    }
+
+    async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError> {
+        let response = self
+            .client
+            .post(format!("{}/v1/chat/completions", self.base))
+            .header("x-lucid-public-only", "true")
+            .json(&json!({
+                "model": request.model, "messages": request.messages,
+                "max_tokens": request.max_tokens, "stream": true, "store": false
+            }))
+            .send()
+            .await
+            .map_err(|_| GatewayError)?;
+        if !response.status().is_success()
+            || response
+                .headers()
+                .get("x-lucid-routed-via")
+                .and_then(|v| v.to_str().ok())
+                != Some("public-pool")
+            || !response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("text/event-stream"))
+        {
+            return Err(GatewayError);
+        }
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut stream = response.bytes_stream();
+            let mut line = Vec::new();
+            let mut data = Vec::new();
+            let mut final_verification = None;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| GatewayError)?;
+                for byte in chunk {
+                    if byte != b'\n' {
+                        if line.len() >= MAX_UPSTREAM_FRAME { Err(GatewayError)?; }
+                        line.push(byte);
+                        continue;
+                    }
+                    let raw = line.strip_suffix(b"\r").unwrap_or(&line);
+                    if raw.is_empty() {
+                        if !data.is_empty() {
+                            // All data lines, separated by LF (SSE framing).
+                            data.pop();
+                            if data == b"[DONE]" {
+                                yield GatewayEvent::Finished(final_verification.ok_or(GatewayError)?);
+                                return;
+                            }
+                            if final_verification.is_some() { Err(GatewayError)?; }
+                            let frame: Value = serde_json::from_slice(&data).map_err(|_| GatewayError)?;
+                            if frame.get("error").is_some() { Err(GatewayError)?; }
+                            let choices = frame.get("choices").and_then(Value::as_array).ok_or(GatewayError)?;
+                            if choices.len() != 1 { Err(GatewayError)?; }
+                            let choice = &choices[0];
+                            let delta = choice.get("delta").and_then(Value::as_object).ok_or(GatewayError)?;
+                            if delta.keys().any(|key| !matches!(key.as_str(), "role" | "content")) {
+                                Err(GatewayError)?;
+                            }
+                            if let Some(content) = delta.get("content") {
+                                let text = content.as_str().ok_or(GatewayError)?;
+                                if !text.is_empty() {
+                                    yield GatewayEvent::Token(text.to_owned());
+                                }
+                            }
+                            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                                if !matches!(reason, "stop" | "length") { Err(GatewayError)?; }
+                                // Never upgrade pending/unknown/missing receipts.
+                                let verified = frame.get("x_lucid_receipt_verified").is_some_and(|v| {
+                                    v.as_bool() == Some(true) || v.as_str() == Some("true")
+                                });
+                                final_verification = Some(if verified {
+                                    Verification::ReceiptVerified
+                                } else {
+                                    Verification::Unverified
+                                });
+                            }
+                            data.clear();
+                        }
+                    } else if let Some(value) = raw.strip_prefix(b"data:") {
+                        let value = value.strip_prefix(b" ").unwrap_or(value);
+                        if data.len().saturating_add(value.len()).saturating_add(1) > MAX_UPSTREAM_FRAME {
+                            Err(GatewayError)?;
+                        }
+                        data.extend_from_slice(value);
+                        data.push(b'\n');
+                    }
+                    line.clear();
+                }
+            }
+            Err(GatewayError)?;
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_gateway_model_ids_are_not_paths_or_peer_ids() {
+        for invalid in [
+            "",
+            "/private/model",
+            "../secret",
+            "C:\\model",
+            "12D3KooWabc",
+            "QmPeer",
+            "sha256:abc",
+        ] {
+            assert!(!safe_model_id(invalid), "{invalid}");
+        }
+        assert!(safe_model_id("gemma-4-12b:latest"));
+    }
+
+    #[test]
+    fn web_gateway_display_name_falls_back_to_alias() {
+        let models = sanitize_models(vec![PublicModel {
+            id: "gemma-4".to_owned(),
+            display_name: "/private/model.gguf".to_owned(),
+        }]);
+        assert_eq!(models[0].display_name, "gemma-4");
+    }
+}
