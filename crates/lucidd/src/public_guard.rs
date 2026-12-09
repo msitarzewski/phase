@@ -582,7 +582,9 @@ impl CanaryQualifier {
             probe_id,
             prompt,
             max_output_tokens: self.config.max_output_tokens,
-            seed: u32::from_le_bytes([seed[28], seed[29], seed[30], seed[31]]),
+            // Clamp to signed 32-bit range (`0..=i32::MAX`) so llama-server's
+            // `MAX_SEED` validator accepts 100% of generated canary probes.
+            seed: u32::from_le_bytes([seed[28], seed[29], seed[30], seed[31]]) & (i32::MAX as u32),
         }))
     }
 
@@ -1934,5 +1936,34 @@ mod tests {
         // Nothing was written next to the persistent identity, which is unchanged.
         assert_eq!(listing(), before);
         assert_eq!(fs::read(&key_path).unwrap(), key_bytes);
+    }
+
+    #[test]
+    fn canary_probe_seeds_stay_within_worker_max_seed() {
+        let qualifier = CanaryQualifier::with_secret(
+            CanaryConfig {
+                probes_per_peer: 256,
+                global_probes: 256,
+                ..CanaryConfig::default()
+            },
+            [0xFF; 32],
+        );
+        let peer = PeerId::random();
+        for idx in 0_u64..128 {
+            let model = format!("model-{idx}");
+            match qualifier
+                .admit(&peer, &model, 1_700_000_000_000_u64 + idx)
+                .unwrap()
+            {
+                CanaryAdmission::Probe(probe) => {
+                    assert!(
+                        probe.seed <= i32::MAX as u32,
+                        "seed {} exceeds i32::MAX",
+                        probe.seed
+                    );
+                }
+                other => panic!("expected Probe for {model}, got {other:?}"),
+            }
+        }
     }
 }
