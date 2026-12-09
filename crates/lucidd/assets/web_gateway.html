@@ -312,7 +312,24 @@ main {
 .think summary { cursor:pointer; font-weight:650; user-select:none; color:var(--text-dim); }
 .think-body { margin-top:7px; white-space:pre-wrap; font-size:12.5px; }
 
-.sources { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 2px; }
+.sources { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:0 0 2px; }
+.source-badge {
+  display:inline-flex; align-items:center; font-size:11px; font-weight:700;
+  color:var(--tip); background:var(--tip-bg); border:1px solid var(--tip-border);
+  padding:3px 9px; border-radius:999px; letter-spacing:.02em;
+}
+.err-card {
+  display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;
+  padding:11px 14px; border-radius:12px;
+  background:var(--brand-tint); border:1px solid var(--brand-soft);
+  color:var(--text); font-size:13.5px; line-height:1.45;
+}
+.err-card-msg { flex:1; min-width:180px; }
+.retry-btn {
+  border:1px solid var(--brand); background:var(--brand); color:#fff;
+  padding:5px 12px; border-radius:999px; font-size:12px; font-weight:650; flex:0 0 auto;
+}
+.retry-btn:hover { background:var(--brand-hi); }
 .source-chip {
   display:inline-flex; align-items:center; gap:6px; max-width:260px;
   font-size:12px; font-weight:550; color:var(--text);
@@ -848,9 +865,15 @@ function updateControls() {
   if (webToggle) webToggle.disabled = busy;
   if (webKeyBtn) webKeyBtn.disabled = busy;
 }
-function renderSourcesBox(sourcesBox, sources) {
+function renderSourcesBox(sourcesBox, sources, providerLabel) {
   sourcesBox.replaceChildren();
   if (!Array.isArray(sources)) { sourcesBox.hidden = true; return; }
+  if (typeof providerLabel === "string" && providerLabel) {
+    const badge = document.createElement("span");
+    badge.className = "source-badge";
+    badge.textContent = providerLabel;
+    sourcesBox.append(badge);
+  }
   for (const s of sources) {
     if (!s || typeof s.url !== "string" || !s.url.startsWith("https://")) continue;
     const a = document.createElement("a");
@@ -1186,7 +1209,7 @@ async function chat() {
   transcript.querySelector(".empty")?.remove();
   const currentModel = model.value;
   const label = model.selectedOptions[0]?.textContent || currentModel;
-  turn("user", "You", content);
+  const userTurn = turn("user", "You", content);
   const reply = turn("assistant", label, "");
   const sourcesBox = document.createElement("div");
   sourcesBox.className = "sources";
@@ -1203,8 +1226,8 @@ async function chat() {
   resizePrompt();
   status.textContent = useWeb ? "Searching web…" : "Connecting…";
   updateControls();
-  let complete = false, rawReply = "", renderScheduled = false;
-  let capturedSources = [], finalChipText = "", finalVerified = false;
+  let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
+  let capturedSources = [], capturedProvider = "", finalChipText = "", finalVerified = false;
   const scheduleRender = () => {
     if (renderScheduled) return;
     renderScheduled = true;
@@ -1221,7 +1244,8 @@ async function chat() {
     const event = JSON.parse(payload);
     if (Array.isArray(event.sources) && event.sources.length > 0) {
       capturedSources = event.sources;
-      renderSourcesBox(sourcesBox, event.sources);
+      capturedProvider = typeof event.web_provider === "string" ? event.web_provider : "";
+      renderSourcesBox(sourcesBox, event.sources, capturedProvider);
       chip.textContent = "Public Pool · Streaming · Receipt pending";
       status.textContent = "Streaming…";
       scrollToBottom(false);
@@ -1255,12 +1279,16 @@ async function chat() {
       chip.append(document.createTextNode(finalChipText));
       scrollToBottom(false);
       if (event.error) {
-        status.textContent = "Interrupted — try again.";
+        failureDetail = typeof event.error === "string" ? event.error : "Connection to the volunteer provider dropped mid-response.";
+        status.textContent = failureDetail;
+        if (!rawReply) {
+          complete = false;
+        }
       } else {
         history.push({role:"user", content}, {role:"assistant", content:rawReply});
         richTurns.push(
           {role:"user", content},
-          {role:"assistant", label, content:rawReply, sources:capturedSources, chipText:finalChipText, verified:finalVerified}
+          {role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider, chipText:finalChipText, verified:finalVerified}
         );
         status.textContent = "";
         persistCurrentChat(currentModel);
@@ -1278,8 +1306,15 @@ async function chat() {
       body:JSON.stringify({model:currentModel, messages, web_search:useWeb}), signal:controller.signal, cache:"no-store"
     });
     if (!res.ok) {
-      let msg = res.status === 429 ? "Rate limit reached — try again shortly." : "Public pool request failed.";
+      let msg = res.status === 429
+        ? "Rate limit reached — wait a few seconds and click Retry."
+        : res.status === 504
+          ? "The volunteer provider took too long to respond (it may be waking up or loading the model) — click Retry or pick another model."
+          : res.status === 503
+            ? "No volunteer provider for this model is ready right now — click Retry or pick another model."
+            : "Couldn't reach a verified Public Pool provider for this model — click Retry or switch models.";
       try { const errJson = await res.json(); if (errJson && typeof errJson.error === "string") msg = errJson.error; } catch (_) {}
+      failureDetail = msg;
       status.textContent = msg;
       return;
     }
@@ -1305,14 +1340,41 @@ async function chat() {
     } finally {
       await reader.cancel().catch(() => {});
     }
-    if (!complete) status.textContent = "Response interrupted.";
+    if (!complete && !failureDetail) {
+      failureDetail = "Connection to the volunteer provider dropped before finishing — click Retry to try again.";
+      status.textContent = failureDetail;
+    }
   } catch (error) {
-    status.textContent = error.name === "AbortError" ? "Stopped" : "Connection interrupted.";
+    failureDetail = error.name === "AbortError" ? "Generation stopped." : "Network connection to the gateway was interrupted — click Retry to try again.";
+    status.textContent = failureDetail;
   } finally {
     if (!complete) {
-      renderAssistant(reply.text, rawReply);
+      if (rawReply) renderAssistant(reply.text, rawReply);
       chip.textContent = "Public Pool · Unverified · Incomplete";
-      if (!rawReply) reply.text.textContent = "No response received.";
+      if (!rawReply) {
+        reply.text.replaceChildren();
+        const card = document.createElement("div");
+        card.className = "err-card";
+        const msgEl = document.createElement("span");
+        msgEl.className = "err-card-msg";
+        msgEl.textContent = failureDetail || "No response received from the volunteer provider — click Retry or try another model.";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "retry-btn";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", () => {
+          if (controller) return;
+          userTurn.box.remove();
+          reply.box.remove();
+          prompt.value = content;
+          resizePrompt();
+          updateControls();
+          chat();
+        });
+        card.append(msgEl, retryBtn);
+        reply.text.append(card);
+        scrollToBottom(true);
+      }
     }
     controller = null;
     updateControls();

@@ -136,6 +136,8 @@ pub struct WebSource {
 pub struct WebGrounding {
     pub sources: Vec<WebSource>,
     pub context_text: String,
+    pub notice: Option<String>,
+    pub provider_label: Option<String>,
 }
 
 /// Supported bring-your-own-key search providers. Keys are used strictly on
@@ -201,6 +203,42 @@ pub enum GatewayEvent {
 #[error("public gateway operation failed")]
 pub struct GatewayError;
 
+/// Coarse, privacy-safe failure categories surfaced to browser users so they
+/// get actionable guidance (busy, waking up, context limit, retry) without ever
+/// exposing peer IDs, IPs, or raw backend error strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFailure {
+    ProviderBusy,
+    NoProviderReady,
+    ContextExceeded,
+    TimedOut,
+    Unavailable,
+}
+
+impl ChatFailure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::ProviderBusy => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The volunteer provider for this model is busy right now — try again or switch models.",
+            ),
+            Self::NoProviderReady => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No online volunteer provider currently has this model ready — try again shortly or pick another model.",
+            ),
+            Self::ContextExceeded => error(
+                StatusCode::BAD_REQUEST,
+                "Your message and web excerpts exceeded this model's context limit — shorten your message or start a new chat.",
+            ),
+            Self::TimedOut => error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "The volunteer provider took too long to respond (it may be waking up or loading the model) — click Retry or pick another model.",
+            ),
+            Self::Unavailable => upstream_error(),
+        }
+    }
+}
+
 pub type GatewayStream =
     Pin<Box<dyn Stream<Item = Result<GatewayEvent, GatewayError>> + Send + 'static>>;
 
@@ -221,6 +259,11 @@ pub struct PublicNetworkStats {
 pub trait GatewayBackend: Send + Sync + 'static {
     async fn models(&self) -> Result<Vec<PublicModel>, GatewayError>;
     async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError>;
+    async fn chat_detailed(&self, request: GatewayRequest) -> Result<GatewayStream, ChatFailure> {
+        self.chat(request)
+            .await
+            .map_err(|_| ChatFailure::Unavailable)
+    }
     async fn network_stats(&self) -> Option<PublicNetworkStats> {
         None
     }
@@ -802,7 +845,8 @@ async fn chat(
         Err(_) => return upstream_error(),
     }
     let mut web_sources: Vec<WebSource> = Vec::new();
-    let mut web_notice: Option<&'static str> = None;
+    let mut web_notice: Option<String> = None;
+    let mut web_provider: Option<String> = None;
     let mut messages = input.messages;
     if input.web_search {
         let last_user = messages
@@ -825,25 +869,41 @@ async fn chat(
                         Ok(Ok(bundle)) => {
                             let safe_sources = sanitize_web_sources(bundle.sources);
                             let safe_context = sanitize_web_context(&bundle.context_text);
+                            web_notice = bundle
+                                .notice
+                                .map(|n| sanitize_plain_line(&n, 200))
+                                .filter(|n| !n.is_empty());
+                            web_provider = bundle
+                                .provider_label
+                                .map(|p| sanitize_plain_line(&p, 32))
+                                .filter(|p| !p.is_empty());
                             if !safe_sources.is_empty() && !safe_context.is_empty() {
                                 inject_web_grounding(&mut messages, &safe_context);
                                 web_sources = safe_sources;
-                            } else {
+                            } else if web_notice.is_none() {
                                 web_notice = Some(
-                                    "No public web results found for this turn; answering from model knowledge.",
+                                    "No public web results found for this turn; answering from model knowledge."
+                                        .to_owned(),
                                 );
                             }
                         }
-                        _ => {
+                        Ok(Err(_)) => {
                             web_notice = Some(
-                                "Web lookup unavailable for this turn; answering from model knowledge.",
+                                "Web lookup unavailable for this turn; answering from model knowledge."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(_) => {
+                            web_notice = Some(
+                                "Web lookup timed out; answering from model knowledge.".to_owned(),
                             );
                         }
                     }
                 }
                 _ => {
-                    web_notice =
-                        Some("Web lookup busy for this turn; answering from model knowledge.");
+                    web_notice = Some(
+                        "Web lookup busy for this turn; answering from model knowledge.".to_owned(),
+                    );
                 }
             }
         }
@@ -856,18 +916,22 @@ async fn chat(
             .unwrap_or(u64::from(MAX_TOKENS))
             .min(u64::from(MAX_TOKENS)) as u32,
     };
-    let upstream = match timeout_at(deadline, state.backend.chat(request)).await {
+    let upstream = match timeout_at(deadline, state.backend.chat_detailed(request)).await {
         Ok(Ok(stream)) => stream,
-        _ => return upstream_error(),
+        Ok(Err(failure)) => return failure.into_response(),
+        Err(_) => return ChatFailure::TimedOut.into_response(),
     };
     let events = async_stream::stream! {
         // Moving the lease into the body releases concurrency even when the
         // response is dropped without polling; no detached producer exists.
         if !web_sources.is_empty() {
-            yield Ok::<_, Infallible>(
-                Event::default().data(json!({"sources": web_sources}).to_string())
-            );
-        } else if let Some(notice) = web_notice {
+            let mut src_evt = json!({"sources": web_sources});
+            if let Some(prov) = web_provider {
+                src_evt["web_provider"] = json!(prov);
+            }
+            yield Ok::<_, Infallible>(Event::default().data(src_evt.to_string()));
+        }
+        if let Some(notice) = web_notice {
             yield Ok::<_, Infallible>(
                 Event::default().data(json!({"web_notice": notice}).to_string())
             );
@@ -1007,6 +1071,10 @@ impl GatewayBackend for LoopbackGatewayBackend {
     }
 
     async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError> {
+        self.chat_detailed(request).await.map_err(|_| GatewayError)
+    }
+
+    async fn chat_detailed(&self, request: GatewayRequest) -> Result<GatewayStream, ChatFailure> {
         let response = self
             .client
             .post(format!("{}/v1/chat/completions", self.base))
@@ -1017,7 +1085,24 @@ impl GatewayBackend for LoopbackGatewayBackend {
             }))
             .send()
             .await
-            .map_err(|_| GatewayError)?;
+            .map_err(|err| {
+                if err.is_timeout() {
+                    ChatFailure::TimedOut
+                } else {
+                    ChatFailure::Unavailable
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(match response.status() {
+                StatusCode::TOO_MANY_REQUESTS => ChatFailure::ProviderBusy,
+                StatusCode::SERVICE_UNAVAILABLE => ChatFailure::NoProviderReady,
+                StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
+                    ChatFailure::ContextExceeded
+                }
+                StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => ChatFailure::TimedOut,
+                _ => ChatFailure::Unavailable,
+            });
+        }
         let routed_via_ok = response
             .headers()
             .get("x-lucid-routed-via")
@@ -1027,8 +1112,7 @@ impl GatewayBackend for LoopbackGatewayBackend {
             Some(v) => v.to_str().ok() == Some("public-pool"),
             None => true,
         };
-        if !response.status().is_success()
-            || !routed_via_ok
+        if !routed_via_ok
             || !route_header_ok
             || !response
                 .headers()
@@ -1036,7 +1120,7 @@ impl GatewayBackend for LoopbackGatewayBackend {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.split(';').next() == Some("text/event-stream"))
         {
-            return Err(GatewayError);
+            return Err(ChatFailure::Unavailable);
         }
         Ok(Box::pin(async_stream::try_stream! {
             let mut stream = response.bytes_stream();
@@ -2300,23 +2384,31 @@ fn extract_tavily_results(raw_json: &str, max_results: usize) -> Vec<(String, St
     out
 }
 
-async fn search_brave_with_key(query: &str, api_key: &str) -> Vec<(String, String, String)> {
+enum ByokSearchOutcome {
+    Hits(Vec<(String, String, String)>),
+    Empty,
+    InvalidKey,
+    RateLimited,
+    Unavailable,
+}
+
+async fn search_brave_with_key(query: &str, api_key: &str) -> ByokSearchOutcome {
     let key = api_key.trim();
     if key.is_empty() {
-        return Vec::new();
+        return ByokSearchOutcome::Empty;
     }
     let Ok(mut url) = reqwest::Url::parse(BRAVE_WEB_SEARCH_API_URL) else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
     url.query_pairs_mut()
         .append_pair("q", query)
         .append_pair("count", "4");
     let Ok(addrs) = resolve_gateway_public_host("api.search.brave.com".to_owned(), 443).await
     else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
     let Ok(client) = build_pinned_gateway_web_client("api.search.brave.com", &addrs) else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
     let Ok(resp) = client
         .get(url)
@@ -2325,30 +2417,41 @@ async fn search_brave_with_key(query: &str, api_key: &str) -> Vec<(String, Strin
         .send()
         .await
     else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
-    if resp.status() != reqwest::StatusCode::OK {
-        return Vec::new();
+    match resp.status() {
+        reqwest::StatusCode::OK => {
+            let Ok(body) = read_bounded_web_text(resp).await else {
+                return ByokSearchOutcome::Unavailable;
+            };
+            let hits = extract_brave_results(&body, 4);
+            if hits.is_empty() {
+                ByokSearchOutcome::Empty
+            } else {
+                ByokSearchOutcome::Hits(hits)
+            }
+        }
+        reqwest::StatusCode::UNAUTHORIZED
+        | reqwest::StatusCode::FORBIDDEN
+        | reqwest::StatusCode::UNPROCESSABLE_ENTITY => ByokSearchOutcome::InvalidKey,
+        reqwest::StatusCode::TOO_MANY_REQUESTS => ByokSearchOutcome::RateLimited,
+        _ => ByokSearchOutcome::Unavailable,
     }
-    let Ok(body) = read_bounded_web_text(resp).await else {
-        return Vec::new();
-    };
-    extract_brave_results(&body, 4)
 }
 
-async fn search_tavily_with_key(query: &str, api_key: &str) -> Vec<(String, String, String)> {
+async fn search_tavily_with_key(query: &str, api_key: &str) -> ByokSearchOutcome {
     let key = api_key.trim();
     if key.is_empty() {
-        return Vec::new();
+        return ByokSearchOutcome::Empty;
     }
     let Ok(url) = reqwest::Url::parse(TAVILY_SEARCH_API_URL) else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
     let Ok(addrs) = resolve_gateway_public_host("api.tavily.com".to_owned(), 443).await else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
     let Ok(client) = build_pinned_gateway_web_client("api.tavily.com", &addrs) else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
     let Ok(resp) = client
         .post(url)
@@ -2363,22 +2466,36 @@ async fn search_tavily_with_key(query: &str, api_key: &str) -> Vec<(String, Stri
         .send()
         .await
     else {
-        return Vec::new();
+        return ByokSearchOutcome::Unavailable;
     };
-    if resp.status() != reqwest::StatusCode::OK {
-        return Vec::new();
+    match resp.status() {
+        reqwest::StatusCode::OK => {
+            let Ok(body) = read_bounded_web_text(resp).await else {
+                return ByokSearchOutcome::Unavailable;
+            };
+            let hits = extract_tavily_results(&body, 4);
+            if hits.is_empty() {
+                ByokSearchOutcome::Empty
+            } else {
+                ByokSearchOutcome::Hits(hits)
+            }
+        }
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            ByokSearchOutcome::InvalidKey
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => ByokSearchOutcome::RateLimited,
+        _ => ByokSearchOutcome::Unavailable,
     }
-    let Ok(body) = read_bounded_web_text(resp).await else {
-        return Vec::new();
-    };
-    extract_tavily_results(&body, 4)
 }
 
 async fn search_brave_if_configured(query: &str) -> Vec<(String, String, String)> {
     let Ok(key) = std::env::var("LUCID_BRAVE_API_KEY") else {
         return Vec::new();
     };
-    search_brave_with_key(query, &key).await
+    match search_brave_with_key(query, &key).await {
+        ByokSearchOutcome::Hits(hits) => hits,
+        _ => Vec::new(),
+    }
 }
 
 #[async_trait]
@@ -2390,6 +2507,8 @@ impl WebGrounder for LiveWebGrounder {
     ) -> Result<WebGrounding, GatewayError> {
         let mut sources = Vec::new();
         let mut context = String::new();
+        let mut notice: Option<String> = None;
+        let mut provider_label: Option<String> = None;
         let explicit_urls = extract_explicit_https_urls(user_prompt);
 
         for url in &explicit_urls {
@@ -2413,6 +2532,9 @@ impl WebGrounder for LiveWebGrounder {
                 ));
             }
         }
+        if !sources.is_empty() {
+            provider_label = Some("Fetched".to_owned());
+        }
 
         // If the user explicitly supplied HTTPS URL(s) and we fetched them cleanly,
         // ground solely on those pages without polluting sources with unrelated searches.
@@ -2427,16 +2549,49 @@ impl WebGrounder for LiveWebGrounder {
                 keywords.join(" ")
             };
             // 1. User's ephemeral BYOK search key (Brave or Tavily), never persisted or logged.
-            let mut hits = match byok {
-                Some(cfg) => match cfg.provider {
+            let mut hits = if let Some(cfg) = byok {
+                let name = match cfg.provider {
+                    SearchProvider::Brave => "Brave",
+                    SearchProvider::Tavily => "Tavily",
+                };
+                let outcome = match cfg.provider {
                     SearchProvider::Brave => search_brave_with_key(&query, &cfg.api_key).await,
                     SearchProvider::Tavily => search_tavily_with_key(&query, &cfg.api_key).await,
-                },
-                None => Vec::new(),
+                };
+                match outcome {
+                    ByokSearchOutcome::Hits(h) => {
+                        provider_label = Some(name.to_owned());
+                        h
+                    }
+                    ByokSearchOutcome::InvalidKey => {
+                        notice = Some(format!(
+                            "{name} rejected your API key (check Key) — fell back to built-in public search."
+                        ));
+                        Vec::new()
+                    }
+                    ByokSearchOutcome::RateLimited => {
+                        notice = Some(format!(
+                            "Your {name} key hit its rate limit — fell back to built-in public search."
+                        ));
+                        Vec::new()
+                    }
+                    ByokSearchOutcome::Unavailable => {
+                        notice = Some(format!(
+                            "{name} search didn't respond in time — fell back to built-in public search."
+                        ));
+                        Vec::new()
+                    }
+                    ByokSearchOutcome::Empty => Vec::new(),
+                }
+            } else {
+                Vec::new()
             };
             // 2. Optional operator-configured Brave Search API fallback.
             if hits.is_empty() {
                 hits = search_brave_if_configured(&query).await;
+                if !hits.is_empty() {
+                    provider_label = Some("Brave".to_owned());
+                }
             }
 
             // 2. Primary zero-key clearnet search via DuckDuckGo HTML (requires exact HTTP 200
@@ -2600,6 +2755,8 @@ impl WebGrounder for LiveWebGrounder {
         Ok(WebGrounding {
             sources: sanitize_web_sources(sources),
             context_text: sanitize_web_context(&context),
+            notice,
+            provider_label,
         })
     }
 }
