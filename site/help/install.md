@@ -28,7 +28,7 @@ LUCID Desktop manages its own bundled `lucidd` sidecar on `127.0.0.1:11435` (fal
 
 ### Terminal installer (CLI + optional `.app`)
 
-Install `~/.local/bin/lucidd` and `~/Applications/LUCID.app` with automatic SHA-256 and `codesign --verify --deep --strict` verification:
+Install `~/.local/bin/lucidd` and `/Applications/LUCID.app` with automatic SHA-256 and `codesign --verify --deep --strict` verification:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app

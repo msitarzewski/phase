@@ -301,7 +301,7 @@ Publish a prerelease candidate (e.g. `v0.2.0-rc1`) via [.github/workflows/releas
    # Or directly on any individual machine:
    scripts/install-lucid.sh --tag v0.2.0-rc1                    # CLI -> ~/.local/bin/lucidd
    scripts/install-lucid.sh --tag v0.2.0-rc1 --install-systemd  # Cloud Relay (adds systemd user unit)
-   scripts/install-lucid.sh --tag v0.2.0-rc1 --app              # macOS Apple Silicon -> ~/Applications/LUCID.app
+   scripts/install-lucid.sh --tag v0.2.0-rc1 --app              # macOS Apple Silicon -> /Applications/LUCID.app
    ```
 3. **Capture automated qualification evidence per architecture:**
    - **Mac M5 Max (128GB RAM):** `scripts/phase-validate.sh workspace && scripts/phase-validate.sh security` + `swift test --package-path apps/lucid-macos --scratch-path target/lucid-macos/swift-build -Xswiftc -warnings-as-errors`.
@@ -380,8 +380,8 @@ curl -fsS -X POST http://127.0.0.1:11435/api/lucid/invitations \
 
 Switch **Mac M5 Max (128GB RAM)** onto a cellular hotspot (disconnect/bypass Tailscale for the test data plane so Phase traffic genuinely traverses Cloud Relay).
 
-1. **Native consumer app path (`~/Applications/LUCID.app`, installed via `scripts/install-lucid.sh --app`):**
-   - Launch with `LUCID_RELAY_PEERS='["'"$PHASE_RELAY_MULTIADDR"'"]' open ~/Applications/LUCID.app` (or default foundation DNS once published). `LUCID.app` runs `lucidd --mode consume-only --outbound-only` on `http://127.0.0.1:11435`, forcing circuit-relay transport through Cloud Relay.
+1. **Native consumer app path (`/Applications/LUCID.app`, installed via `scripts/install-lucid.sh --app`):**
+   - Launch with `LUCID_RELAY_PEERS='["'"$PHASE_RELAY_MULTIADDR"'"]' open /Applications/LUCID.app` (or default foundation DNS once published). `LUCID.app` runs `lucidd --mode consume-only --outbound-only` on `http://127.0.0.1:11435`, forcing circuit-relay transport through Cloud Relay.
    - Click **Join a network**, paste the invitation minted on Ubuntu Desktop, and verify status transitions to connected/enrolled and `/api/tags` populates the remote model catalog.
    - Test an unmodified Ollama client: click **Chat with this model** (Open WebUI pointed at `http://host.docker.internal:11435` or `http://127.0.0.1:11435`) **and** verify live NDJSON streaming + terminal receipt via `curl`:
      ```bash

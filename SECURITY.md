@@ -117,8 +117,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt   # Linux
 shasum -a 256 -c --ignore-missing SHA256SUMS.txt  # macOS
 
 # 2. Verify macOS Developer ID signature + stapled Apple notarization
-codesign -dvvv --strict ~/Applications/LUCID.app
-spctl --assess --verbose=4 ~/Applications/LUCID.app
+codesign -dvvv --strict /Applications/LUCID.app
+spctl --assess --verbose=4 /Applications/LUCID.app
 
 # 3. Run dependency advisory, license, and source checks
 cargo audit
