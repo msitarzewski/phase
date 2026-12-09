@@ -678,6 +678,8 @@ async fn stream_chat_with_tools(
         request = request.header("X-Lucid-Local-Only", "true");
     } else if public_request {
         request = request.header("X-Lucid-Public-Only", "true");
+    } else {
+        request = request.header("X-Lucid-No-Public-Fallback", "true");
     }
 
     let response = request.send().await.map_err(|error| {

@@ -920,6 +920,7 @@ pub const HEADER_LOCAL_ONLY: &str = "x-lucid-local-only";
 /// Public Pool providers (used by the stateless web chat gateway; refuses
 /// local and Trusted Circle fallback, tools, and images).
 pub const HEADER_PUBLIC_ONLY: &str = "x-lucid-public-only";
+const HEADER_NO_PUBLIC_FALLBACK: &str = "x-lucid-no-public-fallback";
 
 /// HTTP response header advertising where the request was actually
 /// served. `local`, `trusted-circle-sharded`, `peer`, or `public-pool`;
@@ -1030,6 +1031,13 @@ fn parse_local_only(headers: &HeaderMap) -> bool {
 /// eligible Public Pool providers and refuse local/Trusted-Circle fallback.
 fn parse_public_only(headers: &HeaderMap) -> bool {
     parse_truthy_header(headers, HEADER_PUBLIC_ONLY)
+}
+
+/// Parse `X-Lucid-No-Public-Fallback`. When true (sent by Desktop on private
+/// Local/Trusted Circle chats), prevent silent fallback to Public Pool so
+/// private prompts/system instructions/history can never leak to strangers.
+fn parse_no_public_fallback(headers: &HeaderMap) -> bool {
+    parse_truthy_header(headers, HEADER_NO_PUBLIC_FALLBACK)
 }
 
 fn parse_truthy_header(headers: &HeaderMap, name: &str) -> bool {
@@ -6099,6 +6107,7 @@ async fn handle_chat(
 
     let local_only = parse_local_only(&headers);
     let public_only = parse_public_only(&headers);
+    let no_public_fallback = parse_no_public_fallback(&headers);
     if local_only && public_only {
         telemetry_guard.fail_unresolved("refused");
         return invalid_request_response(
@@ -6127,7 +6136,15 @@ async fn handle_chat(
         (decision, cid.to_hex(), None)
     } else {
         match route_job(&state, &model, local_only, uses_tools, uses_images, true).await {
-            Ok(route) => route,
+            Ok((decision, cid, resolved)) => {
+                if no_public_fallback && matches!(&decision.via, RouteVia::PublicPool { .. }) {
+                    telemetry_guard.fail_unresolved("refused");
+                    return refused_response(
+                        "Public pool fallback is disabled for private chats. Select a Public Pool model explicitly to use community inference.",
+                    );
+                }
+                (decision, cid, resolved)
+            }
             Err(response) => {
                 telemetry_guard.fail_unresolved("refused");
                 return *response;

@@ -1376,9 +1376,46 @@ fn merge_catalog_models(records: &[CachedCatalogModel], now: u64) -> Vec<Network
 #[derive(Debug, Clone, Default)]
 pub struct PublicPoolCatalogStats {
     /// Per unique active publisher: conservatively estimated active model
-    /// memory footprint (bytes, capped at 1 TiB per peer) and the set of
+    /// memory footprint (bytes, capped at 128 GiB per peer) and the set of
     /// advertised unexpired ModelCids.
     pub providers: HashMap<PeerId, (u64, HashSet<ModelCid>)>,
+}
+
+/// Conservatively estimate a public model's active GPU memory footprint from
+/// its verified CID (exact match for curated starter models) or parameter scale
+/// token in `model_id` (e.g. `7b`, `14b`, `27b`, `70b`). Never trusts any
+/// self-reported VRAM claim.
+fn estimate_public_model_gpu_bytes(caps: &ModelCapabilities) -> Option<u64> {
+    if let Some(exact) =
+        crate::starter_models::curated_model_size_bytes_by_cid(&caps.model_cid.to_hex())
+    {
+        return Some(exact);
+    }
+    const GIB: u64 = 1_u64 << 30;
+    let lower = caps.model_id.to_ascii_lowercase();
+    let mut best_params_b: Option<u64> = None;
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        let Some(num_part) = token.strip_suffix('b') else {
+            continue;
+        };
+        if num_part.is_empty() {
+            continue;
+        }
+        let parsed = num_part
+            .split('.')
+            .next()
+            .and_then(|whole| whole.parse::<u64>().ok())
+            .filter(|&b| (1..=200).contains(&b));
+        if let Some(b) = parsed {
+            best_params_b = Some(best_params_b.map_or(b, |prev| prev.max(b)));
+        }
+    }
+    best_params_b.map(|b| {
+        // Conservative Q4-equivalent footprint (~0.65 GiB per billion params,
+        // minimum 2 GiB, capped at 128 GiB).
+        let gib = ((b.saturating_mul(65)) / 100).clamp(2, 128);
+        gib.saturating_mul(GIB)
+    })
 }
 
 /// stash one in its `axum::Extension` and have it be the single source
@@ -1685,25 +1722,36 @@ impl ModelRegistry {
             .buffer_unordered(8);
 
         let mut models = Vec::new();
-        let mut total_bytes = 0usize;
+        let mut verified_total_bytes = 0usize;
         let query = async {
             while let Some((publisher, fetched)) = fetches.next().await {
                 let Ok(Ok(records)) = fetched else { continue };
                 let mut newest: Option<SignedCatalog> = None;
+                let mut publisher_raw_bytes = 0usize;
                 for bytes in records {
-                    let Some(next_bytes) = total_bytes.checked_add(bytes.len()) else {
+                    // Bound unverified bytes per publisher so junk DHT records for
+                    // one publisher cannot exhaust the sweep budget for others.
+                    let Some(next_pub_bytes) = publisher_raw_bytes.checked_add(bytes.len()) else {
                         break;
                     };
-                    if next_bytes > MAX_CATALOG_TOTAL_BYTES {
+                    if next_pub_bytes > MAX_CATALOG_BYTES * 4 {
                         break;
                     }
-                    total_bytes = next_bytes;
+                    publisher_raw_bytes = next_pub_bytes;
                     if let Ok(record) = SignedCatalog::decode_for_domain(
                         &bytes,
                         publisher,
                         now,
                         PUBLIC_CATALOG_SIGNING_DOMAIN,
                     ) {
+                        let Some(next_verified) = verified_total_bytes.checked_add(bytes.len())
+                        else {
+                            break;
+                        };
+                        if next_verified > MAX_CATALOG_TOTAL_BYTES {
+                            break;
+                        }
+                        verified_total_bytes = next_verified;
                         if newest
                             .as_ref()
                             .is_none_or(|previous| record.issued_at > previous.issued_at)
@@ -1751,8 +1799,15 @@ impl ModelRegistry {
 
     /// Summarize active, unexpired, signature-verified public-pool catalogs for
     /// network capacity telemetry without leaking PeerIds to untrusted callers.
+    ///
+    /// Public catalogs intentionally omit `size_bytes` (blob metadata). Derive
+    /// a conservative, Sybil-capped GPU memory footprint from:
+    /// 1. Exact cryptographic match against curated starter model CIDs, or
+    /// 2. Explicit `size_bytes` if present, or
+    /// 3. Conservative parameter-scale floor parsed from `model_id` (4 GiB min,
+    ///    strictly capped at 128 GiB per unique publisher).
     pub async fn public_pool_catalog_stats(&self) -> PublicPoolCatalogStats {
-        const MAX_PUBLIC_PEER_CONTRIBUTION_BYTES: u64 = 1_u64 << 40;
+        const MAX_PUBLIC_PEER_CONTRIBUTION_BYTES: u64 = 128 * (1_u64 << 30);
         let now = unix_ms_now();
         self.public_pool_catalog
             .read()
@@ -1765,7 +1820,8 @@ impl ModelRegistry {
                     let model_bytes = entry
                         .model
                         .size_bytes
-                        .unwrap_or(0)
+                        .or_else(|| estimate_public_model_gpu_bytes(&entry.model.caps))
+                        .unwrap_or(4 * (1_u64 << 30))
                         .min(MAX_PUBLIC_PEER_CONTRIBUTION_BYTES);
                     let (max_bytes, models) = providers
                         .entry(entry.publisher)

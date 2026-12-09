@@ -431,8 +431,8 @@ fn candidate_tier_rank(class: AssessmentClass) -> u8 {
 /// Guarantees strict weak ordering so `sort_by_cached_key` can never cycle or panic:
 /// 1. Integrity class tier (Pinned > ColdStart/Observed > Probation)
 /// 2. Not in refusal backoff
-/// 3. Least in-flight load
-/// 4. 10-point integrity score band (so speed never overrides a major integrity gap)
+/// 3. 10-point integrity score band (reputation always outranks load/speed)
+/// 4. Least in-flight load within the same integrity band
 /// 5. Best connection path (Direct > DCUtR > Relayed > Unknown)
 /// 6. 50 ms ping RTT tier (lower latency elevated; unknown sorts after measured)
 /// 7. Client-observed throughput (tok/s) and TTFT within the same ping tier
@@ -441,8 +441,8 @@ fn candidate_tier_rank(class: AssessmentClass) -> u8 {
 struct CandidateRankKey {
     tier: std::cmp::Reverse<u8>,
     in_refusal_backoff: bool,
-    in_flight: usize,
     score_band: std::cmp::Reverse<i32>,
+    in_flight: usize,
     path_rank: std::cmp::Reverse<u8>,
     rtt_band: u64,
     tok_per_s_x10: std::cmp::Reverse<u64>,
@@ -471,8 +471,8 @@ fn candidate_rank_key(
     CandidateRankKey {
         tier: std::cmp::Reverse(candidate_tier_rank(assessment.class)),
         in_refusal_backoff: assessment.refusal_backoff_until_unix_ms.is_some(),
-        in_flight,
         score_band: std::cmp::Reverse(ranking_score.div_euclid(10)),
+        in_flight,
         path_rank: std::cmp::Reverse(path_rank),
         rtt_band,
         tok_per_s_x10: std::cmp::Reverse(tok_per_s_x10),
@@ -1001,14 +1001,17 @@ impl Router {
         let (peers, explanation) = self.rank_remote_candidates(peers).await;
         let mut peers = peers.into_iter();
         let (peer_id, caps) = peers.next()?;
+        let is_public = self.peer_tier(&peer_id, &authorized) == Some(PeerTier::PublicPool);
         Some(ReadyChatModel {
             decision: RouteDecision {
                 local_only,
                 model_id: caps.model_id.clone(),
-                via: RouteVia::Peer { peer_id },
-                fallback_peers: if self.peer_tier(&peer_id, &authorized)
-                    == Some(PeerTier::PublicPool)
-                {
+                via: if is_public {
+                    RouteVia::PublicPool { peer_id }
+                } else {
+                    RouteVia::Peer { peer_id }
+                },
+                fallback_peers: if is_public {
                     Vec::new()
                 } else {
                     peers.map(|(peer, _)| peer).collect()
@@ -2025,6 +2028,11 @@ impl Router {
         model_cid: &str,
     ) -> Result<(), RouterError> {
         let Some(qualifier) = &self.canary_qualifier else {
+            if self.evidence.is_some() {
+                return Err(RouterError::Refused {
+                    reason: "public provider canary qualifier is not configured".into(),
+                });
+            }
             return Ok(());
         };
         // Bind qualification to the immutable model CID (never a mutable alias).
@@ -2250,6 +2258,27 @@ impl Router {
             let _ = matched_model_id;
             self.ensure_public_canary_qualified(peer_id, &spec.model_cid)
                 .await?;
+            // Re-check reputation after awaiting canary qualification so a
+            // concurrent integrity strike or quarantine is enforced fail-closed.
+            if let Some(runtime) = &self.evidence {
+                let now = unix_time_ms();
+                let assessment = runtime
+                    .assess_peers(&[peer_id], now)
+                    .await
+                    .ok()
+                    .and_then(|mut list| list.pop());
+                match assessment {
+                    Some(a)
+                        if a.class.is_routable()
+                            && a.refusal_backoff_until_unix_ms
+                                .is_none_or(|until| until <= now) => {}
+                    _ => {
+                        return Err(RouterError::Refused {
+                            reason: "public provider is quarantined or in backoff".into(),
+                        });
+                    }
+                }
+            }
         }
         match self
             .execute_via_peer_live(peer_id, job.clone(), RELAY_TIMEOUT, tier)
@@ -2450,6 +2479,7 @@ impl Router {
             _ => None,
         };
         let peer_perf = Arc::clone(&self.peer_perf);
+        let canary_qualifier = self.canary_qualifier.clone();
         let stream_started = std::time::Instant::now();
         let (handle, mut producer) = JobHandle::new(job_id);
         let stream: JobStream = Box::pin(stream! {
@@ -2469,7 +2499,7 @@ impl Router {
                         let (output_commitment, output_chunk_count) = commitment.finalize();
                         persist_runtime_outcome(
                             &evidence_runtime,
-                            &evidence_context,
+                            &evidence_context, &canary_qualifier,
                             if output_chunk_count == 0 {
                                 EvidenceOutcome::PreOutputTransportFailure
                             } else {
@@ -2496,7 +2526,7 @@ impl Router {
                                 let (output_commitment, output_chunk_count) = commitment.finalize();
                                 persist_runtime_outcome(
                                     &evidence_runtime,
-                                    &evidence_context,
+                                    &evidence_context, &canary_qualifier,
                                     EvidenceOutcome::SequenceMismatch,
                                     observed_commitment(output_commitment, output_chunk_count),
                                 ).await;
@@ -2515,7 +2545,7 @@ impl Router {
                                     let _ = remote.cancel("unsupported public output").await;
                                     let (output_commitment, output_chunk_count) = commitment.finalize();
                                     persist_runtime_outcome(
-                                        &evidence_runtime, &evidence_context,
+                                        &evidence_runtime, &evidence_context, &canary_qualifier,
                                         EvidenceOutcome::JobMismatch,
                                         observed_commitment(output_commitment, output_chunk_count),
                                     ).await;
@@ -2528,7 +2558,7 @@ impl Router {
                                     let (output_commitment, output_chunk_count) = commitment.finalize();
                                     persist_runtime_outcome(
                                         &evidence_runtime,
-                                        &evidence_context,
+                                        &evidence_context, &canary_qualifier,
                                         EvidenceOutcome::SequenceMismatch,
                                         observed_commitment(output_commitment, output_chunk_count),
                                     ).await;
@@ -2569,7 +2599,7 @@ impl Router {
                                     let (output_commitment, output_chunk_count) = commitment.finalize();
                                     persist_runtime_outcome(
                                         &evidence_runtime,
-                                        &evidence_context,
+                                        &evidence_context, &canary_qualifier,
                                         EvidenceOutcome::SequenceMismatch,
                                         observed_commitment(output_commitment, output_chunk_count),
                                     ).await;
@@ -2589,7 +2619,7 @@ impl Router {
                                     let (output_commitment, output_chunk_count) = commitment.finalize();
                                     persist_runtime_outcome(
                                         &evidence_runtime,
-                                        &evidence_context,
+                                        &evidence_context, &canary_qualifier,
                                         EvidenceOutcome::SequenceMismatch,
                                         observed_commitment(output_commitment, output_chunk_count),
                                     ).await;
@@ -2608,7 +2638,7 @@ impl Router {
                                 let (output_commitment, output_chunk_count) = commitment.finalize();
                                 persist_runtime_outcome(
                                     &evidence_runtime,
-                                    &evidence_context,
+                                    &evidence_context, &canary_qualifier,
                                     EvidenceOutcome::SequenceMismatch,
                                     observed_commitment(output_commitment, output_chunk_count),
                                 ).await;
@@ -2627,7 +2657,7 @@ impl Router {
                             let (output_commitment, output_chunk_count) = commitment.finalize();
                             persist_runtime_outcome(
                                 &evidence_runtime,
-                                &evidence_context,
+                                &evidence_context, &canary_qualifier,
                                 EvidenceOutcome::MissingTerminalEvent,
                                 observed_commitment(output_commitment, output_chunk_count),
                             ).await;
@@ -2659,7 +2689,7 @@ impl Router {
                                     warn!(peer = %peer_id, "live relay result violates the request's tool contract");
                                     persist_runtime_outcome(
                                         &evidence_runtime,
-                                        &evidence_context,
+                                        &evidence_context, &canary_qualifier,
                                         EvidenceOutcome::JobMismatch,
                                         Some(receipt.result.output_commitment),
                                     ).await;
@@ -2673,11 +2703,16 @@ impl Router {
                                 }
                                 persist_runtime_outcome(
                                     &evidence_runtime,
-                                    &evidence_context,
+                                    &evidence_context, &canary_qualifier,
                                     completion_outcome(&receipt.result.completion),
                                     Some(receipt.result.output_commitment),
                                 ).await;
-                                if record_evidence {
+                                if record_evidence
+                                    && matches!(
+                                        completion_outcome(&receipt.result.completion),
+                                        EvidenceOutcome::VerifiedSuccessfulCompletion
+                                    )
+                                {
                                     if let Some(cid) = perf_model_cid {
                                         let elapsed_ms =
                                             (stream_started.elapsed().as_millis() as u64).max(1);
@@ -2743,7 +2778,7 @@ impl Router {
                                 warn!(peer = %peer_id, %error, "live relay receipt verification failed");
                                 persist_runtime_outcome(
                                     &evidence_runtime,
-                                    &evidence_context,
+                                    &evidence_context, &canary_qualifier,
                                     classify_receipt_failure(&error),
                                     observed_commitment(replayed_commitment, replayed_count),
                                 ).await;
@@ -2761,7 +2796,7 @@ impl Router {
                         let (output_commitment, output_chunk_count) = commitment.finalize();
                         persist_runtime_outcome(
                             &evidence_runtime,
-                            &evidence_context,
+                            &evidence_context, &canary_qualifier,
                             live_failure_outcome(&reason, output_chunk_count),
                             observed_commitment(output_commitment, output_chunk_count),
                         ).await;
@@ -2777,7 +2812,7 @@ impl Router {
                         let (output_commitment, output_chunk_count) = commitment.finalize();
                         persist_runtime_outcome(
                             &evidence_runtime,
-                            &evidence_context,
+                            &evidence_context, &canary_qualifier,
                             EvidenceOutcome::SequenceMismatch,
                             observed_commitment(output_commitment, output_chunk_count),
                         ).await;
@@ -2795,7 +2830,7 @@ impl Router {
             let (output_commitment, output_chunk_count) = commitment.finalize();
             persist_runtime_outcome(
                 &evidence_runtime,
-                &evidence_context,
+                &evidence_context, &canary_qualifier,
                 if terminal.is_some() {
                     EvidenceOutcome::MissingReceipt
                 } else {
@@ -3204,9 +3239,15 @@ fn evidence_context(
 async fn persist_runtime_outcome(
     runtime: &Option<Arc<EvidenceRuntime>>,
     context: &Option<EvidenceContext>,
+    canary_qualifier: &Option<Arc<crate::public_guard::CanaryQualifier>>,
     outcome: EvidenceOutcome,
     output_commitment: Option<[u8; 32]>,
 ) {
+    if outcome.is_integrity_strike() {
+        if let (Some(qualifier), Some(ctx)) = (canary_qualifier, context) {
+            let _ = qualifier.revoke(&ctx.remote_peer_id);
+        }
+    }
     let (Some(runtime), Some(context)) = (runtime, context) else {
         return;
     };
@@ -5054,6 +5095,17 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                     event = timeout_at(deadline, futures::StreamExt::next(&mut stream)) => event,
                 } {
                     Ok(Some(mut event)) => {
+                        if tier == PeerTier::PublicPool
+                            && (context.providing_allowed(tier).is_err()
+                                || context.policy.remote_compute_paused())
+                        {
+                            handle.cancel();
+                            drop(stream);
+                            drop(handle);
+                            return JobRelayResponse::Err {
+                                reason: "policy: public compute paused".into(),
+                            };
+                        }
                         sanitize_public_event(tier, &mut event);
                         if tier == PeerTier::PublicPool
                             && matches!(&event, JobEvent::Output(chunk) if chunk.kind != "token")
@@ -5716,5 +5768,14 @@ mod public_pool_tests {
         // Trust class (Pinned) and a higher integrity score band (90..99 vs 80..89) always beat speed.
         assert!(k_pinned < k_fast);
         assert!(k_higher < k_fast);
+        // Even when the higher-integrity peer already has an active in-flight job,
+        // reputation score band still outranks an idle lower-band peer.
+        let k_higher_busy = candidate_rank_key(
+            &much_higher_integrity,
+            1,
+            Some(&high_rtt_relayed),
+            Some(&slow_perf),
+        );
+        assert!(k_higher_busy < k_fast);
     }
 }

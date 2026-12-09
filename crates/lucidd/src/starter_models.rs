@@ -200,6 +200,21 @@ pub fn verify_approved_starter_source(source: &ApprovedModelSource) -> Result<()
     Ok(())
 }
 
+/// Return the pinned SHA-256 hex CID for a curated starter model id.
+pub fn expected_starter_cid_hex(id: &str) -> Option<&'static str> {
+    starter_spec(id).map(|spec| spec.model.sha256)
+}
+
+/// Look up the pinned on-disk byte size of a curated starter model by its
+/// verified weights CID (SHA-256 hex), used for conservative public-pool GPU
+/// telemetry without trusting self-reported sizes.
+pub fn curated_model_size_bytes_by_cid(cid_hex: &str) -> Option<u64> {
+    STARTER_MODELS
+        .iter()
+        .find(|spec| spec.model.sha256.eq_ignore_ascii_case(cid_hex))
+        .map(StarterModelSpec::total_bytes)
+}
+
 fn starter_spec(id: &str) -> Option<&'static StarterModelSpec> {
     STARTER_MODELS.iter().find(|spec| spec.id == id)
 }
@@ -465,14 +480,11 @@ fn sweep_orphaned_temps(root: &Path) {
                 && is_owned_starter_file(spec, name)
                 && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
             {
-                let unlocked = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .and_then(|f| f.try_lock().map_err(std::io::Error::other))
-                    .is_ok();
-                if unlocked {
-                    let _ = fs::remove_file(&path);
+                if let Ok(file) = fs::OpenOptions::new().read(true).open(&path) {
+                    if file.try_lock().is_ok() {
+                        let _ = fs::remove_file(&path);
+                        drop(file);
+                    }
                 }
             }
         }
@@ -578,8 +590,13 @@ fn relink_verified_blob(store: &ArtifactStore, dir: &Path, spec: &StarterFileSpe
     let tmp = dir.join(temp_name(spec.filename));
     let mut guard = TempFileGuard::new(tmp.clone());
     fs::hard_link(&source, &tmp)?;
+    let lock_file = fs::OpenOptions::new().read(true).open(&tmp)?;
+    lock_file
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Temporary starter file is locked by another operation"))?;
     verify_starter_file(&tmp, spec)?;
     fs::rename(&tmp, dir.join(spec.filename))?;
+    drop(lock_file);
     guard.persist();
     Ok(())
 }
@@ -748,6 +765,12 @@ impl StarterModels {
                 }
             }
         }
+    }
+
+    /// Acquire the operation lock that serializes starter downloads, removals,
+    /// registrations, and startup hydration.
+    pub async fn lock_operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.op_lock.lock().await
     }
 
     pub async fn status(&self, capacity: DeviceCapacity) -> Value {
@@ -1082,7 +1105,9 @@ impl StarterModels {
             let file = options
                 .open(&tmp_path)
                 .context("Failed to create temporary starter model file")?;
-            let _ = file.try_lock();
+            file.try_lock().map_err(|_| {
+                anyhow::anyhow!("Temporary starter model file is locked by another task")
+            })?;
             file
         };
 
@@ -1135,6 +1160,7 @@ impl StarterModels {
         );
         out.sync_all()
             .context("Failed to flush downloaded starter model")?;
+        #[cfg(not(unix))]
         drop(out);
 
         let header_path = tmp_path.clone();
@@ -1147,6 +1173,8 @@ impl StarterModels {
 
         fs::rename(&tmp_path, dir.join(file.filename))
             .context("Failed to commit downloaded starter model")?;
+        #[cfg(unix)]
+        drop(out);
         guard.persist();
         Ok(())
     }

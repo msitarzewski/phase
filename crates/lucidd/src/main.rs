@@ -1844,7 +1844,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // restarts — required for any node that wants to be a bootstrap
     // peer, since other nodes will encode the peer-id in their config.
     let mut identity_path: PathBuf = match cli.identity_path.clone() {
-        Some(p) => p,
+        Some(p) => {
+            if tor_socks5_active && p.file_name().and_then(|n| n.to_str()) == Some("identity.key") {
+                return Err(
+                    "--tor-socks5 cannot reuse clearnet identity.key; omit --identity (defaults to tor-identity.key) or supply a dedicated Tor identity path".into(),
+                );
+            }
+            p
+        }
         None => {
             let base = default_identity_path()
                 .map_err(|e| format!("could not resolve default identity path: {e}"))?;
@@ -1859,10 +1866,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if effective_mode != NodeMode::ConsumeOnly {
             return Err("--ephemeral-identity requires --mode consume-only".into());
         }
+        if cli.alias_replay_state.is_some()
+            || cli.control_token_file.is_some()
+            || cli.evidence_store.is_some()
+        {
+            return Err(
+                "--ephemeral-identity cannot be combined with persistent sidecar paths (--alias-replay-state, --control-token-file, --evidence-store)".into(),
+            );
+        }
         let dir = tempfile::Builder::new()
             .prefix("lucidd-ephemeral-")
             .tempdir()
             .map_err(|e| format!("create private ephemeral state dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("harden ephemeral state dir permissions: {e}"))?;
+        }
         identity_path = dir.path().join("ephemeral-identity.key");
         tracing::info!("using fresh in-memory ephemeral identity with isolated temporary sidecars");
         (NodeIdentity::generate(), None, Some(dir))
@@ -3220,8 +3241,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 for approved in &approved_sources {
-                    // Revalidate current approval before importing/publishing so a
-                    // model removed during startup never reappears in the registry.
+                    // Serialize hydration with live settings mutations/removals so
+                    // removing a starter model during startup never races publication.
+                    let _mutations = node_config_for_hydration.lock_mutations().await;
                     let still_approved = node_config_for_hydration
                         .snapshot()
                         .approved_model_sources
@@ -3280,6 +3302,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .await
                     {
                         Ok(caps) => {
+                            if approved.source == lucidd::starter_models::STARTER_SOURCE {
+                                let expected = lucidd::starter_models::expected_starter_cid_hex(
+                                    &approved.name,
+                                );
+                                if expected.is_none_or(|pin| {
+                                    !caps.model_cid.to_hex().eq_ignore_ascii_case(pin)
+                                }) {
+                                    let _ = registry_for_hydration.withdraw(&caps.model_cid).await;
+                                    let _ = registry_for_hydration
+                                        .withdraw_installed_content(&approved.name)
+                                        .await;
+                                    tracing::warn!(
+                                        model = %approved.name,
+                                        "withdrew starter model after post-import pinned CID mismatch"
+                                    );
+                                    continue;
+                                }
+                            }
                             advertised += 1;
                             tracing::info!(
                                 model = %approved.name,

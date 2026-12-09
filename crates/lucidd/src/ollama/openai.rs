@@ -354,6 +354,7 @@ pub(super) async fn handle_chat_completions(
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
     let local_only = parse_local_only(&headers);
     let public_only = parse_public_only(&headers);
+    let no_public_fallback = parse_no_public_fallback(&headers);
     if local_only && public_only {
         telemetry_guard.fail_unresolved("refused");
         return bad_request("x-lucid-local-only and x-lucid-public-only cannot both be set");
@@ -367,7 +368,15 @@ pub(super) async fn handle_chat_completions(
         let (decision, cid) = state.router.route_public_only(&model).await;
         (decision, cid, None)
     } else {
-        select_chat_route(&state, &model, local_only, uses_tools, uses_images).await
+        let (decision, cid, resolved) =
+            select_chat_route(&state, &model, local_only, uses_tools, uses_images).await;
+        if no_public_fallback && matches!(&decision.via, RouteVia::PublicPool { .. }) {
+            telemetry_guard.fail_unresolved("refused");
+            return busy_openai_error(
+                "Public pool fallback is disabled for private chats. Select a Public Pool model explicitly to use community inference.",
+            );
+        }
+        (decision, cid, resolved)
     };
     if let RouteVia::Refused { reason } = &decision.via {
         telemetry_guard.fail_unresolved("refused");

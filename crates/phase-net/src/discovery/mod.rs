@@ -875,6 +875,9 @@ pub const PUBLIC_POOL_NAMESPACE: &str = "phase-lucid-public-v1";
 
 const MAX_RENDEZVOUS_REGISTRATIONS_PER_PEER: usize = 2;
 const MAX_RENDEZVOUS_REGISTRATIONS_TOTAL: usize = 128;
+/// Cap registrations within any single namespace so public-pool churn can never
+/// exhaust relay slots needed by Trusted Circle namespaces.
+const MAX_RENDEZVOUS_REGISTRATIONS_PER_NAMESPACE: usize = 64;
 const MAX_RENDEZVOUS_COOKIES: usize = 256;
 const MAX_PUBLIC_DISCOVERY_CURSORS: usize = 16;
 const MAX_RENDEZVOUS_PENDING_PER_IP: usize = 16;
@@ -1107,9 +1110,6 @@ impl RendezvousAdmission {
             return false;
         }
         self.registrations.retain(|_, live| live.expires_at > now);
-        if self.total_record_bytes() >= MAX_RENDEZVOUS_TOTAL_RECORD_BYTES {
-            return false;
-        }
         let admitted_at_ip: HashSet<_> = self
             .registrations
             .iter()
@@ -1148,7 +1148,19 @@ impl RendezvousAdmission {
                         .map(|addr| addr.as_ref().len())
                         .sum::<usize>(),
                 );
-                if record_bytes > MAX_RENDEZVOUS_RECORD_BYTES {
+                // Block any peer submitting oversized records or flooding a
+                // single namespace past its reserved quota without locking out
+                // unrelated peers or Trusted Circle namespaces.
+                let ns_count = self
+                    .registrations
+                    .keys()
+                    .filter(|(p, ns)| p != peer && *ns == registration.namespace)
+                    .count();
+                if record_bytes > MAX_RENDEZVOUS_RECORD_BYTES
+                    || ns_count >= MAX_RENDEZVOUS_REGISTRATIONS_PER_NAMESPACE
+                    || self.total_record_bytes().saturating_add(record_bytes)
+                        > MAX_RENDEZVOUS_TOTAL_RECORD_BYTES
+                {
                     self.oversized_peers.insert(*peer);
                 }
                 self.registrations.insert(

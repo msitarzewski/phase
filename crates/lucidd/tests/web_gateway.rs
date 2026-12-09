@@ -639,3 +639,59 @@ async fn web_gateway_health_surfaces_aggregate_pooled_gpu_stats_without_pii() {
     assert_eq!(parsed["median_rtt_ms"], 24);
     assert_eq!(parsed["avg_tok_per_s"], 38.5);
 }
+
+#[tokio::test]
+async fn web_gateway_health_withholds_speed_metrics_for_tiny_pool() {
+    let router = app(
+        Arc::new(MockBackend {
+            stats: Some(PublicNetworkStats {
+                providers_online: 2,
+                models_available: 1,
+                pooled_gpu_bytes: 16_000_000_000,
+                median_rtt_ms: Some(15),
+                avg_tok_per_s: Some(45.0),
+            }),
+            ..Default::default()
+        }),
+        WebGatewayConfig::default(),
+    );
+    let response = router
+        .oneshot(request("/api/gateway/health", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body(response).await).unwrap();
+    assert_eq!(parsed["providers_online"], 2);
+    assert_eq!(parsed["pooled_gpu_bytes"], 16_000_000_000u64);
+    assert!(parsed["median_rtt_ms"].is_null());
+    assert!(parsed["avg_tok_per_s"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_gateway_idle_lru_eviction_prevents_ip_table_lockout() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig {
+            max_tracked_ips: 2,
+            burst: 1,
+            refill_per_second: 0.01,
+            ..Default::default()
+        },
+    );
+    // Two different IPs complete quick requests and leave depleted idle buckets.
+    assert_eq!(
+        post(&router, "192.0.2.1:1234", input()).await.status(),
+        StatusCode::OK
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(
+        post(&router, "192.0.2.2:1234", input()).await.status(),
+        StatusCode::OK
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    // A brand-new third user must NOT be globally locked out by the full idle table.
+    assert_eq!(
+        post(&router, "192.0.2.3:1234", input()).await.status(),
+        StatusCode::OK
+    );
+}

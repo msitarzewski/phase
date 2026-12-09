@@ -2121,7 +2121,13 @@
     if (!summary) throw new Error("the model returned an empty summary");
     const insertAt = messages.indexOf(firstKept);
     if (insertAt < 0) throw new Error("the conversation changed while it was being summarized");
-    messages.splice(insertAt, 0, { role: "system", kind: "compaction", content: summary, inHistory: true });
+    messages.splice(insertAt, 0, {
+      role: "system",
+      kind: "compaction",
+      content: summary,
+      inHistory: true,
+      evidence: reply.evidence,
+    });
     // Index-keyed UI state would now point at the wrong messages.
     expandedEvidenceIndex = null;
     copiedMessageIndex = null;

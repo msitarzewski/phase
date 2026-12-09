@@ -17,7 +17,7 @@ use std::{
 
 use async_trait::async_trait;
 use axum::{
-    extract::{rejection::JsonRejection, ConnectInfo, DefaultBodyLimit, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{sse::Event, Html, IntoResponse, Response, Sse},
@@ -45,7 +45,11 @@ const MAX_CATALOG_REQUESTS: usize = 32;
 const MAX_CHAT_CATALOG_REQUESTS: usize = 64;
 const MAX_GLOBAL_CONCURRENT_STREAMS: usize = 64;
 const MAX_GATEWAY_CONNECTIONS: usize = 256;
+const MAX_GATEWAY_CONNS_PER_IP: usize = 8;
 const GATEWAY_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const GATEWAY_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const GATEWAY_HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
+const MIN_PROVIDERS_FOR_AGGREGATE_SPEED: usize = 3;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UPSTREAM_FRAME: usize = 64 * 1024;
 
@@ -162,6 +166,13 @@ impl Default for WebGatewayConfig {
 }
 
 #[derive(Clone)]
+struct CachedGatewaySnapshot {
+    fetched_at: Instant,
+    models: Vec<PublicModel>,
+    stats: Option<PublicNetworkStats>,
+}
+
+#[derive(Clone)]
 pub struct WebGatewayState {
     backend: Arc<dyn GatewayBackend>,
     config: WebGatewayConfig,
@@ -169,6 +180,7 @@ pub struct WebGatewayState {
     catalog_slots: Arc<Semaphore>,
     chat_catalog_slots: Arc<Semaphore>,
     global_stream_slots: Arc<Semaphore>,
+    snapshot_cache: Arc<tokio::sync::RwLock<Option<CachedGatewaySnapshot>>>,
 }
 
 impl WebGatewayState {
@@ -192,6 +204,7 @@ impl WebGatewayState {
             catalog_slots: Arc::new(Semaphore::new(MAX_CATALOG_REQUESTS)),
             chat_catalog_slots: Arc::new(Semaphore::new(MAX_CHAT_CATALOG_REQUESTS)),
             global_stream_slots: Arc::new(Semaphore::new(MAX_GLOBAL_CONCURRENT_STREAMS)),
+            snapshot_cache: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
 
@@ -226,13 +239,23 @@ impl WebGatewayState {
         let mut buckets = self.limits.lock().map_err(|_| 1_u64)?;
         let now = Instant::now();
         if !buckets.contains_key(&key) && buckets.len() >= self.config.max_tracked_ips {
-            // Evict only fully replenished inactive entries: rotating IPs must
-            // not reset a depleted bucket or lose an active stream lease.
+            // Prefer evicting the oldest fully-replenished inactive bucket.
+            // If all inactive buckets are still refilling (e.g. an attacker
+            // spraying IPv6 /64 prefixes), evict the oldest inactive entry so
+            // new legitimate users are never globally locked out. Active
+            // streams are never evicted.
             let evict = buckets
                 .iter()
                 .filter(|(_, b)| b.active == 0 && b.available(now, refill, burst) >= burst)
                 .min_by_key(|(_, b)| b.updated)
-                .map(|(ip, _)| *ip);
+                .map(|(ip, _)| *ip)
+                .or_else(|| {
+                    buckets
+                        .iter()
+                        .filter(|(_, b)| b.active == 0)
+                        .min_by_key(|(_, b)| b.updated)
+                        .map(|(ip, _)| *ip)
+                });
             if let Some(old) = evict {
                 buckets.remove(&old);
             } else {
@@ -408,26 +431,50 @@ async fn public_models(state: &WebGatewayState) -> Result<Vec<PublicModel>, Gate
     .await
 }
 
+async fn cached_snapshot(state: &WebGatewayState) -> Result<CachedGatewaySnapshot, GatewayError> {
+    let now = Instant::now();
+    if let Some(cached) = state.snapshot_cache.read().await.as_ref() {
+        if now.saturating_duration_since(cached.fetched_at) < GATEWAY_HEALTH_CACHE_TTL {
+            return Ok(cached.clone());
+        }
+    }
+    let models = public_models(state).await?;
+    let stats = match state.catalog_slots.try_acquire() {
+        Ok(_slot) => timeout(Duration::from_secs(2), state.backend.network_stats())
+            .await
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    };
+    let snapshot = CachedGatewaySnapshot {
+        fetched_at: Instant::now(),
+        models,
+        stats,
+    };
+    *state.snapshot_cache.write().await = Some(snapshot.clone());
+    Ok(snapshot)
+}
+
 async fn health(State(state): State<WebGatewayState>) -> Response {
-    match public_models(&state).await {
-        Ok(models) => {
-            let stats = match state.catalog_slots.try_acquire() {
-                Ok(_slot) => timeout(Duration::from_secs(2), state.backend.network_stats())
-                    .await
-                    .ok()
-                    .flatten(),
-                Err(_) => None,
-            };
+    match cached_snapshot(&state).await {
+        Ok(snapshot) => {
             let mut body = json!({
                 "status": "ok",
                 "mode": "public-web-gateway",
-                "models_available": models.len()
+                "models_available": snapshot.models.len()
             });
-            if let Some(stats) = stats {
+            if let Some(stats) = snapshot.stats {
                 body["providers_online"] = json!(stats.providers_online);
                 body["pooled_gpu_bytes"] = json!(stats.pooled_gpu_bytes);
-                body["median_rtt_ms"] = json!(stats.median_rtt_ms);
-                body["avg_tok_per_s"] = json!(stats.avg_tok_per_s);
+                // Require at least 3 online providers before surfacing aggregate
+                // RTT/throughput so a 1-2 donor pool cannot leak one donor's speed.
+                if stats.providers_online >= MIN_PROVIDERS_FOR_AGGREGATE_SPEED {
+                    body["median_rtt_ms"] = json!(stats.median_rtt_ms);
+                    body["avg_tok_per_s"] = json!(stats.avg_tok_per_s);
+                } else {
+                    body["median_rtt_ms"] = json!(null);
+                    body["avg_tok_per_s"] = json!(null);
+                }
             }
             Json(body).into_response()
         }
@@ -436,8 +483,8 @@ async fn health(State(state): State<WebGatewayState>) -> Response {
 }
 
 async fn models(State(state): State<WebGatewayState>) -> Response {
-    match public_models(&state).await {
-        Ok(models) => Json(models).into_response(),
+    match cached_snapshot(&state).await {
+        Ok(snapshot) => Json(snapshot.models).into_response(),
         Err(_) => upstream_error(),
     }
 }
@@ -446,7 +493,7 @@ async fn chat(
     State(state): State<WebGatewayState>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
-    input: Result<Json<ChatInput>, JsonRejection>,
+    body: axum::body::Body,
 ) -> Response {
     let Some(ConnectInfo(peer)) = peer else {
         return error(
@@ -457,11 +504,18 @@ async fn chat(
     let Ok(ip) = state.client_ip(peer, &headers) else {
         return error(StatusCode::BAD_REQUEST, "Invalid client address.");
     };
-    let Json(input) = match input {
+    let raw = match timeout(
+        GATEWAY_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_BODY),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large."),
+        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "Request body timed out."),
+    };
+    let input: ChatInput = match serde_json::from_slice(&raw) {
         Ok(input) => input,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.");
-        }
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid text chat request."),
     };
     if !safe_model_id(&input.model)
@@ -846,9 +900,28 @@ impl hyper::rt::Timer for TokioHyperTimer {
     }
 }
 
-/// Serve the stateless web chat gateway with bounded concurrent TCP
-/// connections, an active HTTP/1 header-read timeout (blocking slowloris),
-/// disabled keep-alive idle sockets, and a total per-connection deadline.
+struct PerIpConnGuard {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    key: IpAddr,
+}
+
+impl Drop for PerIpConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.counts.lock() {
+            if let Some(count) = map.get_mut(&self.key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+/// Serve the stateless web chat gateway with bounded global and per-IP
+/// concurrent TCP connections, an active HTTP/1 header-read timeout (blocking
+/// slowloris), disabled keep-alive idle sockets, accept-error backoff, and a
+/// total per-connection deadline.
 pub async fn serve_web_gateway(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -858,6 +931,7 @@ pub async fn serve_web_gateway(
     use tower::Service as _;
 
     let conn_cap = Arc::new(Semaphore::new(MAX_GATEWAY_CONNECTIONS));
+    let per_ip_conns: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let conn_deadline = request_timeout.saturating_add(Duration::from_secs(15));
     loop {
         let accepted = tokio::select! {
@@ -866,15 +940,41 @@ pub async fn serve_web_gateway(
         };
         let (stream, peer_addr) = match accepted {
             Ok(pair) => pair,
-            Err(_) => continue,
+            Err(_) => {
+                // Back off briefly on transient accept errors (e.g. EMFILE) so
+                // the accept loop never spins a CPU core.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         let Ok(permit) = Arc::clone(&conn_cap).try_acquire_owned() else {
             drop(stream);
             continue;
         };
+        let ip_key = rate_limit_key(peer_addr.ip());
+        let ip_guard = {
+            let Ok(mut map) = per_ip_conns.lock() else {
+                drop(stream);
+                continue;
+            };
+            let entry = map.entry(ip_key).or_insert(0);
+            if *entry >= MAX_GATEWAY_CONNS_PER_IP {
+                if *entry == 0 {
+                    map.remove(&ip_key);
+                }
+                drop(stream);
+                continue;
+            }
+            *entry += 1;
+            PerIpConnGuard {
+                counts: Arc::clone(&per_ip_conns),
+                key: ip_key,
+            }
+        };
         let app = router.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_guard = ip_guard;
             let io = TokioHyperIo(stream);
             let svc =
                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
