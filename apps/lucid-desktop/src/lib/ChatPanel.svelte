@@ -1946,6 +1946,16 @@
     systemPrompt: string | null;
     activeTools: unknown[];
   } {
+    if (publicPoolChat) {
+      // Public Pool turns never leak local timezone, custom instructions,
+      // enabled skills, MCP server names/instructions, or tool definitions.
+      return {
+        userContent: rawInput,
+        systemPrompt:
+          "You are a helpful AI assistant. Reply concisely and accurately in plain text or Markdown.",
+        activeTools: [],
+      };
+    }
     const hub = toolsHub;
     const allSkills = hub?.state.skills ?? [];
     let userContent = rawInput;

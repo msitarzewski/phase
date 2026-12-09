@@ -873,16 +873,20 @@ const MAX_RENDEZVOUS_DISCOVER_RESULTS: u64 = 256;
 /// private/circle registration.
 pub const PUBLIC_POOL_NAMESPACE: &str = "phase-lucid-public-v1";
 
-const MAX_RENDEZVOUS_REGISTRATIONS_PER_PEER: usize = 4;
-const MAX_RENDEZVOUS_REGISTRATIONS_TOTAL: usize = 1024;
+const MAX_RENDEZVOUS_REGISTRATIONS_PER_PEER: usize = 2;
+const MAX_RENDEZVOUS_REGISTRATIONS_TOTAL: usize = 128;
 const MAX_RENDEZVOUS_COOKIES: usize = 256;
 const MAX_PUBLIC_DISCOVERY_CURSORS: usize = 16;
 const MAX_RENDEZVOUS_PENDING_PER_IP: usize = 16;
-const MAX_RENDEZVOUS_CONNECTIONS_PER_IP: usize = 128;
+const MAX_RENDEZVOUS_CONNECTIONS_PER_IP: usize = 64;
 const MAX_RENDEZVOUS_EVENTS_PER_WINDOW: usize = 2048;
 const MAX_RENDEZVOUS_EVENTS_PER_PEER: usize = 16;
-const MAX_RENDEZVOUS_EVENTS_PER_IP: usize = 128;
-const MAX_RENDEZVOUS_PEERS_PER_IP: usize = 64;
+const MAX_RENDEZVOUS_EVENTS_PER_IP: usize = 64;
+const MAX_RENDEZVOUS_PEERS_PER_IP: usize = 16;
+/// Byte caps guarding relay memory against oversized PeerRecords in upstream
+/// `libp2p-rendezvous` (whose codec permits up to 1 MiB per frame).
+const MAX_RENDEZVOUS_RECORD_BYTES: usize = 8 * 1024;
+const MAX_RENDEZVOUS_TOTAL_RECORD_BYTES: usize = 1024 * 1024;
 const RENDEZVOUS_ADMISSION_WINDOW: Duration = Duration::from_secs(60);
 
 const MAX_RELAY_RESERVATIONS: usize = 1_024;
@@ -1055,11 +1059,15 @@ struct RendezvousAdmission {
     /// consequently also bounds each namespace; account for live rows and
     /// their source IPs until unregister/expiry rather than disconnect.
     registrations: HashMap<(PeerId, rendezvous::Namespace), LiveRendezvousRegistration>,
+    /// Peers observed submitting an oversized PeerRecord (> MAX_RENDEZVOUS_RECORD_BYTES)
+    /// are blocked for the current admission window so they cannot keep renewing.
+    oversized_peers: HashSet<PeerId>,
 }
 
 struct LiveRendezvousRegistration {
     origins: HashSet<IpAddr>,
     expires_at: std::time::Instant,
+    record_bytes: usize,
 }
 
 impl RendezvousAdmission {
@@ -1071,7 +1079,12 @@ impl RendezvousAdmission {
             ip_events: HashMap::new(),
             origins: HashMap::new(),
             registrations: HashMap::new(),
+            oversized_peers: HashSet::new(),
         }
+    }
+
+    fn total_record_bytes(&self) -> usize {
+        self.registrations.values().map(|r| r.record_bytes).sum()
     }
 
     fn admit(&mut self, peer: PeerId, ip: IpAddr, now: std::time::Instant) -> bool {
@@ -1081,6 +1094,10 @@ impl RendezvousAdmission {
             self.peer_events.clear();
             self.ip_events.clear();
             self.origins.clear();
+            self.oversized_peers.clear();
+        }
+        if self.oversized_peers.contains(&peer) {
+            return false;
         }
         if self.total_events >= MAX_RENDEZVOUS_EVENTS_PER_WINDOW
             || self.peer_events.get(&peer).copied().unwrap_or_default()
@@ -1090,6 +1107,9 @@ impl RendezvousAdmission {
             return false;
         }
         self.registrations.retain(|_, live| live.expires_at > now);
+        if self.total_record_bytes() >= MAX_RENDEZVOUS_TOTAL_RECORD_BYTES {
+            return false;
+        }
         let admitted_at_ip: HashSet<_> = self
             .registrations
             .iter()
@@ -1120,11 +1140,23 @@ impl RendezvousAdmission {
         match event {
             rendezvous::server::Event::PeerRegistered { peer, registration } => {
                 let origins = self.origins.get(peer).cloned().unwrap_or_default();
+                let record_bytes = 128usize.saturating_add(
+                    registration
+                        .record
+                        .addresses()
+                        .iter()
+                        .map(|addr| addr.as_ref().len())
+                        .sum::<usize>(),
+                );
+                if record_bytes > MAX_RENDEZVOUS_RECORD_BYTES {
+                    self.oversized_peers.insert(*peer);
+                }
                 self.registrations.insert(
                     (*peer, registration.namespace.clone()),
                     LiveRendezvousRegistration {
                         origins,
                         expires_at: now + Duration::from_secs(registration.ttl),
+                        record_bytes,
                     },
                 );
             }
@@ -1173,12 +1205,12 @@ impl BoundedRendezvousServer {
     fn source_ip(address: &Multiaddr) -> Option<IpAddr> {
         address.iter().find_map(|part| match part {
             Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
-            // Normalize mapped IPv6 so one source has one admission budget.
-            Protocol::Ip6(ip) => Some(
-                ip.to_ipv4_mapped()
-                    .map(IpAddr::V4)
-                    .unwrap_or(IpAddr::V6(ip)),
-            ),
+            // Normalize mapped IPv6 to IPv4 and bucket native IPv6 by /64 prefix
+            // so one IPv6 host cannot spin up distinct /128 budgets.
+            Protocol::Ip6(ip) => Some(ip.to_ipv4_mapped().map(IpAddr::V4).unwrap_or_else(|| {
+                let masked = u128::from(ip) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+                IpAddr::V6(std::net::Ipv6Addr::from(masked))
+            })),
             _ => None,
         })
     }

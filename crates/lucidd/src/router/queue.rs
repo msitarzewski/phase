@@ -194,6 +194,7 @@ pub struct SlotQueue {
     config: SlotQueueConfig,
     remote_limit: RemoteLimit,
     state: Mutex<QueueState>,
+    preempt_notify: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for SlotQueue {
@@ -219,6 +220,9 @@ struct QueueState {
     queued_by_caller: HashMap<QueueCaller, usize>,
     /// Waiters from remote peers, bounded inside `max_queue_depth`.
     queued_remote: usize,
+    /// Active higher-tier callers awaiting public preemption; while non-zero,
+    /// `promote_eligible_locked` never promotes queued PublicPool waiters.
+    preempt_waiters: usize,
 }
 
 struct Waiter {
@@ -323,6 +327,7 @@ impl SlotQueue {
             config,
             remote_limit: Arc::new(remote_limit),
             state: Mutex::new(QueueState::default()),
+            preempt_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -396,6 +401,86 @@ impl SlotQueue {
         state.exclusive = true;
         permit.exclusive = true;
         Some(permit)
+    }
+
+    /// Acquire a slot (normal or exclusive) for a higher-tier caller, waiting
+    /// briefly for active public-pool jobs to yield after preemption instead of
+    /// letting queued public jobs jump ahead and starve local GPU workloads.
+    /// Returns `None` immediately when non-public work holds the GPU.
+    pub async fn acquire_preempting_public(
+        self: &Arc<Self>,
+        caller: QueueCaller,
+        exclusive: bool,
+        wait: Duration,
+    ) -> Option<SlotPermit> {
+        if caller.is_public() {
+            return if exclusive {
+                None
+            } else {
+                self.try_acquire(caller)
+            };
+        }
+        let immediate = if exclusive {
+            self.try_acquire_exclusive(caller)
+        } else {
+            self.try_acquire(caller)
+        };
+        if immediate.is_some() {
+            return immediate;
+        }
+        {
+            let mut state = self.lock_state();
+            let public_blocks = if exclusive {
+                !state.active_public.is_empty() && state.active_total == state.active_public.len()
+            } else {
+                !state.active_public.is_empty()
+            };
+            if !public_blocks || (caller.is_remote() && self.remote_limit() == 0) {
+                return None;
+            }
+            state.preempt_waiters += 1;
+            for (_, signal) in &state.active_public {
+                signal.send_replace(true);
+            }
+        }
+        struct PreemptWaitGuard {
+            queue: Arc<SlotQueue>,
+        }
+        impl Drop for PreemptWaitGuard {
+            fn drop(&mut self) {
+                let mut state = self.queue.lock_state();
+                state.preempt_waiters = state.preempt_waiters.saturating_sub(1);
+                self.queue.promote_locked(&mut state);
+            }
+        }
+        let _guard = PreemptWaitGuard {
+            queue: Arc::clone(self),
+        };
+        let deadline = TokioInstant::now() + wait;
+        loop {
+            let notified = self.preempt_notify.notified();
+            let acquired = if exclusive {
+                self.try_acquire_exclusive(caller)
+            } else {
+                self.try_acquire(caller)
+            };
+            if acquired.is_some() {
+                return acquired;
+            }
+            {
+                let state = self.lock_state();
+                if state.active_public.is_empty() {
+                    return None;
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return if exclusive {
+                    self.try_acquire_exclusive(caller)
+                } else {
+                    self.try_acquire(caller)
+                };
+            }
+        }
     }
 
     /// Take a free slot, or join the queue. Fails when the queue or the
@@ -569,6 +654,7 @@ impl SlotQueue {
             .iter()
             .position(|waiter| {
                 waiter.caller.priority() <= through_priority
+                    && (!waiter.caller.is_public() || state.preempt_waiters == 0)
                     && state.can_activate(waiter.caller, max_active, remote_limit)
             })
             .and_then(|index| state.waiters.remove(index))
@@ -681,9 +767,12 @@ impl Drop for SlotPermit {
         let Some(queue) = self.queue.take() else {
             return;
         };
-        let mut state = queue.lock_state();
-        state.deactivate(self);
-        queue.promote_locked(&mut state);
+        {
+            let mut state = queue.lock_state();
+            state.deactivate(self);
+            queue.promote_locked(&mut state);
+        }
+        queue.preempt_notify.notify_waiters();
     }
 }
 

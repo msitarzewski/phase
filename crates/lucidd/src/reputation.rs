@@ -1120,6 +1120,26 @@ fn effective_outcome(outcome: EvidenceOutcome, corroborated: bool) -> (i16, u64)
     }
 }
 
+impl EvidenceOutcome {
+    /// True when this outcome represents an integrity strike that invalidates
+    /// prior canary qualifications.
+    pub const fn is_integrity_strike(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidReceiptSignature
+                | Self::ManifestMismatch
+                | Self::JobMismatch
+                | Self::SignerPeerIdMismatch
+                | Self::OutputCommitmentMismatch
+                | Self::ChunkCountMismatch
+                | Self::SequenceMismatch
+                | Self::OperatorReviewedAbuseEvidence
+                | Self::CanaryQualificationFailure
+                | Self::VerifiedSpotCheckDisagreement(_)
+        )
+    }
+}
+
 fn is_integrity_strike(outcome: EvidenceOutcome, corroborated: bool) -> bool {
     match outcome {
         EvidenceOutcome::InvalidReceiptSignature

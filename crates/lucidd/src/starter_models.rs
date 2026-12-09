@@ -168,6 +168,38 @@ const STARTER_MODELS: &[StarterModelSpec] = &[
     },
 ];
 
+/// Verify an approved starter-catalog source against its pinned SHA-256
+/// digest (both the primary GGUF weights and companion mmproj projector)
+/// before startup hydration imports or publishes it.
+pub fn verify_approved_starter_source(source: &ApprovedModelSource) -> Result<()> {
+    if source.source != STARTER_SOURCE {
+        return Ok(());
+    }
+    let spec = starter_spec(&source.name).with_context(|| {
+        format!(
+            "unknown starter model '{}' in approved_model_sources",
+            source.name
+        )
+    })?;
+    verify_starter_file(&source.path, &spec.model)
+        .with_context(|| format!("pinned digest check failed for starter model '{}'", spec.id))?;
+    if let Some(mmproj_spec) = &spec.mmproj {
+        let mmproj_path = source.mmproj_path.as_ref().with_context(|| {
+            format!(
+                "starter model '{}' is missing its pinned vision projector path",
+                spec.id
+            )
+        })?;
+        verify_starter_file(mmproj_path, mmproj_spec).with_context(|| {
+            format!(
+                "pinned digest check failed for starter projector '{}'",
+                spec.id
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn starter_spec(id: &str) -> Option<&'static StarterModelSpec> {
     STARTER_MODELS.iter().find(|spec| spec.id == id)
 }
@@ -400,8 +432,9 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Remove `.tmp` leftovers of interrupted downloads from `<root>/<id>/`.
-/// Symlinked directories and non-regular files are never followed or touched.
+/// Remove `.tmp` leftovers of interrupted downloads from known curated
+/// `<root>/<id>/` folders. Symlinks, non-starter directories, foreign files,
+/// and `.tmp` files actively locked by another running daemon are untouched.
 fn sweep_orphaned_temps(root: &Path) {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return;
@@ -414,6 +447,9 @@ fn sweep_orphaned_temps(root: &Path) {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
+        let Some(spec) = entry.file_name().to_str().and_then(starter_spec) else {
+            continue;
+        };
         if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
@@ -422,10 +458,22 @@ fn sweep_orphaned_temps(root: &Path) {
         };
         for child in children.flatten() {
             let path = child.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("tmp")
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp")
+                && is_owned_starter_file(spec, name)
                 && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
             {
-                let _ = fs::remove_file(&path);
+                let unlocked = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.try_lock().map_err(std::io::Error::other))
+                    .is_ok();
+                if unlocked {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }
@@ -605,6 +653,10 @@ pub enum StarterAction {
         id: String,
         #[serde(default)]
         confirm_permission: bool,
+        /// When true (e.g. "Finish Setup"), verify existing local files and
+        /// register them without ever opening a network download.
+        #[serde(default)]
+        verify_only: bool,
     },
     /// Empty struct (not unit) so `deny_unknown_fields` also rejects stray
     /// fields here; serde ignores them on internally tagged unit variants.
@@ -622,8 +674,9 @@ impl StarterAction {
             Self::Download {
                 id,
                 confirm_permission,
+                verify_only,
             } => {
-                ensure!(*confirm_permission, PERMISSION_ERROR);
+                ensure!(*confirm_permission || *verify_only, PERMISSION_ERROR);
                 starter_spec(id).context("Unknown starter model")?;
             }
             Self::Remove { id } => {
@@ -770,7 +823,9 @@ impl StarterModels {
     ) -> Result<()> {
         action.preflight(tor_active)?;
         match action {
-            StarterAction::Download { id, .. } => self.start_download(&id, capacity).await,
+            StarterAction::Download {
+                id, verify_only, ..
+            } => self.start_download(&id, capacity, verify_only).await,
             StarterAction::Cancel {} => {
                 self.cancel();
                 Ok(())
@@ -797,15 +852,27 @@ impl StarterModels {
         }
     }
 
-    async fn start_download(self: &Arc<Self>, id: &str, capacity: DeviceCapacity) -> Result<()> {
+    async fn start_download(
+        self: &Arc<Self>,
+        id: &str,
+        capacity: DeviceCapacity,
+        verify_only: bool,
+    ) -> Result<()> {
+        let _op = self.op_lock.lock().await;
         let spec = starter_spec(id).context("Unknown starter model")?;
         // Fail before gigabytes move; `register` re-checks under its lock.
         self.ensure_no_registration_conflict(spec).await?;
         let missing = spec
             .total_bytes()
             .saturating_sub(present_bytes(&self.root.join(spec.id), spec));
+        if verify_only && missing > 0 {
+            bail!(
+                "Local starter files for {} are incomplete; click Download to fetch them.",
+                spec.name
+            );
+        }
         ensure!(
-            capacity.free_disk_bytes == 0 || missing <= capacity.free_disk_bytes,
+            verify_only || capacity.free_disk_bytes == 0 || missing <= capacity.free_disk_bytes,
             "Not enough free disk space for {} (needs {:.1} GB)",
             spec.name,
             missing as f64 / 1e9
@@ -823,7 +890,11 @@ impl StarterModels {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
                 state: "downloading",
-                phase: "downloading",
+                phase: if verify_only {
+                    "verifying"
+                } else {
+                    "downloading"
+                },
                 downloaded_bytes: 0,
                 total_bytes: spec.total_bytes(),
                 file_index: 1,
@@ -837,7 +908,7 @@ impl StarterModels {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let result = this.run_download(spec, &cancel).await;
+            let result = this.run_download(spec, &cancel, verify_only).await;
             let cancelled = cancel.load(Ordering::SeqCst);
             if let Ok(mut slot) = this.download.lock() {
                 match result {
@@ -880,21 +951,30 @@ impl StarterModels {
         &self,
         spec: &'static StarterModelSpec,
         cancel: &AtomicBool,
+        verify_only: bool,
     ) -> Result<()> {
         ensure_private_real_dir(&self.root)?;
         let dir = self.root.join(spec.id);
         ensure_private_real_dir(&dir)?;
-        let client = download_client()?;
+        let client = if verify_only {
+            None
+        } else {
+            Some(download_client()?)
+        };
         let mut completed = 0u64;
         for (index, file) in spec.files().enumerate() {
             ensure!(!cancel.load(Ordering::SeqCst), CANCELLED);
             self.update_download(|state| {
-                state.phase = "downloading";
+                state.phase = if verify_only {
+                    "verifying"
+                } else {
+                    "downloading"
+                };
                 state.file_index = index + 1;
                 state.current_file = file.filename.to_string();
                 state.downloaded_bytes = completed;
             });
-            self.fetch_file(&client, &dir, file, index == 0, completed, cancel)
+            self.fetch_file(client.as_ref(), &dir, file, index == 0, completed, cancel)
                 .await?;
             completed += file.size_bytes;
             self.update_download(|state| state.downloaded_bytes = completed);
@@ -906,7 +986,7 @@ impl StarterModels {
 
     async fn fetch_file(
         &self,
-        client: &reqwest::Client,
+        client: Option<&reqwest::Client>,
         dir: &Path,
         file: &'static StarterFileSpec,
         is_model: bool,
@@ -941,6 +1021,12 @@ impl StarterModels {
         }
         #[cfg(not(unix))]
         let _ = is_model;
+        let Some(client) = client else {
+            bail!(
+                "Local file {} failed SHA-256 verification; click Download to re-fetch.",
+                file.filename
+            );
+        };
         // A Cancel raised during local verification must not open a request.
         ensure!(!cancel.load(Ordering::SeqCst), CANCELLED);
         self.update_download(|state| state.phase = "downloading");
@@ -987,15 +1073,17 @@ impl StarterModels {
         let mut guard = TempFileGuard::new(tmp_path.clone());
         let mut out = {
             let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
+            options.read(true).write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            options
+            let file = options
                 .open(&tmp_path)
-                .context("Failed to create temporary starter model file")?
+                .context("Failed to create temporary starter model file")?;
+            let _ = file.try_lock();
+            file
         };
 
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
@@ -1218,6 +1306,7 @@ impl StarterModels {
     /// Unregister the model and delete its files, strictly inside
     /// `<artifact_dir>/starter-models/<id>/`.
     async fn remove_spec(&self, spec: &'static StarterModelSpec) -> Result<()> {
+        let _op = self.op_lock.lock().await;
         if let Ok(slot) = self.download.lock() {
             ensure!(
                 !slot
@@ -1227,7 +1316,6 @@ impl StarterModels {
                 spec.name
             );
         }
-        let _op = self.op_lock.lock().await;
         ensure!(
             !self
                 .ctx
@@ -1865,7 +1953,7 @@ mod tests {
             free_disk_bytes: 1024,
             ..DeviceCapacity::default()
         };
-        assert!(h.starters.start_download(spec.id, tiny_disk).await.is_err());
+        assert!(h.starters.start_download(spec.id, tiny_disk, false).await.is_err());
         assert!(h.starters.download.lock().unwrap().is_none());
 
         // Simulate an in-flight download.
@@ -1886,7 +1974,7 @@ mod tests {
 
         let err = h
             .starters
-            .start_download("gemma-4-12b-it", DeviceCapacity::default())
+            .start_download("gemma-4-12b-it", DeviceCapacity::default(), false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("already in progress"));
@@ -2009,7 +2097,7 @@ mod tests {
         assert!(h.node_config.snapshot().approved_model_sources.is_empty());
         assert!(
             h.starters
-                .start_download(spec.id, DeviceCapacity::default())
+                .start_download(spec.id, DeviceCapacity::default(), false)
                 .await
                 .is_err(),
             "refused before any download starts"

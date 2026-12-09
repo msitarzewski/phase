@@ -1686,7 +1686,7 @@ impl ModelRegistry {
                         break;
                     };
                     if next_bytes > MAX_CATALOG_TOTAL_BYTES {
-                        return;
+                        break;
                     }
                     total_bytes = next_bytes;
                     if let Ok(record) = SignedCatalog::decode_for_domain(

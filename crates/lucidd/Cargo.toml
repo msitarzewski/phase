@@ -47,7 +47,7 @@ axum = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros", "process", "signal"] }
 tower.workspace = true
 tower-http = { workspace = true, features = ["cors", "trace"] }
-hyper.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
 
 futures.workspace = true
 futures-util.workspace = true

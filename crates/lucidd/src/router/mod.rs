@@ -129,8 +129,11 @@ pub enum RouteVia {
     /// Dispatch to the local coordinator offloading layers to Tier-1
     /// trusted-circle RPC peers (`--llama-rpc-servers`).
     TrustedCircleSharded,
-    /// Relay to a peer over `/phase/job-relay/1.0.0`.
+    /// Relay to a Trusted Circle peer over `/phase/job-relay/1.0.0`.
     Peer { peer_id: PeerId },
+    /// Relay to an explicitly opted-in Public Pool peer (whole-model text-only,
+    /// zero multi-stranger failover, immutably bound to the PublicPool tier).
+    PublicPool { peer_id: PeerId },
     /// Refuse — the reason is human-readable for the HTTP layer.
     Refused { reason: String },
 }
@@ -354,6 +357,7 @@ impl RouteDecision {
                     .collect();
                 Some(format!("peer:{short}"))
             }
+            RouteVia::PublicPool { .. } => Some("public-pool".to_string()),
             RouteVia::Refused { .. } => None,
         }
     }
@@ -573,7 +577,9 @@ impl Router {
     }
 
     /// Classify a [`RouteDecision`] into the separated [`RouteClass`] for
-    /// `X-Lucid-Route` response provenance.
+    /// `X-Lucid-Route` response provenance. Bound immutably to the selected
+    /// [`RouteVia`] variant so concurrent peer-tier changes cannot create a
+    /// mismatch between executed tier and reported provenance.
     pub fn route_class_for_decision(
         &self,
         decision: &RouteDecision,
@@ -581,12 +587,8 @@ impl Router {
         match &decision.via {
             RouteVia::Local => crate::public_guard::RouteClass::Local,
             RouteVia::TrustedCircleSharded => crate::public_guard::RouteClass::TrustedCircleSharded,
-            RouteVia::Peer { peer_id } => match self.classify_remote_provider(peer_id) {
-                Some(PeerTier::PublicPool) => crate::public_guard::RouteClass::PublicPool,
-                Some(PeerTier::TrustedCircle) => crate::public_guard::RouteClass::TrustedCircle,
-                Some(PeerTier::Local) => crate::public_guard::RouteClass::Local,
-                None => crate::public_guard::RouteClass::Unknown,
-            },
+            RouteVia::PublicPool { .. } => crate::public_guard::RouteClass::PublicPool,
+            RouteVia::Peer { .. } => crate::public_guard::RouteClass::TrustedCircle,
             RouteVia::Refused { .. } => crate::public_guard::RouteClass::Unknown,
         }
     }
@@ -611,23 +613,22 @@ impl Router {
         }
         let remote_alias = normalize_model_alias(model_id).unwrap_or_else(|_| model_id.to_string());
         let authorized_issuers = self.authorized_issuers();
-        let offers = self
+        let offers: Vec<_> = self
             .registry
             .find_public_pool_peers_by_model_id(&remote_alias)
-            .await;
-        let candidates: Vec<_> = self
-            .eligible_remote_candidates(offers, &authorized_issuers, true)
+            .await
             .into_iter()
             .filter(|(peer, _)| {
                 self.peer_tier(peer, &authorized_issuers) == Some(PeerTier::PublicPool)
             })
             .collect();
+        let candidates = self.eligible_remote_candidates(offers, &authorized_issuers, true);
         let (peers, ranking_explanation) = self.rank_remote_candidates(candidates).await;
         if let Some((peer_id, caps)) = peers.into_iter().next() {
             return (
                 RouteDecision {
                     local_only: false,
-                    via: RouteVia::Peer { peer_id },
+                    via: RouteVia::PublicPool { peer_id },
                     model_id: caps.model_id,
                     fallback_peers: Vec::new(),
                     explanation: ranking_explanation,
@@ -1268,17 +1269,20 @@ impl Router {
             );
             // Keep the remaining peers in the registry's ranking order as the
             // failover chain — `execute()` walks them if the primary relay
-            // fails.
-            let fallback_peers: Vec<PeerId> =
-                if self.peer_tier(&peer_id, &authorized_issuers) == Some(PeerTier::PublicPool) {
-                    Vec::new()
-                } else {
-                    iter.map(|(p, _)| p).collect()
-                };
+            // fails. Public pool routes bind immutably to `RouteVia::PublicPool`
+            // with an empty failover chain so prompts never spray to multiple
+            // strangers.
+            let is_public =
+                self.peer_tier(&peer_id, &authorized_issuers) == Some(PeerTier::PublicPool);
+            let (via, fallback_peers) = if is_public {
+                (RouteVia::PublicPool { peer_id }, Vec::new())
+            } else {
+                (RouteVia::Peer { peer_id }, iter.map(|(p, _)| p).collect())
+            };
             return (
                 RouteDecision {
                     local_only,
-                    via: RouteVia::Peer { peer_id },
+                    via,
                     model_id: model_id.to_string(),
                     fallback_peers,
                     explanation: ranking_explanation,
@@ -1364,22 +1368,28 @@ impl Router {
         let assessments = match runtime.assess_peers(&peer_ids, unix_time_ms()).await {
             Ok(assessments) => assessments,
             Err(error) => {
-                error!(%error, "routing evidence assessment failed; preserving registry order");
+                error!(%error, "routing evidence assessment failed; failing closed");
                 return (
-                    peers,
+                    Vec::new(),
                     format!(
-                        "evidence assessment failed ({error}); preserved registry order without claiming reputation"
+                        "evidence assessment failed ({error}); failed closed without routing to unassessed peers"
                     ),
                 );
             }
         };
 
-        let mut allowed = peers
-            .into_iter()
-            .zip(assessments)
-            .filter(|(_, assessment)| assessment.class.is_routable())
-            .collect::<Vec<_>>();
-        let excluded_count = peer_ids.len().saturating_sub(allowed.len());
+        let mut blocked_count = 0usize;
+        let mut quarantined_count = 0usize;
+        let mut allowed = Vec::with_capacity(peers.len());
+        for (candidate, assessment) in peers.into_iter().zip(assessments) {
+            if assessment.class.is_routable() {
+                allowed.push((candidate, assessment));
+            } else if assessment.class == AssessmentClass::Blocked {
+                blocked_count += 1;
+            } else {
+                quarantined_count += 1;
+            }
+        }
         let in_flight_snapshot = self
             .in_flight_by_peer
             .lock()
@@ -1418,8 +1428,13 @@ impl Router {
             .first()
             .map(|(_, assessment)| assessment.explanation.as_str())
             .unwrap_or("no candidate remained after local operator blocks and quarantine");
+        let quarantine_note = if quarantined_count > 0 {
+            format!("; filtered {quarantined_count} quarantined peer(s)")
+        } else {
+            String::new()
+        };
         let explanation = format!(
-            "local evidence ordered {} candidates; filtered {excluded_count} blocked/quarantined peer(s); one cold-start fallback is promoted when available; selected assessment: {selected_explanation}",
+            "local evidence ordered {} candidates; filtered {blocked_count} operator-blocked peer(s){quarantine_note}; one cold-start fallback is promoted when available; selected assessment: {selected_explanation}",
             allowed.len()
         );
         (
@@ -1451,7 +1466,12 @@ impl Router {
     ) -> Result<(RoutedExecution, Option<SpotCheckResult>), RouterError> {
         // Routing never sends a local-only request to a peer; a decision
         // that says otherwise is refused rather than dispatched.
-        if decision.local_only && matches!(decision.via, RouteVia::Peer { .. }) {
+        if decision.local_only
+            && matches!(
+                decision.via,
+                RouteVia::Peer { .. } | RouteVia::PublicPool { .. }
+            )
+        {
             return Err(RouterError::Refused {
                 reason: format!(
                     "{LOCAL_ONLY_REFUSAL_PREFIX} model '{}' was routed to a network peer",
@@ -1496,6 +1516,27 @@ impl Router {
                 };
                 Ok((execution, None))
             }
+            RouteVia::PublicPool { peer_id } => {
+                let encoded = serde_json::to_vec(&job)
+                    .map_err(|e| RouterError::Relay(format!("encode SignedManifest: {e}")))?
+                    .len();
+                if encoded > JOB_RELAY_STREAM_MAX_OPEN_BYTES {
+                    return Err(RouterError::RequestTooLarge {
+                        bytes: encoded,
+                        limit: JOB_RELAY_STREAM_MAX_OPEN_BYTES,
+                    });
+                }
+                // Exactly one stranger receives a prompt, even on failure.
+                if !is_public_text_job(&job.payload) {
+                    return Err(RouterError::Refused {
+                        reason: "public pool accepts whole-model text-only jobs".into(),
+                    });
+                }
+                return self
+                    .execute_via_peer_tracked(*peer_id, job, PeerTier::PublicPool)
+                    .await
+                    .map(|execution| (execution, None));
+            }
             // Multi-peer failover: try the primary peer first; if its relay
             // fails, walk `decision.fallback_peers` in ranking order. The
             // ranking comes from the registry (route step 4). `SignedManifest`
@@ -1515,18 +1556,6 @@ impl Router {
                     });
                 }
                 let issuers = self.authorized_issuers();
-                if self.peer_tier(peer_id, &issuers) == Some(PeerTier::PublicPool) {
-                    // Exactly one stranger receives a prompt, even on failure.
-                    if !is_public_text_job(&job.payload) {
-                        return Err(RouterError::Refused {
-                            reason: "public pool accepts whole-model text-only jobs".into(),
-                        });
-                    }
-                    return self
-                        .execute_via_peer_tracked(*peer_id, job, PeerTier::PublicPool)
-                        .await
-                        .map(|execution| (execution, None));
-                }
                 // A stale/hand-built route may contain public candidates.
                 // Never silently downgrade a trusted route to a stranger.
                 let fallback_peers: Vec<_> = decision
@@ -1802,15 +1831,16 @@ impl Router {
     async fn ensure_public_canary_qualified(
         &self,
         peer_id: PeerId,
-        model_id: &str,
         model_cid: &str,
     ) -> Result<(), RouterError> {
         let Some(qualifier) = &self.canary_qualifier else {
             return Ok(());
         };
+        // Bind qualification to the immutable model CID (never a mutable alias).
+        let cid_key = format!("cid:{model_cid}");
         let now = unix_time_ms();
         match qualifier
-            .admit(&peer_id, model_id, now)
+            .admit(&peer_id, &cid_key, now)
             .map_err(|_| RouterError::Refused {
                 reason: "public provider canary qualification failed".into(),
             })? {
@@ -1854,11 +1884,12 @@ impl Router {
                     .map_err(|e| RouterError::Relay(format!("sign canary probe: {e}")))?;
                 let probe_timeout = qualifier.config().probe_timeout;
                 let (text, completion, receipt_verified) = match self
-                    .execute_via_peer_live(
+                    .execute_via_peer_live_inner(
                         peer_id,
                         probe_manifest.clone(),
                         probe_timeout,
                         PeerTier::PublicPool,
+                        false,
                     )
                     .await
                 {
@@ -1868,13 +1899,15 @@ impl Router {
                         let mut errored = false;
                         while let Some(ev) = futures::StreamExt::next(&mut stream).await {
                             match ev {
-                                JobEvent::Output(chunk) => {
-                                    if let Ok(s) = std::str::from_utf8(&chunk.data) {
-                                        if text.len().saturating_add(s.len()) <= 4096 {
-                                            text.push_str(s);
-                                        }
+                                JobEvent::Output(chunk) => match std::str::from_utf8(&chunk.data) {
+                                    Ok(s) if text.len().saturating_add(s.len()) <= 4096 => {
+                                        text.push_str(s);
                                     }
-                                }
+                                    _ => {
+                                        errored = true;
+                                        completion = crate::public_guard::CanaryCompletion::Error;
+                                    }
+                                },
                                 JobEvent::Final { result, error } => {
                                     if error.is_some() {
                                         errored = true;
@@ -1935,7 +1968,7 @@ impl Router {
                     receipt_verified,
                 };
                 match qualifier
-                    .record_reply(&peer_id, model_id, probe.probe_id, &reply, unix_time_ms())
+                    .record_reply(&peer_id, &cid_key, probe.probe_id, &reply, unix_time_ms())
                     .map_err(|_| RouterError::Refused {
                         reason: "public provider canary check failed".into(),
                     })? {
@@ -1945,7 +1978,7 @@ impl Router {
                             self.record_remote_outcome(
                                 peer_id,
                                 &probe_manifest,
-                                EVIDENCE_PROTOCOL_LIVE,
+                                crate::reputation::CANARY_QUALIFICATION_METHOD,
                                 EvidenceOutcome::CanaryQualificationFailure,
                                 None,
                             )
@@ -2002,7 +2035,29 @@ impl Router {
                     reason: "public provider offer is no longer eligible".into(),
                 });
             }
-            self.ensure_public_canary_qualified(peer_id, &matched_model_id, &spec.model_cid)
+            // Enforce current quarantine and refusal-backoff state right before
+            // dispatch (fail closed if security evidence cannot be evaluated).
+            if let Some(runtime) = &self.evidence {
+                let now = unix_time_ms();
+                let assessment = runtime
+                    .assess_peers(&[peer_id], now)
+                    .await
+                    .ok()
+                    .and_then(|mut list| list.pop());
+                match assessment {
+                    Some(a)
+                        if a.class.is_routable()
+                            && a.refusal_backoff_until_unix_ms
+                                .is_none_or(|until| until <= now) => {}
+                    _ => {
+                        return Err(RouterError::Refused {
+                            reason: "public provider is quarantined or in backoff".into(),
+                        });
+                    }
+                }
+            }
+            let _ = matched_model_id;
+            self.ensure_public_canary_qualified(peer_id, &spec.model_cid)
                 .await?;
         }
         match self
@@ -2084,6 +2139,11 @@ impl Router {
         if let Err(error) = runtime.record(context, outcome, output_commitment).await {
             error!(peer = %peer_id, ?outcome, %error, "failed to persist remote execution evidence");
         }
+        if outcome.is_integrity_strike() {
+            if let Some(qualifier) = &self.canary_qualifier {
+                let _ = qualifier.revoke(&peer_id);
+            }
+        }
     }
 
     async fn execute_via_peer_live(
@@ -2092,6 +2152,18 @@ impl Router {
         job: SignedManifest<JobSpec>,
         job_timeout: Duration,
         tier: PeerTier,
+    ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
+        self.execute_via_peer_live_inner(peer_id, job, job_timeout, tier, true)
+            .await
+    }
+
+    async fn execute_via_peer_live_inner(
+        &self,
+        peer_id: PeerId,
+        job: SignedManifest<JobSpec>,
+        job_timeout: Duration,
+        tier: PeerTier,
+        record_evidence: bool,
     ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
         // Recheck after any catalog/reputation awaits, before opening a stream.
         if self.peer_tier(&peer_id, &self.authorized_issuers()) != Some(tier) {
@@ -2103,7 +2175,11 @@ impl Router {
             .manifest_hash()
             .map_err(|e| RouterError::Relay(format!("manifest hash: {e}")))?;
         let job_id = JobId(manifest_hash);
-        let evidence_runtime = self.evidence.clone();
+        let evidence_runtime = if record_evidence {
+            self.evidence.clone()
+        } else {
+            None
+        };
         let evidence_context = evidence_runtime.as_ref().and_then(|runtime| {
             match evidence_context(
                 runtime.observer_peer_id(),
@@ -2147,7 +2223,14 @@ impl Router {
             Ok(Some(Ok(JobRelayStreamFrame {
                 kind: JobRelayStreamFrameKind::Rejected { reason },
                 ..
-            }))) => return Err(RouterError::Relay(format!("peer refused: {reason}"))),
+            }))) => {
+                if tier == PeerTier::PublicPool {
+                    return Err(RouterError::Relay(
+                        "public provider rejected request".into(),
+                    ));
+                }
+                return Err(RouterError::Relay(format!("peer refused: {reason}")));
+            }
             Ok(Some(Ok(frame))) => {
                 return Err(RouterError::Relay(format!(
                     "live relay returned {:?} before acceptance",
@@ -3405,6 +3488,9 @@ struct InboundRelayContext {
     /// Its remote ceiling follows `max_concurrent_remote_jobs` live.
     slots: Arc<SlotQueue>,
     replay_cache: Arc<RemoteReplayCache>,
+    /// Separate replay cache for public-pool callers so strangers can never
+    /// fill or evict Trusted Circle replay entries.
+    public_replay_cache: Arc<RemoteReplayCache>,
     /// Optional metadata-only Activity Monitor telemetry tracker shared with
     /// `/api/lucid/telemetry`. Never receives prompts, replies, PeerIds, or IPs.
     telemetry: Option<Arc<crate::ollama::TelemetryTracker>>,
@@ -3438,6 +3524,7 @@ impl InboundRelayContext {
             policy,
             slots,
             replay_cache: Arc::new(RemoteReplayCache::default()),
+            public_replay_cache: Arc::new(RemoteReplayCache::default()),
             telemetry: None,
             sharded_route: false,
             auto_providing_config: None,
@@ -3665,7 +3752,12 @@ async fn prepare_inbound_relay<S>(
         PeerTier::PublicPool => QueueCaller::PublicPool(delivering_peer),
     };
     let slot = admit_slot(&context.slots, caller)?;
-    context.replay_cache.admit(&job, manifest_hash).await?;
+    let replay_cache = if tier == PeerTier::PublicPool {
+        &context.public_replay_cache
+    } else {
+        &context.replay_cache
+    };
+    replay_cache.admit(&job, manifest_hash).await?;
 
     Ok((slot, job, model_id, tier))
 }
@@ -4364,6 +4456,12 @@ fn make_inbound_relay_stream_handler_with_context(
                         let Some(mut event) = event else {
                             break;
                         };
+                        if public && (context.providing_allowed(tier).is_err() || context.policy.remote_compute_paused()) {
+                            handle.cancel();
+                            let _ = frames.try_send(frame(sequence, JobRelayStreamFrameKind::Failed { reason: "policy: public compute paused".into() }));
+                            drop(stream);
+                            return;
+                        }
                         sanitize_public_event(tier, &mut event);
                         if public && matches!(&event, JobEvent::Output(chunk) if chunk.kind != "token") {
                             handle.cancel();
@@ -5148,7 +5246,7 @@ mod public_pool_tests {
         ));
         config.set_public_consume_enabled(true).unwrap();
         let decision = router.route("test-model", false).await;
-        assert!(matches!(decision.via, RouteVia::Peer { .. }));
+        assert!(matches!(decision.via, RouteVia::PublicPool { .. }));
         assert!(decision.fallback_peers.is_empty());
         assert!(matches!(
             router.route("test-model", true).await.via,

@@ -1685,6 +1685,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.web_gateway_listen.is_some() && tor_socks5_active {
         return Err("--web-gateway-listen cannot be combined with --tor-socks5".into());
     }
+    if cli.web_gateway_listen.is_some() && !cli.ephemeral_identity {
+        return Err(
+            "--web-gateway-listen requires --mode consume-only --ephemeral-identity so anonymous browser chats never use a persistent Trusted Circle identity"
+                .into(),
+        );
+    }
 
     let port: u16 = std::env::var("LUCIDD_PORT")
         .ok()
@@ -1837,17 +1843,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // platform equivalent). Persistent so peer-id is stable across
     // restarts — required for any node that wants to be a bootstrap
     // peer, since other nodes will encode the peer-id in their config.
-    let identity_path: PathBuf = match cli.identity_path.clone() {
+    let mut identity_path: PathBuf = match cli.identity_path.clone() {
         Some(p) => p,
-        None => default_identity_path()
-            .map_err(|e| format!("could not resolve default identity path: {e}"))?,
+        None => {
+            let base = default_identity_path()
+                .map_err(|e| format!("could not resolve default identity path: {e}"))?;
+            if tor_socks5_active {
+                base.with_file_name("tor-identity.key")
+            } else {
+                base
+            }
+        }
     };
-    let (node_identity, _identity_lock) = if cli.ephemeral_identity {
+    let (node_identity, _identity_lock, _ephemeral_state_dir) = if cli.ephemeral_identity {
         if effective_mode != NodeMode::ConsumeOnly {
             return Err("--ephemeral-identity requires --mode consume-only".into());
         }
-        tracing::info!("using fresh in-memory ephemeral identity (no key written to disk)");
-        (NodeIdentity::generate(), None)
+        let dir = tempfile::Builder::new()
+            .prefix("lucidd-ephemeral-")
+            .tempdir()
+            .map_err(|e| format!("create private ephemeral state dir: {e}"))?;
+        identity_path = dir.path().join("ephemeral-identity.key");
+        tracing::info!("using fresh in-memory ephemeral identity with isolated temporary sidecars");
+        (NodeIdentity::generate(), None, Some(dir))
     } else {
         let identity = if effective_mode == NodeMode::Infrastructure && !cli.init_identity {
             NodeIdentity::load(&identity_path).map_err(|e| {
@@ -1865,7 +1883,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             path = %identity_path.display(),
             "identity loaded (phase-net will log the libp2p peer-id on swarm init)"
         );
-        (identity, Some(lock))
+        (identity, Some(lock), None)
     };
 
     // Merge explicit --bootstrap-peer args, persisted node.toml bootstrap_peers
@@ -3123,6 +3141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             trusted_proxy: cli.web_gateway_trusted_proxy,
             ..Default::default()
         };
+        let gw_request_timeout = gw_config.request_timeout;
         let gw_state = lucidd::web_gateway::WebGatewayState::new(backend, gw_config)
             .map_err(|e| format!("failed to initialize web gateway state: {e}"))?;
         let gw_router = lucidd::web_gateway::build_web_gateway_router(gw_state);
@@ -3130,7 +3149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             listen = %gw_listener.local_addr()?,
             "stateless public-pool web chat gateway listening"
         );
-        Some((gw_listener, gw_router))
+        Some((gw_listener, gw_router, gw_request_timeout))
     } else {
         None
     };
@@ -3139,6 +3158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // after the HTTP socket is open so desktop and CLI clients connect
     // immediately while cryptographic GGUF verification completes cleanly.
     if deferred_llama_hydration.is_some() || content_plane_for_hydration.is_some() {
+        let node_config_for_hydration = node_config_store.clone();
         tokio::spawn(async move {
             if let Some(DeferredLlamaHydration {
                 model_dir,
@@ -3200,6 +3220,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 for approved in &approved_sources {
+                    // Revalidate current approval before importing/publishing so a
+                    // model removed during startup never reappears in the registry.
+                    let still_approved = node_config_for_hydration
+                        .snapshot()
+                        .approved_model_sources
+                        .iter()
+                        .any(|cur| {
+                            cur.name == approved.name
+                                && cur.path == approved.path
+                                && cur.source == approved.source
+                        });
+                    if !still_approved {
+                        tracing::info!(
+                            model = %approved.name,
+                            "skipping startup hydration for model removed from node settings"
+                        );
+                        continue;
+                    }
+                    let approved_check = approved.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        lucidd::starter_models::verify_approved_starter_source(&approved_check)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                model = %approved.name,
+                                error = %error,
+                                "starter model failed pinned SHA-256 verification during startup hydration; skipping"
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                model = %approved.name,
+                                error = %error,
+                                "starter model startup verification task failed; skipping"
+                            );
+                            continue;
+                        }
+                    }
                     let Some(parent) = approved.path.parent().map(PathBuf::from) else {
                         continue;
                     };
@@ -3281,18 +3343,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let exit_on_stdin_eof = cli.exit_on_stdin_eof;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let gw_task = web_gateway.map(|(gw_listener, gw_router)| {
-        let mut gw_shutdown = shutdown_rx.clone();
+    let gw_task = web_gateway.map(|(gw_listener, gw_router, gw_request_timeout)| {
+        let gw_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            let service = gw_router.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(err) = axum::serve(gw_listener, service)
-                .with_graceful_shutdown(async move {
-                    let _ = gw_shutdown.wait_for(|v| *v).await;
-                })
-                .await
-            {
-                tracing::error!(error = %err, "web chat gateway server exited with error");
-            }
+            lucidd::web_gateway::serve_web_gateway(
+                gw_listener,
+                gw_router,
+                gw_request_timeout,
+                gw_shutdown,
+            )
+            .await;
         })
     });
     tokio::spawn(async move {

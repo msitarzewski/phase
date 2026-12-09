@@ -1096,12 +1096,12 @@
 
   // Also finishes a `needs_register` model: lucidd re-verifies the files
   // already on disk and registers them without touching the network.
-  async function handleStarterDownload(item: StarterModelItem) {
+  async function handleStarterDownload(item: StarterModelItem, verifyOnly = false) {
     starterBusy = `download:${item.id}`;
     starterError = null;
     starterAwaitingReady.add(item.id);
     try {
-      await loadStarterStatus(() => lucidApi.downloadStarterModel(item.id));
+      await loadStarterStatus(() => lucidApi.downloadStarterModel(item.id, verifyOnly));
     } catch (err) {
       starterAwaitingReady.delete(item.id);
       starterError = err instanceof Error ? err.message : String(err);
@@ -3688,7 +3688,7 @@
             class:primary={prominent}
             disabled={locked}
             title="Re-verifies the files already on this device and adds the model to Chat. Nothing is downloaded."
-            onclick={() => void handleStarterDownload(item)}
+            onclick={() => void handleStarterDownload(item, true)}
           >
             {starterBusy === `download:${item.id}` ? "Verifying…" : "Finish Setup"}
           </button>

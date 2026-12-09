@@ -375,10 +375,15 @@ impl NodeConfigStore {
     }
 
     pub fn snapshot(&self) -> NodeConfig {
-        self.config
+        let mut cfg = self
+            .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        if self.public_donate_locked_off.load(Ordering::Acquire) {
+            cfg.public_donate_enabled = false;
+        }
+        cfg
     }
 
     pub fn public_consume_enabled(&self) -> bool {
@@ -389,6 +394,9 @@ impl NodeConfigStore {
     }
 
     pub fn public_donate_enabled(&self) -> bool {
+        if self.public_donate_locked_off.load(Ordering::Acquire) {
+            return false;
+        }
         self.config
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -412,9 +420,7 @@ impl NodeConfigStore {
     /// Effective donation stays disabled for this process. Do not silently
     /// rewrite the operator's saved preference just by starting in this mode.
     pub fn lock_public_donate_disabled(&self) {
-        let mut config = self.config.write().unwrap_or_else(|e| e.into_inner());
         self.public_donate_locked_off.store(true, Ordering::Release);
-        config.public_donate_enabled = false;
     }
 
     /// Apply a validated mutation and atomically persist `node.toml` (`0600`)
@@ -425,15 +431,21 @@ impl NodeConfigStore {
     {
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
+        let saved_donate = next.public_donate_enabled;
         mutate(&mut next)?;
         if self.public_donate_locked_off.load(Ordering::Acquire) {
-            next.public_donate_enabled = false;
+            if next.public_donate_enabled && !saved_donate {
+                next.public_donate_enabled = false;
+            }
         }
         validate_node_config(&next)?;
         if let Some(path) = &self.path {
             write_private_toml(path, &next)?;
         }
         *guard = next.clone();
+        if self.public_donate_locked_off.load(Ordering::Acquire) {
+            next.public_donate_enabled = false;
+        }
         Ok(next)
     }
 }

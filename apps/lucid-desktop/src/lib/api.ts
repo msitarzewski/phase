@@ -490,8 +490,8 @@ export const lucidApi = {
   cancelModelActivation: () =>
     invoke<{ status: string }>("cancel_model_activation"),
   getStarterModels: () => invoke<StarterModelsStatus>("get_starter_models"),
-  downloadStarterModel: (id: string) =>
-    invoke<StarterModelsStatus>("download_starter_model", { id }),
+  downloadStarterModel: (id: string, verifyOnly = false) =>
+    invoke<StarterModelsStatus>("download_starter_model", { id, verifyOnly }),
   cancelStarterModelDownload: () =>
     invoke<StarterModelsStatus>("cancel_starter_model_download"),
   removeStarterModel: (id: string) => invoke<StarterModelsStatus>("remove_starter_model", { id }),

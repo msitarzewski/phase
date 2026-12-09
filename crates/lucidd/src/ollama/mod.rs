@@ -1489,6 +1489,7 @@ fn public_routed_via(decision: &RouteDecision) -> Option<String> {
                 .to_string(),
         ),
         RouteVia::Peer { .. } => Some("peer".to_string()),
+        RouteVia::PublicPool { .. } => Some("public-pool".to_string()),
         RouteVia::Refused { .. } => None,
     }
 }
@@ -1975,7 +1976,7 @@ async fn handle_image_generate(
             )
         }
     };
-    match engine.start(request) {
+    match engine.start(request).await {
         Ok(mut rx) => {
             let stream = async_stream::stream! {
                 while let Some(event) = rx.recv().await {
@@ -3100,7 +3101,7 @@ async fn handle_control_activate_model(
                 serde_json::json!({"error": reason}),
             )
         }
-        RouteVia::Peer { .. } => {
+        RouteVia::Peer { .. } | RouteVia::PublicPool { .. } => {
             if req.unload_others {
                 if let Some(activator) = monitor.model_activator.as_ref() {
                     if let Err(err) = activator(ModelActivationOp::UnloadIdle).await {
@@ -3114,12 +3115,17 @@ async fn handle_control_activate_model(
             }
             let display_model = resolved.unwrap_or(model_name);
             let resident_models = resident_names.await;
+            let route = if matches!(decision.via, RouteVia::PublicPool { .. }) {
+                "public-pool"
+            } else {
+                "peer"
+            };
             control_response(
                 StatusCode::OK,
                 serde_json::json!({
                     "status": "remote",
                     "model": display_model,
-                    "route": "peer",
+                    "route": route,
                     "resident_models": resident_models,
                 }),
             )
@@ -3247,7 +3253,14 @@ async fn handle_control_activate_model(
             };
             // Prewarming uses the same local GPU scheduler as inference and images.
             let activation_result = match &monitor.queue {
-                Some(queue) => match queue.try_acquire(crate::router::queue::QueueCaller::Local) {
+                Some(queue) => match queue
+                    .acquire_preempting_public(
+                        crate::router::queue::QueueCaller::Local,
+                        false,
+                        std::time::Duration::from_secs(3),
+                    )
+                    .await
+                {
                     Some(_permit) => activator(activation_op).await,
                     None => Err(phase_protocol::WorkerError::Capacity),
                 },
@@ -5692,7 +5705,7 @@ fn parse_ollama_options(
 /// a network peer never exceed [`MAX_REMOTE_MAX_TOKENS`].
 fn max_tokens_for_route(via: &RouteVia, requested: u32) -> u32 {
     match via {
-        RouteVia::Peer { .. } => requested.min(MAX_REMOTE_MAX_TOKENS),
+        RouteVia::Peer { .. } | RouteVia::PublicPool { .. } => requested.min(MAX_REMOTE_MAX_TOKENS),
         RouteVia::Local | RouteVia::TrustedCircleSharded | RouteVia::Refused { .. } => requested,
     }
 }
@@ -5739,6 +5752,10 @@ async fn handle_generate(
     let telemetry_guard = monitor.telemetry.begin("generate", "resolving");
 
     let local_only = parse_local_only(&headers);
+    if parse_public_only(&headers) {
+        telemetry_guard.fail_unresolved("refused");
+        return invalid_request_response("x-lucid-public-only is only supported on chat endpoints");
+    }
 
     // Route decision. Refusals short-circuit to 503 without ever
     // touching the worker.
@@ -6181,7 +6198,14 @@ async fn handle_chat(
             return invalid_request_response(REMOTE_INPUT_TOO_LARGE);
         }
         Err(e) => {
-            tracing::error!(error = %e, "router dispatch failed");
+            if matches!(decision.via, RouteVia::PublicPool { .. }) {
+                tracing::warn!(
+                    reason = "public_dispatch_error",
+                    "public pool chat dispatch failed"
+                );
+            } else {
+                tracing::error!(error = %e, "router dispatch failed");
+            }
             telemetry_guard.fail("dispatch_error");
             return (StatusCode::INTERNAL_SERVER_ERROR, public_dispatch_error(&e)).into_response();
         }
@@ -6568,6 +6592,11 @@ async fn run_embedding(
     input: Vec<String>,
 ) -> Result<EmbedOutcome, Box<Response>> {
     let local_only = parse_local_only(headers);
+    if parse_public_only(headers) {
+        return Err(Box::new(invalid_request_response(
+            "x-lucid-public-only is only supported on chat endpoints",
+        )));
+    }
 
     // Route decision. Refusals short-circuit to 503 before we build a
     // manifest or touch a worker — identical to handle_chat.

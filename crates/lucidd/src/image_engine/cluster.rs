@@ -477,7 +477,8 @@ impl ImageCluster {
         let workload = self.gate().try_image().context("GPU in use by text RPC")?;
         let permit = engine
             .queue
-            .try_acquire_exclusive(QueueCaller::Peer(peer))
+            .acquire_preempting_public(QueueCaller::Peer(peer), true, Duration::from_secs(3))
+            .await
             .context("GPU busy")?;
         if let Some(activate) = &engine.text_activator {
             activate(ModelActivationOp::UnloadForImage).await?;

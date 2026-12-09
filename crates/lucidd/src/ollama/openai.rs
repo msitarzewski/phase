@@ -469,7 +469,14 @@ pub(super) async fn handle_chat_completions(
             return bad_request(REMOTE_INPUT_TOO_LARGE);
         }
         Err(error) => {
-            tracing::error!(error = %error, "router dispatch failed");
+            if matches!(decision.via, RouteVia::PublicPool { .. }) {
+                tracing::warn!(
+                    reason = "public_dispatch_error",
+                    "public pool OpenAI chat dispatch failed"
+                );
+            } else {
+                tracing::error!(error = %error, "router dispatch failed");
+            }
             telemetry_guard.fail("dispatch_error");
             return openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -805,6 +812,38 @@ pub(super) async fn handle_models(
         );
     }
     let local_only = parse_local_only(&headers);
+    let public_only = parse_public_only(&headers);
+    if local_only && public_only {
+        return bad_request("x-lucid-local-only and x-lucid-public-only cannot both be set");
+    }
+    if public_only {
+        let mut data = Vec::new();
+        if state.node_config.snapshot().public_consume_enabled {
+            let mut seen = std::collections::HashSet::new();
+            for (peer, caps) in state.registry.public_pool_offers().await {
+                if state.router.classify_remote_provider(&peer)
+                    != Some(crate::router::PeerTier::PublicPool)
+                {
+                    continue;
+                }
+                if !seen.insert(caps.model_cid) {
+                    continue;
+                }
+                data.push(serde_json::json!({
+                    "id": caps.model_id,
+                    "object": "model",
+                    "created": caps.advertised_at / 1_000,
+                    "owned_by": "lucid",
+                    "context_length": caps.context_length.max(1),
+                    "max_output_tokens": MAX_REMOTE_MAX_TOKENS.min(caps.context_length.max(1)),
+                    "tools": false,
+                    "vision": false,
+                    "x_lucid_access": "public-pool",
+                }));
+            }
+        }
+        return Json(serde_json::json!({"object": "list", "data": data})).into_response();
+    }
     let local_models = state.registry.local_models_async().await;
     let network_models = if local_only {
         Vec::new()

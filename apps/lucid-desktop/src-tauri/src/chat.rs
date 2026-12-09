@@ -676,6 +676,8 @@ async fn stream_chat_with_tools(
         .timeout(CHAT_REQUEST_TIMEOUT);
     if local_only {
         request = request.header("X-Lucid-Local-Only", "true");
+    } else if public_request {
+        request = request.header("X-Lucid-Public-Only", "true");
     }
 
     let response = request.send().await.map_err(|error| {

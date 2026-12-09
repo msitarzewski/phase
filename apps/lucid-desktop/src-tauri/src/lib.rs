@@ -1969,16 +1969,24 @@ async fn download_starter_model(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     id: String,
+    verify_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     if !valid_starter_model_id(&id) {
         return Err("Unknown starter model".to_string());
     }
-    // The explicit Download click is the user's permission for this model.
+    let verify_only = verify_only.unwrap_or(false);
+    // The explicit Download click is the user's permission for downloading;
+    // Finish Setup passes verify_only=true and never initiates a download.
     starter_models_action(
         &window,
         &app,
         &ctrl,
-        serde_json::json!({"action": "download", "id": id, "confirm_permission": true}),
+        serde_json::json!({
+            "action": "download",
+            "id": id,
+            "confirm_permission": !verify_only,
+            "verify_only": verify_only
+        }),
     )
     .await
 }

@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -42,7 +42,25 @@ const MAX_TOKENS: u32 = 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_MODELS: usize = 256;
 const MAX_CATALOG_REQUESTS: usize = 32;
+const MAX_CHAT_CATALOG_REQUESTS: usize = 64;
+const MAX_GLOBAL_CONCURRENT_STREAMS: usize = 64;
+const MAX_GATEWAY_CONNECTIONS: usize = 256;
+const GATEWAY_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UPSTREAM_FRAME: usize = 64 * 1024;
+
+/// Normalize a client IP into a rate-limit bucket key: exact IPv4 (/32) or
+/// IPv6 /64 prefix so a single IPv6 host cannot spray /128 addresses to
+/// exhaust `max_tracked_ips` and lock out other users.
+fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let masked = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+            IpAddr::V6(Ipv6Addr::from(masked))
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PublicModel {
@@ -137,6 +155,8 @@ pub struct WebGatewayState {
     config: WebGatewayConfig,
     limits: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
     catalog_slots: Arc<Semaphore>,
+    chat_catalog_slots: Arc<Semaphore>,
+    global_stream_slots: Arc<Semaphore>,
 }
 
 impl WebGatewayState {
@@ -158,11 +178,13 @@ impl WebGatewayState {
             config,
             limits: Arc::new(Mutex::new(HashMap::new())),
             catalog_slots: Arc::new(Semaphore::new(MAX_CATALOG_REQUESTS)),
+            chat_catalog_slots: Arc::new(Semaphore::new(MAX_CHAT_CATALOG_REQUESTS)),
+            global_stream_slots: Arc::new(Semaphore::new(MAX_GLOBAL_CONCURRENT_STREAMS)),
         })
     }
 
     fn client_ip(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<IpAddr, GatewayError> {
-        if self.config.trusted_proxy == Some(peer.ip()) {
+        if self.config.trusted_proxy.map(|ip| ip.to_canonical()) == Some(peer.ip().to_canonical()) {
             let mut values = headers.get_all("x-forwarded-for").iter();
             let value = values.next().ok_or(GatewayError)?;
             if values.next().is_some() {
@@ -176,18 +198,22 @@ impl WebGatewayState {
                 .ok_or(GatewayError)?
                 .trim()
                 .parse::<IpAddr>()
-                .map(|ip| ip.to_canonical())
+                .map(rate_limit_key)
                 .map_err(|_| GatewayError);
         }
-        Ok(peer.ip().to_canonical())
+        Ok(rate_limit_key(peer.ip()))
     }
 
     fn admit(&self, ip: IpAddr) -> Result<Lease, u64> {
+        let key = rate_limit_key(ip);
+        let global_permit = Arc::clone(&self.global_stream_slots)
+            .try_acquire_owned()
+            .map_err(|_| 1_u64)?;
         let burst = f64::from(self.config.burst);
         let refill = self.config.refill_per_second;
         let mut buckets = self.limits.lock().map_err(|_| 1_u64)?;
         let now = Instant::now();
-        if !buckets.contains_key(&ip) && buckets.len() >= self.config.max_tracked_ips {
+        if !buckets.contains_key(&key) && buckets.len() >= self.config.max_tracked_ips {
             // Evict only fully replenished inactive entries: rotating IPs must
             // not reset a depleted bucket or lose an active stream lease.
             let evict = buckets
@@ -201,7 +227,7 @@ impl WebGatewayState {
                 return Err(1);
             }
         }
-        let bucket = buckets.entry(ip).or_insert(Bucket {
+        let bucket = buckets.entry(key).or_insert(Bucket {
             tokens: burst,
             updated: now,
             active: 0,
@@ -218,7 +244,8 @@ impl WebGatewayState {
         bucket.active += 1;
         Ok(Lease {
             limits: Arc::clone(&self.limits),
-            ip,
+            ip: key,
+            _global_permit: global_permit,
         })
     }
 }
@@ -238,6 +265,7 @@ impl Bucket {
 struct Lease {
     limits: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
     ip: IpAddr,
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for Lease {
@@ -347,12 +375,25 @@ fn sanitize_models(models: Vec<PublicModel>) -> Vec<PublicModel> {
         .collect()
 }
 
+async fn public_models_bounded(
+    state: &WebGatewayState,
+    slots: &Semaphore,
+    deadline: Instant,
+) -> Result<Vec<PublicModel>, GatewayError> {
+    let _slot = slots.try_acquire().map_err(|_| GatewayError)?;
+    timeout_at(deadline, state.backend.models())
+        .await
+        .map_err(|_| GatewayError)?
+        .map(sanitize_models)
+}
+
 async fn public_models(state: &WebGatewayState) -> Result<Vec<PublicModel>, GatewayError> {
-    let _slot = state
-        .catalog_slots
-        .try_acquire()
-        .map_err(|_| GatewayError)?;
-    state.backend.models().await.map(sanitize_models)
+    public_models_bounded(
+        state,
+        &state.catalog_slots,
+        Instant::now() + CATALOG_TIMEOUT,
+    )
+    .await
 }
 
 async fn health(State(state): State<WebGatewayState>) -> Response {
@@ -426,7 +467,7 @@ async fn chat(
     };
     let start = Instant::now();
     let deadline = start + state.config.request_timeout;
-    match public_models(&state).await {
+    match public_models_bounded(&state, &state.chat_catalog_slots, deadline).await {
         Ok(models) if models.iter().any(|m| m.id == input.model) => {}
         Ok(_) => {
             return error(
@@ -444,9 +485,9 @@ async fn chat(
             .unwrap_or(u64::from(MAX_TOKENS))
             .min(u64::from(MAX_TOKENS)) as u32,
     };
-    let upstream = match state.backend.chat(request).await {
-        Ok(stream) => stream,
-        Err(_) => return upstream_error(),
+    let upstream = match timeout_at(deadline, state.backend.chat(request)).await {
+        Ok(Ok(stream)) => stream,
+        _ => return upstream_error(),
     };
     let events = async_stream::stream! {
         // Moving the lease into the body releases concurrency even when the
@@ -526,6 +567,7 @@ impl GatewayBackend for LoopbackGatewayBackend {
         let response = self
             .client
             .get(format!("{}/v1/models", self.base))
+            .header("x-lucid-public-only", "true")
             .send()
             .await
             .map_err(|_| GatewayError)?;
@@ -574,17 +616,18 @@ impl GatewayBackend for LoopbackGatewayBackend {
             .send()
             .await
             .map_err(|_| GatewayError)?;
+        let routed_via_ok = response
+            .headers()
+            .get("x-lucid-routed-via")
+            .and_then(|v| v.to_str().ok())
+            == Some("public-pool");
+        let route_header_ok = match response.headers().get("x-lucid-route") {
+            Some(v) => v.to_str().ok() == Some("public-pool"),
+            None => true,
+        };
         if !response.status().is_success()
-            || (response
-                .headers()
-                .get("x-lucid-route")
-                .and_then(|v| v.to_str().ok())
-                != Some("public-pool")
-                && response
-                    .headers()
-                    .get("x-lucid-routed-via")
-                    .and_then(|v| v.to_str().ok())
-                    != Some("public-pool"))
+            || !routed_via_ok
+            || !route_header_ok
             || !response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -674,6 +717,130 @@ impl GatewayBackend for LoopbackGatewayBackend {
             }
             Err(GatewayError)?;
         }))
+    }
+}
+
+struct TokioHyperIo(tokio::net::TcpStream);
+
+impl hyper::rt::Read for TokioHyperIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        let cap = buf.remaining().min(8192);
+        let mut tmp = [0u8; 8192];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut tmp[..cap]);
+        match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                buf.put_slice(read_buf.filled());
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl hyper::rt::Write for TokioHyperIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+    }
+}
+
+#[derive(Clone, Default)]
+struct TokioHyperTimer;
+
+struct TokioHyperSleep(Pin<Box<tokio::time::Sleep>>);
+
+impl std::future::Future for TokioHyperSleep {
+    type Output = ();
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+impl hyper::rt::Sleep for TokioHyperSleep {}
+
+impl hyper::rt::Timer for TokioHyperTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        Box::pin(TokioHyperSleep(Box::pin(tokio::time::sleep(duration))))
+    }
+
+    fn sleep_until(&self, deadline: std::time::Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        Box::pin(TokioHyperSleep(Box::pin(tokio::time::sleep_until(
+            Instant::from_std(deadline),
+        ))))
+    }
+}
+
+/// Serve the stateless web chat gateway with bounded concurrent TCP
+/// connections, an active HTTP/1 header-read timeout (blocking slowloris),
+/// disabled keep-alive idle sockets, and a total per-connection deadline.
+pub async fn serve_web_gateway(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    request_timeout: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    use tower::Service as _;
+
+    let conn_cap = Arc::new(Semaphore::new(MAX_GATEWAY_CONNECTIONS));
+    let conn_deadline = request_timeout.saturating_add(Duration::from_secs(15));
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.wait_for(|v| *v) => break,
+            res = listener.accept() => res,
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let Ok(permit) = Arc::clone(&conn_cap).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let app = router.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io = TokioHyperIo(stream);
+            let svc =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let mut app = app.clone();
+                    async move {
+                        let mut req = req.map(axum::body::Body::new);
+                        req.extensions_mut().insert(ConnectInfo(peer_addr));
+                        app.call(req).await
+                    }
+                });
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioHyperTimer)
+                .header_read_timeout(GATEWAY_HEADER_READ_TIMEOUT)
+                .keep_alive(false)
+                .serve_connection(io, svc);
+            let _ = timeout(conn_deadline, conn).await;
+        });
     }
 }
 

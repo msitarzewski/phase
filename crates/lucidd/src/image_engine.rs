@@ -1069,7 +1069,8 @@ impl ImageEngine {
         crate::runtime_manager::managed_sd_cli_available()?;
         let _permit = self
             .queue
-            .try_acquire_exclusive(QueueCaller::Local)
+            .acquire_preempting_public(QueueCaller::Local, true, std::time::Duration::from_secs(3))
+            .await
             .context("GPU is busy with another workload")?;
         let mut config = read_config(&self.state)?;
         if config.managed_runtime {
@@ -1377,7 +1378,10 @@ impl ImageEngine {
     /// Acquire shared GPU exclusivity before starting a background worker.
     /// Dropping the HTTP body cancels the job and the permit remains held
     /// until the stopped worker has actually returned its terminal receipt.
-    pub fn start(self: &Arc<Self>, request: GenerateRequest) -> Result<mpsc::Receiver<Value>> {
+    pub async fn start(
+        self: &Arc<Self>,
+        request: GenerateRequest,
+    ) -> Result<mpsc::Receiver<Value>> {
         request.validate()?;
         ensure!(
             matches!(
@@ -1420,7 +1424,8 @@ impl ImageEngine {
             .context("GPU is in use by text RPC")?;
         let permit = self
             .queue
-            .try_acquire_exclusive(QueueCaller::Local)
+            .acquire_preempting_public(QueueCaller::Local, true, std::time::Duration::from_secs(3))
+            .await
             .context("GPU is busy with another workload")?;
         let (tx, rx) = mpsc::channel(16);
         let engine = Arc::clone(self);
@@ -1858,6 +1863,7 @@ mod tests {
                     reference_data_url: None,
                     execution: ImageRoute::Local,
                 })
+                .await
                 .unwrap();
             let pid = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
