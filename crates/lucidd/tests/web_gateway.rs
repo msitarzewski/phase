@@ -885,6 +885,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     let html = body(response).await;
     assert!(html.contains("Cluster Verified"));
     assert!(html.contains("id=\"web-toggle\""));
+    assert!(html.contains("id=\"new-chat\""));
+    assert!(html.contains("100dvh"));
     assert!(html.contains("createShieldIcon"));
     assert!(!html.contains("innerHTML"));
 }

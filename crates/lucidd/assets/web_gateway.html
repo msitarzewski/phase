@@ -9,10 +9,13 @@
 :root { color-scheme: light dark; --bg: #f8f9fb; --panel: #fff; --ink: #171b22; --muted: #5e6977; --line: #dfe3e9; --accent: #1759c2; --soft: #edf3ff; }
 @media (prefers-color-scheme: dark) { :root { --bg:#101217; --panel:#181b21; --ink:#f3f4f7; --muted:#a4adbc; --line:#30343d; --accent:#8ab4ff; --soft:#202d45; } }
 * { box-sizing:border-box; }
-body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-header { background:var(--panel); border-bottom:1px solid var(--line); padding:14px clamp(16px,4vw,48px); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+html { height:100%; }
+body { margin:0; height:100vh; height:100dvh; display:flex; flex-direction:column; overflow:hidden; background:var(--bg); color:var(--ink); font:15px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+header { flex:0 0 auto; background:var(--panel); border-bottom:1px solid var(--line); padding:12px clamp(16px,4vw,48px); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
 .brand { display:flex; align-items:center; gap:9px; font-size:19px; font-weight:750; letter-spacing:.18em; }
 .brand svg { width:24px; height:24px; color:var(--accent); }
+.new-chat { display:inline-flex; align-items:center; gap:5px; font-size:13px; padding:7px 12px; }
+.new-chat svg { width:14px; height:14px; flex:0 0 auto; }
 select,textarea,button { font:inherit; color:inherit; }
 select,button,.download { border:1px solid var(--line); background:var(--panel); padding:8px 12px; border-radius:9px; }
 select { max-width: min(240px, 75vw); }
@@ -22,17 +25,17 @@ button:focus-visible,a:focus-visible,select:focus-visible { outline:2px solid va
 textarea:focus,textarea:focus-visible { outline:none; }
 .pill,.meta { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:600; color:var(--muted); border:1px solid var(--line); padding:3px 10px; border-radius:999px; width:fit-content; }
 .pill svg,.meta svg,.pulse svg,.web-btn svg { width:14px; height:14px; flex:0 0 auto; }
-.pulse { margin:14px auto 0; display:flex; align-items:center; gap:7px; flex-wrap:wrap; justify-content:center; font-size:13px; font-weight:650; color:var(--accent); background:var(--soft); border:1px solid var(--line); padding:6px 14px; border-radius:999px; width:fit-content; }
+.pulse { flex:0 0 auto; margin:10px auto 0; display:flex; align-items:center; gap:7px; flex-wrap:wrap; justify-content:center; font-size:13px; font-weight:650; color:var(--accent); background:var(--soft); border:1px solid var(--line); padding:6px 14px; border-radius:999px; width:fit-content; }
 .pulse-dot { width:8px; height:8px; border-radius:50%; background:#157f4b; box-shadow:0 0 0 3px #157f4b28; flex:0 0 auto; }
 .pulse-verified { display:inline-flex; align-items:center; gap:4px; color:#157f4b; font-size:12px; font-weight:700; }
 @media (prefers-color-scheme: dark) { .pulse-dot { background:#5de29a; box-shadow:0 0 0 3px #5de29a28; } .pulse-verified { color:#5de29a; } }
 .download { margin-left:auto; border-color:transparent; background:var(--ink); color:var(--panel); }
-main { width:min(100% - 32px, 820px); margin:24px auto; }
-.notice { display:flex; gap:14px; align-items:flex-start; background:var(--soft); border:1px solid var(--line); padding:14px 16px; border-radius:12px; font-size:13px; }
+main { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; width:min(100% - 32px, 820px); margin:0 auto; padding-top:12px; }
+.notice { flex:0 0 auto; display:flex; gap:14px; align-items:flex-start; background:var(--soft); border:1px solid var(--line); padding:12px 14px; border-radius:12px; font-size:13px; }
 .notice p { margin:0; flex:1; }
 .notice button { padding:2px 9px; background:transparent; }
 [hidden] { display:none !important; }
-#transcript { min-height: min(48vh, 440px); display:flex; flex-direction:column; gap:24px; padding:32px 0; overflow-wrap:anywhere; }
+#transcript { flex:1 1 auto; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; display:flex; flex-direction:column; gap:24px; padding:20px 2px 24px; overflow-wrap:anywhere; }
 .empty { text-align:center; margin:auto; max-width:440px; color:var(--muted); }
 .empty h1 { font-size:clamp(28px,5vw,40px); letter-spacing:-.045em; line-height:1.15; color:var(--ink); margin:0 0 14px; }
 .turn { display:flex; flex-direction:column; gap:6px; }
@@ -70,16 +73,17 @@ main { width:min(100% - 32px, 820px); margin:24px auto; }
 .web-note { font-size:12px; color:var(--muted); margin:0 0 2px; }
 .web-btn { display:inline-flex; align-items:center; gap:5px; font-size:13px; padding:7px 11px; }
 .web-btn[aria-pressed="true"] { color:var(--accent); background:var(--soft); border-color:var(--accent); }
-.composer { border:1px solid var(--line); background:var(--panel); padding:12px; border-radius:17px; box-shadow:0 8px 28px #00000008; transition:border-color .15s,box-shadow .15s; }
+.dock { flex:0 0 auto; padding:8px 0 max(10px, env(safe-area-inset-bottom)); background:var(--bg); }
+.composer { border:1px solid var(--line); background:var(--panel); padding:10px 12px; border-radius:17px; box-shadow:0 8px 28px #00000008; transition:border-color .15s,box-shadow .15s; }
 .composer:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px #1759c222,0 8px 28px #00000008; }
 @media (prefers-color-scheme: dark) { .composer:focus-within { box-shadow:0 0 0 3px #8ab4ff28,0 8px 28px #00000024; } }
-textarea { width:100%; min-height:88px; resize:vertical; border:0; background:transparent; padding:8px; }
+textarea { width:100%; min-height:60px; max-height:180px; resize:none; border:0; background:transparent; padding:6px 8px; }
 .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 #status { flex:1; color:var(--muted); font-size:12px; }
 #send { background:var(--ink); color:var(--panel); border-color:transparent; }
-footer { text-align:center; margin:16px 0; font-size:12px; color:var(--muted); }
+footer { text-align:center; margin:8px 0 0; font-size:12px; color:var(--muted); }
 footer a { color:var(--accent); }
-@media(max-width:600px) { header { gap:9px; } .download { margin-left:0; } main { margin-top:16px; } }
+@media(max-width:600px) { header { gap:8px; padding:10px 14px; } .download { margin-left:0; } main { width:calc(100% - 20px); padding-top:8px; } textarea { min-height:52px; } }
 </style>
 </head>
 <body>
@@ -87,6 +91,7 @@ footer a { color:var(--accent); }
   <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2 22 8v8l-10 6L2 16V8zM2 8l10 6 10-6M12 14v8"/></svg>LUCID</div>
   <label for="model" hidden>Model</label>
   <select id="model" aria-label="Choose public model" disabled><option>Loading models…</option></select>
+  <button id="new-chat" class="new-chat" type="button" title="Start a new chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>New Chat</span></button>
   <span class="pill" title="Ephemeral session identity · Cryptographic Ed25519 receipts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>Public Pool · Pseudonymous</span>
   <a class="download" href="https://phasebased.net/">Download LUCID</a>
 </header>
@@ -99,28 +104,35 @@ footer a { color:var(--accent); }
   <section id="transcript" aria-label="Chat transcript">
     <div class="empty" id="empty"><h1>Ask the community.</h1><p>Try live AI inference on the LUCID Public Pool. No installation or account required.</p></div>
   </section>
-  <div class="composer">
-    <label for="prompt" hidden>Message</label>
-    <textarea id="prompt" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
-    <div class="controls">
-      <button id="web-toggle" class="web-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Web</span></button>
-      <span id="status" role="status" aria-live="polite">Connecting to the Public Pool…</span>
-      <button id="clear" type="button">Clear chat</button>
-      <button id="stop" type="button" disabled>Stop</button>
-      <button id="send" type="button" disabled>Send</button>
+  <div class="dock">
+    <div class="composer">
+      <label for="prompt" hidden>Message</label>
+      <textarea id="prompt" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
+      <div class="controls">
+        <button id="web-toggle" class="web-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Web</span></button>
+        <span id="status" role="status" aria-live="polite">Connecting to the Public Pool…</span>
+        <button id="stop" type="button" disabled>Stop</button>
+        <button id="send" type="button" disabled>Send</button>
+      </div>
     </div>
+    <footer>Want private AI? <a href="https://phasebased.net/">Download LUCID — run privately on your own hardware &amp; Circle.</a></footer>
   </div>
-  <footer>Want private AI? <a href="https://phasebased.net/">Download LUCID — run privately on your own hardware &amp; Circle.</a></footer>
 </main>
 <script>
 "use strict";
 {
 const byId = id => document.getElementById(id);
 const model = byId("model"), prompt = byId("prompt"), transcript = byId("transcript");
-const send = byId("send"), stop = byId("stop"), clear = byId("clear"), status = byId("status"), webToggle = byId("web-toggle");
+const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), status = byId("status"), webToggle = byId("web-toggle");
 const history = [];
 let controller = null, loaded = false, webEnabled = false;
 const textLimit = 16384;
+function isNearBottom() {
+  return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
+}
+function scrollToBottom(force) {
+  if (force || isNearBottom()) transcript.scrollTop = transcript.scrollHeight;
+}
 function createShieldIcon() {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -142,7 +154,7 @@ function updateControls() {
   send.disabled = !loaded || controller !== null || !prompt.value.trim();
   stop.disabled = controller === null;
   model.disabled = !loaded || controller !== null;
-  clear.disabled = controller !== null;
+  if (newChat) newChat.disabled = controller !== null;
   if (webToggle) webToggle.disabled = controller !== null;
 }
 function turn(role, label, content) {
@@ -355,6 +367,7 @@ async function chat() {
   chip.className = "meta";
   chip.textContent = webEnabled ? "Public Pool · Searching web…" : "Public Pool · Streaming · Receipt pending";
   reply.box.append(chip);
+  scrollToBottom(true);
   const useWeb = webEnabled;
   controller = new AbortController();
   prompt.value = "";
@@ -364,7 +377,12 @@ async function chat() {
   const scheduleRender = () => {
     if (renderScheduled) return;
     renderScheduled = true;
-    window.requestAnimationFrame(() => { renderScheduled = false; renderAssistant(reply.text, rawReply); });
+    window.requestAnimationFrame(() => {
+      renderScheduled = false;
+      const stick = isNearBottom();
+      renderAssistant(reply.text, rawReply);
+      if (stick) scrollToBottom(true);
+    });
   };
   const processFrame = frame => {
     const payload = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
@@ -391,6 +409,7 @@ async function chat() {
       sourcesBox.hidden = sourcesBox.childElementCount === 0;
       chip.textContent = "Public Pool · Streaming · Receipt pending";
       status.textContent = "Web grounded · Streaming…";
+      scrollToBottom(false);
     }
     if (typeof event.web_notice === "string" && event.web_notice) {
       const note = document.createElement("p");
@@ -418,6 +437,7 @@ async function chat() {
         chip.title = "Cryptographically signed Ed25519 execution receipt verified by this gateway";
       }
       chip.append(document.createTextNode("Public Pool · " + verification + elapsed));
+      scrollToBottom(false);
       if (event.error) {
         status.textContent = "Response interrupted. Try again.";
       } else {
@@ -483,7 +503,7 @@ if (webToggle) {
     }
   });
 }
-clear.addEventListener("click", reset);
+if (newChat) newChat.addEventListener("click", reset);
 stop.addEventListener("click", () => controller?.abort());
 send.addEventListener("click", chat);
 prompt.addEventListener("input", updateControls);
