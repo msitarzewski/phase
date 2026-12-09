@@ -4252,6 +4252,8 @@ async fn public_pool_settings_and_headers_fail_closed() {
         serde_json::json!(false)
     );
 
+    assert_eq!(status_json["public_donate_bridged_capabilities"], false);
+
     // Independent opt-in updates persist via /api/lucid/settings.
     let updated = send_with_bearer(
         &app,
@@ -4261,7 +4263,8 @@ async fn public_pool_settings_and_headers_fail_closed() {
         Some(serde_json::json!({
             "public_consume_enabled": true,
             "public_donate_enabled": true,
-            "public_donate_cluster_models": true
+            "public_donate_cluster_models": true,
+            "public_donate_bridged_capabilities": true
         })),
     )
     .await;
@@ -4280,6 +4283,8 @@ async fn public_pool_settings_and_headers_fail_closed() {
         updated_json["public_donate_cluster_models"],
         serde_json::json!(true)
     );
+
+    assert_eq!(updated_json["public_donate_bridged_capabilities"], true);
 
     // Tor mode refuses public_donate_enabled: true with 409 Conflict.
     let (_tor_temp, tor_app, tor_token, _, _, _) =
@@ -4302,6 +4307,15 @@ async fn public_pool_settings_and_headers_fail_closed() {
     )
     .await;
     assert_eq!(tor_cluster.status, StatusCode::CONFLICT);
+    let tor_bridge = send_with_bearer(
+        &tor_app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&tor_token),
+        Some(serde_json::json!({"public_donate_bridged_capabilities": true})),
+    )
+    .await;
+    assert_eq!(tor_bridge.status, StatusCode::CONFLICT);
 
     // X-Lucid-Local-Only + X-Lucid-Public-Only fails closed with 400.
     let conflict_req = Request::builder()
@@ -4374,9 +4388,7 @@ async fn capability_public_fallback_requires_explicit_consent() {
             "capability_id":"image.generate", "params":{"prompt":"private"}
         }))
         .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(HEADER_NO_PUBLIC_FALLBACK, HeaderValue::from_static("true"));
-    let response = public_capability_approval(&request, &headers, 2).expect("approval required");
+    let response = public_capability_approval(&request, 2).expect("approval required");
     assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
     let value: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 8192)
@@ -4391,23 +4403,38 @@ async fn capability_public_fallback_requires_explicit_consent() {
             "capability_id":"image.generate","provider_count":2
         })
     );
-    assert!(public_capability_approval(&request, &headers, 0).is_none());
+    assert!(public_capability_approval(&request, 0).is_none());
     request.allow_public_pool = Some(true);
-    assert!(public_capability_approval(&request, &headers, 2).is_none());
-    request.allow_public_pool = None;
-    headers.insert(
-        HEADER_ALLOW_PUBLIC_CAPABILITY,
-        HeaderValue::from_static("true"),
-    );
-    assert!(public_capability_approval(&request, &headers, 2).is_none());
-    headers.clear();
+    assert!(public_capability_approval(&request, 2).is_none());
     request.allow_public_pool = Some(false);
     assert_eq!(
-        public_capability_approval(&request, &headers, 2)
-            .unwrap()
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
+        public_capability_approval(&request, 2).unwrap().status(),
+        StatusCode::PRECONDITION_REQUIRED
     );
+}
+
+#[test]
+fn restrictive_routing_headers_fail_closed_on_ambiguous_values() {
+    for (name, parse) in [
+        (
+            HEADER_LOCAL_ONLY,
+            parse_local_only as fn(&HeaderMap) -> bool,
+        ),
+        (HEADER_NO_PUBLIC_FALLBACK, parse_no_public_fallback),
+    ] {
+        let mut headers = HeaderMap::new();
+        assert!(!parse(&headers));
+        headers.insert(name, HeaderValue::from_static("false"));
+        assert!(!parse(&headers));
+        headers.append(name, HeaderValue::from_static("false"));
+        assert!(parse(&headers));
+        for value in ["true", "false, true", "unknown", ""] {
+            headers.insert(name, HeaderValue::from_static(value));
+            assert!(parse(&headers), "{name}: {value}");
+        }
+        headers.insert(name, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(parse(&headers));
+    }
 }
 
 async fn capability_http_request(
@@ -4461,6 +4488,7 @@ async fn capability_catalog_and_native_invocation_reuse_local_chat() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(catalog["capabilities"][0]["capability_id"], "text.generate");
     assert_eq!(catalog["capabilities"][0]["route"], "local");
+    assert_eq!(catalog["capabilities"][0]["source"], "native");
     let (status, headers, result) = capability_http_request(
         &app,
         token.trim(),
@@ -4523,6 +4551,7 @@ async fn capability_http_routes_local_bridge_and_validates_output() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(catalog["bridged_providers"][0]["provider_id"], "worker-a");
     assert_eq!(catalog["capabilities"][0]["model_id"], "translate-v1");
+    assert_eq!(catalog["capabilities"][0]["source"], "bridge");
     assert!(!catalog.to_string().contains("callback-secret"));
     let (status, headers, value) = capability_http_request(&app, token, Method::POST, "/api/lucid/capabilities/invoke", serde_json::json!({"capability_id":"text.translate","params":{"text":"hello","src":"en","dst":"fr"}})).await;
     assert_eq!(status, StatusCode::OK, "{value}");
@@ -4574,6 +4603,18 @@ async fn scoped_bridge_tokens_are_rejected_outside_bridge_and_require_loopback()
         .await;
         assert_eq!(response.status, StatusCode::FORBIDDEN, "{path}");
     }
+    let denied = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&bridge),
+        Some(serde_json::json!({"public_donate_bridged_capabilities": true})),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    let status =
+        send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&control), None).await;
+    assert_eq!(status.json()["public_donate_bridged_capabilities"], false);
     let body = serde_json::json!({
         "provider_id": "racksworth",
         "provider_name": "Racksworth",
@@ -4720,4 +4761,103 @@ async fn scoped_bridge_tokens_are_rejected_outside_bridge_and_require_loopback()
             .status,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn capability_http_disconnect_cancels_bridge_job_and_recycles_slot() {
+    use crate::router::queue::QueueCaller;
+    use axum::{extract::Path, routing::delete};
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, sync::mpsc};
+
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<String>();
+    let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<String>();
+    let worker = Router::new()
+        .route(
+            "/v1/bridge/invoke",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let started_tx = started_tx.clone();
+                    async move {
+                        assert_eq!(headers[header::AUTHORIZATION], "Bearer callback-secret");
+                        started_tx
+                            .send(body["job_id"].as_str().unwrap().to_owned())
+                            .unwrap();
+                        std::future::pending::<StatusCode>().await
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/bridge/jobs/:id",
+            delete(move |headers: HeaderMap, Path(id): Path<String>| {
+                let cancel_tx = cancel_tx.clone();
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer callback-secret");
+                    cancel_tx.send(id).unwrap();
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_address = listener.local_addr().unwrap();
+    let worker_task = tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap();
+    });
+    let queue = SlotQueue::new(Default::default(), || 1);
+    let app_queue = queue.clone();
+    let (app, temp) = test_app_with_bind(
+        |_| None,
+        "llama.cpp",
+        None,
+        |router| router.with_slot_queue(app_queue),
+        true,
+    )
+    .await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let token = token.trim();
+    let (status, _, _) = capability_http_request(&app, token, Method::POST, "/api/lucid/bridge/register", serde_json::json!({
+        "provider_id":"worker-a", "provider_name":"Racksworth", "callback_url":format!("http://{worker_address}"), "callback_token":"callback-secret",
+        "capabilities":[{"capability_id":"text.translate","model_id":"translate-v1","display_name":"Translator","input_mimes":[],"output_mime":"text/plain","max_input_bytes":4096,"max_output_bytes":4096,"estimated_memory_mib":100,"public_share_eligible":false,"share_scope":"local_only"}]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let daemon_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    // Drop an actual HTTP/1.1 TCP client after the callback begins, not just
+    // an invocation future, mirroring Desktop Stop while awaiting the reply.
+    let body =
+        serde_json::json!({"capability_id":"text.translate","params":{"text":"hello"}}).to_string();
+    let request = format!(
+        "POST /api/lucid/capabilities/invoke HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let timeout = Duration::from_secs(5);
+    let started = tokio::time::timeout(timeout, started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queue.stats().active_slots, 1);
+    drop(stream);
+    let cancelled = tokio::time::timeout(timeout, cancel_rx.recv())
+        .await
+        .expect("HTTP disconnect must trigger DELETE")
+        .unwrap();
+    assert_eq!(cancelled, started);
+    let _permit = tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(permit) = queue.try_acquire(QueueCaller::Local) {
+                break permit;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("404 cancellation acknowledgement must release the slot");
+    daemon_task.abort();
+    worker_task.abort();
 }

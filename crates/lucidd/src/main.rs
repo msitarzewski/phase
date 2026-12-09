@@ -1308,8 +1308,9 @@ fn start_reachability_maintenance(
             // Whole-model public donations and consumption are two separate
             // live opt-ins. An empty approved offer set never registers.
             let now = tokio::time::Instant::now();
-            let bridge_ready =
-                public.may_donate_capabilities && public.registry.has_public_capability();
+            let bridge_ready = public.may_donate_capabilities
+                && public.config.snapshot().public_bridged_donation_enabled()
+                && public.registry.has_public_capability();
             let donate = (public.may_donate || bridge_ready)
                 && has_relay_address
                 && public.config.public_donate_enabled()
@@ -2221,11 +2222,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     consumer.bridge_registry().spawn_expiry_task();
     let _enrollment_server = consumer.spawn_server();
     let public_bridge = consumer.bridge_registry().clone();
+    let public_bridge_config = node_config_store.clone();
     registry.set_public_capability_presence(Arc::new(move || {
-        public_bridge.all_candidates().iter().any(|candidate| {
-            candidate.descriptor.share_scope == phase_protocol::ShareScope::PublicPool
-                && candidate.descriptor.public_share_eligible
-        })
+        public_bridge_config
+            .snapshot()
+            .public_bridged_donation_enabled()
+            && public_bridge.all_candidates().iter().any(|candidate| {
+                candidate.descriptor.share_scope == phase_protocol::ShareScope::PublicPool
+                    && candidate.descriptor.public_share_eligible
+            })
     }));
     // Always include enrolled trusted-circle issuers as direct catalog
     // publishers so clients discover their circle providers' models even if
@@ -2467,7 +2472,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         discovery.clone(),
                         llama_rpc_peers.clone(),
                         lucidd::worker_llama::rpc_peers::RpcPeerTunnelConfig::default(),
-                    )?;
+                    )?
+                    .with_peer_enrollment({
+                        let consumer = consumer.clone();
+                        let policy = policy.clone();
+                        move |peer| consumer.authorized_circle_peers(&policy).contains(peer)
+                    });
                     rpc_traffic_tracker = Some(offload.traffic_tracker());
                     Some(offload)
                 };
@@ -2532,22 +2542,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     // Layer offload ships prompt-derived activations to RPC
                     // peers, so it follows the live `cluster_enabled` opt-in.
-                    rpc_cluster_gate: Some({
-                        let store = node_config_store.clone();
-                        let consumer = consumer.clone();
-                        let policy = policy.clone();
-                        let peers = llama_rpc_peers.clone();
-                        // Every configured Noise tunnel endpoint must remain
-                        // explicitly enrolled. Raw loopback deployments are
-                        // never public-eligible, but keep their private gate.
-                        lucidd::worker_llama::RpcClusterGate::new(move || {
-                            store.snapshot().cluster_enabled
-                                && (peers.is_empty() || {
-                                    let enrolled = consumer.authorized_circle_peers(&policy);
-                                    peers.iter().all(|peer| enrolled.contains(peer))
-                                })
-                        })
-                    }),
+                    rpc_cluster_gate: Some(lucidd::worker_llama::RpcClusterGate::from_node_config(
+                        node_config_store.clone(),
+                    )),
                     public_cluster_gate: Some({
                         let store = node_config_store.clone();
                         lucidd::worker_llama::RpcClusterGate::new(move || {
@@ -3019,6 +3016,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let source = lucidd::shard_worker::CapacityOfferSource {
             capacity: probed_capacity(cached_probe.clone()),
             serving,
+            higher_priority_idle: Arc::new({
+                let queue = slot_queue.clone();
+                let workload = rpc_workload_gate.clone();
+                move || {
+                    queue
+                        .as_ref()
+                        .is_some_and(|queue| workload.public_cluster_idle(queue))
+                }
+            }),
             rpc_runtime_sha256: managed_rpc_sha256.clone(),
             device_metadata: probed_device_metadata(cached_probe.clone()),
         };

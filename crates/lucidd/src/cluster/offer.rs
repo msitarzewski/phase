@@ -179,6 +179,10 @@ pub struct CapacityOffer {
     pub devices: u8,
     /// Whether the helper's RPC server is running right now.
     pub serving: bool,
+    /// Explicit permission to use this helper for public whole-model work.
+    /// Omit false so older signed offers retain their original canonical bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_cluster_work: bool,
     /// The helper's `lucidd` version.
     pub lucid_version: String,
     /// SHA-256 of the helper's pinned RPC server binary, when lucidd manages
@@ -303,6 +307,7 @@ pub struct OfferContext<'a> {
     pub capacity: &'a HelperCapacity,
     pub operator_budget: Option<u64>,
     pub serving: bool,
+    pub public_cluster_work: bool,
     pub rpc_runtime_sha256: Option<String>,
     pub device_name: Option<String>,
     pub hardware_summary: Option<String>,
@@ -345,6 +350,7 @@ pub fn build_capacity_offer(
         // Devices behind the RPC server (a CPU-only server still serves one).
         devices: context.capacity.devices.clamp(1, MAX_OFFER_DEVICES),
         serving: context.serving,
+        public_cluster_work: context.public_cluster_work,
         lucid_version: env!("CARGO_PKG_VERSION").to_string(),
         rpc_runtime_sha256: context.rpc_runtime_sha256,
         device_name,
@@ -540,6 +546,7 @@ mod tests {
                 capacity: &capacity(),
                 operator_budget: None,
                 serving: true,
+                public_cluster_work: false,
                 rpc_runtime_sha256: Some("ab".repeat(32)),
                 device_name: Some("Helper Box".to_string()),
                 hardware_summary: Some("RTX 5060 Ti · 16 GB".to_string()),
@@ -586,6 +593,33 @@ mod tests {
         assert_eq!(verified.offer().devices, 1);
         assert!(verified.offer().serving);
         assert_eq!(verified.expires_at_ms(), NOW + CAPACITY_OFFER_TTL_MS);
+    }
+
+    #[test]
+    fn public_cluster_consent_is_signed_and_legacy_absence_is_false() {
+        let exchange = exchange();
+        let legacy = answer(&exchange);
+        assert!(!String::from_utf8(legacy.encode().unwrap())
+            .unwrap()
+            .contains("public_cluster_work"));
+        assert!(
+            !verify(&exchange, &legacy, NOW)
+                .unwrap()
+                .offer()
+                .public_cluster_work
+        );
+        let mut consenting = resigned(&exchange, |offer| offer.public_cluster_work = true);
+        assert!(
+            verify(&exchange, &consenting, NOW)
+                .unwrap()
+                .offer()
+                .public_cluster_work
+        );
+        consenting.offer.public_cluster_work = false;
+        assert_eq!(
+            verify(&exchange, &consenting, NOW),
+            Err(CapacityOfferError::BadSignature)
+        );
     }
 
     #[test]

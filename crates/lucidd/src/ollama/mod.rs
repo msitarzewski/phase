@@ -1011,7 +1011,6 @@ fn loopback_cors() -> CorsLayer {
             HeaderName::from_static(HEADER_LOCAL_ONLY),
             HeaderName::from_static(HEADER_PUBLIC_ONLY),
             HeaderName::from_static(HEADER_NO_PUBLIC_FALLBACK),
-            HeaderName::from_static(HEADER_ALLOW_PUBLIC_CAPABILITY),
         ])
         .expose_headers([
             HeaderName::from_static("x-phase-worker"),
@@ -1026,10 +1025,9 @@ fn loopback_cors() -> CorsLayer {
         ])
 }
 
-/// Parse `X-Lucid-Local-Only`. Anything that looks truthy ("1", "true",
-/// "yes", case-insensitive) flips the flag. Absent / empty → false.
+/// Parse `X-Lucid-Local-Only`: ambiguous or duplicate values restrict routing.
 fn parse_local_only(headers: &HeaderMap) -> bool {
-    parse_truthy_header(headers, HEADER_LOCAL_ONLY)
+    parse_restrictive_header(headers, HEADER_LOCAL_ONLY)
 }
 
 /// Parse `X-Lucid-Public-Only`. When true, chat endpoints route strictly to
@@ -1042,7 +1040,23 @@ fn parse_public_only(headers: &HeaderMap) -> bool {
 /// Local/Trusted Circle chats), prevent silent fallback to Public Pool so
 /// private prompts/system instructions/history can never leak to strangers.
 fn parse_no_public_fallback(headers: &HeaderMap) -> bool {
-    parse_truthy_header(headers, HEADER_NO_PUBLIC_FALLBACK)
+    parse_restrictive_header(headers, HEADER_NO_PUBLIC_FALLBACK)
+}
+
+/// Only a single explicit false value can disable a supplied restrictive header.
+/// Duplicate, malformed, empty and non-UTF8 values fail closed.
+fn parse_restrictive_header(headers: &HeaderMap, name: &str) -> bool {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    values.next().is_some()
+        || !first.to_str().is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
 }
 
 fn parse_truthy_header(headers: &HeaderMap, name: &str) -> bool {
@@ -1897,8 +1911,6 @@ async fn handle_bridge_unregister(
     )
 }
 
-const HEADER_ALLOW_PUBLIC_CAPABILITY: &str = "x-lucid-allow-public-capability";
-
 /// These capability APIs are private control operations, not a second public
 /// ingress. Explicit loopback binding is required as well as the control token.
 fn capability_gate(
@@ -1979,10 +1991,12 @@ fn capability_catalog_entry(
     descriptor: &phase_protocol::CapabilityDescriptor,
     provider_name: &str,
     route: &str,
+    source: &str,
 ) -> serde_json::Value {
     let mut value = serde_json::to_value(descriptor).expect("serializable descriptor");
     value["provider_name"] = serde_json::json!(provider_name);
     value["route"] = serde_json::json!(route);
+    value["source"] = serde_json::json!(source);
     value
 }
 
@@ -2003,6 +2017,7 @@ async fn handle_capabilities(
                 descriptor,
                 native_capability_provider_name(descriptor),
                 "local",
+                "native",
             )
         })
         .collect::<Vec<_>>();
@@ -2011,6 +2026,7 @@ async fn handle_capabilities(
             &candidate.descriptor,
             &candidate.provider_name,
             "local",
+            "bridge",
         ));
     }
     for candidate in state.router.remote_capabilities().await {
@@ -2023,6 +2039,7 @@ async fn handle_capabilities(
             &candidate.descriptor,
             &candidate.provider_name,
             route,
+            "peer",
         ));
     }
     control_response(
@@ -2049,30 +2066,18 @@ fn capability_error(status: StatusCode, error: &str) -> Response {
 /// This guard runs before any user payload is submitted to a remote peer.
 fn public_capability_approval(
     request: &phase_protocol::CapabilityRequest,
-    headers: &HeaderMap,
     provider_count: usize,
 ) -> Option<Response> {
-    if provider_count == 0 {
+    if provider_count == 0 || request.allow_public_pool == Some(true) {
         return None;
     }
-    let explicitly_allowed = request.allow_public_pool == Some(true)
-        || parse_truthy_header(headers, HEADER_ALLOW_PUBLIC_CAPABILITY);
-    if !explicitly_allowed && parse_no_public_fallback(headers) {
-        return Some(control_response(
-            StatusCode::PRECONDITION_REQUIRED,
-            serde_json::json!({
-                "ok":false,"error":"public_pool_approval_required","public_fallback_available":true,
-                "capability_id":request.capability_id,"provider_count":provider_count
-            }),
-        ));
-    }
-    if !explicitly_allowed && request.allow_public_pool == Some(false) {
-        return Some(capability_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Public Pool capability fallback is disabled",
-        ));
-    }
-    None
+    Some(control_response(
+        StatusCode::PRECONDITION_REQUIRED,
+        serde_json::json!({
+            "ok":false,"error":"public_pool_approval_required","public_fallback_available":true,
+            "capability_id":request.capability_id,"provider_count":provider_count
+        }),
+    ))
 }
 
 fn capability_result(
@@ -2292,33 +2297,45 @@ async fn handle_capability_invoke(
         .into_iter()
         .filter(|candidate| capability_matches(&request, &candidate.descriptor))
         .collect::<Vec<_>>();
-    let selected = if let Some(trusted) = candidates
+    // Preserve trust ordering even when a matching private provider rejects the
+    // input. Invalid private requests must not become public fallback prompts.
+    let tier = if candidates
         .iter()
-        .find(|candidate| candidate.tier == crate::router::PeerTier::TrustedCircle)
+        .any(|candidate| candidate.tier == crate::router::PeerTier::TrustedCircle)
     {
-        Some(trusted)
+        crate::router::PeerTier::TrustedCircle
     } else {
-        let count = candidates
+        crate::router::PeerTier::PublicPool
+    };
+    let matching = candidates.iter().filter(|candidate| candidate.tier == tier);
+    let eligible = matching
+        .clone()
+        .filter(|candidate| {
+            state
+                .router
+                .preflight_remote_capability(candidate, &request)
+                .is_ok()
+        })
+        .collect::<Vec<_>>();
+    let Some(candidate) = eligible.first().copied() else {
+        return if matching.count() == 0 {
+            capability_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No capability provider available",
+            )
+        } else {
+            capability_error(StatusCode::BAD_REQUEST, "Invalid remote capability input")
+        };
+    };
+    if tier == crate::router::PeerTier::PublicPool {
+        let count = eligible
             .iter()
-            .filter(|candidate| candidate.tier == crate::router::PeerTier::PublicPool)
             .map(|candidate| candidate.peer)
             .collect::<std::collections::HashSet<_>>()
             .len();
-        if let Some(response) = public_capability_approval(&request, &parts.headers, count) {
+        if let Some(response) = public_capability_approval(&request, count) {
             return response;
         }
-        candidates
-            .iter()
-            .find(|candidate| candidate.tier == crate::router::PeerTier::PublicPool)
-    };
-    let Some(candidate) = selected else {
-        return capability_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No capability provider available",
-        );
-    };
-    if request.validate_for(&candidate.descriptor).is_err() {
-        return capability_error(StatusCode::BAD_REQUEST, "Invalid capability input");
     }
     let route = if candidate.tier == crate::router::PeerTier::TrustedCircle {
         "trusted-circle"
@@ -2763,6 +2780,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "public_consume_enabled": node_cfg.public_consume_enabled,
             "public_donate_enabled": if tor_socks5_active { false } else { node_cfg.public_donate_enabled },
             "public_donate_cluster_models": !tor_socks5_active && node_cfg.public_donate_cluster_models,
+            "public_donate_bridged_capabilities": !tor_socks5_active && node_cfg.public_donate_bridged_capabilities,
             "public_pool_stats": public_pool_stats,
             "tor_socks5_active": tor_socks5_active,
             "tor_socks5_proxy": state.tor_socks5_proxy,
@@ -4342,6 +4360,7 @@ struct SettingsUpdateRequest {
     #[serde(default)]
     public_donate_enabled: Option<bool>,
     public_donate_cluster_models: Option<bool>,
+    public_donate_bridged_capabilities: Option<bool>,
     /// Friendly human-readable name for this device (`null` or empty resets to OS name).
     #[serde(default, deserialize_with = "present_or_null")]
     device_name: Option<Option<String>>,
@@ -4376,7 +4395,8 @@ async fn handle_control_settings(
             || req.cluster_enabled == Some(true)
             || req.serve_model_content == Some(true)
             || req.public_donate_enabled == Some(true)
-            || req.public_donate_cluster_models == Some(true))
+            || req.public_donate_cluster_models == Some(true)
+            || req.public_donate_bridged_capabilities == Some(true))
     {
         return control_response(
             StatusCode::CONFLICT,
@@ -4461,6 +4481,9 @@ async fn handle_control_settings(
         }
         if let Some(cluster_donate) = req.public_donate_cluster_models {
             cfg.public_donate_cluster_models = cluster_donate;
+        }
+        if let Some(bridge_donate) = req.public_donate_bridged_capabilities {
+            cfg.public_donate_bridged_capabilities = bridge_donate;
         }
         if let Some(name_opt) = req.device_name.clone() {
             cfg.device_name = name_opt
@@ -4595,6 +4618,10 @@ async fn handle_control_settings(
                 if req.public_donate_cluster_models.is_some() {
                     cfg.public_donate_cluster_models = prev_cfg.public_donate_cluster_models;
                 }
+                if req.public_donate_bridged_capabilities.is_some() {
+                    cfg.public_donate_bridged_capabilities =
+                        prev_cfg.public_donate_bridged_capabilities;
+                }
                 if req.device_name.is_some() {
                     cfg.device_name = prev_cfg.device_name.clone();
                 }
@@ -4643,6 +4670,7 @@ async fn handle_control_settings(
             "public_consume_enabled": node_cfg.public_consume_enabled,
             "public_donate_enabled": if state.tor_socks5_proxy.is_some() { false } else { node_cfg.public_donate_enabled },
             "public_donate_cluster_models": state.tor_socks5_proxy.is_none() && node_cfg.public_donate_cluster_models,
+            "public_donate_bridged_capabilities": state.tor_socks5_proxy.is_none() && node_cfg.public_donate_bridged_capabilities,
             "serve_model_content": node_cfg.serve_model_content,
             "cluster_enabled": node_cfg.cluster_enabled,
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,

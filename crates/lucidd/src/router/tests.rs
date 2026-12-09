@@ -4459,8 +4459,8 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
         display_name: "Translation".into(),
         input_mimes: vec![],
         output_mime: "text/plain".into(),
-        max_input_bytes: 4096,
-        max_output_bytes: 4096,
+        max_input_bytes: phase_protocol::MAX_CAPABILITY_INPUT_BYTES,
+        max_output_bytes: phase_protocol::MAX_CAPABILITY_OUTPUT_BYTES,
         estimated_memory_mib: 512,
         public_share_eligible: true,
         share_scope: ShareScope::PublicPool,
@@ -4482,6 +4482,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     let worker_registry = ModelRegistry::new(worker_identity.clone(), transport.clone());
     let worker_config = NodeConfigStore::in_memory(NodeConfig {
         public_donate_enabled: true,
+        public_donate_bridged_capabilities: false,
         ..Default::default()
     });
     assert!(!worker_registry
@@ -4533,13 +4534,22 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     let token_path = temp.path().join("control.token");
     let consumer = crate::consumer::ConsumerControl::open(
         client_identity.clone(),
-        transport,
+        transport.clone(),
         client_policy.clone(),
         temp.path().join("grants.json"),
         token_path.clone(),
     )
     .unwrap();
     let token = std::fs::read_to_string(&token_path).unwrap();
+    let worker_control = crate::consumer::ConsumerControl::open_with_bridge_token(
+        worker_identity.clone(),
+        transport,
+        worker_policy.clone(),
+        temp.path().join("worker-grants.json"),
+        temp.path().join("worker-control.token"),
+        temp.path().join("worker-bridge.token"),
+    )
+    .unwrap();
     let router = Arc::new(
         Router::new(
             None,
@@ -4560,7 +4570,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
             artifact_store: None,
             verified_model_dir: None,
             content_plane: None,
-            consumer,
+            consumer: consumer.clone(),
             discovery: client_net,
             policy: client_policy.clone(),
             node_config: client_config.clone(),
@@ -4572,11 +4582,32 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
         },
         true,
     );
+    // Worker-controlled share_scope alone cannot opt it into Public Pool.
+    assert!(router.remote_capabilities().await.is_empty());
+    worker_config.update(|config| { config.public_donate_bridged_capabilities = true; Ok(()) }).unwrap();
     let offers = router.remote_capabilities().await;
     assert_eq!(offers.len(), 1);
     assert_eq!(offers[0].tier, PeerTier::PublicPool);
-    assert_eq!(offers[0].descriptor, descriptor);
+    let remote_descriptor = &offers[0].descriptor;
+    assert_eq!(remote_descriptor.capability_id, descriptor.capability_id);
+    assert_eq!(remote_descriptor.model_id, descriptor.model_id);
+    assert_eq!(remote_descriptor.max_input_bytes, 180 * 1024);
+    assert_eq!(remote_descriptor.max_output_bytes, 4 * 1024 * 1024);
     assert_eq!(offers[0].provider_name, "Public capability provider");
+    let catalog = axum::http::Request::builder()
+        .uri("/api/lucid/capabilities")
+        .header("Host", "127.0.0.1:11434")
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(catalog).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+    ).unwrap();
+    assert_eq!(body["capabilities"][0]["source"], "peer");
+    assert_eq!(body["capabilities"][0]["route"], "public-pool");
+    assert_eq!(body["capabilities"][0]["max_input_bytes"], 180 * 1024);
 
     let request = CapabilityRequest {
         capability_id: "text.translate".into(),
@@ -4588,33 +4619,49 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     };
     let mut private_request = request.clone();
     private_request.allow_public_pool = None;
-    let guarded = axum::http::Request::builder()
+    let mut invalid = private_request.clone();
+    invalid.params = serde_json::json!({"text": "Hello", "unsupported": true});
+    assert!(router.preflight_remote_capability(&offers[0], &invalid).is_err());
+    let invalid_request = axum::http::Request::builder()
         .method("POST")
         .uri("/api/lucid/capabilities/invoke")
         .header("Host", "127.0.0.1:11434")
         .header("Authorization", format!("Bearer {}", token.trim()))
         .header("Content-Type", "application/json")
-        .header("X-Lucid-No-Public-Fallback", "true")
-        .body(axum::body::Body::from(
-            serde_json::to_vec(&private_request).unwrap(),
-        ))
+        .body(axum::body::Body::from(serde_json::to_vec(&invalid).unwrap()))
         .unwrap();
-    let response = app.clone().oneshot(guarded).await.unwrap();
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::PRECONDITION_REQUIRED
-    );
-    let body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(body["error"], "public_pool_approval_required");
-    assert_eq!(body["public_fallback_available"], true);
-    assert_eq!(body["capability_id"], "text.translate");
-    assert_eq!(body["provider_count"], 1);
+    let response = app.clone().oneshot(invalid_request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for (header, allow) in [
+        (None, None),
+        (Some(("X-Lucid-No-Public-Fallback", "true")), None),
+        (Some(("X-Lucid-Allow-Public-Capability", "true")), Some(false)),
+    ] {
+        private_request.allow_public_pool = allow;
+        let mut guarded = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/lucid/capabilities/invoke")
+            .header("Host", "127.0.0.1:11434")
+            .header("Authorization", format!("Bearer {}", token.trim()))
+            .header("Content-Type", "application/json");
+        if let Some((name, value)) = header {
+            guarded = guarded.header(name, value);
+        }
+        let guarded = guarded.body(axum::body::Body::from(
+            serde_json::to_vec(&private_request).unwrap(),
+        )).unwrap();
+        let response = app.clone().oneshot(guarded).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::PRECONDITION_REQUIRED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+        ).unwrap();
+        assert_eq!(body["error"], "public_pool_approval_required");
+        assert_eq!(body["public_fallback_available"], true);
+        assert_eq!(body["capability_id"], "text.translate");
+        assert_eq!(body["provider_count"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
     let approved = axum::http::Request::builder()
         .method("POST")
         .uri("/api/lucid/capabilities/invoke")
@@ -4634,11 +4681,13 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     assert_eq!(body["artifact_sha256"], hex::encode(Sha256::digest(b"Bonjour")));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    worker_config.set_public_donate_enabled(false).unwrap();
+    worker_config.update(|config| { config.public_donate_bridged_capabilities = false; Ok(()) }).unwrap();
     assert!(router
         .invoke_remote_capability(&offers[0], request.clone())
         .await
         .is_err());
+    assert!(router.remote_capabilities().await.is_empty());
+    worker_config.set_public_donate_enabled(false).unwrap();
     client_config.set_public_consume_enabled(false).unwrap();
     assert!(router.remote_capabilities().await.is_empty());
     client_policy
@@ -4648,7 +4697,6 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
                 .push(hex::encode(worker_identity.verifying_key().to_bytes()))
         })
         .unwrap();
-    assert!(router.remote_capabilities().await.is_empty());
     worker_policy
         .update_config(|policy| {
             policy
@@ -4656,6 +4704,23 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
                 .push(hex::encode(client_identity.verifying_key().to_bytes()))
         })
         .unwrap();
+    worker_config.update(|config| { config.providing_enabled = true; Ok(()) }).unwrap();
+    // Both peers' explicit inbound ACLs are not an outbound grant.
+    assert!(router.remote_capabilities().await.is_empty());
+
+    let invitation = worker_control.create_invitation(900).await.unwrap();
+    consumer.enroll(&invitation.invitation).await.unwrap();
+    let server = worker_control.spawn_server();
+    timeout(Duration::from_secs(10), async {
+        while consumer.enrollment_status().state != "authorized" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    server.abort();
+
+    worker_config.update(|config| { config.providing_enabled = false; Ok(()) }).unwrap();
+    assert!(router.remote_capabilities().await.is_empty());
+    worker_config.update(|config| { config.providing_enabled = true; Ok(()) }).unwrap();
     let trusted = router.remote_capabilities().await;
     assert_eq!(trusted.len(), 1);
     assert_eq!(trusted[0].tier, PeerTier::TrustedCircle);

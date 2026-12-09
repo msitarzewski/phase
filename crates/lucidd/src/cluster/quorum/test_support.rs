@@ -32,6 +32,9 @@ pub(crate) enum Behavior {
         slices: u32,
         serving: bool,
     },
+    PublicOffer {
+        slices: u32,
+    },
     Refuse,
     /// The request fails in transit (missed poll).
     Fail,
@@ -107,10 +110,16 @@ impl OfferTransport for FakeTransport {
         let (mut backend, mut devices) = ("cuda", 1);
         let (mut device_name, mut hardware_summary): (Option<String>, Option<String>) =
             (None, None);
+        let public_cluster_work = matches!(behavior, Behavior::PublicOffer { .. });
         let (slices, serving, runtime) = match behavior {
             Behavior::Offer { slices, serving } => (
                 slices,
                 serving,
+                crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
+            ),
+            Behavior::PublicOffer { slices } => (
+                slices,
+                true,
                 crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S[1].to_string(),
             ),
             Behavior::NamedOffer {
@@ -181,6 +190,7 @@ impl OfferTransport for FakeTransport {
                 },
                 operator_budget: Some(usable),
                 serving,
+                public_cluster_work,
                 rpc_runtime_sha256: Some(runtime),
                 device_name,
                 hardware_summary,

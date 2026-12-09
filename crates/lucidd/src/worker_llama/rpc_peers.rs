@@ -311,6 +311,7 @@ pub struct RpcPeerOffload {
     peers: Vec<PeerId>,
     tunnel: RpcPeerTunnelConfig,
     traffic: Arc<RpcTrafficTracker>,
+    enrollment: Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
 }
 
 impl RpcPeerOffload {
@@ -347,7 +348,21 @@ impl RpcPeerOffload {
             peers,
             tunnel,
             traffic,
+            enrollment: Arc::new(|_| true),
         })
+    }
+
+    /// Apply live coordinator-side enrollment per individual RPC peer.
+    pub fn with_peer_enrollment(
+        mut self,
+        enrollment: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.enrollment = Arc::new(enrollment);
+        self
+    }
+
+    pub(crate) fn peer_is_enrolled(&self, peer: &PeerId) -> bool {
+        self.peers.contains(peer) && (self.enrollment)(peer)
     }
 
     pub fn peers(&self) -> &[PeerId] {
@@ -446,6 +461,14 @@ impl RpcPeerOffload {
         let spawn_generation = Arc::new(AtomicU64::new(0));
         let mut proxies = Vec::with_capacity(peers.len());
         for &peer in peers {
+            if !self.peer_is_enrolled(&peer) {
+                return Err(invalid_input("RPC peer is not enrolled".into()));
+            }
+            let peer_gate = {
+                let gate = gate.clone();
+                let enrollment = self.enrollment.clone();
+                RpcClusterGate::new(move || gate.is_open() && enrollment(&peer))
+            };
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let endpoint = listener.local_addr()?;
             let attached = Arc::new(std::sync::Mutex::new(Attachment::default()));
@@ -456,7 +479,7 @@ impl RpcPeerOffload {
                 ProxyContext {
                     discovery: self.discovery.clone(),
                     peer,
-                    gate: gate.clone(),
+                    gate: peer_gate,
                     config: self.tunnel.clone(),
                     losses: losses_tx.clone(),
                     attach_failures: attach_failures_tx.clone(),
@@ -1497,6 +1520,23 @@ mod tests {
             };
             assert!(RpcPeerOffload::new(coordinator, vec![other], no_slots).is_err());
         });
+    }
+
+    #[tokio::test]
+    async fn unenrolled_peer_does_not_block_other_slice_helpers() {
+        let coordinator = discovery_for(&NodeIdentity::generate());
+        let allowed = PeerId::random();
+        let denied = PeerId::random();
+        let offload = RpcPeerOffload::new(
+            coordinator,
+            vec![allowed, denied],
+            RpcPeerTunnelConfig::default(),
+        )
+        .unwrap()
+        .with_peer_enrollment(move |peer| *peer == allowed);
+        let (gate, _) = switch_gate(true);
+        assert!(offload.bind_subset(gate.clone(), &[denied]).await.is_err());
+        assert!(offload.bind_subset(gate, &[allowed]).await.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

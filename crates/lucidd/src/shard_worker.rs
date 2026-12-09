@@ -479,6 +479,12 @@ pub(crate) struct RpcWorkloadPermit {
     image: bool,
 }
 impl RpcWorkloadGate {
+    /// Public cluster capacity is offered only when no local execution
+    /// slot or inbound image lease is in use. Text RPC connections persist
+    /// with warm models, and do not independently imply active generation.
+    pub fn public_cluster_idle(&self, queue: &crate::router::queue::SlotQueue) -> bool {
+        self.0.lock().is_ok_and(|state| !state.1) && queue.stats().active_slots == 0
+    }
     pub(crate) fn try_image(&self) -> Option<RpcWorkloadPermit> {
         let mut state = self.0.lock().ok()?;
         if state.0 != 0 || state.1 {
@@ -505,6 +511,27 @@ impl RpcWorkloadGate {
 #[cfg(test)]
 mod rpc_workload_tests {
     use super::*;
+    #[test]
+    fn public_cluster_idle_checks_actual_slot_and_image_leases() {
+        use crate::router::queue::{QueueCaller, SlotQueue, SlotQueueConfig};
+        let gate = RpcWorkloadGate::default();
+        let queue = SlotQueue::new(SlotQueueConfig::default(), || 1);
+        assert!(gate.public_cluster_idle(&queue));
+        for caller in [
+            QueueCaller::Local,
+            QueueCaller::TrustedCircle(PeerId::random()),
+        ] {
+            let permit = queue.try_acquire(caller).unwrap();
+            assert!(!gate.public_cluster_idle(&queue));
+            drop(permit);
+            assert!(gate.public_cluster_idle(&queue));
+        }
+        let image = gate.try_image().unwrap();
+        assert!(!gate.public_cluster_idle(&queue));
+        drop(image);
+        assert!(gate.public_cluster_idle(&queue));
+    }
+
     #[test]
     fn text_connections_and_image_lease_never_overlap() {
         let gate = RpcWorkloadGate::default();
@@ -1663,6 +1690,8 @@ pub struct CapacityOfferSource {
     pub capacity: Arc<dyn Fn() -> Option<crate::cluster::offer::HelperCapacity> + Send + Sync>,
     /// Whether this node's RPC server is up right now.
     pub serving: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether operator/circle work and image leases are idle.
+    pub higher_priority_idle: Arc<dyn Fn() -> bool + Send + Sync>,
     /// SHA-256 of the pinned RPC server binary lucidd manages, if any.
     pub rpc_runtime_sha256: Option<String>,
     /// Optional fallback `(device_name, hardware_summary)` from the local
@@ -1721,7 +1750,7 @@ pub fn make_capacity_offer_handler(
             };
             let cfg_snapshot = node_config.snapshot();
             let (probed_name, hardware_summary) = (source.device_metadata)();
-            let device_name = cfg_snapshot.device_name.or(probed_name);
+            let device_name = cfg_snapshot.device_name.clone().or(probed_name);
             let offer = build_capacity_offer(
                 &identity,
                 OfferContext {
@@ -1730,6 +1759,9 @@ pub fn make_capacity_offer_handler(
                     capacity: &capacity,
                     operator_budget: cfg_snapshot.cluster_helper_budget_bytes,
                     serving: (source.serving)(),
+                    public_cluster_work: cfg_snapshot.public_cluster_donation_enabled()
+                        && !policy.remote_compute_paused()
+                        && (source.higher_priority_idle)(),
                     rpc_runtime_sha256: source.rpc_runtime_sha256.clone(),
                     device_name,
                     hardware_summary,
@@ -1768,6 +1800,9 @@ pub(crate) fn shard_rpc_refusal(
     }
     if policy.config().manual_pause {
         return Some("node is manually paused");
+    }
+    if policy.remote_compute_paused() {
+        return Some("remote compute is paused by node policy");
     }
     None
 }
@@ -4263,6 +4298,7 @@ mod capacity_offer_tests {
     use super::shard_rpc_test_support::*;
     use super::*;
     use crate::cluster::offer::{verify_capacity_offer, CapacityOfferRequest, HelperCapacity};
+    use crate::policy::{PolicyConfig, PolicyState};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn measured() -> HelperCapacity {
@@ -4278,6 +4314,7 @@ mod capacity_offer_tests {
         CapacityOfferSource {
             capacity: Arc::new(move || capacity.clone()),
             serving: Arc::new(move || serving.load(Ordering::SeqCst)),
+            higher_priority_idle: Arc::new(|| true),
             rpc_runtime_sha256: Some("cd".repeat(32)),
             device_metadata: Arc::new(|| {
                 (
@@ -4294,6 +4331,75 @@ mod capacity_offer_tests {
         request: &CapacityOfferRequest,
     ) -> CapacityOfferReply {
         handler.respond(caller, request.encode().unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn public_offer_requires_both_opt_ins_idle_and_live_remote_policy() {
+        let helper = NodeIdentity::generate();
+        let coordinator = NodeIdentity::generate();
+        let caller = peer_id_of(&coordinator);
+        let policy = policy_enrolling(&[&coordinator]);
+        let node_config = cluster_config(true);
+        let idle = Arc::new(AtomicBool::new(true));
+        let mut source = source(Some(measured()), Arc::new(AtomicBool::new(true)));
+        source.higher_priority_idle = {
+            let idle = idle.clone();
+            Arc::new(move || idle.load(Ordering::SeqCst))
+        };
+        let handler = make_capacity_offer_handler(
+            helper.clone(),
+            policy.clone(),
+            node_config.clone(),
+            source,
+        );
+        let request = CapacityOfferRequest::with_nonce([4; 32]);
+        for (donate, cluster, available, expected) in [
+            (false, false, true, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            node_config
+                .update(|cfg| {
+                    cfg.public_donate_enabled = donate;
+                    cfg.public_donate_cluster_models = cluster;
+                    Ok(())
+                })
+                .unwrap();
+            idle.store(available, Ordering::SeqCst);
+            let CapacityOfferReply::Offer(bytes) = ask(&handler, caller, &request).await else {
+                panic!("offer expected");
+            };
+            assert_eq!(
+                verify_capacity_offer(
+                    &bytes,
+                    &peer_id_of(&helper),
+                    &caller,
+                    &request,
+                    unix_time_ms()
+                )
+                .unwrap()
+                .offer()
+                .public_cluster_work,
+                expected
+            );
+        }
+
+        let battery_policy = PolicyEngine::new_for_tests(
+            PolicyConfig {
+                authorized_submitters: vec![hex::encode(coordinator.peer_id_bytes())],
+                ..PolicyConfig::default()
+            },
+            PolicyState {
+                on_battery: Some(true),
+                ..PolicyState::default()
+            },
+        );
+        assert_eq!(
+            shard_rpc_refusal(&battery_policy, &node_config, &caller),
+            Some("remote compute is paused by node policy")
+        );
     }
 
     #[tokio::test]
