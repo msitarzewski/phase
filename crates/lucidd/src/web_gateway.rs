@@ -114,6 +114,15 @@ pub struct GatewayError;
 pub type GatewayStream =
     Pin<Box<dyn Stream<Item = Result<GatewayEvent, GatewayError>> + Send + 'static>>;
 
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct PublicNetworkStats {
+    pub providers_online: usize,
+    pub models_available: usize,
+    pub pooled_gpu_bytes: u64,
+    pub median_rtt_ms: Option<u64>,
+    pub avg_tok_per_s: Option<f64>,
+}
+
 /// Trusted adapter boundary. Implementations MUST list only explicitly public
 /// text models, use ephemeral consumer identities, and never fall back to local
 /// or Trusted Circle execution. Dropping the future/stream must cancel work.
@@ -122,6 +131,9 @@ pub type GatewayStream =
 pub trait GatewayBackend: Send + Sync + 'static {
     async fn models(&self) -> Result<Vec<PublicModel>, GatewayError>;
     async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError>;
+    async fn network_stats(&self) -> Option<PublicNetworkStats> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -398,10 +410,27 @@ async fn public_models(state: &WebGatewayState) -> Result<Vec<PublicModel>, Gate
 
 async fn health(State(state): State<WebGatewayState>) -> Response {
     match public_models(&state).await {
-        Ok(models) => Json(json!({
-            "status": "ok", "mode": "public-web-gateway", "models_available": models.len()
-        }))
-        .into_response(),
+        Ok(models) => {
+            let stats = match state.catalog_slots.try_acquire() {
+                Ok(_slot) => timeout(Duration::from_secs(2), state.backend.network_stats())
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            };
+            let mut body = json!({
+                "status": "ok",
+                "mode": "public-web-gateway",
+                "models_available": models.len()
+            });
+            if let Some(stats) = stats {
+                body["providers_online"] = json!(stats.providers_online);
+                body["pooled_gpu_bytes"] = json!(stats.pooled_gpu_bytes);
+                body["median_rtt_ms"] = json!(stats.median_rtt_ms);
+                body["avg_tok_per_s"] = json!(stats.avg_tok_per_s);
+            }
+            Json(body).into_response()
+        }
         Err(_) => upstream_error(),
     }
 }
@@ -563,6 +592,28 @@ impl LoopbackGatewayBackend {
 
 #[async_trait]
 impl GatewayBackend for LoopbackGatewayBackend {
+    async fn network_stats(&self) -> Option<PublicNetworkStats> {
+        let response = self
+            .client
+            .get(format!("{}/api/lucid/public-pool-stats", self.base))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if bytes.len().saturating_add(chunk.len()) > 16 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+
     async fn models(&self) -> Result<Vec<PublicModel>, GatewayError> {
         let response = self
             .client

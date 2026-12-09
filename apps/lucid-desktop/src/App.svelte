@@ -4828,6 +4828,12 @@
                   <div class="row-label">Use Public Community Pool</div>
                   <div class="row-help">
                     Opt in to chat on community-contributed text models when no local or Trusted Circle model is available. Prompts run pseudonymously (Public Pool · Pseudonymous); local tools and images are disabled.
+                    {#if overview.status.public_consume_enabled && (overview.status.public_pool_stats?.providers_online ?? 0) > 0}
+                      {@const ps = overview.status.public_pool_stats!}
+                      <div class="mono" style="margin-top: 4px;">
+                        {#if ps.pooled_gpu_bytes > 0}{formatPoolMemory(ps.pooled_gpu_bytes)} pooled GPU · {/if}{ps.providers_online} {ps.providers_online === 1 ? "provider" : "providers"} · {ps.models_available} {ps.models_available === 1 ? "model" : "models"}{#if ps.median_rtt_ms} · {ps.median_rtt_ms} ms ping{/if}{#if ps.avg_tok_per_s} · {ps.avg_tok_per_s.toFixed(1)} tok/s{/if}
+                      </div>
+                    {/if}
                   </div>
                 </div>
                 <button

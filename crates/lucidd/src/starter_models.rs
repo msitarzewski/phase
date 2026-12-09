@@ -1953,7 +1953,11 @@ mod tests {
             free_disk_bytes: 1024,
             ..DeviceCapacity::default()
         };
-        assert!(h.starters.start_download(spec.id, tiny_disk, false).await.is_err());
+        assert!(h
+            .starters
+            .start_download(spec.id, tiny_disk, false)
+            .await
+            .is_err());
         assert!(h.starters.download.lock().unwrap().is_none());
 
         // Simulate an in-flight download.

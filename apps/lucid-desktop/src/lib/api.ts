@@ -75,6 +75,13 @@ export interface DaemonStatus {
   providing_enabled: boolean;
   public_consume_enabled?: boolean;
   public_donate_enabled?: boolean;
+  public_pool_stats?: {
+    providers_online: number;
+    models_available: number;
+    pooled_gpu_bytes: number;
+    median_rtt_ms?: number | null;
+    avg_tok_per_s?: number | null;
+  } | null;
   providing_models: string[];
   tor_socks5_active?: boolean;
   tor_socks5_proxy?: string | null;

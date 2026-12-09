@@ -1305,6 +1305,10 @@ fn build_router(
         )
         .route("/v1/models", get(openai::handle_models))
         .route("/api/lucid/status", get(handle_consumer_status))
+        .route(
+            "/api/lucid/public-pool-stats",
+            get(handle_public_pool_stats),
+        )
         .route("/api/lucid/peers", get(handle_control_peers))
         .route("/api/lucid/telemetry", get(handle_control_telemetry))
         .route("/api/lucid/probe", get(handle_control_probe))
@@ -2163,6 +2167,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
         };
 
     let tor_socks5_active = state.tor_socks5_proxy.is_some();
+    let public_pool_stats = state.router.public_pool_network_stats().await;
     control_response(
         StatusCode::OK,
         serde_json::json!({
@@ -2177,6 +2182,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
             "public_consume_enabled": node_cfg.public_consume_enabled,
             "public_donate_enabled": if tor_socks5_active { false } else { node_cfg.public_donate_enabled },
+            "public_pool_stats": public_pool_stats,
             "tor_socks5_active": tor_socks5_active,
             "tor_socks5_proxy": state.tor_socks5_proxy,
             "device_name": node_cfg.device_name,
@@ -2196,6 +2202,14 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             }
         }),
     )
+}
+
+/// Loopback-only, PII-free aggregate statistics for the Public Community Pool
+/// (no PeerIds, IPs, or raw hardware identifiers). Used by the stateless web
+/// chat gateway to display live pooled GPU capacity and latency.
+async fn handle_public_pool_stats(State(state): State<AppState>) -> Response {
+    let stats = state.router.public_pool_network_stats().await;
+    control_response(StatusCode::OK, serde_json::json!(stats))
 }
 
 #[derive(Serialize)]

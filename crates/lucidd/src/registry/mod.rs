@@ -1372,6 +1372,15 @@ fn merge_catalog_models(records: &[CachedCatalogModel], now: u64) -> Vec<Network
 /// refresh cadence, and answers peer-discovery queries.
 ///
 /// Cheap to clone (everything inside is behind `Arc`), so a router can
+/// Aggregate snapshot of unexpired, signed public-pool catalog entries.
+#[derive(Debug, Clone, Default)]
+pub struct PublicPoolCatalogStats {
+    /// Per unique active publisher: conservatively estimated active model
+    /// memory footprint (bytes, capped at 1 TiB per peer) and the set of
+    /// advertised unexpired ModelCids.
+    pub providers: HashMap<PeerId, (u64, HashSet<ModelCid>)>,
+}
+
 /// stash one in its `axum::Extension` and have it be the single source
 /// of truth for both `/api/tags` (local) and per-request peer lookups
 /// (remote).
@@ -1738,6 +1747,37 @@ impl ModelRegistry {
                     && entry.model.caps.validate_at(now).is_ok()
             })
         })
+    }
+
+    /// Summarize active, unexpired, signature-verified public-pool catalogs for
+    /// network capacity telemetry without leaking PeerIds to untrusted callers.
+    pub async fn public_pool_catalog_stats(&self) -> PublicPoolCatalogStats {
+        const MAX_PUBLIC_PEER_CONTRIBUTION_BYTES: u64 = 1_u64 << 40;
+        let now = unix_ms_now();
+        self.public_pool_catalog
+            .read()
+            .map(|catalog| {
+                let mut providers: HashMap<PeerId, (u64, HashSet<ModelCid>)> = HashMap::new();
+                for entry in catalog.values().flatten() {
+                    if entry.expires_at <= now || entry.model.caps.validate_at(now).is_err() {
+                        continue;
+                    }
+                    let model_bytes = entry
+                        .model
+                        .size_bytes
+                        .unwrap_or(0)
+                        .min(MAX_PUBLIC_PEER_CONTRIBUTION_BYTES);
+                    let (max_bytes, models) = providers
+                        .entry(entry.publisher)
+                        .or_insert_with(|| (0, HashSet::new()));
+                    if model_bytes > *max_bytes {
+                        *max_bytes = model_bytes;
+                    }
+                    models.insert(entry.model.caps.model_cid);
+                }
+                PublicPoolCatalogStats { providers }
+            })
+            .unwrap_or_default()
     }
 
     /// Public offers are deliberately not merged into private catalog/alias

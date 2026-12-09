@@ -22,7 +22,8 @@ use axum::{
 use futures_util::{stream, Stream};
 use lucidd::web_gateway::{
     build_web_gateway_router, GatewayBackend, GatewayError, GatewayEvent, GatewayRequest,
-    GatewayStream, PublicModel, Verification, WebGatewayConfig, WebGatewayState,
+    GatewayStream, PublicModel, PublicNetworkStats, Verification, WebGatewayConfig,
+    WebGatewayState,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -34,6 +35,7 @@ struct MockBackend {
     fail: bool,
     stream_error: bool,
     dropped: Arc<AtomicUsize>,
+    stats: Option<PublicNetworkStats>,
 }
 
 struct PendingStream(Arc<AtomicUsize>);
@@ -93,6 +95,10 @@ impl GatewayBackend for MockBackend {
             Ok(GatewayEvent::Token("<world>".into())),
             terminal,
         ])))
+    }
+
+    async fn network_stats(&self) -> Option<PublicNetworkStats> {
+        self.stats.clone()
     }
 }
 
@@ -602,4 +608,34 @@ async fn web_gateway_loopback_rejects_non_public_route_and_raw_error() {
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn web_gateway_health_surfaces_aggregate_pooled_gpu_stats_without_pii() {
+    let router = app(
+        Arc::new(MockBackend {
+            stats: Some(PublicNetworkStats {
+                providers_online: 42,
+                models_available: 3,
+                pooled_gpu_bytes: 3_200_000_000_000,
+                median_rtt_ms: Some(24),
+                avg_tok_per_s: Some(38.5),
+            }),
+            ..Default::default()
+        }),
+        WebGatewayConfig::default(),
+    );
+    let response = router
+        .oneshot(request("/api/gateway/health", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body(response).await;
+    assert!(!text.contains("12D3Koo"));
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["providers_online"], 42);
+    assert_eq!(parsed["pooled_gpu_bytes"], 3_200_000_000_000u64);
+    assert_eq!(parsed["median_rtt_ms"], 24);
+    assert_eq!(parsed["avg_tok_per_s"], 38.5);
 }

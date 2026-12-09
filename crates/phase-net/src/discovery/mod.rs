@@ -1443,6 +1443,26 @@ pub enum NatReachability {
     Private,
 }
 
+/// Live observed transport metrics for a connected peer, derived strictly from
+/// libp2p connection paths and `/ipfs/ping/1.0.0` round-trip measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerTransportMetrics {
+    pub path: ReachabilityPath,
+    pub rtt_ms: Option<u64>,
+}
+
+const MAX_TRACKED_PEER_METRICS: usize = 2_048;
+const MAX_RECORDED_RTT_MS: u64 = 60_000;
+
+fn path_rank(path: ReachabilityPath) -> u8 {
+    match path {
+        ReachabilityPath::Direct => 3,
+        ReachabilityPath::Dcutr => 2,
+        ReachabilityPath::Relayed => 1,
+        ReachabilityPath::Unknown => 0,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReachabilityConnection {
     pub peer_id: PeerId,
@@ -1675,6 +1695,7 @@ pub struct Discovery {
     outbound_capacity_offers: Arc<Semaphore>,
     shard_hydrate_handler: Arc<RwLock<Option<ShardHydrateHandler>>>,
     outbound_shard_hydrate: Arc<Semaphore>,
+    peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
     #[cfg(test)]
     shard_rpc_sessions: Arc<InboundStreamAdmission>,
     /// Background driver task. `run()` takes this to await shutdown; if the
@@ -2099,6 +2120,9 @@ impl Discovery {
         let driver_caps = config.capabilities.clone();
         let driver_peer_id = local_peer_id;
         let driver_reachability = reachability.clone();
+        let peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let driver_metrics = Arc::clone(&peer_transport_metrics);
         let driver = tokio::spawn(async move {
             Driver::run(
                 swarm,
@@ -2108,6 +2132,7 @@ impl Discovery {
                 driver_reachability,
                 local_bootstrap,
                 local_addresses,
+                driver_metrics,
             )
             .await;
         });
@@ -2132,6 +2157,7 @@ impl Discovery {
             outbound_capacity_offers: Arc::new(Semaphore::new(MAX_OUTBOUND_CAPACITY_OFFERS)),
             shard_hydrate_handler,
             outbound_shard_hydrate: Arc::new(Semaphore::new(MAX_OUTBOUND_SHARD_HYDRATE)),
+            peer_transport_metrics,
             #[cfg(test)]
             shard_rpc_sessions,
             driver: Some(driver),
@@ -2146,6 +2172,15 @@ impl Discovery {
     /// Get local advertised capabilities.
     pub fn capabilities(&self) -> &PeerCapabilities {
         &self.capabilities
+    }
+
+    /// Snapshot live transport path and smoothed libp2p ping RTT (ms) for
+    /// currently connected peers. Zero extra network traffic.
+    pub fn peer_transport_metrics(&self) -> HashMap<PeerId, PeerTransportMetrics> {
+        self.peer_transport_metrics
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Node's Ed25519 verifying key, hex-encoded.
@@ -4332,6 +4367,7 @@ struct Driver {
     observed_addresses: Vec<Multiaddr>,
     connection_paths: HashMap<ConnectionId, ReachabilityConnection>,
     ping_failures: HashMap<ConnectionId, u8>,
+    peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
     local_bootstrap: bool,
     direct_listeners: HashMap<ListenerId, bool>,
     local_kademlia_addresses: LocalKademliaAddresses,
@@ -4715,6 +4751,7 @@ impl Driver {
         reachability: ReachabilityConfig,
         local_bootstrap: bool,
         local_kademlia_addresses: LocalKademliaAddresses,
+        peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
     ) {
         // SEC-06: channel for spawned relay-handler tasks to hand finished
         // responses back to the driver. Bounded; if it fills, the spawned
@@ -4732,6 +4769,7 @@ impl Driver {
             observed_addresses: Vec::new(),
             connection_paths: HashMap::new(),
             ping_failures: HashMap::new(),
+            peer_transport_metrics,
             local_bootstrap,
             direct_listeners: HashMap::new(),
             local_kademlia_addresses,
@@ -5106,8 +5144,41 @@ impl Driver {
                 self.handle_identify_event(event);
             }
             SwarmEvent::Behaviour(CombinedBehaviourEvent::Ping(event)) => match event.result {
-                Ok(_) => {
+                Ok(rtt) => {
                     self.ping_failures.remove(&event.connection);
+                    let rtt_ms = (rtt.as_millis() as u64).clamp(1, MAX_RECORDED_RTT_MS);
+                    let path = self
+                        .connection_paths
+                        .get(&event.connection)
+                        .map(|c| c.path)
+                        .unwrap_or(ReachabilityPath::Unknown);
+                    if let Ok(mut metrics) = self.peer_transport_metrics.write() {
+                        if metrics.contains_key(&event.peer)
+                            || metrics.len() < MAX_TRACKED_PEER_METRICS
+                        {
+                            metrics
+                                .entry(event.peer)
+                                .and_modify(|entry| {
+                                    // Prefer best observed path and only smooth RTT from
+                                    // connections at least as good as the current best path.
+                                    let incoming_rank = path_rank(path);
+                                    let current_rank = path_rank(entry.path);
+                                    if incoming_rank > current_rank {
+                                        entry.path = path;
+                                        entry.rtt_ms = Some(rtt_ms);
+                                    } else if incoming_rank == current_rank {
+                                        entry.rtt_ms = Some(match entry.rtt_ms {
+                                            Some(prev) => (prev.saturating_add(rtt_ms)) / 2,
+                                            None => rtt_ms,
+                                        });
+                                    }
+                                })
+                                .or_insert(PeerTransportMetrics {
+                                    path,
+                                    rtt_ms: Some(rtt_ms),
+                                });
+                        }
+                    }
                 }
                 Err(ping::Failure::Unsupported) => {
                     // Pre-Wave-B peers (including relays/helpers not yet upgraded)
@@ -5239,6 +5310,27 @@ impl Driver {
             } => {
                 self.connection_paths.remove(&connection_id);
                 self.ping_failures.remove(&connection_id);
+                let best_remaining = self
+                    .connection_paths
+                    .values()
+                    .filter(|conn| conn.peer_id == peer_id)
+                    .map(|conn| conn.path)
+                    .max_by_key(|p| path_rank(*p));
+                if let Ok(mut metrics) = self.peer_transport_metrics.write() {
+                    match best_remaining {
+                        Some(path) => {
+                            if let Some(entry) = metrics.get_mut(&peer_id) {
+                                if path_rank(path) < path_rank(entry.path) {
+                                    entry.rtt_ms = None;
+                                }
+                                entry.path = path;
+                            }
+                        }
+                        None => {
+                            metrics.remove(&peer_id);
+                        }
+                    }
+                }
                 debug!("Connection closed to {}: {:?}", peer_id, cause);
             }
             SwarmEvent::NewExternalAddrCandidate { address } => {

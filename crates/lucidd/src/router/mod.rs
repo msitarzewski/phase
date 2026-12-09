@@ -86,8 +86,8 @@ use crate::consumer::ConsumerControl;
 use crate::policy::{PauseReason, PolicyDecision, PolicyEngine};
 use crate::registry::{normalize_model_alias, ModelCapabilities, ModelCid, ModelRegistry};
 use crate::reputation::{
-    compare_assessments, AssessmentClass, EvidenceContext, EvidenceOutcome, EvidenceRuntime,
-    SpotCheckEvidence, SPOT_CHECK_METHOD,
+    AssessmentClass, EvidenceContext, EvidenceOutcome, EvidenceRuntime, SpotCheckEvidence,
+    SPOT_CHECK_METHOD,
 };
 use crate::worker_llama::{ResidentModelKind, ResidentModels};
 
@@ -384,6 +384,107 @@ pub enum RouterError {
 // Router
 // ---------------------------------------------------------------------------
 
+/// Passive client-observed inference speed for one `(PeerId, ModelCid)`.
+/// Never populated from provider self-reports; updated only after a verified
+/// receipt completes.
+#[derive(Debug, Clone, Copy)]
+struct PeerPerfSample {
+    ttft_ms: u64,
+    /// Smoothed tokens/sec multiplied by 10 (e.g., 425 = 42.5 tok/s).
+    tok_per_s_x10: u64,
+    updated_at: std::time::Instant,
+}
+
+const MAX_TRACKED_PEER_PERF: usize = 512;
+const PEER_PERF_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Aggregate, PII-free public community pool telemetry (no PeerIds or IPs).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct PublicPoolNetworkStats {
+    pub providers_online: usize,
+    pub models_available: usize,
+    pub pooled_gpu_bytes: u64,
+    pub median_rtt_ms: Option<u64>,
+    pub avg_tok_per_s: Option<f64>,
+}
+
+fn reachability_path_rank(path: phase_net::ReachabilityPath) -> u8 {
+    match path {
+        phase_net::ReachabilityPath::Direct => 3,
+        phase_net::ReachabilityPath::Dcutr => 2,
+        phase_net::ReachabilityPath::Relayed => 1,
+        phase_net::ReachabilityPath::Unknown => 0,
+    }
+}
+
+fn candidate_tier_rank(class: AssessmentClass) -> u8 {
+    match class {
+        AssessmentClass::Blocked => 0,
+        AssessmentClass::Quarantined => 1,
+        AssessmentClass::Probation => 2,
+        AssessmentClass::ColdStart | AssessmentClass::Observed => 3,
+        AssessmentClass::Pinned => 4,
+    }
+}
+
+/// Pure, total-order sort key for candidate ranking (smaller sorts first).
+/// Guarantees strict weak ordering so `sort_by_cached_key` can never cycle or panic:
+/// 1. Integrity class tier (Pinned > ColdStart/Observed > Probation)
+/// 2. Not in refusal backoff
+/// 3. Least in-flight load
+/// 4. 10-point integrity score band (so speed never overrides a major integrity gap)
+/// 5. Best connection path (Direct > DCUtR > Relayed > Unknown)
+/// 6. 50 ms ping RTT tier (lower latency elevated; unknown sorts after measured)
+/// 7. Client-observed throughput (tok/s) and TTFT within the same ping tier
+/// 8. Exact ping RTT, then exact integrity scores and canonical PeerId text.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct CandidateRankKey {
+    tier: std::cmp::Reverse<u8>,
+    in_refusal_backoff: bool,
+    in_flight: usize,
+    score_band: std::cmp::Reverse<i32>,
+    path_rank: std::cmp::Reverse<u8>,
+    rtt_band: u64,
+    tok_per_s_x10: std::cmp::Reverse<u64>,
+    ttft_ms: u64,
+    rtt_ms: u64,
+    ranking_score: std::cmp::Reverse<i32>,
+    raw_score: std::cmp::Reverse<i16>,
+    confidence_permille: std::cmp::Reverse<u16>,
+    peer_id: String,
+}
+
+fn candidate_rank_key(
+    assessment: &crate::reputation::PeerAssessment,
+    in_flight: usize,
+    transport: Option<&phase_net::PeerTransportMetrics>,
+    perf: Option<&PeerPerfSample>,
+) -> CandidateRankKey {
+    let path_rank = transport
+        .map(|m| reachability_path_rank(m.path))
+        .unwrap_or(0);
+    let rtt_ms = transport.and_then(|m| m.rtt_ms);
+    let rtt_band = rtt_ms.map(|r| r / 50).unwrap_or(u64::MAX);
+    let tok_per_s_x10 = perf.map(|p| p.tok_per_s_x10).unwrap_or(0);
+    let ttft_ms = perf.map(|p| p.ttft_ms).unwrap_or(u64::MAX);
+    let ranking_score = assessment.ranking_score();
+    CandidateRankKey {
+        tier: std::cmp::Reverse(candidate_tier_rank(assessment.class)),
+        in_refusal_backoff: assessment.refusal_backoff_until_unix_ms.is_some(),
+        in_flight,
+        score_band: std::cmp::Reverse(ranking_score.div_euclid(10)),
+        path_rank: std::cmp::Reverse(path_rank),
+        rtt_band,
+        tok_per_s_x10: std::cmp::Reverse(tok_per_s_x10),
+        ttft_ms,
+        rtt_ms: rtt_ms.unwrap_or(u64::MAX),
+        ranking_score: std::cmp::Reverse(ranking_score),
+        raw_score: std::cmp::Reverse(assessment.score),
+        confidence_permille: std::cmp::Reverse(assessment.confidence_permille),
+        peer_id: assessment.peer_id.clone(),
+    }
+}
+
 /// Per-request router. Cheap to clone — every field is `Arc`/handle-shaped.
 #[derive(Clone)]
 pub struct Router {
@@ -403,6 +504,8 @@ pub struct Router {
     /// Live count of active remote jobs dispatched to each peer, used to spread
     /// concurrent requests across equally-ranked healthy peers.
     in_flight_by_peer: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, usize>>>,
+    /// Passive client-observed TTFT & tok/s EWMA per `(PeerId, ModelCid)`.
+    peer_perf: Arc<std::sync::Mutex<std::collections::HashMap<(PeerId, ModelCid), PeerPerfSample>>>,
     /// Execution slots shared with the inbound relay handlers. `None` keeps
     /// direct, unqueued local dispatch (library embedders, unit tests).
     slot_queue: Option<Arc<SlotQueue>>,
@@ -515,6 +618,7 @@ impl Router {
             redundant_config: RedundantVerificationConfig::default(),
             redundant_gate: Arc::new(Semaphore::new(1)),
             in_flight_by_peer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            peer_perf: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             slot_queue: None,
             cluster_quorum: None,
             canary_qualifier: None,
@@ -1348,6 +1452,83 @@ impl Router {
         self.classify_remote_provider(peer).is_some()
     }
 
+    /// Summarize live, routable Public Community Pool capacity and latency
+    /// without exposing any PeerIds, IPs, or raw hardware identifiers.
+    pub async fn public_pool_network_stats(&self) -> PublicPoolNetworkStats {
+        if !self.public_consuming() {
+            return PublicPoolNetworkStats::default();
+        }
+        let catalog = self.registry.public_pool_catalog_stats().await;
+        if catalog.providers.is_empty() {
+            return PublicPoolNetworkStats::default();
+        }
+        let issuers = self.authorized_issuers();
+        let mut eligible: Vec<(PeerId, u64, HashSet<ModelCid>)> = catalog
+            .providers
+            .into_iter()
+            .filter(|(peer, _)| self.peer_tier(peer, &issuers) == Some(PeerTier::PublicPool))
+            .map(|(peer, (bytes, models))| (peer, bytes, models))
+            .collect();
+        if let Some(runtime) = &self.evidence {
+            let ids: Vec<PeerId> = eligible.iter().map(|(p, _, _)| *p).collect();
+            match runtime.assess_peers(&ids, unix_time_ms()).await {
+                Ok(assessments) => {
+                    eligible = eligible
+                        .into_iter()
+                        .zip(assessments)
+                        .filter(|(_, a)| a.class.is_routable())
+                        .map(|(entry, _)| entry)
+                        .collect();
+                }
+                Err(_) => return PublicPoolNetworkStats::default(),
+            }
+        }
+        let providers_online = eligible.len();
+        let mut unique_models: HashSet<ModelCid> = HashSet::new();
+        let mut pooled_gpu_bytes: u64 = 0;
+        for (_, bytes, models) in &eligible {
+            pooled_gpu_bytes = pooled_gpu_bytes.saturating_add(*bytes);
+            unique_models.extend(models.iter().copied());
+        }
+        let transport = self.phase_net.peer_transport_metrics();
+        let mut rtts: Vec<u64> = eligible
+            .iter()
+            .filter_map(|(peer, _, _)| transport.get(peer).and_then(|m| m.rtt_ms))
+            .collect();
+        rtts.sort_unstable();
+        let median_rtt_ms = if rtts.is_empty() {
+            None
+        } else {
+            Some(rtts[rtts.len() / 2])
+        };
+        let now = std::time::Instant::now();
+        let peer_set: HashSet<PeerId> = eligible.iter().map(|(p, _, _)| *p).collect();
+        let avg_tok_per_s = self.peer_perf.lock().ok().and_then(|map| {
+            let samples: Vec<u64> = map
+                .iter()
+                .filter(|((peer, _), s)| {
+                    peer_set.contains(peer)
+                        && now.saturating_duration_since(s.updated_at) <= PEER_PERF_TTL
+                        && s.tok_per_s_x10 > 0
+                })
+                .map(|(_, s)| s.tok_per_s_x10)
+                .collect();
+            if samples.is_empty() {
+                None
+            } else {
+                let sum: u64 = samples.iter().sum();
+                Some((sum as f64 / samples.len() as f64) / 10.0)
+            }
+        });
+        PublicPoolNetworkStats {
+            providers_online,
+            models_available: unique_models.len(),
+            pooled_gpu_bytes,
+            median_rtt_ms,
+            avg_tok_per_s,
+        }
+    }
+
     /// The current authorized provider tier, independently of receipt or
     /// reputation verification. Callers must not treat PublicPool as verified.
     pub fn classify_remote_provider(&self, peer: &PeerId) -> Option<PeerTier> {
@@ -1395,17 +1576,25 @@ impl Router {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
-        allowed.sort_by(|left, right| {
-            let left_load = in_flight_snapshot.get(&left.0 .0).copied().unwrap_or(0);
-            let right_load = in_flight_snapshot.get(&right.0 .0).copied().unwrap_or(0);
-            // Spread concurrent requests across peers within the same healthy
-            // assessment class when one peer already has active in-flight work.
-            // When all peers are idle (0 in-flight), ordering is strictly
-            // identical to `compare_assessments`.
-            if left.1.class == right.1.class && left_load != right_load {
-                return left_load.cmp(&right_load);
-            }
-            compare_assessments(&left.1, &right.1)
+        let transport_snapshot = self.phase_net.peer_transport_metrics();
+        let perf_now = std::time::Instant::now();
+        let perf_snapshot: std::collections::HashMap<(PeerId, ModelCid), PeerPerfSample> = self
+            .peer_perf
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, s)| {
+                        perf_now.saturating_duration_since(s.updated_at) <= PEER_PERF_TTL
+                    })
+                    .map(|(k, v)| (*k, *v))
+                    .collect()
+            })
+            .unwrap_or_default();
+        allowed.sort_by_cached_key(|(candidate, assessment)| {
+            let load = in_flight_snapshot.get(&candidate.0).copied().unwrap_or(0);
+            let tx = transport_snapshot.get(&candidate.0);
+            let perf = perf_snapshot.get(&(candidate.0, candidate.1.model_cid));
+            candidate_rank_key(assessment, load, tx, perf)
         });
 
         // Preserve one bounded cold-start opportunity near the front without
@@ -1674,7 +1863,6 @@ impl Router {
 
         let router = self.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let comparison = timeout(SPOT_CHECK_TIMEOUT, async {
                 let (primary, (validator, capability_digest)) =
                     tokio::try_join!(async { primary_rx.await.ok().flatten().ok_or(()) }, async {
@@ -1697,6 +1885,9 @@ impl Router {
             .ok()
             .flatten();
             let result = router.record_spot_check(pair, &job, comparison).await;
+            // Release the spot-check concurrency permit before notifying the
+            // caller so sequential callers never race on `redundant_gate`.
+            drop(permit);
             let _ = verdict_tx.send(result);
         });
 
@@ -2254,6 +2445,12 @@ impl Router {
             JobSpec::Inference(spec) => Some(tools::ToolCallPolicy::for_spec(spec)),
             _ => None,
         };
+        let perf_model_cid = match &job.payload {
+            JobSpec::Inference(spec) => ModelCid::from_hex(&spec.model_cid).ok(),
+            _ => None,
+        };
+        let peer_perf = Arc::clone(&self.peer_perf);
+        let stream_started = std::time::Instant::now();
         let (handle, mut producer) = JobHandle::new(job_id);
         let stream: JobStream = Box::pin(stream! {
             let mut commitment = CommitmentAccumulator::new();
@@ -2262,6 +2459,8 @@ impl Router {
             let mut progress_frames = 0_u32;
             let mut tool_calls = tools::ToolCallCollector::default();
             let mut tool_call_error: Option<String> = None;
+            let mut first_token_ms: Option<u64> = None;
+            let mut token_chunks: u64 = 0;
 
             while let Some(frame_result) = remote.next_frame().await {
                 let frame = match frame_result {
@@ -2345,6 +2544,14 @@ impl Router {
                                     return;
                                 }
                                 expected_output_sequence = expected_output_sequence.saturating_add(1);
+                                if chunk.kind == "token" && !chunk.data.is_empty() {
+                                    if first_token_ms.is_none() {
+                                        first_token_ms = Some(
+                                            (stream_started.elapsed().as_millis() as u64).max(1),
+                                        );
+                                    }
+                                    token_chunks = token_chunks.saturating_add(1);
+                                }
                                 commitment.update(&chunk);
                                 if tool_policy.is_some() && tool_call_error.is_none() {
                                     if let Err(error) = tool_calls.observe(&chunk) {
@@ -2470,6 +2677,61 @@ impl Router {
                                     completion_outcome(&receipt.result.completion),
                                     Some(receipt.result.output_commitment),
                                 ).await;
+                                if record_evidence {
+                                    if let Some(cid) = perf_model_cid {
+                                        let elapsed_ms =
+                                            (stream_started.elapsed().as_millis() as u64).max(1);
+                                        let ttft_ms =
+                                            first_token_ms.unwrap_or(elapsed_ms).clamp(1, 600_000);
+                                        // Use strictly client-observed streamed token chunks
+                                        // (never provider self-reported completion_tokens).
+                                        let tok_per_s_x10 = if token_chunks > 0 {
+                                            ((token_chunks as u128 * 10_000) / elapsed_ms as u128)
+                                                .min(100_000) as u64
+                                        } else {
+                                            0
+                                        };
+                                        if let Ok(mut map) = peer_perf.lock() {
+                                            let now = std::time::Instant::now();
+                                            if !map.contains_key(&(peer_id, cid))
+                                                && map.len() >= MAX_TRACKED_PEER_PERF
+                                            {
+                                                map.retain(|_, v| {
+                                                    now.saturating_duration_since(v.updated_at)
+                                                        <= PEER_PERF_TTL
+                                                });
+                                                if map.len() >= MAX_TRACKED_PEER_PERF {
+                                                    if let Some(oldest) = map
+                                                        .iter()
+                                                        .min_by_key(|(_, v)| v.updated_at)
+                                                        .map(|(k, _)| *k)
+                                                    {
+                                                        map.remove(&oldest);
+                                                    }
+                                                }
+                                            }
+                                            map.entry((peer_id, cid))
+                                                .and_modify(|prev| {
+                                                    prev.ttft_ms = (prev.ttft_ms + ttft_ms) / 2;
+                                                    if tok_per_s_x10 > 0 {
+                                                        prev.tok_per_s_x10 = if prev.tok_per_s_x10
+                                                            > 0
+                                                        {
+                                                            (prev.tok_per_s_x10 + tok_per_s_x10) / 2
+                                                        } else {
+                                                            tok_per_s_x10
+                                                        };
+                                                    }
+                                                    prev.updated_at = now;
+                                                })
+                                                .or_insert(PeerPerfSample {
+                                                    ttft_ms,
+                                                    tok_per_s_x10,
+                                                    updated_at: now,
+                                                });
+                                        }
+                                    }
+                                }
                                 producer.deliver_receipt(receipt);
                                 yield JobEvent::Final {
                                     result: terminal_result,
@@ -5393,5 +5655,66 @@ mod public_pool_tests {
         assert_eq!(slots.stats().active_slots, 1);
         drop(permit);
         assert_eq!(slots.stats().active_slots, 0);
+    }
+
+    #[test]
+    fn candidate_rank_key_elevates_speed_and_low_rtt_within_healthy_band_only() {
+        use crate::reputation::{AssessmentClass, PeerAssessment};
+        use phase_net::{PeerTransportMetrics, ReachabilityPath};
+
+        let make_assessment = |peer_id: &str, class: AssessmentClass, score: i16| PeerAssessment {
+            peer_id: peer_id.to_string(),
+            class,
+            score,
+            confidence_permille: 1000,
+            evidence_count: 5,
+            explanation: String::new(),
+            quarantined_until_unix_ms: None,
+            integrity_strikes: 0,
+            refusal_backoff_until_unix_ms: None,
+            recent_refusals: 0,
+            chronic_refuser: false,
+        };
+
+        let fast_direct = make_assessment("peer-a", AssessmentClass::Observed, 82);
+        let slow_relayed = make_assessment("peer-b", AssessmentClass::Observed, 88);
+        let pinned_slow = make_assessment("peer-c", AssessmentClass::Pinned, 80);
+        let much_higher_integrity = make_assessment("peer-d", AssessmentClass::Observed, 95);
+        let low_rtt_direct = PeerTransportMetrics {
+            path: ReachabilityPath::Direct,
+            rtt_ms: Some(18),
+        };
+        let high_rtt_relayed = PeerTransportMetrics {
+            path: ReachabilityPath::Relayed,
+            rtt_ms: Some(240),
+        };
+        let fast_perf = PeerPerfSample {
+            ttft_ms: 90,
+            tok_per_s_x10: 520,
+            updated_at: std::time::Instant::now(),
+        };
+        let slow_perf = PeerPerfSample {
+            ttft_ms: 420,
+            tok_per_s_x10: 110,
+            updated_at: std::time::Instant::now(),
+        };
+
+        let k_fast = candidate_rank_key(&fast_direct, 0, Some(&low_rtt_direct), Some(&fast_perf));
+        let k_slow =
+            candidate_rank_key(&slow_relayed, 0, Some(&high_rtt_relayed), Some(&slow_perf));
+        let k_pinned =
+            candidate_rank_key(&pinned_slow, 0, Some(&high_rtt_relayed), Some(&slow_perf));
+        let k_higher = candidate_rank_key(
+            &much_higher_integrity,
+            0,
+            Some(&high_rtt_relayed),
+            Some(&slow_perf),
+        );
+
+        // Within the same 10-point healthy score band (80..89), Direct + low RTT + higher tok/s wins.
+        assert!(k_fast < k_slow);
+        // Trust class (Pinned) and a higher integrity score band (90..99 vs 80..89) always beat speed.
+        assert!(k_pinned < k_fast);
+        assert!(k_higher < k_fast);
     }
 }

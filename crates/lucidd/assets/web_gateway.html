@@ -20,6 +20,7 @@ button,.download { cursor:pointer; font-weight:600; text-decoration:none; }
 button:disabled { opacity:.5; cursor:not-allowed; }
 button:focus-visible,a:focus-visible,select:focus-visible,textarea:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 .pill,.meta { font-size:12px; font-weight:600; color:var(--muted); border:1px solid var(--line); padding:3px 10px; border-radius:999px; width:fit-content; }
+.pulse { margin:14px auto 0; font-size:13px; font-weight:650; color:var(--accent); background:var(--soft); border:1px solid var(--line); padding:6px 14px; border-radius:999px; width:fit-content; }
 .download { margin-left:auto; border-color:transparent; background:var(--ink); color:var(--panel); }
 main { width:min(100% - 32px, 820px); margin:24px auto; }
 .notice { display:flex; gap:14px; align-items:flex-start; background:var(--soft); border:1px solid var(--line); padding:14px 16px; border-radius:12px; font-size:13px; }
@@ -59,7 +60,7 @@ footer a { color:var(--accent); }
     <button id="dismiss" type="button" aria-label="Dismiss privacy notice">Close</button>
   </aside>
   <section id="transcript" aria-label="Chat transcript">
-    <div class="empty" id="empty"><h1>Ask the community.</h1><p>Try live AI inference on the LUCID Public Pool. No installation or account required.</p></div>
+    <div class="empty" id="empty"><h1>Ask the community.</h1><p>Try live AI inference on the LUCID Public Pool. No installation or account required.</p><div id="pool-pulse" class="pulse" hidden></div></div>
   </section>
   <div class="composer">
     <label for="prompt" hidden>Message</label>
@@ -226,7 +227,35 @@ prompt.addEventListener("input", updateControls);
 prompt.addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); chat(); }
 });
+function formatPoolPower(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  const tb = bytes / 1e12;
+  if (tb >= 1) return (tb >= 10 ? tb.toFixed(0) : tb.toFixed(1)) + " TB of pooled GPU power";
+  const gb = bytes / 1e9;
+  return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + " GB of pooled GPU power";
+}
+async function loadPoolPulse() {
+  const pulse = byId("pool-pulse");
+  if (!pulse) return;
+  try {
+    const res = await fetch("/api/gateway/health", {cache:"no-store"});
+    if (!res.ok) return;
+    const h = await res.json();
+    const parts = [];
+    const cap = formatPoolPower(h.pooled_gpu_bytes);
+    if (cap) parts.push(cap);
+    if (h.providers_online > 0) parts.push(h.providers_online + (h.providers_online === 1 ? " provider" : " providers"));
+    if (h.models_available > 0) parts.push(h.models_available + (h.models_available === 1 ? " model" : " models"));
+    if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(Math.round(h.median_rtt_ms) + " ms ping");
+    if (Number.isFinite(h.avg_tok_per_s) && h.avg_tok_per_s > 0) parts.push(h.avg_tok_per_s.toFixed(1) + " tok/s");
+    if (parts.length > 0) {
+      pulse.textContent = parts.join(" · ");
+      pulse.hidden = false;
+    }
+  } catch (_) {}
+}
 loadModels();
+loadPoolPulse();
 }
 </script>
 </body>
