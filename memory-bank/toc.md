@@ -1,17 +1,17 @@
 # Table of Contents: Phase Memory Bank
 
-**Last Updated**: 2026-12-08
+**Last Updated**: 2026-12-09
 **Version**: 1.0
 
 ---
 
 ## Overview
 
-This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, the hardened LUCID v0.2 public-launch candidate (`main` at `fd34cd1` with verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B3 default-OFF, stateless Web Chat Gateway, RTT/speed peer elevation, and pooled GPU telemetry), the merged LUMEN and PLASM Trusted Circle integrations, and the 3-Wave Public Access & Open Compute Network Plan.
+This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, **shipped & notarized LUCID `v0.2.0` stable** (verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B3 default-OFF, stateless Web Chat Gateway, RTT/speed peer elevation, pooled GPU telemetry, multi-region US+EU relays, `SECURITY.md` + GitHub Private Vulnerability Reporting), the merged LUMEN and PLASM Trusted Circle integrations, and the `v0.3.0` Capability Mesh & Racksworth Bridge RFC.
 
 **Navigation**: This TOC is your starting point. Jump to specific files based on what you need.
 
-**Most current shipped and active state lives in** [activeContext.md](./activeContext.md), [progress.md](./progress.md), and the active 3-Wave roadmap at [plans/public-access-and-open-network-plan.md](./plans/public-access-and-open-network-plan.md). Per-month task records are under `tasks/2025-11/`, `tasks/2026-05/`, `tasks/2026-06/`, `tasks/2026-08/`, `tasks/2026-11/`, and `tasks/2026-12/`. Historical release plans are in `releases/phase-core/` and `releases/lucid/`; the active LUCID v0.2 tracker is [`releases/lucid-v0.2/`](./releases/lucid-v0.2/), and the LUMEN release tracker is [`releases/lumen/`](./releases/lumen/). Tracker status is authoritative; implementation existence does not mean a release shipped.
+**Most current shipped and active state lives in** [activeContext.md](./activeContext.md), [progress.md](./progress.md), [plans/public-access-and-open-network-plan.md](./plans/public-access-and-open-network-plan.md), and the `v0.3.0` RFC at [plans/v030-capability-mesh-and-racksworth-bridge.md](./plans/v030-capability-mesh-and-racksworth-bridge.md). Per-month task records are under `tasks/2025-11/`, `tasks/2026-05/`, `tasks/2026-06/`, `tasks/2026-08/`, `tasks/2026-11/`, and `tasks/2026-12/`. Historical release plans are in `releases/phase-core/` and `releases/lucid/`; the active LUCID v0.2 tracker is [`releases/lucid-v0.2/`](./releases/lucid-v0.2/), and the LUMEN release tracker is [`releases/lumen/`](./releases/lumen/). Tracker status is authoritative; implementation existence does not mean a release shipped.
 
 ---
 
@@ -22,9 +22,10 @@ This Memory Bank contains all project knowledge, decisions, patterns, plans, and
 | [projectbrief.md](./projectbrief.md) | Vision, goals, MVP scope | Rarely (major pivots) | 2025-11-08 |
 | [systemPatterns.md](./systemPatterns.md) | Architecture patterns | Pattern discovery | 2026-08-09 |
 | [techContext.md](./techContext.md) | Tech stack decisions | New tech adoption | 2026-11-25 |
-| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-08 |
-| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-08 |
+| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-09 |
+| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-09 |
 | [plans/public-access-and-open-network-plan.md](./plans/public-access-and-open-network-plan.md) | 3-Wave Public Access & Open Network Plan | Milestone | 2026-12-08 |
+| [plans/v030-capability-mesh-and-racksworth-bridge.md](./plans/v030-capability-mesh-and-racksworth-bridge.md) | `v0.3.0` Capability Mesh, Virtual Cluster & Racksworth Bridge RFC | Milestone | 2026-12-09 |
 | [projectRules.md](./projectRules.md) | Coding standards & Cross-Model Audit Protocol | New patterns | 2026-12-08 |
 | [decisions.md](./decisions.md) | Architectural decisions (ADRs) | Arch decisions | 2026-12-08 |
 | [quick-start.md](./quick-start.md) | Common patterns, session data | Weekly | 2026-11-22 |
