@@ -35,6 +35,9 @@ use tokio::{
 };
 
 const HTML: &str = include_str!("../assets/web_gateway.html");
+const ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icon-dark.png");
+const ICON_LIGHT_PNG: &[u8] = include_bytes!("../assets/icon-light.png");
+const ICON_32_PNG: &[u8] = include_bytes!("../assets/icon-32.png");
 const MAX_BODY: usize = 64 * 1024;
 const MAX_MESSAGES: usize = 20;
 const MAX_CHARS: usize = 16_384;
@@ -478,6 +481,15 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
     let request_timeout = state.config.request_timeout;
     Router::new()
         .route("/", get(|| async { Html(HTML) }))
+        .route(
+            "/assets/icon-dark.png",
+            get(|| async { png_asset(ICON_DARK_PNG) }),
+        )
+        .route(
+            "/assets/icon-light.png",
+            get(|| async { png_asset(ICON_LIGHT_PNG) }),
+        )
+        .route("/favicon.png", get(|| async { png_asset(ICON_32_PNG) }))
         .route("/api/gateway/health", get(health))
         .route("/api/gateway/models", get(models))
         .route("/api/gateway/events", get(events))
@@ -506,6 +518,15 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
             }
         }))
         .with_state(state)
+}
+
+fn png_asset(bytes: &'static [u8]) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+        bytes,
+    )
+        .into_response()
 }
 
 fn error(status: StatusCode, message: &'static str) -> Response {

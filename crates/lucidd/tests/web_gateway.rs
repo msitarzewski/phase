@@ -896,6 +896,12 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert_eq!(response.status(), StatusCode::OK);
     let html = body(response).await;
     assert!(html.contains("Cluster Verified"));
+    assert!(html.contains("Get LUCID"));
+    assert!(html.contains("#e00000"));
+    assert!(html.contains("/assets/icon-dark.png"));
+    assert!(html.contains("id=\"model-menu\""));
+    assert!(html.contains("id=\"save-chats-toggle\""));
+    assert!(html.contains("indexedDB"));
     assert!(html.contains("id=\"web-toggle\""));
     assert!(html.contains("id=\"web-key-btn\""));
     assert!(html.contains("id=\"web-key-panel\""));
@@ -904,6 +910,28 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("100dvh"));
     assert!(html.contains("createShieldIcon"));
     assert!(!html.contains("innerHTML"));
+
+    for asset in [
+        "/assets/icon-dark.png",
+        "/assets/icon-light.png",
+        "/favicon.png",
+    ] {
+        let asset_resp = app(
+            Arc::new(MockBackend::default()),
+            WebGatewayConfig::default(),
+        )
+        .oneshot(request(asset, IP, None, None))
+        .await
+        .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK, "asset {asset}");
+        assert_eq!(
+            asset_resp.headers()[header::CONTENT_TYPE],
+            "image/png",
+            "content-type for {asset}"
+        );
+        let bytes = to_bytes(asset_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(bytes.starts_with(b"\x89PNG"), "valid PNG magic for {asset}");
+    }
 }
 
 #[tokio::test]

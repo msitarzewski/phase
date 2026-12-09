@@ -2,158 +2,600 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#111215" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<link rel="icon" type="image/png" href="/favicon.png">
+<link rel="apple-touch-icon" href="/assets/icon-dark.png">
 <title>LUCID — Public Pool Chat</title>
 <style>
-:root { color-scheme: light dark; --bg: #f8f9fb; --panel: #fff; --ink: #171b22; --muted: #5e6977; --line: #dfe3e9; --accent: #1759c2; --soft: #edf3ff; }
-@media (prefers-color-scheme: dark) { :root { --bg:#101217; --panel:#181b21; --ink:#f3f4f7; --muted:#a4adbc; --line:#30343d; --accent:#8ab4ff; --soft:#202d45; } }
+:root {
+  --brand: #e00000;
+  --brand-hi: #ff1a10;
+  --link: #ff5b4f;
+  --brand-soft: rgba(255, 26, 16, 0.18);
+  --brand-tint: rgba(255, 26, 16, 0.11);
+  --void: #111215;
+  --surface: #191b1f;
+  --surface-raised: #232529;
+  --border: rgba(201, 205, 214, 0.11);
+  --border-strong: rgba(201, 205, 214, 0.21);
+  --text: #f1f3f6;
+  --text-muted: #b4b9c4;
+  --text-dim: #8f95a1;
+  --tip: #4ade80;
+  --tip-bg: rgba(74, 222, 128, 0.12);
+  --tip-border: rgba(74, 222, 128, 0.30);
+  --shadow: 0 12px 36px rgba(0, 0, 0, 0.40);
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --brand: #e00000;
+    --brand-hi: #ff1a10;
+    --link: #c80800;
+    --brand-soft: rgba(224, 0, 0, 0.12);
+    --brand-tint: rgba(224, 0, 0, 0.07);
+    --void: #f4f5f7;
+    --surface: #ffffff;
+    --surface-raised: #e9ecf0;
+    --border: rgba(20, 21, 24, 0.09);
+    --border-strong: rgba(20, 21, 24, 0.18);
+    --text: #141518;
+    --text-muted: #43464e;
+    --text-dim: #5a5e67;
+    --tip: #15803d;
+    --tip-bg: rgba(21, 128, 61, 0.10);
+    --tip-border: rgba(21, 128, 61, 0.28);
+    --shadow: 0 10px 30px rgba(20, 21, 24, 0.08);
+    color-scheme: light;
+  }
+}
+:root[data-theme="light"] {
+  --brand: #e00000;
+  --brand-hi: #ff1a10;
+  --link: #c80800;
+  --brand-soft: rgba(224, 0, 0, 0.12);
+  --brand-tint: rgba(224, 0, 0, 0.07);
+  --void: #f4f5f7;
+  --surface: #ffffff;
+  --surface-raised: #e9ecf0;
+  --border: rgba(20, 21, 24, 0.09);
+  --border-strong: rgba(20, 21, 24, 0.18);
+  --text: #141518;
+  --text-muted: #43464e;
+  --text-dim: #5a5e67;
+  --tip: #15803d;
+  --tip-bg: rgba(21, 128, 61, 0.10);
+  --tip-border: rgba(21, 128, 61, 0.28);
+  --shadow: 0 10px 30px rgba(20, 21, 24, 0.08);
+  color-scheme: light;
+}
+.only-light { display:none; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .only-dark { display:none; }
+  :root:not([data-theme="dark"]) .only-light { display:inline-block; }
+}
+:root[data-theme="light"] .only-dark { display:none; }
+:root[data-theme="light"] .only-light { display:inline-block; }
+
 * { box-sizing:border-box; }
 html { height:100%; }
-body { margin:0; height:100vh; height:100dvh; display:flex; flex-direction:column; overflow:hidden; background:var(--bg); color:var(--ink); font:15px/1.6 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
-header { flex:0 0 auto; background:var(--panel); border-bottom:1px solid var(--line); padding:12px clamp(16px,4vw,48px); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
-.brand { display:flex; align-items:center; gap:9px; font-size:19px; font-weight:750; letter-spacing:.18em; }
-.brand svg { width:24px; height:24px; color:var(--accent); }
-.new-chat { display:inline-flex; align-items:center; gap:5px; font-size:13px; padding:7px 12px; }
-.new-chat svg { width:14px; height:14px; flex:0 0 auto; }
-select,textarea,button { font:inherit; color:inherit; }
-select,button,.download { border:1px solid var(--line); background:var(--panel); padding:8px 12px; border-radius:9px; }
-select { max-width: min(240px, 75vw); }
-button,.download { cursor:pointer; font-weight:600; text-decoration:none; }
-button:disabled { opacity:.5; cursor:not-allowed; }
-button:focus-visible,a:focus-visible,select:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+body {
+  margin:0;
+  height:100vh;
+  height:100dvh;
+  display:flex;
+  overflow:hidden;
+  background:var(--void);
+  color:var(--text);
+  font:15px/1.6 var(--font);
+  -webkit-font-smoothing:antialiased;
+}
+button,select,textarea,input { font:inherit; color:inherit; }
+button,.cta { cursor:pointer; text-decoration:none; transition:background .15s,border-color .15s,color .15s,transform .12s,opacity .15s; }
+button:disabled { opacity:.42; cursor:not-allowed; }
+button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible { outline:2px solid var(--brand-hi); outline-offset:2px; }
 textarea:focus,textarea:focus-visible { outline:none; }
-.pill,.meta { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:600; color:var(--muted); border:1px solid var(--line); padding:3px 10px; border-radius:999px; width:fit-content; }
-.pill svg,.meta svg,.pulse svg,.web-btn svg { width:14px; height:14px; flex:0 0 auto; }
-.pulse { flex:0 0 auto; margin:10px auto 0; display:flex; align-items:center; gap:7px; flex-wrap:wrap; justify-content:center; font-size:13px; font-weight:650; color:var(--accent); background:var(--soft); border:1px solid var(--line); padding:6px 14px; border-radius:999px; width:fit-content; }
-.pulse-dot { width:8px; height:8px; border-radius:50%; background:#157f4b; box-shadow:0 0 0 3px #157f4b28; flex:0 0 auto; }
-.pulse-verified { display:inline-flex; align-items:center; gap:4px; color:#157f4b; font-size:12px; font-weight:700; }
-@media (prefers-color-scheme: dark) { .pulse-dot { background:#5de29a; box-shadow:0 0 0 3px #5de29a28; } .pulse-verified { color:#5de29a; } }
-.download { margin-left:auto; border-color:transparent; background:var(--ink); color:var(--panel); }
-main { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; width:min(100% - 32px, 820px); margin:0 auto; padding-top:12px; }
-.notice { flex:0 0 auto; display:flex; gap:14px; align-items:flex-start; background:var(--soft); border:1px solid var(--line); padding:12px 14px; border-radius:12px; font-size:13px; }
-.notice p { margin:0; flex:1; }
-.notice button { padding:2px 9px; background:transparent; }
 [hidden] { display:none !important; }
-#transcript { flex:1 1 auto; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; display:flex; flex-direction:column; gap:24px; padding:20px 2px 24px; overflow-wrap:anywhere; }
-.empty { text-align:center; margin:auto; max-width:440px; color:var(--muted); }
-.empty h1 { font-size:clamp(28px,5vw,40px); letter-spacing:-.045em; line-height:1.15; color:var(--ink); margin:0 0 14px; }
-.turn { display:flex; flex-direction:column; gap:6px; }
+
+/* Sidebar (Opt-in IndexedDB Local Chat History) */
+.scrim {
+  position:fixed; inset:0; background:rgba(0,0,0,.48); backdrop-filter:blur(3px);
+  z-index:30; opacity:0; pointer-events:none; transition:opacity .18s;
+}
+body.sidebar-open .scrim { opacity:1; pointer-events:auto; }
+.sidebar {
+  width:272px; flex:0 0 272px;
+  background:var(--surface); border-right:1px solid var(--border);
+  display:flex; flex-direction:column; min-height:0;
+  transition:margin-left .2s ease, transform .2s ease;
+  z-index:40;
+}
+body:not(.sidebar-open) .sidebar { margin-left:-272px; }
+.sb-head {
+  height:56px; padding:0 12px 0 16px; display:flex; align-items:center; justify-content:space-between;
+  border-bottom:1px solid var(--border); flex:0 0 auto;
+}
+.sb-title { font-size:13px; font-weight:700; letter-spacing:.02em; color:var(--text-muted); text-transform:uppercase; }
+.sb-storage {
+  padding:12px 14px; border-bottom:1px solid var(--border); flex:0 0 auto;
+  display:flex; flex-direction:column; gap:8px; background:var(--void);
+}
+.sb-toggle-row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.sb-toggle-label { font-size:13px; font-weight:600; color:var(--text); }
+.sb-sub { margin:0; font-size:11.5px; line-height:1.45; color:var(--text-dim); }
+.switch {
+  position:relative; width:38px; height:22px; border-radius:999px;
+  border:1px solid var(--border-strong); background:var(--surface-raised); padding:0; flex:0 0 auto;
+}
+.switch::after {
+  content:""; position:absolute; top:2px; left:2px; width:16px; height:16px;
+  border-radius:50%; background:var(--text-muted); transition:transform .16s, background .16s;
+}
+.switch[aria-checked="true"] { background:var(--brand); border-color:var(--brand); }
+.switch[aria-checked="true"]::after { transform:translateX(16px); background:#fff; }
+.sb-list {
+  flex:1 1 auto; min-height:0; overflow-y:auto; padding:10px 8px;
+  display:flex; flex-direction:column; gap:3px;
+}
+.sb-empty { padding:20px 12px; text-align:center; font-size:12.5px; color:var(--text-dim); line-height:1.5; }
+.sb-item {
+  display:flex; align-items:center; gap:6px; border-radius:10px;
+  padding:2px 4px 2px 2px; transition:background .12s;
+}
+.sb-item:hover { background:var(--surface-raised); }
+.sb-item.active { background:var(--brand-tint); }
+.sb-item-btn {
+  flex:1; min-width:0; border:0; background:transparent; text-align:left;
+  padding:7px 8px; border-radius:8px; display:flex; flex-direction:column; gap:2px;
+}
+.sb-item-title {
+  font-size:13px; font-weight:550; color:var(--text);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.sb-item.active .sb-item-title { color:var(--link); font-weight:650; }
+.sb-item-meta { font-size:11px; color:var(--text-dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sb-del {
+  border:0; background:transparent; color:var(--text-dim); width:26px; height:26px;
+  border-radius:7px; display:inline-flex; align-items:center; justify-content:center;
+  opacity:0; flex:0 0 auto;
+}
+.sb-item:hover .sb-del,.sb-del:focus-visible { opacity:1; }
+.sb-del:hover { background:var(--brand-soft); color:var(--brand-hi); }
+.sb-foot {
+  padding:10px 12px max(10px, env(safe-area-inset-bottom));
+  border-top:1px solid var(--border); flex:0 0 auto;
+  display:flex; justify-content:space-between; align-items:center; gap:8px;
+}
+.sb-clear-all {
+  border:1px solid var(--border); background:transparent; color:var(--text-dim);
+  font-size:12px; font-weight:600; padding:5px 10px; border-radius:8px; width:100%;
+}
+.sb-clear-all:hover { border-color:var(--brand); color:var(--link); background:var(--brand-tint); }
+
+/* Main Shell */
+.shell { flex:1 1 auto; min-width:0; min-height:0; display:flex; flex-direction:column; }
+header {
+  height:56px; flex:0 0 auto;
+  padding:0 clamp(12px, 3vw, 24px);
+  display:flex; align-items:center; gap:8px;
+  background:var(--void); border-bottom:1px solid var(--border);
+}
+.hdr-left,.hdr-right { display:flex; align-items:center; gap:8px; min-width:0; }
+.hdr-right { margin-left:auto; }
+.icon-btn {
+  width:34px; height:34px; padding:0; border-radius:9px;
+  border:1px solid transparent; background:transparent; color:var(--text-muted);
+  display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+}
+.icon-btn:hover { background:var(--surface-raised); color:var(--text); }
+.icon-btn svg { width:18px; height:18px; }
+.brand {
+  display:inline-flex; align-items:center; gap:9px;
+  font-size:15px; font-weight:750; letter-spacing:.14em; color:var(--text);
+  text-decoration:none; padding:2px 4px; border-radius:8px;
+}
+.brand img { width:26px; height:26px; border-radius:6px; flex:0 0 auto; }
+.pill {
+  display:inline-flex; align-items:center; gap:5px;
+  font-size:12px; font-weight:600; color:var(--text-muted);
+  border:1px solid var(--border); background:var(--surface);
+  padding:4px 10px; border-radius:999px; white-space:nowrap;
+}
+.pill svg,.meta svg,.pulse svg { width:13px; height:13px; flex:0 0 auto; }
+.pill svg { color:var(--tip); }
+.cta {
+  display:inline-flex; align-items:center; justify-content:center;
+  background:var(--brand); color:#fff; border:1px solid transparent;
+  padding:7px 14px; border-radius:999px; font-size:13px; font-weight:650;
+  white-space:nowrap; box-shadow:0 2px 12px rgba(224, 0, 0, 0.28);
+}
+.cta:hover { background:var(--brand-hi); box-shadow:0 4px 18px rgba(255, 26, 16, 0.36); }
+
+main {
+  flex:1 1 auto; min-height:0; display:flex; flex-direction:column;
+  width:min(100% - 24px, 800px); margin:0 auto; padding-top:10px;
+}
+.notice {
+  flex:0 0 auto; display:flex; gap:10px; align-items:center;
+  background:var(--surface); border:1px solid var(--border);
+  padding:8px 12px; border-radius:12px; font-size:12px; color:var(--text-muted);
+}
+.notice p { margin:0; flex:1; line-height:1.45; }
+.notice button {
+  border:1px solid var(--border); background:transparent; color:var(--text-dim);
+  padding:3px 9px; border-radius:7px; font-size:11.5px; font-weight:600;
+}
+.notice button:hover { color:var(--text); background:var(--surface-raised); }
+
+.pulse {
+  flex:0 0 auto; margin:10px auto 0;
+  display:inline-flex; align-items:center; gap:7px; flex-wrap:wrap; justify-content:center;
+  font-size:12px; font-weight:600; color:var(--text-muted);
+  background:var(--surface); border:1px solid var(--border);
+  padding:5px 12px; border-radius:999px; width:fit-content;
+}
+.pulse-dot { width:7px; height:7px; border-radius:50%; background:var(--tip); box-shadow:0 0 0 3px var(--tip-bg); flex:0 0 auto; }
+.pulse-verified { display:inline-flex; align-items:center; gap:4px; color:var(--tip); font-weight:700; }
+
+#transcript {
+  flex:1 1 auto; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch;
+  display:flex; flex-direction:column; gap:26px; padding:22px 2px 24px; overflow-wrap:anywhere;
+}
+.empty {
+  text-align:center; margin:auto; max-width:460px; padding:12px;
+  display:flex; flex-direction:column; align-items:center; gap:10px;
+}
+.empty-mark {
+  width:56px; height:56px; border-radius:14px;
+  box-shadow:0 8px 28px rgba(224, 0, 0, 0.22);
+}
+.empty h1 {
+  font-size:clamp(26px, 4.8vw, 36px); font-weight:750; letter-spacing:-.04em;
+  line-height:1.15; color:var(--text); margin:4px 0 0;
+}
+.empty p { margin:0; color:var(--text-muted); font-size:14.5px; }
+
+.turn { display:flex; flex-direction:column; gap:7px; }
 .turn.user { align-items:flex-end; }
-.turn .label { color:var(--muted); font-size:12px; font-weight:650; }
-.turn .text { white-space:pre-wrap; margin:0; max-width:100%; }
-.turn.user .text { padding:12px 16px; background:var(--soft); border-radius:16px 16px 4px 16px; }
-.turn.assistant .text { white-space:normal; padding:4px 0 8px; display:flex; flex-direction:column; gap:10px; }
+.turn .label {
+  display:inline-flex; align-items:center; gap:6px;
+  color:var(--text-dim); font-size:12px; font-weight:650;
+}
+.turn.user .text {
+  margin:0; max-width:min(85%, 640px); padding:11px 16px;
+  background:var(--surface-raised); border:1px solid var(--border);
+  border-radius:20px 20px 6px 20px; white-space:pre-wrap;
+}
+.turn.assistant .text {
+  white-space:normal; padding:2px 0 4px; display:flex; flex-direction:column; gap:10px;
+}
 .md-p { margin:0; white-space:pre-wrap; }
-.md-h { margin:6px 0 0; line-height:1.25; letter-spacing:-.02em; }
-.md-h1 { font-size:1.35em; } .md-h2 { font-size:1.18em; } .md-h3 { font-size:1.05em; }
-.md-list { margin:0; padding-left:22px; display:flex; flex-direction:column; gap:4px; }
-.md-quote { margin:0; padding:6px 12px; border-left:3px solid var(--accent); background:var(--soft); border-radius:0 8px 8px 0; color:var(--muted); }
-.md-hr { border:0; border-top:1px solid var(--line); margin:4px 0; }
-.md-code { font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--soft); padding:1px 5px; border-radius:5px; }
-.md-pre-wrap { border:1px solid var(--line); border-radius:10px; overflow:hidden; background:var(--panel); }
-.md-pre-bar { display:flex; justify-content:space-between; align-items:center; padding:5px 10px; font-size:11px; font-weight:650; color:var(--muted); border-bottom:1px solid var(--line); background:var(--soft); }
-.md-pre-bar button { padding:2px 8px; font-size:11px; border-radius:6px; }
-.md-pre { margin:0; padding:10px 12px; overflow-x:auto; font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:pre; }
+.md-h { margin:8px 0 0; line-height:1.25; letter-spacing:-.02em; color:var(--text); }
+.md-h1 { font-size:1.32em; } .md-h2 { font-size:1.16em; } .md-h3 { font-size:1.04em; }
+.md-list { margin:0; padding-left:22px; display:flex; flex-direction:column; gap:5px; }
+.md-quote {
+  margin:0; padding:8px 14px; border-left:3px solid var(--brand);
+  background:var(--brand-tint); border-radius:0 10px 10px 0; color:var(--text-muted);
+}
+.md-hr { border:0; border-top:1px solid var(--border); margin:6px 0; }
+.md-code {
+  font:13px/1.45 var(--mono); background:var(--surface-raised);
+  border:1px solid var(--border); padding:1px 5px; border-radius:6px;
+}
+.md-pre-wrap { border:1px solid var(--border); border-radius:12px; overflow:hidden; background:var(--surface); }
+.md-pre-bar {
+  display:flex; justify-content:space-between; align-items:center;
+  padding:6px 12px; font-size:11.5px; font-weight:650; color:var(--text-dim);
+  border-bottom:1px solid var(--border); background:var(--surface-raised);
+}
+.md-pre-bar button {
+  padding:2px 9px; font-size:11px; font-weight:600; border-radius:6px;
+  border:1px solid var(--border); background:var(--surface); color:var(--text-muted);
+}
+.md-pre-bar button:hover { color:var(--text); border-color:var(--border-strong); }
+.md-pre { margin:0; padding:12px 14px; overflow-x:auto; font:13px/1.5 var(--mono); white-space:pre; }
 .md-table-wrap { overflow-x:auto; }
 .md-table { border-collapse:collapse; width:100%; font-size:13px; }
-.md-table th,.md-table td { border:1px solid var(--line); padding:6px 10px; text-align:left; }
-.md-table th { background:var(--soft); font-weight:650; }
-.md-a { color:var(--accent); text-decoration:underline; }
-.think { border:1px solid var(--line); border-radius:10px; padding:6px 10px; background:var(--panel); font-size:13px; color:var(--muted); }
-.think summary { cursor:pointer; font-weight:650; user-select:none; }
-.think-body { margin-top:6px; white-space:pre-wrap; }
-.meta.verified { color:#157f4b; border-color:#157f4b44; background:#157f4b12; }
-@media (prefers-color-scheme: dark) { .meta.verified { color:#5de29a; border-color:#5de29a44; background:#5de29a14; } }
-.sources { display:flex; flex-wrap:wrap; gap:6px; margin:2px 0 4px; }
-.source-chip { display:inline-flex; align-items:center; gap:5px; max-width:260px; font-size:12px; font-weight:550; color:var(--ink); background:var(--panel); border:1px solid var(--line); padding:4px 10px; border-radius:999px; text-decoration:none; }
-.source-chip:hover { border-color:var(--accent); color:var(--accent); }
-.source-host { color:var(--accent); font-weight:650; flex:0 0 auto; }
-.source-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); }
-.web-note { font-size:12px; color:var(--muted); margin:0 0 2px; }
-.web-btn { display:inline-flex; align-items:center; gap:5px; font-size:13px; padding:7px 11px; }
-.web-btn[aria-pressed="true"] { color:var(--accent); background:var(--soft); border-color:var(--accent); }
-.key-btn { display:inline-flex; align-items:center; gap:4px; font-size:12px; padding:7px 10px; color:var(--muted); }
-.key-btn svg { width:13px; height:13px; flex:0 0 auto; }
-.key-btn.active { color:#157f4b; border-color:#157f4b55; background:#157f4b12; }
-@media (prefers-color-scheme: dark) { .key-btn.active { color:#5de29a; border-color:#5de29a55; background:#5de29a14; } }
-.key-panel { margin-bottom:8px; padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:var(--panel); display:flex; flex-direction:column; gap:8px; font-size:12px; }
+.md-table th,.md-table td { border:1px solid var(--border); padding:7px 10px; text-align:left; }
+.md-table th { background:var(--surface-raised); font-weight:650; }
+.md-a { color:var(--link); text-decoration:underline; text-underline-offset:2px; }
+
+.think {
+  border:1px solid var(--border); border-radius:12px; padding:7px 12px;
+  background:var(--surface); font-size:13px; color:var(--text-muted);
+}
+.think summary { cursor:pointer; font-weight:650; user-select:none; color:var(--text-dim); }
+.think-body { margin-top:7px; white-space:pre-wrap; font-size:12.5px; }
+
+.sources { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 2px; }
+.source-chip {
+  display:inline-flex; align-items:center; gap:6px; max-width:260px;
+  font-size:12px; font-weight:550; color:var(--text);
+  background:var(--surface); border:1px solid var(--border);
+  padding:4px 10px; border-radius:999px; text-decoration:none;
+}
+.source-chip:hover { border-color:var(--brand); background:var(--brand-tint); }
+.source-host { color:var(--link); font-weight:650; flex:0 0 auto; }
+.source-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-muted); }
+.web-note { font-size:12px; color:var(--text-dim); margin:0 0 2px; }
+
+.meta {
+  display:inline-flex; align-items:center; gap:5px;
+  font-size:11.5px; font-weight:600; color:var(--text-dim);
+  border:1px solid var(--border); background:var(--surface);
+  padding:3px 10px; border-radius:999px; width:fit-content;
+}
+.meta.verified { color:var(--tip); border-color:var(--tip-border); background:var(--tip-bg); }
+
+/* Pinned Bottom Composer Dock */
+.dock {
+  flex:0 0 auto; padding:6px 0 max(10px, env(safe-area-inset-bottom));
+  background:var(--void); position:relative;
+}
+.key-panel {
+  margin-bottom:8px; padding:11px 13px; border:1px solid var(--border-strong);
+  border-radius:16px; background:var(--surface); box-shadow:var(--shadow);
+  display:flex; flex-direction:column; gap:8px; font-size:12px;
+}
 .key-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-.key-row select { padding:6px 10px; font-size:12px; }
-.key-row input { flex:1; min-width:160px; font:inherit; color:inherit; border:1px solid var(--line); background:var(--bg); padding:6px 10px; border-radius:8px; }
-.key-row button { padding:6px 10px; font-size:12px; }
-.key-note { margin:0; color:var(--muted); line-height:1.45; }
-.dock { flex:0 0 auto; padding:8px 0 max(10px, env(safe-area-inset-bottom)); background:var(--bg); }
-.composer { border:1px solid var(--line); background:var(--panel); padding:10px 12px; border-radius:17px; box-shadow:0 8px 28px #00000008; transition:border-color .15s,box-shadow .15s; }
-.composer:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px #1759c222,0 8px 28px #00000008; }
-@media (prefers-color-scheme: dark) { .composer:focus-within { box-shadow:0 0 0 3px #8ab4ff28,0 8px 28px #00000024; } }
-textarea { width:100%; min-height:60px; max-height:180px; resize:none; border:0; background:transparent; padding:6px 8px; }
-.controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-#status { flex:1; color:var(--muted); font-size:12px; }
-#send { background:var(--ink); color:var(--panel); border-color:transparent; }
-footer { text-align:center; margin:8px 0 0; font-size:12px; color:var(--muted); }
-footer a { color:var(--accent); }
-@media(max-width:600px) { header { gap:8px; padding:10px 14px; } .download { margin-left:0; } main { width:calc(100% - 20px); padding-top:8px; } textarea { min-height:52px; } }
+.key-row select,.key-row input,.key-row button {
+  border:1px solid var(--border-strong); background:var(--void);
+  padding:6px 10px; border-radius:9px; font-size:12px;
+}
+.key-row input { flex:1; min-width:160px; }
+.key-row .btn-save { background:var(--brand); color:#fff; border-color:transparent; font-weight:650; }
+.key-row .btn-save:hover { background:var(--brand-hi); }
+.key-note { margin:0; color:var(--text-dim); line-height:1.45; }
+
+.composer {
+  border:1px solid var(--border-strong); background:var(--surface);
+  padding:10px 12px 10px 14px; border-radius:22px;
+  box-shadow:var(--shadow); transition:border-color .15s, box-shadow .15s;
+}
+.composer:focus-within {
+  border-color:var(--brand);
+  box-shadow:0 0 0 3px var(--brand-soft), var(--shadow);
+}
+textarea {
+  width:100%; min-height:44px; max-height:180px; resize:none;
+  border:0; background:transparent; padding:4px 2px 8px; line-height:1.5;
+}
+textarea::placeholder { color:var(--text-dim); }
+.controls { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.ctrl-left { display:flex; align-items:center; gap:6px; flex-wrap:wrap; position:relative; }
+.ctrl-right { margin-left:auto; display:flex; align-items:center; gap:8px; }
+
+/* Model Selector Menu Inside Composer */
+.model-wrap { position:relative; }
+.model-btn {
+  display:inline-flex; align-items:center; gap:6px; max-width:min(230px, 50vw);
+  border:1px solid var(--border); background:var(--surface-raised);
+  color:var(--text); padding:6px 10px; border-radius:999px;
+  font-size:12.5px; font-weight:600;
+}
+.model-btn:hover { border-color:var(--border-strong); }
+.model-btn-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.model-btn svg { width:13px; height:13px; color:var(--text-dim); flex:0 0 auto; }
+.model-menu {
+  position:absolute; left:0; bottom:calc(100% + 8px); z-index:25;
+  min-width:240px; max-width:min(340px, 86vw); max-height:260px; overflow-y:auto;
+  background:var(--surface); border:1px solid var(--border-strong);
+  border-radius:14px; padding:6px; box-shadow:var(--shadow);
+  display:flex; flex-direction:column; gap:2px;
+}
+.model-menu-head {
+  padding:5px 9px 6px; font-size:11px; font-weight:700; text-transform:uppercase;
+  letter-spacing:.05em; color:var(--text-dim);
+}
+.model-opt {
+  width:100%; border:0; background:transparent; text-align:left;
+  padding:8px 10px; border-radius:9px; font-size:13px; font-weight:550; color:var(--text);
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+}
+.model-opt:hover { background:var(--surface-raised); }
+.model-opt[aria-selected="true"] { background:var(--brand-tint); color:var(--link); font-weight:650; }
+.model-opt-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+.chip-btn {
+  display:inline-flex; align-items:center; gap:5px;
+  border:1px solid var(--border); background:transparent; color:var(--text-muted);
+  padding:6px 10px; border-radius:999px; font-size:12.5px; font-weight:600;
+}
+.chip-btn:hover { background:var(--surface-raised); color:var(--text); }
+.chip-btn svg { width:14px; height:14px; flex:0 0 auto; }
+.chip-btn[aria-pressed="true"] {
+  color:var(--link); background:var(--brand-tint); border-color:var(--brand);
+}
+.chip-btn.active {
+  color:var(--tip); background:var(--tip-bg); border-color:var(--tip-border);
+}
+#status { color:var(--text-dim); font-size:12px; white-space:nowrap; }
+.send-btn,.stop-btn {
+  width:34px; height:34px; padding:0; border-radius:50%; border:0;
+  display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+}
+.send-btn { background:var(--brand); color:#fff; box-shadow:0 2px 10px rgba(224, 0, 0, 0.30); }
+.send-btn:hover:not(:disabled) { background:var(--brand-hi); }
+.stop-btn { background:var(--surface-raised); color:var(--text); border:1px solid var(--border-strong); }
+.stop-btn:hover { border-color:var(--brand); color:var(--link); }
+.send-btn svg,.stop-btn svg { width:16px; height:16px; }
+
+footer { text-align:center; margin:8px 0 0; font-size:11.5px; color:var(--text-dim); }
+footer a { color:var(--link); text-decoration:none; }
+footer a:hover { text-decoration:underline; }
+
+@media (max-width: 859px) {
+  .sidebar { position:fixed; top:0; left:0; bottom:0; margin-left:0 !important; transform:translateX(-100%); }
+  body.sidebar-open .sidebar { transform:translateX(0); }
+}
+@media (max-width: 640px) {
+  .pill-text { display:none; }
+  .pill { padding:4px 8px; }
+  main { width:calc(100% - 16px); padding-top:8px; }
+  .cta { padding:6px 12px; font-size:12.5px; }
+  .model-btn { max-width:155px; }
+}
 </style>
 </head>
 <body>
-<header>
-  <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2 22 8v8l-10 6L2 16V8zM2 8l10 6 10-6M12 14v8"/></svg>LUCID</div>
-  <label for="model" hidden>Model</label>
-  <select id="model" aria-label="Choose public model" disabled><option>Loading models…</option></select>
-  <button id="new-chat" class="new-chat" type="button" title="Start a new chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>New Chat</span></button>
-  <span class="pill" title="Ephemeral session identity · Cryptographic Ed25519 receipts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>Public Pool · Pseudonymous</span>
-  <a class="download" href="https://phasebased.net/">Download LUCID</a>
-</header>
-<main>
-  <aside id="notice" class="notice" aria-label="Privacy notice">
-    <p>Zero login, zero prompt logging on this gateway. Prompts run on volunteer LUCID community nodes with cryptographic receipts — download LUCID for private local &amp; Trusted Circle AI. Volunteer providers can read your prompt and chat history; do not share sensitive information.</p>
-    <button id="dismiss" type="button" aria-label="Dismiss privacy notice">Close</button>
-  </aside>
-  <div id="pool-pulse" class="pulse" hidden></div>
-  <section id="transcript" aria-label="Chat transcript">
-    <div class="empty" id="empty"><h1>Ask the community.</h1><p>Try live AI inference on the LUCID Public Pool. No installation or account required.</p></div>
-  </section>
-  <div class="dock">
-    <div id="web-key-panel" class="key-panel" hidden>
-      <div class="key-row">
-        <label for="search-provider" hidden>Search provider</label>
-        <select id="search-provider" aria-label="Search API provider">
-          <option value="brave">Brave Search</option>
-          <option value="tavily">Tavily</option>
-        </select>
-        <label for="search-key-input" hidden>API key</label>
-        <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" autocomplete="off" spellcheck="false" maxlength="256">
-        <button id="save-key" type="button">Save for tab</button>
-        <button id="clear-key" type="button">Clear</button>
-      </div>
-      <p class="key-note">Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (<code>sessionStorage</code>) — never stored on this gateway, never logged, and never sent to AI peers.</p>
-    </div>
-    <div class="composer">
-      <label for="prompt" hidden>Message</label>
-      <textarea id="prompt" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
-      <div class="controls">
-        <button id="web-toggle" class="web-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Web</span></button>
-        <button id="web-key-btn" class="key-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><span id="web-key-label">Key</span></button>
-        <span id="status" role="status" aria-live="polite">Connecting to the Public Pool…</span>
-        <button id="stop" type="button" disabled>Stop</button>
-        <button id="send" type="button" disabled>Send</button>
-      </div>
-    </div>
-    <footer>Want private AI? <a href="https://phasebased.net/">Download LUCID — run privately on your own hardware &amp; Circle.</a></footer>
+<div id="scrim" class="scrim" aria-hidden="true"></div>
+<aside id="sidebar" class="sidebar" aria-label="Local chat history">
+  <div class="sb-head">
+    <span class="sb-title">Chats</span>
+    <button id="sidebar-close" class="icon-btn" type="button" aria-label="Close history" title="Close history">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
   </div>
-</main>
+  <div class="sb-storage">
+    <div class="sb-toggle-row">
+      <span class="sb-toggle-label">Save chats in browser</span>
+      <button id="save-chats-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="Save chats in browser IndexedDB"></button>
+    </div>
+    <p id="save-chats-sub" class="sb-sub">Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.</p>
+  </div>
+  <div id="chat-list" class="sb-list" role="list"></div>
+  <div class="sb-foot">
+    <button id="clear-history" class="sb-clear-all" type="button" hidden>Clear local history</button>
+  </div>
+</aside>
+
+<div class="shell">
+  <header>
+    <div class="hdr-left">
+      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle chat history" title="Chat history">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+      <button id="new-chat" class="icon-btn" type="button" aria-label="New chat" title="New chat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      </button>
+      <a class="brand" href="https://phasebased.net/" target="_blank" rel="noopener noreferrer">
+        <img class="only-dark" src="/assets/icon-dark.png" alt="" width="26" height="26">
+        <img class="only-light" src="/assets/icon-light.png" alt="" width="26" height="26">
+        <span>LUCID</span>
+      </a>
+    </div>
+    <div class="hdr-right">
+      <span class="pill" title="Ephemeral session identity · Cryptographic Ed25519 receipts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+        <span class="pill-text">Public Pool · Pseudonymous</span>
+      </span>
+      <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light or dark theme" title="Switch theme">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <a class="cta" href="https://phasebased.net/releases.html">Get LUCID</a>
+    </div>
+  </header>
+
+  <main>
+    <aside id="notice" class="notice" aria-label="Privacy notice">
+      <p>Zero login, zero prompt logging. Prompts run on volunteer LUCID community nodes with cryptographic receipts — volunteer providers can see your prompt; do not share sensitive data.</p>
+      <button id="dismiss" type="button" aria-label="Dismiss privacy notice">Close</button>
+    </aside>
+    <div id="pool-pulse" class="pulse" hidden></div>
+    <section id="transcript" aria-label="Chat transcript">
+      <div class="empty" id="empty">
+        <img class="empty-mark only-dark" src="/assets/icon-dark.png" alt="" width="56" height="56">
+        <img class="empty-mark only-light" src="/assets/icon-light.png" alt="" width="56" height="56">
+        <h1>Ask the community.</h1>
+        <p>Live, cryptographically verified AI on the LUCID Public Pool. No account required.</p>
+      </div>
+    </section>
+    <div class="dock">
+      <div id="web-key-panel" class="key-panel" hidden>
+        <div class="key-row">
+          <label for="search-provider" hidden>Search provider</label>
+          <select id="search-provider" aria-label="Search API provider">
+            <option value="brave">Brave Search</option>
+            <option value="tavily">Tavily</option>
+          </select>
+          <label for="search-key-input" hidden>API key</label>
+          <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" autocomplete="off" spellcheck="false" maxlength="256">
+          <button id="save-key" class="btn-save" type="button">Save for tab</button>
+          <button id="clear-key" type="button">Clear</button>
+        </div>
+        <p class="key-note">Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (<code>sessionStorage</code>) — never stored on this gateway, never logged, and never sent to AI peers.</p>
+      </div>
+      <div class="composer">
+        <label for="prompt" hidden>Message</label>
+        <textarea id="prompt" rows="1" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
+        <div class="controls">
+          <div class="ctrl-left">
+            <div class="model-wrap">
+              <select id="model" aria-label="Choose public model" hidden></select>
+              <button id="model-btn" class="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" disabled>
+                <span id="model-btn-label" class="model-btn-label">Loading models…</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div id="model-menu" class="model-menu" role="listbox" aria-label="Available public models" hidden></div>
+            </div>
+            <button id="web-toggle" class="chip-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              <span>Web</span>
+            </button>
+            <button id="web-key-btn" class="chip-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+              <span id="web-key-label">Key</span>
+            </button>
+          </div>
+          <div class="ctrl-right">
+            <span id="status" role="status" aria-live="polite">Connecting…</span>
+            <button id="stop" class="stop-btn" type="button" aria-label="Stop generating" title="Stop" hidden>
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+            </button>
+            <button id="send" class="send-btn" type="button" aria-label="Send message" title="Send" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+      <footer>Want private local &amp; Circle AI? <a href="https://phasebased.net/releases.html">Download LUCID — run privately on your own hardware.</a></footer>
+    </div>
+  </main>
+</div>
+
 <script>
 "use strict";
 {
 const byId = id => document.getElementById(id);
-const model = byId("model"), prompt = byId("prompt"), transcript = byId("transcript");
+const model = byId("model"), modelBtn = byId("model-btn"), modelBtnLabel = byId("model-btn-label"), modelMenu = byId("model-menu");
+const prompt = byId("prompt"), transcript = byId("transcript");
 const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), status = byId("status"), webToggle = byId("web-toggle");
 const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
+const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
+const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
+const themeToggle = byId("theme-toggle");
+
 const history = [];
+let richTurns = [];
+let currentChatId = null;
 let controller = null, loaded = false, webEnabled = false;
 let searchKey = "", searchProvider = "brave";
+let saveChatsEnabled = false;
+let dbPromise = null;
+const textLimit = 16384;
+
+/* Theme toggle */
+try {
+  const savedTheme = window.localStorage.getItem("lucid_theme");
+  if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
+} catch (_) {}
+if (themeToggle) {
+  themeToggle.addEventListener("click", () => {
+    const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    const current = document.documentElement.dataset.theme || (prefersLight ? "light" : "dark");
+    const next = current === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { window.localStorage.setItem("lucid_theme", next); } catch (_) {}
+  });
+}
+
+/* BYOK tab-only sessionStorage */
 try {
   const savedKey = window.sessionStorage.getItem("lucid_search_key");
   const savedProv = window.sessionStorage.getItem("lucid_search_provider");
@@ -167,12 +609,215 @@ function syncKeyUi() {
   if (webKeyLabel) webKeyLabel.textContent = searchKey ? (searchProvider === "tavily" ? "Tavily" : "Brave") : "Key";
 }
 syncKeyUi();
-const textLimit = 16384;
+
+/* Opt-in Browser IndexedDB Local Chat Storage */
+const DB_NAME = "lucid_web_chats_v1";
+const DB_STORE = "chats";
+function openChatDb() {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    if (typeof window.indexedDB === "undefined") { reject(new Error("no-idb")); return; }
+    const req = window.indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(DB_STORE)) {
+        const store = db.createObjectStore(DB_STORE, {keyPath: "id"});
+        store.createIndex("updatedAt", "updatedAt", {unique: false});
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+async function idbListChats() {
+  try {
+    const db = await openChatDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, "readonly");
+      const req = tx.objectStore(DB_STORE).getAll();
+      req.onsuccess = () => {
+        const items = Array.isArray(req.result) ? req.result : [];
+        items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        resolve(items);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch (_) { return []; }
+}
+async function idbSaveChat(record) {
+  if (!saveChatsEnabled) return;
+  try {
+    const db = await openChatDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, "readwrite");
+      tx.objectStore(DB_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (_) {}
+}
+async function idbDeleteChat(id) {
+  try {
+    const db = await openChatDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, "readwrite");
+      tx.objectStore(DB_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (_) {}
+}
+async function idbClearAll() {
+  try {
+    const db = await openChatDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, "readwrite");
+      tx.objectStore(DB_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (_) {}
+}
+function formatShortTime(ts) {
+  if (!Number.isFinite(ts)) return "";
+  try {
+    const d = new Date(ts);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+    }
+    return d.toLocaleDateString([], {month: "short", day: "numeric"});
+  } catch (_) { return ""; }
+}
+async function renderSidebarChats() {
+  if (!chatListEl) return;
+  chatListEl.replaceChildren();
+  if (!saveChatsEnabled) {
+    const empty = document.createElement("div");
+    empty.className = "sb-empty";
+    empty.textContent = "Local chat saving is off. Enable the switch above to keep conversations in your browser's IndexedDB.";
+    chatListEl.append(empty);
+    if (clearHistoryBtn) clearHistoryBtn.hidden = true;
+    return;
+  }
+  const chats = await idbListChats();
+  if (clearHistoryBtn) clearHistoryBtn.hidden = chats.length === 0;
+  if (chats.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "sb-empty";
+    empty.textContent = "No saved chats yet. Your conversations will appear here as you chat.";
+    chatListEl.append(empty);
+    return;
+  }
+  for (const c of chats) {
+    const row = document.createElement("div");
+    row.className = "sb-item" + (c.id === currentChatId ? " active" : "");
+    row.setAttribute("role", "listitem");
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "sb-item-btn";
+    const title = document.createElement("span");
+    title.className = "sb-item-title";
+    title.textContent = c.title || "Untitled chat";
+    const meta = document.createElement("span");
+    meta.className = "sb-item-meta";
+    meta.textContent = [c.model || "", formatShortTime(c.updatedAt)].filter(Boolean).join(" · ");
+    openBtn.append(title, meta);
+    openBtn.addEventListener("click", () => {
+      if (controller) return;
+      loadSavedChat(c);
+      if (window.innerWidth < 860) document.body.classList.remove("sidebar-open");
+    });
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "sb-del";
+    delBtn.setAttribute("aria-label", "Delete chat");
+    delBtn.title = "Delete chat";
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", async e => {
+      e.stopPropagation();
+      await idbDeleteChat(c.id);
+      if (currentChatId === c.id) reset();
+      await renderSidebarChats();
+    });
+    row.append(openBtn, delBtn);
+    chatListEl.append(row);
+  }
+}
+function syncSaveToggleUi() {
+  if (saveChatsToggle) saveChatsToggle.setAttribute("aria-checked", saveChatsEnabled ? "true" : "false");
+  if (saveChatsSub) {
+    saveChatsSub.textContent = saveChatsEnabled
+      ? "On — chats are stored privately in this browser's IndexedDB only. Turning off clears saved chats."
+      : "Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.";
+  }
+}
+async function persistCurrentChat(modelName) {
+  if (!saveChatsEnabled || richTurns.length === 0) return;
+  if (!currentChatId) currentChatId = "chat-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  const firstUser = richTurns.find(t => t.role === "user");
+  const rawTitle = firstUser ? firstUser.content.trim().replace(/\s+/g, " ") : "New chat";
+  const title = rawTitle.length > 52 ? rawTitle.slice(0, 52) + "…" : rawTitle;
+  await idbSaveChat({
+    id: currentChatId,
+    title,
+    model: modelName || model.value || "",
+    updatedAt: Date.now(),
+    history: history.slice(),
+    turns: richTurns.slice(),
+  });
+  await renderSidebarChats();
+}
+try {
+  saveChatsEnabled = window.localStorage.getItem("lucid_save_chats") === "1";
+} catch (_) {}
+syncSaveToggleUi();
+renderSidebarChats();
+
+if (saveChatsToggle) {
+  saveChatsToggle.addEventListener("click", async () => {
+    saveChatsEnabled = !saveChatsEnabled;
+    try {
+      if (saveChatsEnabled) window.localStorage.setItem("lucid_save_chats", "1");
+      else window.localStorage.removeItem("lucid_save_chats");
+    } catch (_) {}
+    if (!saveChatsEnabled) {
+      await idbClearAll();
+      currentChatId = null;
+    } else if (richTurns.length > 0) {
+      await persistCurrentChat(model.value);
+    }
+    syncSaveToggleUi();
+    await renderSidebarChats();
+  });
+}
+if (clearHistoryBtn) {
+  clearHistoryBtn.addEventListener("click", async () => {
+    await idbClearAll();
+    currentChatId = null;
+    await renderSidebarChats();
+  });
+}
+function toggleSidebar(force) {
+  const next = typeof force === "boolean" ? force : !document.body.classList.contains("sidebar-open");
+  document.body.classList.toggle("sidebar-open", next);
+  if (next) renderSidebarChats();
+}
+if (sidebarToggle) sidebarToggle.addEventListener("click", () => toggleSidebar());
+if (sidebarClose) sidebarClose.addEventListener("click", () => toggleSidebar(false));
+if (scrim) scrim.addEventListener("click", () => toggleSidebar(false));
+
+/* Helpers */
 function isNearBottom() {
   return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
 }
 function scrollToBottom(force) {
   if (force || isNearBottom()) transcript.scrollTop = transcript.scrollHeight;
+}
+function resizePrompt() {
+  prompt.style.height = "auto";
+  prompt.style.height = Math.min(prompt.scrollHeight, 180) + "px";
 }
 function createShieldIcon() {
   const ns = "http://www.w3.org/2000/svg";
@@ -192,11 +837,37 @@ function createShieldIcon() {
   return svg;
 }
 function updateControls() {
-  send.disabled = !loaded || controller !== null || !prompt.value.trim();
-  stop.disabled = controller === null;
-  model.disabled = !loaded || controller !== null;
-  if (newChat) newChat.disabled = controller !== null;
-  if (webToggle) webToggle.disabled = controller !== null;
+  const busy = controller !== null;
+  send.disabled = !loaded || busy || !prompt.value.trim();
+  send.hidden = busy;
+  stop.hidden = !busy;
+  stop.disabled = !busy;
+  model.disabled = !loaded || busy;
+  if (modelBtn) modelBtn.disabled = !loaded || busy;
+  if (newChat) newChat.disabled = busy;
+  if (webToggle) webToggle.disabled = busy;
+  if (webKeyBtn) webKeyBtn.disabled = busy;
+}
+function renderSourcesBox(sourcesBox, sources) {
+  sourcesBox.replaceChildren();
+  if (!Array.isArray(sources)) { sourcesBox.hidden = true; return; }
+  for (const s of sources) {
+    if (!s || typeof s.url !== "string" || !s.url.startsWith("https://")) continue;
+    const a = document.createElement("a");
+    a.className = "source-chip";
+    a.href = s.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    const host = document.createElement("span");
+    host.className = "source-host";
+    host.textContent = typeof s.host === "string" && s.host ? s.host : "web";
+    const title = document.createElement("span");
+    title.className = "source-title";
+    title.textContent = typeof s.title === "string" && s.title ? s.title : s.url;
+    a.append(host, title);
+    sourcesBox.append(a);
+  }
+  sourcesBox.hidden = sourcesBox.childElementCount === 0;
 }
 function turn(role, label, content) {
   const box = document.createElement("article");
@@ -339,20 +1010,136 @@ function renderAssistant(container, raw) {
   }
   if (rest.trim()) renderMarkdownBlocks(container, rest);
 }
-function reset() {
-  history.length = 0;
-  transcript.replaceChildren();
+function renderEmptyHero() {
   const box = document.createElement("div");
   box.className = "empty";
+  const darkImg = document.createElement("img");
+  darkImg.className = "empty-mark only-dark";
+  darkImg.src = "/assets/icon-dark.png";
+  darkImg.alt = "";
+  darkImg.width = 56;
+  darkImg.height = 56;
+  const lightImg = document.createElement("img");
+  lightImg.className = "empty-mark only-light";
+  lightImg.src = "/assets/icon-light.png";
+  lightImg.alt = "";
+  lightImg.width = 56;
+  lightImg.height = 56;
   const heading = document.createElement("h1");
   heading.textContent = "Ask the community.";
   const detail = document.createElement("p");
-  detail.textContent = "Try live AI inference on the LUCID Public Pool. No installation or account required.";
-  box.append(heading, detail);
+  detail.textContent = "Live, cryptographically verified AI on the LUCID Public Pool. No account required.";
+  box.append(darkImg, lightImg, heading, detail);
   transcript.append(box);
-  status.textContent = loaded ? "Ready" : "No public models available.";
-  updateControls();
 }
+function reset() {
+  history.length = 0;
+  richTurns = [];
+  currentChatId = null;
+  transcript.replaceChildren();
+  renderEmptyHero();
+  status.textContent = loaded ? "" : "Waiting for models…";
+  updateControls();
+  renderSidebarChats();
+  prompt.focus();
+}
+function loadSavedChat(record) {
+  history.length = 0;
+  richTurns = Array.isArray(record.turns) ? record.turns.slice() : [];
+  if (Array.isArray(record.history)) {
+    for (const m of record.history) history.push(m);
+  }
+  currentChatId = record.id;
+  transcript.replaceChildren();
+  if (richTurns.length === 0) {
+    renderEmptyHero();
+  } else {
+    for (const t of richTurns) {
+      if (t.role === "user") {
+        turn("user", "You", t.content || "");
+      } else {
+        const r = turn("assistant", t.label || record.model || "LUCID", "");
+        if (Array.isArray(t.sources) && t.sources.length > 0) {
+          const sb = document.createElement("div");
+          sb.className = "sources";
+          renderSourcesBox(sb, t.sources);
+          r.box.insertBefore(sb, r.text);
+        }
+        renderAssistant(r.text, t.content || "");
+        if (t.chipText) {
+          const chip = document.createElement("div");
+          chip.className = "meta" + (t.verified ? " verified" : "");
+          if (t.verified) chip.append(createShieldIcon());
+          chip.append(document.createTextNode(t.chipText));
+          r.box.append(chip);
+        }
+      }
+    }
+    scrollToBottom(true);
+  }
+  if (record.model && Array.from(model.options).some(o => o.value === record.model)) {
+    selectModel(record.model);
+  }
+  renderSidebarChats();
+}
+
+/* Composer Model Menu */
+function closeModelMenu() {
+  if (modelMenu) modelMenu.hidden = true;
+  if (modelBtn) modelBtn.setAttribute("aria-expanded", "false");
+}
+function selectModel(val) {
+  model.value = val;
+  const opt = Array.from(model.options).find(o => o.value === val);
+  if (modelBtnLabel) modelBtnLabel.textContent = opt ? opt.textContent : (val || "No public models");
+  if (modelMenu) {
+    for (const btn of modelMenu.querySelectorAll(".model-opt")) {
+      btn.setAttribute("aria-selected", btn.dataset.val === val ? "true" : "false");
+    }
+  }
+  closeModelMenu();
+}
+function renderModelMenu() {
+  if (!modelMenu) return;
+  modelMenu.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "model-menu-head";
+  head.textContent = "Public Pool Models";
+  modelMenu.append(head);
+  for (const opt of Array.from(model.options)) {
+    if (!opt.value) continue;
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "model-opt";
+    item.setAttribute("role", "option");
+    item.dataset.val = opt.value;
+    item.setAttribute("aria-selected", opt.value === model.value ? "true" : "false");
+    const name = document.createElement("span");
+    name.className = "model-opt-name";
+    name.textContent = opt.textContent;
+    item.append(name);
+    if (opt.value === model.value) {
+      const check = document.createElement("span");
+      check.textContent = "✓";
+      item.append(check);
+    }
+    item.addEventListener("click", () => selectModel(opt.value));
+    modelMenu.append(item);
+  }
+}
+if (modelBtn && modelMenu) {
+  modelBtn.addEventListener("click", e => {
+    e.stopPropagation();
+    const open = modelMenu.hidden;
+    if (open) renderModelMenu();
+    modelMenu.hidden = !open;
+    modelBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("click", e => {
+    if (!modelMenu.hidden && !modelMenu.contains(e.target) && e.target !== modelBtn) closeModelMenu();
+  });
+}
+
 function applyModels(models) {
   const prev = model.value;
   model.replaceChildren();
@@ -367,15 +1154,13 @@ function applyModels(models) {
   }
   loaded = model.options.length > 0;
   if (loaded) {
-    if (prev && Array.from(model.options).some(opt => opt.value === prev)) {
-      model.value = prev;
-    }
+    const nextVal = prev && Array.from(model.options).some(opt => opt.value === prev) ? prev : model.options[0].value;
+    selectModel(nextVal);
   } else {
     model.replaceChildren(new Option("No public models", ""));
+    if (modelBtnLabel) modelBtnLabel.textContent = "No public models";
   }
-  if (!controller) {
-    status.textContent = loaded ? "Ready" : "Waiting for public models…";
-  }
+  if (!controller) status.textContent = loaded ? "" : "Waiting for models…";
   updateControls();
 }
 async function loadModels() {
@@ -387,17 +1172,20 @@ async function loadModels() {
     applyModels([]);
   }
 }
+
 async function chat() {
   if (send.disabled) return;
+  closeModelMenu();
+  if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
   const content = prompt.value.trim();
   const messages = [...history, {role:"user", content}];
   if (messages.length > 20 || messages.reduce((n, m) => n + Array.from(m.content).length, 0) > textLimit) {
-    status.textContent = "Chat limit reached. Clear chat or shorten your message.";
+    status.textContent = "Chat limit reached — start a new chat.";
     return;
   }
   transcript.querySelector(".empty")?.remove();
   const currentModel = model.value;
-  const label = model.selectedOptions[0].textContent;
+  const label = model.selectedOptions[0]?.textContent || currentModel;
   turn("user", "You", content);
   const reply = turn("assistant", label, "");
   const sourcesBox = document.createElement("div");
@@ -412,9 +1200,11 @@ async function chat() {
   const useWeb = webEnabled;
   controller = new AbortController();
   prompt.value = "";
-  status.textContent = useWeb ? "Searching the web…" : "Connecting…";
+  resizePrompt();
+  status.textContent = useWeb ? "Searching web…" : "Connecting…";
   updateControls();
   let complete = false, rawReply = "", renderScheduled = false;
+  let capturedSources = [], finalChipText = "", finalVerified = false;
   const scheduleRender = () => {
     if (renderScheduled) return;
     renderScheduled = true;
@@ -430,26 +1220,10 @@ async function chat() {
     if (!payload) return;
     const event = JSON.parse(payload);
     if (Array.isArray(event.sources) && event.sources.length > 0) {
-      sourcesBox.replaceChildren();
-      for (const s of event.sources) {
-        if (!s || typeof s.url !== "string" || !s.url.startsWith("https://")) continue;
-        const a = document.createElement("a");
-        a.className = "source-chip";
-        a.href = s.url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        const host = document.createElement("span");
-        host.className = "source-host";
-        host.textContent = typeof s.host === "string" && s.host ? s.host : "web";
-        const title = document.createElement("span");
-        title.className = "source-title";
-        title.textContent = typeof s.title === "string" && s.title ? s.title : s.url;
-        a.append(host, title);
-        sourcesBox.append(a);
-      }
-      sourcesBox.hidden = sourcesBox.childElementCount === 0;
+      capturedSources = event.sources;
+      renderSourcesBox(sourcesBox, event.sources);
       chip.textContent = "Public Pool · Streaming · Receipt pending";
-      status.textContent = "Web grounded · Streaming…";
+      status.textContent = "Streaming…";
       scrollToBottom(false);
     }
     if (typeof event.web_notice === "string" && event.web_notice) {
@@ -470,20 +1244,26 @@ async function chat() {
       const labels = {receipt_verified:"Receipt Verified", canary_qualified:"Canary Qualified", spot_checked:"Spot-Checked"};
       const verification = event.error ? "Unverified" : labels[event.verification] || "Unverified";
       const elapsed = typeof event.latency_ms === "number" ? " · " + (event.latency_ms / 1000).toFixed(1) + "s" : "";
-      const isVerified = !event.error && (event.verification === "receipt_verified" || event.verification === "spot_checked");
+      finalVerified = !event.error && (event.verification === "receipt_verified" || event.verification === "spot_checked");
+      finalChipText = "Public Pool · " + verification + elapsed;
       chip.replaceChildren();
-      if (isVerified) {
+      if (finalVerified) {
         chip.append(createShieldIcon());
         chip.classList.add("verified");
         chip.title = "Cryptographically signed Ed25519 execution receipt verified by this gateway";
       }
-      chip.append(document.createTextNode("Public Pool · " + verification + elapsed));
+      chip.append(document.createTextNode(finalChipText));
       scrollToBottom(false);
       if (event.error) {
-        status.textContent = "Response interrupted. Try again.";
+        status.textContent = "Interrupted — try again.";
       } else {
         history.push({role:"user", content}, {role:"assistant", content:rawReply});
-        status.textContent = "Ready";
+        richTurns.push(
+          {role:"user", content},
+          {role:"assistant", label, content:rawReply, sources:capturedSources, chipText:finalChipText, verified:finalVerified}
+        );
+        status.textContent = "";
+        persistCurrentChat(currentModel);
       }
     }
   };
@@ -498,7 +1278,7 @@ async function chat() {
       body:JSON.stringify({model:currentModel, messages, web_search:useWeb}), signal:controller.signal, cache:"no-store"
     });
     if (!res.ok) {
-      let msg = res.status === 429 ? "Rate limit reached. Try again later." : "Public pool request failed.";
+      let msg = res.status === 429 ? "Rate limit reached — try again shortly." : "Public pool request failed.";
       try { const errJson = await res.json(); if (errJson && typeof errJson.error === "string") msg = errJson.error; } catch (_) {}
       status.textContent = msg;
       return;
@@ -525,9 +1305,9 @@ async function chat() {
     } finally {
       await reader.cancel().catch(() => {});
     }
-    if (!complete) status.textContent = "Response interrupted. Try again.";
+    if (!complete) status.textContent = "Response interrupted.";
   } catch (error) {
-    status.textContent = error.name === "AbortError" ? "Stopped" : "Connection interrupted. Try again.";
+    status.textContent = error.name === "AbortError" ? "Stopped" : "Connection interrupted.";
   } finally {
     if (!complete) {
       renderAssistant(reply.text, rawReply);
@@ -539,14 +1319,13 @@ async function chat() {
     prompt.focus();
   }
 }
+
 byId("dismiss").addEventListener("click", () => { byId("notice").hidden = true; });
 if (webToggle) {
   webToggle.addEventListener("click", () => {
     webEnabled = !webEnabled;
     webToggle.setAttribute("aria-pressed", webEnabled ? "true" : "false");
-    if (!controller) {
-      status.textContent = webEnabled ? (searchKey ? "Web search on (using your tab key)" : "Web search & URL fetch on (via gateway)") : (loaded ? "Ready" : "Waiting for public models…");
-    }
+    if (!controller) status.textContent = webEnabled ? (searchKey ? "Web on (tab key)" : "Web on") : "";
   });
 }
 if (webKeyBtn && webKeyPanel) {
@@ -578,7 +1357,7 @@ if (saveKeyBtn) {
     syncKeyUi();
     if (webKeyPanel) webKeyPanel.hidden = true;
     if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = val ? "Search key saved for this tab only." : "Cleared search key.";
+    if (!controller) status.textContent = val ? "Tab key saved" : "Key cleared";
   });
 }
 if (clearKeyBtn) {
@@ -589,22 +1368,23 @@ if (clearKeyBtn) {
     syncKeyUi();
     if (webKeyPanel) webKeyPanel.hidden = true;
     if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = "Cleared search key.";
+    if (!controller) status.textContent = "Key cleared";
   });
 }
 if (newChat) newChat.addEventListener("click", reset);
 stop.addEventListener("click", () => controller?.abort());
 send.addEventListener("click", chat);
-prompt.addEventListener("input", updateControls);
+prompt.addEventListener("input", () => { resizePrompt(); updateControls(); });
 prompt.addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); chat(); }
 });
+
 function formatPoolPower(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   const tb = bytes / 1e12;
-  if (tb >= 1) return (tb >= 10 ? tb.toFixed(0) : tb.toFixed(1)) + " TB of pooled GPU power";
+  if (tb >= 1) return (tb >= 10 ? tb.toFixed(0) : tb.toFixed(1)) + " TB pooled GPU";
   const gb = bytes / 1e9;
-  return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + " GB of pooled GPU power";
+  return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + " GB pooled GPU";
 }
 function applyPoolPulse(h) {
   const pulse = byId("pool-pulse");
@@ -614,7 +1394,7 @@ function applyPoolPulse(h) {
   if (cap) parts.push(cap);
   if (h.providers_online > 0) parts.push(h.providers_online + (h.providers_online === 1 ? " provider" : " providers"));
   if (h.models_available > 0) parts.push(h.models_available + (h.models_available === 1 ? " model" : " models"));
-  if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(Math.round(h.median_rtt_ms) + " ms ping");
+  if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(Math.round(h.median_rtt_ms) + " ms");
   if (Number.isFinite(h.avg_tok_per_s) && h.avg_tok_per_s > 0) parts.push(h.avg_tok_per_s.toFixed(1) + " tok/s");
   if (parts.length > 0) {
     pulse.replaceChildren();
