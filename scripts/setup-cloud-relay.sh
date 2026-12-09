@@ -200,8 +200,10 @@ if [[ "$(id -u)" -eq 0 ]]; then
     ENV_FILE="${SVC_HOME}/.config/lucidd/infrastructure.env"
     UNIT_FILE="/etc/systemd/system/lucidd-relay.service"
     guard_relay_identity_reprovision "$IDENTITY_FILE" "$ENV_FILE" "$UNIT_FILE"
-    su -s /bin/bash "$SERVICE_USER" -c \
-        "HOME=$(printf '%q' "$SVC_HOME") $(printf '%q' "${SVC_PREFIX}/bin/lucidd") init-identity"
+    if "${SVC_PREFIX}/bin/lucidd" init-identity --help >/dev/null 2>&1; then
+        su -s /bin/bash "$SERVICE_USER" -c \
+            "HOME=$(printf '%q' "$SVC_HOME") $(printf '%q' "${SVC_PREFIX}/bin/lucidd") init-identity"
+    fi
     cat > "$ENV_FILE" <<EOF
 # Configured by setup-cloud-relay.sh
 LUCIDD_EXTERNAL_ADDRESS=/ip4/${PUBLIC_IP}/tcp/${RELAY_PORT}
@@ -286,7 +288,9 @@ else
         "${HOME}/.config/lucidd/infrastructure.env" \
         "${HOME}/.config/systemd/user/lucidd-relay.service"
     bash "$INSTALLER" --repo "$REPO" --tag "$TAG" --prefix "$PREFIX" "${INSTALLER_EXTRA_ARGS[@]}" --setup-relay "$PUBLIC_IP"
-    "${PREFIX}/bin/lucidd" init-identity
+    if "${PREFIX}/bin/lucidd" init-identity --help >/dev/null 2>&1; then
+        "${PREFIX}/bin/lucidd" init-identity
+    fi
 
     if [[ "$SKIP_FIREWALL" -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
         if sudo ufw status 2>/dev/null | grep -qi '^Status: active'; then

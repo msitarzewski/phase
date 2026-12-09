@@ -433,10 +433,11 @@ impl NodeConfigStore {
         let mut next = guard.clone();
         let saved_donate = next.public_donate_enabled;
         mutate(&mut next)?;
-        if self.public_donate_locked_off.load(Ordering::Acquire) {
-            if next.public_donate_enabled && !saved_donate {
-                next.public_donate_enabled = false;
-            }
+        if self.public_donate_locked_off.load(Ordering::Acquire)
+            && next.public_donate_enabled
+            && !saved_donate
+        {
+            next.public_donate_enabled = false;
         }
         validate_node_config(&next)?;
         if let Some(path) = &self.path {

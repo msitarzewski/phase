@@ -7,7 +7,7 @@ description = "LUCID cross-platform desktop app (Tauri v2 + sandboxed lucidd sid
 authors = ["Phase Contributors"]
 license = "AGPL-3.0-or-later"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [lib]
 name = "lucid_desktop_lib"

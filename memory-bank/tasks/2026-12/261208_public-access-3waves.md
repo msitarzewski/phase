@@ -22,6 +22,8 @@ Implement, cross-model audit, harden, and locally verify all three waves of the 
 - **Local Deploy & Live Smoke Verification:**
   - `LUCID.app` signed with Developer ID (`--options runtime --timestamp`), verified via `codesign --verify --deep --strict`, deployed to `~/Applications/LUCID.app`, and launched.
   - Stateless web gateway verified live (`GET /` 200 with strict SHA-256 CSP + `#pool-pulse`, `GET /api/gateway/health`, `GET /api/gateway/models`, and fail-closed CLI refusal when `--ephemeral-identity` is omitted).
+  - Public site (`https://phasebased.net/`) refreshed and deployed at `1ad5ddd`.
+  - Multi-region **Relay B** (`phase-relay-fra1`, Frankfurt EU, `s-1vcpu-1gb`, `User=lucid`, `ufw` locked to `22/tcp` + `4001/tcp+udp`, `24.9 MiB` RAM) provisioned, added to `bootstrap.phasebased.net` (`2` `TXT` records verified across Porkbun NS, `1.1.1.1`, `8.8.8.8`), and verified live for direct reservation (**260 ms**) and dead-primary → Frankfurt automatic failover (**253 ms**).
 - **Review:** Explicitly approved by user before merge and memory bank updates.
 
 ## Files Modified / Created

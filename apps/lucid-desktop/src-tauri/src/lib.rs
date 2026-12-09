@@ -4905,6 +4905,7 @@ mod tests {
         let lock_path = identity_lock_path(dir.path());
         let holder = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)

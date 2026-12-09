@@ -2390,7 +2390,7 @@ async fn dht_publish_disabled_keeps_local_models_without_dht_writes() {
 
     // Enabling Provide for only model A must publish model A without publishing model B.
     registry
-        .sync_network_publication_for_models(true, Some(&[caps_a.model_id.clone()]))
+        .sync_network_publication_for_models(true, Some(std::slice::from_ref(&caps_a.model_id)))
         .await
         .unwrap();
     let published_keys: Vec<Vec<u8>> = transport

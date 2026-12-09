@@ -1075,12 +1075,14 @@ struct BootstrapDnsRefreshConfig {
 /// targets. A transient empty DNS answer preserves `last_dns_targets` so an
 /// intermittent DNS outage never drops working relays; a non-empty fresh DNS
 /// answer replaces `last_dns_targets` so relay rotations retire old targets.
+type RelayTarget = (PeerId, String);
+
 fn reconcile_relay_targets(
-    static_targets: &[(PeerId, String)],
-    last_dns_targets: &[(PeerId, String)],
+    static_targets: &[RelayTarget],
+    last_dns_targets: &[RelayTarget],
     fresh_dns_raw: &[String],
     cap: usize,
-) -> (Vec<(PeerId, String)>, Vec<(PeerId, String)>) {
+) -> (Vec<RelayTarget>, Vec<RelayTarget>) {
     let mut parsed_dns = Vec::new();
     let mut seen_dns = HashSet::new();
     for raw in fresh_dns_raw {
@@ -3501,7 +3503,7 @@ async fn run_cli_subcommand(
                 path.display()
             );
             println!("PeerId            : {peer_id}");
-            return Ok(());
+            Ok(())
         }
         Command::Pi(args) => Ok(agent_launcher::run(agent_launcher::Agent::Pi, args).await?),
         Command::Opencode(args) => {
@@ -4633,8 +4635,12 @@ mod tests {
         assert!(cached.is_empty());
 
         // 2. Connectivity returns: DNS discovers relay A.
-        let (merged, cached) =
-            reconcile_relay_targets(&[static_target.clone()], &cached, &[dns_a.clone()], 8);
+        let (merged, cached) = reconcile_relay_targets(
+            std::slice::from_ref(&static_target),
+            &cached,
+            std::slice::from_ref(&dns_a),
+            8,
+        );
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].0, peer_static);
         assert_eq!(merged[1].0, peer_a);
@@ -4642,14 +4648,15 @@ mod tests {
         assert_eq!(cached[0].0, peer_a);
 
         // 3. Transient empty DNS refresh preserves cached relay A.
-        let (merged, cached) = reconcile_relay_targets(&[static_target.clone()], &cached, &[], 8);
+        let (merged, cached) =
+            reconcile_relay_targets(std::slice::from_ref(&static_target), &cached, &[], 8);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].0, peer_a);
         assert_eq!(cached.len(), 1);
 
         // 4. DNS rotation replaces relay A with relay B while preserving static target.
         let (merged, cached) =
-            reconcile_relay_targets(&[static_target.clone()], &cached, &[dns_b], 8);
+            reconcile_relay_targets(std::slice::from_ref(&static_target), &cached, &[dns_b], 8);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].0, peer_static);
         assert_eq!(merged[1].0, peer_b);

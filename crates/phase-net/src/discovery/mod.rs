@@ -4755,6 +4755,7 @@ impl Driver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         swarm: Swarm<CombinedBehaviour>,
         mut cmd_rx: mpsc::Receiver<Command>,
