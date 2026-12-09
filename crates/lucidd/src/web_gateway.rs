@@ -73,6 +73,8 @@ const MAX_WEB_SOURCES: usize = 5;
 const MAX_EXPLICIT_FETCH_URLS: usize = 2;
 const DDG_HTML_SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 const BRAVE_WEB_SEARCH_API_URL: &str = "https://api.search.brave.com/res/v1/web/search";
+const TAVILY_SEARCH_API_URL: &str = "https://api.tavily.com/search";
+const MAX_BYOK_KEY_BYTES: usize = 256;
 const WIKIPEDIA_SEARCH_API_URL: &str = "https://en.wikipedia.org/w/api.php";
 const HN_ALGOLIA_SEARCH_API_URL: &str = "https://hn.algolia.com/api/v1/search";
 const HN_ALGOLIA_BY_DATE_API_URL: &str = "https://hn.algolia.com/api/v1/search_by_date";
@@ -133,11 +135,39 @@ pub struct WebGrounding {
     pub context_text: String,
 }
 
+/// Supported bring-your-own-key search providers. Keys are used strictly on
+/// hop 0 against the provider's hardcoded HTTPS API host and never stored,
+/// logged, redirected, or forwarded to AI peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchProvider {
+    Brave,
+    Tavily,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ByokSearchConfig {
+    pub provider: SearchProvider,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for ByokSearchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByokSearchConfig")
+            .field("provider", &self.provider)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Pluggable read-only web grounding boundary for the stateless web gateway.
 /// Production uses [`LiveWebGrounder`]; tests may inject deterministic stubs.
 #[async_trait]
 pub trait WebGrounder: Send + Sync + 'static {
-    async fn ground(&self, user_prompt: &str) -> Result<WebGrounding, GatewayError>;
+    async fn ground(
+        &self,
+        user_prompt: &str,
+        byok: Option<&ByokSearchConfig>,
+    ) -> Result<WebGrounding, GatewayError>;
 }
 
 /// Validated request, excluding all tools, uploads and user identifiers.
@@ -711,6 +741,10 @@ async fn chat(
             "Invalid model, messages or prompt length.",
         );
     }
+    let byok_search = match extract_byok_search_config(&headers) {
+        Ok(cfg) => cfg,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search API key header."),
+    };
     let lease = match state.admit(ip) {
         Ok(lease) => lease,
         Err(seconds) => {
@@ -760,8 +794,11 @@ async fn chat(
             let web_deadline = deadline.min(Instant::now() + WEB_GROUNDING_BUDGET);
             match timeout_at(web_deadline, state.web_lookup_slots.acquire()).await {
                 Ok(Ok(permit)) => {
-                    let grounded =
-                        timeout_at(web_deadline, state.web_grounder.ground(last_user)).await;
+                    let grounded = timeout_at(
+                        web_deadline,
+                        state.web_grounder.ground(last_user, byok_search.as_ref()),
+                    )
+                    .await;
                     drop(permit);
                     match grounded {
                         Ok(Ok(bundle)) => {
@@ -2166,11 +2203,84 @@ fn extract_brave_results(raw_json: &str, max_results: usize) -> Vec<(String, Str
     out
 }
 
-async fn search_brave_if_configured(query: &str) -> Vec<(String, String, String)> {
-    let Ok(key) = std::env::var("LUCID_BRAVE_API_KEY") else {
+fn extract_byok_search_config(
+    headers: &HeaderMap,
+) -> Result<Option<ByokSearchConfig>, GatewayError> {
+    let mut key_vals = headers.get_all("x-lucid-search-key").iter();
+    let Some(raw_key) = key_vals.next() else {
+        return Ok(None);
+    };
+    if key_vals.next().is_some() {
+        return Err(GatewayError);
+    }
+    let key = raw_key
+        .to_str()
+        .map_err(|_| GatewayError)?
+        .trim()
+        .to_owned();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    if key.len() > MAX_BYOK_KEY_BYTES || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(GatewayError);
+    }
+    let mut prov_vals = headers.get_all("x-lucid-search-provider").iter();
+    let prov_raw = prov_vals
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("brave");
+    if prov_vals.next().is_some() {
+        return Err(GatewayError);
+    }
+    let provider = match prov_raw {
+        "brave" => SearchProvider::Brave,
+        "tavily" => SearchProvider::Tavily,
+        _ => return Err(GatewayError),
+    };
+    Ok(Some(ByokSearchConfig {
+        provider,
+        api_key: key,
+    }))
+}
+
+fn extract_tavily_results(raw_json: &str, max_results: usize) -> Vec<(String, String, String)> {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
     };
-    let key = key.trim();
+    let Some(items) = val.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(url_str) = item.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(parsed) = validate_gateway_web_url(url_str) else {
+            continue;
+        };
+        let clean_title = sanitize_plain_line(title, 120);
+        if clean_title.is_empty() {
+            continue;
+        }
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|d| strip_html_to_text(d, 360))
+            .unwrap_or_default();
+        out.push((clean_title, parsed.as_str().to_owned(), content));
+        if out.len() >= max_results {
+            break;
+        }
+    }
+    out
+}
+
+async fn search_brave_with_key(query: &str, api_key: &str) -> Vec<(String, String, String)> {
+    let key = api_key.trim();
     if key.is_empty() {
         return Vec::new();
     }
@@ -2205,9 +2315,58 @@ async fn search_brave_if_configured(query: &str) -> Vec<(String, String, String)
     extract_brave_results(&body, 4)
 }
 
+async fn search_tavily_with_key(query: &str, api_key: &str) -> Vec<(String, String, String)> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let Ok(url) = reqwest::Url::parse(TAVILY_SEARCH_API_URL) else {
+        return Vec::new();
+    };
+    let Ok(addrs) = resolve_gateway_public_host("api.tavily.com".to_owned(), 443).await else {
+        return Vec::new();
+    };
+    let Ok(client) = build_pinned_gateway_web_client("api.tavily.com", &addrs) else {
+        return Vec::new();
+    };
+    let Ok(resp) = client
+        .post(url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&json!({
+            "query": query,
+            "max_results": 4,
+            "search_depth": "basic",
+            "include_answer": false
+        }))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return Vec::new();
+    }
+    let Ok(body) = read_bounded_web_text(resp).await else {
+        return Vec::new();
+    };
+    extract_tavily_results(&body, 4)
+}
+
+async fn search_brave_if_configured(query: &str) -> Vec<(String, String, String)> {
+    let Ok(key) = std::env::var("LUCID_BRAVE_API_KEY") else {
+        return Vec::new();
+    };
+    search_brave_with_key(query, &key).await
+}
+
 #[async_trait]
 impl WebGrounder for LiveWebGrounder {
-    async fn ground(&self, user_prompt: &str) -> Result<WebGrounding, GatewayError> {
+    async fn ground(
+        &self,
+        user_prompt: &str,
+        byok: Option<&ByokSearchConfig>,
+    ) -> Result<WebGrounding, GatewayError> {
         let mut sources = Vec::new();
         let mut context = String::new();
         let explicit_urls = extract_explicit_https_urls(user_prompt);
@@ -2246,8 +2405,18 @@ impl WebGrounder for LiveWebGrounder {
             } else {
                 keywords.join(" ")
             };
-            // 1. Optional operator-configured Brave Search API (full web & news on datacenter IPs).
-            let mut hits = search_brave_if_configured(&query).await;
+            // 1. User's ephemeral BYOK search key (Brave or Tavily), never persisted or logged.
+            let mut hits = match byok {
+                Some(cfg) => match cfg.provider {
+                    SearchProvider::Brave => search_brave_with_key(&query, &cfg.api_key).await,
+                    SearchProvider::Tavily => search_tavily_with_key(&query, &cfg.api_key).await,
+                },
+                None => Vec::new(),
+            };
+            // 2. Optional operator-configured Brave Search API fallback.
+            if hits.is_empty() {
+                hits = search_brave_if_configured(&query).await;
+            }
 
             // 2. Primary zero-key clearnet search via DuckDuckGo HTML (requires exact HTTP 200
             // and no bot challenge; datacenter IPs often receive HTTP 202 challenges).
@@ -2525,5 +2694,29 @@ mod tests {
         assert_eq!(rss_hits.len(), 1);
         assert_eq!(rss_hits[0].0, "Open Source AI Milestone");
         assert_eq!(rss_hits[0].1, "https://techcrunch.com/2026/12/09/ai/");
+
+        let tavily_json = r#"{"results":[{"title":"Private SSRF","url":"https://169.254.169.254/"},{"title":"HTTP","url":"http://example.com/"},{"title":"LUCID Release","url":"https://phasebased.net/releases.html","content":"LUCID v0.2.0 is live."}]}"#;
+        let tav_hits = extract_tavily_results(tavily_json, 4);
+        assert_eq!(tav_hits.len(), 1);
+        assert_eq!(tav_hits[0].1, "https://phasebased.net/releases.html");
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-lucid-search-provider",
+            HeaderValue::from_static("tavily"),
+        );
+        hdrs.insert(
+            "x-lucid-search-key",
+            HeaderValue::from_static("tvly-test-key"),
+        );
+        let parsed_byok = extract_byok_search_config(&hdrs).unwrap().unwrap();
+        assert_eq!(parsed_byok.provider, SearchProvider::Tavily);
+        assert_eq!(parsed_byok.api_key, "tvly-test-key");
+        assert!(!format!("{parsed_byok:?}").contains("tvly-test-key"));
+
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert("x-lucid-search-provider", HeaderValue::from_static("evil"));
+        bad_hdrs.insert("x-lucid-search-key", HeaderValue::from_static("key"));
+        assert!(extract_byok_search_config(&bad_hdrs).is_err());
     }
 }

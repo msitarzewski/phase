@@ -73,6 +73,16 @@ main { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; width:m
 .web-note { font-size:12px; color:var(--muted); margin:0 0 2px; }
 .web-btn { display:inline-flex; align-items:center; gap:5px; font-size:13px; padding:7px 11px; }
 .web-btn[aria-pressed="true"] { color:var(--accent); background:var(--soft); border-color:var(--accent); }
+.key-btn { display:inline-flex; align-items:center; gap:4px; font-size:12px; padding:7px 10px; color:var(--muted); }
+.key-btn svg { width:13px; height:13px; flex:0 0 auto; }
+.key-btn.active { color:#157f4b; border-color:#157f4b55; background:#157f4b12; }
+@media (prefers-color-scheme: dark) { .key-btn.active { color:#5de29a; border-color:#5de29a55; background:#5de29a14; } }
+.key-panel { margin-bottom:8px; padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:var(--panel); display:flex; flex-direction:column; gap:8px; font-size:12px; }
+.key-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.key-row select { padding:6px 10px; font-size:12px; }
+.key-row input { flex:1; min-width:160px; font:inherit; color:inherit; border:1px solid var(--line); background:var(--bg); padding:6px 10px; border-radius:8px; }
+.key-row button { padding:6px 10px; font-size:12px; }
+.key-note { margin:0; color:var(--muted); line-height:1.45; }
 .dock { flex:0 0 auto; padding:8px 0 max(10px, env(safe-area-inset-bottom)); background:var(--bg); }
 .composer { border:1px solid var(--line); background:var(--panel); padding:10px 12px; border-radius:17px; box-shadow:0 8px 28px #00000008; transition:border-color .15s,box-shadow .15s; }
 .composer:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px #1759c222,0 8px 28px #00000008; }
@@ -105,11 +115,26 @@ footer a { color:var(--accent); }
     <div class="empty" id="empty"><h1>Ask the community.</h1><p>Try live AI inference on the LUCID Public Pool. No installation or account required.</p></div>
   </section>
   <div class="dock">
+    <div id="web-key-panel" class="key-panel" hidden>
+      <div class="key-row">
+        <label for="search-provider" hidden>Search provider</label>
+        <select id="search-provider" aria-label="Search API provider">
+          <option value="brave">Brave Search</option>
+          <option value="tavily">Tavily</option>
+        </select>
+        <label for="search-key-input" hidden>API key</label>
+        <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" autocomplete="off" spellcheck="false" maxlength="256">
+        <button id="save-key" type="button">Save for tab</button>
+        <button id="clear-key" type="button">Clear</button>
+      </div>
+      <p class="key-note">Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (<code>sessionStorage</code>) — never stored on this gateway, never logged, and never sent to AI peers.</p>
+    </div>
     <div class="composer">
       <label for="prompt" hidden>Message</label>
       <textarea id="prompt" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
       <div class="controls">
         <button id="web-toggle" class="web-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Web</span></button>
+        <button id="web-key-btn" class="key-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><span id="web-key-label">Key</span></button>
         <span id="status" role="status" aria-live="polite">Connecting to the Public Pool…</span>
         <button id="stop" type="button" disabled>Stop</button>
         <button id="send" type="button" disabled>Send</button>
@@ -124,8 +149,24 @@ footer a { color:var(--accent); }
 const byId = id => document.getElementById(id);
 const model = byId("model"), prompt = byId("prompt"), transcript = byId("transcript");
 const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), status = byId("status"), webToggle = byId("web-toggle");
+const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
+const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
 const history = [];
 let controller = null, loaded = false, webEnabled = false;
+let searchKey = "", searchProvider = "brave";
+try {
+  const savedKey = window.sessionStorage.getItem("lucid_search_key");
+  const savedProv = window.sessionStorage.getItem("lucid_search_provider");
+  if (savedProv === "brave" || savedProv === "tavily") searchProvider = savedProv;
+  if (typeof savedKey === "string" && savedKey.trim()) searchKey = savedKey.trim();
+} catch (_) {}
+function syncKeyUi() {
+  if (searchProviderEl) searchProviderEl.value = searchProvider;
+  if (searchKeyInput && document.activeElement !== searchKeyInput) searchKeyInput.value = searchKey;
+  if (webKeyBtn) webKeyBtn.classList.toggle("active", Boolean(searchKey));
+  if (webKeyLabel) webKeyLabel.textContent = searchKey ? (searchProvider === "tavily" ? "Tavily" : "Brave") : "Key";
+}
+syncKeyUi();
 const textLimit = 16384;
 function isNearBottom() {
   return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
@@ -447,8 +488,13 @@ async function chat() {
     }
   };
   try {
+    const reqHeaders = {"Content-Type":"application/json"};
+    if (useWeb && searchKey) {
+      reqHeaders["X-Lucid-Search-Provider"] = searchProvider;
+      reqHeaders["X-Lucid-Search-Key"] = searchKey;
+    }
     const res = await fetch("/api/gateway/chat", {
-      method:"POST", headers:{"Content-Type":"application/json"},
+      method:"POST", headers:reqHeaders,
       body:JSON.stringify({model:currentModel, messages, web_search:useWeb}), signal:controller.signal, cache:"no-store"
     });
     if (!res.ok) {
@@ -499,8 +545,51 @@ if (webToggle) {
     webEnabled = !webEnabled;
     webToggle.setAttribute("aria-pressed", webEnabled ? "true" : "false");
     if (!controller) {
-      status.textContent = webEnabled ? "Web search & URL fetch on (via gateway)" : (loaded ? "Ready" : "Waiting for public models…");
+      status.textContent = webEnabled ? (searchKey ? "Web search on (using your tab key)" : "Web search & URL fetch on (via gateway)") : (loaded ? "Ready" : "Waiting for public models…");
     }
+  });
+}
+if (webKeyBtn && webKeyPanel) {
+  webKeyBtn.addEventListener("click", () => {
+    const open = webKeyPanel.hidden;
+    webKeyPanel.hidden = !open;
+    webKeyBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open && searchKeyInput) searchKeyInput.focus();
+  });
+}
+if (saveKeyBtn) {
+  saveKeyBtn.addEventListener("click", () => {
+    const val = (searchKeyInput ? searchKeyInput.value : "").trim();
+    const prov = searchProviderEl && searchProviderEl.value === "tavily" ? "tavily" : "brave";
+    searchKey = val;
+    searchProvider = prov;
+    try {
+      if (val) {
+        window.sessionStorage.setItem("lucid_search_key", val);
+        window.sessionStorage.setItem("lucid_search_provider", prov);
+      } else {
+        window.sessionStorage.removeItem("lucid_search_key");
+      }
+    } catch (_) {}
+    if (val && !webEnabled && webToggle) {
+      webEnabled = true;
+      webToggle.setAttribute("aria-pressed", "true");
+    }
+    syncKeyUi();
+    if (webKeyPanel) webKeyPanel.hidden = true;
+    if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
+    if (!controller) status.textContent = val ? "Search key saved for this tab only." : "Cleared search key.";
+  });
+}
+if (clearKeyBtn) {
+  clearKeyBtn.addEventListener("click", () => {
+    searchKey = "";
+    if (searchKeyInput) searchKeyInput.value = "";
+    try { window.sessionStorage.removeItem("lucid_search_key"); } catch (_) {}
+    syncKeyUi();
+    if (webKeyPanel) webKeyPanel.hidden = true;
+    if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
+    if (!controller) status.textContent = "Cleared search key.";
   });
 }
 if (newChat) newChat.addEventListener("click", reset);
