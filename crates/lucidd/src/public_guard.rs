@@ -338,13 +338,13 @@ pub struct CanaryConfig {
 impl Default for CanaryConfig {
     fn default() -> Self {
         Self {
-            probes_per_peer: 3,
+            probes_per_peer: 5,
             global_probes: 64,
             budget_window: Duration::from_secs(60 * 60),
             qualification_ttl: Duration::from_secs(6 * 60 * 60),
             probe_timeout: Duration::from_secs(2 * 60),
             max_tracked: 1_024,
-            max_output_tokens: 256,
+            max_output_tokens: 512,
         }
     }
 }
@@ -628,6 +628,29 @@ impl CanaryQualifier {
             }
             Err(failure) => Ok(CanaryVerdict::Fail(failure)),
         }
+    }
+
+    /// Clear an outstanding probe slot after a pre-reply transport failure so
+    /// the peer is not penalized with a false `NoReceipt` integrity strike or
+    /// stuck in `AwaitingProbe` for the full timeout. Probe budget is still
+    /// consumed to bound retries.
+    pub fn abort_probe(
+        &self,
+        peer: &PeerId,
+        model: &str,
+        probe_id: u64,
+    ) -> Result<(), PublicGuardError> {
+        let key = (*peer, model_key(model)?);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| PublicGuardError::LockPoisoned)?;
+        if let Some(entry) = state.entries.get_mut(&key) {
+            let _ = entry
+                .outstanding
+                .take_if(|outstanding| outstanding.probe_id == probe_id);
+        }
+        Ok(())
     }
 
     /// Drop every qualification of `peer`, e.g. after an integrity strike

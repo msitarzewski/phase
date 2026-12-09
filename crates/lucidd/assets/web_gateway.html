@@ -930,9 +930,9 @@ function renderMarkdownBlocks(container, raw) {
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
-    const fence = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
+    const fence = line.match(/^```([^\n]*)$/);
     if (fence) {
-      const lang = fence[1] || "code";
+      const lang = (fence[1] || "").trim().split(/\s+/)[0] || "code";
       const codeLines = [];
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
@@ -951,7 +951,7 @@ function renderMarkdownBlocks(container, raw) {
       container.append(wrap);
       continue;
     }
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       const lvl = Math.min(heading[1].length, 3);
       const h = document.createElement("h" + (lvl + 1));
@@ -1005,8 +1005,9 @@ function renderMarkdownBlocks(container, raw) {
       }
       container.append(ol); continue;
     }
-    const pLines = [];
-    while (i < lines.length && lines[i].trim() && !/^(```|#{1,4}\s|>|\s*[-*]\s+|\s*\d+\.\s+|(\*{3,}|-{3,}|_{3,})\s*$)/.test(lines[i])) {
+    const pLines = [lines[i]];
+    i++;
+    while (i < lines.length && lines[i].trim() && !/^(```|#{1,6}\s|>|\s*[-*]\s+|\s*\d+\.\s+|(\*{3,}|-{3,}|_{3,})\s*$)/.test(lines[i])) {
       pLines.push(lines[i]); i++;
     }
     const p = document.createElement("p"); p.className = "md-p";

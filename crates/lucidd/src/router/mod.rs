@@ -2159,11 +2159,19 @@ impl Router {
                             final_ver == ReceiptVerification::Verified,
                         )
                     }
-                    Err(_) => (
-                        String::new(),
-                        crate::public_guard::CanaryCompletion::Error,
-                        false,
-                    ),
+                    Err(transport_err) => {
+                        tracing::warn!(
+                            peer = %peer_id,
+                            model_cid = %cid_key,
+                            error = %transport_err,
+                            "public provider canary probe transport error"
+                        );
+                        let _ = qualifier.abort_probe(&peer_id, &cid_key, probe.probe_id);
+                        return Err(RouterError::Refused {
+                            reason: "public provider unreachable during canary qualification"
+                                .into(),
+                        });
+                    }
                 };
                 let reply = crate::public_guard::CanaryReply {
                     text: &text,
@@ -2178,6 +2186,14 @@ impl Router {
                     })? {
                     crate::public_guard::CanaryVerdict::Pass { .. } => Ok(()),
                     crate::public_guard::CanaryVerdict::Fail(failure) => {
+                        tracing::warn!(
+                            peer = %peer_id,
+                            model_cid = %cid_key,
+                            ?failure,
+                            completion = ?reply.completion,
+                            receipt_verified = reply.receipt_verified,
+                            "public provider failed canary qualification"
+                        );
                         if failure.is_integrity_failure() {
                             self.record_remote_outcome(
                                 peer_id,
