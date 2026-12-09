@@ -1158,6 +1158,27 @@ struct PublicReachability {
     may_donate_capabilities: bool,
 }
 
+/// Reconcile public consumption only when the settings gate is available.
+/// A busy gate may cover model import/hydration or a compound settings
+/// update, so waiting here would stall unrelated relay and circle upkeep.
+async fn try_reconcile_public_transport(
+    config: &lucidd::node_config::NodeConfigStore,
+    transport: &lucidd::public_guard::EphemeralPublicTransport,
+    registry: &ModelRegistry,
+) -> bool {
+    // Share the gate used by HTTP settings and rotation. Never act on a
+    // partially committed or stale snapshot, even when skipping a busy tick.
+    let Some(_mutation) = config.try_lock_mutations() else {
+        return false;
+    };
+    let enabled = config.public_consume_enabled();
+    let _ = transport.reconcile(enabled).await;
+    if !enabled {
+        registry.clear_public_pool();
+    }
+    true
+}
+
 fn start_reachability_maintenance(
     discovery: Arc<Discovery>,
     mut relay_targets: Vec<(PeerId, String)>,
@@ -1383,19 +1404,8 @@ fn start_reachability_maintenance(
                 public_capability_advertised = false;
                 public_catalog_due = now;
             }
-            {
-                // Share the mutation gate used by the HTTP settings and
-                // rotation handlers; a stale snapshot must not re-enable a
-                // transport after consumption was disabled.
-                let _mutation = public.config.lock_mutations().await;
-                let _ = public
-                    .transport
-                    .reconcile(public.config.public_consume_enabled())
-                    .await;
-                if !public.config.public_consume_enabled() {
-                    public.registry.clear_public_pool();
-                }
-            }
+            try_reconcile_public_transport(&public.config, &public.transport, &public.registry)
+                .await;
             let public_discovery = public.transport.snapshot().await;
             let current_public_generation = public_discovery
                 .as_ref()
@@ -4204,6 +4214,63 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_maintenance_does_not_wait_for_compound_mutation_gate() {
+        use futures::FutureExt;
+        use lucidd::node_config::{NodeConfig, NodeConfigStore};
+        use lucidd::public_guard::EphemeralPublicTransport;
+
+        let identity = NodeIdentity::generate();
+        let primary = Arc::new(
+            Discovery::new_with_reachability(
+                DiscoveryConfig {
+                    identity: Some(identity.clone()),
+                    ..Default::default()
+                },
+                ReachabilityConfig {
+                    outbound_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let registry = ModelRegistry::new(
+            identity,
+            Arc::new(PhaseNetDhtTransport::new(primary.clone())),
+        );
+        let config = NodeConfigStore::in_memory(NodeConfig::default());
+        let transport = EphemeralPublicTransport::dedicated(*primary.local_peer_id());
+
+        let mutation = config.lock_mutations().await;
+        // Model a compound control mutation that may still roll back before
+        // releasing its gate. Maintenance must not observe this intermediate
+        // opt-in, nor keep the rest of its tick waiting for the lock.
+        config.set_public_consume_enabled(true).unwrap();
+        let mut continued = false;
+        let result = async {
+            let reconciled = try_reconcile_public_transport(&config, &transport, &registry).await;
+            continued = true;
+            reconciled
+        }
+        .now_or_never();
+        assert_eq!(result, Some(false));
+        assert!(continued);
+        assert!(!transport.active().await);
+        assert!(primary.is_active());
+        config.set_public_consume_enabled(false).unwrap();
+        drop(mutation);
+
+        assert!(try_reconcile_public_transport(&config, &transport, &registry).await);
+        assert!(!transport.active().await);
+        config.set_public_consume_enabled(true).unwrap();
+        assert!(try_reconcile_public_transport(&config, &transport, &registry).await);
+        assert!(transport.active().await);
+        config.set_public_consume_enabled(false).unwrap();
+        assert!(try_reconcile_public_transport(&config, &transport, &registry).await);
+        assert!(!transport.active().await);
+        primary.shutdown().await;
+    }
 
     #[tokio::test]
     async fn public_transport_mode_never_falls_back_to_persistent_primary() {

@@ -992,9 +992,9 @@ impl Router {
         let requested = normalize_model_alias(requested).ok()?;
         let virtual_alias = is_virtual_chat_alias(&requested);
         let requested_cid = ModelCid::from_hex(&requested).ok();
-        let matches_requested = |caps: &ModelCapabilities| {
-            requested_cid == Some(caps.model_cid)
-                || without_latest(&caps.model_id) == without_latest(&requested)
+        let matches_requested = |caps: &ModelCapabilities| match requested_cid {
+            Some(cid) => cid == caps.model_cid,
+            None => without_latest(&caps.model_id) == without_latest(&requested),
         };
         let eligible = |caps: &ModelCapabilities| {
             caps.supports_chat()
@@ -1021,9 +1021,10 @@ impl Router {
                 None
             };
         }
-        if installed
-            .iter()
-            .any(|model| without_latest(&model.model_id) == without_latest(&requested))
+        if requested_cid.is_none()
+            && installed
+                .iter()
+                .any(|model| without_latest(&model.model_id) == without_latest(&requested))
         {
             // The exact installed alias owns its name even when it is offline.
             return None;
@@ -1064,13 +1065,37 @@ impl Router {
             return None;
         }
         let authorized = self.authorized_issuers();
+        let public_fallback_possible =
+            !requires_tools && !requires_vision && self.public_consuming();
+        let public_offers = if public_fallback_possible {
+            self.registry.public_pool_offers().await
+        } else {
+            Vec::new()
+        };
+        let known_public = public_offers
+            .iter()
+            .any(|(_, caps)| virtual_alias || matches_requested(caps));
+        let cache_only = public_fallback_possible && (requested_cid.is_some() || known_public);
         let mut offers = self.chat_model_offers(&authorized).await;
+        if cache_only {
+            // The private single-key cache may know an exact model even if
+            // it is absent from the publisher catalog. It is still checked
+            // against current Trusted Circle authorization before ranking.
+            if let Ok(cached) = self.registry.cached_peers_by_model_id(&requested).await {
+                offers.extend(cached.into_iter().filter(|(peer, _)| {
+                    self.peer_tier(peer, &authorized) == Some(PeerTier::TrustedCircle)
+                }));
+            }
+        }
         // Catalog refresh is bounded and only needed when the current
-        // snapshot cannot satisfy the requested selection.
+        // snapshot cannot satisfy a private selection. A public-eligible
+        // CID or known public model must never initiate primary discovery.
         let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
-        if !offers.iter().any(|(_, caps)| {
-            eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
-        }) {
+        if !cache_only
+            && !offers.iter().any(|(_, caps)| {
+                eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
+            })
+        {
             let _ = self.registry.discover_network_models().await;
             offers = self.chat_model_offers(&authorized).await;
         }
@@ -1079,13 +1104,12 @@ impl Router {
         offers.retain(|(_, caps)| {
             eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
         });
-        let public_candidates =
-            offers.is_empty() && !requires_tools && !requires_vision && self.public_consuming();
+        let public_candidates = offers.is_empty() && public_fallback_possible;
         if public_candidates {
             if !self.public_transport_active().await {
                 return None;
             }
-            offers = self.registry.public_pool_offers().await;
+            offers = public_offers;
             let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
             offers.retain(|(_, caps)| {
                 eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
@@ -1445,8 +1469,34 @@ impl Router {
 
         // 4. Preserve Ollama's bare alias lookup after checking both local names.
         let remote_alias = normalized_alias.as_deref().unwrap_or(model_id);
-        let remote_alias = remote_alias.strip_suffix(":latest").unwrap_or(remote_alias);
-        let peers = match self.registry.find_peers_by_model_id(remote_alias).await {
+        let bare = remote_alias.strip_suffix(":latest").unwrap_or(remote_alias);
+        // Do not reinterpret a tagged, 64-hex alias as a raw CID after
+        // stripping :latest. Raw CIDs match immutable content only.
+        let remote_alias = if requested_cid.is_none() && ModelCid::from_hex(bare).is_ok() {
+            remote_alias
+        } else {
+            bare
+        };
+        let public_fallback_possible =
+            !requires_tools && !requires_vision && self.public_consuming();
+        // Snapshot public metadata *before* deciding whether a primary DHT
+        // lookup is permissible. An alias that appears in the public catalog
+        // while a private lookup is in flight cannot become a public route
+        // for the same request: the persistent key has already been exposed.
+        let (known_public, public_offers) = if public_fallback_possible {
+            self.registry.public_model_snapshot(remote_alias).await
+        } else {
+            (false, Vec::new())
+        };
+        let lookup = if public_fallback_possible && (requested_cid.is_some() || known_public) {
+            // A text request for a CID (even a cold/unknown one) or a known
+            // public alias must never reveal that key to the persistent
+            // transport. Local and cached Trusted Circle routes win first.
+            self.registry.cached_peers_by_model_id(remote_alias).await
+        } else {
+            self.registry.find_peers_by_model_id(remote_alias).await
+        };
+        let peers = match lookup {
             Ok(p) => p,
             Err(e) => {
                 warn!(error = %e, "registry lookup failed");
@@ -1478,8 +1528,7 @@ impl Router {
             after_tools > peers.len() || (local_vision_filtered && has_local_worker);
         let tool_filtered = authorized > after_tools
             || (requires_tools && local_has_model && has_local_worker && !local_vision_filtered);
-        let public_candidates =
-            peers.is_empty() && !requires_tools && !requires_vision && self.public_consuming();
+        let public_candidates = peers.is_empty() && public_fallback_possible;
         let peers = if public_candidates {
             if !self.public_transport_active().await {
                 return (
@@ -1495,11 +1544,7 @@ impl Router {
                     None,
                 );
             }
-            let offers = self
-                .registry
-                .find_public_pool_peers_by_model_id(remote_alias)
-                .await;
-            self.eligible_public_candidates(offers, &authorized_issuers)
+            self.eligible_public_candidates(public_offers, &authorized_issuers)
         } else {
             peers
         };

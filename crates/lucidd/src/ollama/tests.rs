@@ -4444,6 +4444,12 @@ async fn public_identity_control_requires_loopback_auth_and_rotates_without_expo
     );
     let second = *transport.acquire().await.unwrap().discovery.local_peer_id();
     assert_ne!(first, second);
+    let limited = send_with_bearer(&app, Method::POST, ROTATE, Some(&token), None).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        *transport.acquire().await.unwrap().discovery.local_peer_id(),
+        second
+    );
     let status = send_with_bearer(&app, Method::GET, STATUS, Some(&token), None).await;
     assert_eq!(status.json()["public_ephemeral_active"], true);
     assert!(!String::from_utf8_lossy(&status.body).contains(&second.to_string()));
@@ -4466,6 +4472,42 @@ async fn public_identity_control_requires_loopback_auth_and_rotates_without_expo
     let non_loopback =
         send_with_bearer(&remote_app, Method::POST, ROTATE, Some(&remote_token), None).await;
     assert_eq!(non_loopback.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn public_identity_rotate_start_failure_returns_503_without_stopping_previous() {
+    let (_temp, app, token, _, _, _, transport) = make_wasm_test_app(false, None, true).await;
+    let enable = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled": true})),
+    )
+    .await;
+    assert_eq!(enable.status, StatusCode::OK);
+    let old = transport.snapshot().await.unwrap();
+    transport.fail_next_start();
+    let failure = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/public-identity/rotate",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        failure.json()["error"],
+        "Public Pool ephemeral transport is unavailable"
+    );
+    let current = transport.snapshot().await.unwrap();
+    assert_eq!(old.generation(), current.generation());
+    assert!(Arc::ptr_eq(&old.discovery, &current.discovery));
+    assert!(old.discovery.is_active());
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status.json()["public_ephemeral_active"], true);
+    transport.shutdown().await;
 }
 
 #[tokio::test]

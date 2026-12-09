@@ -54,6 +54,17 @@ const PUBLIC_TRANSPORT_IDLE: Duration = Duration::from_secs(30 * 60);
 const MAX_PUBLIC_ROUTE_RELAYS: usize = 16;
 const MAX_PUBLIC_ROUTE_PUBLISHERS: usize = 16;
 const MAX_PUBLIC_ROUTE_ADDRESSES: usize = 8;
+const PUBLIC_ROTATION_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PublicRotationError {
+    #[error("public identity rotation is not supported in this node mode")]
+    Unsupported,
+    #[error("public ephemeral transport is unavailable")]
+    Unavailable,
+    #[error("public identity rotation is rate limited")]
+    RateLimited,
+}
 
 enum PublicTransportMode {
     Disabled,
@@ -111,6 +122,7 @@ struct PublicTransportState {
     bootstrap_peers: Vec<String>,
     session: Option<Arc<PublicTransportSession>>,
     generation: u64,
+    last_manual_rotation: Option<tokio::time::Instant>,
     provider_addresses: HashMap<PeerId, Vec<VerifiedPublicProvider>>,
 }
 
@@ -151,6 +163,14 @@ pub struct EphemeralPublicTransport {
     mode: PublicTransportMode,
     state: tokio::sync::Mutex<PublicTransportState>,
     refresh: tokio::sync::Notify,
+    #[cfg(test)]
+    next_start_hook: Mutex<Option<TestStartHook>>,
+}
+
+#[cfg(test)]
+enum TestStartHook {
+    Fail,
+    Pause(Arc<tokio::sync::Notify>),
 }
 
 impl EphemeralPublicTransport {
@@ -174,11 +194,18 @@ impl EphemeralPublicTransport {
             mode,
             state: tokio::sync::Mutex::new(PublicTransportState::default()),
             refresh: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            next_start_hook: Mutex::new(None),
         }
     }
 
     pub async fn set_bootstrap_peers(&self, peers: Vec<String>) {
         self.state.lock().await.bootstrap_peers = peers;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_start(&self) {
+        *self.next_start_hook.lock().unwrap() = Some(TestStartHook::Fail);
     }
 
     async fn start(&self, state: &mut PublicTransportState) -> anyhow::Result<()> {
@@ -241,12 +268,35 @@ impl EphemeralPublicTransport {
                     discovery.shutdown().await;
                     return Err(error);
                 }
+                #[cfg(test)]
+                {
+                    let hook = self.next_start_hook.lock().unwrap().take();
+                    match hook {
+                        Some(TestStartHook::Fail) => {
+                            discovery.shutdown().await;
+                            anyhow::bail!("test replacement swarm start failed");
+                        }
+                        Some(TestStartHook::Pause(entered)) => {
+                            entered.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        None => {}
+                    }
+                }
                 Arc::new(PublicTransportSession::new(discovery, identity))
             }
         };
-        state.session = Some(session);
+        // Keep the current swarm until its replacement is completely ready.
+        // Cancellation before this swap leaves the old generation untouched;
+        // after it, shutdown signals the old driver before its first await.
+        let previous = state.session.replace(session);
         state.generation = state.generation.wrapping_add(1);
         self.refresh.notify_one();
+        if let Some(previous) = previous {
+            if matches!(self.mode, PublicTransportMode::Dedicated(_)) {
+                previous.discovery.shutdown().await;
+            }
+        }
         Ok(())
     }
 
@@ -272,15 +322,15 @@ impl EphemeralPublicTransport {
             state.provider_addresses.clear();
             return Ok(());
         }
-        if state.session.as_ref().is_some_and(|session| {
+        if state.session.as_ref().is_none_or(|session| {
             !session.discovery.is_active()
                 || (matches!(self.mode, PublicTransportMode::Dedicated(_)) && session.idle())
         }) {
-            self.stop(&mut state).await;
-        }
-        if state.session.is_none() {
             if let Err(error) = self.start(&mut state).await {
-                state.enabled = false;
+                state.enabled = state
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.discovery.is_active());
                 return Err(error);
             }
         }
@@ -297,17 +347,27 @@ impl EphemeralPublicTransport {
         state.provider_addresses.clear();
     }
 
-    /// Manual rotation deliberately stops the previous swarm even when a
-    /// request is in flight. An ephemeral primary cannot be rotated separately.
-    pub async fn rotate(&self) -> anyhow::Result<()> {
+    /// Manual rotation replaces the old swarm only after the new one is
+    /// ready. Bound explicit attempts, including failed or cancelled starts.
+    pub async fn rotate(&self) -> Result<(), PublicRotationError> {
         let mut state = self.state.lock().await;
-        anyhow::ensure!(state.enabled, "public consumption is disabled");
-        anyhow::ensure!(
-            matches!(self.mode, PublicTransportMode::Dedicated(_)),
-            "no dedicated public transport to rotate"
-        );
-        self.stop(&mut state).await;
-        self.start(&mut state).await
+        if !matches!(self.mode, PublicTransportMode::Dedicated(_)) {
+            return Err(PublicRotationError::Unsupported);
+        }
+        if !state.enabled || state.terminated {
+            return Err(PublicRotationError::Unavailable);
+        }
+        let now = tokio::time::Instant::now();
+        if state
+            .last_manual_rotation
+            .is_some_and(|last| now.duration_since(last) < PUBLIC_ROTATION_MIN_INTERVAL)
+        {
+            return Err(PublicRotationError::RateLimited);
+        }
+        state.last_manual_rotation = Some(now);
+        self.start(&mut state)
+            .await
+            .map_err(|_| PublicRotationError::Unavailable)
     }
 
     pub async fn acquire(&self) -> anyhow::Result<PublicTransportLease> {
@@ -319,7 +379,6 @@ impl EphemeralPublicTransport {
             .filter(|session| session.discovery.is_active())
             .ok_or_else(|| anyhow::anyhow!("public ephemeral transport is unavailable"))?;
         if matches!(self.mode, PublicTransportMode::Dedicated(_)) && session.idle() {
-            self.stop(&mut state).await;
             self.start(&mut state).await?;
         }
         let session = state
@@ -1682,6 +1741,42 @@ mod tests {
         assert!(transport.acquire().await.is_err());
         assert!(!transport.active().await);
         transport.reconcile(false).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_public_rotation_preserves_old_session_and_rate_limits_attempts() {
+        let transport = Arc::new(EphemeralPublicTransport::dedicated(PeerId::random()));
+        transport.reconcile(true).await.unwrap();
+        let old = transport.snapshot().await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        *transport.next_start_hook.lock().unwrap() = Some(TestStartHook::Pause(entered.clone()));
+        let rotate = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.rotate().await })
+        };
+        entered.notified().await;
+        assert!(
+            old.discovery.is_active(),
+            "previous swarm must remain active while replacement starts"
+        );
+        rotate.abort();
+        assert!(rotate.await.unwrap_err().is_cancelled());
+        let current = transport.snapshot().await.unwrap();
+        assert_eq!(current.generation(), old.generation());
+        assert!(Arc::ptr_eq(&current.discovery, &old.discovery));
+        assert_eq!(
+            transport.rotate().await,
+            Err(PublicRotationError::RateLimited)
+        );
+        tokio::time::advance(PUBLIC_ROTATION_MIN_INTERVAL).await;
+        transport.rotate().await.unwrap();
+        let replacement = transport.snapshot().await.unwrap();
+        assert_ne!(
+            replacement.discovery.local_peer_id(),
+            old.discovery.local_peer_id()
+        );
+        assert!(!old.discovery.is_active());
+        transport.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

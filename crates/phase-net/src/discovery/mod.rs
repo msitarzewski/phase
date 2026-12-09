@@ -2517,7 +2517,8 @@ impl Discovery {
             .map_err(|_| anyhow!("Discovery driver dropped reply"))?
     }
 
-    /// Manually dial a peer by multiaddr.
+    /// Manually dial a peer by multiaddr. A pinned, already connected or
+    /// currently dialing peer makes this an idempotent request.
     pub async fn dial_peer(&self, addr: &str) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -5276,9 +5277,27 @@ impl Driver {
                             "peer address is blocked in Tor SOCKS5 mode (private/LAN/QUIC not permitted): {multiaddr}"
                         ));
                     }
-                    self.swarm.dial(multiaddr.clone())?;
-                    info!("Dialing peer at: {}", multiaddr);
-                    Ok(())
+                    // Multiaddr's implicit DialOpts conversion uses Always,
+                    // even when its terminal /p2p pins a peer. Maintenance
+                    // may repeatedly dial the same relay; coalesce those
+                    // requests without widening the supplied address set.
+                    let options = match multiaddr.iter().last() {
+                        Some(Protocol::P2p(peer)) => DialOpts::peer_id(peer)
+                            .condition(PeerCondition::DisconnectedAndNotDialing)
+                            .addresses(vec![multiaddr.clone()])
+                            .build(),
+                        _ => multiaddr.clone().into(),
+                    };
+                    match self.swarm.dial(options) {
+                        Ok(()) => {
+                            info!("Dialing peer at: {}", multiaddr);
+                            Ok(())
+                        }
+                        Err(libp2p::swarm::DialError::DialPeerConditionFalse(
+                            PeerCondition::DisconnectedAndNotDialing,
+                        )) => Ok(()),
+                        Err(error) => Err(error.into()),
+                    }
                 })();
                 let _ = reply.send(res);
             }

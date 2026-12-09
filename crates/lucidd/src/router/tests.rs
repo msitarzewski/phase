@@ -17,6 +17,7 @@ use std::sync::Mutex as StdMutex;
 struct MockDht {
     store: StdMutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
     catalog_providers: Vec<PeerId>,
+    record_reads: StdMutex<Vec<Vec<u8>>>,
 }
 #[async_trait]
 impl DhtTransport for MockDht {
@@ -30,6 +31,7 @@ impl DhtTransport for MockDht {
         Ok(())
     }
     async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        self.record_reads.lock().unwrap().push(key.clone());
         Ok(self
             .store
             .lock()
@@ -47,6 +49,147 @@ impl DhtTransport for MockDht {
     async fn get_provider_peers(&self, _key: Vec<u8>) -> Result<Vec<PeerId>> {
         Ok(self.catalog_providers.clone())
     }
+}
+
+#[tokio::test]
+async fn public_cid_and_alias_selection_never_query_persistent_model_keys() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let public_identity = NodeIdentity::generate();
+    let public_peer = peer_id_of(&public_identity);
+    let public = ModelRegistry::new(public_identity, transport.clone());
+    public.set_dht_publish_enabled(false);
+    let public_only = sample_caps("public-only", 41);
+    let shared = sample_caps("shared", 42);
+    let missing_cid = ModelCid([43; 32]);
+    // A model advertised under a 64-hex *alias* cannot satisfy a request
+    // for somebody else's immutable content CID.
+    let hex_alias = sample_caps(&missing_cid.to_hex(), 44);
+    for caps in [&public_only, &shared, &hex_alias] {
+        public.advertise_loaded(caps.clone()).await.unwrap();
+    }
+    assert!(public
+        .publish_public_catalog(&NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec![
+                public_only.model_id.clone(),
+                shared.model_id.clone(),
+                hex_alias.model_id.clone(),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+    registry
+        .refresh_public_pool_peers(
+            PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: public_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+
+    let trusted_identity = NodeIdentity::generate();
+    let trusted_peer = peer_id_of(&trusted_identity);
+    let trusted_ad =
+        crate::registry::SignedModelAdvertisement::sign(shared.clone(), &trusted_identity).unwrap();
+    transport
+        .put_record(shared.model_cid.dht_key(), trusted_ad.encode().unwrap())
+        .await
+        .unwrap();
+    // Load an already verified trusted peer into the private cache before
+    // public routing becomes active; no new query should be necessary.
+    assert_eq!(
+        registry
+            .find_peers_for_model(&shared.model_cid)
+            .await
+            .unwrap()[0]
+            .0,
+        trusted_peer
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let evidence = Arc::new(
+        EvidenceRuntime::open(temp.path().join("evidence.log"), peer_id_of(&identity)).unwrap(),
+    );
+    evidence
+        .set_operator_override(
+            trusted_peer,
+            OperatorOverride {
+                pinned: true,
+                blocked: false,
+            },
+        )
+        .unwrap();
+    let primary = discovery_for(&identity);
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *primary.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+    let config = NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        ..Default::default()
+    });
+    let router = Router::new(
+        None,
+        registry.clone(),
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        identity,
+        primary,
+    )
+    .with_evidence_runtime(evidence)
+    .with_public_config(config)
+    .with_public_transport(controller.clone());
+
+    transport.record_reads.lock().unwrap().clear();
+    for requested in [public_only.model_cid.to_hex(), "public-only:latest".into()] {
+        let (decision, cid) = router.route_with_cid(&requested, false).await;
+        assert!(matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer));
+        assert_eq!(cid, Some(public_only.model_cid));
+        assert!(
+            transport.record_reads.lock().unwrap().is_empty(),
+            "public selection must not query persistent records for {requested}"
+        );
+        let ready = router
+            .ready_chat_model(&requested, false, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(ready.decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer)
+        );
+        assert_eq!(ready.caps.model_cid, public_only.model_cid);
+        assert!(transport.record_reads.lock().unwrap().is_empty());
+    }
+    for requested in [shared.model_cid.to_hex(), "shared".into()] {
+        let (decision, cid) = router.route_with_cid(&requested, false).await;
+        assert!(matches!(decision.via, RouteVia::Peer { peer_id } if peer_id == trusted_peer));
+        assert_eq!(cid, Some(shared.model_cid));
+        assert!(transport.record_reads.lock().unwrap().is_empty());
+        let ready = router
+            .ready_chat_model(&requested, false, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(ready.decision.via, RouteVia::Peer { peer_id } if peer_id == trusted_peer)
+        );
+        assert_eq!(ready.caps.model_cid, shared.model_cid);
+        assert!(transport.record_reads.lock().unwrap().is_empty());
+    }
+    let (decision, cid) = router.route_with_cid(&missing_cid.to_hex(), false).await;
+    assert!(matches!(decision.via, RouteVia::Refused { .. }));
+    assert!(cid.is_none());
+    assert!(transport.record_reads.lock().unwrap().is_empty());
+    let (_, cid) = router.route_public_only(&missing_cid.to_hex()).await;
+    assert!(cid.is_none());
+    controller.shutdown().await;
 }
 
 fn sample_caps(model_id: &str, cid_byte: u8) -> ModelCapabilities {

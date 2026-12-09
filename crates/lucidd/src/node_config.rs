@@ -347,6 +347,13 @@ impl NodeConfigStore {
         self.mutation_lock.lock().await
     }
 
+    /// Background maintenance must not queue behind a long compound control
+    /// mutation. Callers that cannot take the gate skip their mutation for
+    /// this tick rather than acting on a partially committed config.
+    pub fn try_lock_mutations(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.mutation_lock.try_lock().ok()
+    }
+
     /// Load `node.toml` from `path` (or platform default if `None`), creating a
     /// safe default config in memory (without mutating disk until first update)
     /// if absent.

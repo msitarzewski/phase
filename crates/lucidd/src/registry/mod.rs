@@ -2092,23 +2092,35 @@ impl ModelRegistry {
         &self,
         model_id: &str,
     ) -> Vec<(PeerId, ModelCapabilities)> {
+        self.public_model_snapshot(model_id).await.1
+    }
+
+    /// Snapshot whether the public catalog knows this model and its exact,
+    /// unambiguous offers. The first result is true even when conflicting
+    /// aliases suppress every candidate: that still must not trigger a
+    /// request-specific lookup through the primary DHT.
+    pub(crate) async fn public_model_snapshot(
+        &self,
+        model_id: &str,
+    ) -> (bool, Vec<(PeerId, ModelCapabilities)>) {
         let normalized = normalize_model_alias(model_id).ok();
         let cid = ModelCid::from_hex(model_id).ok();
         let offers = self
             .public_pool_offers()
             .await
             .into_iter()
-            .filter(|(_, caps)| {
-                cid == Some(caps.model_cid)
-                    || normalized.as_ref().is_some_and(|alias| {
-                        alias.strip_suffix(":latest").unwrap_or(alias)
-                            == caps
-                                .model_id
-                                .strip_suffix(":latest")
-                                .unwrap_or(&caps.model_id)
-                    })
+            .filter(|(_, caps)| match cid {
+                Some(cid) => cid == caps.model_cid,
+                None => normalized.as_ref().is_some_and(|alias| {
+                    alias.strip_suffix(":latest").unwrap_or(alias)
+                        == caps
+                            .model_id
+                            .strip_suffix(":latest")
+                            .unwrap_or(&caps.model_id)
+                }),
             })
             .collect::<Vec<_>>();
+        let known = !offers.is_empty();
         // Alias disagreement is not silently resolved to a different model.
         if cid.is_none()
             && offers.first().is_some_and(|(_, first)| {
@@ -2117,9 +2129,9 @@ impl ModelRegistry {
                     .any(|(_, caps)| caps.model_cid != first.model_cid)
             })
         {
-            Vec::new()
+            (known, Vec::new())
         } else {
-            offers
+            (known, offers)
         }
     }
 
@@ -2959,25 +2971,8 @@ impl ModelRegistry {
     }
 
     async fn resolve_normalized_alias_cid(&self, normalized: &str) -> Result<Option<ModelCid>> {
-        if let Some(installed) = self.installed.read().await.get(normalized) {
-            return Ok(Some(installed.model_cid));
-        }
-        if let Some(caps) = self
-            .loaded
-            .read()
-            .await
-            .values()
-            .find(|caps| caps.model_id == normalized)
-        {
-            return Ok(Some(caps.model_cid));
-        }
-        {
-            let cache = self.alias_cid_cache.read().await;
-            if let Some((cid, cached_at)) = cache.get(normalized) {
-                if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL {
-                    return Ok(Some(*cid));
-                }
-            }
+        if let Some(cid) = self.resolve_cached_normalized_alias_cid(normalized).await {
+            return Ok(Some(cid));
         }
         let resolved = self.resolve_alias_cid(normalized).await?;
         if let Some(cid) = resolved {
@@ -2991,6 +2986,32 @@ impl ModelRegistry {
             cache.insert(normalized.to_string(), (cid, tokio::time::Instant::now()));
         }
         Ok(resolved)
+    }
+
+    /// Cache-only half of alias resolution. Public routing must never
+    /// consult the primary swarm just to check for a private alternative.
+    async fn resolve_cached_normalized_alias_cid(&self, normalized: &str) -> Option<ModelCid> {
+        if let Some(installed) = self.installed.read().await.get(normalized) {
+            return Some(installed.model_cid);
+        }
+        if let Some(caps) = self
+            .loaded
+            .read()
+            .await
+            .values()
+            .find(|caps| caps.model_id == normalized)
+        {
+            return Some(caps.model_cid);
+        }
+        {
+            let cache = self.alias_cid_cache.read().await;
+            if let Some((cid, cached_at)) = cache.get(normalized) {
+                if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL {
+                    return Some(*cid);
+                }
+            }
+        }
+        None
     }
 
     /// Import one GGUF into the verified content store and make it eligible
@@ -3859,6 +3880,81 @@ impl ModelRegistry {
         }
         candidates.sort_by_key(|candidate| candidate.provider.to_string());
         Ok(candidates)
+    }
+
+    /// Return still-valid, locally cached signed advertisements only. In
+    /// particular, this never starts a stale-while-revalidate catalog sweep
+    /// or queries the model key on the primary DHT.
+    async fn cached_peers_for_model(
+        &self,
+        model_cid: &ModelCid,
+    ) -> Vec<(PeerId, ModelCapabilities)> {
+        let mut peers = self.cached_network_offers().await;
+        peers.retain(|(_, caps)| caps.model_cid == *model_cid);
+        let mut seen: HashSet<_> = peers.iter().map(|(peer, _)| *peer).collect();
+        let now = unix_ms_now();
+        let cache = self.model_peers_cache.read().await;
+        if let Some((cached, cached_at)) = cache.get(model_cid) {
+            if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL {
+                peers.extend(
+                    cached
+                        .iter()
+                        .filter(|(peer, caps)| caps.validate_at(now).is_ok() && seen.insert(*peer))
+                        .cloned(),
+                );
+            }
+        }
+        peers.sort_by_key(|(peer, _)| *peer);
+        peers
+    }
+
+    /// Find only cached peers for a model or alias. Prefer exact immutable
+    /// CIDs and existing local/verified alias mappings; signed cached model
+    /// offers may also establish an unambiguous alias when no such mapping
+    /// has been resolved yet. No persistent transport calls are made.
+    pub(crate) async fn cached_peers_by_model_id(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<(PeerId, ModelCapabilities)>> {
+        if let Ok(cid) = ModelCid::from_hex(model_id) {
+            return Ok(self.cached_peers_for_model(&cid).await);
+        }
+        let normalized = normalize_model_alias(model_id)?;
+        let mut aliases = vec![normalized.clone()];
+        if !normalized.contains(':') {
+            aliases.push(format!("{normalized}:latest"));
+        }
+        let catalog = self.cached_network_offers().await;
+        for alias in aliases {
+            if let Some(cid) = self.resolve_cached_normalized_alias_cid(&alias).await {
+                return Ok(self.cached_peers_for_model(&cid).await);
+            }
+            let mut cids: HashSet<_> = catalog
+                .iter()
+                .filter(|(_, caps)| caps.model_id == alias)
+                .map(|(_, caps)| caps.model_cid)
+                .collect();
+            let now = unix_ms_now();
+            {
+                let cache = self.model_peers_cache.read().await;
+                for (cid, (peers, cached_at)) in cache.iter() {
+                    if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL
+                        && peers.iter().any(|(_, caps)| {
+                            caps.model_id == alias && caps.validate_at(now).is_ok()
+                        })
+                    {
+                        cids.insert(*cid);
+                    }
+                }
+            }
+            if cids.len() > 1 {
+                bail!("conflicting cached signed mappings for alias '{alias}'");
+            }
+            if let Some(cid) = cids.into_iter().next() {
+                return Ok(self.cached_peers_for_model(&cid).await);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Find peers advertising `model_cid` on the DHT. Returns one entry

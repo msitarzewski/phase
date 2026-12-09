@@ -584,6 +584,77 @@ async fn direct_loopback_connection_is_reported_from_swarm_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_pinned_manual_dials_are_idempotent() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let provider = Discovery::new(DiscoveryConfig::default()).unwrap();
+    provider.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    let peer = *provider.local_peer_id();
+    let address = loopback_dial_addr(&provider)
+        .await
+        .with_p2p(peer)
+        .unwrap()
+        .to_string();
+    let client = Discovery::new_with_reachability(
+        DiscoveryConfig::default(),
+        ReachabilityConfig {
+            outbound_only: true,
+            public_consumer_only: true,
+            ..ReachabilityConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Dispatch multiple manual dial commands in one driver inspection, with
+    // no swarm polling in between. This deterministically exercises the
+    // in-progress branch rather than depending on handshake timing.
+    let initial_address = address.clone();
+    let (pending, established) = inspect_kademlia(&client, move |driver| {
+        for _ in 0..8 {
+            let (reply, mut result) = oneshot::channel();
+            driver.handle_command(Command::Dial {
+                addr: initial_address.clone(),
+                reply,
+            });
+            result.try_recv().unwrap().unwrap();
+        }
+        let info = driver.swarm.network_info();
+        let counters = info.connection_counters();
+        (counters.num_pending_outgoing(), counters.num_established())
+    })
+    .await;
+    assert_eq!(established, 0);
+    assert_eq!(
+        pending, 1,
+        "only the first pinned dial may start a connection"
+    );
+
+    wait_for_peer_path(&client, peer, &[ReachabilityPath::Direct]).await;
+    for _ in 0..8 {
+        client.dial_peer(&address).await.unwrap();
+    }
+    let (pending, established, peer_connections) = inspect_kademlia(&client, move |driver| {
+        let info = driver.swarm.network_info();
+        let counters = info.connection_counters();
+        (
+            counters.num_pending_outgoing(),
+            counters.num_established(),
+            driver
+                .connection_paths
+                .values()
+                .filter(|conn| conn.peer_id == peer)
+                .count(),
+        )
+    })
+    .await;
+    assert_eq!(
+        pending, 0,
+        "maintenance dials may not start duplicate connections"
+    );
+    assert_eq!(established, 1);
+    assert_eq!(peer_connections, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rendezvous_loopback_registers_and_discovers_signed_peer_record() {
     let _loopback_test = acquire_loopback_test_gate().await;
     let server = Discovery::new_with_reachability(

@@ -2873,11 +2873,27 @@ async fn handle_public_identity_rotate(
             serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
         );
     };
-    if transport.rotate().await.is_err() {
-        return control_response(
-            StatusCode::CONFLICT,
-            serde_json::json!({"error":"Public Pool ephemeral identity cannot be rotated in this node mode"}),
-        );
+    use crate::public_guard::PublicRotationError;
+    match transport.rotate().await {
+        Ok(()) => {}
+        Err(PublicRotationError::Unsupported) => {
+            return control_response(
+                StatusCode::CONFLICT,
+                serde_json::json!({"error":"Public Pool ephemeral identity cannot be rotated in this node mode"}),
+            )
+        }
+        Err(PublicRotationError::Unavailable) => {
+            return control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+            )
+        }
+        Err(PublicRotationError::RateLimited) => {
+            return control_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({"error":"Public Pool identity rotation is rate limited; try again in 5 seconds"}),
+            )
+        }
     }
     control_response(
         StatusCode::OK,
