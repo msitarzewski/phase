@@ -61,6 +61,7 @@ use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use tracing::{debug, error, info, warn};
 
 mod capabilities;
+pub(crate) use capabilities::CapabilityPreflightError;
 pub use capabilities::{make_capability_relay_handler, RemoteCapability};
 pub mod queue;
 pub(crate) mod tools;
@@ -722,18 +723,31 @@ impl Router {
         self.public_transport.as_ref()
     }
 
-    async fn acquire_public_transport(&self) -> Result<PublicTransportLease, RouterError> {
+    fn public_transport_controller(&self) -> Result<&EphemeralPublicTransport, RouterError> {
         if !self.public_consuming() {
             return Err(RouterError::Refused {
                 reason: "public community pool consumption is disabled".into(),
             });
         }
-        let transport = self
-            .public_transport
-            .as_ref()
-            .ok_or_else(public_transport_unavailable)?;
-        transport
+        self.public_transport
+            .as_deref()
+            .ok_or_else(public_transport_unavailable)
+    }
+
+    async fn acquire_public_transport(&self) -> Result<PublicTransportLease, RouterError> {
+        self.public_transport_controller()?
             .acquire()
+            .await
+            .map_err(|_| public_transport_unavailable())
+    }
+
+    /// Catalog probes and preflight are metadata work, not user sessions.
+    /// They still sign and send on the selected ephemeral identity only.
+    async fn acquire_public_background_transport(
+        &self,
+    ) -> Result<PublicTransportLease, RouterError> {
+        self.public_transport_controller()?
+            .acquire_background()
             .await
             .map_err(|_| public_transport_unavailable())
     }

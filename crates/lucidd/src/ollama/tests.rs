@@ -4469,6 +4469,145 @@ async fn public_identity_control_requires_loopback_auth_and_rotates_without_expo
 }
 
 #[tokio::test]
+async fn unavailable_public_transport_does_not_persist_failed_opt_in() {
+    for tor_proxy in [None, Some("127.0.0.1:9050".to_string())] {
+        let (temp, app, token, _, policy, _, transport) =
+            make_wasm_test_app(false, tor_proxy.clone(), true).await;
+        let baseline = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/settings",
+            Some(&token),
+            Some(serde_json::json!({"device_name":"Before", "manual_pause":false})),
+        )
+        .await;
+        assert_eq!(baseline.status, StatusCode::OK);
+        let node_path = temp.path().join("node.toml");
+        let policy_path = temp.path().join("policy.toml");
+        let node_before = std::fs::read(&node_path).unwrap();
+        let policy_before = std::fs::read(&policy_path).unwrap();
+        // Test both permanent runtime shutdown and a genuinely disabled Tor
+        // controller, which must never create a clearnet swarm.
+        if tor_proxy.is_none() {
+            transport.shutdown().await;
+        }
+        let attempt = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/settings",
+            Some(&token),
+            Some(serde_json::json!({
+                "public_consume_enabled":true,
+                "device_name":"Changed",
+                "manual_pause":true
+            })),
+        )
+        .await;
+        assert_eq!(attempt.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            attempt.json()["error"],
+            "Public Pool ephemeral transport is unavailable"
+        );
+        let status =
+            send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+        let snapshot = status.json();
+        assert_eq!(snapshot["public_consume_enabled"], false);
+        assert_eq!(snapshot["public_ephemeral_active"], false);
+        assert_eq!(snapshot["device_name"], "Before");
+        assert!(!policy.config().manual_pause);
+        assert_eq!(std::fs::read(&node_path).unwrap(), node_before);
+        assert_eq!(std::fs::read(&policy_path).unwrap(), policy_before);
+        assert!(!transport.active().await);
+    }
+}
+
+#[tokio::test]
+async fn settings_validation_or_persistence_failure_discards_prepared_public_transport() {
+    let (temp, app, token, _, _, _, transport) = make_wasm_test_app(false, None, true).await;
+    let path = "/api/lucid/settings";
+    let baseline = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({"device_name":"Before"})),
+    )
+    .await;
+    assert_eq!(baseline.status, StatusCode::OK);
+    let node_path = temp.path().join("node.toml");
+    let node_before = std::fs::read(&node_path).unwrap();
+    let invalid = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({
+            "public_consume_enabled":true,
+            "cluster_slice_overrides":{"invalid":1}
+        })),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert!(!transport.active().await);
+    assert_eq!(std::fs::read(&node_path).unwrap(), node_before);
+
+    // Force an actual policy file rename failure independently of chmod/root.
+    let policy_path = temp.path().join("policy.toml");
+    std::fs::remove_file(&policy_path).unwrap();
+    std::fs::create_dir(&policy_path).unwrap();
+    let failed = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled":true})),
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!transport.active().await);
+    assert_eq!(std::fs::read(&node_path).unwrap(), node_before);
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status.json()["public_consume_enabled"], false);
+
+    // A later valid request with working persistence can still opt in.
+    std::fs::remove_dir(&policy_path).unwrap();
+    let enabled = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled":true})),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert!(transport.active().await);
+}
+
+#[tokio::test]
+async fn capability_preflight_transport_loss_returns_503_not_invalid_input() {
+    use crate::router::CapabilityPreflightError;
+
+    // The controller was active during the earlier HTTP gate but was lost
+    // while signing the public preflight. This is not an invalid payload.
+    let response =
+        capability_preflight_eligible(Err(CapabilityPreflightError::TransportUnavailable))
+            .expect_err("transport loss must not be swallowed as invalid capability input");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body["error"],
+        "Public Pool ephemeral transport is unavailable"
+    );
+    assert!(!capability_preflight_eligible(Err(CapabilityPreflightError::InvalidInput)).unwrap());
+    assert!(capability_preflight_eligible(Ok(())).unwrap());
+}
+
+#[tokio::test]
 async fn capability_public_fallback_requires_explicit_consent() {
     let mut request: phase_protocol::CapabilityRequest =
         serde_json::from_value(serde_json::json!({

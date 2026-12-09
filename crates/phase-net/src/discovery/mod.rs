@@ -1525,6 +1525,72 @@ pub struct RendezvousPeer {
     pub ttl_seconds: u64,
 }
 
+/// Dedicated, bounded routes restored from verified public rendezvous
+/// records. Unlike Kademlia buckets and protocol address LRUs this does not
+/// evict a known provider merely because many peers share a bucket. It has
+/// no protocols, listener or publication behavior of its own.
+#[derive(Default)]
+struct PublicSeedRoutes {
+    addresses: HashMap<PeerId, Vec<Multiaddr>>,
+}
+
+impl NetworkBehaviour for PublicSeedRoutes {
+    type ConnectionHandler = libp2p::swarm::dummy::ConnectionHandler;
+    type ToSwarm = std::convert::Infallible;
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        _: ConnectionId,
+        peer: Option<PeerId>,
+        _: &[Multiaddr],
+        _: libp2p::core::Endpoint,
+    ) -> Result<Vec<Multiaddr>, libp2p::swarm::ConnectionDenied> {
+        Ok(peer
+            .and_then(|peer| self.addresses.get(&peer).cloned())
+            .unwrap_or_default())
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        _: ConnectionId,
+        _: PeerId,
+        _: &Multiaddr,
+        _: &Multiaddr,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        _: ConnectionId,
+        _: PeerId,
+        _: &Multiaddr,
+        _: libp2p::core::Endpoint,
+        _: libp2p::core::transport::PortUse,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        _: PeerId,
+        _: ConnectionId,
+        event: libp2p::swarm::THandlerOutEvent<Self>,
+    ) {
+        match event {}
+    }
+
+    fn on_swarm_event(&mut self, _: libp2p::swarm::behaviour::FromSwarm<'_>) {}
+
+    fn poll(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<libp2p::swarm::ToSwarm<Self::ToSwarm, libp2p::swarm::THandlerInEvent<Self>>>
+    {
+        std::task::Poll::Pending
+    }
+}
+
 #[allow(
     unreachable_code,
     reason = "libp2p NetworkBehaviour derive emits unreachable arms for Infallible sub-behaviours on Rust 1.100+"
@@ -1541,6 +1607,7 @@ mod combined_behaviour {
         /// LUCID-specific substreams below.
         pub(super) connection_limits: connection_limits::Behaviour,
         pub(super) blocked_peers: allow_block_list::Behaviour<allow_block_list::BlockedPeers>,
+        pub(super) public_seed_routes: PublicSeedRoutes,
         pub(super) kademlia: KademliaBehaviour<MemoryStore>,
         pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(super) relay_client: Toggle<relay::client::Behaviour>,
@@ -1639,6 +1706,14 @@ enum Command {
         addr: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    SeedPublicPeerAddresses {
+        addresses: Vec<(PeerId, Multiaddr)>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    PreparePublicRelay {
+        peer: PeerId,
+        reply: oneshot::Sender<(Vec<PeerId>, bool)>,
+    },
     AdvertiseCapabilities {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -1706,6 +1781,7 @@ pub struct Discovery {
     signing_key: SigningKey,
     capabilities: PeerCapabilities,
     cmd_tx: mpsc::Sender<Command>,
+    public_consumer_only: bool,
     /// Prototype for outbound substream negotiation. `Control` is `Clone`;
     /// every outbound open takes its own clone so negotiation with one slow
     /// or dead peer never serializes opens to other peers. Each clone gets a
@@ -1930,6 +2006,7 @@ impl Discovery {
             Ok(CombinedBehaviour {
                 connection_limits: connection_limits::Behaviour::new(conn_limits),
                 blocked_peers,
+                public_seed_routes: PublicSeedRoutes::default(),
                 kademlia: kad_behaviour,
                 mdns: mdns_behaviour.into(),
                 relay_client,
@@ -2213,6 +2290,7 @@ impl Discovery {
             signing_key,
             capabilities: config.capabilities,
             cmd_tx,
+            public_consumer_only: reachability.public_consumer_only,
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
@@ -2453,6 +2531,77 @@ impl Discovery {
             .map_err(|_| anyhow!("Discovery driver dropped reply"))?
     }
 
+    /// Restore already verified rendezvous routes to a replacement dedicated
+    /// consumer swarm. Does not dial peers or publish any records. The caller
+    /// supplies only live routes from signed public rendezvous registrations.
+    pub async fn seed_public_peer_addresses(
+        &self,
+        addresses: Vec<(PeerId, Multiaddr)>,
+    ) -> Result<()> {
+        // At most 16 relay pages × 16 verified publishers × 8 addresses.
+        if addresses.len() > 2048 {
+            return Err(anyhow!("public peer address seed exceeds capacity"));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SeedPublicPeerAddresses {
+                addresses,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("Discovery driver shut down"))?;
+        rx.await
+            .map_err(|_| anyhow!("Discovery driver dropped reply"))?
+    }
+
+    /// A circuit dial can collide with a bootstrap control dial already in
+    /// progress. Prepare the selected provider's relay control connection
+    /// before opening its stream, within the existing negotiation deadline.
+    async fn prepare_public_relay(
+        &self,
+        peer: PeerId,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::PreparePublicRelay { peer, reply: tx })
+            .await
+            .map_err(|_| anyhow!("Discovery driver shut down"))?;
+        let (relays, has_direct_route) = rx
+            .await
+            .map_err(|_| anyhow!("Discovery driver dropped reply"))?;
+        if relays.is_empty() {
+            return Ok(());
+        }
+        // A reachable direct route must not wait on an offline alternative.
+        let wait_deadline = if has_direct_route {
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(1))
+        } else {
+            deadline
+        };
+        let ready = tokio::time::timeout_at(wait_deadline, async {
+            loop {
+                let snapshot = self.reachability_snapshot().await?;
+                if snapshot.connections.iter().any(|connection| {
+                    relays.contains(&connection.peer_id)
+                        && matches!(
+                            connection.path,
+                            ReachabilityPath::Direct | ReachabilityPath::Dcutr
+                        )
+                }) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        match ready {
+            Ok(result) => result,
+            Err(_) if has_direct_route => Ok(()),
+            Err(_) => Err(anyhow!("public relay control connection timed out")),
+        }
+    }
+
     /// Advertise this node's capabilities on the DHT.
     pub async fn advertise_capabilities(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
@@ -2640,6 +2789,15 @@ impl Discovery {
             + Duration::from_millis(open.deadline_unix_ms.saturating_sub(now_unix_ms));
         let idle_timeout = Duration::from_millis(open.idle_timeout_ms);
         let negotiation_deadline = outbound_stream_negotiation_deadline(deadline);
+
+        if self.public_consumer_only {
+            tokio::select! {
+                _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => return Err(anyhow!("Discovery driver shut down")),
+                prepared = tokio::time::timeout_at(negotiation_deadline, self.prepare_public_relay(peer, negotiation_deadline)) => {
+                    prepared.map_err(|_| anyhow!("public relay control preparation timed out"))??;
+                }
+            }
+        }
 
         // `libp2p_stream::Control::open_stream` takes `&mut self`; a private
         // clone per open keeps a dead peer's stalled dial from blocking
@@ -5123,6 +5281,85 @@ impl Driver {
                     Ok(())
                 })();
                 let _ = reply.send(res);
+            }
+            Command::SeedPublicPeerAddresses { addresses, reply } => {
+                if !self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "public peer seeds require dedicated public consumer mode"
+                    )));
+                    return;
+                }
+                let mut seed_routes = HashMap::<PeerId, Vec<Multiaddr>>::new();
+                for (peer, mut address) in addresses {
+                    if peer == self.local_peer_id
+                        || Some(peer) == self.reachability.public_consumer_excluded_peer
+                        || address.len() > 1024
+                        || !self.permits_peer_address(&address)
+                        || self
+                            .reachability
+                            .public_consumer_excluded_peer
+                            .is_some_and(|excluded| {
+                                address.iter().any(|part| part == Protocol::P2p(excluded))
+                            })
+                    {
+                        continue;
+                    }
+                    // Rendezvous records can omit the final destination ID,
+                    // including on a /p2p-circuit address. Bind it to the
+                    // verified publisher; never overwrite a conflicting pin.
+                    match address.iter().last() {
+                        Some(Protocol::P2p(destination)) if destination != peer => continue,
+                        Some(Protocol::P2p(_)) => {}
+                        _ => address.push(Protocol::P2p(peer)),
+                    }
+                    let routes = seed_routes.entry(peer).or_default();
+                    if !routes.contains(&address) {
+                        routes.push(address.clone());
+                    }
+                    self.add_kademlia_address(peer, &address);
+                    self.swarm.add_peer_address(peer, address);
+                }
+                self.swarm.behaviour_mut().public_seed_routes.addresses = seed_routes;
+                let _ = reply.send(Ok(()));
+            }
+            Command::PreparePublicRelay { peer, reply } => {
+                let mut waiting = Vec::new();
+                let routes = self
+                    .swarm
+                    .behaviour()
+                    .public_seed_routes
+                    .addresses
+                    .get(&peer)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_direct_route = routes
+                    .iter()
+                    .any(|address| relay_control_peer(address).is_none());
+                if self.swarm.is_connected(&peer)
+                    || routes
+                        .iter()
+                        .filter_map(relay_control_peer)
+                        .any(|(relay, _)| self.has_direct_connection(&relay))
+                {
+                    let _ = reply.send((waiting, has_direct_route));
+                    return;
+                }
+                for (relay, control_address) in routes.iter().filter_map(relay_control_peer) {
+                    if waiting.contains(&relay) {
+                        continue;
+                    }
+                    let opts = DialOpts::peer_id(relay)
+                        .condition(PeerCondition::NotDialing)
+                        .addresses(vec![control_address])
+                        .build();
+                    if matches!(
+                        self.swarm.dial(opts),
+                        Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_))
+                    ) {
+                        waiting.push(relay);
+                    }
+                }
+                let _ = reply.send((waiting, has_direct_route));
             }
             Command::AdvertiseCapabilities { reply } => {
                 if self.reachability.public_consumer_only {

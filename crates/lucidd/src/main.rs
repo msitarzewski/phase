@@ -1186,7 +1186,7 @@ fn start_reachability_maintenance(
             std::collections::HashMap::<PeerId, tokio::time::Instant>::new();
         let mut public_discovery_due =
             std::collections::HashMap::<PeerId, tokio::time::Instant>::new();
-        let mut public_transport_peer = None;
+        let mut public_transport_generation = None;
         let mut public_registered = HashSet::<PeerId>::new();
         let mut public_catalog_due = now;
         let mut public_catalog_advertised = false;
@@ -1392,15 +1392,19 @@ fn start_reachability_maintenance(
                     .transport
                     .reconcile(public.config.public_consume_enabled())
                     .await;
+                if !public.config.public_consume_enabled() {
+                    public.registry.clear_public_pool();
+                }
             }
-            let public_discovery = public.transport.discovery().await;
-            let current_public_peer = public_discovery.as_ref().map(|net| *net.local_peer_id());
-            if current_public_peer != public_transport_peer {
+            let public_discovery = public.transport.snapshot().await;
+            let current_public_generation = public_discovery
+                .as_ref()
+                .map(|snapshot| snapshot.generation());
+            if current_public_generation != public_transport_generation {
                 public_discovery_due.clear();
-                public_transport_peer = current_public_peer;
+                public_transport_generation = current_public_generation;
             }
             if public_discovery.is_none() {
-                public.registry.clear_public_pool();
                 public_discovery_due.clear();
             }
 
@@ -1518,13 +1522,16 @@ fn start_reachability_maintenance(
                     )
                     .await;
                 }
-                if let (Some(public_discovery), true) = (
-                    public_discovery.as_ref().filter(|net| net.is_active()),
+                if let (Some(snapshot), true) = (
+                    public_discovery
+                        .as_ref()
+                        .filter(|snapshot| snapshot.discovery.is_active()),
                     public.config.public_consume_enabled()
                         && public_discovery_due
                             .get(rendezvous_node)
                             .is_none_or(|due| now >= *due),
                 ) {
+                    let public_discovery = &snapshot.discovery;
                     // DNS relay additions need an outbound connection; no
                     // circuit reservation is requested from the public swarm.
                     if let Some(addr) = reservation_addr.strip_suffix("/p2p-circuit") {
@@ -1541,21 +1548,23 @@ fn start_reachability_maintenance(
                     .await
                     {
                         Ok(Ok(peers)) if public.config.public_consume_enabled() => {
-                            public
+                            let applied = public
                                 .registry
                                 .refresh_public_pool_peers_via(
                                     *rendezvous_node,
                                     peers,
-                                    Arc::new(PhaseNetDhtTransport::new(public_discovery.clone())),
+                                    &public.transport,
+                                    snapshot,
                                 )
                                 .await;
-                            if !public.config.public_consume_enabled()
-                                || !public_discovery.is_active()
-                            {
-                                public.registry.clear_public_pool();
+                            // Stale generations never evict live cache entries;
+                            // a replacement wakes this loop and starts a sweep.
+                            if applied {
+                                public_discovery_due.insert(
+                                    *rendezvous_node,
+                                    now + PUBLIC_DISCOVERY_REFRESH_INTERVAL,
+                                );
                             }
-                            public_discovery_due
-                                .insert(*rendezvous_node, now + PUBLIC_DISCOVERY_REFRESH_INTERVAL);
                         }
                         _ => {
                             public_discovery_due
@@ -1564,7 +1573,10 @@ fn start_reachability_maintenance(
                     }
                 }
             }
-            tokio::time::sleep(RELAY_RECONCILE_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(RELAY_RECONCILE_INTERVAL) => {},
+                _ = public.transport.wait_for_refresh() => {},
+            }
         }
     })
 }

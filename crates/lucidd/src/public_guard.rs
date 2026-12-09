@@ -28,8 +28,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use phase_identity::NodeIdentity;
 use phase_manifest::{ManifestBuilder, ManifestError, SignedManifest};
 use phase_net::libp2p_identity::{self, Keypair};
-use phase_net::PeerId;
 use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
+use phase_net::{Multiaddr, PeerId};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,9 @@ pub const LEGACY_HEADER_RECEIPT_VERIFIED: &str = "x-lucid-receipt-verified";
 
 /// Idle time between real public sessions before replacing the transport key.
 const PUBLIC_TRANSPORT_IDLE: Duration = Duration::from_secs(30 * 60);
+const MAX_PUBLIC_ROUTE_RELAYS: usize = 16;
+const MAX_PUBLIC_ROUTE_PUBLISHERS: usize = 16;
+const MAX_PUBLIC_ROUTE_ADDRESSES: usize = 8;
 
 enum PublicTransportMode {
     Disabled,
@@ -84,13 +87,13 @@ impl PublicTransportSession {
 pub struct PublicTransportLease {
     pub discovery: Arc<Discovery>,
     pub identity: NodeIdentity,
-    session: Arc<PublicTransportSession>,
+    session: Option<Arc<PublicTransportSession>>,
 }
 
 impl Drop for PublicTransportLease {
     fn drop(&mut self) {
-        let mut state = self
-            .session
+        let Some(session) = &self.session else { return };
+        let mut state = session
             .sessions
             .lock()
             .expect("public session lock poisoned");
@@ -107,6 +110,38 @@ struct PublicTransportState {
     terminated: bool,
     bootstrap_peers: Vec<String>,
     session: Option<Arc<PublicTransportSession>>,
+    generation: u64,
+    provider_addresses: HashMap<PeerId, Vec<VerifiedPublicProvider>>,
+}
+
+impl PublicTransportState {
+    fn prune_provider_addresses(&mut self) {
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.provider_addresses.retain(|_, providers| {
+            providers.retain(|provider| provider.expires_at_ms > now);
+            !providers.is_empty()
+        });
+    }
+}
+
+/// A verified public catalog publisher and its signed rendezvous addresses.
+pub struct VerifiedPublicProvider {
+    pub peer_id: PeerId,
+    pub addresses: Vec<Multiaddr>,
+    pub expires_at_ms: u64,
+}
+
+/// An immutable generation token. Even primary-swarm consent cycling must
+/// invalidate a sweep that began before the disable.
+pub struct PublicDiscoverySnapshot {
+    pub discovery: Arc<Discovery>,
+    generation: u64,
+}
+
+impl PublicDiscoverySnapshot {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// Owns the public consumer's transport and signing key as one indivisible
@@ -115,6 +150,7 @@ struct PublicTransportState {
 pub struct EphemeralPublicTransport {
     mode: PublicTransportMode,
     state: tokio::sync::Mutex<PublicTransportState>,
+    refresh: tokio::sync::Notify,
 }
 
 impl EphemeralPublicTransport {
@@ -137,6 +173,7 @@ impl EphemeralPublicTransport {
         Self {
             mode,
             state: tokio::sync::Mutex::new(PublicTransportState::default()),
+            refresh: tokio::sync::Notify::new(),
         }
     }
 
@@ -144,7 +181,7 @@ impl EphemeralPublicTransport {
         self.state.lock().await.bootstrap_peers = peers;
     }
 
-    fn start(&self, state: &mut PublicTransportState) -> anyhow::Result<()> {
+    async fn start(&self, state: &mut PublicTransportState) -> anyhow::Result<()> {
         let session = match &self.mode {
             PublicTransportMode::Disabled => {
                 anyhow::bail!("public ephemeral transport is unavailable in this node mode")
@@ -185,10 +222,31 @@ impl EphemeralPublicTransport {
                     discovery.local_peer_id() != persistent_peer,
                     "public transport identity collision"
                 );
+                // A rotation must not expose an active handle until the new
+                // driver's address book is seeded. Only unexpired verified
+                // public rendezvous routes survive, never the old identity.
+                state.prune_provider_addresses();
+                let addresses = state
+                    .provider_addresses
+                    .values()
+                    .flatten()
+                    .flat_map(|provider| {
+                        provider
+                            .addresses
+                            .iter()
+                            .map(|address| (provider.peer_id, address.clone()))
+                    })
+                    .collect();
+                if let Err(error) = discovery.seed_public_peer_addresses(addresses).await {
+                    discovery.shutdown().await;
+                    return Err(error);
+                }
                 Arc::new(PublicTransportSession::new(discovery, identity))
             }
         };
         state.session = Some(session);
+        state.generation = state.generation.wrapping_add(1);
+        self.refresh.notify_one();
         Ok(())
     }
 
@@ -211,6 +269,7 @@ impl EphemeralPublicTransport {
         state.enabled = enabled;
         if !enabled {
             self.stop(&mut state).await;
+            state.provider_addresses.clear();
             return Ok(());
         }
         if state.session.as_ref().is_some_and(|session| {
@@ -220,7 +279,10 @@ impl EphemeralPublicTransport {
             self.stop(&mut state).await;
         }
         if state.session.is_none() {
-            self.start(&mut state)?;
+            if let Err(error) = self.start(&mut state).await {
+                state.enabled = false;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -232,6 +294,7 @@ impl EphemeralPublicTransport {
         state.terminated = true;
         state.enabled = false;
         self.stop(&mut state).await;
+        state.provider_addresses.clear();
     }
 
     /// Manual rotation deliberately stops the previous swarm even when a
@@ -244,7 +307,7 @@ impl EphemeralPublicTransport {
             "no dedicated public transport to rotate"
         );
         self.stop(&mut state).await;
-        self.start(&mut state)
+        self.start(&mut state).await
     }
 
     pub async fn acquire(&self) -> anyhow::Result<PublicTransportLease> {
@@ -257,7 +320,7 @@ impl EphemeralPublicTransport {
             .ok_or_else(|| anyhow::anyhow!("public ephemeral transport is unavailable"))?;
         if matches!(self.mode, PublicTransportMode::Dedicated(_)) && session.idle() {
             self.stop(&mut state).await;
-            self.start(&mut state)?;
+            self.start(&mut state).await?;
         }
         let session = state
             .session
@@ -272,8 +335,89 @@ impl EphemeralPublicTransport {
         Ok(PublicTransportLease {
             discovery: session.discovery.clone(),
             identity: session.identity.clone(),
-            session,
+            session: Some(session),
         })
+    }
+
+    /// Background metadata work uses the matching key without opening a
+    /// user session or extending the idle deadline.
+    pub async fn acquire_background(&self) -> anyhow::Result<PublicTransportLease> {
+        let state = self.state.lock().await;
+        anyhow::ensure!(state.enabled, "public consumption is disabled");
+        let session = state
+            .session
+            .as_ref()
+            .filter(|session| session.discovery.is_active())
+            .ok_or_else(|| anyhow::anyhow!("public ephemeral transport is unavailable"))?;
+        Ok(PublicTransportLease {
+            discovery: session.discovery.clone(),
+            identity: session.identity.clone(),
+            session: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn idle_deadline(&self) -> Option<tokio::time::Instant> {
+        let state = self.state.lock().await;
+        state
+            .session
+            .as_ref()
+            .map(|session| session.sessions.lock().unwrap().1 + PUBLIC_TRANSPORT_IDLE)
+    }
+
+    pub async fn snapshot(&self) -> Option<PublicDiscoverySnapshot> {
+        let state = self.state.lock().await;
+        if !state.enabled {
+            return None;
+        }
+        state
+            .session
+            .as_ref()
+            .filter(|session| session.discovery.is_active())
+            .map(|session| PublicDiscoverySnapshot {
+                discovery: session.discovery.clone(),
+                generation: state.generation,
+            })
+    }
+
+    /// Apply cache updates while holding the same lifecycle lock as rotation.
+    pub async fn apply_if_current(
+        &self,
+        snapshot: &PublicDiscoverySnapshot,
+        relay: PeerId,
+        provider_addresses: Vec<VerifiedPublicProvider>,
+        apply: impl FnOnce(),
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        if !state.enabled
+            || state.generation != snapshot.generation
+            || !snapshot.discovery.is_active()
+            || state
+                .session
+                .as_ref()
+                .is_none_or(|session| !Arc::ptr_eq(&session.discovery, &snapshot.discovery))
+        {
+            return false;
+        }
+        state.prune_provider_addresses();
+        if state.provider_addresses.contains_key(&relay)
+            || state.provider_addresses.len() < MAX_PUBLIC_ROUTE_RELAYS
+        {
+            let mut providers = provider_addresses;
+            providers.truncate(MAX_PUBLIC_ROUTE_PUBLISHERS);
+            for provider in &mut providers {
+                provider.addresses.retain(|address| address.len() <= 1024);
+                provider.addresses.truncate(MAX_PUBLIC_ROUTE_ADDRESSES);
+            }
+            state.provider_addresses.insert(relay, providers);
+            state.prune_provider_addresses();
+        }
+        apply();
+        true
+    }
+
+    pub async fn wait_for_refresh(&self) {
+        self.refresh.notified().await;
     }
 
     /// A non-session handle for rendezvous/catalog maintenance and metrics.
@@ -1553,16 +1697,146 @@ mod tests {
             old.local_peer_id()
         );
         drop(lease);
-        tokio::time::advance(PUBLIC_TRANSPORT_IDLE).await;
-        // Background discovery handles do not keep an identity alive.
-        let _ = transport.discovery().await.unwrap();
+        let deadline = transport.idle_deadline().await.unwrap();
+        tokio::time::advance(PUBLIC_TRANSPORT_IDLE / 2).await;
+        drop(transport.acquire_background().await.unwrap());
+        assert_eq!(transport.idle_deadline().await, Some(deadline));
+        // Even an in-flight background probe must not hold the identity
+        // past its idle deadline.
+        let background = transport.acquire_background().await.unwrap();
+        tokio::time::advance(PUBLIC_TRANSPORT_IDLE / 2).await;
         transport.reconcile(true).await.unwrap();
         assert!(!old.is_active());
+        assert!(!background.discovery.is_active());
         assert_ne!(
             transport.discovery().await.unwrap().local_peer_id(),
             old.local_peer_id()
         );
         transport.reconcile(false).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rotated_public_transport_dials_verified_relay_address_immediately() {
+        use phase_net::protocol::{JobRelayStreamOpen, JOB_RELAY_STREAM_SCHEMA_VERSION};
+        use phase_net::{ReachabilityRole, RelayServerLimits};
+
+        let relay = Discovery::new_with_reachability(
+            DiscoveryConfig::default(),
+            ReachabilityConfig {
+                role: ReachabilityRole::Infrastructure,
+                relay_server: Some(RelayServerLimits::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        relay.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+        let relay_addr = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(address) = relay.listen_addrs().await.unwrap().into_iter().next() {
+                    break address;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        relay
+            .add_external_address(relay_addr.clone())
+            .await
+            .unwrap();
+        let bootstrap = format!("{relay_addr}/p2p/{}", relay.local_peer_id());
+        let provider = Discovery::new_with_reachability(
+            DiscoveryConfig {
+                bootstrap_peers: vec![bootstrap.clone()],
+                ..Default::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                dcutr: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        provider
+            .listen(&format!("{bootstrap}/p2p-circuit"))
+            .await
+            .unwrap();
+        let peer = *provider.local_peer_id();
+        // listen() queues the reservation. A known provider must have a
+        // completed reservation before testing the replacement consumer.
+        let address = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(address) = provider
+                    .listen_addrs()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|address| address.to_string().contains("/p2p-circuit"))
+                {
+                    break address;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("provider relay reservation ready");
+        let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+        provider
+            .set_job_relay_stream_handler(Some(Arc::new(move |peer, open, _, _| {
+                let received_tx = received_tx.clone();
+                Box::pin(async move {
+                    received_tx.send((peer, open.job_id)).unwrap();
+                })
+            })))
+            .unwrap();
+        let transport = EphemeralPublicTransport::dedicated(PeerId::random());
+        transport.set_bootstrap_peers(vec![bootstrap]).await;
+        transport.reconcile(true).await.unwrap();
+        let snapshot = transport.snapshot().await.unwrap();
+        let old_peer = *snapshot.discovery.local_peer_id();
+        let expires_at_ms = chrono::Utc::now().timestamp_millis() as u64 + 60_000;
+        assert!(
+            transport
+                .apply_if_current(
+                    &snapshot,
+                    *relay.local_peer_id(),
+                    vec![VerifiedPublicProvider {
+                        peer_id: peer,
+                        addresses: vec![address],
+                        expires_at_ms,
+                    }],
+                    || {}
+                )
+                .await
+        );
+        transport.rotate().await.unwrap();
+        let rotated = transport.acquire().await.unwrap();
+        assert_ne!(*rotated.discovery.local_peer_id(), old_peer);
+        assert!(!snapshot.discovery.is_active());
+        // No rendezvous query, manual dial, or maintenance interval after rotation.
+        let open = JobRelayStreamOpen {
+            schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+            job_id: [42; 32],
+            payload: vec![1],
+            deadline_unix_ms: expires_at_ms,
+            idle_timeout_ms: 5_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            rotated.discovery.open_job_relay_stream(peer, open),
+        )
+        .await;
+        let _stream = result
+            .expect("rotated transport relay dial timed out")
+            .expect("rotated transport must immediately dial the cached relay route");
+        let (delivering_peer, job_id) =
+            tokio::time::timeout(Duration::from_secs(2), received_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(delivering_peer, *rotated.discovery.local_peer_id());
+        assert_eq!(job_id, [42; 32]);
+        transport.shutdown().await;
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {

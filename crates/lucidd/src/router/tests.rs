@@ -4437,6 +4437,16 @@ async fn public_chat_and_canary_use_ephemeral_signer_and_never_fallback() {
         assert_ne!(ephemeral_peer, *client_net.local_peer_id());
         let address = worker_net.listen_addrs().await.unwrap().into_iter().next().unwrap();
         ephemeral.dial_peer(&format!("{address}/p2p/{worker_peer}")).await.unwrap();
+        // dial_peer queues a handshake. Wait for the authenticated connection
+        // so the canary assertion is not measuring loopback dial scheduling.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if ephemeral.reachability_snapshot().await.unwrap().connections.iter().any(|connection| connection.peer_id == worker_peer) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("ephemeral loopback provider connection");
 
         let dht = Arc::new(MockDht::default());
         let worker_registry = Arc::new(ModelRegistry::new(worker_identity.clone(), dht.clone()));
@@ -4496,8 +4506,9 @@ async fn public_chat_and_canary_use_ephemeral_signer_and_never_fallback() {
         let qualified_router = router.clone().with_canary_qualifier(Arc::new(
             CanaryQualifier::new(CanaryConfig { probe_timeout: Duration::from_secs(5), ..Default::default() }).unwrap()
         ));
-        assert!(qualified_router.execute(&decision, public_job).await.is_err());
-        let (peer, canary) = wire_rx.recv().await.unwrap();
+        let canary_result = qualified_router.execute(&decision, public_job).await;
+        assert!(canary_result.is_err());
+        let (peer, canary) = wire_rx.try_recv().expect("canary must have reached the authenticated provider before refusal");
         assert_eq!(peer, ephemeral_peer);
         assert!(canary.verify_for_remote_execution().is_ok());
         assert!(signer_matches_peer(&canary.signer_pubkey, ephemeral_peer));
@@ -4734,6 +4745,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
         },
         true,
     );
+    let idle_deadline = public_transport.idle_deadline().await.unwrap();
     // Worker-controlled share_scope alone cannot opt it into Public Pool.
     assert!(router.remote_capabilities().await.is_empty());
     worker_config.update(|config| { config.public_donate_bridged_capabilities = true; Ok(()) }).unwrap();
@@ -4760,6 +4772,11 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     assert_eq!(body["capabilities"][0]["source"], "peer");
     assert_eq!(body["capabilities"][0]["route"], "public-pool");
     assert_eq!(body["capabilities"][0]["max_input_bytes"], 180 * 1024);
+    assert_eq!(
+        public_transport.idle_deadline().await.unwrap(),
+        idle_deadline,
+        "successful background and HTTP catalog refreshes must not postpone idle rotation"
+    );
 
     let request = CapabilityRequest {
         capability_id: "text.translate".into(),
@@ -4771,9 +4788,22 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     };
     let mut private_request = request.clone();
     private_request.allow_public_pool = None;
+    router
+        .preflight_remote_capability(&offers[0], &private_request)
+        .await
+        .unwrap();
+    assert_eq!(
+        public_transport.idle_deadline().await.unwrap(),
+        idle_deadline,
+        "preflight must not postpone idle rotation"
+    );
     let mut invalid = private_request.clone();
     invalid.params = serde_json::json!({"text": "Hello", "unsupported": true});
-    assert!(router.preflight_remote_capability(&offers[0], &invalid).await.is_err());
+    assert_eq!(
+        router.preflight_remote_capability(&offers[0], &invalid).await,
+        Err(CapabilityPreflightError::InvalidInput)
+    );
+    assert_eq!(public_transport.idle_deadline().await.unwrap(), idle_deadline);
     let invalid_request = axum::http::Request::builder()
         .method("POST")
         .uri("/api/lucid/capabilities/invoke")
@@ -4814,6 +4844,11 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
         assert_eq!(body["provider_count"], 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+    assert_eq!(
+        public_transport.idle_deadline().await.unwrap(),
+        idle_deadline,
+        "unapproved public capability requests must not renew idle time"
+    );
     let approved = axum::http::Request::builder()
         .method("POST")
         .uri("/api/lucid/capabilities/invoke")
@@ -4832,6 +4867,10 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     assert_eq!(body["provider_name"], "Public capability provider");
     assert_eq!(body["artifact_sha256"], hex::encode(Sha256::digest(b"Bonjour")));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        public_transport.idle_deadline().await.unwrap() > idle_deadline,
+        "a real invocation must renew the idle deadline"
+    );
     {
         let public_senders = public_senders.lock().unwrap();
         assert!(public_senders.iter().any(|(_, job)| matches!(&job.payload,
@@ -4851,6 +4890,14 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
         .is_err());
     assert!(router.remote_capabilities().await.is_empty());
     worker_config.set_public_donate_enabled(false).unwrap();
+    // A previously discovered offer can reach preflight after the transport
+    // is stopped. It must be classified as unavailable, not bad input.
+    ephemeral_net.shutdown().await;
+    assert!(client_config.snapshot().public_consume_enabled);
+    assert_eq!(
+        router.preflight_remote_capability(&offers[0], &request).await,
+        Err(CapabilityPreflightError::TransportUnavailable)
+    );
     client_config.set_public_consume_enabled(false).unwrap();
     public_transport.reconcile(false).await.unwrap();
     assert!(router.remote_capabilities().await.is_empty());

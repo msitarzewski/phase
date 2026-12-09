@@ -80,6 +80,14 @@ pub struct RemoteCapability {
     pub(crate) peer: PeerId,
 }
 
+/// An unavailable public transport is not a malformed capability request.
+/// Keep the distinction through the local HTTP error mapping.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CapabilityPreflightError {
+    TransportUnavailable,
+    InvalidInput,
+}
+
 fn scope_allows(descriptor: &CapabilityDescriptor, tier: PeerTier) -> bool {
     descriptor.validate().is_ok()
         && match tier {
@@ -293,18 +301,35 @@ impl Router {
         &self,
         candidate: &RemoteCapability,
         request: &CapabilityRequest,
-    ) -> Result<(), String> {
-        let operation = self.remote_invoke_operation(candidate, request.clone())?;
-        if candidate.tier == PeerTier::PublicPool {
-            let transport = self
-                .acquire_public_transport()
-                .await
-                .map_err(|e| e.to_string())?;
-            signed_capability_job(&transport.identity, operation, RELAY_TIMEOUT)?;
+    ) -> Result<(), CapabilityPreflightError> {
+        let transport = if candidate.tier == PeerTier::PublicPool {
+            Some(
+                self.acquire_public_background_transport()
+                    .await
+                    .map_err(|_| CapabilityPreflightError::TransportUnavailable)?,
+            )
         } else {
-            signed_capability_job(&self.identity, operation, RELAY_TIMEOUT)?;
+            None
+        };
+        let identity = match (candidate.tier, transport.as_ref()) {
+            (PeerTier::PublicPool, Some(transport)) => &transport.identity,
+            (PeerTier::TrustedCircle, None) => &self.identity,
+            _ => return Err(CapabilityPreflightError::InvalidInput),
+        };
+        let result = self
+            .remote_invoke_operation(candidate, request.clone())
+            .and_then(|operation| signed_capability_job(identity, operation, RELAY_TIMEOUT));
+        // The transport can stop while the envelope is being validated and
+        // signed. That failure must not be reported as invalid user input.
+        if transport
+            .as_ref()
+            .is_some_and(|transport| !transport.discovery.is_active() || !self.public_consuming())
+        {
+            return Err(CapabilityPreflightError::TransportUnavailable);
         }
-        Ok(())
+        result
+            .map(|_| ())
+            .map_err(|_| CapabilityPreflightError::InvalidInput)
     }
 
     pub async fn invoke_remote_capability(
@@ -363,7 +388,8 @@ impl Router {
         if self.capability_peer_tier(&peer) != Some(tier) {
             return Err("Capability provider is no longer eligible".into());
         }
-        let ttl = if kind == CATALOG_KIND {
+        let is_catalog = matches!(&operation, CapabilityJobSpec::Catalog { .. });
+        let ttl = if is_catalog {
             CATALOG_MANIFEST_TTL
         } else {
             deadline_after
@@ -371,11 +397,14 @@ impl Router {
         // The identity and wire transport are selected together and held for
         // the entire round-trip. A public call never reaches the primary swarm.
         let transport = if tier == PeerTier::PublicPool {
-            Some(
-                self.acquire_public_transport()
-                    .await
-                    .map_err(|e| e.to_string())?,
-            )
+            // Only a real invocation renews the idle deadline. Desktop
+            // catalog refreshes can run even during strictly local chats.
+            let transport = if is_catalog {
+                self.acquire_public_background_transport().await
+            } else {
+                self.acquire_public_transport().await
+            };
+            Some(transport.map_err(|e| e.to_string())?)
         } else {
             None
         };

@@ -59,6 +59,12 @@ impl TestDaemon {
             .arg(temp.path().join("identity.key"))
             .arg("--policy-config")
             .arg(&policy_path)
+            // Capability/cluster probes must scan only this fixture's model
+            // stores, not the operator's real HOME (which may contain large
+            // model catalogs and managed runtimes).
+            .env("HOME", temp.path())
+            .env("XDG_DATA_HOME", temp.path().join("data"))
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
             .env("RUST_LOG", "warn")
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr));
@@ -1059,6 +1065,9 @@ async fn permission_first_control_api_enforces_auth_consent_and_folder_sandbox()
         .arg(&token_path)
         .arg("--artifact-dir")
         .arg(temp.path().join("artifacts"))
+        .env("HOME", temp.path())
+        .env("XDG_DATA_HOME", temp.path().join("data"))
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
         .env("RUST_LOG", "warn")
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));

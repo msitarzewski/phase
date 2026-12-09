@@ -2067,6 +2067,20 @@ fn capability_error(status: StatusCode, error: &str) -> Response {
     control_response(status, serde_json::json!({"ok":false,"error":error}))
 }
 
+fn capability_preflight_eligible(
+    result: Result<(), crate::router::CapabilityPreflightError>,
+) -> Result<bool, Box<Response>> {
+    use crate::router::CapabilityPreflightError;
+    match result {
+        Ok(()) => Ok(true),
+        Err(CapabilityPreflightError::InvalidInput) => Ok(false),
+        Err(CapabilityPreflightError::TransportUnavailable) => Err(Box::new(capability_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Public Pool ephemeral transport is unavailable",
+        ))),
+    }
+}
+
 async fn public_ephemeral_active(state: &AppState) -> bool {
     match state.router.public_transport() {
         Some(transport) if state.node_config.public_consume_enabled() => transport.active().await,
@@ -2330,13 +2344,15 @@ async fn handle_capability_invoke(
     let matching = candidates.iter().filter(|candidate| candidate.tier == tier);
     let mut eligible = Vec::new();
     for candidate in matching.clone() {
-        if state
-            .router
-            .preflight_remote_capability(candidate, &request)
-            .await
-            .is_ok()
-        {
-            eligible.push(candidate);
+        match capability_preflight_eligible(
+            state
+                .router
+                .preflight_remote_capability(candidate, &request)
+                .await,
+        ) {
+            Ok(true) => eligible.push(candidate),
+            Ok(false) => {}
+            Err(response) => return *response,
         }
     }
     let Some(candidate) = eligible.first().copied() else {
@@ -4483,6 +4499,29 @@ async fn handle_control_settings(
     let local_peer_id = state.discovery.local_peer_id().to_string();
     let _mutation_guard = state.node_config.lock_mutations().await;
     let prev_cfg = state.node_config.snapshot();
+    // An opt-in is a compound control mutation: establish that the requested
+    // transport can start before changing either persistent settings file.
+    // The router still observes the previous consent until node.toml commits.
+    let prepared_public_transport = if req.public_consume_enabled == Some(true) {
+        let Some(transport) = state.router.public_transport() else {
+            return control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+            );
+        };
+        if transport.reconcile(true).await.is_err() {
+            if !prev_cfg.public_consume_enabled {
+                let _ = transport.reconcile(false).await;
+            }
+            return control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+            );
+        }
+        (!prev_cfg.public_consume_enabled).then_some(transport)
+    } else {
+        None
+    };
     let node_cfg = match state.node_config.update(|cfg| {
         if let Some(done) = req.onboarding_completed {
             cfg.onboarding_completed = done;
@@ -4576,6 +4615,11 @@ async fn handle_control_settings(
     }) {
         Ok(cfg) => cfg,
         Err(err) => {
+            // Validation or persistence failed before the new consent was
+            // committed; discard any newly prepared transport as well.
+            if let Some(transport) = prepared_public_transport {
+                let _ = transport.reconcile(false).await;
+            }
             return control_response(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({"error": err.to_string()}),
@@ -4634,6 +4678,9 @@ async fn handle_control_settings(
     }) {
         Ok(cfg) => cfg,
         Err(err) => {
+            if let Some(transport) = prepared_public_transport {
+                let _ = transport.reconcile(false).await;
+            }
             tracing::error!(error = %err, "failed to persist policy.toml in settings update; rolling back node.toml");
             let rb_result = state.node_config.update(|cfg| {
                 if req.onboarding_completed.is_some() {
@@ -4711,22 +4758,15 @@ async fn handle_control_settings(
             );
         }
     };
-    // Apply the persisted opt-in/opt-out while still holding the mutation
-    // guard, so even an immediate disable/re-enable rotates the transport.
-    let public_transport_unavailable = if req.public_consume_enabled.is_some() {
-        if !node_cfg.public_consume_enabled {
-            state.registry.clear_public_pool();
+    // Stop before clearing the peer catalog, under the same mutation guard,
+    // so an immediate disable/re-enable is a fresh identity and stale network
+    // work from the old generation cannot refill the catalog after revocation.
+    if req.public_consume_enabled == Some(false) {
+        if let Some(transport) = state.router.public_transport() {
+            let _ = transport.reconcile(false).await;
         }
-        match state.router.public_transport() {
-            Some(transport) => transport
-                .reconcile(node_cfg.public_consume_enabled)
-                .await
-                .is_err(),
-            None => node_cfg.public_consume_enabled,
-        }
-    } else {
-        false
-    };
+        state.registry.clear_public_pool();
+    }
     if node_cfg.providing_enabled != prev_cfg.providing_enabled {
         if let Err(err) = state
             .registry
@@ -4739,13 +4779,6 @@ async fn handle_control_settings(
             tracing::warn!(error = %err, "failed to sync DHT model publication after settings update");
         }
     }
-    if public_transport_unavailable {
-        return control_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
-        );
-    }
-
     control_response(
         StatusCode::OK,
         serde_json::json!({
