@@ -533,6 +533,9 @@ struct MonitorState {
     image_engine: Option<Arc<crate::image_engine::ImageEngine>>,
     /// Optional local-only PLASM CPU engine (default disabled).
     wasm_engine: Option<Arc<crate::wasm_engine::WasmEngine>>,
+    /// Curated one-click starter text + vision models, rooted at
+    /// `<artifact_dir>/starter-models`. Absent without a content store.
+    starter_models: Option<Arc<crate::starter_models::StarterModels>>,
     /// Single-flight coordinator for `/api/lucid/models/activate`.
     in_flight_activation: Arc<tokio::sync::Mutex<Option<InFlightActivation>>>,
 }
@@ -1232,6 +1235,21 @@ fn build_router(
     image_engine: Option<Arc<crate::image_engine::ImageEngine>>,
     wasm_engine: Option<Arc<crate::wasm_engine::WasmEngine>>,
 ) -> Router {
+    // Starter models live next to the verified content store they import
+    // into; `model_dir` is set only when a llama.cpp worker is live.
+    let starter_models = match (&state.artifact_store, &state.verified_model_dir) {
+        (Some(store), Some(verified_model_dir)) => Some(Arc::new(
+            crate::starter_models::StarterModels::new(crate::starter_models::StarterContext {
+                registry: state.registry.clone(),
+                node_config: state.node_config.clone(),
+                artifact_store: store.clone(),
+                verified_model_dir: verified_model_dir.clone(),
+                content_plane: state.content_plane.clone(),
+                local_llama_worker: state.model_dir.is_some(),
+            }),
+        )),
+        _ => None,
+    };
     let monitor = MonitorState {
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
         rpc_traffic,
@@ -1240,6 +1258,7 @@ fn build_router(
         model_activator,
         image_engine,
         wasm_engine,
+        starter_models,
         in_flight_activation: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let app = Router::new()
@@ -1301,6 +1320,12 @@ fn build_router(
             get(handle_image_status).post(handle_image_config),
         )
         .route("/api/lucid/images/generate", post(handle_image_generate))
+        .route(
+            "/api/lucid/starter-models",
+            get(handle_starter_models_status)
+                .post(handle_starter_models_action)
+                .layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/lucid/wasm", get(handle_wasm_status))
         .route(
             "/api/lucid/wasm/execute",
@@ -1735,6 +1760,102 @@ async fn handle_image_config(
         .await
     {
         Ok(status) => control_response(StatusCode::OK, status),
+        Err(error) => control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error":error.to_string()}),
+        ),
+    }
+}
+
+/// Memory, Trusted-Circle pool and disk facts used to badge and recommend
+/// starter models.
+async fn starter_device_capacity(state: &AppState) -> crate::starter_models::DeviceCapacity {
+    let probe = current_or_fresh_probe(state).await;
+    crate::starter_models::DeviceCapacity {
+        local_model_bytes: probe.hardware.recommended_max_model_bytes,
+        pool_bytes: state
+            .router
+            .cluster_quorum()
+            .map(|quorum| quorum.pool_summary().total_pool_bytes)
+            .unwrap_or(0),
+        free_disk_bytes: probe.hardware.free_disk_bytes,
+    }
+}
+
+/// Shared gate for `/api/lucid/starter-models`: control token, Tor
+/// fail-closed, and a configured content store.
+fn starter_models_gate(
+    state: &AppState,
+    monitor: &MonitorState,
+    headers: &HeaderMap,
+) -> Result<Arc<crate::starter_models::StarterModels>, Box<Response>> {
+    if let Some(response) = authorize_control(state, headers) {
+        return Err(Box::new(response));
+    }
+    if state.tor_socks5_proxy.is_some() {
+        return Err(Box::new(control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"Starter model downloads are disabled in Tor mode"}),
+        )));
+    }
+    monitor.starter_models.clone().ok_or_else(|| {
+        Box::new(control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"Starter models need a local model store on this node"}),
+        ))
+    })
+}
+
+async fn handle_starter_models_status(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    let starters = match starter_models_gate(&state, &monitor, &headers) {
+        Ok(starters) => starters,
+        Err(response) => return *response,
+    };
+    let capacity = starter_device_capacity(&state).await;
+    control_response(StatusCode::OK, starters.status(capacity).await)
+}
+
+async fn handle_starter_models_action(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    request: axum::extract::Request,
+) -> Response {
+    let starters = match starter_models_gate(&state, &monitor, request.headers()) {
+        Ok(starters) => starters,
+        Err(response) => return *response,
+    };
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), 4 * 1024).await else {
+        return control_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({"error":"Starter model request too large"}),
+        );
+    };
+    let Ok(action) = serde_json::from_slice::<crate::starter_models::StarterAction>(&bytes) else {
+        return control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error":"Invalid starter model request"}),
+        );
+    };
+    let mut capacity = starter_device_capacity(&state).await;
+    if matches!(
+        action,
+        crate::starter_models::StarterAction::Download { .. }
+    ) {
+        // The cached probe predates earlier downloads: measure disk now.
+        let fresh = starters.fresh_free_disk_bytes().await;
+        if fresh > 0 {
+            capacity.free_disk_bytes = fresh;
+        }
+    }
+    match starters
+        .apply(action, state.tor_socks5_proxy.is_some(), capacity)
+        .await
+    {
+        Ok(()) => control_response(StatusCode::OK, starters.status(capacity).await),
         Err(error) => control_response(
             StatusCode::BAD_REQUEST,
             serde_json::json!({"error":error.to_string()}),
@@ -3175,7 +3296,11 @@ async fn handle_control_provide(
             }
         } else {
             cfg.approved_provide_models.retain(|m| m != &model_name);
-            cfg.approved_model_sources.retain(|s| s.name != model_name);
+            // Downloaded starter models stay approved for local use after
+            // sharing stops; only Starter Models → Remove withdraws them.
+            cfg.approved_model_sources.retain(|s| {
+                s.name != model_name || s.source == crate::starter_models::STARTER_SOURCE
+            });
             if cfg.approved_provide_models.is_empty() {
                 cfg.providing_enabled = false;
             }

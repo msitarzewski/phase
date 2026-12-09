@@ -1882,6 +1882,114 @@ async fn pull_model(
     .map_err(|e| e.to_string())
 }
 
+/// Curated starter models are pinned and verified by lucidd; Desktop only
+/// forwards ids. Fails closed in Tor Join-Only mode before any request.
+fn require_starter_models_available(window: &tauri::WebviewWindow) -> Result<(), String> {
+    require_main_window(window)?;
+    if configured_tor_socks5_proxy()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("Starter model downloads are disabled in Tor mode".to_string());
+    }
+    Ok(())
+}
+
+/// Syntactic id check only; lucidd owns the pinned catalog and rejects
+/// unknown ids.
+fn valid_starter_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
+async fn starter_models_action(
+    window: &tauri::WebviewWindow,
+    app: &AppHandle,
+    ctrl: &AppController,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    require_starter_models_available(window)?;
+    ctrl.api_post(
+        app,
+        "/api/lucid/starter-models",
+        payload,
+        Duration::from_secs(120),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_starter_models(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    require_starter_models_available(&window)?;
+    ctrl.api_get(&app, "/api/lucid/starter-models")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_starter_model(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    if !valid_starter_model_id(&id) {
+        return Err("Unknown starter model".to_string());
+    }
+    // The explicit Download click is the user's permission for this model.
+    starter_models_action(
+        &window,
+        &app,
+        &ctrl,
+        serde_json::json!({"action": "download", "id": id, "confirm_permission": true}),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn cancel_starter_model_download(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    starter_models_action(
+        &window,
+        &app,
+        &ctrl,
+        serde_json::json!({"action": "cancel"}),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn remove_starter_model(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    if !valid_starter_model_id(&id) {
+        return Err("Unknown starter model".to_string());
+    }
+    starter_models_action(
+        &window,
+        &app,
+        &ctrl,
+        serde_json::json!({"action": "remove", "id": id}),
+    )
+    .await
+}
+
 #[tauri::command]
 async fn activate_chat_model(
     window: tauri::WebviewWindow,
@@ -3919,6 +4027,10 @@ pub fn run() {
             refresh_probe,
             set_provide_permission,
             pull_model,
+            get_starter_models,
+            download_starter_model,
+            cancel_starter_model_download,
+            remove_starter_model,
             activate_chat_model,
             cancel_model_activation,
             setup_runtime,
@@ -4307,6 +4419,32 @@ mod tests {
             json!({"restart_required": 1}),
         ] {
             assert!(!settings_response_requires_restart(&response));
+        }
+    }
+
+    #[test]
+    fn starter_model_ids_are_syntactically_gated_before_forwarding() {
+        for id in [
+            "gemma-3-4b-it",
+            "gemma-4-12b-it",
+            "gemma-4-26b-a4b",
+            "qwen3.6-35b-a3b",
+        ] {
+            assert!(valid_starter_model_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "../verified-models",
+            "gemma..evil",
+            "-leading",
+            ".hidden",
+            "Gemma-3-4B",
+            "gemma/3",
+            "gemma 3",
+            "gemma\u{0}",
+            &"a".repeat(65),
+        ] {
+            assert!(!valid_starter_model_id(id), "{id:?}");
         }
     }
 
