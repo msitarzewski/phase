@@ -1,0 +1,602 @@
+// Unit tests for the capability mesh: tool parsing, artifact validation
+// (.glb, SVG sandbox), and the HTTP 428 Public Pool consent flow.
+// Run with `npm test`.
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import {
+  IMAGE_TOOL_NAME,
+  capabilityIdForTool,
+  capabilityRouteLabel,
+  capabilityToolResult,
+  capabilityVerificationLabel,
+  chooseImageBackend,
+  isMeshToolName,
+  meshToolDefinitions,
+  normalizeCapabilityCatalog,
+  normalizeInvokeOutcome,
+  parseMeshToolCall,
+  publicSpilloverPrompt,
+  runCapabilityWithConsent,
+  type CapabilityArtifact,
+  type CapabilityCatalog,
+  type CapabilityEntry,
+  type CapabilityInputRef,
+  type CapabilityInvokeRequest,
+} from "../src/lib/chatClient.ts";
+import {
+  SVG_ARTIFACT_CSP,
+  SVG_FRAME_ATTRIBUTES,
+  artifactKind,
+  buildSvgArtifactDoc,
+  bytesMatchMime,
+  decodeBase64,
+  encodeBase64,
+  formatLatency,
+  glbPreviewGeometry,
+  isSvgDocument,
+  summarizeGlb,
+  validateGlb,
+} from "../src/lib/capabilityArtifacts.ts";
+
+const SHA = "ab".repeat(32);
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+
+function entry(overrides: Partial<CapabilityEntry> = {}): CapabilityEntry {
+  return {
+    capability_id: "image.generate",
+    model_id: "flux3-klein",
+    display_name: "FLUX.3 Klein",
+    input_mimes: [],
+    output_mime: "image/png",
+    estimated_memory_mib: 9000,
+    public_share_eligible: true,
+    route: "local",
+    provider_name: "Racksworth",
+    source: "bridge",
+    ...overrides,
+  };
+}
+
+function catalog(...capabilities: CapabilityEntry[]): CapabilityCatalog {
+  return { capabilities, bridged_providers: [] };
+}
+
+function definitionOf(tool: { definition: unknown }) {
+  return (tool.definition as { function: { name: string; parameters: Record<string, any> } }).function;
+}
+
+const AUDIO_REF: CapabilityInputRef = { ref: "artifact-1", label: "speech result", mime: "audio/wav", base64: "UklGRg==" };
+const IMAGE_REF: CapabilityInputRef = { ref: "image-1", label: "image 1 attached by the user", mime: "image/png", base64: "iVBORw==" };
+
+describe("capability tool registration", () => {
+  test("only capabilities with a provider become tools, with strict schemas", () => {
+    assert.deepEqual(meshToolDefinitions(catalog(), { localOnly: false, inputs: [] }), []);
+    const tools = meshToolDefinitions(
+      catalog(
+        entry({ capability_id: "text.translate", output_mime: "text/plain" }),
+        entry({ capability_id: "audio.speak", output_mime: "audio/wav", route: "trusted-circle", source: "peer" }),
+        entry({ capability_id: "mesh3d.generate", output_mime: "model/gltf-binary" }),
+      ),
+      { localOnly: false, inputs: [] },
+    );
+    assert.deepEqual(tools.map((tool) => tool.name), ["mesh_translate", "mesh_speak", "mesh_generate_3d"]);
+    for (const tool of tools) {
+      const fn = definitionOf(tool);
+      assert.equal(fn.name, tool.name);
+      assert.equal(fn.parameters.additionalProperties, false);
+      assert.equal(tool.source, "LUCID Mesh");
+    }
+    assert.deepEqual(definitionOf(tools[0]!).parameters.required, ["text", "target_language"]);
+  });
+
+  test("an unrenderable output type never becomes a tool", () => {
+    const tools = meshToolDefinitions(
+      catalog(entry({ capability_id: "audio.speak", output_mime: "application/octet-stream" })),
+      { localOnly: false, inputs: [] },
+    );
+    assert.deepEqual(tools, []);
+  });
+
+  test("Local Only offers only capabilities served on this device", () => {
+    const remote = catalog(
+      entry({ capability_id: "music.generate", output_mime: "audio/wav", route: "trusted-circle", source: "peer" }),
+      entry({ capability_id: "video.generate", output_mime: "video/mp4", route: "public-pool", source: "peer" }),
+    );
+    assert.deepEqual(meshToolDefinitions(remote, { localOnly: true, inputs: [] }), []);
+    // Outside Local Only a Public Pool-only capability is offered: it always asks first.
+    assert.deepEqual(
+      meshToolDefinitions(remote, { localOnly: false, inputs: [] }).map((tool) => tool.name),
+      ["mesh_generate_music", "mesh_generate_video"],
+    );
+  });
+
+  test("input tools appear only with compatible inputs and list exactly those", () => {
+    const transcribe = catalog(
+      entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav"] }),
+      entry({ capability_id: "document.ocr", output_mime: "text/markdown", input_mimes: ["image/png", "application/pdf"] }),
+    );
+    assert.deepEqual(meshToolDefinitions(transcribe, { localOnly: false, inputs: [] }), []);
+    const tools = meshToolDefinitions(transcribe, { localOnly: false, inputs: [AUDIO_REF, IMAGE_REF] });
+    assert.deepEqual(tools.map((tool) => tool.name), ["mesh_transcribe", "mesh_ocr"]);
+    assert.deepEqual(definitionOf(tools[0]!).parameters.properties.input.enum, ["artifact-1"]);
+    assert.deepEqual(definitionOf(tools[1]!).parameters.properties.input.enum, ["image-1"]);
+    assert.deepEqual(definitionOf(tools[1]!).parameters.required, ["input"]);
+    // A provider that does not accept the type gets no input from it.
+    const jpegOnly = catalog(entry({ capability_id: "document.ocr", output_mime: "text/plain", input_mimes: ["image/jpeg"] }));
+    assert.deepEqual(meshToolDefinitions(jpegOnly, { localOnly: false, inputs: [IMAGE_REF] }), []);
+  });
+
+  test("tool names map to capabilities, including the existing image tool", () => {
+    assert.equal(capabilityIdForTool(IMAGE_TOOL_NAME), "image.generate");
+    assert.equal(capabilityIdForTool("mesh_speak"), "audio.speak");
+    assert.equal(capabilityIdForTool("mesh_generate_3d"), "mesh3d.generate");
+    assert.equal(capabilityIdForTool("web_search"), null);
+    assert.equal(isMeshToolName("mesh_ocr"), true);
+    assert.equal(isMeshToolName(IMAGE_TOOL_NAME), false);
+  });
+});
+
+describe("capability tool call parsing", () => {
+  test("valid arguments map to the capability's params", () => {
+    assert.deepEqual(
+      parseMeshToolCall("mesh_translate", { text: " hola ", target_language: "English" }, []),
+      { capability_id: "text.translate", params: { text: "hola", dst: "English" }, input: null },
+    );
+    assert.deepEqual(
+      parseMeshToolCall("mesh_generate_video", { prompt: "waves", duration_seconds: 4 }, []).params,
+      { prompt: "waves", duration: 4 },
+    );
+    const ocr = parseMeshToolCall("mesh_ocr", { input: "image-1" }, [IMAGE_REF]);
+    assert.equal(ocr.capability_id, "document.ocr");
+    assert.equal(ocr.input, IMAGE_REF);
+  });
+
+  test("anything outside the schema is refused with a readable reason", () => {
+    const refuse = (name: string, args: unknown, pattern: RegExp, inputs: CapabilityInputRef[] = []) =>
+      assert.throws(() => parseMeshToolCall(name, args, inputs), pattern);
+    refuse("mesh_translate", { text: "hi" }, /requires target_language/);
+    refuse("mesh_translate", { text: "hi", target_language: "en", url: "https://x" }, /does not accept: url/);
+    refuse("mesh_translate", ["hi"], /must be an object/);
+    refuse("mesh_translate", { text: "   ", target_language: "en" }, /text/);
+    refuse("mesh_speak", { text: "x".repeat(4001) }, /at most 4000/);
+    refuse("mesh_speak", { text: 42 }, /text/);
+    refuse("mesh_generate_video", { prompt: "p", duration_seconds: 11 }, /from 1 to 10/);
+    refuse("mesh_generate_video", { prompt: "p", duration_seconds: 2.5 }, /whole number/);
+    refuse("mesh_ocr", {}, /needs an input/, [IMAGE_REF]);
+    refuse("mesh_ocr", { input: "image-9" }, /needs an input/, [IMAGE_REF]);
+    // An input of the wrong type is never sent, even if the model names it.
+    refuse("mesh_ocr", { input: "artifact-1" }, /needs an input/, [AUDIO_REF]);
+    refuse("generate_image", { prompt: "p" }, /Unknown capability tool/);
+  });
+});
+
+describe("image tool backend", () => {
+  const privateImage = catalog(entry({ route: "trusted-circle", source: "peer" }));
+  const publicImage = catalog(entry({ route: "public-pool", source: "peer" }));
+
+  test("prefers the mesh when this device or the Trusted Circle offers image.generate", () => {
+    assert.equal(chooseImageBackend(privateImage, { lumenReady: true, localOnly: false }), "mesh");
+    assert.equal(chooseImageBackend(catalog(entry()), { lumenReady: false, localOnly: true }), "mesh");
+  });
+
+  test("keeps local LUMEN when the mesh adds nothing private", () => {
+    assert.equal(chooseImageBackend(catalog(), { lumenReady: true, localOnly: false }), "lumen");
+    assert.equal(chooseImageBackend(publicImage, { lumenReady: true, localOnly: false }), "lumen");
+    assert.equal(chooseImageBackend(privateImage, { lumenReady: true, localOnly: true }), "lumen");
+  });
+
+  test("falls back to a consent-gated Public Pool provider, never in Local Only", () => {
+    assert.equal(chooseImageBackend(publicImage, { lumenReady: false, localOnly: false }), "mesh");
+    assert.equal(chooseImageBackend(publicImage, { lumenReady: false, localOnly: true }), null);
+    assert.equal(chooseImageBackend(catalog(), { lumenReady: false, localOnly: false }), null);
+  });
+});
+
+describe("capability catalog normalization", () => {
+  test("drops entries with unknown routes, spoofing text or unlicensed public sharing", () => {
+    const raw = {
+      capabilities: [
+        entry(),
+        entry({ route: "Local" as never }),
+        entry({ source: "plugin" as never }),
+        entry({ capability_id: "Image.Generate" }),
+        entry({ provider_name: "Racks‮worth" }),
+        entry({ provider_name: "" }),
+        entry({ route: "public-pool", source: "peer", public_share_eligible: false }),
+        entry({ route: "local", source: "peer" }),
+        "junk",
+      ],
+      bridged_providers: [
+        { provider_id: "racksworth", provider_name: "Racksworth", capability_count: 6, last_heartbeat_ms: 1 },
+        { provider_id: "x", provider_name: "X", capability_count: -1, last_heartbeat_ms: 1 },
+      ],
+    };
+    const normalized = normalizeCapabilityCatalog(raw);
+    assert.equal(normalized.capabilities.length, 1);
+    assert.deepEqual(normalized.bridged_providers.map((p) => p.provider_name), ["Racksworth"]);
+    assert.deepEqual(normalizeCapabilityCatalog(null), { capabilities: [], bridged_providers: [] });
+  });
+});
+
+function okOutcome(artifact: Partial<CapabilityArtifact> = {}) {
+  return {
+    status: "ok",
+    artifact: {
+      capability_id: "audio.speak",
+      model_id: "piper-ljspeech",
+      output_mime: "audio/wav",
+      output_base64: "UklGRgAAAABXQVZF",
+      artifact_sha256: SHA,
+      byte_len: 12,
+      route: "local",
+      verification: "local",
+      provider_name: "Racksworth",
+      latency_ms: 840,
+      ...artifact,
+    },
+  };
+}
+
+const APPROVAL_REQUIRED = {
+  status: "public_approval_required",
+  capability_id: "audio.speak",
+  provider_count: 3,
+  public_fallback_available: true,
+};
+
+describe("HTTP 428 Public Pool consent flow", () => {
+  const request: CapabilityInvokeRequest = { capability_id: "audio.speak", params: { text: "hello" } };
+
+  test("the first request always forbids public fallback", async () => {
+    const sent: CapabilityInvokeRequest[] = [];
+    const result = await runCapabilityWithConsent(
+      { ...request, allow_public_pool: true },
+      async () => assert.fail("must not ask when a private provider answered"),
+      async (req) => {
+        sent.push(req);
+        return okOutcome();
+      },
+    );
+    assert.equal(result.status, "ok");
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.allow_public_pool, false);
+  });
+
+  test("Deny sends nothing to the Public Pool", async () => {
+    const sent: CapabilityInvokeRequest[] = [];
+    const asked: unknown[] = [];
+    const result = await runCapabilityWithConsent(
+      request,
+      async (offer) => {
+        asked.push(offer);
+        return false;
+      },
+      async (req) => {
+        sent.push(req);
+        return APPROVAL_REQUIRED;
+      },
+    );
+    assert.deepEqual(result, { status: "declined", capability_id: "audio.speak", provider_count: 3 });
+    assert.deepEqual(asked, [{ capability_id: "audio.speak", provider_count: 3 }]);
+    assert.equal(sent.length, 1);
+  });
+
+  test("Allow Once retries exactly once with allow_public_pool and accepts the pool result", async () => {
+    const sent: CapabilityInvokeRequest[] = [];
+    const result = await runCapabilityWithConsent(
+      request,
+      async () => true,
+      async (req) => {
+        sent.push(req);
+        return sent.length === 1
+          ? APPROVAL_REQUIRED
+          : okOutcome({ route: "public-pool", verification: "canary-qualified", provider_name: "volunteer-7f3a" });
+      },
+    );
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0]!.allow_public_pool, false);
+    assert.equal(sent[1]!.allow_public_pool, true);
+    assert.equal(sent[1]!.local_only, false);
+    assert.equal(result.status, "ok");
+    if (result.status === "ok") {
+      assert.equal(result.artifact.route, "public-pool");
+      assert.equal(capabilityRouteLabel(result.artifact.route), "Public Pool · Pseudonymous");
+      assert.equal(capabilityVerificationLabel(result.artifact.verification), "Canary Qualified");
+    }
+  });
+
+  test("an approved retry that is refused again fails instead of looping", async () => {
+    let calls = 0;
+    await assert.rejects(
+      runCapabilityWithConsent(request, async () => true, async () => {
+        calls += 1;
+        return APPROVAL_REQUIRED;
+      }),
+      /No provider could run this capability/,
+    );
+    assert.equal(calls, 2);
+  });
+
+  test("Local Only never offers the Public Pool", async () => {
+    await assert.rejects(
+      runCapabilityWithConsent(
+        { ...request, local_only: true },
+        async () => assert.fail("must not ask in Local Only"),
+        async () => APPROVAL_REQUIRED,
+      ),
+      /No provider could run this capability/,
+    );
+  });
+
+  test("a private request never accepts a Public Pool or unearned result", async () => {
+    for (const [artifact, pattern] of [
+      [{ route: "public-pool", verification: "canary-qualified" }, /refused a Public Pool/],
+      [{ route: "trusted-circle", verification: "local" }, /unearned verification/],
+      [{ route: "local", verification: "receipt-verified" }, /unearned verification/],
+      [{ route: "trusted-circle-sharded", verification: "receipt-verified" }, /unknown route/],
+    ] as const) {
+      await assert.rejects(
+        runCapabilityWithConsent(request, async () => true, async () => okOutcome(artifact)),
+        pattern,
+      );
+    }
+    await assert.rejects(
+      runCapabilityWithConsent({ ...request, local_only: true }, async () => true, async () =>
+        okOutcome({ route: "trusted-circle", verification: "receipt-verified" }),
+      ),
+      /Local Only/,
+    );
+  });
+
+  test("results are bound to the request and carry exactly one valid payload", () => {
+    const bad: Array<Partial<CapabilityArtifact> & Record<string, unknown>> = [
+      { capability_id: "music.generate" },
+      { artifact_sha256: "AB".repeat(32) },
+      { output_mime: "text/html" },
+      { output_base64: "not base64!" },
+      { output_text: "also text" },
+      { latency_ms: -1 },
+      { provider_name: "x".repeat(81) },
+    ];
+    for (const patch of bad) {
+      assert.throws(() => normalizeInvokeOutcome(okOutcome(patch), request), undefined, JSON.stringify(patch));
+    }
+    const text = normalizeInvokeOutcome(
+      okOutcome({ output_mime: "text/plain", output_base64: undefined, output_text: "hi" }),
+      request,
+    );
+    assert.equal(text.status === "ok" && text.artifact.output_text, "hi");
+    assert.throws(() => normalizeInvokeOutcome({ ...APPROVAL_REQUIRED, capability_id: "video.generate" }, request));
+    assert.throws(() => normalizeInvokeOutcome({ ...APPROVAL_REQUIRED, public_fallback_available: false }, request));
+  });
+
+  test("the approval card copy names the capability and the pseudonymous pool", () => {
+    assert.equal(
+      publicSpilloverPrompt("audio.speak"),
+      "No local speech provider found — run on Public Pool (Pseudonymous)?",
+    );
+    assert.equal(
+      publicSpilloverPrompt("mesh3d.generate"),
+      "No local 3D model provider found — run on Public Pool (Pseudonymous)?",
+    );
+  });
+});
+
+describe("tool results returned to the model", () => {
+  test("binary artifacts are described, never sent back as bytes", () => {
+    const outcome = normalizeInvokeOutcome(okOutcome(), { capability_id: "audio.speak", params: {} });
+    assert.equal(outcome.status, "ok");
+    if (outcome.status !== "ok") return;
+    const result = JSON.parse(capabilityToolResult(outcome.artifact, "artifact-2"));
+    assert.equal(result.artifact, "artifact-2");
+    assert.equal(result.sha256, SHA);
+    assert.equal(result.route, "Local");
+    assert.ok(!JSON.stringify(result).includes("UklGRgAAAABXQVZF"));
+  });
+
+  test("text artifacts are returned, bounded", () => {
+    const long = "a".repeat(20_000);
+    const outcome = normalizeInvokeOutcome(
+      okOutcome({ output_mime: "text/plain", output_base64: undefined, output_text: long }),
+      { capability_id: "audio.speak", params: {} },
+    );
+    if (outcome.status !== "ok") return assert.fail();
+    const result = JSON.parse(capabilityToolResult(outcome.artifact, null));
+    assert.equal(result.truncated, true);
+    assert.ok(result.text.length <= 12_001);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+function glb(json: object, bin?: Uint8Array): Uint8Array {
+  const encoded = new TextEncoder().encode(JSON.stringify(json));
+  const jsonLength = Math.ceil(encoded.length / 4) * 4;
+  const binLength = bin ? Math.ceil(bin.length / 4) * 4 : 0;
+  const total = 20 + jsonLength + (bin ? 8 + binLength : 0);
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 0x46546c67, true);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, total, true);
+  view.setUint32(12, jsonLength, true);
+  view.setUint32(16, 0x4e4f534a, true);
+  out.fill(0x20, 20, 20 + jsonLength);
+  out.set(encoded, 20);
+  if (bin) {
+    view.setUint32(20 + jsonLength, binLength, true);
+    view.setUint32(24 + jsonLength, 0x004e4942, true);
+    out.set(bin, 28 + jsonLength);
+  }
+  return out;
+}
+
+function triangleGlb(extra: Record<string, unknown> = {}, indices = [0, 1, 2]) {
+  const bin = new Uint8Array(44);
+  const view = new DataView(bin.buffer);
+  [0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((value, i) => view.setFloat32(i * 4, value, true));
+  indices.forEach((value, i) => view.setUint16(36 + i * 2, value, true));
+  const json = {
+    asset: { version: "2.0", generator: "Inkling-2-Mini" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0, translation: [10, 0, 0] }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    buffers: [{ byteLength: 44 }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36 },
+      { buffer: 0, byteOffset: 36, byteLength: 6 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5123, count: 3, type: "SCALAR" },
+    ],
+    ...extra,
+  };
+  return glb(json, bin);
+}
+
+describe(".glb header validation", () => {
+  test("accepts a glTF 2.0 binary and reads its JSON and BIN chunks", () => {
+    const bytes = triangleGlb();
+    const header = validateGlb(bytes);
+    assert.equal(header.ok, true);
+    assert.equal(header.version, 2);
+    assert.equal(header.bin?.length, 44);
+    assert.equal(bytesMatchMime("model/gltf-binary", bytes), true);
+    // The magic is exactly "glTF" (0x67 0x6C 0x54 0x46).
+    assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x67, 0x6c, 0x54, 0x46]);
+  });
+
+  test("rejects wrong magic, version, length and chunks", () => {
+    const valid = triangleGlb();
+    const mutate = (at: number, value: number) => {
+      const copy = valid.slice();
+      new DataView(copy.buffer).setUint32(at, value, true);
+      return copy;
+    };
+    assert.match(validateGlb(mutate(0, 0x46546c66)).error!, /Missing glTF header/);
+    assert.match(validateGlb(mutate(4, 1)).error!, /version 1/);
+    assert.match(validateGlb(mutate(8, valid.length + 4)).error!, /length/);
+    assert.match(validateGlb(mutate(16, 0x004e4942)).error!, /not JSON/);
+    assert.match(validateGlb(mutate(12, valid.length)).error!, /Invalid JSON chunk/);
+    assert.match(validateGlb(new Uint8Array([0x67, 0x6c, 0x54, 0x46])).error!, /Too short/);
+    assert.match(validateGlb(glb([1, 2] as unknown as object)).error!, /Invalid glTF JSON/);
+    const garbled = valid.slice();
+    garbled[21] = 0xff;
+    assert.match(validateGlb(garbled).error!, /Unreadable JSON/);
+    assert.equal(bytesMatchMime("model/gltf-binary", valid.subarray(0, valid.length - 4)), false);
+  });
+
+  test("summarizes geometry and flags external references", () => {
+    const header = validateGlb(
+      triangleGlb({ images: [{ uri: "https://tracker.example/t.png" }, { uri: "data:image/png;base64,AAAA" }] }),
+    );
+    const summary = summarizeGlb(header.json!);
+    assert.equal(summary.meshes, 1);
+    assert.equal(summary.vertices, 3);
+    assert.equal(summary.triangles, 1);
+    assert.deepEqual(summary.size, [1, 1, 0]);
+    assert.equal(summary.generator, "Inkling-2-Mini");
+    assert.equal(summary.externalUris, 1);
+  });
+
+  test("the zero-network preview applies node transforms and reads only the BIN chunk", () => {
+    const geometry = glbPreviewGeometry(validateGlb(triangleGlb()))!;
+    assert.deepEqual(Array.from(geometry.positions), [10, 0, 0, 11, 0, 0, 10, 1, 0]);
+    assert.deepEqual(Array.from(geometry.edges), [0, 1, 1, 2, 2, 0]);
+    assert.deepEqual(geometry.center, [10.5, 0.5, 0]);
+    // Compressed, external or malformed geometry is never previewed.
+    assert.equal(glbPreviewGeometry(validateGlb(triangleGlb({ extensionsRequired: ["KHR_draco_mesh_compression"] }))), null);
+    assert.equal(glbPreviewGeometry(validateGlb(triangleGlb({ buffers: [{ byteLength: 44, uri: "https://x/b.bin" }] }))), null);
+    assert.equal(glbPreviewGeometry(validateGlb(triangleGlb({}, [0, 1, 7]))), null);
+    assert.equal(glbPreviewGeometry({ ok: false }), null);
+  });
+
+  test("the preview shares one vertex budget across every draw and primitive", () => {
+    // Many primitives reusing one accessor must not each allocate a copy.
+    const repeated = (copies: number) => {
+      const header = validateGlb(triangleGlb());
+      const json = header.json as { meshes: Array<{ primitives: unknown[] }> };
+      json.meshes[0]!.primitives = Array.from({ length: copies }, () => ({ attributes: { POSITION: 0 }, indices: 1 }));
+      return header;
+    };
+    assert.notEqual(glbPreviewGeometry(repeated(5), 45_000, 15), null);
+    assert.equal(glbPreviewGeometry(repeated(6), 45_000, 15), null);
+    const start = performance.now();
+    assert.equal(glbPreviewGeometry(repeated(1_000_000), 45_000, 30), null);
+    assert.ok(performance.now() - start < 1_000);
+  });
+});
+
+describe("SVG sandbox rules", () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert(1)</script><image href="https://tracker.example/x.png"/></svg>';
+  const svgBase64 = encodeBase64(new TextEncoder().encode(svg));
+
+  test("the frame grants nothing and its policy forbids scripts and network", () => {
+    assert.equal(SVG_FRAME_ATTRIBUTES.sandbox, "");
+    assert.equal(SVG_FRAME_ATTRIBUTES.referrerpolicy, "no-referrer");
+    assert.equal(SVG_FRAME_ATTRIBUTES.csp, SVG_ARTIFACT_CSP);
+    const directives = SVG_ARTIFACT_CSP.split(";").map((part) => part.trim());
+    for (const required of ["default-src 'none'", "script-src 'none'", "connect-src 'none'", "img-src data:", "frame-src 'none'", "base-uri 'none'", "form-action 'none'"]) {
+      assert.ok(directives.includes(required), required);
+    }
+    assert.ok(!/https?:|\*|'unsafe-eval'|allow-/.test(SVG_ARTIFACT_CSP));
+  });
+
+  test("the SVG is shown only as an image, never parsed into a document", () => {
+    const doc = buildSvgArtifactDoc(svgBase64);
+    assert.ok(doc.includes(`<meta http-equiv="Content-Security-Policy" content="${SVG_ARTIFACT_CSP}">`));
+    assert.ok(doc.includes(`<img alt="" src="data:image/svg+xml;base64,${svgBase64}">`));
+    assert.ok(!doc.includes("<svg"));
+    assert.ok(!doc.includes("<script"));
+    assert.ok(!doc.includes("tracker.example"));
+  });
+
+  test("non-SVG content and malformed data never reach the frame", () => {
+    const encode = (text: string) => encodeBase64(new TextEncoder().encode(text));
+    assert.throws(() => buildSvgArtifactDoc(encode("<html><body>hi</body></html>")), /not an SVG/);
+    assert.throws(() => buildSvgArtifactDoc(encode('<!DOCTYPE svg [<!ENTITY x "y">]><svg/>')), /not an SVG/);
+    assert.throws(() => buildSvgArtifactDoc('PHN2Zz4="><script>alert(1)</script>'), /Invalid SVG/);
+    assert.throws(() => buildSvgArtifactDoc(encodeBase64(new Uint8Array([0x3c, 0x73, 0x76, 0x67, 0x20, 0xff]))));
+  });
+
+  test("SVG document detection allows only a prolog before the root", () => {
+    for (const ok of [
+      "<svg/>",
+      "<svg>",
+      '﻿<?xml version="1.0"?><!-- c --><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "u"><svg viewBox="0 0 1 1"/>',
+    ]) {
+      assert.equal(isSvgDocument(ok), true, ok);
+    }
+    for (const bad of ["<svgx/>", "<div><svg/></div>", "text <svg/>", "<!-- unterminated <svg/>", ""]) {
+      assert.equal(isSvgDocument(bad), false, bad);
+    }
+  });
+});
+
+describe("artifact media checks", () => {
+  test("renderable kinds are allowlisted and magic bytes must match", () => {
+    assert.equal(artifactKind("image/png"), "image");
+    assert.equal(artifactKind("video/mp4"), "video");
+    assert.equal(artifactKind("model/gltf-binary"), "model");
+    assert.equal(artifactKind("text/markdown"), "text");
+    for (const unknown of ["text/html", "application/octet-stream", "image/gif", "constructor", "__proto__", null]) {
+      assert.equal(artifactKind(unknown), null, String(unknown));
+    }
+    assert.equal(bytesMatchMime("image/png", PNG), true);
+    assert.equal(bytesMatchMime("image/jpeg", PNG), false);
+    assert.equal(bytesMatchMime("audio/wav", new TextEncoder().encode("RIFF\0\0\0\0WAVEfmt ")), true);
+    assert.equal(bytesMatchMime("video/mp4", new TextEncoder().encode("\0\0\0 ftypisom")), true);
+    assert.equal(bytesMatchMime("video/webm", PNG), false);
+    assert.deepEqual(decodeBase64(encodeBase64(PNG)), PNG);
+    assert.throws(() => decodeBase64("abc"));
+  });
+
+  test("latency reads naturally", () => {
+    assert.equal(formatLatency(840), "840 ms");
+    assert.equal(formatLatency(4100), "4.1 s");
+    assert.equal(formatLatency(-1), "—");
+  });
+});

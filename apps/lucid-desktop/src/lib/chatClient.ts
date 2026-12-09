@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
+import { artifactKind, isBase64 } from "./capabilityArtifacts.ts";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -699,4 +700,663 @@ export const toolsHubApi = {
   discoverExternalMcp: () => invoke<ExternalMcpCandidate[]>("discover_external_mcp_servers"),
   executeTool: (toolName: string, argumentsObj: unknown) =>
     invoke<ToolExecutionResult>("execute_chat_tool", { toolName, arguments: argumentsObj }),
+};
+
+// ---------------------------------------------------------------------------
+// Capability mesh: image, speech, transcription, translation, OCR, 3D, video
+// and music sub-jobs that a private chat can route to this device, the
+// Trusted Circle, or (only after explicit per-call approval) the Public Pool.
+
+/** Who ran a capability. Exact match only; anything else is refused. */
+export type CapabilityRoute = "local" | "trusted-circle" | "public-pool";
+/** What was verified about a capability result. */
+export type CapabilityVerification = "local" | "receipt-verified" | "canary-qualified";
+/** Where a provider lives: lucidd itself, a local bridged studio, or a peer. */
+export type CapabilitySource = "native" | "bridge" | "peer";
+
+const CAPABILITY_ROUTES: readonly CapabilityRoute[] = ["local", "trusted-circle", "public-pool"];
+const CAPABILITY_VERIFICATIONS: readonly CapabilityVerification[] = [
+  "local",
+  "receipt-verified",
+  "canary-qualified",
+];
+const CAPABILITY_SOURCES: readonly CapabilitySource[] = ["native", "bridge", "peer"];
+
+export interface CapabilityEntry {
+  capability_id: string;
+  model_id: string;
+  display_name: string;
+  input_mimes: string[];
+  output_mime: string;
+  estimated_memory_mib: number;
+  public_share_eligible: boolean;
+  route: CapabilityRoute;
+  provider_name: string;
+  source: CapabilitySource;
+}
+
+export interface BridgedProvider {
+  provider_id: string;
+  provider_name: string;
+  capability_count: number;
+  last_heartbeat_ms: number;
+}
+
+export interface CapabilityCatalog {
+  capabilities: CapabilityEntry[];
+  bridged_providers: BridgedProvider[];
+}
+
+export const EMPTY_CAPABILITY_CATALOG: CapabilityCatalog = Object.freeze({
+  capabilities: [],
+  bridged_providers: [],
+}) as CapabilityCatalog;
+
+/** A verified artifact (digest, type and magic bytes checked natively). */
+export interface CapabilityArtifact {
+  capability_id: string;
+  model_id: string;
+  output_mime: string;
+  output_text?: string;
+  output_base64?: string;
+  artifact_sha256: string;
+  byte_len: number;
+  route: CapabilityRoute;
+  verification: CapabilityVerification;
+  provider_name: string;
+  latency_ms: number;
+}
+
+export type CapabilityInvokeOutcome =
+  | { status: "ok"; artifact: CapabilityArtifact }
+  | {
+      status: "public_approval_required";
+      capability_id: string;
+      provider_count: number;
+      public_fallback_available: true;
+    };
+
+export interface CapabilityInvokeRequest {
+  capability_id: string;
+  model_id?: string | null;
+  params: Record<string, unknown>;
+  input_mime?: string | null;
+  input_base64?: string | null;
+  /** Set only after the user clicked Allow on the Public Pool approval card. */
+  allow_public_pool?: boolean;
+  /** Local Only chat: nothing may leave this device. */
+  local_only?: boolean;
+}
+
+const CAPABILITY_ID = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const boundedString = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f​-‏‪-‮⁦-⁩﻿]/.test(value);
+const nonNegativeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+export function isCapabilityId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && CAPABILITY_ID.test(value);
+}
+
+/** Catalog from the native layer, re-checked: invalid entries are dropped. */
+export function normalizeCapabilityCatalog(raw: unknown): CapabilityCatalog {
+  if (!isRecord(raw)) return EMPTY_CAPABILITY_CATALOG;
+  const capabilities: CapabilityEntry[] = [];
+  for (const item of Array.isArray(raw.capabilities) ? raw.capabilities.slice(0, 256) : []) {
+    if (!isRecord(item)) continue;
+    const route = allowlisted(item.route, CAPABILITY_ROUTES);
+    const source = allowlisted(item.source, CAPABILITY_SOURCES);
+    if (
+      !route ||
+      !source ||
+      !isCapabilityId(item.capability_id) ||
+      !boundedString(item.model_id, 192) ||
+      !boundedString(item.display_name, 80) ||
+      !boundedString(item.provider_name, 80) ||
+      !boundedString(item.output_mime, 64) ||
+      !Array.isArray(item.input_mimes) ||
+      !item.input_mimes.every((mime) => boundedString(mime, 64)) ||
+      !nonNegativeInt(item.estimated_memory_mib) ||
+      typeof item.public_share_eligible !== "boolean" ||
+      (source === "peer" && route === "local") ||
+      (route === "public-pool" && !item.public_share_eligible)
+    ) {
+      continue;
+    }
+    capabilities.push({
+      capability_id: item.capability_id,
+      model_id: item.model_id,
+      display_name: item.display_name,
+      input_mimes: (item.input_mimes as string[]).slice(0, 8),
+      output_mime: item.output_mime,
+      estimated_memory_mib: item.estimated_memory_mib,
+      public_share_eligible: item.public_share_eligible,
+      route,
+      provider_name: item.provider_name,
+      source,
+    });
+  }
+  const bridged_providers: BridgedProvider[] = [];
+  for (const item of Array.isArray(raw.bridged_providers) ? raw.bridged_providers.slice(0, 32) : []) {
+    if (
+      !isRecord(item) ||
+      !boundedString(item.provider_id, 128) ||
+      !boundedString(item.provider_name, 80) ||
+      !nonNegativeInt(item.capability_count) ||
+      !nonNegativeInt(item.last_heartbeat_ms)
+    ) {
+      continue;
+    }
+    bridged_providers.push({
+      provider_id: item.provider_id,
+      provider_name: item.provider_name,
+      capability_count: item.capability_count,
+      last_heartbeat_ms: item.last_heartbeat_ms,
+    });
+  }
+  return { capabilities, bridged_providers };
+}
+
+/** Verification never claims more than the route could earn. */
+export function capabilityVerificationEarned(
+  route: CapabilityRoute,
+  verification: CapabilityVerification,
+): boolean {
+  switch (verification) {
+    case "local":
+      return route === "local";
+    case "receipt-verified":
+      return route === "trusted-circle" || route === "public-pool";
+    case "canary-qualified":
+      return route === "public-pool";
+  }
+}
+
+/**
+ * The native result, re-checked against the request it answers. A private
+ * request never accepts a Public Pool artifact, and Local Only accepts
+ * nothing from another device.
+ */
+export function normalizeInvokeOutcome(
+  raw: unknown,
+  request: CapabilityInvokeRequest,
+): CapabilityInvokeOutcome {
+  if (!isRecord(raw)) throw new Error("LUCID returned an invalid capability result.");
+  if (raw.status === "public_approval_required") {
+    if (raw.capability_id !== request.capability_id || raw.public_fallback_available !== true) {
+      throw new Error("LUCID returned an invalid capability result.");
+    }
+    if (request.allow_public_pool || request.local_only) {
+      throw new Error("No provider could run this capability.");
+    }
+    return {
+      status: "public_approval_required",
+      capability_id: request.capability_id,
+      provider_count: nonNegativeInt(raw.provider_count) ? raw.provider_count : 0,
+      public_fallback_available: true,
+    };
+  }
+  const artifact = raw.status === "ok" && isRecord(raw.artifact) ? raw.artifact : null;
+  if (!artifact) throw new Error("LUCID returned an invalid capability result.");
+  const route = allowlisted(artifact.route, CAPABILITY_ROUTES);
+  const verification = allowlisted(artifact.verification, CAPABILITY_VERIFICATIONS);
+  if (!route || !verification || !capabilityVerificationEarned(route, verification)) {
+    throw new Error("Capability result has an unknown route or unearned verification.");
+  }
+  if (route === "public-pool" && !request.allow_public_pool) {
+    throw new Error("LUCID refused a Public Pool capability result for a private chat.");
+  }
+  if (request.local_only && route !== "local") {
+    throw new Error("LUCID refused a capability result from another device in Local Only mode.");
+  }
+  const kind = artifactKind(artifact.output_mime);
+  const text = artifact.output_text;
+  const base64 = artifact.output_base64;
+  const payloadOk =
+    kind === "text"
+      ? typeof text === "string" && text.length > 0 && base64 === undefined
+      : kind !== null && isBase64(base64) && text === undefined;
+  if (
+    artifact.capability_id !== request.capability_id ||
+    !boundedString(artifact.model_id, 192) ||
+    !boundedString(artifact.provider_name, 80) ||
+    typeof artifact.artifact_sha256 !== "string" ||
+    !SHA256_HEX.test(artifact.artifact_sha256) ||
+    !nonNegativeInt(artifact.byte_len) ||
+    !nonNegativeInt(artifact.latency_ms) ||
+    !payloadOk
+  ) {
+    throw new Error("Capability result failed validation.");
+  }
+  return {
+    status: "ok",
+    artifact: {
+      capability_id: request.capability_id,
+      model_id: artifact.model_id,
+      output_mime: artifact.output_mime as string,
+      ...(kind === "text" ? { output_text: text as string } : { output_base64: base64 as string }),
+      artifact_sha256: artifact.artifact_sha256,
+      byte_len: artifact.byte_len,
+      route,
+      verification,
+      provider_name: artifact.provider_name,
+      latency_ms: artifact.latency_ms,
+    },
+  };
+}
+
+export function capabilityRouteLabel(route: CapabilityRoute): string {
+  switch (route) {
+    case "local":
+      return "Local";
+    case "trusted-circle":
+      return "Trusted Circle";
+    case "public-pool":
+      return "Public Pool · Pseudonymous";
+  }
+}
+
+export function capabilityVerificationLabel(verification: CapabilityVerification): string {
+  switch (verification) {
+    case "local":
+      return "Local";
+    case "receipt-verified":
+      return "Receipt Verified";
+    case "canary-qualified":
+      return "Canary Qualified";
+  }
+}
+
+const CAPABILITY_NAMES: Record<string, string> = {
+  "image.generate": "image generation",
+  "image.edit": "image editing",
+  "image.describe": "image description",
+  "text.translate": "translation",
+  "audio.speak": "speech",
+  "audio.transcribe": "transcription",
+  "document.ocr": "OCR",
+  "mesh3d.generate": "3D model",
+  "video.generate": "video",
+  "music.generate": "music",
+};
+
+export function capabilityLabel(capabilityId: string): string {
+  return CAPABILITY_NAMES[capabilityId] ?? capabilityId;
+}
+
+/** The question on the inline Public Pool approval card. */
+export function publicSpilloverPrompt(capabilityId: string): string {
+  return `No local ${capabilityLabel(capabilityId)} provider found — run on Public Pool (Pseudonymous)?`;
+}
+
+/** An attachment or earlier artifact in this chat that a tool may read. */
+export interface CapabilityInputRef {
+  ref: string;
+  label: string;
+  mime: string;
+  base64: string;
+}
+
+type ArgSpec =
+  | { type: "string"; max: number; description: string; required?: boolean }
+  | { type: "integer"; min: number; max: number; description: string; required?: boolean };
+
+interface CapabilityToolSpec {
+  name: string;
+  capabilityId: string;
+  displayName: string;
+  description: string;
+  args: Record<string, ArgSpec>;
+  /** Accepts one input from the chat, chosen from these types. */
+  inputMimes?: readonly string[];
+  /** Maps validated tool arguments to the capability's `params`. */
+  params: (args: Record<string, string | number>) => Record<string, unknown>;
+}
+
+const pick = (args: Record<string, string | number>, map: Record<string, string>) =>
+  Object.fromEntries(
+    Object.entries(map)
+      .filter(([arg]) => args[arg] !== undefined)
+      .map(([arg, param]) => [param, args[arg]]),
+  );
+
+/** Image generation keeps its existing `generate_image` tool name. */
+export const IMAGE_TOOL_NAME = "generate_image";
+
+const CAPABILITY_TOOLS: readonly CapabilityToolSpec[] = [
+  {
+    name: "mesh_translate",
+    capabilityId: "text.translate",
+    displayName: "Translate",
+    description: "Translate text with a dedicated translation model on this device or the user's Trusted Circle. Returns the translated text.",
+    args: {
+      text: { type: "string", max: 16_000, description: "Text to translate", required: true },
+      target_language: { type: "string", max: 40, description: "Target language, e.g. English or es", required: true },
+      source_language: { type: "string", max: 40, description: "Source language, if known" },
+    },
+    params: (args) => pick(args, { text: "text", source_language: "src", target_language: "dst" }),
+  },
+  {
+    name: "mesh_speak",
+    capabilityId: "audio.speak",
+    displayName: "Speak",
+    description: "Synthesize speech from text. The audio clip is shown to the user inline with a player.",
+    args: {
+      text: { type: "string", max: 4_000, description: "Text to speak", required: true },
+      voice: { type: "string", max: 40, description: "Optional voice name" },
+    },
+    params: (args) => pick(args, { text: "text", voice: "voice" }),
+  },
+  {
+    name: "mesh_transcribe",
+    capabilityId: "audio.transcribe",
+    displayName: "Transcribe",
+    description: "Transcribe an audio clip from this chat to text.",
+    args: {
+      language: { type: "string", max: 40, description: "Spoken language, if known" },
+    },
+    inputMimes: ["audio/wav", "audio/x-wav", "audio/mpeg"],
+    params: (args) => pick(args, { language: "language" }),
+  },
+  {
+    name: "mesh_ocr",
+    capabilityId: "document.ocr",
+    displayName: "Read document (OCR)",
+    description: "Extract the text of an image or document attached to this chat as Markdown.",
+    args: {},
+    inputMimes: ["image/png", "image/jpeg", "image/webp", "application/pdf"],
+    params: () => ({}),
+  },
+  {
+    name: "mesh_generate_3d",
+    capabilityId: "mesh3d.generate",
+    displayName: "Generate 3D model",
+    description: "Generate a 3D model (.glb). The model is shown to the user inline with a preview and download.",
+    args: {
+      prompt: { type: "string", max: 2_000, description: "Description of the object", required: true },
+      parts_spec: { type: "string", max: 2_000, description: "Optional description of its parts" },
+    },
+    params: (args) => pick(args, { prompt: "prompt", parts_spec: "parts_spec" }),
+  },
+  {
+    name: "mesh_generate_music",
+    capabilityId: "music.generate",
+    displayName: "Generate music",
+    description: "Compose a short piece of music. The audio is shown to the user inline with a player.",
+    args: {
+      style: { type: "string", max: 500, description: "Style, mood and instrumentation", required: true },
+      lyrics: { type: "string", max: 4_000, description: "Optional lyrics" },
+    },
+    params: (args) => pick(args, { style: "style", lyrics: "lyrics" }),
+  },
+  {
+    name: "mesh_generate_video",
+    capabilityId: "video.generate",
+    displayName: "Generate video",
+    description: "Generate a short video clip. It is shown to the user inline with a player.",
+    args: {
+      prompt: { type: "string", max: 2_000, description: "Description of the clip", required: true },
+      duration_seconds: { type: "integer", min: 1, max: 10, description: "Length in seconds (default chosen by the model)" },
+    },
+    params: (args) => pick(args, { prompt: "prompt", duration_seconds: "duration" }),
+  },
+];
+
+/** Tool name → capability, including the image tool. */
+export function capabilityIdForTool(name: string): string | null {
+  if (name === IMAGE_TOOL_NAME) return "image.generate";
+  return CAPABILITY_TOOLS.find((tool) => tool.name === name)?.capabilityId ?? null;
+}
+
+export function isMeshToolName(name: string): boolean {
+  return CAPABILITY_TOOLS.some((tool) => tool.name === name);
+}
+
+/** Catalog entries a chat may use: renderable output, and local in Local Only. */
+export function usableCapabilityEntries(
+  catalog: CapabilityCatalog,
+  capabilityId: string,
+  localOnly: boolean,
+): CapabilityEntry[] {
+  return catalog.capabilities.filter(
+    (entry) =>
+      entry.capability_id === capabilityId &&
+      artifactKind(entry.output_mime) !== null &&
+      (!localOnly || entry.route === "local"),
+  );
+}
+
+export interface MeshToolSpec {
+  name: string;
+  display_name: string;
+  source: string;
+  capability_id: string;
+  definition: unknown;
+}
+
+export const MESH_TOOL_SOURCE = "LUCID Mesh";
+
+function inputRefsFor(spec: CapabilityToolSpec, entries: CapabilityEntry[], inputs: CapabilityInputRef[]) {
+  if (!spec.inputMimes) return [];
+  const accepted = spec.inputMimes.filter((mime) => entries.some((entry) => entry.input_mimes.includes(mime)));
+  return inputs.filter((input) => accepted.includes(input.mime));
+}
+
+/**
+ * Tool definitions for the mesh capabilities this chat can reach right now.
+ * A tool that needs an input is offered only when a compatible attachment
+ * or earlier artifact exists, and lists exactly those as choices.
+ */
+export function meshToolDefinitions(
+  catalog: CapabilityCatalog,
+  options: { localOnly: boolean; inputs: CapabilityInputRef[] },
+): MeshToolSpec[] {
+  const tools: MeshToolSpec[] = [];
+  for (const spec of CAPABILITY_TOOLS) {
+    const entries = usableCapabilityEntries(catalog, spec.capabilityId, options.localOnly);
+    if (entries.length === 0) continue;
+    const properties: Record<string, unknown> = {};
+    const required: string[] = [];
+    if (spec.inputMimes) {
+      const refs = inputRefsFor(spec, entries, options.inputs);
+      if (refs.length === 0) continue;
+      properties.input = {
+        type: "string",
+        enum: refs.map((input) => input.ref),
+        description: `Which item from this chat to use: ${refs.map((input) => `${input.ref} (${input.label})`).join(", ")}`,
+      };
+      required.push("input");
+    }
+    for (const [key, arg] of Object.entries(spec.args)) {
+      properties[key] =
+        arg.type === "string"
+          ? { type: "string", maxLength: arg.max, description: arg.description }
+          : { type: "integer", minimum: arg.min, maximum: arg.max, description: arg.description };
+      if (arg.required) required.push(key);
+    }
+    tools.push({
+      name: spec.name,
+      display_name: spec.displayName,
+      source: MESH_TOOL_SOURCE,
+      capability_id: spec.capabilityId,
+      definition: {
+        type: "function",
+        function: {
+          name: spec.name,
+          description: spec.description,
+          parameters: { type: "object", properties, required, additionalProperties: false },
+        },
+      },
+    });
+  }
+  return tools;
+}
+
+export interface ParsedCapabilityCall {
+  capability_id: string;
+  params: Record<string, unknown>;
+  input: CapabilityInputRef | null;
+}
+
+/** Strictly validates a mesh tool call's arguments. Throws a model-readable error. */
+export function parseMeshToolCall(
+  name: string,
+  rawArgs: unknown,
+  inputs: CapabilityInputRef[],
+): ParsedCapabilityCall {
+  const spec = CAPABILITY_TOOLS.find((tool) => tool.name === name);
+  if (!spec) throw new Error(`Unknown capability tool ${name}`);
+  const args = rawArgs ?? {};
+  if (!isRecord(args)) throw new Error(`${name} arguments must be an object`);
+  const allowed = new Set([...Object.keys(spec.args), ...(spec.inputMimes ? ["input"] : [])]);
+  const unknown = Object.keys(args).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) throw new Error(`${name} does not accept: ${unknown.join(", ")}`);
+  const values: Record<string, string | number> = {};
+  for (const [key, arg] of Object.entries(spec.args)) {
+    const value = args[key];
+    if (value === undefined || value === null) {
+      if (arg.required) throw new Error(`${name} requires ${key}`);
+      continue;
+    }
+    if (arg.type === "string") {
+      if (typeof value !== "string" || !value.trim() || value.length > arg.max) {
+        throw new Error(`${name} ${key} must be text of at most ${arg.max} characters`);
+      }
+      values[key] = value.trim();
+    } else {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < arg.min || value > arg.max) {
+        throw new Error(`${name} ${key} must be a whole number from ${arg.min} to ${arg.max}`);
+      }
+      values[key] = value;
+    }
+  }
+  let input: CapabilityInputRef | null = null;
+  if (spec.inputMimes) {
+    input = inputs.find((candidate) => candidate.ref === args.input) ?? null;
+    if (!input || !spec.inputMimes.includes(input.mime)) {
+      throw new Error(`${name} needs an input from this chat: ${inputs.map((i) => i.ref).join(", ") || "none available"}`);
+    }
+  }
+  return { capability_id: spec.capabilityId, params: spec.params(values), input };
+}
+
+/**
+ * Where the chat's `generate_image` tool runs. The mesh is preferred when
+ * this device or the Trusted Circle advertises `image.generate` (lucidd then
+ * ranks local LUMEN, Trusted Circle LUMEN and bridged studios); otherwise a
+ * ready local LUMEN model; otherwise a Public Pool provider, which always
+ * asks the user first.
+ */
+export function chooseImageBackend(
+  catalog: CapabilityCatalog,
+  options: { lumenReady: boolean; localOnly: boolean },
+): "mesh" | "lumen" | null {
+  const entries = usableCapabilityEntries(catalog, "image.generate", options.localOnly).filter((entry) =>
+    artifactKind(entry.output_mime) === "image",
+  );
+  if (entries.some((entry) => entry.route !== "public-pool")) return "mesh";
+  if (options.lumenReady) return "lumen";
+  return entries.length > 0 ? "mesh" : null;
+}
+
+export type CapabilityRunResult =
+  | { status: "ok"; artifact: CapabilityArtifact }
+  | { status: "declined"; capability_id: string; provider_count: number };
+
+/**
+ * Runs a capability for a private chat. The first request always forbids
+ * public fallback. On HTTP 428 the user is asked; only an explicit Allow
+ * sends one more request, with `allow_public_pool`, for this call alone.
+ */
+export async function runCapabilityWithConsent(
+  request: CapabilityInvokeRequest,
+  askPublicPool: (offer: { capability_id: string; provider_count: number }) => Promise<boolean>,
+  invokeOnce: (request: CapabilityInvokeRequest) => Promise<unknown>,
+): Promise<CapabilityRunResult> {
+  const privateRequest: CapabilityInvokeRequest = { ...request, allow_public_pool: false };
+  const first = normalizeInvokeOutcome(await invokeOnce(privateRequest), privateRequest);
+  if (first.status === "ok") return first;
+  const offer = { capability_id: first.capability_id, provider_count: first.provider_count };
+  // Fails closed even if a 428 ever got past the checks above.
+  if (request.local_only) throw new Error("No provider on this device can run this capability.");
+  if (!(await askPublicPool(offer))) return { status: "declined", ...offer };
+  const publicRequest: CapabilityInvokeRequest = { ...request, local_only: false, allow_public_pool: true };
+  const second = normalizeInvokeOutcome(await invokeOnce(publicRequest), publicRequest);
+  if (second.status !== "ok") throw new Error("The Public Pool could not run this capability.");
+  return second;
+}
+
+const MAX_TOOL_TEXT = 12_000;
+
+/** What the chat model learns from a finished capability call. */
+export function capabilityToolResult(artifact: CapabilityArtifact, ref: string | null): string {
+  const provenance = {
+    capability: artifact.capability_id,
+    model: artifact.model_id,
+    route: capabilityRouteLabel(artifact.route),
+    verification: capabilityVerificationLabel(artifact.verification),
+    provider: artifact.provider_name,
+    latency_ms: artifact.latency_ms,
+  };
+  if (artifact.output_text !== undefined) {
+    const text = artifact.output_text;
+    return JSON.stringify({
+      ...provenance,
+      text: text.length > MAX_TOOL_TEXT ? `${text.slice(0, MAX_TOOL_TEXT)}…` : text,
+      truncated: text.length > MAX_TOOL_TEXT,
+    });
+  }
+  return JSON.stringify({
+    ...provenance,
+    output_mime: artifact.output_mime,
+    bytes: artifact.byte_len,
+    sha256: artifact.artifact_sha256,
+    artifact: ref,
+    shown_to_user: "inline, with its provenance; do not describe its bytes",
+  });
+}
+
+export const capabilityApi = {
+  list: async (): Promise<CapabilityCatalog> =>
+    normalizeCapabilityCatalog(await invoke<unknown>("list_capabilities")),
+  /** One request. Stopping the chat cancels it natively. */
+  invokeOnce: async (request: CapabilityInvokeRequest, signal?: AbortSignal): Promise<unknown> => {
+    if (signal?.aborted) throw new Error("Capability request cancelled");
+    const requestId = newUuid();
+    const cancel = () => {
+      void invoke("cancel_capability", { requestId }).catch(() => {});
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const result = await invoke<unknown>("invoke_capability", {
+        requestId,
+        request: {
+          capability_id: request.capability_id,
+          model_id: request.model_id ?? null,
+          params: request.params,
+          input_mime: request.input_mime ?? null,
+          input_base64: request.input_base64 ?? null,
+          allow_public_pool: request.allow_public_pool === true,
+          local_only: request.local_only === true,
+        },
+      });
+      if (signal?.aborted) throw new Error("Capability request cancelled");
+      return result;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+  },
+  save: (artifact: CapabilityArtifact) =>
+    invoke<boolean>("save_capability_artifact", {
+      artifact: {
+        capability_id: artifact.capability_id,
+        output_mime: artifact.output_mime,
+        artifact_sha256: artifact.artifact_sha256,
+        output_text: artifact.output_text ?? null,
+        output_base64: artifact.output_base64 ?? null,
+      },
+    }),
 };

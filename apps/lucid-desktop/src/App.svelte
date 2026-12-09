@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { open as openDialog } from "@tauri-apps/plugin-dialog";
   import lucidLogo from "../src-tauri/icons/128x128@2x.png";
@@ -30,7 +30,12 @@
   import ChatPanel from "./lib/ChatPanel.svelte";
   import LumenControls from "./lib/LumenControls.svelte";
   import { lumenApi, type LumenProfile, type LumenStatus } from "./lib/lumenClient";
-  import { chatHistoryApi, type ChatHistoryConfig } from "./lib/chatClient";
+  import {
+    capabilityApi,
+    chatHistoryApi,
+    type CapabilityCatalog,
+    type ChatHistoryConfig,
+  } from "./lib/chatClient";
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
   let imageWorkspace = $state(false);
@@ -266,6 +271,37 @@
   let clusterMemory = $derived(formatBytes(clusterStatus?.local_node?.available_memory_bytes ?? 0, true));
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
+  // Bridged Local Studios (e.g. Racksworth) sharing capabilities with lucidd.
+  let capabilityCatalog = $state<CapabilityCatalog | null>(null);
+  let capabilityCatalogError = $state<string | null>(null);
+  let capabilityCatalogLoading = $state(false);
+  async function loadCapabilityCatalog() {
+    if (capabilityCatalogLoading) return;
+    capabilityCatalogLoading = true;
+    try {
+      capabilityCatalog = await capabilityApi.list();
+      capabilityCatalogError = null;
+    } catch (err) {
+      capabilityCatalog = null;
+      capabilityCatalogError = err instanceof Error ? err.message : String(err);
+    } finally {
+      capabilityCatalogLoading = false;
+    }
+  }
+  // Load once each time General settings opens; overview polling does not re-run it.
+  const studiosVisible = $derived(
+    showSettingsModal && settingsTab === "general" && !overview?.status.tor_socks5_active,
+  );
+  $effect(() => {
+    if (studiosVisible) untrack(() => void loadCapabilityCatalog());
+  });
+  function heartbeatAge(lastHeartbeatMs: number): string {
+    const seconds = Math.max(0, Math.round((Date.now() - lastHeartbeatMs) / 1000));
+    if (seconds < 5) return "active now";
+    if (seconds < 90) return `active ${seconds}s ago`;
+    return `last seen ${Math.round(seconds / 60)} min ago`;
+  }
+
   let showModelsModal = $state(false);
   let modelsTab = $state<"text" | "images">("text");
   let lumenModalBusy = $state<string | null>(null);
@@ -1309,6 +1345,7 @@
       chat_app_url?: string;
       public_consume_enabled?: boolean;
       public_donate_enabled?: boolean;
+      public_donate_cluster_models?: boolean;
     },
     label: string
   ) {
@@ -4866,7 +4903,15 @@
                     disabled={busy}
                     onclick={() =>
                       handleTogglePolicy(
-                        { public_donate_enabled: !overview?.status.public_donate_enabled },
+                        overview?.status.public_donate_enabled
+                          ? {
+                              public_donate_enabled: false,
+                              // Re-enabling donation later never silently resumes cluster sharing.
+                              ...(overview?.status.public_donate_cluster_models
+                                ? { public_donate_cluster_models: false }
+                                : {}),
+                            }
+                          : { public_donate_enabled: true },
                         overview?.status.public_donate_enabled
                           ? "Public pool donation disabled"
                           : "Public pool donation enabled (local & Trusted Circle always take priority)"
@@ -4875,6 +4920,84 @@
                     {overview.status.public_donate_enabled ? "On" : "Off"}
                   </button>
                 </div>
+
+                <div class="divider"></div>
+
+                <div class="toggle-row" class:disabled-row={!overview.status.public_donate_enabled}>
+                  <div>
+                    <div class="row-label" id="cluster-donate-label">Share Pooled Cluster Models to Public Pool</div>
+                    <div class="row-help" id="cluster-donate-help">
+                      {#if !overview.status.public_donate_enabled}
+                        Turn on Contribute idle GPU first.
+                      {/if}
+                      When this device coordinates a Trusted Circle cluster, offer its pooled model to the Public Pool as one whole-model provider. Your coordinator is the single front door: strangers never reach <span class="mono">ggml-rpc</span> or your helper devices, and every reply carries one receipt signed by this device. Off by default.
+                      {#if overview.status.public_donate_cluster_models && !overview.status.cluster_enabled}
+                        Takes effect while Cluster is on.
+                      {/if}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(overview.status.public_donate_cluster_models)}
+                    aria-labelledby="cluster-donate-label"
+                    aria-describedby="cluster-donate-help"
+                    disabled={busy || !overview.status.public_donate_enabled}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_donate_cluster_models: !overview?.status.public_donate_cluster_models },
+                        overview?.status.public_donate_cluster_models
+                          ? "Pooled cluster models no longer shared to the Public Pool"
+                          : "Pooled cluster models shared to the Public Pool through this coordinator"
+                      )}
+                  >
+                    {overview.status.public_donate_cluster_models ? "On" : "Off"}
+                  </button>
+                </div>
+              {/if}
+            </div>
+
+            <div class="card compact" aria-labelledby="bridged-studios-label">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label" id="bridged-studios-label">Bridged Local Studios</div>
+                  <div class="row-help">
+                    {#if overview.status.tor_socks5_active}
+                      Unavailable in Tor SOCKS5 mode.
+                    {:else if capabilityCatalogError}
+                      This engine version doesn’t report bridged capabilities yet.
+                    {:else if capabilityCatalog && capabilityCatalog.bridged_providers.length > 0}
+                      Apps on this device sharing their ready engines with LUCID over an authenticated local bridge. Your Trusted Circle can use them; the Public Pool only when each app allows it.
+                    {:else if capabilityCatalog}
+                      No local studios connected. Apps like Racksworth can share their ready image, audio, 3D, video and music engines from their own Sharing settings.
+                    {:else}
+                      Checking for connected studios…
+                    {/if}
+                  </div>
+                </div>
+                {#if !overview.status.tor_socks5_active}
+                  <button
+                    type="button"
+                    class="ghost"
+                    disabled={capabilityCatalogLoading}
+                    onclick={loadCapabilityCatalog}
+                  >
+                    {capabilityCatalogLoading ? "Checking…" : "Refresh"}
+                  </button>
+                {/if}
+              </div>
+              {#if !overview.status.tor_socks5_active && capabilityCatalog && capabilityCatalog.bridged_providers.length > 0}
+                <ul class="studio-pills">
+                  {#each capabilityCatalog.bridged_providers as provider (provider.provider_id)}
+                    <li class="studio-pill" title={`${provider.provider_name} · ${heartbeatAge(provider.last_heartbeat_ms)}`}>
+                      <span class="studio-dot" aria-hidden="true"></span>
+                      <span class="studio-name">{provider.provider_name}</span>
+                      <span class="studio-count">
+                        · {provider.capability_count} {provider.capability_count === 1 ? "capability" : "capabilities"} shared
+                      </span>
+                    </li>
+                  {/each}
+                </ul>
               {/if}
             </div>
 
@@ -6660,6 +6783,46 @@
     font-size: 12.5px;
     color: var(--text-secondary);
     margin-top: 2px;
+  }
+
+  .toggle-row.disabled-row .row-label {
+    color: var(--text-secondary);
+  }
+
+  .studio-pills {
+    list-style: none;
+    margin: 4px 0 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .studio-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    font-size: 12px;
+  }
+
+  .studio-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--green);
+  }
+
+  .studio-name {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .studio-count {
+    color: var(--text-secondary);
   }
 
   .divider {

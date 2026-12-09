@@ -2,8 +2,22 @@
   import { onDestroy, onMount, type Snippet } from "svelte";
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
+    EMPTY_CAPABILITY_CATALOG,
+    IMAGE_TOOL_NAME,
+    MESH_TOOL_SOURCE,
+    capabilityApi,
+    capabilityIdForTool,
+    capabilityLabel,
+    capabilityRouteLabel,
+    capabilityToolResult,
+    capabilityVerificationLabel,
     chatHistoryApi,
+    chooseImageBackend,
     isPublicPoolChat,
+    meshToolDefinitions,
+    parseMeshToolCall,
+    publicSpilloverPrompt,
+    runCapabilityWithConsent,
     mergeTurnEvidence,
     newUuid,
     PUBLIC_POOL_DISCLOSURE,
@@ -15,12 +29,17 @@
     streamChatMessage,
     toolsHubApi,
     verificationLabel,
+    type CapabilityArtifact,
+    type CapabilityCatalog,
+    type CapabilityInputRef,
     type ChatEvidence,
     type ChatHistoryConfig,
     type ChatRequestMessage,
     type ChatThreadSummary,
     type ChatToolCall,
     type ChatUsage,
+    type MeshToolSpec,
+    type ParsedCapabilityCall,
     type StoredChatMessage,
     type StoredChatThread,
     type ToolsHubSnapshot,
@@ -51,6 +70,7 @@
     type ContextUsage,
     type TranscriptMessageKind,
   } from "./contextManager";
+  import CapabilityArtifactCard from "./CapabilityArtifactCard.svelte";
   import RichMessage from "./RichMessage.svelte";
   import ToolsHubModal from "./ToolsHubModal.svelte";
 
@@ -103,6 +123,12 @@
     resolve: (decision: ToolApprovalDecision) => void;
   }
 
+  interface MeshArtifactItem {
+    artifact: CapabilityArtifact;
+    /** How tools refer to it, e.g. `artifact-2`. */
+    ref: string;
+  }
+
   interface ChatMessage extends ChatRequestMessage {
     inHistory: boolean;
     evidence?: ChatEvidence | null;
@@ -113,6 +139,8 @@
     model?: string | null;
     usage?: ChatUsage | null;
     generatedImages?: LumenResult[];
+    /** Verified capability mesh artifacts shown inline in this reply (not persisted). */
+    capabilityArtifacts?: MeshArtifactItem[];
     /** `compaction`: a summary that stands in for earlier turns on the wire. */
     kind?: TranscriptMessageKind;
     /** The reply stopped at the output token limit (offers Continue). */
@@ -207,14 +235,18 @@
   $effect(() => {
     if (lumenRefreshKey > 0 && !effectiveTorLocked) {
       void refreshLumen();
+      void refreshCapabilities(true);
     }
   });
   function imageToolDefinition() {
+    const mesh = imageBackend() === "mesh";
     return {
-      name: "generate_image", display_name: "Generate image", source: "LUMEN · Engine", safe_auto_approve: false,
+      name: IMAGE_TOOL_NAME, display_name: "Generate image", source: mesh ? `${MESH_TOOL_SOURCE} · Image` : "LUMEN · Engine", safe_auto_approve: false,
       definition: { type: "function", function: {
-        name: "generate_image",
-        description: "Generate one image through the LUCID engine using the user's selected image model. Returns verified image metadata, not image bytes.",
+        name: IMAGE_TOOL_NAME,
+        description: mesh
+          ? "Generate one image on this device or the user's Trusted Circle. The verified image is shown to the user inline; returns its metadata, not image bytes."
+          : "Generate one image through the LUCID engine using the user's selected image model. Returns verified image metadata, not image bytes.",
         parameters: { type: "object", properties: {
           prompt: { type: "string", description: "Detailed visual description" },
           width: { type: "integer", minimum: 64, maximum: 1024, multipleOf: 64 },
@@ -224,6 +256,180 @@
       } }
     };
   }
+  // Capability mesh: sub-jobs a private chat routes to this device, the
+  // Trusted Circle, or (only with per-call consent) the Public Pool.
+  const MAX_ARTIFACTS_PER_TURN = 4;
+  const CATALOG_MAX_AGE_MS = 15_000;
+  let capabilityCatalog = $state<CapabilityCatalog>(EMPTY_CAPABILITY_CATALOG);
+  let capabilityCatalogAt = 0;
+  let capabilityRefresh: Promise<void> | null = null;
+  function refreshCapabilities(force = false): Promise<void> {
+    if (effectiveTorLocked) {
+      capabilityCatalog = EMPTY_CAPABILITY_CATALOG;
+      return Promise.resolve();
+    }
+    if (capabilityRefresh) return capabilityRefresh;
+    if (!force && Date.now() - capabilityCatalogAt < CATALOG_MAX_AGE_MS) return Promise.resolve();
+    capabilityRefresh = capabilityApi
+      .list()
+      .then((catalog) => {
+        if (!destroyed) capabilityCatalog = catalog;
+      })
+      .catch(() => {
+        // No catalog (older engine, Tor, or offline) means no mesh tools.
+        if (!destroyed) capabilityCatalog = EMPTY_CAPABILITY_CATALOG;
+      })
+      .finally(() => {
+        capabilityCatalogAt = Date.now();
+        capabilityRefresh = null;
+      });
+    return capabilityRefresh;
+  }
+  /** Local Only governs every capability call as well as the chat itself. */
+  function chatLocalOnly(): boolean {
+    return consumerMode ? false : localOnly;
+  }
+  function imageBackend(): "mesh" | "lumen" | null {
+    return chooseImageBackend(capabilityCatalog, { lumenReady, localOnly: chatLocalOnly() });
+  }
+  /** "Allow Chat to Generate Images" governs the image tool on every backend. */
+  function imageToolAvailable(): boolean {
+    return lumenToolsEnabled && !effectiveTorLocked && imageBackend() !== null;
+  }
+  const DATA_URL_IMAGE = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/]+={0,2})$/;
+  /**
+   * Attachments and earlier artifacts in this chat a capability may read, in
+   * a stable order (`pending` images are the turn about to be sent).
+   */
+  function capabilityInputs(pending: string[] = []): CapabilityInputRef[] {
+    const inputs: CapabilityInputRef[] = [];
+    let imageCount = 0;
+    const addImage = (url: string) => {
+      imageCount += 1;
+      const match = DATA_URL_IMAGE.exec(url);
+      if (match) {
+        inputs.push({
+          ref: `image-${imageCount}`,
+          label: `image ${imageCount} attached by the user`,
+          mime: match[1]!,
+          base64: match[2]!,
+        });
+      }
+    };
+    for (const message of messages) {
+      if (message.role === "user") for (const url of message.images ?? []) addImage(url);
+      for (const item of message.capabilityArtifacts ?? []) {
+        if (item.artifact.output_base64) {
+          inputs.push({
+            ref: item.ref,
+            label: `${capabilityLabel(item.artifact.capability_id)} result`,
+            mime: item.artifact.output_mime,
+            base64: item.artifact.output_base64,
+          });
+        }
+      }
+    }
+    for (const url of pending) addImage(url);
+    return inputs;
+  }
+  function nextArtifactRef(): string {
+    const count = messages.reduce((sum, m) => sum + (m.capabilityArtifacts?.length ?? 0), 0);
+    return `artifact-${count + 1}`;
+  }
+
+  interface PendingSpillover {
+    capabilityId: string;
+    providerCount: number;
+    args: RenderedEntry[];
+    inputLabel: string | null;
+    resolve: (allow: boolean) => void;
+  }
+  let pendingSpillover = $state<PendingSpillover | null>(null);
+  /** The inline Public Pool approval card; resolves false on Deny or Stop. */
+  function requestPublicSpillover(
+    offer: { capability_id: string; provider_count: number },
+    args: unknown,
+    input: CapabilityInputRef | null,
+  ): Promise<boolean> {
+    pendingSpillover?.resolve(false);
+    return new Promise((resolve) => {
+      pendingSpillover = {
+        capabilityId: offer.capability_id,
+        providerCount: offer.provider_count,
+        args: formatToolArguments(args),
+        inputLabel: input ? `${input.ref} (${input.label})` : null,
+        resolve: (allow) => {
+          pendingSpillover = null;
+          resolve(allow);
+        },
+      };
+    });
+  }
+
+  interface MeshExecution {
+    ok: boolean;
+    denied?: boolean;
+    source: string;
+    output: string;
+  }
+  async function runMeshCapability(
+    call: ParsedCapabilityCall,
+    displayArgs: unknown,
+    assistant: ChatMessage,
+    signal: AbortSignal,
+  ): Promise<MeshExecution> {
+    if ((assistant.capabilityArtifacts?.length ?? 0) >= MAX_ARTIFACTS_PER_TURN) {
+      throw new Error(`At most ${MAX_ARTIFACTS_PER_TURN} artifacts per reply.`);
+    }
+    const label = capabilityLabel(call.capability_id);
+    assistant.statusMessage = `Running ${label}…`;
+    try {
+      const result = await runCapabilityWithConsent(
+        {
+          capability_id: call.capability_id,
+          params: call.params,
+          input_mime: call.input?.mime ?? null,
+          input_base64: call.input?.base64 ?? null,
+          local_only: chatLocalOnly(),
+        },
+        (offer) => {
+          assistant.statusMessage = null;
+          return requestPublicSpillover(offer, displayArgs, call.input);
+        },
+        (request) => {
+          assistant.statusMessage = request.allow_public_pool ? `Running ${label} on the Public Pool…` : `Running ${label}…`;
+          return capabilityApi.invokeOnce(request, signal);
+        },
+      );
+      if (signal.aborted || destroyed) throw new Error("Capability request cancelled");
+      if (result.status === "declined") {
+        return {
+          ok: false,
+          denied: true,
+          source: MESH_TOOL_SOURCE,
+          output: `The user declined running ${label} on the Public Pool. No device on this computer or in the Trusted Circle offers it.`,
+        };
+      }
+      const ref = nextArtifactRef();
+      assistant.capabilityArtifacts = [...(assistant.capabilityArtifacts ?? []), { artifact: result.artifact, ref }];
+      return {
+        ok: true,
+        source: `${MESH_TOOL_SOURCE} · ${capabilityRouteLabel(result.artifact.route)} · ${capabilityVerificationLabel(result.artifact.verification)}`,
+        output: capabilityToolResult(result.artifact, ref),
+      };
+    } finally {
+      assistant.statusMessage = null;
+    }
+  }
+
+  async function saveCapabilityArtifact(artifact: CapabilityArtifact) {
+    try {
+      await capabilityApi.save(artifact);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
   async function runImage(prompt: string, signal: AbortSignal, assistant: ChatMessage, options?: { width?: number; height?: number; seed?: number; reference?: string | null }) {
     if (!lumenReady || effectiveTorLocked) throw new Error("LUMEN needs a configured local image model; unavailable in Tor mode.");
     if ((assistant.generatedImages?.length ?? 0) >= 1) throw new Error("Only one image per chat turn is supported.");
@@ -1551,7 +1757,7 @@
     contextCalibration && contextCalibration.model === selectedModel ? contextCalibration.factor : null,
   );
   let contextHistory = $derived(buildWireMessages({ systemPrompt: null, transcript: messages }));
-  let contextToolTokens = $derived(estimateRequestTokens([], activeToolDefinitions()));
+  let contextToolTokens = $derived(estimateRequestTokens([], activeToolDefinitions().definitions));
   let contextUsage = $derived.by((): ContextUsage => {
     const draftText = imageCommand || compactCommand ? "" : draft.trim();
     const { systemPrompt } = resolvePromptAndSkills(draftText);
@@ -1589,6 +1795,7 @@
     void refreshTelemetry().then(() => scheduleTelemetryPoll());
     void refreshHistory();
     void refreshToolsHub();
+    void refreshCapabilities(true);
 
     const onGlobalKeydown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
@@ -1676,6 +1883,7 @@
       pendingApproval.resolve("deny");
       pendingApproval = null;
     }
+    pendingSpillover?.resolve(false);
     activeRequest?.abort();
   });
 
@@ -1716,7 +1924,9 @@
     void lastMessage?.status;
     void lastMessage?.statusMessage;
     void lastMessage?.toolActivities?.length;
+    void lastMessage?.capabilityArtifacts?.length;
     void pendingApproval;
+    void pendingSpillover;
     if (!messageList || !followReply) return;
 
     const frame = requestAnimationFrame(() => {
@@ -1905,6 +2115,7 @@
       pendingApproval.resolve("deny");
       pendingApproval = null;
     }
+    pendingSpillover?.resolve(false);
     if (!activeRequest) return;
     stopping = true;
     activeRequest.abort();
@@ -1932,19 +2143,35 @@
     });
   }
 
-  /** Tool definitions offered to the model on the next request. */
-  function activeToolDefinitions(): unknown[] {
-    // Public Pool chats never offer local tools, the image tool included.
-    if (publicPoolChat) return [];
-    const activeTools: unknown[] = (toolsHub?.active_tool_definitions ?? []).map((t) => t.definition);
-    if (lumenToolsEnabled && lumenReady && !effectiveTorLocked) activeTools.push(imageToolDefinition().definition);
-    return activeTools;
+  interface OfferedTools {
+    definitions: unknown[];
+    /** Mesh tools among `definitions`; a turn runs only the ones it offered. */
+    meshTools: MeshToolSpec[];
   }
 
-  function resolvePromptAndSkills(rawInput: string): {
+  /** Tool definitions offered to the model on the next request (no side effects). */
+  function activeToolDefinitions(pendingImages: string[] = []): OfferedTools {
+    // Public Pool chats never offer local tools, the image and mesh tools included.
+    if (publicPoolChat) return { definitions: [], meshTools: [] };
+    const definitions: unknown[] = (toolsHub?.active_tool_definitions ?? []).map((t) => t.definition);
+    if (imageToolAvailable()) definitions.push(imageToolDefinition().definition);
+    let meshTools: MeshToolSpec[] = [];
+    if (!effectiveTorLocked) {
+      const taken = new Set((toolsHub?.active_tool_definitions ?? []).map((t) => t.name));
+      meshTools = meshToolDefinitions(capabilityCatalog, {
+        localOnly: chatLocalOnly(),
+        inputs: capabilityInputs(pendingImages),
+      }).filter((tool) => !taken.has(tool.name));
+      definitions.push(...meshTools.map((tool) => tool.definition));
+    }
+    return { definitions, meshTools };
+  }
+
+  function resolvePromptAndSkills(rawInput: string, pendingImages: string[] = []): {
     userContent: string;
     systemPrompt: string | null;
     activeTools: unknown[];
+    meshTools: MeshToolSpec[];
   } {
     if (publicPoolChat) {
       // Public Pool turns never leak local timezone, custom instructions,
@@ -1954,6 +2181,7 @@
         systemPrompt:
           "You are a helpful AI assistant. Reply concisely and accurately in plain text or Markdown.",
         activeTools: [],
+        meshTools: [],
       };
     }
     const hub = toolsHub;
@@ -1986,7 +2214,7 @@
     }).format(now);
     const currentYear = now.getFullYear();
 
-    const activeTools = activeToolDefinitions();
+    const { definitions: activeTools, meshTools } = activeToolDefinitions(pendingImages);
     const hasWebSearch = (hub?.active_tool_definitions ?? []).some(
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
@@ -2035,7 +2263,7 @@
       .filter(Boolean)
       .join("\n\n");
 
-    return { userContent, systemPrompt, activeTools };
+    return { userContent, systemPrompt, activeTools, meshTools };
   }
 
   /**
@@ -2200,7 +2428,7 @@
       return;
     }
 
-    const { userContent, systemPrompt, activeTools } = resolvePromptAndSkills(rawContent);
+    const { userContent, systemPrompt, activeTools, meshTools } = resolvePromptAndSkills(rawContent, attached);
     const request = new AbortController();
     activeRequest = request;
     busy = true;
@@ -2297,6 +2525,7 @@
       commit: [userMessage],
       wireMessages,
       activeTools,
+      meshTools,
       request,
       continuation: false,
       note,
@@ -2308,7 +2537,7 @@
     const assistant = messages.at(-1);
     if (busy || !selectedModel || !networkReadiness.ready) return;
     if (!assistant || assistant.role !== "assistant" || !assistant.truncated) return;
-    const { systemPrompt, activeTools } = resolvePromptAndSkills("");
+    const { systemPrompt, activeTools, meshTools } = resolvePromptAndSkills("");
     const request = new AbortController();
     activeRequest = request;
     busy = true;
@@ -2332,6 +2561,7 @@
       commit: [],
       wireMessages,
       activeTools,
+      meshTools,
       request,
       continuation: true,
       note: null,
@@ -2345,6 +2575,8 @@
     /** The first round's request; tool rounds append to it. */
     wireMessages: ChatRequestMessage[];
     activeTools: unknown[];
+    /** Mesh tools offered in `activeTools`. */
+    meshTools: MeshToolSpec[];
     request: AbortController;
     /** Appending to a reply that stopped at the length limit. */
     continuation: boolean;
@@ -2353,7 +2585,7 @@
   }
 
   async function runAssistantTurn(turn: AssistantTurn) {
-    const { assistant, wireMessages, activeTools, request } = turn;
+    const { assistant, wireMessages, activeTools, meshTools, request } = turn;
     const budgetTokens = contextBudget(contextSize, outputTokenLimit);
     let trimmedToolResults = 0;
     let droppedMessages = 0;
@@ -2494,10 +2726,16 @@
             cancelled = true;
             break;
           }
-          const isImageTool = call.function.name === "generate_image";
-          const spec = isImageTool && lumenToolsEnabled && lumenReady && !effectiveTorLocked
-            ? imageToolDefinition()
-            : toolsHub?.active_tool_definitions.find((t) => t.name === call.function.name);
+          const isImageTool = call.function.name === IMAGE_TOOL_NAME;
+          // Only mesh tools this turn offered: a Tools Hub tool may share a name.
+          const isMeshTool = meshTools.some((t) => t.name === call.function.name);
+          // Image and mesh capabilities: never auto-approved, approval is once only.
+          const isCapabilityTool = isImageTool || isMeshTool;
+          const spec = isImageTool
+            ? imageToolAvailable() ? imageToolDefinition() : undefined
+            : isMeshTool
+              ? meshTools.find((t) => t.name === call.function.name)
+              : toolsHub?.active_tool_definitions.find((t) => t.name === call.function.name);
           const displayName = spec?.display_name ?? call.function.name;
           const source = spec?.source ?? "Tool";
 
@@ -2521,19 +2759,19 @@
 
           const turnIsLocal = reply.evidence?.route === "local";
           const alwaysAllowedTools = toolsHub?.state.always_allowed_tools ?? [];
-          const autoApproved = turnIsLocal && !isImageTool && (
-            Boolean(spec?.safe_auto_approve) ||
+          const autoApproved = turnIsLocal && !isCapabilityTool && (
+            Boolean(spec && "safe_auto_approve" in spec && spec.safe_auto_approve) ||
             alwaysAllowedTools.includes(call.function.name) ||
             sessionApprovedTools.has(call.function.name));
 
           let allowed = autoApproved;
-          if (!autoApproved && (!isImageTool || spec?.source === "LUMEN · Engine")) {
+          if (!autoApproved && (!isCapabilityTool || spec)) {
             const approvalSource = turnIsLocal ? source : `${source} · Requested by Remote Peer`;
             const decision = await requestToolApproval(call, displayName, approvalSource, !turnIsLocal);
             if (!turnIsLocal) {
               // Remote-requested tool calls are never persisted to session or always-allow lists.
               allowed = decision !== "deny";
-            } else if (isImageTool && decision !== "deny") {
+            } else if (isCapabilityTool && decision !== "deny") {
               allowed = true;
             } else if (decision === "always") {
               sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
@@ -2563,14 +2801,20 @@
           }
 
           let toolResultText = "";
-          if (!allowed) {
+          if (isCapabilityTool && !spec) {
+            updateActivity({ status: "denied", output: "Not available in this chat." });
+            toolResultText = "This tool is not available in this chat.";
+          } else if (!allowed) {
             updateActivity({ status: "denied", output: "Denied by user." });
             toolResultText = "User denied permission to run this tool.";
           } else {
             updateActivity({ status: "running" });
             try {
-              let execResult;
-              if (isImageTool) {
+              let execResult: MeshExecution;
+              if (isMeshTool) {
+                const parsed = parseMeshToolCall(call.function.name, call.function.arguments, capabilityInputs());
+                execResult = await runMeshCapability(parsed, call.function.arguments, assistant, request.signal);
+              } else if (isImageTool) {
                 const args = call.function.arguments;
                 if (!args || typeof args !== "object" || Array.isArray(args) ||
                     Object.keys(args).some((key) => !["prompt", "width", "height", "seed"].includes(key)) ||
@@ -2583,21 +2827,36 @@
                   if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`Invalid image ${key}`);
                   return value;
                 };
-                const image = await runImage(args.prompt, request.signal, assistant, {
-                  width: optionalInteger("width"), height: optionalInteger("height"), seed: optionalInteger("seed"),
-                });
-                execResult = { ok: true, source: "LUMEN · Engine", output: JSON.stringify({
-                  model: image.model, width: image.width, height: image.height, verified: true,
-                }) };
+                const width = optionalInteger("width");
+                const height = optionalInteger("height");
+                const seed = optionalInteger("seed");
+                if (imageBackend() === "mesh") {
+                  // Cross-peer LUMEN and bridged studio image models, ranked by lucidd.
+                  const params: Record<string, unknown> = { prompt: args.prompt };
+                  if (width !== undefined) params.width = width;
+                  if (height !== undefined) params.height = height;
+                  if (seed !== undefined) params.seed = seed;
+                  execResult = await runMeshCapability(
+                    { capability_id: capabilityIdForTool(IMAGE_TOOL_NAME)!, params, input: null },
+                    args,
+                    assistant,
+                    request.signal,
+                  );
+                } else {
+                  const image = await runImage(args.prompt, request.signal, assistant, { width, height, seed });
+                  execResult = { ok: true, source: "LUMEN · Engine", output: JSON.stringify({
+                    model: image.model, width: image.width, height: image.height, verified: true,
+                  }) };
+                }
               } else {
                 execResult = await toolsHubApi.executeTool(call.function.name, call.function.arguments ?? {});
               }
               updateActivity({
-                status: execResult.ok ? "done" : "error",
+                status: execResult.ok ? "done" : execResult.denied ? "denied" : "error",
                 source: execResult.source,
                 output: execResult.output,
               });
-              toolResultText = execResult.ok
+              toolResultText = execResult.ok || execResult.denied
                 ? execResult.output
                 : `Tool error: ${execResult.output}`;
             } catch (toolErr) {
@@ -2651,10 +2910,12 @@
       error = cause instanceof Error ? cause.message : String(cause);
     } finally {
       pendingApproval = null;
+      pendingSpillover?.resolve(false);
       activeRequest = undefined;
       if (!destroyed) {
         busy = false;
         stopping = false;
+        void refreshCapabilities();
       }
     }
   }
@@ -2705,7 +2966,11 @@
           m.role === "user"
             ? "## You"
             : `## Assistant${meta.length > 0 ? ` (${meta.join(" · ")})` : ""}`;
-        return [header, "", m.content || "_(no text)_", ""];
+        const artifacts = (m.capabilityArtifacts ?? []).map(
+          ({ artifact, ref }) =>
+            `_${ref}: ${artifact.output_mime}, Route: ${capabilityRouteLabel(artifact.route)}, Verification: ${capabilityVerificationLabel(artifact.verification)}, ${artifact.provider_name}, SHA-256 ${artifact.artifact_sha256}_`,
+        );
+        return [header, "", m.content || "_(no text)_", "", ...(artifacts.length ? [...artifacts, ""] : [])];
       }),
     ];
     await onCopy(lines.join("\n"), "chat transcript");
@@ -4053,6 +4318,17 @@
                   </figure>
                 {/each}
               {/if}
+              {#if message.capabilityArtifacts?.length}
+                {#each message.capabilityArtifacts as item (item.ref)}
+                  <CapabilityArtifactCard
+                    artifact={item.artifact}
+                    artifactRef={item.ref}
+                    {onCopy}
+                    onSave={saveCapabilityArtifact}
+                    onExpandImage={(url) => (lightboxImage = url)}
+                  />
+                {/each}
+              {/if}
               {#if message.images && message.images.length > 0}
                 <div class="message-images" aria-label="Attached images">
                   {#each message.images as imgSrc, idx (idx)}
@@ -4225,7 +4501,7 @@
               <div class="approval-head">
                 <div>
                   <strong>Allow tool: {pendingApproval.displayName}?</strong>
-                  <span class="tool-src">{pendingApproval.source} · {pendingApproval.isRemote ? "Explicit one-time approval required for remote peer" : pendingApproval.call.function.name === "generate_image" ? "Approval required for this image" : "Approval required for this tool"}</span>
+                  <span class="tool-src">{pendingApproval.source} · {pendingApproval.isRemote ? "Explicit one-time approval required for remote peer" : pendingApproval.call.function.name === IMAGE_TOOL_NAME ? "Approval required for this image" : capabilityIdForTool(pendingApproval.call.function.name) ? "Runs on this device or your Trusted Circle; approval required each time" : "Approval required for this tool"}</span>
                 </div>
               </div>
               {#if approvalArgs.length > 0}
@@ -4273,7 +4549,7 @@
                   >
                     Allow
                   </button>
-                  {#if !pendingApproval.isRemote && pendingApproval.call.function.name !== "generate_image"}
+                  {#if !pendingApproval.isRemote && capabilityIdForTool(pendingApproval.call.function.name) === null}
                   <button
                     type="button"
                     class="ghost small"
@@ -4300,6 +4576,61 @@
                   </button>
                 </div>
               {/if}
+            </div>
+          {/if}
+
+          {#if pendingSpillover}
+            <div
+              class="approval-card spillover-card"
+              role="alertdialog"
+              aria-labelledby="spillover-title"
+              aria-describedby="spillover-detail"
+            >
+              <div class="approval-head">
+                <div>
+                  <strong id="spillover-title" class="spillover-title">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" /><path d="M2.5 10h15M10 2.5c2.2 2.1 3.2 4.6 3.2 7.5s-1 5.4-3.2 7.5c-2.2-2.1-3.2-4.6-3.2-7.5s1-5.4 3.2-7.5z" /></svg>
+                    {publicSpilloverPrompt(pendingSpillover.capabilityId)}
+                  </strong>
+                  <span class="tool-src" id="spillover-detail">
+                    No device on this computer or in your Trusted Circle offers <code>{pendingSpillover.capabilityId}</code>.
+                    {pendingSpillover.providerCount > 0
+                      ? `${pendingSpillover.providerCount} Public Pool ${pendingSpillover.providerCount === 1 ? "provider" : "providers"} can.`
+                      : "The Public Pool can."}
+                    A pseudonymous volunteer receives only this request, not your conversation.
+                  </span>
+                </div>
+              </div>
+              {#if pendingSpillover.args.length > 0}
+                <div class="tool-kv-grid approval-kv">
+                  {#each pendingSpillover.args as entry (entry.key)}
+                    <div class="tool-kv-row">
+                      <span class="tool-kv-key">{entry.key}</span>
+                      <span class="tool-kv-val">{entry.value}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              {#if pendingSpillover.inputLabel}
+                <div class="spillover-input">Also sends {pendingSpillover.inputLabel}.</div>
+              {/if}
+              <div class="approval-actions">
+                <button
+                  type="button"
+                  class="primary small"
+                  onclick={() => pendingSpillover?.resolve(true)}
+                  title="Run this one request on the Public Pool"
+                >
+                  Allow Once (Public Pool)
+                </button>
+                <button
+                  type="button"
+                  class="ghost small danger-text"
+                  onclick={() => pendingSpillover?.resolve(false)}
+                >
+                  Deny
+                </button>
+              </div>
             </div>
           {/if}
         </div>
@@ -7088,6 +7419,37 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
+  }
+
+  .spillover-card {
+    border-color: rgba(217, 119, 6, 0.45);
+  }
+
+  .spillover-title {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+
+  .spillover-title svg {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    margin-top: 1px;
+    fill: none;
+    stroke: var(--amber);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .spillover-card code {
+    font-size: 11px;
+  }
+
+  .spillover-input {
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 
   .approval-head {

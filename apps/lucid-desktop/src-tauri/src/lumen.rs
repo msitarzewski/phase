@@ -9,6 +9,7 @@ const MAX_IMAGE: u64 = 16 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = (MAX_IMAGE as usize).div_ceil(3) * 4 + 8192;
 const PNG_PREFIX: &str = "data:image/png;base64,";
 const MAX_PNG_BASE64: usize = (MAX_IMAGE as usize).div_ceil(3) * 4;
+const IMAGE_JOB_BUSY: &str = "An image job is already running";
 const RUNTIME_PROVISIONING_ERROR: &str = "Arbitrary executable provisioning is prohibited. Only the consent-gated pinned managed image runtime is installable here; helpers require an existing owner-private operator-pinned developer configuration.";
 fn available(window: &tauri::WebviewWindow) -> Result<(), String> {
     require_main_window(window)?;
@@ -513,7 +514,7 @@ pub(crate) async fn lumen_export_png(
 }
 
 pub(crate) type JobSlot = std::sync::Mutex<Option<(String, Option<oneshot::Sender<()>>)>>;
-struct JobGuard<'a>(&'a JobSlot);
+pub(crate) struct JobGuard<'a>(&'a JobSlot);
 impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.0.lock() {
@@ -521,12 +522,14 @@ impl Drop for JobGuard<'_> {
         }
     }
 }
-fn reserve(slot: &JobSlot, id: String) -> Result<(JobGuard<'_>, oneshot::Receiver<()>)> {
-    let mut active = slot
-        .lock()
-        .map_err(|_| anyhow!("Image job lock unavailable"))?;
+pub(crate) fn reserve<'a>(
+    slot: &'a JobSlot,
+    id: String,
+    busy: &'static str,
+) -> Result<(JobGuard<'a>, oneshot::Receiver<()>)> {
+    let mut active = slot.lock().map_err(|_| anyhow!("Job lock unavailable"))?;
     if active.is_some() {
-        bail!("An image job is already running");
+        bail!("{busy}");
     }
     let (tx, rx) = oneshot::channel();
     *active = Some((id, Some(tx)));
@@ -562,8 +565,8 @@ pub(crate) fn lumen_cancel(
     cancel_request(&ctrl.lumen_job, &request_id)
 }
 
-fn cancel_request(slot: &JobSlot, request_id: &str) -> Result<(), String> {
-    let mut active = slot.lock().map_err(|_| "Image job lock unavailable")?;
+pub(crate) fn cancel_request(slot: &JobSlot, request_id: &str) -> Result<(), String> {
+    let mut active = slot.lock().map_err(|_| "Job lock unavailable")?;
     if let Some((id, tx)) = active.as_mut() {
         if id == request_id {
             if let Some(tx) = tx.take() {
@@ -596,7 +599,7 @@ pub(crate) async fn lumen_generate(
             .map_err(|_| "Invalid reference PNG data URL")?;
     }
     let (_guard, mut cancel) =
-        reserve(&ctrl.lumen_job, request_id.clone()).map_err(|e| e.to_string())?;
+        reserve(&ctrl.lumen_job, request_id.clone(), IMAGE_JOB_BUSY).map_err(|e| e.to_string())?;
     // Notify the listener as soon as the cancellable reservation exists,
     // including while the engine is still starting.
     let _ = window.emit(
@@ -774,16 +777,19 @@ mod tests {
     #[test]
     fn reservation_releases_on_drop_and_refuses_overlap() {
         let slot = JobSlot::default();
-        let (guard, _) = reserve(&slot, "a".into()).unwrap();
-        assert!(reserve(&slot, "b".into()).is_err());
+        let (guard, _) = reserve(&slot, "a".into(), IMAGE_JOB_BUSY).unwrap();
+        let Err(busy) = reserve(&slot, "b".into(), IMAGE_JOB_BUSY) else {
+            panic!("overlapping reservation accepted");
+        };
+        assert_eq!(busy.to_string(), IMAGE_JOB_BUSY);
         drop(guard);
-        assert!(reserve(&slot, "b".into()).is_ok());
+        assert!(reserve(&slot, "b".into(), IMAGE_JOB_BUSY).is_ok());
     }
 
     #[test]
     fn cancellation_targets_only_the_reserved_job_and_is_idempotent() {
         let slot = JobSlot::default();
-        let (guard, mut cancelled) = reserve(&slot, "first".into()).unwrap();
+        let (guard, mut cancelled) = reserve(&slot, "first".into(), IMAGE_JOB_BUSY).unwrap();
         cancel_request(&slot, "other").unwrap();
         assert!(matches!(
             cancelled.try_recv(),
@@ -792,9 +798,9 @@ mod tests {
         cancel_request(&slot, "first").unwrap();
         cancel_request(&slot, "first").unwrap();
         assert_eq!(cancelled.try_recv(), Ok(()));
-        assert!(reserve(&slot, "next".into()).is_err());
+        assert!(reserve(&slot, "next".into(), IMAGE_JOB_BUSY).is_err());
         drop(guard);
-        let (_guard, mut next) = reserve(&slot, "next".into()).unwrap();
+        let (_guard, mut next) = reserve(&slot, "next".into(), IMAGE_JOB_BUSY).unwrap();
         cancel_request(&slot, "first").unwrap();
         assert!(matches!(
             next.try_recv(),

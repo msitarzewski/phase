@@ -75,6 +75,11 @@ export interface DaemonStatus {
   providing_enabled: boolean;
   public_consume_enabled?: boolean;
   public_donate_enabled?: boolean;
+  /**
+   * Offer this coordinator's pooled Trusted Circle model on the Public Pool
+   * as one whole-model provider (default off; strangers never reach helpers).
+   */
+  public_donate_cluster_models?: boolean;
   public_pool_stats?: {
     providers_online: number;
     models_available: number;
@@ -518,6 +523,7 @@ export const lucidApi = {
     providing_enabled?: boolean;
     public_consume_enabled?: boolean;
     public_donate_enabled?: boolean;
+    public_donate_cluster_models?: boolean;
     manual_pause?: boolean;
     auto_pause_on_battery?: boolean;
     thermal_limit_c?: number | null;
