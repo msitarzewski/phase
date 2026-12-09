@@ -15,6 +15,7 @@
 
 #![deny(unsafe_code)]
 
+mod capabilities;
 mod chat;
 mod chat_store;
 mod lumen;
@@ -285,6 +286,8 @@ struct AppController {
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
     lumen_job: lumen::JobSlot,
+    capability_job: lumen::JobSlot,
+    capability_cancels: capabilities::EarlyCancels,
     updating: std::sync::atomic::AtomicBool,
     initial_boot_emitted: std::sync::atomic::AtomicBool,
 }
@@ -561,6 +564,8 @@ impl AppController {
             http,
             active_chat: Mutex::new(None),
             lumen_job: lumen::JobSlot::default(),
+            capability_job: lumen::JobSlot::default(),
+            capability_cancels: capabilities::EarlyCancels::default(),
             updating: std::sync::atomic::AtomicBool::new(false),
             initial_boot_emitted: std::sync::atomic::AtomicBool::new(false),
         })
@@ -915,6 +920,11 @@ struct SettingsPatch {
     public_consume_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     public_donate_enabled: Option<bool>,
+    /// Advertise this coordinator's pooled cluster model on the Public Pool
+    /// as one whole-model provider. Off unless explicitly enabled; strangers
+    /// only ever reach the coordinator, never `ggml-rpc` helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_donate_cluster_models: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manual_pause: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2243,6 +2253,16 @@ fn settings_response_requires_restart(response: &serde_json::Value) -> bool {
     response.get("restart_required").and_then(|v| v.as_bool()) == Some(true)
 }
 
+const CLUSTER_DONATION_NEEDS_DONATION: &str =
+    "Turn on Contribute idle GPU to Public Pool before sharing pooled cluster models.";
+
+/// Pooled cluster models are shared only through Public Pool donation: a
+/// patch may turn cluster donation on only if donation is on after it.
+fn cluster_donation_permitted(settings: &SettingsPatch, donating_now: bool) -> bool {
+    settings.public_donate_cluster_models != Some(true)
+        || settings.public_donate_enabled.unwrap_or(donating_now)
+}
+
 #[tauri::command]
 async fn update_settings(
     window: tauri::WebviewWindow,
@@ -2251,7 +2271,8 @@ async fn update_settings(
     settings: SettingsPatch,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
-    if settings.public_donate_enabled == Some(true)
+    if (settings.public_donate_enabled == Some(true)
+        || settings.public_donate_cluster_models == Some(true))
         && configured_tor_socks5_proxy()
             .map_err(|e| e.to_string())?
             .is_some()
@@ -2274,6 +2295,22 @@ async fn update_settings(
         .map_err(|e| e.to_string())?;
     let payload = settings.daemon_payload().map_err(|e| e.to_string())?;
     let _update = ctrl.settings_update.lock().await;
+    if settings.public_donate_cluster_models == Some(true) {
+        // Read under the settings lock so a concurrent change cannot slip between.
+        let donating_now = match settings.public_donate_enabled {
+            Some(_) => false,
+            None => ctrl
+                .api_get(&app, "/api/lucid/status")
+                .await
+                .map_err(|e| e.to_string())?
+                .get("public_donate_enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        };
+        if !cluster_donation_permitted(&settings, donating_now) {
+            return Err(CLUSTER_DONATION_NEEDS_DONATION.to_string());
+        }
+    }
     // Validate the reply length against the window it will run with before
     // anything is applied, so a refusal leaves every setting unchanged.
     let output_tokens = match settings.chat_max_output_tokens {
@@ -4101,6 +4138,10 @@ pub fn run() {
             lumen::lumen_pick_reference,
             lumen::lumen_generate,
             lumen::lumen_cancel,
+            capabilities::list_capabilities,
+            capabilities::invoke_capability,
+            capabilities::cancel_capability,
+            capabilities::save_capability_artifact,
             chat::send_chat_message,
             chat::cancel_chat_message,
             chat_store::get_chat_history_config,
@@ -4147,6 +4188,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             tauri::async_runtime::block_on(async {
                 lumen::stop_on_exit(&ctrl_for_exit.lumen_job).await;
+                lumen::stop_on_exit(&ctrl_for_exit.capability_job).await;
                 tools_hub::shutdown_all_mcp_sessions().await;
                 ctrl_for_exit.stop_daemon().await;
             });
@@ -4418,6 +4460,88 @@ mod tests {
         assert!(parse(json!({"cluster_helper_budget_bytes": 0}))
             .daemon_payload()
             .is_err());
+    }
+
+    #[test]
+    fn cluster_model_donation_defaults_off_and_is_forwarded_only_when_set() {
+        use serde_json::json;
+
+        let parse = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
+        // Omitted means unchanged: never silently sent, never defaulted on.
+        let omitted = parse(json!({"public_donate_enabled": true}));
+        assert_eq!(omitted.public_donate_cluster_models, None);
+        assert_eq!(
+            omitted.daemon_payload().unwrap(),
+            Some(json!({"public_donate_enabled": true}))
+        );
+        for enabled in [true, false] {
+            let patch = json!({"public_donate_cluster_models": enabled});
+            assert_eq!(parse(patch.clone()).daemon_payload().unwrap(), Some(patch));
+        }
+        // Turning donation off also turns cluster donation off in one patch.
+        let both = json!({"public_donate_enabled": false, "public_donate_cluster_models": false});
+        assert_eq!(parse(both.clone()).daemon_payload().unwrap(), Some(both));
+        assert!(serde_json::from_value::<SettingsPatch>(
+            json!({"public_donate_cluster_models": "yes"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cluster_donation_turns_on_only_with_public_pool_donation() {
+        use serde_json::json;
+
+        let parse = |value| serde_json::from_value::<SettingsPatch>(value).unwrap();
+        let on = parse(json!({"public_donate_cluster_models": true}));
+        assert!(cluster_donation_permitted(&on, true));
+        assert!(!cluster_donation_permitted(&on, false));
+        // The patch's own donation setting wins over the current one.
+        let with_donation =
+            parse(json!({"public_donate_enabled": true, "public_donate_cluster_models": true}));
+        assert!(cluster_donation_permitted(&with_donation, false));
+        let without =
+            parse(json!({"public_donate_enabled": false, "public_donate_cluster_models": true}));
+        assert!(!cluster_donation_permitted(&without, true));
+        // Turning it off, or leaving it alone, is always allowed.
+        for patch in [
+            json!({"public_donate_cluster_models": false}),
+            json!({"public_donate_enabled": false}),
+        ] {
+            assert!(cluster_donation_permitted(&parse(patch), false));
+        }
+    }
+
+    #[test]
+    fn webview_csp_allows_only_local_blob_media_and_no_remote_sources() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+        let directive = |name: &str| {
+            csp.split(';')
+                .map(str::trim)
+                .find(|part| part.split_whitespace().next() == Some(name))
+                .map(str::to_owned)
+        };
+        // Verified audio and video artifacts play from in-memory blob URLs.
+        assert_eq!(directive("media-src").as_deref(), Some("media-src blob:"));
+        assert_eq!(
+            directive("default-src").as_deref(),
+            Some("default-src 'self'")
+        );
+        assert_eq!(
+            directive("img-src").as_deref(),
+            Some("img-src 'self' data:")
+        );
+        assert_eq!(
+            directive("object-src").as_deref(),
+            Some("object-src 'none'")
+        );
+        for part in csp.split(';') {
+            if !part.trim().starts_with("connect-src") {
+                assert!(!part.contains("http"), "remote source in {part}");
+                assert!(!part.contains('*'), "wildcard in {part}");
+            }
+        }
     }
 
     #[test]
