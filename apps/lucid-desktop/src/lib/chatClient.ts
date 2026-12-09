@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
-import { artifactKind, isBase64 } from "./capabilityArtifacts.ts";
+import { artifactKind, bytesMatchMime, isBase64 } from "./capabilityArtifacts.ts";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -375,10 +375,20 @@ export interface StoredToolCallRecord {
   output?: string | null;
 }
 
+/** An audio or PDF attachment as stored: metadata only, never the bytes. */
+export interface StoredChatAttachment {
+  ref: string;
+  name: string;
+  mime: string;
+  byte_len: number;
+}
+
 export interface StoredChatMessage {
   role: string;
   content: string;
   images?: string[];
+  /** Audio and PDF attachment metadata on user messages. */
+  attachments?: StoredChatAttachment[];
   in_history: boolean;
   evidence?: {
     routed_via?: string | null;
@@ -1060,6 +1070,346 @@ export interface CapabilityInputRef {
   label: string;
   mime: string;
   base64: string;
+}
+
+// ---------------------------------------------------------------------------
+// Audio and PDF attachments: files a chat holds for capability tools
+// (transcription, OCR). The model sees only a text manifest (ref, name, type,
+// size); the bytes go to a capability, never into a prompt.
+
+export type ChatFileKind = "audio" | "pdf";
+
+/** Types a user may attach for capability tools, matching `capabilities.rs`. */
+export const CHAT_FILE_MIMES: readonly string[] = ["audio/wav", "audio/x-wav", "application/pdf"];
+/** The `phase-protocol` input cap, which `capabilities.rs` enforces again. */
+export const MAX_CHAT_FILE_BYTES = MAX_CAPABILITY_INPUT_BYTES;
+export const MAX_PENDING_FILES = 4;
+export const MAX_ATTACHMENT_NAME_CHARS = 64;
+
+/** An audio or PDF file attached to a user message. */
+export interface ChatFileAttachment {
+  /** How tools and the manifest refer to it, e.g. `audio-1` or `pdf-2`. */
+  ref: string;
+  /** Sanitized display name. */
+  name: string;
+  mime: string;
+  byte_len: number;
+  /** In memory for this session only: never persisted, never in a prompt. */
+  base64?: string;
+}
+
+export function chatFileKind(mime: unknown): ChatFileKind | null {
+  if (mime === "audio/wav" || mime === "audio/x-wav") return "audio";
+  return mime === "application/pdf" ? "pdf" : null;
+}
+
+const FILE_REF = /^(audio|pdf)-([1-9][0-9]{0,3})$/;
+
+/** A stored ref is used only when it is well formed and matches its type. */
+export function isChatFileRef(ref: unknown, mime: unknown): ref is string {
+  const match = typeof ref === "string" ? FILE_REF.exec(ref) : null;
+  return !!match && match[1] === chatFileKind(mime);
+}
+
+/** Supported attachment type from the declared type, else the extension. */
+export function chatFileMime(name: string, declaredType: string): string | null {
+  const type = (declaredType || "").toLowerCase().trim();
+  if (type === "application/pdf") return "application/pdf";
+  if (type === "audio/x-wav") return "audio/x-wav";
+  if (type === "audio/wav" || type === "audio/wave" || type === "audio/vnd.wave") return "audio/wav";
+  if (type && type !== "application/octet-stream") return null;
+  const ext = (name || "").toLowerCase().split(".").pop() ?? "";
+  if (ext === "pdf") return "application/pdf";
+  if (ext === "wav" || ext === "wave") return "audio/wav";
+  return null;
+}
+
+// Control, format and bidi characters, plus the characters the manifest uses
+// as delimiters, never reach the UI or a prompt.
+const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb"`<>[\]{}\\/]/g;
+
+/** A bounded, single-line display name; keeps the extension when shortened. */
+export function sanitizeAttachmentName(raw: unknown, fallback = "attachment"): string {
+  const base = typeof raw === "string" ? (raw.split(/[\\/]/).pop() ?? "") : "";
+  // Line breaks and tabs read as spaces; hidden and delimiter characters go.
+  const cleaned = base.replace(/\s+/g, " ").replace(UNSAFE_NAME_CHARS, "").replace(/ {2,}/g, " ").trim();
+  if (!cleaned) return fallback;
+  const chars = Array.from(cleaned);
+  if (chars.length <= MAX_ATTACHMENT_NAME_CHARS) return cleaned;
+  const dot = cleaned.lastIndexOf(".");
+  const ext = dot > 0 && cleaned.length - dot <= 8 ? Array.from(cleaned.slice(dot)) : [];
+  return `${chars.slice(0, MAX_ATTACHMENT_NAME_CHARS - ext.length - 1).join("")}…${ext.join("")}`;
+}
+
+export interface ChatFileMeta {
+  name: string;
+  type: string;
+  size: number;
+}
+
+const kindNoun = (mime: string) => (chatFileKind(mime) === "pdf" ? "PDF document" : "WAV file");
+const MIB = 1024 * 1024;
+
+/** Checks before a file is read: a supported type, not empty, within the cap. */
+export function chatFileProblem(file: ChatFileMeta): string | null {
+  const name = sanitizeAttachmentName(file.name);
+  const mime = chatFileMime(file.name, file.type);
+  if (!mime) return `“${name}” isn't a WAV audio file or PDF document.`;
+  if (!Number.isSafeInteger(file.size) || file.size <= 0) return `“${name}” is empty.`;
+  if (file.size > MAX_CHAT_FILE_BYTES) {
+    return `“${name}” is ${(file.size / MIB).toFixed(1)} MiB. Audio and PDF attachments are limited to ${MAX_CHAT_FILE_BYTES / MIB} MiB.`;
+  }
+  return null;
+}
+
+export type ChatFileCheck =
+  | { ok: true; name: string; mime: string; kind: ChatFileKind; byte_len: number }
+  | { ok: false; error: string };
+
+/** The full check on the bytes read: type, size cap and exact magic bytes. */
+export function validateChatFile(file: ChatFileMeta, bytes: Uint8Array): ChatFileCheck {
+  // Named fields, not a spread: a DOM `File` keeps name and type on its prototype.
+  const problem = chatFileProblem({ name: file.name, type: file.type, size: bytes.length });
+  if (problem) return { ok: false, error: problem };
+  const name = sanitizeAttachmentName(file.name);
+  const mime = chatFileMime(file.name, file.type)!;
+  if (!bytesMatchMime(mime, bytes)) {
+    return { ok: false, error: `“${name}” isn't a valid ${kindNoun(mime)}.` };
+  }
+  return { ok: true, name, mime, kind: chatFileKind(mime)!, byte_len: bytes.length };
+}
+
+/**
+ * Why audio and PDF files can't be attached right now, or null. Tor mode
+ * fails closed (no mesh), and a Public Pool chat offers no mesh tools and
+ * must not receive file names.
+ */
+export function chatFileAttachmentBlocked(state: { torLocked: boolean; publicPoolChat: boolean }): string | null {
+  if (state.torLocked) return "Audio and PDF attachments are unavailable in Tor mode.";
+  if (state.publicPoolChat) {
+    return "Audio and PDF attachments need a private model: Public Pool chats can't use LUCID Mesh tools.";
+  }
+  return null;
+}
+
+/** The chat messages capability inputs are collected from. */
+export interface CapabilityInputMessage {
+  role: string;
+  images?: readonly string[];
+  files?: readonly ChatFileAttachment[];
+  capabilityArtifacts?: readonly { artifact: CapabilityArtifact; ref: string }[];
+}
+
+/**
+ * Refs for files about to be sent: numbering continues after the highest
+ * ref of each type already in the chat, so refs never repeat or shift.
+ */
+export function assignChatFileRefs<T extends Omit<ChatFileAttachment, "ref">>(
+  messages: readonly CapabilityInputMessage[],
+  pending: readonly T[],
+): (T & { ref: string })[] {
+  const next: Record<ChatFileKind, number> = { audio: 1, pdf: 1 };
+  for (const message of messages) {
+    for (const file of message.files ?? []) {
+      const match = isChatFileRef(file.ref, file.mime) ? FILE_REF.exec(file.ref)! : null;
+      if (match) {
+        const kind = match[1] as ChatFileKind;
+        next[kind] = Math.max(next[kind], Number(match[2]) + 1);
+      }
+    }
+  }
+  return pending.flatMap((file) => {
+    const kind = chatFileKind(file.mime);
+    return kind ? [{ ...file, ref: `${kind}-${next[kind]++}` }] : [];
+  });
+}
+
+const DATA_URL_IMAGE = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/]+={0,2})$/;
+
+/**
+ * Attachments and earlier artifacts in this chat a capability may read, in a
+ * stable order. Images are numbered by position (`image-1`, ...); audio and
+ * PDF files keep the ref they were sent with (`audio-1`, `pdf-1`); `pending`
+ * is the turn about to be sent, its files already given refs.
+ */
+export function collectCapabilityInputs(
+  messages: readonly CapabilityInputMessage[],
+  pending: { images?: readonly string[]; files?: readonly ChatFileAttachment[] } = {},
+): CapabilityInputRef[] {
+  const inputs: CapabilityInputRef[] = [];
+  const seen = new Set<string>();
+  let imageCount = 0;
+  const addImage = (url: string) => {
+    imageCount += 1;
+    const match = DATA_URL_IMAGE.exec(url);
+    if (match) {
+      inputs.push({
+        ref: `image-${imageCount}`,
+        label: `image ${imageCount} attached by the user`,
+        mime: match[1]!,
+        base64: match[2]!,
+      });
+    }
+  };
+  const addFile = (file: ChatFileAttachment) => {
+    // Files restored from history have no bytes; a ref is used once.
+    if (!isChatFileRef(file.ref, file.mime) || !isBase64(file.base64) || seen.has(file.ref)) return;
+    seen.add(file.ref);
+    inputs.push({
+      ref: file.ref,
+      label: `${chatFileKind(file.mime) === "pdf" ? "PDF document" : "audio file"} ${sanitizeAttachmentName(file.name)} attached by the user`,
+      mime: file.mime,
+      base64: file.base64,
+    });
+  };
+  for (const message of messages) {
+    if (message.role === "user") {
+      for (const url of message.images ?? []) addImage(url);
+      for (const file of message.files ?? []) addFile(file);
+    }
+    for (const item of message.capabilityArtifacts ?? []) {
+      if (item.artifact.output_base64) {
+        inputs.push({
+          ref: item.ref,
+          label: `${capabilityLabel(item.artifact.capability_id)} result`,
+          mime: item.artifact.output_mime,
+          base64: item.artifact.output_base64,
+        });
+      }
+    }
+  }
+  for (const url of pending.images ?? []) addImage(url);
+  for (const file of pending.files ?? []) addFile(file);
+  return inputs;
+}
+
+/** Metadata only, for the history store: the bytes never leave memory. */
+export function storeChatFiles(files: readonly ChatFileAttachment[] | undefined): StoredChatAttachment[] | undefined {
+  const stored = (files ?? [])
+    .filter((file) => isChatFileRef(file.ref, file.mime))
+    .map((file) => ({ ref: file.ref, name: sanitizeAttachmentName(file.name), mime: file.mime, byte_len: file.byte_len }));
+  return stored.length > 0 ? stored : undefined;
+}
+
+/** Attachment metadata from a stored thread, re-checked. */
+export function restoreChatFiles(stored: unknown): ChatFileAttachment[] | undefined {
+  if (!Array.isArray(stored)) return undefined;
+  const files = stored
+    .filter(
+      (item): item is StoredChatAttachment =>
+        isRecord(item) &&
+        isChatFileRef(item.ref, item.mime) &&
+        nonNegativeInt(item.byte_len) &&
+        item.byte_len > 0 &&
+        item.byte_len <= MAX_CHAT_FILE_BYTES,
+    )
+    .slice(0, MAX_PENDING_FILES * 2)
+    .map((item) => ({ ref: item.ref, name: sanitizeAttachmentName(item.name), mime: item.mime, byte_len: item.byte_len }));
+  return files.length > 0 ? files : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// The Mesh indicator: what this chat can reach right now, by route.
+
+export interface MeshCapabilityItem {
+  capability_id: string;
+  /** Human label, e.g. "Transcription". */
+  label: string;
+  /** Distinct provider names, display-safe. */
+  providers: string[];
+}
+
+export interface MeshRouteGroup {
+  route: CapabilityRoute;
+  /** "Local", "Trusted Circle" or "Public Pool". */
+  label: string;
+  items: MeshCapabilityItem[];
+}
+
+export interface MeshCapabilitySummary {
+  /** Distinct capabilities this chat can use, across every route. */
+  count: number;
+  groups: MeshRouteGroup[];
+  /** Capabilities on other devices that Local Only keeps out of this chat. */
+  hiddenByLocalOnly: number;
+}
+
+const ROUTE_GROUP_LABELS: Record<CapabilityRoute, string> = {
+  local: "Local",
+  "trusted-circle": "Trusted Circle",
+  "public-pool": "Public Pool",
+};
+
+const ROUTE_PROVIDER_FALLBACK: Record<CapabilityRoute, string> = {
+  local: "This device",
+  "trusted-circle": "Trusted Circle device",
+  "public-pool": "Public capability provider",
+};
+
+const LOOKS_LIKE_ADDRESS = [
+  // libp2p PeerIds (Ed25519 `12D3KooW…`, RSA `Qm…`) and any long base58 token.
+  /\b(?:12D3KooW|Qm)[1-9A-HJ-NP-Za-km-z]{8,}/,
+  /[1-9A-HJ-NP-Za-km-z]{32,}/,
+  // Multiaddrs, IPv4 and IPv6.
+  /\/(?:ip4|ip6|dns4?|dns6|p2p|tcp|udp|quic)\b/i,
+  /\b\d{1,3}(?:\.\d{1,3}){3}\b/,
+  /\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b/i,
+  /::/,
+];
+
+/** A provider name safe to show: never a PeerId, address or multiaddr. */
+export function displayProviderName(entry: Pick<CapabilityEntry, "provider_name" | "route">): string {
+  const name = entry.provider_name.trim();
+  if (!name || LOOKS_LIKE_ADDRESS.some((pattern) => pattern.test(name))) return ROUTE_PROVIDER_FALLBACK[entry.route];
+  return name;
+}
+
+/** Capability label for a heading or list row, e.g. "Transcription". */
+export function capabilityTitle(capabilityId: string): string {
+  const label = capabilityLabel(capabilityId);
+  return label === capabilityId ? label : label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+/**
+ * Live capabilities grouped by route, most private first: what the chat's
+ * Mesh pill shows. Uses the same rules as the tools themselves (routable
+ * output; Local Only keeps only this device).
+ */
+export function summarizeMeshCapabilities(
+  catalog: CapabilityCatalog,
+  options: { localOnly: boolean },
+): MeshCapabilitySummary {
+  const usable = catalog.capabilities.filter((entry) => isRoutableOutputMime(entry.output_mime));
+  const shown = usable.filter((entry) => !options.localOnly || entry.route === "local");
+  const groups: MeshRouteGroup[] = [];
+  for (const route of CAPABILITY_ROUTES) {
+    const items = new Map<string, MeshCapabilityItem>();
+    for (const entry of shown) {
+      if (entry.route !== route) continue;
+      const item = items.get(entry.capability_id) ?? {
+        capability_id: entry.capability_id,
+        label: capabilityTitle(entry.capability_id),
+        providers: [],
+      };
+      const provider = displayProviderName(entry);
+      if (!item.providers.includes(provider) && item.providers.length < 4) item.providers.push(provider);
+      items.set(entry.capability_id, item);
+    }
+    if (items.size > 0) {
+      groups.push({
+        route,
+        label: ROUTE_GROUP_LABELS[route],
+        items: [...items.values()].sort((a, b) => a.label.localeCompare(b.label)),
+      });
+    }
+  }
+  const ids = (entries: CapabilityEntry[]) => new Set(entries.map((entry) => entry.capability_id));
+  const shownIds = ids(shown);
+  return {
+    count: shownIds.size,
+    groups,
+    hiddenByLocalOnly: [...ids(usable)].filter((id) => !shownIds.has(id)).length,
+  };
 }
 
 /**

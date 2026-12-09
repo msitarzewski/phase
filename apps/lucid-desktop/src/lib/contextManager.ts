@@ -10,7 +10,7 @@
  * The module is pure (no Svelte, no Tauri, type-only imports) so every rule
  * is unit-tested in isolation; `ChatPanel.svelte` only calls into it.
  */
-import type { ChatRequestMessage, ChatRole } from "./chatClient";
+import type { ChatFileAttachment, ChatRequestMessage, ChatRole } from "./chatClient";
 
 /** Gauge turns amber at this share of the context window. */
 export const CONTEXT_ELEVATED_RATIO = 0.75;
@@ -95,6 +95,8 @@ export interface TranscriptMessage {
   role: ChatRole;
   content: string;
   images?: string[];
+  /** Audio and PDF attachments: only their manifest reaches the model. */
+  files?: readonly ChatFileAttachment[];
   inHistory: boolean;
   kind?: TranscriptMessageKind;
 }
@@ -365,6 +367,38 @@ function summaryHistoryTurns(summary: string): ChatRequestMessage[] {
   ];
 }
 
+/** Name as the manifest quotes it; names are sanitized on attach and restore. */
+function manifestName(file: ChatFileAttachment): string {
+  return `"${file.name.replace(/["\[\]\r\n]/g, "").slice(0, 80)}"`;
+}
+
+/**
+ * What the model learns about a message's audio and PDF attachments: ref,
+ * name, type and size, one line each. Their bytes go only to a capability
+ * tool, never into a prompt.
+ */
+export function attachmentManifest(files: readonly ChatFileAttachment[] | null | undefined): string {
+  return (files ?? [])
+    .map((file) => {
+      const what = file.mime === "application/pdf" ? "PDF document" : "audio file";
+      const reach = file.base64
+        ? `Its contents are not in this message; a tool that takes input "${file.ref}" can read it.`
+        : "Its contents are no longer available in this session.";
+      return `[Attached ${what} ${file.ref}: ${manifestName(file)}, ${file.mime}, ${file.byte_len} bytes. ${reach}]`;
+    })
+    .join("\n");
+}
+
+/** `content` followed by the attachment manifest, if there is one. */
+export function withAttachmentManifest(
+  content: string,
+  files: readonly ChatFileAttachment[] | null | undefined,
+): string {
+  const manifest = attachmentManifest(files);
+  if (!manifest) return content;
+  return content ? `${content}\n\n${manifest}` : manifest;
+}
+
 /**
  * Builds the request messages for a turn: the system prompt alone in the
  * system message, the latest compaction summary as a history turn pair, the
@@ -383,7 +417,7 @@ export function buildWireMessages(input: {
     if (!message.inHistory || message.kind === "compaction") continue;
     turns.push({
       role: message.role,
-      content: message.content,
+      content: withAttachmentManifest(message.content, message.files),
       images: message.images && message.images.length > 0 ? [...message.images] : undefined,
     });
   }
@@ -476,7 +510,8 @@ export function renderTranscriptForSummary(plan: CompactionPlan, budgetChars: nu
   for (const message of plan.messages) {
     const imageCount = message.images?.length ?? 0;
     const imageNote = imageCount > 0 ? ` [${imageCount} image${imageCount === 1 ? "" : "s"} attached]` : "";
-    entries.push(`${transcriptLabel(message.role)}:${imageNote}\n${message.content.trim()}`);
+    const fileNote = (message.files ?? []).map((file) => ` [${file.ref} attached: ${manifestName(file)}]`).join("");
+    entries.push(`${transcriptLabel(message.role)}:${imageNote}${fileNote}\n${message.content.trim()}`);
   }
   const budget = Math.max(MIN_SUMMARY_ENTRY_CHARS, Math.floor(budgetChars));
   const total = () => entries.reduce((sum, entry) => sum + entry.length + 2, 0);

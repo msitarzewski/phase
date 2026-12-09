@@ -6,15 +6,22 @@
     IMAGE_PROMPT_MAX_BYTES,
     IMAGE_SEED_MAX,
     IMAGE_TOOL_NAME,
+    MAX_PENDING_FILES,
     MESH_TOOL_SOURCE,
+    assignChatFileRefs,
     capabilityApi,
     capabilityIdForTool,
     capabilityLabel,
     capabilityRouteLabel,
     capabilityToolResult,
     capabilityVerificationLabel,
+    chatFileAttachmentBlocked,
+    chatFileKind,
+    chatFileMime,
+    chatFileProblem,
     chatHistoryApi,
     chooseImageBackend,
+    collectCapabilityInputs,
     isPublicPoolChat,
     meshToolDefinitions,
     parseImageToolArgs,
@@ -25,16 +32,22 @@
     newUuid,
     PUBLIC_POOL_DISCLOSURE,
     PUBLIC_TOOL_REFUSAL,
+    restoreChatFiles,
     restoreStoredEvidence,
     routeLabel,
     routePermitsLocalTools,
+    sanitizeAttachmentName,
+    storeChatFiles,
     storeEvidence,
     streamChatMessage,
+    summarizeMeshCapabilities,
     toolsHubApi,
+    validateChatFile,
     verificationLabel,
     type CapabilityArtifact,
     type CapabilityCatalog,
     type CapabilityInputRef,
+    type ChatFileAttachment,
     type ChatEvidence,
     type ChatHistoryConfig,
     type ChatRequestMessage,
@@ -48,6 +61,8 @@
     type ToolsHubSnapshot,
   } from "./chatClient";
   import { generateImage, lumenApi, type LumenStatus, type LumenResult } from "./lumenClient";
+  import { encodeBase64 } from "./capabilityArtifacts";
+  import { formatBytes } from "./format";
   import {
     DEFAULT_IMAGE_TOKENS,
     DEFAULT_OUTPUT_TOKENS,
@@ -70,6 +85,7 @@
     planCompaction,
     replyReserve,
     replyTokensForRequest,
+    withAttachmentManifest,
     type ContextUsage,
     type TranscriptMessageKind,
   } from "./contextManager";
@@ -107,6 +123,12 @@
     kb: number;
   }
 
+  /** A checked WAV or PDF file waiting in the composer; its ref is given at send. */
+  interface PendingFile extends Omit<ChatFileAttachment, "ref"> {
+    id: string;
+    base64: string;
+  }
+
   interface ToolCallActivity {
     id: string;
     name: string;
@@ -142,6 +164,8 @@
     model?: string | null;
     usage?: ChatUsage | null;
     generatedImages?: LumenResult[];
+    /** Audio and PDF attachments on a user message (bytes kept in memory only). */
+    files?: ChatFileAttachment[];
     /** Verified capability mesh artifacts shown inline in this reply (not persisted). */
     capabilityArtifacts?: MeshArtifactItem[];
     /** `compaction`: a summary that stands in for earlier turns on the wire. */
@@ -299,41 +323,30 @@
   function imageToolAvailable(): boolean {
     return lumenToolsEnabled && !effectiveTorLocked && imageBackend() !== null;
   }
-  const DATA_URL_IMAGE = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/]+={0,2})$/;
+  /** The turn about to be sent: its images, and its files with their refs. */
+  interface PendingInputs {
+    images?: string[];
+    files?: ChatFileAttachment[];
+  }
   /**
    * Attachments and earlier artifacts in this chat a capability may read, in
-   * a stable order (`pending` images are the turn about to be sent).
+   * a stable order: `image-N`, `audio-N`, `pdf-N` and `artifact-N` refs.
    */
-  function capabilityInputs(pending: string[] = []): CapabilityInputRef[] {
-    const inputs: CapabilityInputRef[] = [];
-    let imageCount = 0;
-    const addImage = (url: string) => {
-      imageCount += 1;
-      const match = DATA_URL_IMAGE.exec(url);
-      if (match) {
-        inputs.push({
-          ref: `image-${imageCount}`,
-          label: `image ${imageCount} attached by the user`,
-          mime: match[1]!,
-          base64: match[2]!,
-        });
-      }
-    };
-    for (const message of messages) {
-      if (message.role === "user") for (const url of message.images ?? []) addImage(url);
-      for (const item of message.capabilityArtifacts ?? []) {
-        if (item.artifact.output_base64) {
-          inputs.push({
-            ref: item.ref,
-            label: `${capabilityLabel(item.artifact.capability_id)} result`,
-            mime: item.artifact.output_mime,
-            base64: item.artifact.output_base64,
-          });
-        }
-      }
-    }
-    for (const url of pending) addImage(url);
-    return inputs;
+  function capabilityInputs(pending: PendingInputs = {}): CapabilityInputRef[] {
+    return collectCapabilityInputs(messages, pending);
+  }
+  /** Pending files with the refs they will be sent with. */
+  function pendingFilesWithRefs(): ChatFileAttachment[] {
+    return assignChatFileRefs(messages, pendingFiles).map(({ id: _id, ...file }) => file);
+  }
+  /** What a message with only files asks for. */
+  function defaultFilePrompt(files: ChatFileAttachment[]): string {
+    const kinds = new Set(files.map((file) => chatFileKind(file.mime)));
+    if (kinds.size > 1) return "Review the attached files.";
+    return kinds.has("pdf") ? "Read the attached document." : "Transcribe the attached audio.";
+  }
+  function fileSummary(file: { name: string; mime: string; byte_len: number }): string {
+    return `${file.name} · ${chatFileKind(file.mime) === "pdf" ? "PDF" : "WAV audio"} · ${formatBytes(file.byte_len)}`;
   }
   function nextArtifactRef(): string {
     const count = messages.reduce((sum, m) => sum + (m.capabilityArtifacts?.length ?? 0), 0);
@@ -422,6 +435,19 @@
       };
     } finally {
       assistant.statusMessage = null;
+    }
+  }
+
+  function toggleMeshPopover() {
+    meshPopoverOpen = !meshPopoverOpen;
+    if (meshPopoverOpen) void refreshCapabilities();
+  }
+  async function refreshMesh() {
+    meshRefreshing = true;
+    try {
+      await refreshCapabilities(true);
+    } finally {
+      meshRefreshing = false;
     }
   }
 
@@ -524,6 +550,10 @@
   let historyOpen = $state(true);
   let showSidebarMenu = $state(false);
   let sidebarMenuEl: HTMLDivElement | undefined = $state(undefined);
+  // The Mesh pill's popover: live capabilities by route.
+  let meshPopoverOpen = $state(false);
+  let meshRefreshing = $state(false);
+  let meshMenuEl: HTMLDivElement | undefined = $state(undefined);
   let historyConfig = $state<ChatHistoryConfig>({
     enabled: false,
     tor_locked: false,
@@ -726,6 +756,8 @@
 
   // Multimodal image attachment state
   let pendingImages = $state<PendingImage[]>([]);
+  // WAV and PDF files for capability tools (transcription, OCR).
+  let pendingFiles = $state<PendingFile[]>([]);
   let isDragging = $state(false);
   let dragDepth = 0;
   let imageInputEl: HTMLInputElement;
@@ -847,7 +879,9 @@
     const mime = inferImageMime(file);
     if (!ALLOWED_IMAGE_MIMES.has(mime)) {
       throw new Error(
-        `Unsupported file "${file.name || "attachment"}". Allowed image types: PNG, JPEG, WebP, GIF.`,
+        fileAttachBlocked
+          ? `Unsupported file “${sanitizeAttachmentName(file.name)}”. Allowed image types: PNG, JPEG, WebP, GIF.`
+          : `Unsupported file “${sanitizeAttachmentName(file.name)}”. Attach a PNG, JPEG, WebP or GIF image, a WAV audio file, or a PDF.`,
       );
     }
     if (file.size > MAX_RAW_UPLOAD_BYTES) {
@@ -899,7 +933,6 @@
 
   async function attachImageFiles(files: File[]) {
     if (files.length === 0 || busy) return;
-    error = null;
     const remaining = MAX_PENDING_IMAGES - pendingImages.length;
     if (remaining <= 0) {
       error = `At most ${MAX_PENDING_IMAGES} images can be attached to one message.`;
@@ -924,6 +957,55 @@
 
   function removePendingImage(id: string) {
     pendingImages = pendingImages.filter((img) => img.id !== id);
+  }
+
+  /** Reads one WAV or PDF and checks size and magic bytes before it is held. */
+  async function prepareChatFile(file: File): Promise<PendingFile> {
+    const problem = chatFileProblem(file);
+    if (problem) throw new Error(problem);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const check = validateChatFile(file, bytes);
+    if (!check.ok) throw new Error(check.error);
+    return { id: newUuid(), name: check.name, mime: check.mime, byte_len: check.byte_len, base64: encodeBase64(bytes) };
+  }
+
+  async function attachChatFiles(files: File[]) {
+    if (files.length === 0 || busy) return;
+    // Fails closed in Tor mode and in Public Pool chats.
+    if (fileAttachBlocked) {
+      error = fileAttachBlocked;
+      return;
+    }
+    const remaining = MAX_PENDING_FILES - pendingFiles.length;
+    if (remaining <= 0) {
+      error = `At most ${MAX_PENDING_FILES} audio or PDF files can be attached to one message.`;
+      return;
+    }
+    const added: PendingFile[] = [];
+    for (const file of files.slice(0, remaining)) {
+      try {
+        added.push(await prepareChatFile(file));
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (added.length > 0) pendingFiles = [...pendingFiles, ...added];
+    if (files.length > remaining && !error) {
+      error = `Attached the first ${remaining} files (limit ${MAX_PENDING_FILES} audio or PDF files per message).`;
+    }
+  }
+
+  function removePendingFile(id: string) {
+    pendingFiles = pendingFiles.filter((file) => file.id !== id);
+  }
+
+  /** Routes picked, dropped or pasted files: WAV and PDF to capability tools, the rest to images. */
+  async function attachFiles(files: File[]) {
+    if (files.length === 0 || busy) return;
+    error = null;
+    const documents = files.filter((file) => chatFileMime(file.name, file.type) !== null);
+    await attachImageFiles(files.filter((file) => !documents.includes(file)));
+    await attachChatFiles(documents);
   }
 
   function handleDragEnter(event: DragEvent) {
@@ -956,22 +1038,22 @@
     isDragging = false;
     const files = Array.from(event.dataTransfer?.files ?? []);
     if (files.length > 0) {
-      void attachImageFiles(files);
+      void attachFiles(files);
     }
   }
 
   function handlePaste(event: ClipboardEvent) {
     const items = Array.from(event.clipboardData?.items ?? []);
-    const imageFiles: File[] = [];
+    const pasted: File[] = [];
     for (const item of items) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
+      if (item.kind === "file" && (item.type.startsWith("image/") || chatFileMime("", item.type) !== null)) {
         const file = item.getAsFile();
-        if (file) imageFiles.push(file);
+        if (file) pasted.push(file);
       }
     }
-    if (imageFiles.length > 0) {
+    if (pasted.length > 0) {
       event.preventDefault();
-      void attachImageFiles(imageFiles);
+      void attachFiles(pasted);
     }
   }
 
@@ -980,7 +1062,7 @@
     const files = Array.from(input.files ?? []);
     input.value = "";
     if (files.length > 0) {
-      void attachImageFiles(files);
+      void attachFiles(files);
     }
   }
 
@@ -1193,6 +1275,7 @@
       role: m.role,
       content: m.content,
       images: m.images && m.images.length > 0 ? m.images : undefined,
+      attachments: storeChatFiles(m.files),
       in_history: m.inHistory,
       evidence: m.evidence ? storeEvidence(m.evidence) : null,
       shard_summary: m.shardSummary ?? null,
@@ -1680,6 +1763,13 @@
   const publicPoolChat = $derived(
     isPublicPoolChat(selectedModel, publicPoolModels, messages.map((m) => m.evidence)),
   );
+  /** Why WAV and PDF files can't be attached or sent right now, or null. */
+  const fileAttachBlocked = $derived(
+    chatFileAttachmentBlocked({ torLocked: effectiveTorLocked, publicPoolChat }),
+  );
+  /** The Mesh pill: live capabilities this chat can reach, by route. */
+  const meshSummary = $derived(summarizeMeshCapabilities(capabilityCatalog, { localOnly: chatLocalOnly() }));
+  const showMeshPill = $derived(!effectiveTorLocked && capabilityCatalog.capabilities.length > 0);
 
   const networkReadiness = $derived.by<{
     ready: boolean;
@@ -1752,7 +1842,7 @@
 
   let canSend = $derived(imageCommand
     ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && pendingImages.length === 0 && (!lumenReference || lumenCanEdit)
-    : networkReadiness.ready && Boolean(selectedModel) && (draft.trim().length > 0 || pendingImages.length > 0) && (pendingImages.length === 0 || selectedSupportsVision));
+    : networkReadiness.ready && Boolean(selectedModel) && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked));
 
   // Live context gauge: the next request as the context manager would build it.
   let compactCommand = $derived(!imageCommand && COMPACT_COMMAND.test(draft.trim()));
@@ -1766,10 +1856,11 @@
     const { systemPrompt } = resolvePromptAndSkills(draftText);
     let estimated = estimateRequestTokens(contextHistory.messages, null) + contextToolTokens;
     if (systemPrompt) estimated += estimateMessageTokens({ role: "system", content: systemPrompt });
-    if (draftText || (!imageCommand && pendingImages.length > 0)) {
+    if (draftText || (!imageCommand && (pendingImages.length > 0 || pendingFiles.length > 0))) {
       estimated += estimateMessageTokens({
         role: "user",
-        content: draftText,
+        // Files cost only their manifest: their bytes never enter the prompt.
+        content: withAttachmentManifest(draftText, pendingFilesWithRefs()),
         images: pendingImages.map((image) => image.dataUrl),
       });
       // New attachments replace the newest earlier images on the wire.
@@ -1845,6 +1936,11 @@
           openThreadMenu = null;
         } else if (showSidebarMenu) {
           showSidebarMenu = false;
+        } else if (meshPopoverOpen) {
+          // Closing removes the popover, so focus inside it goes back to the pill.
+          const focusWasInside = Boolean(meshMenuEl?.contains(document.activeElement));
+          meshPopoverOpen = false;
+          if (focusWasInside) meshMenuEl?.querySelector<HTMLButtonElement>(".mesh-pill")?.focus();
         } else if (lightboxImage) {
           lightboxImage = null;
         } else if (composerExpanded && document.activeElement !== textareaEl) {
@@ -1856,6 +1952,9 @@
       const target = event.target as Node | null;
       if (showSidebarMenu && (!sidebarMenuEl || !target || !sidebarMenuEl.contains(target))) {
         showSidebarMenu = false;
+      }
+      if (meshPopoverOpen && (!meshMenuEl || !target || !meshMenuEl.contains(target))) {
+        meshPopoverOpen = false;
       }
       if (openThreadMenu && (!threadMenuEl || !target || !threadMenuEl.contains(target))) {
         openThreadMenu = null;
@@ -1963,6 +2062,7 @@
       role: m.role,
       content: m.content,
       images: m.images && m.images.length > 0 ? m.images : undefined,
+      attachments: storeChatFiles(m.files),
       in_history: true,
       evidence: m.evidence ? storeEvidence(m.evidence) : null,
       shard_summary: m.shardSummary ?? null,
@@ -2024,6 +2124,8 @@
         role: (m.role as ChatMessage["role"]) || "assistant",
         content: m.content,
         images: m.images && m.images.length > 0 ? m.images : undefined,
+        // Metadata only: the files' bytes were never stored.
+        files: restoreChatFiles(m.attachments),
         inHistory: true,
         status: "complete",
         evidence: restoreStoredEvidence(m.evidence),
@@ -2098,6 +2200,7 @@
     if (busy) return;
     messages = [];
     pendingImages = [];
+    pendingFiles = [];
     lumenReference = null;
     error = null;
     currentThreadId = newUuid();
@@ -2153,7 +2256,7 @@
   }
 
   /** Tool definitions offered to the model on the next request (no side effects). */
-  function activeToolDefinitions(pendingImages: string[] = []): OfferedTools {
+  function activeToolDefinitions(pending: PendingInputs = {}): OfferedTools {
     // Public Pool chats never offer local tools, the image and mesh tools included.
     if (publicPoolChat) return { definitions: [], meshTools: [] };
     const definitions: unknown[] = (toolsHub?.active_tool_definitions ?? []).map((t) => t.definition);
@@ -2163,14 +2266,14 @@
       const taken = new Set((toolsHub?.active_tool_definitions ?? []).map((t) => t.name));
       meshTools = meshToolDefinitions(capabilityCatalog, {
         localOnly: chatLocalOnly(),
-        inputs: capabilityInputs(pendingImages),
+        inputs: capabilityInputs(pending),
       }).filter((tool) => !taken.has(tool.name));
       definitions.push(...meshTools.map((tool) => tool.definition));
     }
     return { definitions, meshTools };
   }
 
-  function resolvePromptAndSkills(rawInput: string, pendingImages: string[] = []): {
+  function resolvePromptAndSkills(rawInput: string, pending: PendingInputs = {}): {
     userContent: string;
     systemPrompt: string | null;
     activeTools: unknown[];
@@ -2217,7 +2320,7 @@
     }).format(now);
     const currentYear = now.getFullYear();
 
-    const { definitions: activeTools, meshTools } = activeToolDefinitions(pendingImages);
+    const { definitions: activeTools, meshTools } = activeToolDefinitions(pending);
     const hasWebSearch = (hub?.active_tool_definitions ?? []).some(
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
@@ -2422,7 +2525,11 @@
       error = convErr instanceof Error ? convErr.message : String(convErr);
       return;
     }
-    const rawContent = draft.trim() || (attached.length > 0 ? "Analyze this image." : "");
+    // Refs continue the chat's numbering (`audio-2`, `pdf-1`, ...).
+    const files = pendingFilesWithRefs();
+    const rawContent =
+      draft.trim() ||
+      (attached.length > 0 ? "Analyze this image." : files.length > 0 ? defaultFilePrompt(files) : "");
     if (!rawContent || !selectedModel || busy || !networkReadiness.ready) return;
     if (attached.length > 0 && !selectedSupportsVision) {
       error = firstVisionModel
@@ -2430,8 +2537,15 @@
         : "Selected model is text-only. Choose a Vision model to analyze images.";
       return;
     }
+    if (files.length > 0 && fileAttachBlocked) {
+      error = fileAttachBlocked;
+      return;
+    }
 
-    const { userContent, systemPrompt, activeTools, meshTools } = resolvePromptAndSkills(rawContent, attached);
+    const { userContent, systemPrompt, activeTools, meshTools } = resolvePromptAndSkills(rawContent, {
+      images: attached,
+      files,
+    });
     const request = new AbortController();
     activeRequest = request;
     busy = true;
@@ -2441,12 +2555,14 @@
 
     const sentDraft = draft;
     const sentImages = pendingImages;
+    const sentFiles = pendingFiles;
     const turn = messages.length;
     messages.push(
       {
         role: "user",
         content: rawContent,
         images: attached.length > 0 ? attached : undefined,
+        files: files.length > 0 ? files : undefined,
         inHistory: false,
       },
       {
@@ -2461,10 +2577,12 @@
     const assistant = messages[turn + 1]!;
     draft = "";
     pendingImages = [];
+    pendingFiles = [];
 
     const userTurn: ChatRequestMessage = {
       role: "user",
-      content: userContent,
+      // The model learns each file's ref, name, type and size, never its bytes.
+      content: withAttachmentManifest(userContent, files),
       images: attached.length > 0 ? attached : undefined,
     };
     let wireMessages: ChatRequestMessage[];
@@ -2516,6 +2634,7 @@
       if (index >= 0) messages.splice(index, 2);
       draft = sentDraft;
       pendingImages = sentImages;
+      pendingFiles = sentFiles;
       error = overflow;
       activeRequest = undefined;
       busy = false;
@@ -2934,6 +3053,12 @@
       height: 0,
       kb: Math.max(1, Math.round((dataUrl.length * 0.75) / 1024)),
     }));
+    // Files restored from history have no bytes left to re-send.
+    pendingFiles = (prevUser.files ?? []).flatMap((file) =>
+      file.base64
+        ? [{ id: newUuid(), name: file.name, mime: file.mime, byte_len: file.byte_len, base64: file.base64 }]
+        : [],
+    );
     await send();
   }
 
@@ -2962,16 +3087,32 @@
           m.role === "user"
             ? "## You"
             : `## Assistant${meta.length > 0 ? ` (${meta.join(" · ")})` : ""}`;
-        const artifacts = (m.capabilityArtifacts ?? []).map(
-          ({ artifact, ref }) =>
-            `_${ref}: ${artifact.output_mime}, Route: ${capabilityRouteLabel(artifact.route)}, Verification: ${capabilityVerificationLabel(artifact.verification)}, ${artifact.provider_name}, SHA-256 ${artifact.artifact_sha256}_`,
-        );
+        const artifacts = [
+          ...(m.files ?? []).map((file) => `_${file.ref}: ${file.name}, ${file.mime}, ${formatBytes(file.byte_len)}_`),
+          ...(m.capabilityArtifacts ?? []).map(
+            ({ artifact, ref }) =>
+              `_${ref}: ${artifact.output_mime}, Route: ${capabilityRouteLabel(artifact.route)}, Verification: ${capabilityVerificationLabel(artifact.verification)}, ${artifact.provider_name}, SHA-256 ${artifact.artifact_sha256}_`,
+          ),
+        ];
         return [header, "", m.content || "_(no text)_", "", ...(artifacts.length ? [...artifacts, ""] : [])];
       }),
     ];
     await onCopy(lines.join("\n"), "chat transcript");
   }
 </script>
+
+{#snippet fileIcon(mime: string)}
+  {#if chatFileKind(mime) === "pdf"}
+    <svg class="file-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M9.5 1.75H4.25a1.5 1.5 0 0 0-1.5 1.5v9.5a1.5 1.5 0 0 0 1.5 1.5h7.5a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 1.75Z" />
+      <path d="M9.5 1.75V5.5h3.75M5.5 8.75h5M5.5 11.25h3.5" />
+    </svg>
+  {:else}
+    <svg class="file-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+      <path d="M2.5 6.5v3M5 4.5v7M7.5 2.5v11M10 5v6M12.5 7v2" />
+    </svg>
+  {/if}
+{/snippet}
 
 {#snippet composerCard()}
   <div class="composer-card" class:expanded={composerExpanded}>
@@ -3223,11 +3364,41 @@
       </div>
     {/if}
 
+    {#if pendingFiles.length > 0}
+      {#if fileAttachBlocked}
+        <div class="vision-switch-banner" role="status">
+          <span>{fileAttachBlocked} Remove the audio and PDF files to send.</span>
+        </div>
+      {/if}
+      <div class="pending-files" aria-label="Audio and PDF files ready to send">
+        {#each pendingFiles as file (file.id)}
+          <div class="file-pill" title={fileSummary(file)}>
+            {@render fileIcon(file.mime)}
+            <span class="file-pill-name truncate">{file.name}</span>
+            <span class="file-pill-size">{formatBytes(file.byte_len)}</span>
+            <button
+              type="button"
+              class="file-pill-remove"
+              onclick={() => removePendingFile(file.id)}
+              aria-label={`Remove ${file.name}`}
+              disabled={busy}
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
     <div class="composer-main-row">
       <input
         bind:this={imageInputEl}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif"
+        accept={fileAttachBlocked
+          ? "image/png,image/jpeg,image/webp,image/gif"
+          : "image/png,image/jpeg,image/webp,image/gif,.wav,audio/wav,audio/x-wav,.pdf,application/pdf"}
         multiple
         class="hidden-file-input"
         onchange={handleFileInputChange}
@@ -3361,11 +3532,15 @@
             type="button"
             class="tray-icon-btn"
             onclick={() => imageInputEl?.click()}
-            disabled={busy || !selectedModel || pendingImages.length >= MAX_PENDING_IMAGES}
-            title={selectedSupportsVision
-              ? "Attach image (PNG, JPEG, WebP, GIF · or drag-and-drop / Cmd+V)"
-              : "Attach image (requires a Vision model)"}
-            aria-label="Attach image"
+            disabled={busy ||
+              !selectedModel ||
+              (pendingImages.length >= MAX_PENDING_IMAGES && (fileAttachBlocked !== null || pendingFiles.length >= MAX_PENDING_FILES))}
+            title={fileAttachBlocked
+              ? selectedSupportsVision
+                ? "Attach image (PNG, JPEG, WebP, GIF · or drag-and-drop / Cmd+V)"
+                : "Attach image (requires a Vision model)"
+              : `Attach an image, WAV audio or PDF (or drag-and-drop)${selectedSupportsVision ? "" : " · images need a Vision model"}`}
+            aria-label={fileAttachBlocked ? "Attach image" : "Attach file"}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
@@ -3938,9 +4113,11 @@
             <circle cx="8.5" cy="8.5" r="1.5" />
             <path d="m21 15-5-5L5 21" />
           </svg>
-          <strong>Drop screenshot or image to analyze</strong>
+          <strong>{fileAttachBlocked ? "Drop screenshot or image to analyze" : "Drop an image, WAV audio or PDF"}</strong>
           <span>
-            {#if selectedSupportsVision}
+            {#if !fileAttachBlocked}
+              WAV and PDF files up to 25 MiB go to LUCID Mesh tools · images need a Vision model
+            {:else if selectedSupportsVision}
               PNG, JPEG, WebP, or GIF · auto-sized for {selectedModel}
             {:else if firstVisionModel}
               PNG, JPEG, WebP, or GIF · switch to {firstVisionModel} with one click
@@ -4002,6 +4179,74 @@
       </div>
 
       <div class="topbar-right">
+        {#if showMeshPill}
+          <div class="mesh-wrap" bind:this={meshMenuEl}>
+            <button
+              type="button"
+              class="mesh-pill"
+              class:open={meshPopoverOpen}
+              class:idle={meshSummary.count === 0}
+              onclick={toggleMeshPopover}
+              aria-haspopup="dialog"
+              aria-expanded={meshPopoverOpen}
+              aria-label={`LUCID Mesh: ${meshSummary.count} ${meshSummary.count === 1 ? "capability" : "capabilities"} available to this chat`}
+              title="Capabilities this chat can use"
+            >
+              <span class="mesh-dot" aria-hidden="true"></span>
+              <span>Mesh · {meshSummary.count} {meshSummary.count === 1 ? "capability" : "capabilities"}</span>
+            </button>
+            {#if meshPopoverOpen}
+              <div class="mesh-popover" role="dialog" aria-label="LUCID Mesh capabilities">
+                <div class="mesh-popover-head">
+                  <div class="mesh-popover-title">
+                    <strong>LUCID Mesh</strong>
+                    <span>What this chat can use right now</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="mesh-refresh"
+                    onclick={refreshMesh}
+                    disabled={meshRefreshing}
+                    aria-label="Refresh capabilities"
+                  >
+                    <svg class:spinning={meshRefreshing} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71" />
+                      <path d="M13.25 2.75v2.5h-2.5" />
+                    </svg>
+                    <span>{meshRefreshing ? "Refreshing…" : "Refresh"}</span>
+                  </button>
+                </div>
+                {#each meshSummary.groups as group (group.route)}
+                  <section class="mesh-group" aria-label={group.label}>
+                    <div class="mesh-group-title">
+                      {group.label}{#if group.route === "public-pool"}<span class="mesh-group-hint">{" · asks before each use"}</span>{/if}
+                    </div>
+                    <ul class="mesh-list">
+                      {#each group.items as item (item.capability_id)}
+                        <li class="mesh-row">
+                          <span class="mesh-row-label">{item.label}</span>
+                          <span class="mesh-row-provider truncate" title={item.providers.join(", ")}>{item.providers.join(", ")}</span>
+                        </li>
+                      {/each}
+                    </ul>
+                  </section>
+                {:else}
+                  <p class="mesh-note">No capabilities are available to this chat.</p>
+                {/each}
+                {#if meshSummary.hiddenByLocalOnly > 0}
+                  <p class="mesh-note">
+                    Local Only hides {meshSummary.hiddenByLocalOnly}
+                    {meshSummary.hiddenByLocalOnly === 1 ? "capability" : "capabilities"} on other devices.
+                  </p>
+                {/if}
+                {#if publicPoolChat}
+                  <p class="mesh-note">Public Pool chats can't use Mesh tools.</p>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         {#if messages.length > 0}
           <button
             type="button"
@@ -4336,6 +4581,21 @@
                     >
                       <img src={imgSrc} alt={`Attached image ${idx + 1}`} />
                     </button>
+                  {/each}
+                </div>
+              {/if}
+              {#if message.files && message.files.length > 0}
+                <div class="message-files" aria-label="Attached files">
+                  {#each message.files as file, idx (idx)}
+                    <span
+                      class="file-chip"
+                      class:unavailable={!file.base64}
+                      title={`${fileSummary(file)} · ${file.ref}${file.base64 ? "" : " · not available after reopening this chat"}`}
+                    >
+                      {@render fileIcon(file.mime)}
+                      <span class="file-chip-name truncate">{file.name}</span>
+                      <span class="file-chip-ref">{file.ref}</span>
+                    </span>
                   {/each}
                 </div>
               {/if}
@@ -6459,6 +6719,187 @@
     max-width: 340px;
   }
 
+  /* Mesh pill & popover: live capabilities this chat can reach */
+  .mesh-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .mesh-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 560;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mesh-pill:hover,
+  .mesh-pill.open {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .mesh-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--green);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--green) 22%, transparent);
+  }
+
+  .mesh-pill.idle .mesh-dot {
+    background: var(--text-secondary);
+    box-shadow: none;
+  }
+
+  .mesh-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    width: 300px;
+    max-height: min(420px, 70vh);
+    overflow-y: auto;
+    padding: 10px 10px 8px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mesh-popover-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 2px;
+  }
+
+  .mesh-popover-title {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .mesh-popover-title strong {
+    font-size: 12.5px;
+    font-weight: 620;
+    color: var(--text);
+  }
+
+  .mesh-popover-title span,
+  .mesh-note {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .mesh-note {
+    margin: 0;
+    padding: 0 2px;
+  }
+
+  .mesh-refresh {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 540;
+    flex-shrink: 0;
+  }
+
+  .mesh-refresh:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .mesh-refresh svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .mesh-refresh svg.spinning {
+    animation: mesh-spin 0.9s linear infinite;
+  }
+
+  @keyframes mesh-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .mesh-group-title {
+    padding: 0 2px 3px;
+    font-size: 10.5px;
+    font-weight: 620;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+  }
+
+  .mesh-group-hint {
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  .mesh-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+  }
+
+  .mesh-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .mesh-row + .mesh-row {
+    border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  }
+
+  .mesh-row-label {
+    color: var(--text);
+    font-weight: 520;
+    flex-shrink: 0;
+  }
+
+  .mesh-row-provider {
+    min-width: 0;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    text-align: right;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mesh-refresh svg.spinning {
+      animation: none;
+    }
+  }
+
   .folder-pill {
     font-size: 11px;
     font-weight: 560;
@@ -8005,6 +8446,101 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
+    margin: 0 0 8px;
+  }
+
+  /* Audio & PDF attachments: composer pills and read-only message chips */
+  .pending-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+
+  .file-pill,
+  .file-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    font-size: 11.5px;
+    line-height: 1.2;
+    color: var(--text);
+  }
+
+  .file-pill {
+    max-width: 260px;
+    padding: 3px 3px 3px 9px;
+  }
+
+  .file-chip {
+    max-width: 240px;
+    padding: 3px 9px;
+  }
+
+  .file-chip.unavailable {
+    color: var(--text-secondary);
+    border-style: dashed;
+  }
+
+  .file-icon {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    color: var(--accent);
+  }
+
+  .file-chip.unavailable .file-icon {
+    color: var(--text-secondary);
+  }
+
+  .file-pill-name,
+  .file-chip-name {
+    min-width: 0;
+    font-weight: 520;
+  }
+
+  .file-pill-size,
+  .file-chip-ref {
+    flex-shrink: 0;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .file-pill-remove {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .file-pill-remove svg {
+    width: 11px;
+    height: 11px;
+  }
+
+  .file-pill-remove:hover:not(:disabled) {
+    color: var(--red);
+    background: var(--bg-subtle);
+  }
+
+  .message-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
     margin: 0 0 8px;
   }
 

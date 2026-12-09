@@ -94,6 +94,12 @@ export interface DaemonStatus {
     avg_tok_per_s?: number | null;
   } | null;
   providing_models: string[];
+  /**
+   * Phase B4: Public Pool traffic runs on a per-session ephemeral libp2p
+   * transport, isolated from this device's Trusted Circle PeerId. Absent
+   * when the daemon predates it; only an explicit `true` is shown.
+   */
+  public_ephemeral_active?: boolean;
   tor_socks5_active?: boolean;
   tor_socks5_proxy?: string | null;
   paused_reason: string | null;

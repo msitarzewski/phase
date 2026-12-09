@@ -7,13 +7,21 @@ import { describe, test } from "node:test";
 import {
   IMAGE_SEED_MAX,
   IMAGE_TOOL_NAME,
+  MAX_ATTACHMENT_NAME_CHARS,
   MAX_CAPABILITY_TEXT_BYTES,
+  MAX_CHAT_FILE_BYTES,
+  assignChatFileRefs,
   base64DecodedLength,
   capabilityIdForTool,
   capabilityRouteLabel,
   capabilityToolResult,
   capabilityVerificationLabel,
+  chatFileAttachmentBlocked,
+  chatFileMime,
+  chatFileProblem,
   chooseImageBackend,
+  collectCapabilityInputs,
+  displayProviderName,
   isMeshToolName,
   meshToolDefinitions,
   normalizeCapabilityCatalog,
@@ -21,8 +29,15 @@ import {
   parseImageToolArgs,
   parseMeshToolCall,
   publicSpilloverPrompt,
+  restoreChatFiles,
   runCapabilityWithConsent,
+  sanitizeAttachmentName,
+  storeChatFiles,
+  summarizeMeshCapabilities,
+  validateChatFile,
   type CapabilityArtifact,
+  type CapabilityInputMessage,
+  type ChatFileAttachment,
   type CapabilityCatalog,
   type CapabilityEntry,
   type CapabilityInputRef,
@@ -843,5 +858,362 @@ describe("artifact media checks", () => {
     assert.equal(formatLatency(840), "840 ms");
     assert.equal(formatLatency(4100), "4.1 s");
     assert.equal(formatLatency(-1), "—");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Audio and PDF attachments
+
+const ascii = (text: string) => new TextEncoder().encode(text);
+/** A minimal RIFF/WAVE header followed by `extra` bytes. */
+function wavBytes(extra = 8): Uint8Array {
+  const bytes = new Uint8Array(12 + extra);
+  bytes.set(ascii("RIFF"), 0);
+  bytes.set(ascii("WAVE"), 8);
+  return bytes;
+}
+const PDF_BYTES = ascii("%PDF-1.7\n%âãÏÓ\n1 0 obj\n<<>>\nendobj\n");
+
+describe("audio and PDF attachment checks", () => {
+  test("types come from the declared MIME, else the extension; images stay on the image path", () => {
+    assert.equal(chatFileMime("talk.wav", "audio/wav"), "audio/wav");
+    assert.equal(chatFileMime("talk.wav", "audio/x-wav"), "audio/x-wav");
+    assert.equal(chatFileMime("talk.wav", "audio/wave"), "audio/wav");
+    assert.equal(chatFileMime("talk.WAV", ""), "audio/wav");
+    assert.equal(chatFileMime("scan.pdf", "application/pdf"), "application/pdf");
+    assert.equal(chatFileMime("scan.PDF", "application/octet-stream"), "application/pdf");
+    for (const [name, type] of [
+      ["photo.png", "image/png"],
+      ["song.mp3", "audio/mpeg"],
+      ["notes.txt", "text/plain"],
+      // A declared type wins over a misleading extension.
+      ["fake.pdf", "image/png"],
+      ["noext", ""],
+    ] as const) {
+      assert.equal(chatFileMime(name, type), null, `${name} ${type}`);
+    }
+  });
+
+  test("WAV needs RIFF....WAVE and PDF needs %PDF- at the start", () => {
+    const wav = validateChatFile({ name: "meeting.wav", type: "audio/wav", size: 0 }, wavBytes());
+    assert.deepEqual(wav, { ok: true, name: "meeting.wav", mime: "audio/wav", kind: "audio", byte_len: 20 });
+    const xwav = validateChatFile({ name: "m.wav", type: "audio/x-wav", size: 0 }, wavBytes());
+    assert.equal(xwav.ok && xwav.mime, "audio/x-wav");
+    const pdf = validateChatFile({ name: "report.pdf", type: "application/pdf", size: 0 }, PDF_BYTES);
+    assert.deepEqual(pdf, { ok: true, name: "report.pdf", mime: "application/pdf", kind: "pdf", byte_len: PDF_BYTES.length });
+    assert.equal(bytesMatchMime("application/pdf", PDF_BYTES), true);
+
+    // A real DOM File keeps name and type as prototype getters.
+    const domFile = new File([wavBytes()], "standup.wav", { type: "audio/wav" });
+    assert.deepEqual(validateChatFile(domFile, wavBytes()), {
+      ok: true,
+      name: "standup.wav",
+      mime: "audio/wav",
+      kind: "audio",
+      byte_len: 20,
+    });
+    assert.equal(chatFileProblem(new File([PDF_BYTES], "r.pdf", { type: "application/pdf" })), null);
+
+    const webpAsWav = wavBytes();
+    webpAsWav.set(ascii("WEBP"), 8);
+    const spoofs: [string, string, Uint8Array, RegExp][] = [
+      ["meeting.wav", "audio/wav", PDF_BYTES, /isn't a valid WAV file/],
+      ["meeting.wav", "audio/wav", webpAsWav, /isn't a valid WAV file/],
+      ["meeting.wav", "audio/wav", ascii("RIFF\0\0\0\0WAV"), /isn't a valid WAV file/],
+      ["meeting.wav", "audio/wav", ascii("RIFX\0\0\0\0WAVEfmt "), /isn't a valid WAV file/],
+      ["report.pdf", "application/pdf", PNG, /isn't a valid PDF document/],
+      ["report.pdf", "application/pdf", wavBytes(), /isn't a valid PDF document/],
+      ["report.pdf", "application/pdf", ascii(" %PDF-1.7"), /isn't a valid PDF document/],
+      ["report.pdf", "application/pdf", ascii("%PDF1.7 no dash"), /isn't a valid PDF document/],
+      ["report.pdf", "", ascii("%PD"), /isn't a valid PDF document/],
+    ];
+    for (const [name, type, bytes, error] of spoofs) {
+      const result = validateChatFile({ name, type, size: 0 }, bytes);
+      assert.equal(result.ok, false, `${name} ${new TextDecoder().decode(bytes.subarray(0, 12))}`);
+      assert.match((result as { error: string }).error, error);
+    }
+    assert.match(
+      (validateChatFile({ name: "song.mp3", type: "audio/mpeg", size: 0 }, ascii("ID3")) as { error: string }).error,
+      /isn't a WAV audio file or PDF document/,
+    );
+  });
+
+  test("25 MiB cap, checked before reading and again on the bytes read", () => {
+    assert.equal(MAX_CHAT_FILE_BYTES, 25 * 1024 * 1024);
+    assert.equal(chatFileProblem({ name: "a.wav", type: "audio/wav", size: MAX_CHAT_FILE_BYTES }), null);
+    assert.match(
+      chatFileProblem({ name: "a.wav", type: "audio/wav", size: MAX_CHAT_FILE_BYTES + 1 })!,
+      /limited to 25 MiB/,
+    );
+    assert.match(chatFileProblem({ name: "a.pdf", type: "application/pdf", size: 0 })!, /is empty/);
+    // The size the file claims never matters once its bytes are read.
+    const atCap = new Uint8Array(MAX_CHAT_FILE_BYTES);
+    atCap.set(ascii("%PDF-"));
+    assert.equal(validateChatFile({ name: "a.pdf", type: "application/pdf", size: 1 }, atCap).ok, true);
+    const over = new Uint8Array(MAX_CHAT_FILE_BYTES + 1);
+    over.set(ascii("%PDF-"));
+    const result = validateChatFile({ name: "a.pdf", type: "application/pdf", size: 1 }, over);
+    assert.equal(result.ok, false);
+    assert.match((result as { error: string }).error, /25\.0 MiB\. Audio and PDF attachments are limited to 25 MiB/);
+  });
+
+  test("names are single-line, bounded and free of hidden or delimiter characters", () => {
+    const rlo = String.fromCharCode(0x202e);
+    const zwsp = String.fromCharCode(0x200b);
+    const lineSep = String.fromCharCode(0x2028);
+    assert.equal(sanitizeAttachmentName(`evil${rlo}fdp.wav`), "evilfdp.wav");
+    assert.equal(sanitizeAttachmentName(`a${zwsp}b${lineSep}c\n\td.pdf`), "ab c d.pdf");
+    assert.equal(sanitizeAttachmentName('say "hi" [now] <x> `y` {z}.wav'), "say hi now x y z.wav");
+    assert.equal(sanitizeAttachmentName("C:\\Users\\me\\Desktop\\memo.pdf"), "memo.pdf");
+    assert.equal(sanitizeAttachmentName("/tmp/../../etc/clip.wav"), "clip.wav");
+    assert.equal(sanitizeAttachmentName("   "), "attachment");
+    assert.equal(sanitizeAttachmentName(undefined), "attachment");
+    const long = sanitizeAttachmentName(`${"x".repeat(200)}.pdf`);
+    assert.equal(Array.from(long).length, MAX_ATTACHMENT_NAME_CHARS);
+    assert.ok(long.endsWith("….pdf"));
+    // Errors quote the sanitized name, never the raw one.
+    const error = chatFileProblem({ name: `x${rlo}.exe`, type: "", size: 10 })!;
+    assert.ok(!error.includes(rlo));
+  });
+
+  test("Tor mode and Public Pool chats refuse files; private chats accept them", () => {
+    assert.match(chatFileAttachmentBlocked({ torLocked: true, publicPoolChat: false })!, /Tor mode/);
+    assert.match(chatFileAttachmentBlocked({ torLocked: true, publicPoolChat: true })!, /Tor mode/);
+    assert.match(chatFileAttachmentBlocked({ torLocked: false, publicPoolChat: true })!, /private model/);
+    assert.equal(chatFileAttachmentBlocked({ torLocked: false, publicPoolChat: false }), null);
+  });
+});
+
+const PNG_URL = `data:image/png;base64,${encodeBase64(PNG)}`;
+const WAV_B64 = encodeBase64(wavBytes());
+const PDF_B64 = encodeBase64(PDF_BYTES);
+
+function file(ref: string, mime: string, base64?: string, name = `${ref}.bin`): ChatFileAttachment {
+  return { ref, name, mime, byte_len: 20, ...(base64 ? { base64 } : {}) };
+}
+
+describe("capability input refs", () => {
+  test("image, audio and PDF refs number stably across turns and the pending turn", () => {
+    const speech: CapabilityArtifact = {
+      capability_id: "audio.speak",
+      model_id: "piper",
+      output_mime: "audio/wav",
+      output_base64: WAV_B64,
+      artifact_sha256: SHA,
+      byte_len: 20,
+      route: "local",
+      verification: "local",
+      provider_name: "LUCID",
+      latency_ms: 10,
+    };
+    const history: CapabilityInputMessage[] = [
+      { role: "user", images: [PNG_URL], files: [file("audio-1", "audio/wav", WAV_B64, "standup.wav")] },
+      { role: "assistant", capabilityArtifacts: [{ artifact: speech, ref: "artifact-1" }] },
+      // A WebP still takes a number, though no capability can read it.
+      { role: "user", images: ["data:image/webp;base64,UklGRg=="], files: [file("pdf-1", "application/pdf", PDF_B64)] },
+    ];
+    const pending = assignChatFileRefs(history, [
+      { name: "b.wav", mime: "audio/x-wav", byte_len: 20, base64: WAV_B64 },
+      { name: "c.pdf", mime: "application/pdf", byte_len: 20, base64: PDF_B64 },
+      { name: "d.wav", mime: "audio/wav", byte_len: 20, base64: WAV_B64 },
+    ]);
+    assert.deepEqual(pending.map((f) => f.ref), ["audio-2", "pdf-2", "audio-3"]);
+    const inputs = collectCapabilityInputs(history, { images: [PNG_URL], files: pending });
+    assert.deepEqual(
+      inputs.map((input) => input.ref),
+      ["image-1", "audio-1", "artifact-1", "pdf-1", "image-3", "audio-2", "pdf-2", "audio-3"],
+    );
+    assert.equal(inputs.find((input) => input.ref === "audio-1")!.label, "audio file standup.wav attached by the user");
+    assert.equal(inputs.find((input) => input.ref === "pdf-2")!.mime, "application/pdf");
+
+    // Once sent, the same files keep the same refs on the next turn.
+    const next = [...history, { role: "user", images: [PNG_URL], files: pending }];
+    assert.deepEqual(
+      collectCapabilityInputs(next).map((input) => input.ref),
+      ["image-1", "audio-1", "artifact-1", "pdf-1", "image-3", "audio-2", "pdf-2", "audio-3"],
+    );
+    assert.deepEqual(assignChatFileRefs(next, [{ name: "e.pdf", mime: "application/pdf", byte_len: 1 }]).map((f) => f.ref), ["pdf-3"]);
+  });
+
+  test("files reopened from history keep their numbers but offer no bytes", () => {
+    const reopened = restoreChatFiles(storeChatFiles([file("audio-4", "audio/wav", WAV_B64, "old.wav")]));
+    assert.deepEqual(reopened, [{ ref: "audio-4", name: "old.wav", mime: "audio/wav", byte_len: 20 }]);
+    const history: CapabilityInputMessage[] = [{ role: "user", files: reopened }];
+    assert.deepEqual(collectCapabilityInputs(history), []);
+    // The next audio file never reuses a reopened ref.
+    assert.deepEqual(assignChatFileRefs(history, [{ name: "n.wav", mime: "audio/wav", byte_len: 1 }]).map((f) => f.ref), ["audio-5"]);
+  });
+
+  test("malformed, mismatched, duplicate or assistant-side file refs are never offered", () => {
+    const history: CapabilityInputMessage[] = [
+      {
+        role: "user",
+        files: [
+          file("pdf-1", "audio/wav", WAV_B64),
+          file("audio-0", "audio/wav", WAV_B64),
+          file("image-1", "audio/wav", WAV_B64),
+          file("audio-1", "audio/mpeg", WAV_B64),
+          file("audio-2", "audio/wav", "not base64!"),
+          file("audio-3", "audio/wav", WAV_B64),
+          file("audio-3", "audio/wav", WAV_B64),
+        ],
+      },
+      { role: "assistant", files: [file("pdf-9", "application/pdf", PDF_B64)] },
+    ];
+    assert.deepEqual(collectCapabilityInputs(history).map((input) => input.ref), ["audio-3"]);
+  });
+
+  test("only the manifest metadata is stored; restored entries are re-checked", () => {
+    const stored = storeChatFiles([file("audio-1", "audio/wav", WAV_B64, "a.wav"), file("pdf-1", "application/pdf", PDF_B64, "b.pdf")]);
+    assert.deepEqual(stored, [
+      { ref: "audio-1", name: "a.wav", mime: "audio/wav", byte_len: 20 },
+      { ref: "pdf-1", name: "b.pdf", mime: "application/pdf", byte_len: 20 },
+    ]);
+    assert.ok(!JSON.stringify(stored).includes(WAV_B64));
+    assert.ok(!JSON.stringify(stored).includes(PDF_B64));
+    assert.equal(storeChatFiles([]), undefined);
+    assert.equal(storeChatFiles(undefined), undefined);
+    assert.deepEqual(
+      restoreChatFiles([
+        { ref: "audio-1", name: "ok.wav", mime: "audio/wav", byte_len: 5 },
+        { ref: "pdf-1", name: "x.pdf", mime: "audio/wav", byte_len: 5 },
+        { ref: "pdf-2", name: "x.pdf", mime: "application/pdf", byte_len: 0 },
+        { ref: "pdf-3", name: "x.pdf", mime: "application/pdf", byte_len: MAX_CHAT_FILE_BYTES + 1 },
+        { ref: "pdf-4", name: "x.pdf", mime: "application/pdf", byte_len: 5, base64: PDF_B64 },
+        "junk",
+      ]),
+      [
+        { ref: "audio-1", name: "ok.wav", mime: "audio/wav", byte_len: 5 },
+        // Bytes in a stored entry are ignored, never revived.
+        { ref: "pdf-4", name: "x.pdf", mime: "application/pdf", byte_len: 5 },
+      ],
+    );
+    assert.equal(restoreChatFiles("audio-1"), undefined);
+  });
+
+  test("tools list the files they can read; definitions carry refs, never bytes", () => {
+    const providers = catalog(
+      entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav", "audio/x-wav"] }),
+      entry({ capability_id: "document.ocr", output_mime: "text/markdown", input_mimes: ["image/png", "application/pdf"] }),
+    );
+    const inputs = collectCapabilityInputs([], {
+      images: [PNG_URL],
+      files: [file("audio-1", "audio/x-wav", WAV_B64, "call.wav"), file("pdf-1", "application/pdf", PDF_B64, "scan.pdf")],
+    });
+    const tools = meshToolDefinitions(providers, { localOnly: false, inputs });
+    assert.deepEqual(tools.map((tool) => tool.name), ["mesh_transcribe", "mesh_ocr"]);
+    assert.deepEqual(definitionOf(tools[0]!).parameters.properties.input.enum, ["audio-1"]);
+    assert.deepEqual(definitionOf(tools[1]!).parameters.properties.input.enum, ["image-1", "pdf-1"]);
+    const json = JSON.stringify(tools);
+    assert.ok(json.includes("call.wav") && json.includes("scan.pdf"));
+    for (const bytes of [WAV_B64, PDF_B64, encodeBase64(PNG)]) assert.ok(!json.includes(bytes));
+    // The parsed call carries the bytes to the capability, not to the model.
+    const parsed = parseMeshToolCall("mesh_ocr", { input: "pdf-1" }, inputs, { catalog: providers, localOnly: false });
+    assert.deepEqual(parsed.input, { ref: "pdf-1", label: "PDF document scan.pdf attached by the user", mime: "application/pdf", base64: PDF_B64 });
+  });
+
+  test("Local Only offers a file only to providers on this device", () => {
+    const circleOnly = catalog(
+      entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav"], route: "trusted-circle", source: "peer" }),
+    );
+    const inputs = collectCapabilityInputs([], { files: [file("audio-1", "audio/wav", WAV_B64)] });
+    assert.deepEqual(meshToolDefinitions(circleOnly, { localOnly: true, inputs }), []);
+    assert.throws(
+      () => parseMeshToolCall("mesh_transcribe", { input: "audio-1" }, inputs, { catalog: circleOnly, localOnly: true }),
+      /needs an input from this chat: none available/,
+    );
+    assert.deepEqual(meshToolDefinitions(circleOnly, { localOnly: false, inputs }).map((tool) => tool.name), ["mesh_transcribe"]);
+    const local = catalog(entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav"] }));
+    assert.deepEqual(meshToolDefinitions(local, { localOnly: true, inputs }).map((tool) => tool.name), ["mesh_transcribe"]);
+    // A file over the provider's own limit is not offered to it.
+    const small = catalog(entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav"], max_input_bytes: 10 }));
+    assert.deepEqual(meshToolDefinitions(small, { localOnly: true, inputs }), []);
+  });
+});
+
+describe("Mesh pill summary", () => {
+  const PEER_ID = "12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo";
+  const raw = (overrides: Partial<CapabilityEntry>) => entry(overrides);
+
+  test("groups live capabilities by route, most private first, with provider names", () => {
+    const summary = summarizeMeshCapabilities(
+      normalizeCapabilityCatalog(
+        catalog(
+          raw({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav"], provider_name: "Racksworth" }),
+          raw({ capability_id: "document.ocr", output_mime: "text/markdown", input_mimes: ["application/pdf"], provider_name: "Racksworth" }),
+          raw({ capability_id: "image.generate", output_mime: "image/png", provider_name: "LUMEN", source: "native" }),
+          raw({ capability_id: "image.generate", output_mime: "image/png", provider_name: "Racksworth" }),
+          raw({ capability_id: "audio.speak", output_mime: "audio/wav", route: "trusted-circle", source: "peer", provider_name: "Studio Mac" }),
+          raw({ capability_id: "audio.transcribe", output_mime: "text/plain", route: "trusted-circle", source: "peer", provider_name: "Studio Mac" }),
+          raw({ capability_id: "video.generate", output_mime: "video/mp4", route: "public-pool", source: "peer", provider_name: "Public capability provider" }),
+          // Not routable: never counted.
+          raw({ capability_id: "image.upscale", output_mime: "image/webp" }),
+        ),
+      ),
+      { localOnly: false },
+    );
+    assert.equal(summary.count, 5);
+    assert.equal(summary.hiddenByLocalOnly, 0);
+    assert.deepEqual(
+      summary.groups.map((group) => [group.label, group.items.map((item) => `${item.label}: ${item.providers.join(", ")}`)]),
+      [
+        ["Local", ["Image generation: LUMEN, Racksworth", "OCR: Racksworth", "Transcription: Racksworth"]],
+        ["Trusted Circle", ["Speech: Studio Mac", "Transcription: Studio Mac"]],
+        ["Public Pool", ["Video: Public capability provider"]],
+      ],
+    );
+  });
+
+  test("Local Only shows only this device and says how much it hides", () => {
+    const summary = summarizeMeshCapabilities(
+      catalog(
+        raw({ capability_id: "audio.transcribe", output_mime: "text/plain" }),
+        raw({ capability_id: "audio.speak", output_mime: "audio/wav", route: "trusted-circle", source: "peer" }),
+        raw({ capability_id: "video.generate", output_mime: "video/mp4", route: "public-pool", source: "peer" }),
+      ),
+      { localOnly: true },
+    );
+    assert.equal(summary.count, 1);
+    assert.deepEqual(summary.groups.map((group) => group.route), ["local"]);
+    assert.equal(summary.hiddenByLocalOnly, 2);
+    assert.deepEqual(summarizeMeshCapabilities(catalog(), { localOnly: false }), { count: 0, groups: [], hiddenByLocalOnly: 0 });
+  });
+
+  test("never shows a PeerId, IP address or multiaddr as a provider name", () => {
+    const leaks = [
+      PEER_ID,
+      `Studio ${PEER_ID}`,
+      "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+      "192.168.1.20",
+      "node at 10.0.0.7:4001",
+      "/ip4/100.64.0.9/tcp/4001",
+      "/dns4/relay.example/udp/4001/quic-v1",
+      "fe80::1",
+      "2001:db8:85a3:0:0:8a2e:370:7334",
+    ];
+    const entries = leaks.map((provider_name, i) =>
+      raw({
+        capability_id: `custom.cap${String.fromCharCode(97 + i)}`,
+        output_mime: "text/plain",
+        route: i % 2 === 0 ? "trusted-circle" : "public-pool",
+        source: "peer",
+        provider_name,
+      }),
+    );
+    const summary = summarizeMeshCapabilities(normalizeCapabilityCatalog(catalog(...entries)), { localOnly: false });
+    assert.equal(summary.count, leaks.length);
+    const shown = JSON.stringify(summary);
+    for (const leak of [PEER_ID, "QmYwAPJzv5", "192.168", "10.0.0.7", "100.64.0.9", "/ip4/", "/dns4/", "fe80", "2001:db8"]) {
+      assert.ok(!shown.includes(leak), leak);
+    }
+    assert.deepEqual(
+      [...new Set(summary.groups.flatMap((group) => group.items.flatMap((item) => item.providers)))].sort(),
+      ["Public capability provider", "Trusted Circle device"],
+    );
+    // Ordinary studio and device names are kept.
+    for (const name of ["Racksworth", "Kitchen iMac", "Studio 2", "LUMEN", "RTX 5060 Ti box"]) {
+      assert.equal(displayProviderName({ provider_name: name, route: "trusted-circle" }), name);
+    }
+    assert.equal(displayProviderName({ provider_name: "  ", route: "local" }), "This device");
   });
 });

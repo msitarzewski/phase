@@ -32,6 +32,11 @@ const MAX_FOLDERS: usize = 50;
 const MAX_FOLDER_NAME_CHARS: usize = 48;
 const MAX_THREAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 120;
+/// Audio and PDF attachment metadata per message. The bytes are never stored.
+const MAX_MESSAGE_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_NAME_CHARS: usize = 64;
+/// The `phase-protocol` capability input cap (`capabilities.rs`).
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatHistoryConfig {
@@ -93,12 +98,91 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// An audio or PDF file attached to a user message, as Desktop Chat shows it
+/// after a reload: ref, display name, type and size. Never the file's bytes,
+/// which stay in memory for the session only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAttachment {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub name: String,
+    pub mime: String,
+    pub byte_len: u64,
+}
+
+impl StoredAttachment {
+    /// `audio-N` for WAV, `pdf-N` for PDF; a bounded single-line name.
+    fn is_valid(&self) -> bool {
+        let kind = match self.mime.as_str() {
+            "audio/wav" | "audio/x-wav" => "audio",
+            "application/pdf" => "pdf",
+            _ => return false,
+        };
+        let ref_ok = self
+            .reference
+            .strip_prefix(kind)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| {
+                (1..=4).contains(&n.len())
+                    && !n.starts_with('0')
+                    && n.bytes().all(|b| b.is_ascii_digit())
+            });
+        let name_chars = self.name.chars().count();
+        ref_ok
+            && (1..=MAX_ATTACHMENT_NAME_CHARS).contains(&name_chars)
+            && !self
+                .name
+                .chars()
+                .any(|ch| ch.is_control() || is_format_char(ch))
+            && (1..=MAX_ATTACHMENT_BYTES).contains(&self.byte_len)
+    }
+}
+
+/// Bidi overrides, zero-width and other invisible format characters.
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
+/// Invalid or excess entries (from a newer or edited file, or a buggy
+/// client) are dropped instead of making the whole thread unreadable.
+fn deserialize_attachments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<StoredAttachment>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<StoredAttachment>(item).ok())
+        .filter(StoredAttachment::is_valid)
+        .take(MAX_MESSAGE_ATTACHMENTS)
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredChatMessage {
     pub role: String,
     pub content: String,
     #[serde(default)]
     pub images: Vec<String>,
+    /// Audio and PDF attachment metadata; never the files themselves.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_attachments"
+    )]
+    pub attachments: Vec<StoredAttachment>,
     #[serde(default)]
     pub in_history: bool,
     #[serde(default)]
@@ -778,6 +862,7 @@ mod tests {
                     role: "user".to_string(),
                     content: content.to_string(),
                     images: Vec::new(),
+                    attachments: Vec::new(),
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -795,6 +880,7 @@ mod tests {
                     role: "assistant".to_string(),
                     content: "Here is the Mermaid architecture diagram.".to_string(),
                     images: Vec::new(),
+                    attachments: Vec::new(),
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -858,6 +944,82 @@ mod tests {
             assert_eq!(message.kind, None);
             assert!(!message.truncated);
         }
+    }
+
+    #[test]
+    fn attachment_metadata_round_trips_and_invalid_entries_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = sample_thread(&Uuid::new_v4().to_string(), "", "Transcribe this");
+        let attachments: Vec<StoredAttachment> = serde_json::from_value(serde_json::json!([
+            { "ref": "audio-1", "name": "meeting.wav", "mime": "audio/wav", "byte_len": 1_234_567 },
+            { "ref": "pdf-2", "name": "Q3 report.pdf", "mime": "application/pdf", "byte_len": 42 },
+        ]))
+        .unwrap();
+        thread.messages[0].attachments = attachments.clone();
+        let saved = save_thread_to_dir(dir.path(), thread).unwrap();
+        let raw = fs::read_to_string(thread_file_path(dir.path(), &saved.id).unwrap()).unwrap();
+        assert_eq!(
+            raw.matches("\"attachments\"").count(),
+            1,
+            "messages without attachments omit the field"
+        );
+        assert!(raw.contains("\"ref\": \"audio-1\""));
+        let loaded: StoredChatThread = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.messages[0].attachments, attachments);
+        assert!(loaded.messages[1].attachments.is_empty());
+
+        let too_big = MAX_ATTACHMENT_BYTES + 1;
+        let message: StoredChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "hi",
+            "attachments": [
+                { "ref": "audio-1", "name": "ok.wav", "mime": "audio/x-wav", "byte_len": 10 },
+                // Wrong prefix for the type, zero and leading-zero numbers.
+                { "ref": "pdf-1", "name": "a.wav", "mime": "audio/wav", "byte_len": 10 },
+                { "ref": "audio-0", "name": "a.wav", "mime": "audio/wav", "byte_len": 10 },
+                { "ref": "audio-01", "name": "a.wav", "mime": "audio/wav", "byte_len": 10 },
+                // Unsupported type, size bounds, hidden characters, missing fields.
+                { "ref": "pdf-3", "name": "a.png", "mime": "image/png", "byte_len": 10 },
+                { "ref": "pdf-4", "name": "big.pdf", "mime": "application/pdf", "byte_len": too_big },
+                { "ref": "pdf-5", "name": "empty.pdf", "mime": "application/pdf", "byte_len": 0 },
+                { "ref": "pdf-6", "name": "evil\u{202e}fdp.exe", "mime": "application/pdf", "byte_len": 10 },
+                { "ref": "pdf-7", "name": "line\nbreak.pdf", "mime": "application/pdf", "byte_len": 10 },
+                { "ref": "pdf-8", "name": "x".repeat(MAX_ATTACHMENT_NAME_CHARS + 1), "mime": "application/pdf", "byte_len": 10 },
+                { "ref": "pdf-9", "mime": "application/pdf", "byte_len": 10 },
+                "not an object",
+                { "ref": "pdf-10", "name": "ok.pdf", "mime": "application/pdf", "byte_len": 10 },
+            ],
+        }))
+        .unwrap();
+        let refs: Vec<&str> = message
+            .attachments
+            .iter()
+            .map(|a| a.reference.as_str())
+            .collect();
+        assert_eq!(refs, ["audio-1", "pdf-10"]);
+
+        // A malformed field never makes the thread unreadable, and the count is bounded.
+        for attachments in [
+            serde_json::json!("audio-1"),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let message: StoredChatMessage = serde_json::from_value(serde_json::json!({
+                "role": "user",
+                "content": "hi",
+                "attachments": attachments,
+            }))
+            .unwrap();
+            assert!(message.attachments.is_empty());
+        }
+        let many: Vec<serde_json::Value> = (1..=20)
+            .map(|n| serde_json::json!({ "ref": format!("pdf-{n}"), "name": "a.pdf", "mime": "application/pdf", "byte_len": 1 }))
+            .collect();
+        let message: StoredChatMessage = serde_json::from_value(
+            serde_json::json!({ "role": "user", "content": "hi", "attachments": many }),
+        )
+        .unwrap();
+        assert_eq!(message.attachments.len(), MAX_MESSAGE_ATTACHMENTS);
     }
 
     #[test]

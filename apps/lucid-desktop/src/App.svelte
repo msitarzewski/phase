@@ -4863,7 +4863,17 @@
             <div class="card compact">
               <div class="toggle-row">
                 <div>
-                  <div class="row-label">Use Public Community Pool</div>
+                  <div class="row-label">
+                    Use Public Community Pool
+                    {#if overview.status.public_ephemeral_active === true}
+                      <span
+                        class="chip sharing ephemeral-chip"
+                        title="Public Pool traffic uses a per-session transport identity, separate from this device's Trusted Circle PeerId."
+                      >
+                        Ephemeral transport active · PeerId isolated
+                      </span>
+                    {/if}
+                  </div>
                   <div class="row-help">
                     Opt in to chat on community-contributed text models when no local or Trusted Circle model is available. Prompts run pseudonymously (Public Pool · Pseudonymous); local tools and images are disabled.
                     {#if overview.status.public_consume_enabled && (overview.status.public_pool_stats?.providers_online ?? 0) > 0}
@@ -6727,6 +6737,12 @@
   .chip.sharing {
     background: rgba(40, 167, 69, 0.16);
     color: var(--green);
+  }
+
+  .ephemeral-chip {
+    margin-left: 6px;
+    vertical-align: 1px;
+    font-weight: 560;
   }
 
   .sidebar-footer {
