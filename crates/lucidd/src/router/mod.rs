@@ -405,6 +405,9 @@ pub struct Router {
     /// Slice-quorum plans, when this coordinator splits models across
     /// trusted-circle helpers automatically.
     cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
+    /// Budgeted canary qualifier for public-pool providers before sending
+    /// real user chats to an untested stranger.
+    canary_qualifier: Option<Arc<crate::public_guard::CanaryQualifier>>,
 }
 
 pub(crate) const VISION_BACKEND_REFUSAL_PREFIX: &str =
@@ -510,6 +513,7 @@ impl Router {
             in_flight_by_peer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             slot_queue: None,
             cluster_quorum: None,
+            canary_qualifier: None,
         }
     }
 
@@ -556,6 +560,93 @@ impl Router {
     pub fn with_public_config(mut self, config: Arc<crate::node_config::NodeConfigStore>) -> Self {
         self.public_config = Some(config);
         self
+    }
+
+    /// Attach a budgeted canary qualifier so new public-pool providers pass
+    /// a deterministic probe before receiving real user prompts.
+    pub fn with_canary_qualifier(
+        mut self,
+        qualifier: Arc<crate::public_guard::CanaryQualifier>,
+    ) -> Self {
+        self.canary_qualifier = Some(qualifier);
+        self
+    }
+
+    /// Classify a [`RouteDecision`] into the separated [`RouteClass`] for
+    /// `X-Lucid-Route` response provenance.
+    pub fn route_class_for_decision(
+        &self,
+        decision: &RouteDecision,
+    ) -> crate::public_guard::RouteClass {
+        match &decision.via {
+            RouteVia::Local => crate::public_guard::RouteClass::Local,
+            RouteVia::TrustedCircleSharded => crate::public_guard::RouteClass::TrustedCircleSharded,
+            RouteVia::Peer { peer_id } => match self.classify_remote_provider(peer_id) {
+                Some(PeerTier::PublicPool) => crate::public_guard::RouteClass::PublicPool,
+                Some(PeerTier::TrustedCircle) => crate::public_guard::RouteClass::TrustedCircle,
+                Some(PeerTier::Local) => crate::public_guard::RouteClass::Local,
+                None => crate::public_guard::RouteClass::Unknown,
+            },
+            RouteVia::Refused { .. } => crate::public_guard::RouteClass::Unknown,
+        }
+    }
+
+    /// Route strictly to an eligible, routable Public Pool provider for
+    /// `model_id`, never falling back to local or Trusted Circle capacity
+    /// and never populating multi-stranger failover chains.
+    pub async fn route_public_only(&self, model_id: &str) -> (RouteDecision, Option<ModelCid>) {
+        if !self.public_consuming() {
+            return (
+                RouteDecision {
+                    local_only: false,
+                    via: RouteVia::Refused {
+                        reason: "public community pool consumption is disabled".to_string(),
+                    },
+                    model_id: model_id.to_string(),
+                    fallback_peers: Vec::new(),
+                    explanation: "public_consume_enabled is false".to_string(),
+                },
+                None,
+            );
+        }
+        let remote_alias = normalize_model_alias(model_id).unwrap_or_else(|_| model_id.to_string());
+        let authorized_issuers = self.authorized_issuers();
+        let offers = self
+            .registry
+            .find_public_pool_peers_by_model_id(&remote_alias)
+            .await;
+        let candidates: Vec<_> = self
+            .eligible_remote_candidates(offers, &authorized_issuers, true)
+            .into_iter()
+            .filter(|(peer, _)| {
+                self.peer_tier(peer, &authorized_issuers) == Some(PeerTier::PublicPool)
+            })
+            .collect();
+        let (peers, ranking_explanation) = self.rank_remote_candidates(candidates).await;
+        if let Some((peer_id, caps)) = peers.into_iter().next() {
+            return (
+                RouteDecision {
+                    local_only: false,
+                    via: RouteVia::Peer { peer_id },
+                    model_id: caps.model_id,
+                    fallback_peers: Vec::new(),
+                    explanation: ranking_explanation,
+                },
+                Some(caps.model_cid),
+            );
+        }
+        (
+            RouteDecision {
+                local_only: false,
+                via: RouteVia::Refused {
+                    reason: format!("no public-pool providers serving model '{model_id}'"),
+                },
+                model_id: model_id.to_string(),
+                fallback_peers: Vec::new(),
+                explanation: ranking_explanation,
+            },
+            None,
+        )
     }
 
     fn public_consuming(&self) -> bool {
@@ -1286,9 +1377,9 @@ impl Router {
         let mut allowed = peers
             .into_iter()
             .zip(assessments)
-            .filter(|(_, assessment)| assessment.class != AssessmentClass::Blocked)
+            .filter(|(_, assessment)| assessment.class.is_routable())
             .collect::<Vec<_>>();
-        let blocked_count = peer_ids.len().saturating_sub(allowed.len());
+        let excluded_count = peer_ids.len().saturating_sub(allowed.len());
         let in_flight_snapshot = self
             .in_flight_by_peer
             .lock()
@@ -1326,9 +1417,9 @@ impl Router {
         let selected_explanation = allowed
             .first()
             .map(|(_, assessment)| assessment.explanation.as_str())
-            .unwrap_or("no candidate remained after local operator blocks");
+            .unwrap_or("no candidate remained after local operator blocks and quarantine");
         let explanation = format!(
-            "local evidence ordered {} candidates; filtered {blocked_count} operator-blocked peer(s); one cold-start fallback is promoted when available; selected assessment: {selected_explanation}",
+            "local evidence ordered {} candidates; filtered {excluded_count} blocked/quarantined peer(s); one cold-start fallback is promoted when available; selected assessment: {selected_explanation}",
             allowed.len()
         );
         (
@@ -1708,6 +1799,167 @@ impl Router {
             .await
     }
 
+    async fn ensure_public_canary_qualified(
+        &self,
+        peer_id: PeerId,
+        model_id: &str,
+        model_cid: &str,
+    ) -> Result<(), RouterError> {
+        let Some(qualifier) = &self.canary_qualifier else {
+            return Ok(());
+        };
+        let now = unix_time_ms();
+        match qualifier
+            .admit(&peer_id, model_id, now)
+            .map_err(|_| RouterError::Refused {
+                reason: "public provider canary qualification failed".into(),
+            })? {
+            crate::public_guard::CanaryAdmission::Qualified { .. } => Ok(()),
+            crate::public_guard::CanaryAdmission::AwaitingProbe { .. }
+            | crate::public_guard::CanaryAdmission::BudgetExhausted { .. } => {
+                Err(RouterError::Refused {
+                    reason: "public provider is awaiting canary qualification".into(),
+                })
+            }
+            crate::public_guard::CanaryAdmission::Probe(probe) => {
+                let mut sampling = phase_protocol::SamplingParams::default();
+                sampling
+                    .params
+                    .insert("temperature".to_string(), "0".to_string());
+                sampling
+                    .params
+                    .insert("seed".to_string(), probe.seed.to_string());
+                let probe_spec = JobSpec::Inference(phase_protocol::InferenceJobSpec {
+                    model_cid: model_cid.to_string(),
+                    messages: vec![phase_protocol::ChatMessage {
+                        role: phase_protocol::ChatRole::User,
+                        content: probe.prompt.clone(),
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        name: None,
+                    }],
+                    prompt: None,
+                    resume_from: None,
+                    sampling,
+                    max_tokens: Some(probe.max_output_tokens),
+                    stream: true,
+                    tools: Vec::new(),
+                    tool_choice: None,
+                    parallel_tool_calls: None,
+                });
+                let probe_manifest = phase_manifest::ManifestBuilder::new(probe_spec)
+                    .expires_at(chrono::Utc::now() + chrono::Duration::minutes(2))
+                    .sign_with(&self.identity)
+                    .map_err(|e| RouterError::Relay(format!("sign canary probe: {e}")))?;
+                let probe_timeout = qualifier.config().probe_timeout;
+                let (text, completion, receipt_verified) = match self
+                    .execute_via_peer_live(
+                        peer_id,
+                        probe_manifest.clone(),
+                        probe_timeout,
+                        PeerTier::PublicPool,
+                    )
+                    .await
+                {
+                    Ok((handle, mut stream, initial_ver)) => {
+                        let mut text = String::new();
+                        let mut completion = crate::public_guard::CanaryCompletion::Stop;
+                        let mut errored = false;
+                        while let Some(ev) = futures::StreamExt::next(&mut stream).await {
+                            match ev {
+                                JobEvent::Output(chunk) => {
+                                    if let Ok(s) = std::str::from_utf8(&chunk.data) {
+                                        if text.len().saturating_add(s.len()) <= 4096 {
+                                            text.push_str(s);
+                                        }
+                                    }
+                                }
+                                JobEvent::Final { result, error } => {
+                                    if error.is_some() {
+                                        errored = true;
+                                        completion = crate::public_guard::CanaryCompletion::Error;
+                                    } else {
+                                        completion = match result.completion {
+                                            phase_protocol::Completion::Stop => {
+                                                crate::public_guard::CanaryCompletion::Stop
+                                            }
+                                            phase_protocol::Completion::Length => {
+                                                crate::public_guard::CanaryCompletion::Length
+                                            }
+                                            phase_protocol::Completion::Cancelled => {
+                                                crate::public_guard::CanaryCompletion::Cancelled
+                                            }
+                                            phase_protocol::Completion::Error
+                                            | phase_protocol::Completion::ToolCalls
+                                            | _ => {
+                                                errored = true;
+                                                crate::public_guard::CanaryCompletion::Error
+                                            }
+                                        };
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let final_ver = match handle.finish().await {
+                            Ok(_) => ReceiptVerification::Verified,
+                            Err(_) => {
+                                if initial_ver == ReceiptVerification::Verified {
+                                    ReceiptVerification::Verified
+                                } else {
+                                    ReceiptVerification::Failed
+                                }
+                            }
+                        };
+                        (
+                            text,
+                            if errored {
+                                crate::public_guard::CanaryCompletion::Error
+                            } else {
+                                completion
+                            },
+                            final_ver == ReceiptVerification::Verified,
+                        )
+                    }
+                    Err(_) => (
+                        String::new(),
+                        crate::public_guard::CanaryCompletion::Error,
+                        false,
+                    ),
+                };
+                let reply = crate::public_guard::CanaryReply {
+                    text: &text,
+                    reported_model: None,
+                    completion,
+                    receipt_verified,
+                };
+                match qualifier
+                    .record_reply(&peer_id, model_id, probe.probe_id, &reply, unix_time_ms())
+                    .map_err(|_| RouterError::Refused {
+                        reason: "public provider canary check failed".into(),
+                    })? {
+                    crate::public_guard::CanaryVerdict::Pass { .. } => Ok(()),
+                    crate::public_guard::CanaryVerdict::Fail(failure) => {
+                        if failure.is_integrity_failure() {
+                            self.record_remote_outcome(
+                                peer_id,
+                                &probe_manifest,
+                                EVIDENCE_PROTOCOL_LIVE,
+                                EvidenceOutcome::CanaryQualificationFailure,
+                                None,
+                            )
+                            .await;
+                        }
+                        Err(RouterError::Refused {
+                            reason: "public provider failed canary qualification".into(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     async fn execute_via_peer_for_tier(
         &self,
         peer_id: PeerId,
@@ -1733,19 +1985,25 @@ impl Router {
             let JobSpec::Inference(spec) = &job.payload else {
                 unreachable!("text job validated")
             };
-            if !self
+            let matched_model_id = self
                 .registry
                 .public_pool_offers()
                 .await
-                .iter()
-                .any(|(peer, caps)| *peer == peer_id && caps.model_cid.to_hex() == spec.model_cid)
-                || self.peer_tier(&peer_id, &self.authorized_issuers())
-                    != Some(PeerTier::PublicPool)
-            {
+                .into_iter()
+                .find(|(peer, caps)| *peer == peer_id && caps.model_cid.to_hex() == spec.model_cid)
+                .map(|(_, caps)| caps.model_id);
+            let Some(matched_model_id) = matched_model_id else {
+                return Err(RouterError::Refused {
+                    reason: "public provider offer is no longer eligible".into(),
+                });
+            };
+            if self.peer_tier(&peer_id, &self.authorized_issuers()) != Some(PeerTier::PublicPool) {
                 return Err(RouterError::Refused {
                     reason: "public provider offer is no longer eligible".into(),
                 });
             }
+            self.ensure_public_canary_qualified(peer_id, &matched_model_id, &spec.model_cid)
+                .await?;
         }
         match self
             .execute_via_peer_live(peer_id, job.clone(), RELAY_TIMEOUT, tier)

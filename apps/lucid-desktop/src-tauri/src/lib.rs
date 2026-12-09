@@ -367,12 +367,30 @@ fn read_log_tail_since(log_path: &Path, offset: u64) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn identity_file_path(state_dir: &Path) -> PathBuf {
+    if configured_tor_socks5_proxy().ok().flatten().is_some() {
+        state_dir.join("tor-identity.key")
+    } else {
+        state_dir.join("identity.key")
+    }
+}
+
 fn identity_lock_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("identity.key.lock")
+    let mut name = identity_file_path(state_dir)
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("identity.key"))
+        .to_os_string();
+    name.push(".lock");
+    state_dir.join(name)
 }
 
 fn identity_pid_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("identity.key.pid")
+    let mut name = identity_file_path(state_dir)
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("identity.key"))
+        .to_os_string();
+    name.push(".pid");
+    state_dir.join(name)
 }
 
 /// Non-blocking probe checking whether another `lucidd` currently holds
@@ -465,7 +483,7 @@ fn find_conflicting_lucidd_pids(state_dir: &Path) -> Vec<u32> {
     }
     #[cfg(unix)]
     if pids.is_empty() {
-        let identity_marker = state_dir.join("identity.key");
+        let identity_marker = identity_file_path(state_dir);
         let identity_str = identity_marker.to_string_lossy();
         if let Ok(output) = std::process::Command::new("/bin/ps")
             .args(["-axo", "pid=,comm=,args="])
@@ -598,7 +616,12 @@ impl AppController {
             .join(format!("control-{}.token", uuid::Uuid::new_v4().simple()));
         write_private_file(&token_path, token.as_bytes())?;
 
-        let identity_path = self.state_dir.join("identity.key");
+        let tor_proxy = configured_tor_socks5_proxy()?;
+        let identity_path = if tor_proxy.is_some() {
+            self.state_dir.join("tor-identity.key")
+        } else {
+            self.state_dir.join("identity.key")
+        };
         let policy_path = self.state_dir.join("policy.toml");
         let node_config_path = self.state_dir.join("node.toml");
         let (artifact_dir, is_custom_storage) = prefs.effective_artifact_dir(&self.state_dir);
@@ -659,7 +682,7 @@ impl AppController {
         cmd.args(llama_spawn_args(&prefs));
 
         // Optional fail-closed Tor SOCKS5 Join-Only mode (validated strictly).
-        if let Some(tor_proxy) = configured_tor_socks5_proxy()? {
+        if let Some(tor_proxy) = tor_proxy {
             cmd.arg("--tor-socks5").arg(tor_proxy.to_string());
             cmd.arg("--mode").arg("consume-only");
         }
@@ -888,6 +911,10 @@ struct SettingsPatch {
     onboarding_completed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     providing_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_consume_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_donate_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     manual_pause: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2216,6 +2243,16 @@ async fn update_settings(
     settings: SettingsPatch,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
+    if settings.public_donate_enabled == Some(true)
+        && configured_tor_socks5_proxy()
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Err(
+            "Public pool donation is disabled while Tor SOCKS5 Join-Only mode is active."
+                .to_string(),
+        );
+    }
     let context_size = settings
         .llama_ctx_size
         .map(validate_llama_ctx_size)
@@ -4362,6 +4399,14 @@ mod tests {
             "cluster_auto_split": false
         });
         assert_eq!(parse(set.clone()).daemon_payload().unwrap(), Some(set));
+        let public_pool = json!({
+            "public_consume_enabled": true,
+            "public_donate_enabled": false
+        });
+        assert_eq!(
+            parse(public_pool.clone()).daemon_payload().unwrap(),
+            Some(public_pool)
+        );
         assert!(parse(json!({"cluster_helper_budget_bytes": 0}))
             .daemon_payload()
             .is_err());

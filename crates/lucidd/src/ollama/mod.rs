@@ -916,9 +916,18 @@ fn compute_slice_percentages(
 /// rather than route to a peer.
 pub const HEADER_LOCAL_ONLY: &str = "x-lucid-local-only";
 
+/// Opt-in HTTP request header restricting dispatch strictly to eligible
+/// Public Pool providers (used by the stateless web chat gateway; refuses
+/// local and Trusted Circle fallback, tools, and images).
+pub const HEADER_PUBLIC_ONLY: &str = "x-lucid-public-only";
+
 /// HTTP response header advertising where the request was actually
-/// served. `local` or `peer`; omitted on Refused.
+/// served. `local`, `trusted-circle-sharded`, `peer`, or `public-pool`;
+/// omitted on Refused.
 pub const HEADER_ROUTED_VIA: &str = "x-lucid-routed-via";
+
+/// Separated route & verification provenance headers (Wave 2 B2+B3).
+pub use crate::public_guard::{HEADER_ROUTE, HEADER_VERIFICATION, TERMINAL_VERIFICATION};
 
 /// SEC-05: HTTP response header reporting whether a peer-served job's signed
 /// receipt verified and bound to the dispatched job + peer. `true` / `false` /
@@ -996,11 +1005,14 @@ fn loopback_cors() -> CorsLayer {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             HeaderName::from_static(HEADER_LOCAL_ONLY),
+            HeaderName::from_static(HEADER_PUBLIC_ONLY),
         ])
         .expose_headers([
             HeaderName::from_static("x-phase-worker"),
             HeaderName::from_static(HEADER_RESOLVED_MODEL),
             HeaderName::from_static(HEADER_ROUTED_VIA),
+            HeaderName::from_static(HEADER_ROUTE),
+            HeaderName::from_static(HEADER_VERIFICATION),
             HeaderName::from_static(HEADER_ROUTE_EXPLANATION),
             HeaderName::from_static(HEADER_RECEIPT_VERIFIED),
             HeaderName::from_static(HEADER_TRUST_LABEL),
@@ -1011,8 +1023,18 @@ fn loopback_cors() -> CorsLayer {
 /// Parse `X-Lucid-Local-Only`. Anything that looks truthy ("1", "true",
 /// "yes", case-insensitive) flips the flag. Absent / empty → false.
 fn parse_local_only(headers: &HeaderMap) -> bool {
+    parse_truthy_header(headers, HEADER_LOCAL_ONLY)
+}
+
+/// Parse `X-Lucid-Public-Only`. When true, chat endpoints route strictly to
+/// eligible Public Pool providers and refuse local/Trusted-Circle fallback.
+fn parse_public_only(headers: &HeaderMap) -> bool {
+    parse_truthy_header(headers, HEADER_PUBLIC_ONLY)
+}
+
+fn parse_truthy_header(headers: &HeaderMap, name: &str) -> bool {
     headers
-        .get(HEADER_LOCAL_ONLY)
+        .get(name)
         .and_then(|v| v.to_str().ok())
         .map(|s| {
             matches!(
@@ -1457,6 +1479,7 @@ fn public_route_explanation(input: &str) -> String {
     public
 }
 
+#[cfg(test)]
 fn public_routed_via(decision: &RouteDecision) -> Option<String> {
     match decision.via {
         RouteVia::Local => Some("local".to_string()),
@@ -1468,6 +1491,54 @@ fn public_routed_via(decision: &RouteDecision) -> Option<String> {
         RouteVia::Peer { .. } => Some("peer".to_string()),
         RouteVia::Refused { .. } => None,
     }
+}
+
+fn public_routed_via_for_router(
+    router: &crate::router::Router,
+    decision: &RouteDecision,
+) -> Option<String> {
+    match router.route_class_for_decision(decision) {
+        crate::public_guard::RouteClass::Local => Some("local".to_string()),
+        crate::public_guard::RouteClass::TrustedCircleSharded => Some(
+            crate::shard_plan::ShardTrustTier::TrustedCircle
+                .trust_label()
+                .to_string(),
+        ),
+        crate::public_guard::RouteClass::TrustedCircle => Some("peer".to_string()),
+        crate::public_guard::RouteClass::PublicPool => Some("public-pool".to_string()),
+        crate::public_guard::RouteClass::Unknown => None,
+    }
+}
+
+fn route_class_from_routed_via(routed_via: Option<&str>) -> crate::public_guard::RouteClass {
+    match routed_via {
+        Some("local") => crate::public_guard::RouteClass::Local,
+        Some("trusted-circle-sharded") => crate::public_guard::RouteClass::TrustedCircleSharded,
+        Some("peer") => crate::public_guard::RouteClass::TrustedCircle,
+        Some(v) if v.starts_with("peer:") => crate::public_guard::RouteClass::TrustedCircle,
+        Some("public-pool") => crate::public_guard::RouteClass::PublicPool,
+        _ => crate::public_guard::RouteClass::Unknown,
+    }
+}
+
+fn verification_state_for_result(
+    route: crate::public_guard::RouteClass,
+    verification: ReceiptVerification,
+    trust_label: Option<TrustLabel>,
+) -> crate::public_guard::VerificationState {
+    use crate::public_guard::{RouteClass, VerificationState};
+    let candidate = match (route, verification, trust_label) {
+        (RouteClass::Local, _, _) => VerificationState::Local,
+        (_, ReceiptVerification::Verified, Some(TrustLabel::RemoteSpotChecked)) => {
+            VerificationState::SpotChecked
+        }
+        (_, ReceiptVerification::Verified, _) => VerificationState::ReceiptVerified,
+        (RouteClass::PublicPool, ReceiptVerification::Pending, _) => {
+            VerificationState::CanaryQualified
+        }
+        _ => VerificationState::Unknown,
+    };
+    candidate.earned_on(route)
 }
 
 fn public_dispatch_error(error: &RouterError) -> &'static str {
@@ -2103,6 +2174,8 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "onboarding_completed": node_cfg.onboarding_completed,
             "providing_enabled": if tor_socks5_active { false } else { node_cfg.providing_enabled },
             "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
+            "public_consume_enabled": node_cfg.public_consume_enabled,
+            "public_donate_enabled": if tor_socks5_active { false } else { node_cfg.public_donate_enabled },
             "tor_socks5_active": tor_socks5_active,
             "tor_socks5_proxy": state.tor_socks5_proxy,
             "device_name": node_cfg.device_name,
@@ -2892,6 +2965,64 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         }));
     }
 
+    if node_cfg.public_consume_enabled {
+        let public_offers = state.registry.public_pool_offers().await;
+        let mut by_cid: std::collections::BTreeMap<
+            String,
+            (
+                crate::registry::ModelCapabilities,
+                std::collections::HashSet<phase_net::PeerId>,
+            ),
+        > = std::collections::BTreeMap::new();
+        for (peer, caps) in public_offers {
+            if state.router.classify_remote_provider(&peer)
+                != Some(crate::router::PeerTier::PublicPool)
+            {
+                continue;
+            }
+            by_cid
+                .entry(caps.model_cid.to_hex())
+                .and_modify(|(_, peers)| {
+                    peers.insert(peer);
+                })
+                .or_insert_with(|| {
+                    let mut peers = std::collections::HashSet::new();
+                    peers.insert(peer);
+                    (caps, peers)
+                });
+        }
+        for (cid_hex, (caps, peers)) in by_cid {
+            let name = caps.model_id.clone();
+            if !seen_names.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            entries.push(serde_json::json!({
+                "id": name,
+                "name": caps.model_id,
+                "cid": cid_hex,
+                "source": "public_pool",
+                "public_pool": true,
+                "size_bytes": 0,
+                "quantization": caps.quantization,
+                "peer_count": peers.len(),
+                "on_device": false,
+                "available_locally": false,
+                "providing": false,
+                "can_request": true,
+                "supports_vision": false,
+                "modalities": ["text"],
+                "fits_local": false,
+                "fits_pool": true,
+                "fits_hardware": true,
+                "pool_mode": "local",
+                "required_slices": serde_json::Value::Null,
+                "online_slices": serde_json::Value::Null,
+                "shortfall_bytes": 0,
+                "local_path": serde_json::Value::Null,
+            }));
+        }
+    }
+
     control_response(
         StatusCode::OK,
         serde_json::json!({
@@ -3596,6 +3727,12 @@ struct SettingsUpdateRequest {
     /// Explicit user consent to share local compute with authorized peers.
     #[serde(default)]
     providing_enabled: Option<bool>,
+    /// Independent opt-in to consume whole-model text inference from the public community pool.
+    #[serde(default)]
+    public_consume_enabled: Option<bool>,
+    /// Independent opt-in to donate idle whole-model text capacity to the public community pool.
+    #[serde(default)]
+    public_donate_enabled: Option<bool>,
     /// Friendly human-readable name for this device (`null` or empty resets to OS name).
     #[serde(default, deserialize_with = "present_or_null")]
     device_name: Option<Option<String>>,
@@ -3628,12 +3765,13 @@ async fn handle_control_settings(
     if state.tor_socks5_proxy.is_some()
         && (req.providing_enabled == Some(true)
             || req.cluster_enabled == Some(true)
-            || req.serve_model_content == Some(true))
+            || req.serve_model_content == Some(true)
+            || req.public_donate_enabled == Some(true))
     {
         return control_response(
             StatusCode::CONFLICT,
             serde_json::json!({
-                "error": "Providing, cluster sharing, and model-content serving are disabled while --tor-socks5 Join-Only mode is active."
+                "error": "Providing, public donation, cluster sharing, and model-content serving are disabled while --tor-socks5 Join-Only mode is active."
             }),
         );
     }
@@ -3704,6 +3842,12 @@ async fn handle_control_settings(
         }
         if let Some(providing) = req.providing_enabled {
             cfg.providing_enabled = providing;
+        }
+        if let Some(public_consume) = req.public_consume_enabled {
+            cfg.public_consume_enabled = public_consume;
+        }
+        if let Some(public_donate) = req.public_donate_enabled {
+            cfg.public_donate_enabled = public_donate;
         }
         if let Some(name_opt) = req.device_name.clone() {
             cfg.device_name = name_opt
@@ -3829,6 +3973,12 @@ async fn handle_control_settings(
                 if req.providing_enabled.is_some() {
                     cfg.providing_enabled = prev_cfg.providing_enabled;
                 }
+                if req.public_consume_enabled.is_some() {
+                    cfg.public_consume_enabled = prev_cfg.public_consume_enabled;
+                }
+                if req.public_donate_enabled.is_some() {
+                    cfg.public_donate_enabled = prev_cfg.public_donate_enabled;
+                }
                 if req.device_name.is_some() {
                     cfg.device_name = prev_cfg.device_name.clone();
                 }
@@ -3865,11 +4015,17 @@ async fn handle_control_settings(
         }
     }
 
+    if prev_cfg.public_consume_enabled && !node_cfg.public_consume_enabled {
+        state.registry.clear_public_pool();
+    }
+
     control_response(
         StatusCode::OK,
         serde_json::json!({
             "onboarding_completed": node_cfg.onboarding_completed,
             "providing_enabled": node_cfg.providing_enabled,
+            "public_consume_enabled": node_cfg.public_consume_enabled,
+            "public_donate_enabled": if state.tor_socks5_proxy.is_some() { false } else { node_cfg.public_donate_enabled },
             "serve_model_content": node_cfg.serve_model_content,
             "cluster_enabled": node_cfg.cluster_enabled,
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,
@@ -4675,6 +4831,23 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
             }
         }
         Err(error) => tracing::debug!(%error, "network model catalog unavailable"),
+    }
+    if state.node_config.snapshot().public_consume_enabled {
+        let public_offers = state.registry.public_pool_offers().await;
+        for (peer, caps) in public_offers {
+            if state.router.classify_remote_provider(&peer)
+                != Some(crate::router::PeerTier::PublicPool)
+            {
+                continue;
+            }
+            if !known.insert(caps.model_cid) {
+                continue;
+            }
+            let mut tag = tag_model_from_caps_with_size(None, &caps);
+            tag.model = caps.model_cid.to_hex();
+            tag.x_lucid_access = Some("public-pool");
+            models.push(tag);
+        }
     }
     models.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.model.cmp(&b.model)));
     Json(TagsResponse { models })
@@ -5578,7 +5751,7 @@ async fn handle_generate(
             }
         };
     let model = resolved.as_deref().unwrap_or(&model);
-    let routed_via = public_routed_via(&decision);
+    let routed_via = public_routed_via_for_router(&state.router, &decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
         model,
@@ -5586,7 +5759,7 @@ async fn handle_generate(
         match routed_via.as_deref() {
             Some("local") => Some("local"),
             Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
-            Some("peer") => Some("remote-pending"),
+            Some("peer") | Some("public-pool") => Some("remote-pending"),
             _ => None,
         },
     );
@@ -5725,6 +5898,12 @@ async fn handle_generate(
             completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await;
         if let Some(label) = final_label {
             set_trust_label(&mut resp, label);
+            set_verification_header(
+                &mut resp,
+                routed_via.as_deref(),
+                finished_receipt.verification,
+                Some(label),
+            );
         }
         telemetry_guard.finish(
             terminal.done_reason(),
@@ -5888,19 +6067,44 @@ async fn handle_chat(
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
 
     let local_only = parse_local_only(&headers);
+    let public_only = parse_public_only(&headers);
+    if local_only && public_only {
+        telemetry_guard.fail_unresolved("refused");
+        return invalid_request_response(
+            "x-lucid-local-only and x-lucid-public-only cannot both be set",
+        );
+    }
+    if public_only && (uses_tools || uses_images) {
+        telemetry_guard.fail_unresolved("refused");
+        return invalid_request_response(
+            "public-pool requests accept whole-model text-only prompts",
+        );
+    }
 
     // Route decision (M5). Refusals short-circuit to 503 before we
     // build a manifest or touch a worker.
-    let (decision, model_cid, resolved) =
+    let (decision, model_cid, resolved) = if public_only {
+        let (decision, cid) = state.router.route_public_only(&model).await;
+        if let RouteVia::Refused { reason } = &decision.via {
+            telemetry_guard.fail_unresolved("refused");
+            return refused_response(reason);
+        }
+        let Some(cid) = cid else {
+            telemetry_guard.fail_unresolved("refused");
+            return refused_response("model CID resolution failed");
+        };
+        (decision, cid.to_hex(), None)
+    } else {
         match route_job(&state, &model, local_only, uses_tools, uses_images, true).await {
             Ok(route) => route,
             Err(response) => {
                 telemetry_guard.fail_unresolved("refused");
                 return *response;
             }
-        };
+        }
+    };
     let model = resolved.as_deref().unwrap_or(&model);
-    let routed_via = public_routed_via(&decision);
+    let routed_via = public_routed_via_for_router(&state.router, &decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
         model,
@@ -5908,7 +6112,7 @@ async fn handle_chat(
         match routed_via.as_deref() {
             Some("local") => Some("local"),
             Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
-            Some("peer") => Some("remote-pending"),
+            Some("peer") | Some("public-pool") => Some("remote-pending"),
             _ => None,
         },
     );
@@ -6079,6 +6283,12 @@ async fn handle_chat(
             completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await;
         if let Some(label) = final_label {
             set_trust_label(&mut resp, label);
+            set_verification_header(
+                &mut resp,
+                routed_via.as_deref(),
+                finished_receipt.verification,
+                Some(label),
+            );
         }
         telemetry_guard.finish(
             terminal.done_reason(),
@@ -6362,7 +6572,7 @@ async fn run_embedding(
     // Route decision. Refusals short-circuit to 503 before we build a
     // manifest or touch a worker — identical to handle_chat.
     let (decision, model_cid, _) = route_job(state, model, local_only, false, false, false).await?;
-    let routed_via = public_routed_via(&decision);
+    let routed_via = public_routed_via_for_router(&state.router, &decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     tracing::info!(
         routed_via = routed_via.as_deref().unwrap_or("unknown"),
@@ -7111,6 +7321,14 @@ fn apply_result_headers(
             resp.headers_mut().insert(HEADER_ROUTED_VIA, value);
         }
     }
+    let route_class = route_class_from_routed_via(routed_via);
+    if route_class != crate::public_guard::RouteClass::Unknown {
+        resp.headers_mut().insert(
+            HEADER_ROUTE,
+            HeaderValue::from_static(route_class.as_header_value()),
+        );
+    }
+    set_verification_header(resp, routed_via, verification, None);
     if let Some(verification) = verification.header_value() {
         if let Ok(value) = verification.parse() {
             resp.headers_mut().insert(HEADER_RECEIPT_VERIFIED, value);
@@ -7121,6 +7339,20 @@ fn apply_result_headers(
             resp.headers_mut().insert(HEADER_ROUTE_EXPLANATION, value);
         }
     }
+}
+
+fn set_verification_header(
+    resp: &mut Response,
+    routed_via: Option<&str>,
+    verification: ReceiptVerification,
+    trust_label: Option<TrustLabel>,
+) {
+    let route_class = route_class_from_routed_via(routed_via);
+    let state = verification_state_for_result(route_class, verification, trust_label);
+    resp.headers_mut().insert(
+        HEADER_VERIFICATION,
+        HeaderValue::from_static(state.as_header_value()),
+    );
 }
 
 fn execution_failure_response(
@@ -7259,6 +7491,11 @@ async fn stream_terminal_trust_label(
     }
     let label = completed_trust_label(routed_via, receipt, spot_check).await?;
     value[TERMINAL_TRUST_LABEL] = serde_json::Value::String(label.as_str().to_string());
+    let route_class = route_class_from_routed_via(routed_via);
+    let verification_state =
+        verification_state_for_result(route_class, receipt.verification, Some(label));
+    value[TERMINAL_VERIFICATION] =
+        serde_json::Value::String(verification_state.as_header_value().to_string());
     Some(label)
 }
 

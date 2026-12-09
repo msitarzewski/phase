@@ -73,6 +73,8 @@ export interface DaemonStatus {
   cluster_exclude_local?: boolean;
   onboarding_completed: boolean;
   providing_enabled: boolean;
+  public_consume_enabled?: boolean;
+  public_donate_enabled?: boolean;
   providing_models: string[];
   tor_socks5_active?: boolean;
   tor_socks5_proxy?: string | null;
@@ -144,6 +146,7 @@ export interface ModelEntry {
   name: string;
   cid: string | null;
   source: string;
+  public_pool?: boolean;
   size_bytes: number;
   quantization: string | null;
   peer_count: number;
@@ -506,6 +509,8 @@ export const lucidApi = {
   updateSettings: (settings: {
     onboarding_completed?: boolean;
     providing_enabled?: boolean;
+    public_consume_enabled?: boolean;
+    public_donate_enabled?: boolean;
     manual_pause?: boolean;
     auto_pause_on_battery?: boolean;
     thermal_limit_c?: number | null;

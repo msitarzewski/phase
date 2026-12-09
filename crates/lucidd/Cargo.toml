@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 readme = "README.md"
 include = [
+    "assets/**",
     "src/**",
     "tests/**",
     "systemd/**",

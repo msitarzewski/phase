@@ -416,6 +416,23 @@ struct Cli {
     #[arg(long = "tor-socks5", value_name = "HOST:PORT")]
     tor_socks5: Option<String>,
 
+    /// Optional listen address for the stateless public-pool browser chat
+    /// gateway (Wave 3, e.g. `127.0.0.1:8080`). Serves a zero-login web chat
+    /// UI backed strictly by public-pool providers with per-IP rate limiting
+    /// and zero prompt logging.
+    #[arg(long = "web-gateway-listen", value_name = "HOST:PORT")]
+    web_gateway_listen: Option<SocketAddr>,
+
+    /// Optional immediate reverse-proxy IP trusted for rightmost
+    /// `X-Forwarded-For` extraction on `--web-gateway-listen`. Off by default.
+    #[arg(long = "web-gateway-trusted-proxy", value_name = "IP")]
+    web_gateway_trusted_proxy: Option<std::net::IpAddr>,
+
+    /// Use a fresh in-memory Ed25519 identity (never written to disk) for
+    /// stateless consume-only / public-pool web gateway deployments.
+    #[arg(long, default_value_t = false)]
+    ephemeral_identity: bool,
+
     /// Multiaddrs of bootstrap peers to dial on startup. Repeatable.
     /// Format: `/ip4/x.x.x.x/tcp/<port>/p2p/<peer-id>` or
     /// `/dns4/host/tcp/<port>/p2p/<peer-id>`. Without bootstraps, a node
@@ -1662,6 +1679,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.llama_ctx_size == 0 || cli.llama_ctx_size > u32::MAX as usize {
         return Err("--llama-ctx-size must be in 1..=4294967295".into());
     }
+    if cli.web_gateway_trusted_proxy.is_some() && cli.web_gateway_listen.is_none() {
+        return Err("--web-gateway-trusted-proxy requires --web-gateway-listen".into());
+    }
+    if cli.web_gateway_listen.is_some() && tor_socks5_active {
+        return Err("--web-gateway-listen cannot be combined with --tor-socks5".into());
+    }
 
     let port: u16 = std::env::var("LUCIDD_PORT")
         .ok()
@@ -1819,22 +1842,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => default_identity_path()
             .map_err(|e| format!("could not resolve default identity path: {e}"))?,
     };
-    let node_identity = if effective_mode == NodeMode::Infrastructure && !cli.init_identity {
-        NodeIdentity::load(&identity_path).map_err(|e| {
-            format!(
-                "infrastructure mode requires an existing identity at {} (run `lucidd init-identity` or pass `--init-identity` once on initial setup): {e}",
-                identity_path.display()
-            )
-        })?
+    let (node_identity, _identity_lock) = if cli.ephemeral_identity {
+        if effective_mode != NodeMode::ConsumeOnly {
+            return Err("--ephemeral-identity requires --mode consume-only".into());
+        }
+        tracing::info!("using fresh in-memory ephemeral identity (no key written to disk)");
+        (NodeIdentity::generate(), None)
     } else {
-        NodeIdentity::load_or_create(&identity_path)
-            .map_err(|e| format!("identity load_or_create({identity_path:?}): {e}"))?
+        let identity = if effective_mode == NodeMode::Infrastructure && !cli.init_identity {
+            NodeIdentity::load(&identity_path).map_err(|e| {
+                format!(
+                    "infrastructure mode requires an existing identity at {} (run `lucidd init-identity` or pass `--init-identity` once on initial setup): {e}",
+                    identity_path.display()
+                )
+            })?
+        } else {
+            NodeIdentity::load_or_create(&identity_path)
+                .map_err(|e| format!("identity load_or_create({identity_path:?}): {e}"))?
+        };
+        let lock = acquire_identity_instance_lock(&identity_path)?;
+        tracing::info!(
+            path = %identity_path.display(),
+            "identity loaded (phase-net will log the libp2p peer-id on swarm init)"
+        );
+        (identity, Some(lock))
     };
-    let _identity_lock = acquire_identity_instance_lock(&identity_path)?;
-    tracing::info!(
-        path = %identity_path.display(),
-        "identity loaded (phase-net will log the libp2p peer-id on swarm init)"
-    );
 
     // Merge explicit --bootstrap-peer args, persisted node.toml bootstrap_peers
     // fallback, and DNS-resolved records from --bootstrap-dns. In --tor-socks5
@@ -2756,6 +2788,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enabled: cli.redundant_verification_permille > 0,
         sample_cap_permille: cli.redundant_verification_permille,
     };
+    let canary_qualifier = Arc::new(
+        lucidd::public_guard::CanaryQualifier::new(lucidd::public_guard::CanaryConfig::default())
+            .map_err(|e| format!("failed to initialize canary qualifier: {e}"))?,
+    );
     let router = LucidRouter::new(
         local_worker.clone(),
         registry.clone(),
@@ -2765,6 +2801,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_remote_access(Some(consumer.clone()), cli.allow_open_peers)
     .with_public_config(node_config_store.clone())
+    .with_canary_qualifier(canary_qualifier)
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
     .with_resident_models(resident_models.clone())
     .with_evidence_runtime(evidence)
@@ -3075,6 +3112,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "lucidd listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound_http_port = listener.local_addr()?.port();
+    let web_gateway = if let Some(gw_addr) = cli.web_gateway_listen {
+        let gw_listener = tokio::net::TcpListener::bind(gw_addr).await?;
+        let backend = Arc::new(
+            lucidd::web_gateway::LoopbackGatewayBackend::new(bound_http_port)
+                .map_err(|e| format!("failed to initialize web gateway backend: {e}"))?,
+        );
+        let gw_config = lucidd::web_gateway::WebGatewayConfig {
+            trusted_proxy: cli.web_gateway_trusted_proxy,
+            ..Default::default()
+        };
+        let gw_state = lucidd::web_gateway::WebGatewayState::new(backend, gw_config)
+            .map_err(|e| format!("failed to initialize web gateway state: {e}"))?;
+        let gw_router = lucidd::web_gateway::build_web_gateway_router(gw_state);
+        tracing::info!(
+            listen = %gw_listener.local_addr()?,
+            "stateless public-pool web chat gateway listening"
+        );
+        Some((gw_listener, gw_router))
+    } else {
+        None
+    };
 
     // Run local model verification and installed-catalog restoration right
     // after the HTTP socket is open so desktop and CLI clients connect
@@ -3221,9 +3280,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let exit_on_stdin_eof = cli.exit_on_stdin_eof;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let gw_task = web_gateway.map(|(gw_listener, gw_router)| {
+        let mut gw_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let service = gw_router.into_make_service_with_connect_info::<SocketAddr>();
+            if let Err(err) = axum::serve(gw_listener, service)
+                .with_graceful_shutdown(async move {
+                    let _ = gw_shutdown.wait_for(|v| *v).await;
+                })
+                .await
+            {
+                tracing::error!(error = %err, "web chat gateway server exited with error");
+            }
+        })
+    });
+    tokio::spawn(async move {
+        shutdown_signal(exit_on_stdin_eof).await;
+        let _ = shutdown_tx.send(true);
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal(exit_on_stdin_eof).await;
+            let _ = shutdown_rx.wait_for(|v| *v).await;
             ac_sleep_guard.shutdown().await;
             // Withdraw the trusted-circle bridge and kill and reap the
             // auto-managed ggml-rpc-server first, rather than after HTTP
@@ -3235,6 +3313,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .await?;
+    if let Some(task) = gw_task {
+        let _ = task.await;
+    }
     tracing::info!("lucidd shutdown complete");
     Ok(())
 }

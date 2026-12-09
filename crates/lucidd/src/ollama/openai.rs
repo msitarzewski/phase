@@ -353,9 +353,22 @@ pub(super) async fn handle_chat_completions(
     let stream_mode = job.stream;
     let telemetry_guard = monitor.telemetry.begin("chat", "resolving");
     let local_only = parse_local_only(&headers);
+    let public_only = parse_public_only(&headers);
+    if local_only && public_only {
+        telemetry_guard.fail_unresolved("refused");
+        return bad_request("x-lucid-local-only and x-lucid-public-only cannot both be set");
+    }
+    if public_only && (uses_tools || uses_images) {
+        telemetry_guard.fail_unresolved("refused");
+        return bad_request("public-pool requests accept whole-model text-only prompts");
+    }
 
-    let (decision, cid, resolved) =
-        select_chat_route(&state, &model, local_only, uses_tools, uses_images).await;
+    let (decision, cid, resolved) = if public_only {
+        let (decision, cid) = state.router.route_public_only(&model).await;
+        (decision, cid, None)
+    } else {
+        select_chat_route(&state, &model, local_only, uses_tools, uses_images).await
+    };
     if let RouteVia::Refused { reason } = &decision.via {
         telemetry_guard.fail_unresolved("refused");
         tracing::info!(model = %sanitize_for_log(&model), "router refused OpenAI model request");
@@ -381,7 +394,7 @@ pub(super) async fn handle_chat_completions(
         );
     };
     let model = resolved.as_deref().unwrap_or(&model);
-    let routed_via = public_routed_via(&decision);
+    let routed_via = public_routed_via_for_router(&state.router, &decision);
     let route_explanation = public_route_explanation(&decision.explanation);
     telemetry_guard.set_routed(
         model,
@@ -389,7 +402,7 @@ pub(super) async fn handle_chat_completions(
         match routed_via.as_deref() {
             Some("local") => Some("local"),
             Some("trusted-circle-sharded") => Some("trusted-circle-sharded"),
-            Some("peer") => Some("remote-pending"),
+            Some("peer") | Some("public-pool") => Some("remote-pending"),
             _ => None,
         },
     );
@@ -581,6 +594,12 @@ pub(super) async fn handle_chat_completions(
             completed_trust_label(routed_via.as_deref(), &finished_receipt, spot_check).await;
         if let Some(label) = label {
             set_trust_label(&mut response, label);
+            set_verification_header(
+                &mut response,
+                routed_via.as_deref(),
+                finished_receipt.verification,
+                Some(label),
+            );
         }
         telemetry_guard.finish(
             terminal.done_reason(),
@@ -823,11 +842,15 @@ pub(super) async fn handle_models(
             let created = chrono::DateTime::parse_from_rfc3339(&model.modified_at)
                 .map(|timestamp| timestamp.timestamp().max(0))
                 .unwrap_or(0);
-            let (context_length, tools, vision) = caps_by_digest
+            let (context_length, mut tools, mut vision) = caps_by_digest
                 .get(&model.digest)
                 .copied()
                 .unwrap_or((8192, true, false));
-            serde_json::json!({
+            if model.x_lucid_access == Some("public-pool") {
+                tools = false;
+                vision = false;
+            }
+            let mut entry = serde_json::json!({
                 "id": model.name,
                 "object": "model",
                 "created": created,
@@ -836,7 +859,11 @@ pub(super) async fn handle_models(
                 "max_output_tokens": MAX_REMOTE_MAX_TOKENS.min(context_length),
                 "tools": tools,
                 "vision": vision,
-            })
+            });
+            if let Some(access) = model.x_lucid_access {
+                entry["x_lucid_access"] = serde_json::json!(access);
+            }
+            entry
         })
         .collect::<Vec<_>>();
     Json(serde_json::json!({"object": "list", "data": data})).into_response()

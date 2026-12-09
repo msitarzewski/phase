@@ -301,6 +301,11 @@
       )
       .map((m) => m.name),
   );
+  let publicPoolModels = $derived(
+    (overview?.models ?? [])
+      .filter((m) => Boolean(m.public_pool) || m.source === "public_pool")
+      .map((m) => m.name),
+  );
 
   $effect(() => {
     if (consumerView) {
@@ -1302,6 +1307,8 @@
       auto_pause_on_battery?: boolean;
       thermal_limit_c?: number | null;
       chat_app_url?: string;
+      public_consume_enabled?: boolean;
+      public_donate_enabled?: boolean;
     },
     label: string
   ) {
@@ -2420,6 +2427,7 @@
       <ChatPanel
         models={chatModels}
         {visionModels}
+        {publicPoolModels}
         initialModel={chatInitialModel}
         onCopy={copyText}
         onOpenSettings={() => handleOpenSettings("general")}
@@ -2598,6 +2606,20 @@
                 <button type="button" onclick={() => (showJoinModal = true)} disabled={busy || !overview}>
                   Join Invite
                 </button>
+                {#if overview && !overview.status.public_consume_enabled}
+                  <button
+                    type="button"
+                    class="ghost"
+                    disabled={busy}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_consume_enabled: true },
+                        "Public Community Pool enabled (pseudonymous, text-only)"
+                      )}
+                  >
+                    Use Public Pool
+                  </button>
+                {/if}
                 <button type="button" class="ghost" onclick={handleOpenTour}>
                   Take a Tour
                 </button>
@@ -2630,6 +2652,19 @@
                 >
                   {busy ? "Joining…" : "Join Circle"}
                 </button>
+                {#if overview && !overview.status.public_consume_enabled}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_consume_enabled: true },
+                        "Public Community Pool enabled (pseudonymous, text-only)"
+                      )}
+                  >
+                    Use Public Pool
+                  </button>
+                {/if}
                 <button type="button" class="ghost" onclick={handleOpenTour}>
                   Take a Tour
                 </button>
@@ -4785,6 +4820,56 @@
                   {/if}
                 </div>
               </div>
+            </div>
+
+            <div class="card compact">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Use Public Community Pool</div>
+                  <div class="row-help">
+                    Opt in to chat on community-contributed text models when no local or Trusted Circle model is available. Prompts run pseudonymously (Public Pool · Pseudonymous); local tools and images are disabled.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onclick={() =>
+                    handleTogglePolicy(
+                      { public_consume_enabled: !overview?.status.public_consume_enabled },
+                      overview?.status.public_consume_enabled
+                        ? "Public Community Pool disabled"
+                        : "Public Community Pool enabled (pseudonymous, text-only)"
+                    )}
+                >
+                  {overview.status.public_consume_enabled ? "On" : "Off"}
+                </button>
+              </div>
+
+              {#if !clientOnlyMode && !overview.status.tor_socks5_active}
+                <div class="divider"></div>
+
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label">Contribute idle GPU to Public Pool</div>
+                    <div class="row-help">
+                      Opt in to share approved whole-model text capacity with the public pool when idle. Your own chats and Trusted Circle always preempt public requests.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_donate_enabled: !overview?.status.public_donate_enabled },
+                        overview?.status.public_donate_enabled
+                          ? "Public pool donation disabled"
+                          : "Public pool donation enabled (local & Trusted Circle always take priority)"
+                      )}
+                  >
+                    {overview.status.public_donate_enabled ? "On" : "Off"}
+                  </button>
+                </div>
+              {/if}
             </div>
 
             <div class="card compact">

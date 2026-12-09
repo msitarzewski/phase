@@ -575,11 +575,16 @@ impl GatewayBackend for LoopbackGatewayBackend {
             .await
             .map_err(|_| GatewayError)?;
         if !response.status().is_success()
-            || response
+            || (response
                 .headers()
-                .get("x-lucid-routed-via")
+                .get("x-lucid-route")
                 .and_then(|v| v.to_str().ok())
                 != Some("public-pool")
+                && response
+                    .headers()
+                    .get("x-lucid-routed-via")
+                    .and_then(|v| v.to_str().ok())
+                    != Some("public-pool"))
             || !response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -629,14 +634,30 @@ impl GatewayBackend for LoopbackGatewayBackend {
                             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                                 if !matches!(reason, "stop" | "length") { Err(GatewayError)?; }
                                 // Never upgrade pending/unknown/missing receipts.
-                                let verified = frame.get("x_lucid_receipt_verified").is_some_and(|v| {
-                                    v.as_bool() == Some(true) || v.as_str() == Some("true")
-                                });
-                                final_verification = Some(if verified {
-                                    Verification::ReceiptVerified
-                                } else {
-                                    Verification::Unverified
-                                });
+                                let verification = match frame
+                                    .get("x_lucid_verification")
+                                    .and_then(Value::as_str)
+                                {
+                                    Some("spot-checked") => Verification::SpotChecked,
+                                    Some("receipt-verified") => Verification::ReceiptVerified,
+                                    Some("canary-qualified") => Verification::CanaryQualified,
+                                    Some(_) => Verification::Unverified,
+                                    None => {
+                                        let verified =
+                                            frame.get("x_lucid_receipt_verified").is_some_and(
+                                                |v| {
+                                                    v.as_bool() == Some(true)
+                                                        || v.as_str() == Some("true")
+                                                },
+                                            );
+                                        if verified {
+                                            Verification::ReceiptVerified
+                                        } else {
+                                            Verification::Unverified
+                                        }
+                                    }
+                                };
+                                final_verification = Some(verification);
                             }
                             data.clear();
                         }

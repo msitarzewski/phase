@@ -4213,3 +4213,123 @@ async fn local_wasm_api_executes_approved_numerical_module_with_verified_receipt
     .await;
     assert_eq!(paused.status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_pool_settings_and_headers_fail_closed() {
+    use tower::ServiceExt as _;
+
+    let (_temp, app, token, _approved_cid, _policy, _gpu_queue) =
+        make_wasm_test_app(false, None, false).await;
+
+    // Default-off: both public pool flags start false on /api/lucid/status.
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    let status_json = status.json();
+    assert_eq!(
+        status_json["public_consume_enabled"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        status_json["public_donate_enabled"],
+        serde_json::json!(false)
+    );
+
+    // Independent opt-in updates persist via /api/lucid/settings.
+    let updated = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({
+            "public_consume_enabled": true,
+            "public_donate_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    let updated_json = updated.json();
+    assert_eq!(
+        updated_json["public_consume_enabled"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        updated_json["public_donate_enabled"],
+        serde_json::json!(true)
+    );
+
+    // Tor mode refuses public_donate_enabled: true with 409 Conflict.
+    let (_tor_temp, tor_app, tor_token, _, _, _) =
+        make_wasm_test_app(false, Some("127.0.0.1:9050".to_string()), false).await;
+    let tor_donate = send_with_bearer(
+        &tor_app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&tor_token),
+        Some(serde_json::json!({ "public_donate_enabled": true })),
+    )
+    .await;
+    assert_eq!(tor_donate.status, StatusCode::CONFLICT);
+
+    // X-Lucid-Local-Only + X-Lucid-Public-Only fails closed with 400.
+    let conflict_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(HEADER_LOCAL_ONLY, "true")
+        .header(HEADER_PUBLIC_ONLY, "true")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let conflict_resp = app.clone().oneshot(conflict_req).await.unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::BAD_REQUEST);
+
+    // X-Lucid-Public-Only refuses local fallback (even when echo exists locally) with 503.
+    let public_only_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(HEADER_PUBLIC_ONLY, "true")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let public_only_resp = app.clone().oneshot(public_only_req).await.unwrap();
+    assert_eq!(public_only_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // X-Lucid-Public-Only rejects tools with 400.
+    let public_tools_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(HEADER_PUBLIC_ONLY, "true")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "model": "echo",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "description": "test",
+                        "parameters": {"type": "object"}
+                    }
+                }]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let public_tools_resp = app.clone().oneshot(public_tools_req).await.unwrap();
+    assert_eq!(public_tools_resp.status(), StatusCode::BAD_REQUEST);
+}
