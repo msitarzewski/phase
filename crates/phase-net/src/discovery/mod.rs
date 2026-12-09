@@ -869,6 +869,22 @@ const IDENTIFY_PROTOCOL: &str = "/phase/reachability/1.0.0";
 const MAX_TRACKED_REACHABILITY_ADDRESSES: usize = 64;
 const MAX_RENDEZVOUS_DISCOVER_RESULTS: u64 = 256;
 
+/// Dedicated, explicit public inference discovery namespace. Never used for
+/// private/circle registration.
+pub const PUBLIC_POOL_NAMESPACE: &str = "phase-lucid-public-v1";
+
+const MAX_RENDEZVOUS_REGISTRATIONS_PER_PEER: usize = 4;
+const MAX_RENDEZVOUS_REGISTRATIONS_TOTAL: usize = 1024;
+const MAX_RENDEZVOUS_COOKIES: usize = 256;
+const MAX_PUBLIC_DISCOVERY_CURSORS: usize = 16;
+const MAX_RENDEZVOUS_PENDING_PER_IP: usize = 16;
+const MAX_RENDEZVOUS_CONNECTIONS_PER_IP: usize = 128;
+const MAX_RENDEZVOUS_EVENTS_PER_WINDOW: usize = 2048;
+const MAX_RENDEZVOUS_EVENTS_PER_PEER: usize = 16;
+const MAX_RENDEZVOUS_EVENTS_PER_IP: usize = 128;
+const MAX_RENDEZVOUS_PEERS_PER_IP: usize = 64;
+const RENDEZVOUS_ADMISSION_WINDOW: Duration = Duration::from_secs(60);
+
 const MAX_RELAY_RESERVATIONS: usize = 1_024;
 const MAX_RELAY_RESERVATIONS_PER_PEER: usize = 8;
 const MAX_RELAY_CIRCUITS: usize = 2_048;
@@ -980,9 +996,8 @@ impl RelayServerLimits {
     }
 }
 
-/// TTL bounds available in libp2p-rendezvous 0.17. That upstream server does
-/// not expose a registration-count limit, so infrastructure operators should
-/// additionally bound inbound connections outside this behaviour.
+/// Rendezvous TTL bounds. Registration counts, cookie memory, and ingress
+/// admission are independently bounded by the server wrapper below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RendezvousServerLimits {
     pub min_ttl_seconds: u64,
@@ -1017,6 +1032,280 @@ impl RendezvousServerLimits {
         rendezvous::server::Config::default()
             .with_min_ttl(self.min_ttl_seconds)
             .with_max_ttl(self.max_ttl_seconds)
+            .with_max_registration_per_peer(MAX_RENDEZVOUS_REGISTRATIONS_PER_PEER)
+            // Upstream checks the current count before insertion. Keep
+            // space for that insertion inside our advertised hard ceiling.
+            .with_max_registration_total(MAX_RENDEZVOUS_REGISTRATIONS_TOTAL - 1)
+            .with_max_stored_cookies(MAX_RENDEZVOUS_COOKIES)
+    }
+}
+
+/// Admission before handing decoded events to the upstream registration
+/// behaviour. The protocol codec itself is private in libp2p-rendezvous;
+/// its request size/stream bounds and the swarm connection limits apply
+/// before this gate. We budget all server events (not only registrations)
+/// so discover/refresh churn cannot bypass the registration-count limit.
+struct RendezvousAdmission {
+    window: std::time::Instant,
+    total_events: usize,
+    peer_events: HashMap<PeerId, usize>,
+    ip_events: HashMap<IpAddr, usize>,
+    origins: HashMap<PeerId, HashSet<IpAddr>>,
+    /// Upstream has one live row per (peer, namespace). Its total limit
+    /// consequently also bounds each namespace; account for live rows and
+    /// their source IPs until unregister/expiry rather than disconnect.
+    registrations: HashMap<(PeerId, rendezvous::Namespace), LiveRendezvousRegistration>,
+}
+
+struct LiveRendezvousRegistration {
+    origins: HashSet<IpAddr>,
+    expires_at: std::time::Instant,
+}
+
+impl RendezvousAdmission {
+    fn new() -> Self {
+        Self {
+            window: std::time::Instant::now(),
+            total_events: 0,
+            peer_events: HashMap::new(),
+            ip_events: HashMap::new(),
+            origins: HashMap::new(),
+            registrations: HashMap::new(),
+        }
+    }
+
+    fn admit(&mut self, peer: PeerId, ip: IpAddr, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.window) >= RENDEZVOUS_ADMISSION_WINDOW {
+            self.window = now;
+            self.total_events = 0;
+            self.peer_events.clear();
+            self.ip_events.clear();
+            self.origins.clear();
+        }
+        if self.total_events >= MAX_RENDEZVOUS_EVENTS_PER_WINDOW
+            || self.peer_events.get(&peer).copied().unwrap_or_default()
+                >= MAX_RENDEZVOUS_EVENTS_PER_PEER
+            || self.ip_events.get(&ip).copied().unwrap_or_default() >= MAX_RENDEZVOUS_EVENTS_PER_IP
+        {
+            return false;
+        }
+        self.registrations.retain(|_, live| live.expires_at > now);
+        let admitted_at_ip: HashSet<_> = self
+            .registrations
+            .iter()
+            .filter(|(_, live)| live.origins.contains(&ip))
+            .map(|((peer, _), _)| *peer)
+            .chain(
+                self.origins
+                    .iter()
+                    .filter(|(_, origins)| origins.contains(&ip))
+                    .map(|(peer, _)| *peer),
+            )
+            .collect();
+        if !admitted_at_ip.contains(&peer) && admitted_at_ip.len() >= MAX_RENDEZVOUS_PEERS_PER_IP {
+            return false;
+        }
+        self.total_events += 1;
+        *self.peer_events.entry(peer).or_default() += 1;
+        *self.ip_events.entry(ip).or_default() += 1;
+        self.origins.entry(peer).or_default().insert(ip);
+        true
+    }
+
+    fn observe_registration_event(
+        &mut self,
+        event: &rendezvous::server::Event,
+        now: std::time::Instant,
+    ) {
+        match event {
+            rendezvous::server::Event::PeerRegistered { peer, registration } => {
+                let origins = self.origins.get(peer).cloned().unwrap_or_default();
+                self.registrations.insert(
+                    (*peer, registration.namespace.clone()),
+                    LiveRendezvousRegistration {
+                        origins,
+                        expires_at: now + Duration::from_secs(registration.ttl),
+                    },
+                );
+            }
+            rendezvous::server::Event::PeerUnregistered { peer, namespace } => {
+                self.registrations.remove(&(*peer, namespace.clone()));
+            }
+            rendezvous::server::Event::RegistrationExpired(registration) => {
+                let key = (
+                    registration.record.peer_id(),
+                    registration.namespace.clone(),
+                );
+                // A renewal can leave an older timer queued in the
+                // upstream behavior. It must not uncharge the renewed row.
+                if self
+                    .registrations
+                    .get(&key)
+                    .is_some_and(|live| live.expires_at <= now)
+                {
+                    self.registrations.remove(&key);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Delegates the wire protocol to libp2p while enforcing transport-bound
+/// admission rather than trusting IPs supplied in advertised peer records.
+struct BoundedRendezvousServer {
+    inner: rendezvous::server::Behaviour,
+    admission: RendezvousAdmission,
+    connection_ips: HashMap<ConnectionId, IpAddr>,
+    pending_ips: HashMap<ConnectionId, IpAddr>,
+}
+
+impl BoundedRendezvousServer {
+    fn new(limits: &RendezvousServerLimits) -> Self {
+        Self {
+            inner: rendezvous::server::Behaviour::new(limits.to_libp2p_config()),
+            admission: RendezvousAdmission::new(),
+            connection_ips: HashMap::new(),
+            pending_ips: HashMap::new(),
+        }
+    }
+
+    fn source_ip(address: &Multiaddr) -> Option<IpAddr> {
+        address.iter().find_map(|part| match part {
+            Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+            // Normalize mapped IPv6 so one source has one admission budget.
+            Protocol::Ip6(ip) => Some(
+                ip.to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(ip)),
+            ),
+            _ => None,
+        })
+    }
+}
+
+impl NetworkBehaviour for BoundedRendezvousServer {
+    type ConnectionHandler = <rendezvous::server::Behaviour as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = rendezvous::server::Event;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<(), libp2p::swarm::ConnectionDenied> {
+        if let Some(ip) = Self::source_ip(remote_addr) {
+            let pending = self
+                .pending_ips
+                .values()
+                .filter(|origin| **origin == ip)
+                .count();
+            let established = self
+                .connection_ips
+                .values()
+                .filter(|origin| **origin == ip)
+                .count();
+            if pending >= MAX_RENDEZVOUS_PENDING_PER_IP
+                || pending + established >= MAX_RENDEZVOUS_CONNECTIONS_PER_IP
+            {
+                return Err(libp2p::swarm::ConnectionDenied::new(std::io::Error::other(
+                    "rendezvous ingress connection quota reached",
+                )));
+            }
+            self.pending_ips.insert(connection_id, ip);
+        }
+        self.inner
+            .handle_pending_inbound_connection(connection_id, local_addr, remote_addr)
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        self.pending_ips.remove(&connection_id);
+        self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: libp2p::core::Endpoint,
+        port_use: libp2p::core::transport::PortUse,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )
+    }
+
+    fn on_swarm_event(&mut self, event: libp2p::swarm::behaviour::FromSwarm<'_>) {
+        use libp2p::swarm::behaviour::FromSwarm;
+        match event {
+            FromSwarm::ListenFailure(failure) => {
+                self.pending_ips.remove(&failure.connection_id);
+            }
+            FromSwarm::ConnectionEstablished(connection) => {
+                self.pending_ips.remove(&connection.connection_id);
+                if let Some(ip) = Self::source_ip(connection.endpoint.get_remote_address()) {
+                    self.connection_ips.insert(connection.connection_id, ip);
+                }
+            }
+            FromSwarm::ConnectionClosed(connection) => {
+                self.connection_ips.remove(&connection.connection_id);
+            }
+            FromSwarm::AddressChange(change) => {
+                self.connection_ips.remove(&change.connection_id);
+                if let Some(ip) = Self::source_ip(change.new.get_remote_address()) {
+                    self.connection_ips.insert(change.connection_id, ip);
+                }
+            }
+            _ => {}
+        }
+        self.inner.on_swarm_event(event);
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer: PeerId,
+        connection_id: ConnectionId,
+        event: libp2p::swarm::THandlerOutEvent<Self>,
+    ) {
+        // The handler event's authenticated peer and observed source address
+        // are both required. Unknown source IPs fail closed for rendezvous.
+        if self
+            .connection_ips
+            .get(&connection_id)
+            .is_some_and(|ip| self.admission.admit(peer, *ip, std::time::Instant::now()))
+        {
+            self.inner
+                .on_connection_handler_event(peer, connection_id, event);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<libp2p::swarm::ToSwarm<Self::ToSwarm, libp2p::swarm::THandlerInEvent<Self>>>
+    {
+        let event = self.inner.poll(cx);
+        if let std::task::Poll::Ready(libp2p::swarm::ToSwarm::GenerateEvent(event)) = &event {
+            self.admission
+                .observe_registration_event(event, std::time::Instant::now());
+        }
+        event
     }
 }
 
@@ -1174,7 +1463,7 @@ mod combined_behaviour {
         pub(super) autonat_client: Toggle<autonat::v2::client::Behaviour>,
         pub(super) autonat_server: Toggle<autonat::v2::server::Behaviour>,
         pub(super) rendezvous_client: Toggle<rendezvous::client::Behaviour>,
-        pub(super) rendezvous_server: Toggle<rendezvous::server::Behaviour>,
+        pub(super) rendezvous_server: Toggle<BoundedRendezvousServer>,
         pub(super) job_offer: json::Behaviour<JobOffer, JobResponse>,
         /// LUCID M5 peer-relay request/response. CBOR-encoded so the binary
         /// payload (bincode `SignedManifest<JobSpec>` / `Vec<JobEvent>`) doesn't
@@ -1242,6 +1531,11 @@ enum Command {
         rendezvous_node: PeerId,
         namespace: rendezvous::Namespace,
         ttl_seconds: Option<u64>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RendezvousUnregister {
+        rendezvous_node: PeerId,
+        namespace: rendezvous::Namespace,
         reply: oneshot::Sender<Result<()>>,
     },
     RendezvousDiscover {
@@ -1502,7 +1796,7 @@ impl Discovery {
             let rendezvous_server = reachability
                 .rendezvous_server
                 .as_ref()
-                .map(|limits| rendezvous::server::Behaviour::new(limits.to_libp2p_config()))
+                .map(BoundedRendezvousServer::new)
                 .into();
 
             let conn_limits = match reachability.role {
@@ -1919,6 +2213,27 @@ impl Discovery {
                 rendezvous_node,
                 namespace,
                 ttl_seconds,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("Discovery driver shut down"))?;
+        rx.await
+            .map_err(|_| anyhow!("Discovery driver dropped reply"))?
+    }
+
+    /// Best-effort withdrawal of a registration. The wire protocol has no
+    /// acknowledgement for unregister, so success means queued locally only.
+    pub async fn unregister_rendezvous(
+        &self,
+        rendezvous_node: PeerId,
+        namespace: &str,
+    ) -> Result<()> {
+        let namespace = parse_rendezvous_namespace(namespace)?;
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::RendezvousUnregister {
+                rendezvous_node,
+                namespace,
                 reply: tx,
             })
             .await
@@ -3992,6 +4307,9 @@ struct Driver {
     pending_provider_queries: HashMap<QueryId, PendingProviderQuery>,
     pending_rendezvous_registrations: PendingRendezvousRegistrations,
     pending_rendezvous_discoveries: PendingRendezvousDiscoveries,
+    /// One bounded cookie per public relay, so repeated bounded discovery
+    /// rotates through its registration set instead of revisiting page one.
+    public_discovery_cursors: HashMap<PeerId, PublicDiscoveryCursor>,
     /// Outstanding SendJobOffer requests, keyed by libp2p's outbound id.
     pending_offers: HashMap<OutboundRequestId, oneshot::Sender<Result<JobResponse>>>,
     /// Outstanding GetKadRecord queries. Each entry pairs a Kademlia
@@ -4095,6 +4413,11 @@ fn relay_control_peer(address: &Multiaddr) -> Option<(PeerId, Multiaddr)> {
 
 type RendezvousRegistrationKey = (PeerId, rendezvous::Namespace);
 type RendezvousDiscoveryKey = (PeerId, Option<rendezvous::Namespace>);
+struct PublicDiscoveryCursor {
+    cookie: Option<rendezvous::Cookie>,
+    page_limit: u64,
+}
+
 type PendingRendezvousRegistrations =
     HashMap<RendezvousRegistrationKey, Vec<oneshot::Sender<Result<()>>>>;
 type PendingRendezvousDiscoveries =
@@ -4384,6 +4707,7 @@ impl Driver {
             pending_provider_queries: HashMap::new(),
             pending_rendezvous_registrations: HashMap::new(),
             pending_rendezvous_discoveries: HashMap::new(),
+            public_discovery_cursors: HashMap::new(),
             pending_offers: HashMap::new(),
             pending_get_records: HashMap::new(),
             pending_relays: HashMap::new(),
@@ -4474,10 +4798,9 @@ impl Driver {
                     }
                 }
             }
-            Command::RendezvousDiscover {
+            Command::RendezvousUnregister {
                 rendezvous_node,
                 namespace,
-                limit,
                 reply,
             } => {
                 let result = self
@@ -4486,8 +4809,46 @@ impl Driver {
                     .rendezvous_client
                     .as_mut()
                     .ok_or_else(|| anyhow!("rendezvous client role is disabled"))
+                    .map(|client| client.unregister(namespace, rendezvous_node));
+                let _ = reply.send(result);
+            }
+            Command::RendezvousDiscover {
+                rendezvous_node,
+                namespace,
+                limit,
+                reply,
+            } => {
+                let cookie = namespace
+                    .as_ref()
+                    .filter(|ns| *ns == PUBLIC_POOL_NAMESPACE)
+                    .and_then(|_| {
+                        if !self.public_discovery_cursors.contains_key(&rendezvous_node)
+                            && self.public_discovery_cursors.len() >= MAX_PUBLIC_DISCOVERY_CURSORS
+                        {
+                            // Relay DNS rotation must not strand cursor slots.
+                            self.public_discovery_cursors.clear();
+                        }
+                        let cursor = self
+                            .public_discovery_cursors
+                            .entry(rendezvous_node)
+                            .or_insert(PublicDiscoveryCursor {
+                                cookie: None,
+                                page_limit: limit,
+                            });
+                        if cursor.page_limit != limit {
+                            cursor.page_limit = limit;
+                            cursor.cookie = None;
+                        }
+                        cursor.cookie.clone()
+                    });
+                let result = self
+                    .swarm
+                    .behaviour_mut()
+                    .rendezvous_client
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("rendezvous client role is disabled"))
                     .map(|client| {
-                        client.discover(namespace.clone(), None, Some(limit), rendezvous_node);
+                        client.discover(namespace.clone(), cookie, Some(limit), rendezvous_node);
                     });
                 match result {
                     Ok(()) => self
@@ -5001,8 +5362,38 @@ impl Driver {
                 cookie,
             } => {
                 let namespace = cookie.namespace().cloned();
+                let mut result_limit = MAX_RENDEZVOUS_DISCOVER_RESULTS;
+                if namespace
+                    .as_ref()
+                    .is_some_and(|ns| ns == PUBLIC_POOL_NAMESPACE)
+                {
+                    if let Some(cursor) = self.public_discovery_cursors.get_mut(&rendezvous_node) {
+                        let used_cookie = cursor.cookie.take().is_some();
+                        result_limit = cursor.page_limit;
+                        if registrations.is_empty() && used_cookie {
+                            // A full last page can only be recognized by
+                            // probing the empty continuation. Return page one
+                            // instead of presenting a spurious empty catalog.
+                            if let Some(client) =
+                                self.swarm.behaviour_mut().rendezvous_client.as_mut()
+                            {
+                                client.discover(
+                                    namespace.clone(),
+                                    None,
+                                    Some(result_limit),
+                                    rendezvous_node,
+                                );
+                                return;
+                            }
+                        } else if registrations.len() as u64 >= result_limit {
+                            // Full page: advance cursor on the next call.
+                            cursor.cookie = Some(cookie);
+                        }
+                    }
+                }
                 let peers = registrations
                     .into_iter()
+                    .take(result_limit as usize)
                     .map(|registration| {
                         let peer_id = registration.record.peer_id();
                         let addresses: Vec<_> = registration
@@ -5038,6 +5429,12 @@ impl Driver {
                 namespace,
                 error,
             } => {
+                if namespace
+                    .as_ref()
+                    .is_some_and(|ns| ns == PUBLIC_POOL_NAMESPACE)
+                {
+                    self.public_discovery_cursors.remove(&rendezvous_node);
+                }
                 if let Some(waiters) = self
                     .pending_rendezvous_discoveries
                     .remove(&(rendezvous_node, namespace.clone()))
@@ -5701,6 +6098,126 @@ mod hex {
             out.push(HEX[(b & 0x0f) as usize] as char);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod rendezvous_admission_tests {
+    use super::*;
+
+    #[test]
+    fn per_peer_and_ip_budgets_recover_at_window_boundary() {
+        let mut admission = RendezvousAdmission::new();
+        let now = admission.window;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let peer = PeerId::random();
+        for _ in 0..MAX_RENDEZVOUS_EVENTS_PER_PEER {
+            assert!(admission.admit(peer, ip, now));
+        }
+        assert!(!admission.admit(peer, ip, now));
+        for _ in 1..MAX_RENDEZVOUS_EVENTS_PER_IP.div_ceil(MAX_RENDEZVOUS_EVENTS_PER_PEER) {
+            let peer = PeerId::random();
+            for _ in 0..MAX_RENDEZVOUS_EVENTS_PER_PEER {
+                assert!(admission.admit(peer, ip, now));
+            }
+        }
+        assert_eq!(admission.ip_events[&ip], MAX_RENDEZVOUS_EVENTS_PER_IP);
+        assert!(!admission.admit(PeerId::random(), ip, now));
+        assert!(admission.admit(peer, ip, now + RENDEZVOUS_ADMISSION_WINDOW));
+    }
+
+    #[test]
+    fn active_registration_stays_charged_to_ip_after_window_rollover() {
+        let mut admission = RendezvousAdmission::new();
+        let now = admission.window;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let namespace = rendezvous::Namespace::new(PUBLIC_POOL_NAMESPACE.to_owned()).unwrap();
+        let mut registered = Vec::new();
+        for _ in 0..MAX_RENDEZVOUS_PEERS_PER_IP {
+            let key = Keypair::generate_ed25519();
+            let peer = key.public().to_peer_id();
+            assert!(admission.admit(peer, ip, now));
+            let registration = rendezvous::Registration {
+                namespace: namespace.clone(),
+                record: libp2p::core::PeerRecord::new(
+                    &key,
+                    vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+                )
+                .unwrap(),
+                ttl: rendezvous::DEFAULT_TTL,
+            };
+            admission.observe_registration_event(
+                &rendezvous::server::Event::PeerRegistered { peer, registration },
+                now,
+            );
+            registered.push(peer);
+        }
+        let next = now + RENDEZVOUS_ADMISSION_WINDOW;
+        assert!(!admission.admit(PeerId::random(), ip, next));
+        assert!(admission.admit(registered[1], ip, next));
+        admission.observe_registration_event(
+            &rendezvous::server::Event::PeerUnregistered {
+                peer: registered[0],
+                namespace,
+            },
+            next,
+        );
+        assert!(admission.admit(PeerId::random(), ip, next));
+    }
+
+    #[test]
+    fn expiration_of_an_old_registration_keeps_renewed_row_charged() {
+        let mut admission = RendezvousAdmission::new();
+        let now = admission.window;
+        let key = Keypair::generate_ed25519();
+        let peer = key.public().to_peer_id();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let registration = rendezvous::Registration {
+            namespace: rendezvous::Namespace::new(PUBLIC_POOL_NAMESPACE.to_owned()).unwrap(),
+            record: libp2p::core::PeerRecord::new(
+                &key,
+                vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+            )
+            .unwrap(),
+            ttl: rendezvous::DEFAULT_TTL,
+        };
+        let registration_key = (peer, registration.namespace.clone());
+        assert!(admission.admit(peer, ip, now));
+        let registered = rendezvous::server::Event::PeerRegistered {
+            peer,
+            registration: registration.clone(),
+        };
+        admission.observe_registration_event(&registered, now);
+        let renewed = now + RENDEZVOUS_ADMISSION_WINDOW;
+        assert!(admission.admit(peer, ip, renewed));
+        admission.observe_registration_event(&registered, renewed);
+        let expired = rendezvous::server::Event::RegistrationExpired(registration);
+        admission.observe_registration_event(
+            &expired,
+            now + Duration::from_secs(rendezvous::DEFAULT_TTL),
+        );
+        assert!(admission.registrations.contains_key(&registration_key));
+        admission.observe_registration_event(
+            &expired,
+            renewed + Duration::from_secs(rendezvous::DEFAULT_TTL),
+        );
+        assert!(!admission.registrations.contains_key(&registration_key));
+    }
+
+    #[test]
+    fn global_ingress_budget_bounds_state_across_sources() {
+        let mut admission = RendezvousAdmission::new();
+        let now = admission.window;
+        for i in 0..MAX_RENDEZVOUS_EVENTS_PER_WINDOW {
+            let ip = IpAddr::V4(Ipv4Addr::from((i + 1) as u32));
+            assert!(admission.admit(PeerId::random(), ip, now));
+        }
+        assert!(!admission.admit(PeerId::random(), "192.0.2.1".parse().unwrap(), now));
+        assert_eq!(admission.origins.len(), MAX_RENDEZVOUS_EVENTS_PER_WINDOW);
+        assert_eq!(
+            admission.peer_events.len(),
+            MAX_RENDEZVOUS_EVENTS_PER_WINDOW
+        );
     }
 }
 

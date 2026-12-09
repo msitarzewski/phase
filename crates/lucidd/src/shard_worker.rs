@@ -12,7 +12,7 @@
 //! - Tier-1 `TrustedCircle` ONLY: `ShardTrustTier::UntrustedSpotChecked` fails
 //!   closed on both coordinator and stage worker.
 //! - Default-deny inbound authorization: every inbound stage request must come
-//!   from an authorized peer (via `PolicyEngine` allowlist or explicit opt-in)
+//!   from an explicitly enrolled peer (via `PolicyEngine` allowlist or grant)
 //!   and carry a valid, unexpired coordinator-signed `SignedShardPartitionPlan`
 //!   naming this exact node and verifying key for `request.stage_index`.
 //! - Never claims third-party cryptographic proof of intermediate tensor math;
@@ -310,8 +310,8 @@ pub fn make_opt_in_inbound_shard_stage_handler(
 ///
 /// Enforces:
 /// 1. `PolicyEngine` serving & pause gates (manual pause, battery, thermal).
-/// 2. Default-deny caller authorization (`authorized_submitters` /
-///    `allow_unauthenticated_jobs` — fail closed for unknown peers).
+/// 2. Default-deny caller authorization: explicit allowlist entry or an
+///    unexpired enrollment grant, with the plan signer bound to the caller.
 /// 3. Cryptographic verification of `SignedShardPartitionPlan` (signature,
 ///    expiry, contiguous layer coverage, `Tier 1 TrustedCircle` only).
 /// 4. Strict binding of `stage_index`, `local_peer_id`, and `local_verifying_key`.
@@ -2657,28 +2657,12 @@ fn is_caller_authorized(
     caller_peer: &PeerId,
     plan: &SignedShardPartitionPlan,
 ) -> bool {
-    let cfg = policy.config();
-    if cfg.allow_unauthenticated_jobs {
-        return true;
-    }
-    // Check whether the coordinator's Ed25519 verifying key derives to the
-    // authenticated libp2p caller PeerId AND is explicitly allowlisted in the
-    // operator's trusted submitter keys.
-    let Ok(coord_bytes) = hex::decode(&plan.plan.coordinator_pubkey_hex) else {
-        return false;
-    };
-    let Ok(coord_arr) = <[u8; 32]>::try_from(coord_bytes.as_slice()) else {
-        return false;
-    };
-    let Ok(libp2p_ed) = phase_net::libp2p_identity::ed25519::PublicKey::try_from_bytes(&coord_arr)
-    else {
-        return false;
-    };
-    let expected_peer = PeerId::from(phase_net::libp2p_identity::PublicKey::from(libp2p_ed));
-    if expected_peer != *caller_peer {
-        return false;
-    }
-    policy.is_authorized_submitter(&plan.plan.coordinator_pubkey_hex)
+    // Use the same explicit-enrollment boundary as the raw RPC tunnel.
+    // A valid plan signature also needs an exact signer-to-transport binding.
+    ed25519_pubkey_hex_for_peer(caller_peer).is_some_and(|key| {
+        key.eq_ignore_ascii_case(&plan.plan.coordinator_pubkey_hex)
+            && policy.is_explicitly_enrolled_submitter(&key)
+    })
 }
 
 /// Execute a verified multi-stage Tier-1 Trusted-Circle pipeline across local
@@ -3175,6 +3159,53 @@ mod tests {
         );
         // A PeerId that does not inline an Ed25519 key never authorizes.
         assert_eq!(ed25519_pubkey_hex_for_peer(&PeerId::random()), None);
+    }
+
+    #[test]
+    fn shard_stage_authorization_requires_explicit_enrollment_and_bound_signer() {
+        use crate::shard_plan::{sign_shard_plan, ShardPartitionPlan};
+
+        let coordinator = NodeIdentity::generate();
+        let other = NodeIdentity::generate();
+        let policy = policy_enrolling(&[&coordinator]);
+        let plan = sign_shard_plan(
+            &coordinator,
+            ShardPartitionPlan {
+                schema_version: SHARD_PLAN_SCHEMA_VERSION,
+                plan_id: "test-plan".into(),
+                model_cid_hex: "a".repeat(64),
+                model_alias: "test-model".into(),
+                total_layers: 2,
+                trust_tier: ShardTrustTier::TrustedCircle,
+                trust_label: ShardTrustTier::TrustedCircle.trust_label().into(),
+                coordinator_pubkey_hex: hex::encode(coordinator.peer_id_bytes()),
+                created_at_ms: 1,
+                expires_at_ms: 2,
+                stages: Vec::new(),
+            },
+        )
+        .unwrap();
+        // Exercise the authorization predicate only; structural validation
+        // and expiry are checked separately by verify_shard_plan.
+        for legacy_open in [false, true] {
+            policy
+                .update_config(|cfg| cfg.allow_unauthenticated_jobs = legacy_open)
+                .unwrap();
+            assert!(is_caller_authorized(
+                &policy,
+                &peer_id_of(&coordinator),
+                &plan
+            ));
+            assert!(!is_caller_authorized(&policy, &peer_id_of(&other), &plan));
+        }
+        policy
+            .update_config(|cfg| cfg.authorized_submitters.clear())
+            .unwrap();
+        assert!(!is_caller_authorized(
+            &policy,
+            &peer_id_of(&coordinator),
+            &plan
+        ));
     }
 
     #[tokio::test]
