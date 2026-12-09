@@ -3,10 +3,18 @@
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
     chatHistoryApi,
+    isPublicPoolChat,
     mergeTurnEvidence,
     newUuid,
+    PUBLIC_POOL_DISCLOSURE,
+    PUBLIC_TOOL_REFUSAL,
+    restoreStoredEvidence,
+    routeLabel,
+    routePermitsLocalTools,
+    storeEvidence,
     streamChatMessage,
     toolsHubApi,
+    verificationLabel,
     type ChatEvidence,
     type ChatHistoryConfig,
     type ChatRequestMessage,
@@ -134,6 +142,8 @@
     outputTokenLimit?: number | null;
     /** Summarize earlier turns automatically near the context limit. */
     autoCompact?: boolean;
+    /** Models served by the Public Pool: no local tools, disclosure banner. */
+    publicPoolModels?: string[];
   }
 
   let {
@@ -154,6 +164,7 @@
     contextSize = null,
     outputTokenLimit = null,
     autoCompact = true,
+    publicPoolModels = [],
   }: Props = $props();
 
   let selectedModel = $state("");
@@ -974,13 +985,7 @@
       content: m.content,
       images: m.images && m.images.length > 0 ? m.images : undefined,
       in_history: m.inHistory,
-      evidence: m.evidence
-        ? {
-            routed_via: m.evidence.routed_via,
-            receipt_verified: m.evidence.receipt_verified,
-            trust_label: m.evidence.trust_label,
-          }
-        : null,
+      evidence: m.evidence ? storeEvidence(m.evidence) : null,
       shard_summary: m.shardSummary ?? null,
       tool_calls: (m.toolActivities ?? []).map((t) => ({
         id: t.id,
@@ -1063,19 +1068,11 @@
     }
   }
 
-  function formatRouteShort(ev: StoredChatMessage["evidence"]): string {
+  function formatRouteShort(stored: StoredChatMessage["evidence"]): string {
+    const ev = restoreStoredEvidence(stored);
     if (!ev) return "Unknown Route";
-    if (ev.trust_label === "trusted-circle-sharded" || ev.routed_via === "trusted-circle-sharded") {
-      return "Trusted Circle (Sharded)";
-    }
-    if (ev.trust_label === "remote-spot-checked") return "Verified Peer (Spot-checked)";
-    if (ev.trust_label === "remote-receipt-verified" || ev.routed_via === "peer") {
-      return ev.receipt_verified ? "Verified Peer (Ed25519)" : "Peer";
-    }
-    if (ev.trust_label === "local" || ev.routed_via === "local") {
-      return "Local";
-    }
-    return "Unknown Route";
+    if (ev.route === "local") return routeLabel(ev.route);
+    return `${routeLabel(ev.route)} · ${verificationLabel(ev.verification)}`;
   }
 
   interface ChatInfoModelStat {
@@ -1166,7 +1163,7 @@
         if (msg.commitment) latestCommitment = msg.commitment;
         if (msg.shard_summary) shardSummary = msg.shard_summary;
 
-        const routeLabel = formatRouteShort(msg.evidence);
+        const routeText = formatRouteShort(msg.evidence);
         const existing = modelMap.get(modelName) ?? {
           model: modelName,
           turns: 0,
@@ -1174,7 +1171,7 @@
           completionTokens: 0,
           evalDurationMs: 0,
           totalDurationMs: 0,
-          routeLabel,
+          routeLabel: routeText,
           shardSummary: msg.shard_summary ?? null,
         };
         existing.turns += 1;
@@ -1182,7 +1179,7 @@
         existing.completionTokens += cTok ?? 0;
         existing.evalDurationMs += eMs ?? 0;
         existing.totalDurationMs += tMs ?? 0;
-        existing.routeLabel = routeLabel;
+        existing.routeLabel = routeText;
         if (msg.shard_summary) existing.shardSummary = msg.shard_summary;
         modelMap.set(modelName, existing);
 
@@ -1202,7 +1199,7 @@
           tokPerSec,
           images: pendingUserImages,
           toolCalls: toolCount,
-          routeLabel,
+          routeLabel: routeText,
           receiptVerified: msg.evidence?.receipt_verified ?? null,
           commitment: msg.commitment ?? null,
           userPreview: pendingUserPreview,
@@ -1324,34 +1321,21 @@
     }, 1500);
   }
 
-  function provenanceChipLabel(message: ChatMessage): string {
+  /** Route part of the provenance chip; verification is shown beside it. */
+  function provenanceRouteLabel(message: ChatMessage): string {
     const ev = message.evidence;
-    const verified = ev?.receipt_verified;
-    if (ev?.routed_via === "local") {
-      if (message.shardSummary) {
-        const m = message.shardSummary.match(/^(\d+-GPU)/);
-        return m ? `Local · ${m[1]}` : "Local · Sharded";
-      }
-      return verified === true ? "Verified · Local" : "Local GPU";
+    if (!ev) return routeLabel("unknown");
+    if (ev.route === "local" && message.shardSummary) {
+      const m = message.shardSummary.match(/^(\d+-GPU)/);
+      return m ? `Local · ${m[1]}` : "Local · Sharded";
     }
-    if (ev?.routed_via === "trusted-circle-sharded" || message.shardSummary) {
-      const prefix =
-        verified === true ? "Verified" : verified === false ? "Unverified" : "Sharded";
-      const m = message.shardSummary?.match(/^(\d+-GPU)/);
-      return m ? `${prefix} · ${m[1]}` : `${prefix} · Sharded`;
-    }
-    if (ev?.routed_via === "peer") {
-      return verified === true
-        ? "Verified Peer"
-        : verified === false
-          ? "Unverified Peer"
-          : "Peer";
-    }
-    return verified === true
-      ? "Verified · Unknown Route"
-      : verified === false
-        ? "Unverified · Unknown Route"
-        : "Unknown Route";
+    return routeLabel(ev.route);
+  }
+
+  function isVerifiedRemotely(ev: ChatEvidence): boolean {
+    return ev.verification === "receipt-verified" ||
+      ev.verification === "spot-checked" ||
+      ev.verification === "canary-qualified";
   }
 
   function folderThreadCount(folderName: string): number {
@@ -1483,6 +1467,10 @@
     (toolsHub?.state.skills ?? []).filter((s) => s.enabled),
   );
   const effectiveTorLocked = $derived(torActive || historyConfig.tor_locked);
+  // Sticky: once any reply came from the Public Pool, the whole chat is.
+  const publicPoolChat = $derived(
+    isPublicPoolChat(selectedModel, publicPoolModels, messages.map((m) => m.evidence)),
+  );
 
   const networkReadiness = $derived.by<{
     ready: boolean;
@@ -1763,13 +1751,7 @@
       content: m.content,
       images: m.images && m.images.length > 0 ? m.images : undefined,
       in_history: true,
-      evidence: m.evidence
-        ? {
-            routed_via: m.evidence.routed_via,
-            receipt_verified: m.evidence.receipt_verified,
-            trust_label: m.evidence.trust_label,
-          }
-        : null,
+      evidence: m.evidence ? storeEvidence(m.evidence) : null,
       shard_summary: m.shardSummary ?? null,
       tool_calls: (m.toolActivities ?? []).map((t) => ({
         id: t.id,
@@ -1831,13 +1813,7 @@
         images: m.images && m.images.length > 0 ? m.images : undefined,
         inHistory: true,
         status: "complete",
-        evidence: m.evidence
-          ? {
-              routed_via: (m.evidence.routed_via as ChatEvidence["routed_via"]) ?? null,
-              receipt_verified: m.evidence.receipt_verified ?? null,
-              trust_label: (m.evidence.trust_label as ChatEvidence["trust_label"]) ?? null,
-            }
-          : null,
+        evidence: restoreStoredEvidence(m.evidence),
         shardSummary: m.shard_summary ?? null,
         toolActivities: (m.tool_calls ?? []).map((t) => {
           const savedStatus = (t.status as ToolCallActivity["status"]) ?? "done";
@@ -1958,6 +1934,8 @@
 
   /** Tool definitions offered to the model on the next request. */
   function activeToolDefinitions(): unknown[] {
+    // Public Pool chats never offer local tools, the image tool included.
+    if (publicPoolChat) return [];
     const activeTools: unknown[] = (toolsHub?.active_tool_definitions ?? []).map((t) => t.definition);
     if (lumenToolsEnabled && lumenReady && !effectiveTorLocked) activeTools.push(imageToolDefinition().definition);
     return activeTools;
@@ -2125,7 +2103,7 @@
         if (chunk.delta) text += chunk.delta;
       },
       undefined,
-      { maxOutputTokens: summaryOutputTokens },
+      { maxOutputTokens: summaryOutputTokens, publicPool: publicPoolChat },
     );
     if (destroyed || reply.cancelled || signal.aborted) return false;
     noteCalibration(reply.usage?.prompt_tokens, summaryRequest, null, false);
@@ -2370,12 +2348,15 @@
       let doneReason: string | null = null;
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+        // Checked every round: a first reply from the pool makes the chat public.
+        const publicRequest = publicPoolChat;
+        const roundTools = publicRequest ? [] : activeTools;
         // Pre-flight and tool-loop guard: every round's request must fit the
         // window, so long Web Browser and MCP sessions shrink old tool output
         // (then the oldest turns) instead of failing.
         const fit = fitWireToBudget(wireMessages, {
           budgetTokens,
-          tools: activeTools,
+          tools: roundTools,
           factor: contextFactor,
           keepTurns: turn.continuation ? 2 : 1,
         });
@@ -2396,6 +2377,10 @@
           null;
 
         let roundText = "";
+        // Earlier rounds and the reply being continued; this round's chunks
+        // are replaced by its terminal evidence.
+        const priorEvidence = assistant.evidence ?? null;
+        let roundEvidence: ChatEvidence | null = null;
         const reply = await streamChatMessage(
           selectedModel,
           fit.messages,
@@ -2412,10 +2397,11 @@
               assistant.statusMessage = null;
             }
             if (chunk.evidence) {
-              assistant.evidence = mergeTurnEvidence(assistant.evidence, chunk.evidence);
+              roundEvidence = chunk.evidence;
+              assistant.evidence = mergeTurnEvidence(priorEvidence, roundEvidence);
             }
           },
-          activeTools,
+          roundTools,
           // Never ask for more output than the window has left after this
           // request, so input plus requested output always fits.
           {
@@ -2424,13 +2410,15 @@
               outputTokens: outputTokenLimit,
               estimatedInputTokens: fit.estimatedTokens,
             }),
+            publicPool: publicRequest,
           },
         );
         if (destroyed) return;
-        noteCalibration(reply.usage?.prompt_tokens, fit.messages, activeTools, true);
+        noteCalibration(reply.usage?.prompt_tokens, fit.messages, roundTools, true);
         doneReason = reply.done_reason ?? null;
 
-        assistant.evidence = mergeTurnEvidence(assistant.evidence, reply.evidence);
+        roundEvidence = reply.evidence ?? roundEvidence;
+        assistant.evidence = mergeTurnEvidence(priorEvidence, roundEvidence);
         assistant.model = selectedModel || assistant.model || null;
         if (reply.usage) {
           const prev = assistant.usage;
@@ -2447,9 +2435,7 @@
           break;
         }
 
-        const isSharded =
-          reply.evidence?.routed_via === "trusted-circle-sharded" ||
-          reply.evidence?.trust_label === "trusted-circle-sharded";
+        const isSharded = reply.evidence?.route === "trusted-circle-sharded";
         if (isSharded) {
           await refreshTelemetry();
           if (!destroyed) {
@@ -2459,6 +2445,24 @@
 
         // If no verified tool calls were requested, we're done!
         if (!reply.tool_calls || reply.tool_calls.length === 0) {
+          break;
+        }
+
+        // Nothing runs on this device for a Public Pool or unverified reply:
+        // no approval prompt, no auto-approval, and no result goes back.
+        const replyRoute = reply.evidence?.route ?? "unknown";
+        if (publicRequest || publicPoolChat || !routePermitsLocalTools(replyRoute)) {
+          assistant.toolActivities = [
+            ...(assistant.toolActivities ?? []),
+            ...reply.tool_calls.map((call, i) => ({
+              id: call.id || `${round}-refused-${i}`,
+              name: call.function.name,
+              arguments: call.function.arguments,
+              source: routeLabel(replyRoute),
+              status: "denied" as const,
+              output: PUBLIC_TOOL_REFUSAL,
+            })),
+          ];
           break;
         }
 
@@ -2499,7 +2503,7 @@
             },
           ];
 
-          const turnIsLocal = reply.evidence?.routed_via === "local";
+          const turnIsLocal = reply.evidence?.route === "local";
           const alwaysAllowedTools = toolsHub?.state.always_allowed_tools ?? [];
           const autoApproved = turnIsLocal && !isImageTool && (
             Boolean(spec?.safe_auto_approve) ||
@@ -2620,7 +2624,13 @@
         assistant.truncated = true;
       } else {
         assistant.status = "interrupted";
-        assistant.evidence = null;
+        // An interrupted reply claims nothing, but a chat that reached the
+        // pool stays Public Pool.
+        const ev = assistant.evidence;
+        assistant.evidence =
+          ev?.route === "public-pool"
+            ? { ...ev, receipt_verified: null, verification: "unknown" }
+            : null;
       }
       error = cause instanceof Error ? cause.message : String(cause);
     } finally {
@@ -2671,8 +2681,10 @@
           return ["---", "", "_Earlier turns compacted. Summary sent to the model:_", "", m.content, "", "---", ""];
         }
         const meta: string[] = [];
-        if (m.evidence?.routed_via) meta.push(`Route: ${m.evidence.routed_via}`);
-        if (m.evidence?.trust_label) meta.push(`Trust: ${m.evidence.trust_label}`);
+        if (m.evidence) {
+          meta.push(`Route: ${routeLabel(m.evidence.route)}`);
+          meta.push(`Verification: ${verificationLabel(m.evidence.verification)}`);
+        }
         const header =
           m.role === "user"
             ? "## You"
@@ -2843,6 +2855,18 @@
             </div>
           {/if}
         {/if}
+      </div>
+    {/if}
+    {#if publicPoolChat}
+      <div class="public-pool-notice" role="note">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.75" />
+          <path d="M2.25 8h11.5M8 2.25c1.6 1.6 2.4 3.5 2.4 5.75S9.6 12.15 8 13.75M8 2.25C6.4 3.85 5.6 5.75 5.6 8s.8 4.15 2.4 5.75" />
+        </svg>
+        <span>
+          <strong>{PUBLIC_POOL_DISCLOSURE}</strong>
+          <span class="public-pool-notice-sub">Tools are off for this chat.</span>
+        </span>
       </div>
     {/if}
     {#if compacting || contextNotice}
@@ -4134,28 +4158,34 @@
                     <button
                       type="button"
                       class="provenance-chip"
-                      class:verified={message.evidence.receipt_verified === true}
+                      class:verified={isVerifiedRemotely(message.evidence)}
                       class:unverified={message.evidence.receipt_verified === false}
+                      class:public={message.evidence.route === "public-pool"}
                       onclick={() =>
                         (expandedEvidenceIndex = expandedEvidenceIndex === msgIdx ? null : msgIdx)}
                       aria-expanded={expandedEvidenceIndex === msgIdx}
                       title="Inspect response provenance"
                     >
                       <span class="prov-dot" aria-hidden="true"></span>
-                      <span>{provenanceChipLabel(message)}</span>
+                      <span>{provenanceRouteLabel(message)}</span>
+                      {#if message.evidence.route !== "local"}
+                        <span class="prov-sep" aria-hidden="true">·</span>
+                        <span>{verificationLabel(message.evidence.verification)}</span>
+                      {/if}
                     </button>
                   {/if}
                 </div>
 
                 {#if expandedEvidenceIndex === msgIdx && message.evidence}
                   <div class="evidence-details" aria-label="Response provenance">
+                    <span class="badge" class:public={message.evidence.route === "public-pool"}>
+                      Route: {routeLabel(message.evidence.route)}
+                    </span>
+                    <span class="badge" class:verified={isVerifiedRemotely(message.evidence)}>
+                      Verification: {verificationLabel(message.evidence.verification)}
+                    </span>
                     {#if message.shardSummary}
                       <span class="badge sharded">{message.shardSummary}</span>
-                    {:else if message.evidence.routed_via}
-                      <span class="badge">Route: {message.evidence.routed_via}</span>
-                    {/if}
-                    {#if message.evidence.trust_label}
-                      <span class="badge">Trust: {message.evidence.trust_label}</span>
                     {/if}
                     {#if message.evidence.receipt_verified !== null}
                       <span
@@ -6388,6 +6418,33 @@
     flex-shrink: 0;
   }
 
+  .public-pool-notice {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-bottom: 1px solid rgba(217, 119, 6, 0.3);
+    background: rgba(217, 119, 6, 0.12);
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .public-pool-notice > svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--amber);
+  }
+
+  .public-pool-notice strong {
+    font-weight: 600;
+  }
+
+  .public-pool-notice-sub {
+    margin-left: 6px;
+    color: var(--text-secondary);
+  }
+
   .context-notice > span {
     flex: 1;
     min-width: 0;
@@ -6737,8 +6794,13 @@
     background: var(--green);
   }
 
-  .provenance-chip.unverified .prov-dot {
+  .provenance-chip.unverified .prov-dot,
+  .provenance-chip.public .prov-dot {
     background: var(--amber);
+  }
+
+  .prov-sep {
+    opacity: 0.6;
   }
 
   .evidence-details {
@@ -6765,6 +6827,12 @@
   }
 
   .badge.unverified {
+    color: var(--amber);
+    border-color: rgba(217, 119, 6, 0.3);
+    background: rgba(217, 119, 6, 0.12);
+  }
+
+  .badge.public {
     color: var(--amber);
     border-color: rgba(217, 119, 6, 0.3);
     background: rgba(217, 119, 6, 0.12);

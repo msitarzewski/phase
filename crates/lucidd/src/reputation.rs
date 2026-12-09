@@ -7,9 +7,25 @@
 //! embeddings, model bytes, or claims that a computation was correct. Derived
 //! assessments are deterministic, local judgments only; this module does not
 //! alter routing or authorization.
+//!
+//! Quarantine, probation and refusal backoff are derived from the same
+//! append-only evidence log, so they survive restarts without a second store
+//! and without changing the on-disk format:
+//!
+//! - an *integrity strike* (a cryptographic/protocol lie, a failed canary
+//!   qualification, or a spot-check disagreement corroborated by two distinct
+//!   counterparties) puts a peer in `Quarantined` until a cooldown that doubles
+//!   with each strike in [`QUARANTINE_STRIKE_WINDOW`];
+//! - after the cooldown the peer is automatically on `Probation` until it
+//!   delivers [`PROBATION_CLEAR_SUCCESSES`] verified completions;
+//! - capacity/policy refusals never touch the integrity score; they earn a
+//!   bounded exponential backoff, and chronic refusers stay throttled.
+//!
+//! Explicit operator overrides always take precedence: block > pin >
+//! quarantine > derived classes.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +47,9 @@ const EVENT_ID_DOMAIN: &[u8] = b"lucid-evidence-event-id:v1\0";
 pub const EVIDENCE_SCHEMA_VERSION: u16 = 1;
 const SPOT_CHECK_SCHEMA_VERSION: u16 = 2;
 pub(crate) const SPOT_CHECK_METHOD: &str = "lucid/deterministic-text-replay/1";
+/// Protocol binding required on [`EvidenceOutcome::CanaryQualificationFailure`]
+/// records, so a canary verdict can never be confused with ordinary traffic.
+pub const CANARY_QUALIFICATION_METHOD: &str = "lucid/canary-qualification/1";
 const LENGTH_PREFIX_BYTES: usize = 4;
 const CHECKSUM_BYTES: usize = 32;
 const MAX_PROTOCOL_VERSION_BYTES: usize = 128;
@@ -54,6 +73,35 @@ pub const MAX_OPERATOR_OVERRIDES: usize = 4_096;
 /// Default local retention window. Evidence older than this has passed four
 /// score half-lives and is periodically removed from the bounded store.
 pub const DEFAULT_EVIDENCE_RETENTION: Duration = Duration::from_secs(28 * 24 * 60 * 60);
+/// Quarantine after the first integrity strike. Each further strike within
+/// [`QUARANTINE_STRIKE_WINDOW`] of the latest one doubles the cooldown.
+pub const QUARANTINE_BASE_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+/// Upper bound for one quarantine cooldown.
+pub const QUARANTINE_MAX_COOLDOWN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long an integrity strike keeps counting toward escalation and
+/// probation. Shorter than [`DEFAULT_EVIDENCE_RETENTION`] so compaction never
+/// silently erases an active quarantine.
+pub const QUARANTINE_STRIKE_WINDOW: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Verified completions needed after a cooldown to leave probation early.
+pub const PROBATION_CLEAR_SUCCESSES: usize = 3;
+/// Backoff after the first consecutive refusal; doubles per further refusal.
+pub const REFUSAL_BACKOFF_BASE: Duration = Duration::from_secs(15);
+/// Upper bound for the consecutive-refusal backoff.
+pub const REFUSAL_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+/// Window in which chronic refusal is measured.
+pub const CHRONIC_REFUSAL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Refusals within [`CHRONIC_REFUSAL_WINDOW`] that, at a refusal-to-success
+/// ratio above [`CHRONIC_REFUSAL_RATIO`], mark a chronic refuser.
+pub const CHRONIC_REFUSAL_MIN: u32 = 12;
+/// Refusals allowed per verified success before a peer counts as chronic.
+pub const CHRONIC_REFUSAL_RATIO: u32 = 4;
+/// Minimum throttle held after each refusal by a chronic refuser.
+pub const CHRONIC_REFUSAL_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// A spot-check disagreement only proves two executions differ. It becomes
+/// attributable evidence once a peer disagrees with this many distinct
+/// counterparties.
+const CORROBORATED_DISAGREEMENT_COUNTERPARTIES: usize = 2;
+const MAX_REFUSAL_BACKOFF_DOUBLINGS: u32 = 16;
 
 /// The release-defined execution evidence taxonomy. Similar-looking failures
 /// remain separate because they carry different evidentiary value.
@@ -86,6 +134,10 @@ pub enum EvidenceOutcome {
     // Append new variants to preserve the postcard tags of existing records.
     VerifiedSpotCheckAgreement(SpotCheckEvidence),
     VerifiedSpotCheckDisagreement(SpotCheckEvidence),
+    /// A public provider's canary probe reply was garbage, truncated, a
+    /// refusal or from the wrong model. Bound to
+    /// [`CANARY_QUALIFICATION_METHOD`]; counts as an integrity strike.
+    CanaryQualificationFailure,
 }
 
 /// Paired evidence from distinct, receipt-verified executions. The surrounding
@@ -321,6 +373,15 @@ impl ExecutionEvidence {
                     "invalid verified spot-check binding",
                 ));
             }
+        }
+        if (self.outcome == EvidenceOutcome::CanaryQualificationFailure)
+            != (self.protocol_version == CANARY_QUALIFICATION_METHOD)
+            || (self.outcome == EvidenceOutcome::CanaryQualificationFailure
+                && self.job_class != JobSpecKind::Inference)
+        {
+            return Err(EvidenceError::InvalidField(
+                "invalid canary qualification binding",
+            ));
         }
         if matches!(
             self.outcome,
@@ -688,7 +749,8 @@ impl EvidenceStore {
     }
 }
 
-/// Explicit local operator inputs. If both are true, block wins.
+/// Explicit local operator inputs. If both are true, block wins. Either one
+/// takes precedence over a derived quarantine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OperatorOverride {
     pub pinned: bool,
@@ -703,6 +765,18 @@ pub enum AssessmentClass {
     Pinned,
     ColdStart,
     Observed,
+    /// Recent integrity strike; excluded until the cooldown ends.
+    Quarantined,
+    /// Cooldown over; routable, ranked below untainted peers until it earns
+    /// [`PROBATION_CLEAR_SUCCESSES`] verified completions.
+    Probation,
+}
+
+impl AssessmentClass {
+    /// Whether a consumer may dispatch work to a peer in this class.
+    pub fn is_routable(self) -> bool {
+        !matches!(self, Self::Blocked | Self::Quarantined)
+    }
 }
 
 /// Deterministic local judgment derived from raw evidence.
@@ -714,11 +788,34 @@ pub struct PeerAssessment {
     pub confidence_permille: u16,
     pub evidence_count: usize,
     pub explanation: String,
+    /// End of the latest quarantine cooldown, while its strike still counts
+    /// (also reported when an operator override outranks the quarantine).
+    pub quarantined_until_unix_ms: Option<u64>,
+    /// Distinct jobs with an integrity strike inside the strike window.
+    pub integrity_strikes: u32,
+    /// Set while consecutive or chronic refusals keep this peer backed off.
+    pub refusal_backoff_until_unix_ms: Option<u64>,
+    /// Capacity/policy refusals inside [`CHRONIC_REFUSAL_WINDOW`].
+    pub recent_refusals: u32,
+    pub chronic_refuser: bool,
+}
+
+impl PeerAssessment {
+    /// Score shrunk toward neutral by confidence, so thin evidence cannot
+    /// outrank established peers and a poor established peer cannot outrank a
+    /// fresh one.
+    pub fn ranking_score(&self) -> i32 {
+        i32::from(self.score) * i32::from(self.confidence_permille) / 1_000
+    }
 }
 
 /// Derive an advisory assessment for one peer. Evidence is recency-weighted;
 /// confidence needs several recent observations, so a new identity cannot gain
 /// high confidence through a self-claim or a single event.
+///
+/// One job never costs more than one penalty: when several records share a
+/// `job_spec_hash`, only the most severe penalty counts and that job's
+/// positive records are discarded.
 pub fn assess_peer(
     observer_peer_id: &PeerId,
     peer_id: &PeerId,
@@ -728,26 +825,78 @@ pub fn assess_peer(
 ) -> PeerAssessment {
     let observer = observer_peer_id.to_string();
     let peer = peer_id.to_string();
+    let relevant: Vec<&ExecutionEvidence> = records
+        .iter()
+        .filter(|record| {
+            record.observer_peer_id == observer
+                && (record.remote_peer_id == peer
+                    || record
+                        .outcome
+                        .spot_check()
+                        .is_some_and(|check| check.validator_peer == *peer_id))
+        })
+        .collect();
+    let evidence_count = relevant.len();
+
+    // A disagreement shows two executions differ, not which one is wrong. It
+    // counts against a peer only once distinct counterparties corroborate it.
+    let counterparties: BTreeSet<String> = relevant
+        .iter()
+        .filter_map(|record| match record.outcome {
+            EvidenceOutcome::VerifiedSpotCheckDisagreement(check) => {
+                Some(if record.remote_peer_id == peer {
+                    check.validator_peer.to_string()
+                } else {
+                    record.remote_peer_id.clone()
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let corroborated = counterparties.len() >= CORROBORATED_DISAGREEMENT_COUNTERPARTIES;
+
+    let mut positives: Vec<(&ExecutionEvidence, i16, u64)> = Vec::new();
+    let mut worst_penalty: BTreeMap<[u8; 32], (&ExecutionEvidence, i16, u64)> = BTreeMap::new();
+    let mut strikes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    for record in &relevant {
+        let (score, confidence) = effective_outcome(record.outcome, corroborated);
+        if score < 0 {
+            let candidate = (*record, score, confidence);
+            worst_penalty
+                .entry(record.job_spec_hash)
+                .and_modify(|current| {
+                    if (score, std::cmp::Reverse(confidence))
+                        < (current.1, std::cmp::Reverse(current.2))
+                    {
+                        *current = candidate;
+                    }
+                })
+                .or_insert(candidate);
+        } else {
+            positives.push((*record, score, confidence));
+        }
+        if is_integrity_strike(record.outcome, corroborated) {
+            let at = record.observed_at_unix_ms;
+            strikes
+                .entry(record.job_spec_hash)
+                .and_modify(|latest| *latest = (*latest).max(at))
+                .or_insert(at);
+        }
+    }
+
     let mut weighted_score = 0_i64;
     let mut total_weight = 0_u64;
-    let mut evidence_count = 0_usize;
-
-    for record in records.iter().filter(|record| {
-        record.observer_peer_id == observer
-            && (record.remote_peer_id == peer
-                || record
-                    .outcome
-                    .spot_check()
-                    .is_some_and(|check| check.validator_peer == *peer_id))
-    }) {
-        evidence_count = evidence_count.saturating_add(1);
+    let counted = positives
+        .into_iter()
+        .filter(|(record, _, _)| !worst_penalty.contains_key(&record.job_spec_hash))
+        .chain(worst_penalty.values().copied());
+    for (record, score, confidence) in counted {
         let age = now_unix_ms.saturating_sub(record.observed_at_unix_ms);
-        let weight =
-            decay_weight(age).saturating_mul(outcome_confidence_weight(record.outcome)) / 1_000;
+        let weight = decay_weight(age).saturating_mul(confidence) / 1_000;
         if weight == 0 {
             continue;
         }
-        weighted_score += i64::from(outcome_score(record.outcome)) * weight as i64;
+        weighted_score += i64::from(score) * weight as i64;
         total_weight = total_weight.saturating_add(weight);
     }
 
@@ -762,21 +911,65 @@ pub fn assess_peer(
         .unwrap_or(0)
         .min(1_000) as u16;
 
+    // Quarantine: the latest strike still inside the window sets the cooldown,
+    // escalated by the strikes in the window that ends at it, so the cooldown
+    // stays fixed once that strike is known.
+    let strike_window = duration_ms(QUARANTINE_STRIKE_WINDOW);
+    let last_strike = strikes
+        .values()
+        .copied()
+        .filter(|at| now_unix_ms.saturating_sub(*at) < strike_window)
+        .max();
+    let integrity_strikes = last_strike.map_or(0, |last| {
+        strikes
+            .values()
+            .filter(|at| **at <= last && last - **at < strike_window)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX)
+    });
+    let quarantined_until_unix_ms =
+        last_strike.map(|last| last.saturating_add(quarantine_cooldown_ms(integrity_strikes)));
+    let quarantined = quarantined_until_unix_ms.is_some_and(|until| until > now_unix_ms);
+    let probation = !quarantined
+        && quarantined_until_unix_ms.is_some_and(|until| {
+            relevant
+                .iter()
+                .filter(|record| {
+                    record.observed_at_unix_ms >= until && is_verified_service(record.outcome)
+                })
+                .count()
+                < PROBATION_CLEAR_SUCCESSES
+        });
+
+    let refusals = refusal_state(&relevant, &peer, now_unix_ms);
+
     let class = if operator.blocked {
         AssessmentClass::Blocked
     } else if operator.pinned {
         AssessmentClass::Pinned
+    } else if quarantined {
+        AssessmentClass::Quarantined
+    } else if probation {
+        AssessmentClass::Probation
     } else if confidence_permille < OBSERVED_CONFIDENCE_PERMILLE {
         AssessmentClass::ColdStart
     } else {
         AssessmentClass::Observed
     };
-    let explanation = match class {
+    let mut explanation = match class {
         AssessmentClass::Blocked => format!(
-            "operator block takes precedence over pin and {evidence_count} local evidence records; reputation is advisory and does not prove correctness"
+            "operator block takes precedence over pin, quarantine and {evidence_count} local evidence records; reputation is advisory and does not prove correctness"
         ),
         AssessmentClass::Pinned => format!(
-            "operator pin takes precedence over the derived score {score} at confidence {confidence_permille}/1000; reputation does not prove correctness"
+            "operator pin takes precedence over quarantine and the derived score {score} at confidence {confidence_permille}/1000; reputation does not prove correctness"
+        ),
+        AssessmentClass::Quarantined => format!(
+            "quarantined until {} after {integrity_strikes} integrity strike(s) in the strike window; excluded from routing until the cooldown ends",
+            quarantined_until_unix_ms.unwrap_or_default()
+        ),
+        AssessmentClass::Probation => format!(
+            "probation after a quarantine cooldown: needs {PROBATION_CLEAR_SUCCESSES} verified completions; score {score}, confidence {confidence_permille}/1000"
         ),
         AssessmentClass::ColdStart => format!(
             "cold start: {evidence_count} decayed local evidence records, score {score}, confidence {confidence_permille}/1000; bounded opportunity requires external policy"
@@ -785,6 +978,17 @@ pub fn assess_peer(
             "derived from {evidence_count} decayed local evidence records: score {score}, confidence {confidence_permille}/1000; this is not proof of correctness"
         ),
     };
+    if let Some(until) = refusals.backoff_until {
+        explanation.push_str(&format!(
+            "; {} refusal backoff until {until} ({} refusals in 24h)",
+            if refusals.chronic {
+                "chronic"
+            } else {
+                "consecutive"
+            },
+            refusals.recent
+        ));
+    }
 
     PeerAssessment {
         peer_id: peer,
@@ -793,14 +997,103 @@ pub fn assess_peer(
         confidence_permille,
         evidence_count,
         explanation,
+        quarantined_until_unix_ms,
+        integrity_strikes,
+        refusal_backoff_until_unix_ms: refusals.backoff_until,
+        recent_refusals: refusals.recent,
+        chronic_refuser: refusals.chronic,
+    }
+}
+
+struct RefusalState {
+    backoff_until: Option<u64>,
+    recent: u32,
+    chronic: bool,
+}
+
+/// Refusals are load signals, not integrity evidence: they never change the
+/// score or confidence. They still cost the refusing peer its place in line,
+/// so accepting a prompt and answering "busy" is never free.
+fn refusal_state(relevant: &[&ExecutionEvidence], peer: &str, now_unix_ms: u64) -> RefusalState {
+    let refusal_times: Vec<u64> = relevant
+        .iter()
+        .filter(|record| {
+            record.remote_peer_id == peer
+                && matches!(
+                    record.outcome,
+                    EvidenceOutcome::CapacityRefusal | EvidenceOutcome::PolicyRefusal
+                )
+        })
+        .map(|record| record.observed_at_unix_ms)
+        .collect();
+    let Some(last_refusal) = refusal_times.iter().copied().max() else {
+        return RefusalState {
+            backoff_until: None,
+            recent: 0,
+            chronic: false,
+        };
+    };
+    let served_times: Vec<u64> = relevant
+        .iter()
+        .filter(|record| is_verified_service(record.outcome))
+        .map(|record| record.observed_at_unix_ms)
+        .collect();
+    let last_served = served_times.iter().copied().max();
+    let streak = refusal_times
+        .iter()
+        .filter(|at| last_served.is_none_or(|served| **at > served))
+        .count();
+    let window = duration_ms(CHRONIC_REFUSAL_WINDOW);
+    let in_window = |at: &&u64| now_unix_ms.saturating_sub(**at) < window;
+    let recent: u32 = refusal_times
+        .iter()
+        .filter(in_window)
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX);
+    let recent_served: u32 = served_times
+        .iter()
+        .filter(in_window)
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX);
+    let chronic = recent >= CHRONIC_REFUSAL_MIN
+        && recent > recent_served.saturating_mul(CHRONIC_REFUSAL_RATIO);
+
+    let mut until = 0_u64;
+    if streak > 0 {
+        let doublings = u32::try_from(streak - 1)
+            .unwrap_or(u32::MAX)
+            .min(MAX_REFUSAL_BACKOFF_DOUBLINGS);
+        let backoff = duration_ms(REFUSAL_BACKOFF_BASE)
+            .saturating_mul(1_u64 << doublings)
+            .min(duration_ms(REFUSAL_BACKOFF_MAX));
+        until = last_refusal.saturating_add(backoff);
+    }
+    if chronic {
+        until = until.max(last_refusal.saturating_add(duration_ms(CHRONIC_REFUSAL_BACKOFF)));
+    }
+    RefusalState {
+        backoff_until: (until > now_unix_ms).then_some(until),
+        recent,
+        chronic,
     }
 }
 
 /// Ordering helper for callers that explicitly choose to consume assessments.
-/// Better assessments sort first; exact ties fall back to canonical PeerId text.
+/// Better assessments sort first: class tier (pin > untainted > probation >
+/// quarantine > block, with cold-start and observed peers sharing a tier),
+/// then peers not in refusal backoff, then confidence-shrunk score, raw score,
+/// confidence, and finally canonical PeerId text.
 pub fn compare_assessments(left: &PeerAssessment, right: &PeerAssessment) -> Ordering {
     assessment_rank(right.class)
         .cmp(&assessment_rank(left.class))
+        .then_with(|| {
+            left.refusal_backoff_until_unix_ms
+                .is_some()
+                .cmp(&right.refusal_backoff_until_unix_ms.is_some())
+        })
+        .then_with(|| right.ranking_score().cmp(&left.ranking_score()))
         .then_with(|| right.score.cmp(&left.score))
         .then_with(|| right.confidence_permille.cmp(&left.confidence_permille))
         .then_with(|| left.peer_id.cmp(&right.peer_id))
@@ -809,9 +1102,62 @@ pub fn compare_assessments(left: &PeerAssessment, right: &PeerAssessment) -> Ord
 fn assessment_rank(class: AssessmentClass) -> u8 {
     match class {
         AssessmentClass::Blocked => 0,
-        AssessmentClass::ColdStart => 1,
-        AssessmentClass::Observed => 2,
-        AssessmentClass::Pinned => 3,
+        AssessmentClass::Quarantined => 1,
+        AssessmentClass::Probation => 2,
+        // A fresh peer and an observed peer compete on confidence-shrunk
+        // score, so a poor observed peer never outranks a fresh one.
+        AssessmentClass::ColdStart | AssessmentClass::Observed => 3,
+        AssessmentClass::Pinned => 4,
+    }
+}
+
+/// Score and confidence weight after corroboration: an uncorroborated
+/// spot-check disagreement is inconclusive for both peers.
+fn effective_outcome(outcome: EvidenceOutcome, corroborated: bool) -> (i16, u64) {
+    match outcome {
+        EvidenceOutcome::VerifiedSpotCheckDisagreement(_) if !corroborated => (0, 0),
+        other => (outcome_score(other), outcome_confidence_weight(other)),
+    }
+}
+
+fn is_integrity_strike(outcome: EvidenceOutcome, corroborated: bool) -> bool {
+    match outcome {
+        EvidenceOutcome::InvalidReceiptSignature
+        | EvidenceOutcome::ManifestMismatch
+        | EvidenceOutcome::JobMismatch
+        | EvidenceOutcome::SignerPeerIdMismatch
+        | EvidenceOutcome::OutputCommitmentMismatch
+        | EvidenceOutcome::ChunkCountMismatch
+        | EvidenceOutcome::SequenceMismatch
+        | EvidenceOutcome::OperatorReviewedAbuseEvidence
+        | EvidenceOutcome::CanaryQualificationFailure => true,
+        EvidenceOutcome::VerifiedSpotCheckDisagreement(_) => corroborated,
+        _ => false,
+    }
+}
+
+/// Outcomes proving the peer actually served a verified job.
+fn is_verified_service(outcome: EvidenceOutcome) -> bool {
+    matches!(
+        outcome,
+        EvidenceOutcome::VerifiedSuccessfulCompletion
+            | EvidenceOutcome::VerifiedSpotCheckAgreement(_)
+    )
+}
+
+fn quarantine_cooldown_ms(strikes: u32) -> u64 {
+    let doublings = strikes.saturating_sub(1).min(16);
+    duration_ms(QUARANTINE_BASE_COOLDOWN)
+        .saturating_mul(1_u64 << doublings)
+        .min(duration_ms(QUARANTINE_MAX_COOLDOWN))
+}
+
+const fn duration_ms(duration: Duration) -> u64 {
+    let millis = duration.as_millis();
+    if millis > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        millis as u64
     }
 }
 
@@ -832,7 +1178,7 @@ fn outcome_score(outcome: EvidenceOutcome) -> i16 {
         EvidenceOutcome::VerifiedWorkerError => -20,
         EvidenceOutcome::MissingTerminalEvent | EvidenceOutcome::MissingReceipt => -40,
         EvidenceOutcome::RedundantExecutionAgreement => 20,
-        // A two-peer mismatch establishes inconsistency for both executions.
+        // Applies only once corroborated; see `effective_outcome`.
         EvidenceOutcome::VerifiedSpotCheckDisagreement(_) => -40,
         EvidenceOutcome::InvalidReceiptSignature
         | EvidenceOutcome::ManifestMismatch
@@ -841,7 +1187,8 @@ fn outcome_score(outcome: EvidenceOutcome) -> i16 {
         | EvidenceOutcome::OutputCommitmentMismatch
         | EvidenceOutcome::ChunkCountMismatch
         | EvidenceOutcome::SequenceMismatch
-        | EvidenceOutcome::OperatorReviewedAbuseEvidence => -100,
+        | EvidenceOutcome::OperatorReviewedAbuseEvidence
+        | EvidenceOutcome::CanaryQualificationFailure => -100,
     }
 }
 
@@ -870,7 +1217,8 @@ fn outcome_confidence_weight(outcome: EvidenceOutcome) -> u64 {
         | EvidenceOutcome::OutputCommitmentMismatch
         | EvidenceOutcome::ChunkCountMismatch
         | EvidenceOutcome::SequenceMismatch
-        | EvidenceOutcome::OperatorReviewedAbuseEvidence => 1_000,
+        | EvidenceOutcome::OperatorReviewedAbuseEvidence
+        | EvidenceOutcome::CanaryQualificationFailure => 1_000,
     }
 }
 
@@ -1721,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_disagreement_round_trips_with_v1_records_and_penalizes_both_peers() {
+    fn spot_check_disagreement_needs_corroboration_and_never_blindly_penalizes_both_peers() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("mixed-evidence.log");
         let observer = PeerId::random();
@@ -1792,17 +2140,55 @@ mod tests {
         let records = store.records();
         assert_eq!(&records[..3], &legacy_records);
         assert_eq!(&records[3], &disagreement);
+
+        // One disagreement cannot say which execution was wrong (honest
+        // Metal and CUDA peers can differ), so it penalizes neither peer.
         for peer in [primary, validator] {
-            let initial = assess_peer(
+            let updated = assess_peer(&observer, &peer, records, now, OperatorOverride::default());
+            assert_eq!(updated.score, 100);
+            assert_eq!(updated.integrity_strikes, 0);
+            assert_eq!(updated.quarantined_until_unix_ms, None);
+            assert_eq!(updated.evidence_count, 2 + usize::from(peer == primary));
+        }
+
+        // A second, independent validator disagreeing with the same primary
+        // corroborates the fault and attributes it to the common peer only.
+        let second_validator = PeerId::random();
+        let mut second_binding = context(observer, primary, now, 4);
+        second_binding.protocol_version = SPOT_CHECK_METHOD.to_string();
+        let mut corroborated = records.to_vec();
+        corroborated.push(
+            ExecutionEvidence::new(
+                second_binding,
+                EvidenceOutcome::VerifiedSpotCheckDisagreement(SpotCheckEvidence {
+                    validator_peer: second_validator,
+                    ..check
+                }),
+                Some([8; 32]),
+            )
+            .unwrap(),
+        );
+        let primary_assessment = assess_peer(
+            &observer,
+            &primary,
+            &corroborated,
+            now,
+            OperatorOverride::default(),
+        );
+        assert_eq!(primary_assessment.score, 30);
+        assert_eq!(primary_assessment.integrity_strikes, 2);
+        assert_eq!(primary_assessment.class, AssessmentClass::Quarantined);
+        for (peer, expected_score) in [(validator, 100), (second_validator, 0)] {
+            let assessment = assess_peer(
                 &observer,
                 &peer,
-                &legacy_records,
+                &corroborated,
                 now,
                 OperatorOverride::default(),
             );
-            let updated = assess_peer(&observer, &peer, records, now, OperatorOverride::default());
-            assert_eq!(initial.score, 100);
-            assert_eq!(updated.score, 53);
+            assert_eq!(assessment.score, expected_score);
+            assert_eq!(assessment.integrity_strikes, 0);
+            assert!(assessment.class.is_routable());
         }
         let unrelated = assess_peer(
             &observer,
@@ -1947,6 +2333,7 @@ mod tests {
             EvidenceOutcome::RedundantExecutionDisagreement,
             EvidenceOutcome::RedundantExecutionIncomparableResult,
             EvidenceOutcome::OperatorReviewedAbuseEvidence,
+            EvidenceOutcome::CanaryQualificationFailure,
         ];
         assert_eq!(
             serde_json::to_value(outcomes).unwrap(),
@@ -1974,7 +2361,623 @@ mod tests {
                 "redundant_execution_disagreement",
                 "redundant_execution_incomparable_result",
                 "operator_reviewed_abuse_evidence",
+                "canary_qualification_failure",
             ])
+        );
+    }
+
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+    const DAY_MS: u64 = 24 * HOUR_MS;
+
+    fn fixed_peer(seed: u8) -> PeerId {
+        phase_net::libp2p_identity::Keypair::ed25519_from_bytes([seed; 32])
+            .unwrap()
+            .public()
+            .to_peer_id()
+    }
+
+    fn refusal(
+        observer: PeerId,
+        remote: PeerId,
+        timestamp: u64,
+        discriminator: u8,
+        outcome: EvidenceOutcome,
+    ) -> ExecutionEvidence {
+        ExecutionEvidence::new(
+            context(observer, remote, timestamp, discriminator),
+            outcome,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn canary_failure(
+        observer: PeerId,
+        remote: PeerId,
+        timestamp: u64,
+        discriminator: u8,
+    ) -> ExecutionEvidence {
+        let mut binding = context(observer, remote, timestamp, discriminator);
+        binding.protocol_version = CANARY_QUALIFICATION_METHOD.to_string();
+        ExecutionEvidence::new(binding, EvidenceOutcome::CanaryQualificationFailure, None).unwrap()
+    }
+
+    fn assess(
+        observer: PeerId,
+        peer: PeerId,
+        records: &[ExecutionEvidence],
+        now: u64,
+    ) -> PeerAssessment {
+        assess_peer(&observer, &peer, records, now, OperatorOverride::default())
+    }
+
+    #[test]
+    fn quarantine_persists_across_reload_and_escalates_per_strike() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("evidence.log");
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        let strike_at = 10 * DAY_MS;
+
+        let mut store = EvidenceStore::open(&path, observer).unwrap();
+        store
+            .append_at(
+                evidence(
+                    observer,
+                    remote,
+                    strike_at,
+                    1,
+                    EvidenceOutcome::InvalidReceiptSignature,
+                ),
+                strike_at,
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = EvidenceStore::open(&path, observer).unwrap();
+        let first = assess(observer, remote, store.records(), strike_at + 1);
+        assert_eq!(first.class, AssessmentClass::Quarantined);
+        assert!(!first.class.is_routable());
+        assert_eq!(first.integrity_strikes, 1);
+        assert_eq!(first.quarantined_until_unix_ms, Some(strike_at + HOUR_MS));
+        assert!(first.explanation.contains("quarantined until"));
+
+        let second_at = strike_at + 30 * 60 * 1_000;
+        store
+            .append_at(
+                evidence(
+                    observer,
+                    remote,
+                    second_at,
+                    2,
+                    EvidenceOutcome::OutputCommitmentMismatch,
+                ),
+                second_at,
+            )
+            .unwrap();
+        drop(store);
+
+        let store = EvidenceStore::open(&path, observer).unwrap();
+        let escalated = assess(observer, remote, store.records(), second_at + 1);
+        assert_eq!(escalated.class, AssessmentClass::Quarantined);
+        assert_eq!(escalated.integrity_strikes, 2);
+        assert_eq!(
+            escalated.quarantined_until_unix_ms,
+            Some(second_at + 2 * HOUR_MS)
+        );
+
+        // The cooldown is fixed by the latest strike and is capped.
+        let mut many: Vec<_> = (0..20_u8)
+            .map(|index| {
+                evidence(
+                    observer,
+                    remote,
+                    strike_at + u64::from(index),
+                    index + 10,
+                    EvidenceOutcome::SequenceMismatch,
+                )
+            })
+            .collect();
+        many.sort_by_key(ExecutionEvidence::observed_at_unix_ms);
+        let capped = assess(observer, remote, &many, strike_at + 100);
+        assert_eq!(
+            capped.quarantined_until_unix_ms,
+            Some(strike_at + 19 + duration_ms(QUARANTINE_MAX_COOLDOWN))
+        );
+    }
+
+    #[test]
+    fn quarantine_cooldown_expires_into_probation_then_recovers() {
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        let strike_at = DAY_MS;
+        let until = strike_at + HOUR_MS;
+        let mut records = vec![canary_failure(observer, remote, strike_at, 1)];
+
+        assert_eq!(
+            assess(observer, remote, &records, until - 1).class,
+            AssessmentClass::Quarantined
+        );
+        let probation = assess(observer, remote, &records, until);
+        assert_eq!(probation.class, AssessmentClass::Probation);
+        assert!(probation.class.is_routable());
+        assert_eq!(probation.quarantined_until_unix_ms, Some(until));
+
+        for (offset, discriminator) in [(10, 2), (20, 3)] {
+            records.push(evidence(
+                observer,
+                remote,
+                until + offset,
+                discriminator,
+                EvidenceOutcome::VerifiedSuccessfulCompletion,
+            ));
+        }
+        assert_eq!(
+            assess(observer, remote, &records, until + 30).class,
+            AssessmentClass::Probation
+        );
+        records.push(evidence(
+            observer,
+            remote,
+            until + 30,
+            4,
+            EvidenceOutcome::VerifiedSuccessfulCompletion,
+        ));
+        let recovered = assess(observer, remote, &records, until + 31);
+        assert!(matches!(
+            recovered.class,
+            AssessmentClass::ColdStart | AssessmentClass::Observed
+        ));
+
+        // Without new successes, probation ends when the strike leaves the window.
+        let stale = assess(
+            observer,
+            remote,
+            &records[..1],
+            strike_at + duration_ms(QUARANTINE_STRIKE_WINDOW),
+        );
+        assert_eq!(stale.class, AssessmentClass::ColdStart);
+        assert_eq!(stale.quarantined_until_unix_ms, None);
+        assert_eq!(stale.integrity_strikes, 0);
+    }
+
+    #[test]
+    fn operator_overrides_take_precedence_over_quarantine() {
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        let records = [evidence(
+            observer,
+            remote,
+            DAY_MS,
+            1,
+            EvidenceOutcome::SignerPeerIdMismatch,
+        )];
+        let pinned = assess_peer(
+            &observer,
+            &remote,
+            &records,
+            DAY_MS + 1,
+            OperatorOverride {
+                pinned: true,
+                blocked: false,
+            },
+        );
+        assert_eq!(pinned.class, AssessmentClass::Pinned);
+        assert!(pinned.class.is_routable());
+        assert_eq!(pinned.quarantined_until_unix_ms, Some(DAY_MS + HOUR_MS));
+        assert!(pinned
+            .explanation
+            .contains("pin takes precedence over quarantine"));
+
+        let blocked = assess_peer(
+            &observer,
+            &remote,
+            &records,
+            DAY_MS + 1,
+            OperatorOverride {
+                pinned: true,
+                blocked: true,
+            },
+        );
+        assert_eq!(blocked.class, AssessmentClass::Blocked);
+        assert!(!blocked.class.is_routable());
+    }
+
+    #[test]
+    fn poor_observed_peer_never_outranks_a_fresh_cold_start_peer() {
+        let observer = PeerId::random();
+        let now = DAY_MS;
+        let poor = fixed_peer(10);
+        let healthy = fixed_peer(11);
+        let fresh = fixed_peer(12);
+        let mut records = Vec::new();
+        for index in 1..=8_u8 {
+            records.push(evidence(
+                observer,
+                poor,
+                now,
+                index,
+                EvidenceOutcome::VerifiedWorkerError,
+            ));
+            records.push(evidence(
+                observer,
+                healthy,
+                now,
+                index + 100,
+                EvidenceOutcome::VerifiedSuccessfulCompletion,
+            ));
+        }
+        let poor_assessment = assess(observer, poor, &records, now);
+        let healthy_assessment = assess(observer, healthy, &records, now);
+        let fresh_assessment = assess(observer, fresh, &records, now);
+        assert_eq!(poor_assessment.class, AssessmentClass::Observed);
+        assert_eq!(poor_assessment.score, -20);
+        assert_eq!(fresh_assessment.class, AssessmentClass::ColdStart);
+        assert_eq!(
+            compare_assessments(&fresh_assessment, &poor_assessment),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_assessments(&healthy_assessment, &fresh_assessment),
+            Ordering::Less
+        );
+
+        let quarantined_peer = fixed_peer(13);
+        let probation_peer = fixed_peer(14);
+        records.push(evidence(
+            observer,
+            quarantined_peer,
+            now,
+            200,
+            EvidenceOutcome::JobMismatch,
+        ));
+        records.push(evidence(
+            observer,
+            probation_peer,
+            now - 2 * HOUR_MS,
+            201,
+            EvidenceOutcome::JobMismatch,
+        ));
+        let pinned = assess_peer(
+            &observer,
+            &fixed_peer(15),
+            &records,
+            now,
+            OperatorOverride {
+                pinned: true,
+                blocked: false,
+            },
+        );
+        let mut ranked = [
+            assess(observer, quarantined_peer, &records, now),
+            poor_assessment,
+            assess(observer, probation_peer, &records, now),
+            fresh_assessment,
+            pinned,
+            healthy_assessment,
+        ];
+        ranked.sort_by(compare_assessments);
+        assert_eq!(
+            ranked.iter().map(|a| a.class).collect::<Vec<_>>(),
+            vec![
+                AssessmentClass::Pinned,
+                AssessmentClass::Observed,
+                AssessmentClass::ColdStart,
+                AssessmentClass::Observed,
+                AssessmentClass::Probation,
+                AssessmentClass::Quarantined,
+            ]
+        );
+        assert_eq!(ranked[1].peer_id, healthy.to_string());
+        assert_eq!(ranked[3].peer_id, poor.to_string());
+    }
+
+    #[test]
+    fn one_failed_job_costs_exactly_one_penalty() {
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        let now = DAY_MS;
+        let single = [evidence(
+            observer,
+            remote,
+            now,
+            7,
+            EvidenceOutcome::InvalidReceiptSignature,
+        )];
+        let repeated = [
+            single[0].clone(),
+            evidence(observer, remote, now + 1, 7, EvidenceOutcome::JobMismatch),
+            evidence(
+                observer,
+                remote,
+                now + 2,
+                7,
+                EvidenceOutcome::MissingReceipt,
+            ),
+        ];
+        let one = assess(observer, remote, &single, now + 2);
+        let many = assess(observer, remote, &repeated, now + 2);
+        assert_eq!(many.evidence_count, 3);
+        assert_eq!(
+            (many.score, many.confidence_permille),
+            (one.score, one.confidence_permille)
+        );
+        assert_eq!(many.integrity_strikes, 1);
+        // The job's single strike is dated by its latest integrity record.
+        assert_eq!(many.quarantined_until_unix_ms, Some(now + 1 + HOUR_MS));
+        assert_eq!(one.quarantined_until_unix_ms, Some(now + HOUR_MS));
+
+        // A job that failed integrity checks earns no credit for the protocol
+        // success recorded for the same job.
+        let mixed = [
+            evidence(
+                observer,
+                remote,
+                now,
+                9,
+                EvidenceOutcome::VerifiedSuccessfulCompletion,
+            ),
+            canary_failure(observer, remote, now, 9),
+        ];
+        assert_eq!(assess(observer, remote, &mixed, now).score, -100);
+    }
+
+    #[test]
+    fn busy_refusals_back_off_without_touching_integrity() {
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        let t0 = DAY_MS;
+        let mut records = vec![
+            refusal(observer, remote, t0, 1, EvidenceOutcome::CapacityRefusal),
+            refusal(
+                observer,
+                remote,
+                t0 + 1_000,
+                2,
+                EvidenceOutcome::CapacityRefusal,
+            ),
+        ];
+        let busy = assess(observer, remote, &records, t0 + 1_001);
+        assert_eq!(
+            busy.refusal_backoff_until_unix_ms,
+            Some(t0 + 1_000 + 30_000)
+        );
+        assert_eq!(busy.recent_refusals, 2);
+        assert!(!busy.chronic_refuser);
+        assert_eq!((busy.score, busy.confidence_permille), (0, 0));
+        assert_eq!(busy.class, AssessmentClass::ColdStart);
+        assert_eq!(busy.integrity_strikes, 0);
+        assert!(busy.explanation.contains("consecutive refusal backoff"));
+        assert_eq!(
+            assess(observer, remote, &records, t0 + 31_000).refusal_backoff_until_unix_ms,
+            None
+        );
+
+        // A verified completion resets the consecutive streak.
+        records.push(evidence(
+            observer,
+            remote,
+            t0 + 60_000,
+            3,
+            EvidenceOutcome::VerifiedSuccessfulCompletion,
+        ));
+        assert_eq!(
+            assess(observer, remote, &records, t0 + 60_001).refusal_backoff_until_unix_ms,
+            None
+        );
+        records.push(refusal(
+            observer,
+            remote,
+            t0 + 70_000,
+            4,
+            EvidenceOutcome::PolicyRefusal,
+        ));
+        assert_eq!(
+            assess(observer, remote, &records, t0 + 70_001).refusal_backoff_until_unix_ms,
+            Some(t0 + 70_000 + 15_000)
+        );
+
+        // The streak backoff is bounded.
+        let spam: Vec<_> = (0..40_u8)
+            .map(|index| {
+                refusal(
+                    observer,
+                    remote,
+                    t0 + u64::from(index),
+                    index + 50,
+                    EvidenceOutcome::CapacityRefusal,
+                )
+            })
+            .collect();
+        let throttled = assess(observer, remote, &spam, t0 + 40);
+        assert_eq!(
+            throttled.refusal_backoff_until_unix_ms,
+            Some(
+                (t0 + 39 + duration_ms(REFUSAL_BACKOFF_MAX))
+                    .max(t0 + 39 + duration_ms(CHRONIC_REFUSAL_BACKOFF))
+            )
+        );
+
+        // A peer in backoff ranks after an otherwise equal peer.
+        let idle = assess(observer, PeerId::random(), &records, t0 + 70_001);
+        let backing_off = assess(observer, remote, &spam, t0 + 40);
+        assert_eq!(compare_assessments(&idle, &backing_off), Ordering::Less);
+    }
+
+    #[test]
+    fn chronic_refusers_stay_throttled_after_a_success() {
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        let t0 = DAY_MS;
+        let mut records: Vec<_> = (0..CHRONIC_REFUSAL_MIN as u8)
+            .map(|index| {
+                refusal(
+                    observer,
+                    remote,
+                    t0 + u64::from(index) * 60_000,
+                    index + 1,
+                    EvidenceOutcome::CapacityRefusal,
+                )
+            })
+            .collect();
+        let last_refusal = t0 + u64::from(CHRONIC_REFUSAL_MIN - 1) * 60_000;
+        for (offset, discriminator) in [(1, 100), (2, 101)] {
+            records.push(evidence(
+                observer,
+                remote,
+                last_refusal + offset,
+                discriminator,
+                EvidenceOutcome::VerifiedSuccessfulCompletion,
+            ));
+        }
+        let chronic = assess(observer, remote, &records, last_refusal + 3);
+        assert!(chronic.chronic_refuser);
+        assert_eq!(chronic.recent_refusals, CHRONIC_REFUSAL_MIN);
+        assert_eq!(
+            chronic.refusal_backoff_until_unix_ms,
+            Some(last_refusal + duration_ms(CHRONIC_REFUSAL_BACKOFF))
+        );
+        assert!(chronic.class.is_routable());
+        assert_eq!(chronic.integrity_strikes, 0);
+
+        records.push(evidence(
+            observer,
+            remote,
+            last_refusal + 3,
+            102,
+            EvidenceOutcome::VerifiedSuccessfulCompletion,
+        ));
+        let served_enough = assess(observer, remote, &records, last_refusal + 4);
+        assert!(!served_enough.chronic_refuser);
+        assert_eq!(served_enough.refusal_backoff_until_unix_ms, None);
+    }
+
+    #[test]
+    fn canary_failures_require_their_binding_and_keep_legacy_wire_tags() {
+        let observer = PeerId::random();
+        let remote = PeerId::random();
+        assert!(matches!(
+            ExecutionEvidence::new(
+                context(observer, remote, 1_000, 1),
+                EvidenceOutcome::CanaryQualificationFailure,
+                None,
+            ),
+            Err(EvidenceError::InvalidField(_))
+        ));
+        let mut mislabeled = context(observer, remote, 1_000, 2);
+        mislabeled.protocol_version = CANARY_QUALIFICATION_METHOD.to_string();
+        assert!(ExecutionEvidence::new(
+            mislabeled.clone(),
+            EvidenceOutcome::VerifiedSuccessfulCompletion,
+            Some([3; 32]),
+        )
+        .is_err());
+        mislabeled.job_class = JobSpecKind::Embedding;
+        assert!(ExecutionEvidence::new(
+            mislabeled,
+            EvidenceOutcome::CanaryQualificationFailure,
+            None,
+        )
+        .is_err());
+
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("canary.log");
+        let mut store = EvidenceStore::open(&path, observer).unwrap();
+        store
+            .append_at(canary_failure(observer, remote, 5_000, 4), 5_000)
+            .unwrap();
+        drop(store);
+        let store = EvidenceStore::open(&path, observer).unwrap();
+        assert_eq!(
+            assess(observer, remote, store.records(), 5_001).class,
+            AssessmentClass::Quarantined
+        );
+
+        // Appended variants never renumber existing on-disk records.
+        assert_eq!(
+            postcard::to_stdvec(&EvidenceOutcome::OperatorReviewedAbuseEvidence).unwrap(),
+            vec![22]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&EvidenceOutcome::CanaryQualificationFailure).unwrap(),
+            vec![25]
+        );
+    }
+
+    #[test]
+    fn legacy_v1_store_bytes_still_load_and_derive_quarantine() {
+        // Captured from the pre-quarantine store implementation: a completion,
+        // an invalid receipt signature and a capacity refusal.
+        const LEGACY_STORE_HEX: &str = concat!(
+            "4c554345563030311f0100000189514ee66cdf0002e4cafd857226e525cb5981588286c2be4d44d2",
+            "56da1d26dd34313244334b6f6f574b3939566f56784e4537587a79427758457a573778684b374770",
+            "76383572394633563366794b53554b50483534313244334b6f6f574a576f61715a6844616f454673",
+            "684637526831627059396f68696846687a6357366436394c72324e41537571010101010101010101",
+            "01010101010101010101010101010101010101010101010102020202020202020202020202020202",
+            "020202020202020202020202020202021d2f70686173652f6a6f622d72656c61792d73747265616d",
+            "2f322e302e300c6c75636964642f302e322e3080d095ffbc31000103030303030303030303030303",
+            "030303030303030303030303030303030303035ae3333a2080d31e1a209c7a161ee88bf3ae2d5056",
+            "e5b1f939965b9d5da1dd2e1f010000012dd429aabc71970c3603a4eaa310a65b4be53326e83934c8",
+            "9afa61fe24fe1c5434313244334b6f6f574b3939566f56784e4537587a79427758457a573778684b",
+            "37477076383572394633563366794b53554b50483534313244334b6f6f574a576f61715a6844616f",
+            "454673684637526831627059396f68696846687a6357366436394c72324e41537571020202020202",
+            "02020202020202020202020202020202020202020202020202020103030303030303030303030303",
+            "030303030303030303030303030303030303031d2f70686173652f6a6f622d72656c61792d737472",
+            "65616d2f322e302e300c6c75636964642f302e322e30a0dd9bffbc310a0104040404040404040404",
+            "04040404040404040404040404040404040404040404bfee16d28ee2d52730cbad0475bb4d10501d",
+            "39370981901437b21ec358b1c8afff0000000177ff6a2a4575afcfbf4f6ed8a5ce77adf3c186a043",
+            "959c21d8701b62c2e9c65134313244334b6f6f574b3939566f56784e4537587a79427758457a5737",
+            "78684b37477076383572394633563366794b53554b50483534313244334b6f6f574a576f61715a68",
+            "44616f454673684637526831627059396f68696846687a6357366436394c72324e41537571030303",
+            "03030303030303030303030303030303030303030303030303030303030104040404040404040404",
+            "040404040404040404040404040404040404040404041d2f70686173652f6a6f622d72656c61792d",
+            "73747265616d2f322e302e300c6c75636964642f302e322e30c0eaa1ffbc3104008c530f8d39ec7e",
+            "d278c057202ff416afabf30719c2a663d1108b572d8c19494b",
+        );
+        let legacy = hex::decode(LEGACY_STORE_HEX).unwrap();
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("legacy.log");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&path).unwrap().write_all(&legacy).unwrap();
+
+        let observer = fixed_peer(1);
+        let remote = fixed_peer(2);
+        let store = EvidenceStore::open(&path, observer).unwrap();
+        assert_eq!(
+            store
+                .records()
+                .iter()
+                .map(ExecutionEvidence::outcome)
+                .collect::<Vec<_>>(),
+            vec![
+                EvidenceOutcome::VerifiedSuccessfulCompletion,
+                EvidenceOutcome::InvalidReceiptSignature,
+                EvidenceOutcome::CapacityRefusal,
+            ]
+        );
+        let strike_at = 1_700_000_100_000;
+        let refusal_at = 1_700_000_200_000;
+        let assessment = assess(observer, remote, store.records(), refusal_at + 1);
+        assert_eq!(assessment.class, AssessmentClass::Quarantined);
+        assert_eq!(
+            assessment.quarantined_until_unix_ms,
+            Some(strike_at + HOUR_MS)
+        );
+        assert_eq!(
+            assessment.refusal_backoff_until_unix_ms,
+            Some(refusal_at + duration_ms(REFUSAL_BACKOFF_BASE))
+        );
+        drop(store);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            legacy,
+            "loading must not rewrite a legacy store"
         );
     }
 }

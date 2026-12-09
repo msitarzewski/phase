@@ -38,6 +38,26 @@ const ROUTER_BUSY: &str =
 const CONTEXT_EXCEEDED_PREFIX: &str = "context window exceeded:";
 const CONTEXT_EXCEEDED: &str =
     "This turn exceeded the model’s active context window. Compact the chat, increase Context Size in Settings, or start a new chat.";
+/// A reply on a Public Pool or unverified route asked to run a tool here.
+const PUBLIC_TOOL_REFUSED: &str =
+    "This reply asked to run a tool on this device from a Public Pool or unverified route. LUCID refused: tools never run on those routes.";
+
+/// `X-Lucid-Route` values, matched exactly. Anything else is `unknown`.
+const ROUTE_CLASSES: [&str; 5] = [
+    "local",
+    "trusted-circle",
+    "trusted-circle-sharded",
+    "public-pool",
+    "unknown",
+];
+/// `X-Lucid-Verification` values, matched exactly. Anything else is `unknown`.
+const VERIFICATION_STATES: [&str; 5] = [
+    "local",
+    "receipt-verified",
+    "canary-qualified",
+    "spot-checked",
+    "unknown",
+];
 
 /// Reply-length choices offered in Settings, sent as `options.num_predict`.
 pub(crate) const ALLOWED_CHAT_OUTPUT_TOKENS: [u32; 5] = [1024, 2048, 4096, 8192, 16384];
@@ -87,11 +107,33 @@ pub struct ChatMessage {
     tool_call_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 struct ChatEvidence {
     routed_via: Option<&'static str>,
     receipt_verified: Option<bool>,
     trust_label: Option<&'static str>,
+    /// Who ran the reply: one of [`ROUTE_CLASSES`].
+    route: &'static str,
+    /// What was verified, never more than `route` could have earned: one of
+    /// [`VERIFICATION_STATES`].
+    verification: &'static str,
+}
+
+/// Where the current response came from, fixed when its headers arrive.
+#[derive(Clone, Copy, Debug)]
+struct StreamRoute {
+    routed_via: Option<&'static str>,
+    route: &'static str,
+    /// The WebView sent this turn to a Public Pool model.
+    public_request: bool,
+}
+
+impl StreamRoute {
+    /// Replies may ask this device to run tools only on a known non-public
+    /// route; an unknown route fails closed.
+    fn tools_allowed(self) -> bool {
+        !self.public_request && route_permits_local_tools(self.route)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -172,6 +214,8 @@ struct ChatFrame {
     error: Option<String>,
     x_lucid_trust_label: Option<String>,
     x_lucid_receipt_verified: Option<String>,
+    /// Final `X-Lucid-Verification` value for this reply.
+    x_lucid_verification: Option<String>,
     /// Advisory queue/progress metadata, read leniently by [`status_message`]
     /// so a malformed or newer status object can never fail a reply.
     x_lucid_status: Option<serde_json::Value>,
@@ -314,6 +358,102 @@ fn response_routed_via(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
+/// `None` when absent; `Some(None)` when repeated or not visible ASCII.
+fn header_state<'a>(headers: &'a HeaderMap, name: &str) -> Option<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some(None);
+    }
+    Some(first.to_str().ok())
+}
+
+fn allowlisted(value: &str, allowed: &[&'static str; 5]) -> &'static str {
+    allowed
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == value)
+        .unwrap_or("unknown")
+}
+
+/// Before the Public Pool existed, a remote `peer` route reached only a
+/// Trusted Circle or operator-pinned peer.
+fn legacy_route(routed_via: Option<&str>) -> &'static str {
+    match routed_via {
+        Some("local") => "local",
+        Some("peer") => "trusted-circle",
+        Some("trusted-circle-sharded") => "trusted-circle-sharded",
+        _ => "unknown",
+    }
+}
+
+/// `X-Lucid-Route`, else the legacy route. A repeated or unrecognized value
+/// is `unknown`, never `local`.
+fn response_route(headers: &HeaderMap, routed_via: Option<&'static str>) -> &'static str {
+    match header_state(headers, "x-lucid-route") {
+        Some(Some(value)) => allowlisted(value, &ROUTE_CLASSES),
+        Some(None) => "unknown",
+        None => legacy_route(routed_via),
+    }
+}
+
+/// A legacy label's claim; [`earned_verification`] still requires the route
+/// and a verified receipt to back it.
+fn legacy_verification(trust_label: Option<&str>) -> &'static str {
+    match trust_label {
+        Some("local") => "local",
+        // The sharded label names the route; a verified receipt adds the rest.
+        Some("remote-receipt-verified" | "trusted-circle-sharded") => "receipt-verified",
+        Some("remote-spot-checked") => "spot-checked",
+        _ => "unknown",
+    }
+}
+
+/// `claimed` when `route` could have earned it with this receipt result,
+/// otherwise `unknown`. Receipt and spot-check claims need a verified receipt.
+fn earned_verification(
+    route: &str,
+    claimed: &'static str,
+    receipt_verified: Option<bool>,
+) -> &'static str {
+    let earned = match (route, claimed) {
+        (_, "unknown") | ("local", "local") => true,
+        ("trusted-circle", "receipt-verified" | "spot-checked")
+        | ("trusted-circle-sharded", "receipt-verified")
+        | ("public-pool", "receipt-verified" | "spot-checked") => receipt_verified == Some(true),
+        ("public-pool", "canary-qualified") => receipt_verified != Some(false),
+        _ => false,
+    };
+    if earned {
+        claimed
+    } else {
+        "unknown"
+    }
+}
+
+fn route_permits_local_tools(route: &str) -> bool {
+    matches!(route, "local" | "trusted-circle" | "trusted-circle-sharded")
+}
+
+/// A Public Pool turn carries no tool history: output from tools that ran on
+/// this device never reaches a volunteer provider.
+fn strip_tool_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role != "tool")
+        .map(|mut message| {
+            message.tool_calls = None;
+            message.tool_call_id = None;
+            message
+        })
+        .filter(|message| {
+            !(message.role == "assistant"
+                && message.content.is_empty()
+                && message.images.is_empty())
+        })
+        .collect()
+}
+
 fn validate_loopback_chat_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).context("invalid local chat URL")?;
     let port = url
@@ -341,8 +481,16 @@ pub async fn send_chat_message(
     local_only: bool,
     tools: Option<Vec<serde_json::Value>>,
     max_output_tokens: Option<u32>,
+    public_pool: Option<bool>,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
+    // Public Pool turns never advertise tools or send tool history.
+    let public_pool = public_pool.unwrap_or(false);
+    let (messages, tools) = if public_pool {
+        (strip_tool_history(messages), None)
+    } else {
+        (messages, tools)
+    };
     let id = Uuid::parse_str(&request_id).map_err(|_| "Invalid chat request ID.")?;
     let num_predict = {
         let prefs = ctrl.prefs.lock().await;
@@ -379,6 +527,7 @@ pub async fn send_chat_message(
                 messages,
                 local_only,
                 tools,
+                public_pool,
                 num_predict,
                 |delta, evidence, status_message| {
                     window
@@ -492,6 +641,7 @@ async fn stream_chat(
         messages,
         local_only,
         None,
+        false,
         DEFAULT_CHAT_OUTPUT_TOKENS,
         on_chunk,
     )
@@ -507,10 +657,16 @@ async fn stream_chat_with_tools(
     messages: Vec<ChatMessage>,
     local_only: bool,
     tools: Option<Vec<serde_json::Value>>,
+    public_request: bool,
     num_predict: u32,
     on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()> + Send,
 ) -> ChatResult<StreamOutcome> {
     let url = loopback_chat_url(port).map_err(|_| "Invalid local LUCID chat endpoint.")?;
+    let (messages, tools) = if public_request {
+        (strip_tool_history(messages), None)
+    } else {
+        (messages, tools)
+    };
     let payload = chat_payload(model, messages, num_predict, tools);
     let mut request = client
         .post(url)
@@ -532,7 +688,7 @@ async fn stream_chat_with_tools(
     if !response.status().is_success() {
         return Err(chat_refusal(response, local_only).await);
     }
-    read_chat_stream(response, on_chunk).await
+    read_chat_stream(response, public_request, on_chunk).await
 }
 
 async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str {
@@ -615,6 +771,7 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
 
 async fn read_chat_stream(
     mut response: Response,
+    public_request: bool,
     mut on_chunk: impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
 ) -> ChatResult<StreamOutcome> {
     let headers = response.headers();
@@ -625,16 +782,28 @@ async fn read_chat_stream(
         return Err(INVALID_STREAM);
     }
     let routed_via = response_routed_via(headers);
+    let route = response_route(headers, routed_via);
+    let trust_label = match response_trust_label(headers) {
+        label @ (Some("local") | Some("remote-pending") | Some("trusted-circle-sharded")) => label,
+        _ => None,
+    };
+    let claimed = match header_state(headers, "x-lucid-verification") {
+        Some(Some(value)) => allowlisted(value, &VERIFICATION_STATES),
+        Some(None) => "unknown",
+        None => legacy_verification(trust_label),
+    };
     let initial = ChatEvidence {
         routed_via,
-        trust_label: match response_trust_label(headers) {
-            label @ (Some("local") | Some("remote-pending") | Some("trusted-circle-sharded")) => {
-                label
-            }
-            _ => None,
-        },
+        trust_label,
         // Only the terminal frame can report a verified receipt.
         receipt_verified: None,
+        route,
+        verification: earned_verification(route, claimed, None),
+    };
+    let stream = StreamRoute {
+        routed_via,
+        route,
+        public_request,
     };
     on_chunk("", Some(initial), None)?;
 
@@ -648,7 +817,7 @@ async fn read_chat_stream(
             pending.extend_from_slice(part);
             if part.ends_with(b"\n") {
                 if let Some(end) =
-                    apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
+                    apply_frame_with_tools(&pending, stream, &mut on_chunk, &mut tool_calls)?
                 {
                     return Ok(StreamOutcome::finished(end, tool_calls));
                 }
@@ -656,7 +825,7 @@ async fn read_chat_stream(
             }
         }
     }
-    let end = apply_frame_with_tools(&pending, routed_via, &mut on_chunk, &mut tool_calls)?
+    let end = apply_frame_with_tools(&pending, stream, &mut on_chunk, &mut tool_calls)?
         .ok_or(INTERRUPTED)?;
     Ok(StreamOutcome::finished(end, tool_calls))
 }
@@ -673,16 +842,28 @@ impl StreamOutcome {
 }
 
 #[cfg(test)]
+fn legacy_stream(routed_via: Option<&'static str>) -> StreamRoute {
+    StreamRoute {
+        routed_via,
+        route: legacy_route(routed_via),
+        public_request: false,
+    }
+}
+
+#[cfg(test)]
 fn apply_frame(
     line: &[u8],
     routed_via: Option<&'static str>,
     on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
 ) -> ChatResult<Option<ChatEvidence>> {
     let mut ignored_calls = Vec::new();
-    Ok(
-        apply_frame_with_tools(line, routed_via, on_chunk, &mut ignored_calls)?
-            .map(|end| end.evidence),
-    )
+    Ok(apply_frame_with_tools(
+        line,
+        legacy_stream(routed_via),
+        on_chunk,
+        &mut ignored_calls,
+    )?
+    .map(|end| end.evidence))
 }
 
 fn sanitize_hex_commitment(raw: Option<String>) -> Option<String> {
@@ -696,10 +877,11 @@ fn sanitize_hex_commitment(raw: Option<String>) -> Option<String> {
 
 fn apply_frame_with_tools(
     line: &[u8],
-    routed_via: Option<&'static str>,
+    stream: StreamRoute,
     on_chunk: &mut impl FnMut(&str, Option<ChatEvidence>, Option<&str>) -> ChatResult<()>,
     tool_calls: &mut Vec<ChatToolCall>,
 ) -> ChatResult<Option<FrameEnd>> {
+    let routed_via = stream.routed_via;
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
@@ -719,7 +901,7 @@ fn apply_frame_with_tools(
                 .is_some_and(|error| error.starts_with(CONTEXT_EXCEEDED_PREFIX))
             {
                 CONTEXT_EXCEEDED
-            } else if routed_via == Some("peer") {
+            } else if routed_via == Some("peer") || stream.route == "public-pool" {
                 "The remote reply couldn’t be completed or verified. Check the model’s device and try again."
             } else {
                 INTERRUPTED
@@ -732,6 +914,9 @@ fn apply_frame_with_tools(
             return Err(INVALID_STREAM);
         }
         if let Some(calls) = message.tool_calls {
+            if !calls.is_empty() && !stream.tools_allowed() {
+                return Err(PUBLIC_TOOL_REFUSED);
+            }
             for mut call in calls {
                 if call.id.trim().is_empty() {
                     call.id = format!("call_{}", tool_calls.len() + 1);
@@ -769,10 +954,16 @@ fn apply_frame_with_tools(
             }
             _ => None,
         };
+        let claimed = match frame.x_lucid_verification.as_deref() {
+            Some(value) => allowlisted(value, &VERIFICATION_STATES),
+            None => legacy_verification(trust_label),
+        };
         let evidence = ChatEvidence {
             routed_via,
             receipt_verified,
             trust_label,
+            route: stream.route,
+            verification: earned_verification(stream.route, claimed, receipt_verified),
         };
         let usage = ChatUsage {
             prompt_tokens: frame.prompt_eval_count,
@@ -863,6 +1054,16 @@ mod tests {
         response_head: &[u8],
         local_only: bool,
     ) -> tokio::net::TcpStream {
+        let (socket, _) = reply_with_body(listener, response_head, local_only).await;
+        socket
+    }
+
+    /// Like [`reply_to`], also returning the JSON request body.
+    async fn reply_with_body(
+        listener: tokio::net::TcpListener,
+        response_head: &[u8],
+        local_only: bool,
+    ) -> (tokio::net::TcpStream, serde_json::Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let port = listener.local_addr().unwrap().port();
@@ -895,7 +1096,7 @@ mod tests {
             serde_json::from_slice(&request[body_start..body_start + length]).unwrap();
         assert_eq!(body["stream"], true);
         socket.write_all(response_head).await.unwrap();
-        socket
+        (socket, body)
     }
 
     async fn write_chunk(socket: &mut tokio::net::TcpStream, bytes: &[u8]) {
@@ -960,6 +1161,8 @@ mod tests {
                             routed_via: Some("peer"),
                             receipt_verified: None,
                             trust_label: Some("remote-pending"),
+                            route: "trusted-circle",
+                            verification: "unknown",
                         }),
                         None,
                     ),
@@ -968,6 +1171,8 @@ mod tests {
             );
             assert_eq!(final_evidence.trust_label, Some("remote-receipt-verified"));
             assert_eq!(final_evidence.receipt_verified, Some(true));
+            assert_eq!(final_evidence.route, "trusted-circle");
+            assert_eq!(final_evidence.verification, "receipt-verified");
             server.await.unwrap();
         })
         .await
@@ -1330,6 +1535,8 @@ mod tests {
                             routed_via: Some("local"),
                             receipt_verified: None,
                             trust_label: Some("local"),
+                            route: "local",
+                            verification: "local",
                         }),
                         None,
                     ),
@@ -1406,9 +1613,14 @@ mod tests {
     fn terminal_frames_report_only_allowlisted_reasons() {
         let end = |line: &[u8]| {
             let mut calls = Vec::new();
-            apply_frame_with_tools(line, Some("local"), &mut |_, _, _| Ok(()), &mut calls)
-                .unwrap()
-                .unwrap()
+            apply_frame_with_tools(
+                line,
+                legacy_stream(Some("local")),
+                &mut |_, _, _| Ok(()),
+                &mut calls,
+            )
+            .unwrap()
+            .unwrap()
         };
         assert_eq!(
             end(
@@ -1467,5 +1679,356 @@ mod tests {
         let frame = br#"{"done":true,"done_reason":"error","error":"context window exceeded: prompt and tool output exceed the active context size"}"#;
         let err = apply_frame(frame, Some("local"), &mut |_, _, _| Ok(())).unwrap_err();
         assert_eq!(err, CONTEXT_EXCEEDED);
+    }
+
+    fn headers_of(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, HeaderValue::from_static(value));
+        }
+        headers
+    }
+
+    fn route_of(pairs: &[(&'static str, &'static str)]) -> &'static str {
+        let headers = headers_of(pairs);
+        response_route(&headers, response_routed_via(&headers))
+    }
+
+    #[test]
+    fn route_headers_are_single_allowlisted_values_and_never_default_to_local() {
+        assert_eq!(route_of(&[]), "unknown");
+        for route in ROUTE_CLASSES {
+            let value = HeaderValue::from_str(route).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-lucid-route", value);
+            assert_eq!(response_route(&headers, None), route);
+        }
+        for hostile in [
+            "Local",
+            "LOCAL",
+            " local",
+            "local ",
+            "local,public-pool",
+            "peer",
+            "",
+            "public_pool",
+        ] {
+            assert_eq!(
+                route_of(&[("x-lucid-route", hostile), ("x-lucid-routed-via", "local")]),
+                "unknown",
+                "{hostile:?}"
+            );
+        }
+        // Even two identical values are ambiguous.
+        assert_eq!(
+            route_of(&[("x-lucid-route", "local"), ("x-lucid-route", "local")]),
+            "unknown"
+        );
+        let mut opaque = HeaderMap::new();
+        opaque.insert(
+            "x-lucid-route",
+            HeaderValue::from_bytes(b"loc\xffal").unwrap(),
+        );
+        assert_eq!(response_route(&opaque, Some("local")), "unknown");
+
+        // Legacy route headers still map when X-Lucid-Route is absent.
+        assert_eq!(route_of(&[("x-lucid-routed-via", "local")]), "local");
+        assert_eq!(
+            route_of(&[("x-lucid-routed-via", "peer")]),
+            "trusted-circle"
+        );
+        assert_eq!(
+            route_of(&[("x-lucid-routed-via", "trusted-circle-sharded")]),
+            "trusted-circle-sharded"
+        );
+        assert_eq!(
+            route_of(&[("x-lucid-routed-via", "public-pool")]),
+            "unknown"
+        );
+        assert_eq!(
+            route_of(&[
+                ("x-lucid-routed-via", "local"),
+                ("x-lucid-routed-via", "local")
+            ]),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn verification_is_allowlisted_and_must_be_earned_by_route_and_receipt() {
+        for state in VERIFICATION_STATES {
+            assert_eq!(allowlisted(state, &VERIFICATION_STATES), state);
+        }
+        for hostile in ["Receipt-Verified", "verified", "local ", "", "canary"] {
+            assert_eq!(allowlisted(hostile, &VERIFICATION_STATES), "unknown");
+        }
+        for (route, claim, receipt, expected) in [
+            ("local", "local", None, "local"),
+            ("local", "receipt-verified", Some(true), "unknown"),
+            ("public-pool", "local", Some(true), "unknown"),
+            ("public-pool", "canary-qualified", None, "canary-qualified"),
+            ("public-pool", "canary-qualified", Some(false), "unknown"),
+            ("public-pool", "receipt-verified", None, "unknown"),
+            (
+                "public-pool",
+                "receipt-verified",
+                Some(true),
+                "receipt-verified",
+            ),
+            ("public-pool", "spot-checked", Some(true), "spot-checked"),
+            ("trusted-circle", "canary-qualified", Some(true), "unknown"),
+            ("trusted-circle", "spot-checked", Some(true), "spot-checked"),
+            ("trusted-circle", "receipt-verified", Some(false), "unknown"),
+            (
+                "trusted-circle-sharded",
+                "spot-checked",
+                Some(true),
+                "unknown",
+            ),
+            ("unknown", "receipt-verified", Some(true), "unknown"),
+            ("unknown", "local", None, "unknown"),
+        ] {
+            assert_eq!(
+                earned_verification(route, claim, receipt),
+                expected,
+                "{route} {claim} {receipt:?}"
+            );
+        }
+
+        let public = StreamRoute {
+            routed_via: Some("peer"),
+            route: "public-pool",
+            public_request: true,
+        };
+        let terminal = |line: &[u8]| {
+            let mut calls = Vec::new();
+            apply_frame_with_tools(line, public, &mut |_, _, _| Ok(()), &mut calls)
+                .unwrap()
+                .unwrap()
+                .evidence
+        };
+        let verified = terminal(
+            br#"{"done":true,"x_lucid_verification":"receipt-verified","x_lucid_receipt_verified":"true"}"#,
+        );
+        assert_eq!(
+            (verified.route, verified.verification),
+            ("public-pool", "receipt-verified")
+        );
+        for line in [
+            br#"{"done":true,"x_lucid_verification":"local","x_lucid_receipt_verified":"true"}"#
+                .as_slice(),
+            br#"{"done":true,"x_lucid_verification":"receipt-verified"}"#,
+            br#"{"done":true,"x_lucid_verification":"Receipt-Verified","x_lucid_receipt_verified":"true"}"#,
+            br#"{"done":true,"x_lucid_trust_label":"local"}"#,
+        ] {
+            assert_eq!(terminal(line).verification, "unknown");
+        }
+        // A duplicated terminal field is malformed, not a second opinion.
+        let mut calls = Vec::new();
+        assert_eq!(
+            apply_frame_with_tools(
+                br#"{"done":true,"x_lucid_verification":"local","x_lucid_verification":"local"}"#,
+                public,
+                &mut |_, _, _| Ok(()),
+                &mut calls,
+            )
+            .unwrap_err(),
+            INVALID_STREAM
+        );
+        // Legacy local evidence still maps to Local / local.
+        let mut ignore = |_: &str, _, _: Option<&str>| Ok(());
+        let local = apply_frame(
+            br#"{"done":true,"x_lucid_trust_label":"local"}"#,
+            Some("local"),
+            &mut ignore,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((local.route, local.verification), ("local", "local"));
+    }
+
+    #[test]
+    fn tool_calls_are_refused_on_public_and_unverified_turns() {
+        let frame = br#"{"done":false,"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"local_files","arguments":{"path":"/"}}}]}}"#;
+        let run = |stream: StreamRoute| {
+            let mut calls = Vec::new();
+            let result = apply_frame_with_tools(frame, stream, &mut |_, _, _| Ok(()), &mut calls)
+                .map(|_| ());
+            (result, calls.len())
+        };
+        for stream in [
+            StreamRoute {
+                routed_via: Some("peer"),
+                route: "public-pool",
+                public_request: false,
+            },
+            StreamRoute {
+                routed_via: None,
+                route: "unknown",
+                public_request: false,
+            },
+            StreamRoute {
+                routed_via: Some("local"),
+                route: "local",
+                public_request: true,
+            },
+            StreamRoute {
+                routed_via: Some("peer"),
+                route: "trusted-circle",
+                public_request: true,
+            },
+        ] {
+            assert_eq!(run(stream), (Err(PUBLIC_TOOL_REFUSED), 0), "{stream:?}");
+        }
+        for routed_via in ["local", "peer", "trusted-circle-sharded"] {
+            assert_eq!(run(legacy_stream(Some(routed_via))), (Ok(()), 1));
+        }
+        // An empty tool-call list asks for nothing.
+        let mut calls = Vec::new();
+        assert!(apply_frame_with_tools(
+            br#"{"done":false,"message":{"role":"assistant","content":"hi","tool_calls":[]}}"#,
+            StreamRoute {
+                routed_via: Some("peer"),
+                route: "public-pool",
+                public_request: true,
+            },
+            &mut |_, _, _| Ok(()),
+            &mut calls,
+        )
+        .is_ok());
+    }
+
+    fn message(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn tool_call(name: &str) -> ChatToolCall {
+        ChatToolCall {
+            id: "call_1".to_string(),
+            function: ChatToolFunction {
+                index: None,
+                name: name.to_string(),
+                arguments: serde_json::json!({ "path": "/Users" }),
+            },
+        }
+    }
+
+    fn history_with_tools() -> Vec<ChatMessage> {
+        vec![
+            message("user", "list my files"),
+            ChatMessage {
+                tool_calls: Some(vec![tool_call("local_files")]),
+                ..message("assistant", "")
+            },
+            ChatMessage {
+                tool_call_id: Some("call_1".to_string()),
+                ..message("tool", "secret.txt")
+            },
+            ChatMessage {
+                tool_calls: Some(vec![tool_call("calculate")]),
+                ..message("assistant", "You have one file.")
+            },
+            message("user", "thanks"),
+        ]
+    }
+
+    #[test]
+    fn public_requests_carry_no_tool_history() {
+        let stripped = strip_tool_history(history_with_tools());
+        assert_eq!(
+            stripped
+                .iter()
+                .map(|m| (m.role.as_str(), m.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "list my files"),
+                ("assistant", "You have one file."),
+                ("user", "thanks"),
+            ]
+        );
+        let wire = serde_json::to_string(&stripped).unwrap();
+        assert!(!wire.contains("tool_calls"));
+        assert!(!wire.contains("tool_call_id"));
+        assert!(!wire.contains("secret.txt"));
+    }
+
+    #[tokio::test]
+    async fn public_pool_stream_sends_no_tools_and_reports_route_and_verification() {
+        use tokio::io::AsyncWriteExt;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut socket, body) = reply_with_body(
+                    listener,
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nX-Lucid-Routed-Via: peer\r\nX-Lucid-Route: public-pool\r\nX-Lucid-Verification: canary-qualified\r\n\r\n",
+                    false,
+                )
+                .await;
+                write_chunk(
+                    &mut socket,
+                    b"{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}\n",
+                )
+                .await;
+                write_chunk(
+                    &mut socket,
+                    b"{\"done\":true,\"done_reason\":\"stop\",\"x_lucid_verification\":\"receipt-verified\",\"x_lucid_receipt_verified\":\"true\"}\n",
+                )
+                .await;
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+                body
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut initial = None;
+            let outcome = stream_chat_with_tools(
+                &client,
+                port,
+                "public-model".into(),
+                history_with_tools(),
+                false,
+                Some(vec![serde_json::json!({"type": "function"})]),
+                true,
+                DEFAULT_CHAT_OUTPUT_TOKENS,
+                |_, evidence, _| {
+                    if evidence.is_some() {
+                        initial = evidence;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+            let initial = initial.unwrap();
+            assert_eq!(
+                (initial.route, initial.verification),
+                ("public-pool", "canary-qualified")
+            );
+            assert_eq!(
+                (outcome.evidence.route, outcome.evidence.verification),
+                ("public-pool", "receipt-verified")
+            );
+            assert!(outcome.tool_calls.is_empty());
+            let body = server.await.unwrap();
+            assert!(body.get("tools").is_none());
+            let wire = body["messages"].to_string();
+            assert!(!wire.contains("tool_calls"));
+            assert!(!wire.contains("secret.txt"));
+            assert!(body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|message| message["role"] != "tool"));
+        })
+        .await
+        .expect("public pool streaming test timed out");
     }
 }
