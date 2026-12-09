@@ -79,6 +79,10 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::public_guard::{
+    EphemeralPublicTransport, PublicDiscoverySnapshot, VerifiedPublicProvider,
+};
+
 // ---------------------------------------------------------------------------
 // Types — model identifiers, capability advertisement, and signed envelope.
 // ---------------------------------------------------------------------------
@@ -151,6 +155,8 @@ pub const CATALOG_SERVICE_KEY: &[u8] = b"phase/lucid/catalog/providers/v1";
 pub const CATALOG_KEY_PREFIX: &[u8] = b"phase/lucid/catalog/publisher/v1/";
 const PUBLIC_CATALOG_KEY_PREFIX: &[u8] = b"phase/lucid/public-catalog/publisher/v1/";
 const MAX_PUBLIC_RENDEZVOUS_SERVERS: usize = 16;
+const MAX_PUBLIC_PROVIDER_ADDRESSES: usize = 8;
+const MAX_PUBLIC_PROVIDER_ADDRESS_BYTES: usize = 1024;
 const CATALOG_SIGNING_DOMAIN: &[u8] = b"phase:lucid:model-catalog:v1\0";
 const PUBLIC_CATALOG_SIGNING_DOMAIN: &[u8] = b"phase:lucid:public-model-catalog:v1\0";
 const CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -1740,14 +1746,77 @@ impl ModelRegistry {
     /// queried rendezvous server. Namespace membership alone is not enough:
     /// every returned provider must publish a valid signer-bound public
     /// catalog before it is considered a candidate.
+    #[cfg(test)]
     pub async fn refresh_public_pool_peers(
         &self,
         rendezvous_server: PeerId,
         registrations: Vec<phase_net::discovery::RendezvousPeer>,
     ) {
+        let (models, providers) = self
+            .collect_public_pool_sweep(registrations, self.transport.clone())
+            .await;
+        self.commit_public_pool_sweep(
+            rendezvous_server,
+            models,
+            providers
+                .iter()
+                .map(|provider| (provider.peer_id, provider.expires_at_ms))
+                .collect(),
+        );
+    }
+
+    /// Query only the public consumer generation that performed rendezvous.
+    /// A sweep whose transport was retired must neither replace live catalogs
+    /// nor contribute stale dial addresses to a successor transport.
+    pub async fn refresh_public_pool_peers_via(
+        &self,
+        rendezvous_server: PeerId,
+        registrations: Vec<phase_net::discovery::RendezvousPeer>,
+        controller: &EphemeralPublicTransport,
+        snapshot: &PublicDiscoverySnapshot,
+    ) -> bool {
+        self.refresh_public_pool_peers_fenced(
+            rendezvous_server,
+            registrations,
+            Arc::new(crate::PhaseNetDhtTransport::new(snapshot.discovery.clone())),
+            controller,
+            snapshot,
+        )
+        .await
+    }
+
+    async fn refresh_public_pool_peers_fenced(
+        &self,
+        rendezvous_server: PeerId,
+        registrations: Vec<phase_net::discovery::RendezvousPeer>,
+        public_transport: Arc<dyn DhtTransport>,
+        controller: &EphemeralPublicTransport,
+        snapshot: &PublicDiscoverySnapshot,
+    ) -> bool {
+        let (models, providers) = self
+            .collect_public_pool_sweep(registrations, public_transport)
+            .await;
+        let publishers = providers
+            .iter()
+            .map(|provider| (provider.peer_id, provider.expires_at_ms))
+            .collect();
+        // This check and both cache updates share the controller's lifecycle
+        // lock. A non-atomic liveness check here would still race rotation.
+        controller
+            .apply_if_current(snapshot, rendezvous_server, providers, || {
+                self.commit_public_pool_sweep(rendezvous_server, models, publishers);
+            })
+            .await
+    }
+
+    async fn collect_public_pool_sweep(
+        &self,
+        registrations: Vec<phase_net::discovery::RendezvousPeer>,
+        public_transport: Arc<dyn DhtTransport>,
+    ) -> (Vec<CachedCatalogModel>, Vec<VerifiedPublicProvider>) {
         let own_peer = peer_id_from_ed25519_pubkey(&self.identity.verifying_key().to_bytes()).ok();
         let now = unix_ms_now();
-        let mut expiry_by_peer = HashMap::<PeerId, u64>::new();
+        let mut registrations_by_peer = HashMap::<PeerId, (u64, Vec<phase_net::Multiaddr>)>::new();
         for entry in registrations {
             if entry.namespace != phase_net::discovery::PUBLIC_POOL_NAMESPACE
                 || entry.addresses.is_empty()
@@ -1757,18 +1826,41 @@ impl ModelRegistry {
                 continue;
             }
             let expires = now.saturating_add(entry.ttl_seconds.min(CATALOG_TTL.as_secs()) * 1000);
-            expiry_by_peer
+            let (previous_expiry, addresses) = registrations_by_peer
                 .entry(entry.peer_id)
-                .and_modify(|previous| {
-                    *previous = (*previous).min(expires);
-                })
-                .or_insert(expires);
+                .or_insert_with(|| (expires, Vec::new()));
+            *previous_expiry = (*previous_expiry).min(expires);
+            for address in entry.addresses {
+                if address.is_empty()
+                    || address.len() > MAX_PUBLIC_PROVIDER_ADDRESS_BYTES
+                    || addresses.contains(&address)
+                {
+                    continue;
+                }
+                if addresses.len() < MAX_PUBLIC_PROVIDER_ADDRESSES {
+                    addresses.push(address);
+                } else if address
+                    .iter()
+                    .any(|protocol| protocol.tag() == "p2p-circuit")
+                {
+                    // Preserve circuit routes in preference to direct
+                    // interfaces which may be unusable behind NAT.
+                    if let Some(index) = addresses.iter().position(|existing| {
+                        !existing
+                            .iter()
+                            .any(|protocol| protocol.tag() == "p2p-circuit")
+                    }) {
+                        addresses[index] = address;
+                    }
+                }
+            }
         }
-        let mut peers: Vec<_> = expiry_by_peer.keys().copied().collect();
+        registrations_by_peer.retain(|_, (_, addresses)| !addresses.is_empty());
+        let mut peers: Vec<_> = registrations_by_peer.keys().copied().collect();
         randomize_peer_window(&mut peers, MAX_CATALOG_PUBLISHERS);
         let mut fetches = stream::iter(peers)
             .map(|publisher| {
-                let transport = self.transport.clone();
+                let transport = public_transport.clone();
                 async move {
                     let res = tokio::time::timeout(
                         Duration::from_secs(5),
@@ -1781,7 +1873,7 @@ impl ModelRegistry {
             .buffer_unordered(8);
 
         let mut models = Vec::new();
-        let mut publishers = HashMap::new();
+        let mut providers = Vec::new();
         let mut verified_total_bytes = 0usize;
         let query = async {
             while let Some((publisher, fetched)) = fetches.next().await {
@@ -1821,8 +1913,16 @@ impl ModelRegistry {
                     }
                 }
                 if let Some(catalog) = newest {
-                    let expires_at = catalog.valid_until.min(expiry_by_peer[&publisher]);
-                    publishers.insert(publisher, expires_at);
+                    let (registration_expiry, addresses) = &registrations_by_peer[&publisher];
+                    let expires_at = catalog.valid_until.min(*registration_expiry);
+                    // The rendezvous address came from a signed peer record;
+                    // keep it only when its owner separately verifies as a
+                    // public catalog signer, and only until both proofs expire.
+                    providers.push(VerifiedPublicProvider {
+                        peer_id: publisher,
+                        addresses: addresses.clone(),
+                        expires_at_ms: expires_at,
+                    });
                     models.extend(catalog.models.into_iter().map(|model| CachedCatalogModel {
                         publisher,
                         expires_at,
@@ -1832,6 +1932,21 @@ impl ModelRegistry {
             }
         };
         let _ = tokio::time::timeout(CATALOG_QUERY_TIMEOUT, query).await;
+        let finished_at = unix_ms_now();
+        providers.retain(|provider| provider.expires_at_ms > finished_at);
+        models.retain(|model| model.expires_at > finished_at);
+        (models, providers)
+    }
+
+    fn commit_public_pool_sweep(
+        &self,
+        rendezvous_server: PeerId,
+        mut models: Vec<CachedCatalogModel>,
+        mut publishers: HashMap<PeerId, u64>,
+    ) {
+        let now = unix_ms_now();
+        models.retain(|entry| entry.expires_at > now);
+        publishers.retain(|_, expires_at| *expires_at > now);
         if let Ok(mut cache) = self.public_pool_catalog.write() {
             cache.retain(|_, models| models.iter().any(|entry| entry.expires_at > now));
             if cache.contains_key(&rendezvous_server) || cache.len() < MAX_PUBLIC_RENDEZVOUS_SERVERS
@@ -1977,23 +2092,35 @@ impl ModelRegistry {
         &self,
         model_id: &str,
     ) -> Vec<(PeerId, ModelCapabilities)> {
+        self.public_model_snapshot(model_id).await.1
+    }
+
+    /// Snapshot whether the public catalog knows this model and its exact,
+    /// unambiguous offers. The first result is true even when conflicting
+    /// aliases suppress every candidate: that still must not trigger a
+    /// request-specific lookup through the primary DHT.
+    pub(crate) async fn public_model_snapshot(
+        &self,
+        model_id: &str,
+    ) -> (bool, Vec<(PeerId, ModelCapabilities)>) {
         let normalized = normalize_model_alias(model_id).ok();
         let cid = ModelCid::from_hex(model_id).ok();
         let offers = self
             .public_pool_offers()
             .await
             .into_iter()
-            .filter(|(_, caps)| {
-                cid == Some(caps.model_cid)
-                    || normalized.as_ref().is_some_and(|alias| {
-                        alias.strip_suffix(":latest").unwrap_or(alias)
-                            == caps
-                                .model_id
-                                .strip_suffix(":latest")
-                                .unwrap_or(&caps.model_id)
-                    })
+            .filter(|(_, caps)| match cid {
+                Some(cid) => cid == caps.model_cid,
+                None => normalized.as_ref().is_some_and(|alias| {
+                    alias.strip_suffix(":latest").unwrap_or(alias)
+                        == caps
+                            .model_id
+                            .strip_suffix(":latest")
+                            .unwrap_or(&caps.model_id)
+                }),
             })
             .collect::<Vec<_>>();
+        let known = !offers.is_empty();
         // Alias disagreement is not silently resolved to a different model.
         if cid.is_none()
             && offers.first().is_some_and(|(_, first)| {
@@ -2002,9 +2129,9 @@ impl ModelRegistry {
                     .any(|(_, caps)| caps.model_cid != first.model_cid)
             })
         {
-            Vec::new()
+            (known, Vec::new())
         } else {
-            offers
+            (known, offers)
         }
     }
 
@@ -2844,25 +2971,8 @@ impl ModelRegistry {
     }
 
     async fn resolve_normalized_alias_cid(&self, normalized: &str) -> Result<Option<ModelCid>> {
-        if let Some(installed) = self.installed.read().await.get(normalized) {
-            return Ok(Some(installed.model_cid));
-        }
-        if let Some(caps) = self
-            .loaded
-            .read()
-            .await
-            .values()
-            .find(|caps| caps.model_id == normalized)
-        {
-            return Ok(Some(caps.model_cid));
-        }
-        {
-            let cache = self.alias_cid_cache.read().await;
-            if let Some((cid, cached_at)) = cache.get(normalized) {
-                if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL {
-                    return Ok(Some(*cid));
-                }
-            }
+        if let Some(cid) = self.resolve_cached_normalized_alias_cid(normalized).await {
+            return Ok(Some(cid));
         }
         let resolved = self.resolve_alias_cid(normalized).await?;
         if let Some(cid) = resolved {
@@ -2876,6 +2986,32 @@ impl ModelRegistry {
             cache.insert(normalized.to_string(), (cid, tokio::time::Instant::now()));
         }
         Ok(resolved)
+    }
+
+    /// Cache-only half of alias resolution. Public routing must never
+    /// consult the primary swarm just to check for a private alternative.
+    async fn resolve_cached_normalized_alias_cid(&self, normalized: &str) -> Option<ModelCid> {
+        if let Some(installed) = self.installed.read().await.get(normalized) {
+            return Some(installed.model_cid);
+        }
+        if let Some(caps) = self
+            .loaded
+            .read()
+            .await
+            .values()
+            .find(|caps| caps.model_id == normalized)
+        {
+            return Some(caps.model_cid);
+        }
+        {
+            let cache = self.alias_cid_cache.read().await;
+            if let Some((cid, cached_at)) = cache.get(normalized) {
+                if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL {
+                    return Some(*cid);
+                }
+            }
+        }
+        None
     }
 
     /// Import one GGUF into the verified content store and make it eligible
@@ -3744,6 +3880,81 @@ impl ModelRegistry {
         }
         candidates.sort_by_key(|candidate| candidate.provider.to_string());
         Ok(candidates)
+    }
+
+    /// Return still-valid, locally cached signed advertisements only. In
+    /// particular, this never starts a stale-while-revalidate catalog sweep
+    /// or queries the model key on the primary DHT.
+    async fn cached_peers_for_model(
+        &self,
+        model_cid: &ModelCid,
+    ) -> Vec<(PeerId, ModelCapabilities)> {
+        let mut peers = self.cached_network_offers().await;
+        peers.retain(|(_, caps)| caps.model_cid == *model_cid);
+        let mut seen: HashSet<_> = peers.iter().map(|(peer, _)| *peer).collect();
+        let now = unix_ms_now();
+        let cache = self.model_peers_cache.read().await;
+        if let Some((cached, cached_at)) = cache.get(model_cid) {
+            if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL {
+                peers.extend(
+                    cached
+                        .iter()
+                        .filter(|(peer, caps)| caps.validate_at(now).is_ok() && seen.insert(*peer))
+                        .cloned(),
+                );
+            }
+        }
+        peers.sort_by_key(|(peer, _)| *peer);
+        peers
+    }
+
+    /// Find only cached peers for a model or alias. Prefer exact immutable
+    /// CIDs and existing local/verified alias mappings; signed cached model
+    /// offers may also establish an unambiguous alias when no such mapping
+    /// has been resolved yet. No persistent transport calls are made.
+    pub(crate) async fn cached_peers_by_model_id(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<(PeerId, ModelCapabilities)>> {
+        if let Ok(cid) = ModelCid::from_hex(model_id) {
+            return Ok(self.cached_peers_for_model(&cid).await);
+        }
+        let normalized = normalize_model_alias(model_id)?;
+        let mut aliases = vec![normalized.clone()];
+        if !normalized.contains(':') {
+            aliases.push(format!("{normalized}:latest"));
+        }
+        let catalog = self.cached_network_offers().await;
+        for alias in aliases {
+            if let Some(cid) = self.resolve_cached_normalized_alias_cid(&alias).await {
+                return Ok(self.cached_peers_for_model(&cid).await);
+            }
+            let mut cids: HashSet<_> = catalog
+                .iter()
+                .filter(|(_, caps)| caps.model_id == alias)
+                .map(|(_, caps)| caps.model_cid)
+                .collect();
+            let now = unix_ms_now();
+            {
+                let cache = self.model_peers_cache.read().await;
+                for (cid, (peers, cached_at)) in cache.iter() {
+                    if cached_at.elapsed() < CATALOG_REFRESH_INTERVAL
+                        && peers.iter().any(|(_, caps)| {
+                            caps.model_id == alias && caps.validate_at(now).is_ok()
+                        })
+                    {
+                        cids.insert(*cid);
+                    }
+                }
+            }
+            if cids.len() > 1 {
+                bail!("conflicting cached signed mappings for alias '{alias}'");
+            }
+            if let Some(cid) = cids.into_iter().next() {
+                return Ok(self.cached_peers_for_model(&cid).await);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Find peers advertising `model_cid` on the DHT. Returns one entry
@@ -4855,6 +5066,238 @@ mod public_catalog_tests {
         }
     }
 
+    struct DelayedCatalogTransport {
+        transport: Arc<dyn DhtTransport>,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl DhtTransport for DelayedCatalogTransport {
+        async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+            self.transport.put_record(key, value).await
+        }
+
+        async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            self.transport.get_record(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn public_sweep_retains_only_bounded_catalog_verified_addresses() {
+        let transport = Arc::new(CatalogTransport::default());
+        let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+        let donor = NodeIdentity::generate();
+        let peer = peer_id_from_ed25519_pubkey(&donor.verifying_key().to_bytes()).unwrap();
+        let catalog = SignedCatalog::sign_for_domain(
+            vec![CatalogModel {
+                caps: text_caps(),
+                size_bytes: None,
+                format: None,
+            }],
+            &donor,
+            PUBLIC_CATALOG_SIGNING_DOMAIN,
+        )
+        .unwrap();
+        let encoded = catalog.encode().unwrap();
+        transport
+            .put_record(public_catalog_publisher_key(&peer), encoded.clone())
+            .await
+            .unwrap();
+        let wrong_signer = PeerId::random();
+        transport
+            .put_record(public_catalog_publisher_key(&wrong_signer), encoded)
+            .await
+            .unwrap();
+
+        let relay = PeerId::random();
+        let relay_address: phase_net::Multiaddr =
+            format!("/ip4/127.0.0.1/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{peer}")
+                .parse()
+                .unwrap();
+        let mut addresses = (0..MAX_PUBLIC_PROVIDER_ADDRESSES + 4)
+            .map(|index| {
+                format!("/ip4/127.0.0.1/tcp/{}/p2p/{peer}", 4010 + index)
+                    .parse()
+                    .unwrap()
+            })
+            .collect::<Vec<phase_net::Multiaddr>>();
+        // A duplicate and a circuit address after many direct interfaces.
+        addresses.push(addresses[0].clone());
+        addresses.push(relay_address.clone());
+        let registration = phase_net::discovery::RendezvousPeer {
+            namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+            peer_id: peer,
+            addresses,
+            ttl_seconds: CATALOG_TTL.as_secs() + 60,
+        };
+        let shorter_ttl = phase_net::discovery::RendezvousPeer {
+            addresses: vec![relay_address.clone()],
+            ttl_seconds: 30,
+            ..registration.clone()
+        };
+        let unverified_registration = phase_net::discovery::RendezvousPeer {
+            peer_id: wrong_signer,
+            addresses: vec![format!("/ip4/127.0.0.1/tcp/4002/p2p/{wrong_signer}")
+                .parse()
+                .unwrap()],
+            ..registration.clone()
+        };
+        let unknown_peer = PeerId::random();
+        let missing_catalog = phase_net::discovery::RendezvousPeer {
+            peer_id: unknown_peer,
+            addresses: vec![format!("/ip4/127.0.0.1/tcp/4003/p2p/{unknown_peer}")
+                .parse()
+                .unwrap()],
+            ..registration.clone()
+        };
+        let before = unix_ms_now();
+        let (models, providers) = registry
+            .collect_public_pool_sweep(
+                vec![
+                    registration,
+                    shorter_ttl,
+                    unverified_registration,
+                    missing_catalog,
+                ],
+                transport,
+            )
+            .await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider.peer_id, peer);
+        assert!(provider.addresses.contains(&relay_address));
+        assert_eq!(provider.addresses.len(), MAX_PUBLIC_PROVIDER_ADDRESSES);
+        assert_eq!(
+            provider.addresses.iter().collect::<HashSet<_>>().len(),
+            MAX_PUBLIC_PROVIDER_ADDRESSES
+        );
+        assert!(provider.expires_at_ms >= before + 30_000);
+        assert!(provider.expires_at_ms <= unix_ms_now() + 30_000);
+        assert!(provider.expires_at_ms <= catalog.valid_until);
+    }
+
+    #[tokio::test]
+    async fn stale_public_sweep_cannot_evict_live_publishers() {
+        let transport = Arc::new(CatalogTransport::default());
+        let consumer = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+        let persistent_peer =
+            peer_id_from_ed25519_pubkey(&consumer.identity.verifying_key().to_bytes()).unwrap();
+        let donor = NodeIdentity::generate();
+        let peer = peer_id_from_ed25519_pubkey(&donor.verifying_key().to_bytes()).unwrap();
+        let catalog = SignedCatalog::sign_for_domain(
+            vec![CatalogModel {
+                caps: text_caps(),
+                size_bytes: None,
+                format: None,
+            }],
+            &donor,
+            PUBLIC_CATALOG_SIGNING_DOMAIN,
+        )
+        .unwrap();
+        transport
+            .put_record(
+                public_catalog_publisher_key(&peer),
+                catalog.encode().unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let relay = PeerId::random();
+        let registration = phase_net::discovery::RendezvousPeer {
+            namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+            peer_id: peer,
+            addresses: vec![format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}")
+                .parse()
+                .unwrap()],
+            ttl_seconds: 120,
+        };
+        consumer
+            .refresh_public_pool_peers(relay, vec![registration.clone()])
+            .await;
+        assert!(consumer.is_public_pool_peer(&peer));
+        assert_eq!(consumer.public_capability_publishers(), vec![peer]);
+
+        let controller = crate::public_guard::EphemeralPublicTransport::dedicated(persistent_peer);
+        controller.reconcile(true).await.unwrap();
+        let snapshot = controller.snapshot().await.unwrap();
+        let discovery = snapshot.discovery.clone();
+        let delayed = Arc::new(DelayedCatalogTransport {
+            transport: Arc::new(crate::PhaseNetDhtTransport::new(discovery.clone())),
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let mut sweep = Box::pin(consumer.refresh_public_pool_peers_fenced(
+            relay,
+            vec![registration.clone()],
+            delayed.clone(),
+            &controller,
+            &snapshot,
+        ));
+        tokio::select! {
+            () = delayed.entered.notified() => {}
+            _ = &mut sweep => panic!("public sweep completed before rotation"),
+        }
+        controller.rotate().await.unwrap();
+        assert!(!discovery.is_active());
+        assert!(!Arc::ptr_eq(
+            &discovery,
+            &controller.discovery().await.unwrap()
+        ));
+        delayed.resume.notify_one();
+        assert!(!sweep.await);
+        assert!(consumer.is_public_pool_peer(&peer));
+        assert_eq!(consumer.public_capability_publishers(), vec![peer]);
+        controller.shutdown().await;
+
+        // The explicitly ephemeral primary can survive a consent cycle even
+        // though its public generation must not. A successful outdated sweep
+        // may not repopulate the cache after the previous opt-out cleared it.
+        let primary_identity = NodeIdentity::generate();
+        let primary = Arc::new(
+            phase_net::Discovery::new(phase_net::DiscoveryConfig {
+                identity: Some(primary_identity.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let controller = EphemeralPublicTransport::primary(primary.clone(), primary_identity);
+        controller.reconcile(true).await.unwrap();
+        let snapshot = controller.snapshot().await.unwrap();
+        let delayed = Arc::new(DelayedCatalogTransport {
+            transport: transport.clone(),
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let mut sweep = Box::pin(consumer.refresh_public_pool_peers_fenced(
+            relay,
+            vec![registration],
+            delayed.clone(),
+            &controller,
+            &snapshot,
+        ));
+        tokio::select! {
+            () = delayed.entered.notified() => {}
+            _ = &mut sweep => panic!("public sweep completed before consent cycle"),
+        }
+        controller.reconcile(false).await.unwrap();
+        consumer.clear_public_pool();
+        controller.reconcile(true).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &snapshot.discovery,
+            &controller.discovery().await.unwrap()
+        ));
+        delayed.resume.notify_one();
+        assert!(!sweep.await);
+        assert!(!consumer.is_public_pool_peer(&peer));
+        assert!(consumer.public_capability_publishers().is_empty());
+        controller.shutdown().await;
+        primary.shutdown().await;
+    }
+
     #[tokio::test]
     async fn donation_and_discovery_are_independent_of_private_publication() {
         let transport = Arc::new(CatalogTransport::default());
@@ -4894,6 +5337,12 @@ mod public_catalog_tests {
             .await;
         assert!(!consumer.is_public_pool_peer(&peer));
         registration.namespace = phase_net::discovery::PUBLIC_POOL_NAMESPACE.into();
+        // A dual-role node must never consume its own public donation.
+        donor
+            .refresh_public_pool_peers(relay, vec![registration.clone()])
+            .await;
+        assert!(!donor.is_public_pool_peer(&peer));
+        assert!(donor.public_capability_publishers().is_empty());
         consumer
             .refresh_public_pool_peers(relay, vec![registration.clone()])
             .await;

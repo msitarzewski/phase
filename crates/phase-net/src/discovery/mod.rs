@@ -25,13 +25,14 @@ use anyhow::{anyhow, Context, Result};
 use ed25519_dalek::SigningKey;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::{
-    autonat, connection_limits,
+    allow_block_list, autonat, connection_limits,
     core::transport::ListenerId,
     dcutr, identify,
     identity::Keypair,
     kad::{
-        store::MemoryStore, Behaviour as KademliaBehaviour, BucketInserts, Event as KademliaEvent,
-        GetProvidersOk, GetRecordOk, Mode as KademliaMode, QueryId, QueryResult,
+        store::MemoryStore, Behaviour as KademliaBehaviour, BucketInserts, Caching,
+        Event as KademliaEvent, GetProvidersOk, GetRecordOk, Mode as KademliaMode, QueryId,
+        QueryResult,
     },
     mdns,
     multiaddr::Protocol,
@@ -1363,6 +1364,12 @@ pub struct ReachabilityConfig {
     /// listeners. Reserved relay circuits remain available over outbound
     /// control connections; this mode never exposes infrastructure services.
     pub outbound_only: bool,
+    /// A dedicated public-pool consumer never listens (including relayed
+    /// reservations), advertises capabilities, registers, or serves jobs.
+    pub public_consumer_only: bool,
+    /// The persistent identity must not be discovered or dialed by a
+    /// separate public consumer (including during DHT queries).
+    pub public_consumer_excluded_peer: Option<PeerId>,
     /// Optional fail-closed Tor SOCKS5 transport configuration. When set,
     /// direct TCP and QUIC transports are NOT registered on the swarm at all,
     /// `outbound_only` is required, mDNS/DCUtR/AutoNAT are disabled, and
@@ -1384,6 +1391,8 @@ impl Default for ReachabilityConfig {
         Self {
             role: ReachabilityRole::Peer,
             outbound_only: false,
+            public_consumer_only: false,
+            public_consumer_excluded_peer: None,
             tor_socks5: None,
             relay_client: true,
             dcutr: true,
@@ -1399,6 +1408,20 @@ impl Default for ReachabilityConfig {
 
 impl ReachabilityConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.public_consumer_only
+            && (!self.outbound_only
+                || self.tor_socks5.is_some()
+                || self.role != ReachabilityRole::Peer)
+        {
+            return Err(anyhow!(
+                "dedicated public consumers require outbound-only clearnet peer mode"
+            ));
+        }
+        if self.public_consumer_excluded_peer.is_some() && !self.public_consumer_only {
+            return Err(anyhow!(
+                "public consumer peer exclusion requires dedicated public consumer mode"
+            ));
+        }
         if self.outbound_only && self.role == ReachabilityRole::Infrastructure {
             return Err(anyhow!(
                 "outbound-only peers cannot run infrastructure services"
@@ -1502,6 +1525,72 @@ pub struct RendezvousPeer {
     pub ttl_seconds: u64,
 }
 
+/// Dedicated, bounded routes restored from verified public rendezvous
+/// records. Unlike Kademlia buckets and protocol address LRUs this does not
+/// evict a known provider merely because many peers share a bucket. It has
+/// no protocols, listener or publication behavior of its own.
+#[derive(Default)]
+struct PublicSeedRoutes {
+    addresses: HashMap<PeerId, Vec<Multiaddr>>,
+}
+
+impl NetworkBehaviour for PublicSeedRoutes {
+    type ConnectionHandler = libp2p::swarm::dummy::ConnectionHandler;
+    type ToSwarm = std::convert::Infallible;
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        _: ConnectionId,
+        peer: Option<PeerId>,
+        _: &[Multiaddr],
+        _: libp2p::core::Endpoint,
+    ) -> Result<Vec<Multiaddr>, libp2p::swarm::ConnectionDenied> {
+        Ok(peer
+            .and_then(|peer| self.addresses.get(&peer).cloned())
+            .unwrap_or_default())
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        _: ConnectionId,
+        _: PeerId,
+        _: &Multiaddr,
+        _: &Multiaddr,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        _: ConnectionId,
+        _: PeerId,
+        _: &Multiaddr,
+        _: libp2p::core::Endpoint,
+        _: libp2p::core::transport::PortUse,
+    ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
+        Ok(libp2p::swarm::dummy::ConnectionHandler)
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        _: PeerId,
+        _: ConnectionId,
+        event: libp2p::swarm::THandlerOutEvent<Self>,
+    ) {
+        match event {}
+    }
+
+    fn on_swarm_event(&mut self, _: libp2p::swarm::behaviour::FromSwarm<'_>) {}
+
+    fn poll(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<libp2p::swarm::ToSwarm<Self::ToSwarm, libp2p::swarm::THandlerInEvent<Self>>>
+    {
+        std::task::Poll::Pending
+    }
+}
+
 #[allow(
     unreachable_code,
     reason = "libp2p NetworkBehaviour derive emits unreachable arms for Infallible sub-behaviours on Rust 1.100+"
@@ -1517,6 +1606,8 @@ mod combined_behaviour {
         /// negotiated. This protects rendezvous/relay deployments as well as the
         /// LUCID-specific substreams below.
         pub(super) connection_limits: connection_limits::Behaviour,
+        pub(super) blocked_peers: allow_block_list::Behaviour<allow_block_list::BlockedPeers>,
+        pub(super) public_seed_routes: PublicSeedRoutes,
         pub(super) kademlia: KademliaBehaviour<MemoryStore>,
         pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(super) relay_client: Toggle<relay::client::Behaviour>,
@@ -1615,6 +1706,14 @@ enum Command {
         addr: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    SeedPublicPeerAddresses {
+        addresses: Vec<(PeerId, Multiaddr)>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    PreparePublicRelay {
+        peer: PeerId,
+        reply: oneshot::Sender<(Vec<PeerId>, bool)>,
+    },
     AdvertiseCapabilities {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -1682,6 +1781,7 @@ pub struct Discovery {
     signing_key: SigningKey,
     capabilities: PeerCapabilities,
     cmd_tx: mpsc::Sender<Command>,
+    public_consumer_only: bool,
     /// Prototype for outbound substream negotiation. `Control` is `Clone`;
     /// every outbound open takes its own clone so negotiation with one slow
     /// or dead peer never serializes opens to other peers. Each clone gets a
@@ -1710,10 +1810,12 @@ pub struct Discovery {
     peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
     #[cfg(test)]
     shard_rpc_sessions: Arc<InboundStreamAdmission>,
-    /// Background driver task. `run()` takes this to await shutdown; if the
-    /// daemon never calls `run()`, the task is torn down when Discovery
-    /// drops (the cmd_rx side sees its last Sender go and exits).
-    driver: Option<tokio::task::JoinHandle<()>>,
+    /// A cancellation signal also stops detached outbound stream pumps.
+    shutdown_signal: tokio::sync::watch::Sender<bool>,
+    outbound_stream_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
+    /// The mutex makes concurrent shutdown calls idempotent and lets each
+    /// caller await actual swarm teardown, even while other Arc handles exist.
+    driver: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Discovery {
@@ -1749,11 +1851,13 @@ impl Discovery {
             .context("Failed to derive libp2p keypair from node identity")?;
         let local_peer_id = PeerId::from(keypair.public());
 
-        info!("Local peer ID: {}", local_peer_id);
-        info!(
-            "Node public key: {}",
-            hex::encode(signing_key.verifying_key().to_bytes())
-        );
+        if !reachability.public_consumer_only {
+            info!("Local peer ID: {}", local_peer_id);
+            info!(
+                "Node public key: {}",
+                hex::encode(signing_key.verifying_key().to_bytes())
+            );
+        }
 
         // Create Kademlia behaviour. libp2p-kad 0.48 defaults new nodes to
         // `Mode::Client`, which means they CAN issue queries but won't
@@ -1765,8 +1869,20 @@ impl Discovery {
         let kad_behaviour = {
             let mut config = libp2p::kad::Config::default();
             config.set_kbucket_inserts(BucketInserts::Manual);
+            if reachability.public_consumer_only {
+                config
+                    .set_replication_interval(None)
+                    .set_publication_interval(None)
+                    .set_provider_publication_interval(None)
+                    .set_periodic_bootstrap_interval(None)
+                    .set_caching(Caching::Disabled);
+            }
             let mut k = KademliaBehaviour::with_config(local_peer_id, store, config);
-            k.set_mode(Some(KademliaMode::Server));
+            k.set_mode(Some(if reachability.public_consumer_only {
+                KademliaMode::Client
+            } else {
+                KademliaMode::Server
+            }));
             k
         };
 
@@ -1794,11 +1910,16 @@ impl Discovery {
             let offer_codec = json::codec::Codec::<JobOffer, JobResponse>::default()
                 .set_request_size_maximum(OFFER_MAX_BYTES as u64)
                 .set_response_size_maximum(OFFER_MAX_BYTES as u64);
+            let protocol_support = if reachability.public_consumer_only {
+                ProtocolSupport::Outbound
+            } else {
+                ProtocolSupport::Full
+            };
             let job_offer = json::Behaviour::<JobOffer, JobResponse>::with_codec(
                 offer_codec,
                 [(
                     StreamProtocol::new(JOB_OFFER_PROTOCOL),
-                    ProtocolSupport::Full,
+                    protocol_support.clone(),
                 )],
                 request_response::Config::default(),
             );
@@ -1814,10 +1935,7 @@ impl Discovery {
                 .set_response_size_maximum(RELAY_MAX_RESPONSE_BYTES as u64);
             let job_relay = cbor::Behaviour::<JobRelayRequest, JobRelayResponse>::with_codec(
                 relay_codec,
-                [(
-                    StreamProtocol::new(JOB_RELAY_PROTOCOL),
-                    ProtocolSupport::Full,
-                )],
+                [(StreamProtocol::new(JOB_RELAY_PROTOCOL), protocol_support)],
                 request_response::Config::default()
                     .with_request_timeout(Duration::from_secs(5 * 60)),
             );
@@ -1881,8 +1999,14 @@ impl Discovery {
                     .with_max_established(Some(256)),
             };
 
+            let mut blocked_peers = allow_block_list::Behaviour::default();
+            if let Some(peer) = reachability.public_consumer_excluded_peer {
+                blocked_peers.block_peer(peer);
+            }
             Ok(CombinedBehaviour {
                 connection_limits: connection_limits::Behaviour::new(conn_limits),
+                blocked_peers,
+                public_seed_routes: PublicSeedRoutes::default(),
                 kademlia: kad_behaviour,
                 mdns: mdns_behaviour.into(),
                 relay_client,
@@ -1938,78 +2062,20 @@ impl Discovery {
                 .build()
         };
 
-        // Register the v2 stream protocol exactly once on the same swarm.
+        // Register inbound protocols on serving-capable swarms only.
         // The handler itself is replaceable at runtime through the shared
         // slot; accepting substreams never blocks swarm polling.
         let mut job_relay_stream_control = swarm.behaviour().job_relay_stream.new_control();
-        let incoming_job_relay_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(JOB_RELAY_STREAM_PROTOCOL))
-            .context("register live relay stream protocol")?;
-        let incoming_blob_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(BLOB_STREAM_PROTOCOL))
-            .context("register blob stream protocol")?;
-        let incoming_shard_stage_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(SHARD_STAGE_PROTOCOL))
-            .context("register shard stage protocol")?;
-        let incoming_shard_rpc_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(SHARD_RPC_PROTOCOL))
-            .context("register shard rpc protocol")?;
-        let incoming_shard_rpc_dedup_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(SHARD_RPC_DEDUP_PROTOCOL))
-            .context("register shard rpc dedup protocol")?;
-        let incoming_shard_rpc_leased_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(SHARD_RPC_LEASED_PROTOCOL))
-            .context("register leased shard rpc protocol")?;
-        let incoming_capacity_offer_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(CAPACITY_OFFER_PROTOCOL))
-            .context("register capacity offer protocol")?;
-        let incoming_shard_hydrate_streams = job_relay_stream_control
-            .accept(StreamProtocol::new(SHARD_HYDRATE_PROTOCOL))
-            .context("register shard hydrate protocol")?;
         let capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>> =
             Arc::new(RwLock::new(None));
-        tokio::spawn(run_incoming_capacity_offer_streams(
-            incoming_capacity_offer_streams,
-            capacity_offer_handler.clone(),
-            InboundStreamAdmission::new(
-                MAX_INBOUND_CAPACITY_OFFERS,
-                MAX_INBOUND_CAPACITY_OFFERS_PER_PEER,
-            ),
-            CapacityOfferRateLimiter::new(CAPACITY_OFFER_MIN_INTERVAL),
-        ));
         let shard_hydrate_handler: Arc<RwLock<Option<ShardHydrateHandler>>> =
             Arc::new(RwLock::new(None));
-        tokio::spawn(run_incoming_shard_hydrate_streams(
-            incoming_shard_hydrate_streams,
-            shard_hydrate_handler.clone(),
-            InboundStreamAdmission::new(
-                MAX_INBOUND_SHARD_HYDRATE,
-                MAX_INBOUND_SHARD_HYDRATE_PER_PEER,
-            ),
-        ));
         let job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>> =
             Arc::new(RwLock::new(None));
         let blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>> =
             Arc::new(RwLock::new(None));
         let shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>> =
             Arc::new(RwLock::new(None));
-        let inbound_stream_admission =
-            InboundStreamAdmission::new(MAX_INBOUND_STREAM_TASKS, MAX_INBOUND_STREAMS_PER_PEER);
-        tokio::spawn(run_incoming_job_relay_streams(
-            incoming_job_relay_streams,
-            job_relay_stream_handler.clone(),
-            inbound_stream_admission.clone(),
-        ));
-        tokio::spawn(run_incoming_blob_streams(
-            incoming_blob_streams,
-            blob_stream_handler.clone(),
-            inbound_stream_admission.clone(),
-        ));
-        tokio::spawn(run_incoming_shard_stage_streams(
-            incoming_shard_stage_streams,
-            shard_stage_handler.clone(),
-            inbound_stream_admission,
-        ));
         let shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>> = Arc::new(RwLock::new(None));
         let (shard_rpc_generation, shard_rpc_generation_rx) = tokio::sync::watch::channel(0_u64);
         let shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>> =
@@ -2024,43 +2090,104 @@ impl Discovery {
             MAX_INBOUND_SHARD_RPC_SESSIONS,
             MAX_INBOUND_SHARD_RPC_SESSIONS_PER_PEER,
         );
-        tokio::spawn(run_incoming_shard_rpc_streams(
-            incoming_shard_rpc_streams,
-            shard_rpc_handler.clone(),
-            ShardRpcAdmissionPools {
-                handshakes: InboundStreamAdmission::new(
-                    MAX_PENDING_SHARD_RPC_HANDSHAKES,
-                    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+        let mut incoming_tasks = tokio::task::JoinSet::new();
+        if !reachability.public_consumer_only {
+            let incoming_job_relay_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(JOB_RELAY_STREAM_PROTOCOL))
+                .context("register live relay stream protocol")?;
+            let incoming_blob_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(BLOB_STREAM_PROTOCOL))
+                .context("register blob stream protocol")?;
+            let incoming_shard_stage_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(SHARD_STAGE_PROTOCOL))
+                .context("register shard stage protocol")?;
+            let incoming_shard_rpc_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(SHARD_RPC_PROTOCOL))
+                .context("register shard rpc protocol")?;
+            let incoming_shard_rpc_dedup_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(SHARD_RPC_DEDUP_PROTOCOL))
+                .context("register shard rpc dedup protocol")?;
+            let incoming_shard_rpc_leased_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(SHARD_RPC_LEASED_PROTOCOL))
+                .context("register leased shard rpc protocol")?;
+            let incoming_capacity_offer_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(CAPACITY_OFFER_PROTOCOL))
+                .context("register capacity offer protocol")?;
+            let incoming_shard_hydrate_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(SHARD_HYDRATE_PROTOCOL))
+                .context("register shard hydrate protocol")?;
+            incoming_tasks.spawn(run_incoming_capacity_offer_streams(
+                incoming_capacity_offer_streams,
+                capacity_offer_handler.clone(),
+                InboundStreamAdmission::new(
+                    MAX_INBOUND_CAPACITY_OFFERS,
+                    MAX_INBOUND_CAPACITY_OFFERS_PER_PEER,
                 ),
-                sessions: shard_rpc_sessions.clone(),
-            },
-            shard_rpc_generation_rx,
-        ));
-        tokio::spawn(run_incoming_shard_rpc_streams(
-            incoming_shard_rpc_dedup_streams,
-            shard_rpc_dedup_handler.clone(),
-            ShardRpcAdmissionPools {
-                handshakes: InboundStreamAdmission::new(
-                    MAX_PENDING_SHARD_RPC_HANDSHAKES,
-                    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+                CapacityOfferRateLimiter::new(CAPACITY_OFFER_MIN_INTERVAL),
+            ));
+            incoming_tasks.spawn(run_incoming_shard_hydrate_streams(
+                incoming_shard_hydrate_streams,
+                shard_hydrate_handler.clone(),
+                InboundStreamAdmission::new(
+                    MAX_INBOUND_SHARD_HYDRATE,
+                    MAX_INBOUND_SHARD_HYDRATE_PER_PEER,
                 ),
-                sessions: shard_rpc_sessions.clone(),
-            },
-            shard_rpc_dedup_generation_rx,
-        ));
+            ));
+            let inbound_stream_admission =
+                InboundStreamAdmission::new(MAX_INBOUND_STREAM_TASKS, MAX_INBOUND_STREAMS_PER_PEER);
+            incoming_tasks.spawn(run_incoming_job_relay_streams(
+                incoming_job_relay_streams,
+                job_relay_stream_handler.clone(),
+                inbound_stream_admission.clone(),
+            ));
+            incoming_tasks.spawn(run_incoming_blob_streams(
+                incoming_blob_streams,
+                blob_stream_handler.clone(),
+                inbound_stream_admission.clone(),
+            ));
+            incoming_tasks.spawn(run_incoming_shard_stage_streams(
+                incoming_shard_stage_streams,
+                shard_stage_handler.clone(),
+                inbound_stream_admission,
+            ));
+            incoming_tasks.spawn(run_incoming_shard_rpc_streams(
+                incoming_shard_rpc_streams,
+                shard_rpc_handler.clone(),
+                ShardRpcAdmissionPools {
+                    handshakes: InboundStreamAdmission::new(
+                        MAX_PENDING_SHARD_RPC_HANDSHAKES,
+                        MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+                    ),
+                    sessions: shard_rpc_sessions.clone(),
+                },
+                shard_rpc_generation_rx,
+            ));
+            incoming_tasks.spawn(run_incoming_shard_rpc_streams(
+                incoming_shard_rpc_dedup_streams,
+                shard_rpc_dedup_handler.clone(),
+                ShardRpcAdmissionPools {
+                    handshakes: InboundStreamAdmission::new(
+                        MAX_PENDING_SHARD_RPC_HANDSHAKES,
+                        MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+                    ),
+                    sessions: shard_rpc_sessions.clone(),
+                },
+                shard_rpc_dedup_generation_rx,
+            ));
 
-        tokio::spawn(run_incoming_shard_rpc_streams(
-            incoming_shard_rpc_leased_streams,
-            shard_rpc_leased_handler.clone(),
-            ShardRpcAdmissionPools {
-                handshakes: InboundStreamAdmission::new(
-                    MAX_PENDING_SHARD_RPC_HANDSHAKES,
-                    MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
-                ),
-                sessions: shard_rpc_sessions.clone(),
-            },
-            shard_rpc_leased_generation_rx,
-        ));
+            incoming_tasks.spawn(run_incoming_shard_rpc_streams(
+                incoming_shard_rpc_leased_streams,
+                shard_rpc_leased_handler.clone(),
+                ShardRpcAdmissionPools {
+                    handshakes: InboundStreamAdmission::new(
+                        MAX_PENDING_SHARD_RPC_HANDSHAKES,
+                        MAX_PENDING_SHARD_RPC_HANDSHAKES_PER_PEER,
+                    ),
+                    sessions: shard_rpc_sessions.clone(),
+                },
+                shard_rpc_leased_generation_rx,
+            ));
+        }
 
         // Wire up bootstrap peers. Format expected:
         //   /ip4/x.x.x.x/tcp/<port>/p2p/<peer-id>
@@ -2091,6 +2218,9 @@ impl Discovery {
                     };
                     match peer_id_opt {
                         Some(peer_id) => {
+                            if Some(peer_id) == reachability.public_consumer_excluded_peer {
+                                continue;
+                            }
                             if let Some(tor) = &reachability.tor_socks5 {
                                 if !is_allowed_tor_multiaddr(
                                     &addr,
@@ -2135,6 +2265,7 @@ impl Discovery {
         let peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let driver_metrics = Arc::clone(&peer_transport_metrics);
+        let (shutdown_signal, shutdown_rx) = tokio::sync::watch::channel(false);
         let driver = tokio::spawn(async move {
             Driver::run(
                 swarm,
@@ -2145,8 +2276,13 @@ impl Discovery {
                 local_bootstrap,
                 local_addresses,
                 driver_metrics,
+                shutdown_rx,
             )
             .await;
+            // The swarm owns the connection tasks; dropping it also
+            // closes pending command replies. Do not leave acceptors alive
+            // merely because the caller still holds a stream Control.
+            incoming_tasks.shutdown().await;
         });
 
         Ok(Self {
@@ -2154,6 +2290,7 @@ impl Discovery {
             signing_key,
             capabilities: config.capabilities,
             cmd_tx,
+            public_consumer_only: reachability.public_consumer_only,
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
@@ -2172,8 +2309,27 @@ impl Discovery {
             peer_transport_metrics,
             #[cfg(test)]
             shard_rpc_sessions,
-            driver: Some(driver),
+            shutdown_signal,
+            outbound_stream_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
+            driver: tokio::sync::Mutex::new(Some(driver)),
         })
+    }
+
+    /// True until teardown is requested or the driver exits.
+    pub fn is_active(&self) -> bool {
+        !*self.shutdown_signal.borrow() && !self.cmd_tx.is_closed()
+    }
+
+    /// Stop the swarm and wait for its task and inbound acceptors to exit.
+    /// Other Arc holders cannot keep this swarm running after shutdown.
+    pub async fn shutdown(&self) {
+        self.shutdown_signal.send_replace(true);
+        let mut driver = self.driver.lock().await;
+        if let Some(handle) = driver.as_mut() {
+            let _ = handle.await;
+        }
+        *driver = None;
+        self.outbound_stream_tasks.lock().await.shutdown().await;
     }
 
     /// Get the local libp2p peer ID.
@@ -2361,7 +2517,8 @@ impl Discovery {
             .map_err(|_| anyhow!("Discovery driver dropped reply"))?
     }
 
-    /// Manually dial a peer by multiaddr.
+    /// Manually dial a peer by multiaddr. A pinned, already connected or
+    /// currently dialing peer makes this an idempotent request.
     pub async fn dial_peer(&self, addr: &str) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -2373,6 +2530,77 @@ impl Discovery {
             .map_err(|_| anyhow!("Discovery driver shut down"))?;
         rx.await
             .map_err(|_| anyhow!("Discovery driver dropped reply"))?
+    }
+
+    /// Restore already verified rendezvous routes to a replacement dedicated
+    /// consumer swarm. Does not dial peers or publish any records. The caller
+    /// supplies only live routes from signed public rendezvous registrations.
+    pub async fn seed_public_peer_addresses(
+        &self,
+        addresses: Vec<(PeerId, Multiaddr)>,
+    ) -> Result<()> {
+        // At most 16 relay pages × 16 verified publishers × 8 addresses.
+        if addresses.len() > 2048 {
+            return Err(anyhow!("public peer address seed exceeds capacity"));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SeedPublicPeerAddresses {
+                addresses,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("Discovery driver shut down"))?;
+        rx.await
+            .map_err(|_| anyhow!("Discovery driver dropped reply"))?
+    }
+
+    /// A circuit dial can collide with a bootstrap control dial already in
+    /// progress. Prepare the selected provider's relay control connection
+    /// before opening its stream, within the existing negotiation deadline.
+    async fn prepare_public_relay(
+        &self,
+        peer: PeerId,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::PreparePublicRelay { peer, reply: tx })
+            .await
+            .map_err(|_| anyhow!("Discovery driver shut down"))?;
+        let (relays, has_direct_route) = rx
+            .await
+            .map_err(|_| anyhow!("Discovery driver dropped reply"))?;
+        if relays.is_empty() {
+            return Ok(());
+        }
+        // A reachable direct route must not wait on an offline alternative.
+        let wait_deadline = if has_direct_route {
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(1))
+        } else {
+            deadline
+        };
+        let ready = tokio::time::timeout_at(wait_deadline, async {
+            loop {
+                let snapshot = self.reachability_snapshot().await?;
+                if snapshot.connections.iter().any(|connection| {
+                    relays.contains(&connection.peer_id)
+                        && matches!(
+                            connection.path,
+                            ReachabilityPath::Direct | ReachabilityPath::Dcutr
+                        )
+                }) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        match ready {
+            Ok(result) => result,
+            Err(_) if has_direct_route => Ok(()),
+            Err(_) => Err(anyhow!("public relay control connection timed out")),
+        }
     }
 
     /// Advertise this node's capabilities on the DHT.
@@ -2552,6 +2780,10 @@ impl Discovery {
         peer: PeerId,
         open: JobRelayStreamOpen,
     ) -> Result<JobRelayLiveStream> {
+        if !self.is_active() {
+            return Err(anyhow!("Discovery driver shut down"));
+        }
+        let mut shutdown_rx = self.shutdown_signal.subscribe();
         let now_unix_ms = unix_time_ms();
         open.validate(now_unix_ms).map_err(anyhow::Error::new)?;
         let deadline = tokio::time::Instant::now()
@@ -2559,25 +2791,42 @@ impl Discovery {
         let idle_timeout = Duration::from_millis(open.idle_timeout_ms);
         let negotiation_deadline = outbound_stream_negotiation_deadline(deadline);
 
+        if self.public_consumer_only {
+            tokio::select! {
+                _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => return Err(anyhow!("Discovery driver shut down")),
+                prepared = tokio::time::timeout_at(negotiation_deadline, self.prepare_public_relay(peer, negotiation_deadline)) => {
+                    prepared.map_err(|_| anyhow!("public relay control preparation timed out"))??;
+                }
+            }
+        }
+
         // `libp2p_stream::Control::open_stream` takes `&mut self`; a private
         // clone per open keeps a dead peer's stalled dial from blocking
         // negotiation with every other peer (a shared lock did, for up to the
         // full negotiation timeout).
         let mut control = self.job_relay_stream_control.clone();
-        let mut stream = tokio::time::timeout_at(
-            negotiation_deadline,
-            control.open_stream(peer, StreamProtocol::new(JOB_RELAY_STREAM_PROTOCOL)),
-        )
-        .await
+        let mut stream = tokio::select! {
+            _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => {
+                return Err(anyhow!("Discovery driver shut down"));
+            }
+            stream = tokio::time::timeout_at(
+                negotiation_deadline,
+                control.open_stream(peer, StreamProtocol::new(JOB_RELAY_STREAM_PROTOCOL)),
+            ) => stream,
+        }
         .map_err(|_| anyhow!("live relay negotiation timed out"))?
         .map_err(|e| anyhow!("open live relay stream to {peer}: {e}"))?;
         drop(control);
 
-        tokio::time::timeout_at(
-            negotiation_deadline,
-            write_postcard_frame(&mut stream, &open, JOB_RELAY_STREAM_MAX_OPEN_BYTES + 1024),
-        )
-        .await
+        tokio::select! {
+            _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => {
+                return Err(anyhow!("Discovery driver shut down"));
+            }
+            written = tokio::time::timeout_at(
+                negotiation_deadline,
+                write_postcard_frame(&mut stream, &open, JOB_RELAY_STREAM_MAX_OPEN_BYTES + 1024),
+            ) => written,
+        }
         .map_err(|_| anyhow!("live relay open write timed out"))?
         .context("write live relay open envelope")?;
 
@@ -2585,7 +2834,12 @@ impl Discovery {
         let (frames_tx, frames_rx) = mpsc::channel(8);
         let (controls_tx, controls_rx) = mpsc::channel(4);
         let job_id = open.job_id;
-        tokio::spawn(drive_outbound_job_relay_stream(
+        let mut tasks = self.outbound_stream_tasks.lock().await;
+        if !self.is_active() {
+            return Err(anyhow!("Discovery driver shut down"));
+        }
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(drive_outbound_job_relay_stream(
             reader,
             writer,
             job_id,
@@ -2992,7 +3246,7 @@ impl Discovery {
     /// happens when all `Discovery` handles are dropped or the process is
     /// killed.
     pub async fn run(&mut self) -> Result<()> {
-        if let Some(handle) = self.driver.take() {
+        if let Some(handle) = self.driver.get_mut().as_mut() {
             // The driver task should outlive `run()` only if the caller
             // intentionally tears the daemon down. JoinError just means the
             // task was cancelled — surface it but don't crash the daemon.
@@ -3000,6 +3254,8 @@ impl Discovery {
                 warn!("Discovery driver task exited with error: {:?}", e);
             }
         }
+        *self.driver.get_mut() = None;
+        self.outbound_stream_tasks.get_mut().shutdown().await;
         Ok(())
     }
 
@@ -4568,7 +4824,8 @@ impl Driver {
     }
 
     fn add_kademlia_address(&mut self, peer: PeerId, address: &Multiaddr) {
-        if self.permits_peer_address(address)
+        if Some(peer) != self.reachability.public_consumer_excluded_peer
+            && self.permits_peer_address(address)
             && is_kademlia_routable_addr(address, self.allow_local_kademlia_addresses())
         {
             self.swarm
@@ -4628,6 +4885,12 @@ impl Driver {
             }
         };
         let relay = relay_control_peer(&address);
+        if self.reachability.public_consumer_only {
+            let _ = reply.send(Err(anyhow!(
+                "dedicated public consumer refuses all listeners and relay reservations"
+            )));
+            return;
+        }
         if self.reachability.outbound_only && relay.is_none() {
             let _ = reply.send(Err(anyhow!("outbound-only mode refuses direct listeners")));
             return;
@@ -4765,6 +5028,7 @@ impl Driver {
         local_bootstrap: bool,
         local_kademlia_addresses: LocalKademliaAddresses,
         peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         // SEC-06: channel for spawned relay-handler tasks to hand finished
         // responses back to the driver. Bounded; if it fills, the spawned
@@ -4801,7 +5065,11 @@ impl Driver {
         let mut operation_expiry = tokio::time::interval(Duration::from_millis(200));
         operation_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
+                _ = async { let _ = shutdown_rx.wait_for(|stopped| *stopped).await; } => break,
                 _ = operation_expiry.tick(), if !driver.pending_relay_listens.is_empty()
                     || !driver.pending_provider_queries.is_empty()
                     || !driver.pending_get_records.is_empty() => {
@@ -4841,7 +5109,11 @@ impl Driver {
             #[cfg(test)]
             Command::InspectDriver(inspect) => inspect(self),
             Command::AddExternalAddress { address, reply } => {
-                let result = if self.reachability.tor_socks5.is_some() {
+                let result = if self.reachability.public_consumer_only {
+                    Err(anyhow!(
+                        "dedicated public consumer cannot advertise addresses"
+                    ))
+                } else if self.reachability.tor_socks5.is_some() {
                     Err(anyhow!(
                         "tor_socks5 peers cannot advertise external addresses"
                     ))
@@ -4859,6 +5131,12 @@ impl Driver {
                 ttl_seconds,
                 reply,
             } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot register with rendezvous"
+                    )));
+                    return;
+                }
                 let result = self
                     .swarm
                     .behaviour_mut()
@@ -4886,6 +5164,12 @@ impl Driver {
                 namespace,
                 reply,
             } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot unregister with rendezvous"
+                    )));
+                    return;
+                }
                 let result = self
                     .swarm
                     .behaviour_mut()
@@ -4901,6 +5185,16 @@ impl Driver {
                 limit,
                 reply,
             } => {
+                if self.reachability.public_consumer_only
+                    && namespace
+                        .as_ref()
+                        .is_none_or(|ns| ns != PUBLIC_POOL_NAMESPACE)
+                {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer can only discover the public pool namespace"
+                    )));
+                    return;
+                }
                 let cookie = namespace
                     .as_ref()
                     .filter(|ns| *ns == PUBLIC_POOL_NAMESPACE)
@@ -4965,6 +5259,17 @@ impl Driver {
                 let res = (|| -> Result<()> {
                     let multiaddr: Multiaddr =
                         addr.parse().context("Failed to parse peer address")?;
+                    if self
+                        .reachability
+                        .public_consumer_excluded_peer
+                        .is_some_and(|peer| {
+                            multiaddr.iter().any(|part| part == Protocol::P2p(peer))
+                        })
+                    {
+                        return Err(anyhow!(
+                            "dedicated public consumer cannot dial its persistent peer"
+                        ));
+                    }
                     if self.reachability.tor_socks5.is_some()
                         && !self.permits_peer_address(&multiaddr)
                     {
@@ -4972,13 +5277,116 @@ impl Driver {
                             "peer address is blocked in Tor SOCKS5 mode (private/LAN/QUIC not permitted): {multiaddr}"
                         ));
                     }
-                    self.swarm.dial(multiaddr.clone())?;
-                    info!("Dialing peer at: {}", multiaddr);
-                    Ok(())
+                    // Multiaddr's implicit DialOpts conversion uses Always,
+                    // even when its terminal /p2p pins a peer. Maintenance
+                    // may repeatedly dial the same relay; coalesce those
+                    // requests without widening the supplied address set.
+                    let options = match multiaddr.iter().last() {
+                        Some(Protocol::P2p(peer)) => DialOpts::peer_id(peer)
+                            .condition(PeerCondition::DisconnectedAndNotDialing)
+                            .addresses(vec![multiaddr.clone()])
+                            .build(),
+                        _ => multiaddr.clone().into(),
+                    };
+                    match self.swarm.dial(options) {
+                        Ok(()) => {
+                            info!("Dialing peer at: {}", multiaddr);
+                            Ok(())
+                        }
+                        Err(libp2p::swarm::DialError::DialPeerConditionFalse(
+                            PeerCondition::DisconnectedAndNotDialing,
+                        )) => Ok(()),
+                        Err(error) => Err(error.into()),
+                    }
                 })();
                 let _ = reply.send(res);
             }
+            Command::SeedPublicPeerAddresses { addresses, reply } => {
+                if !self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "public peer seeds require dedicated public consumer mode"
+                    )));
+                    return;
+                }
+                let mut seed_routes = HashMap::<PeerId, Vec<Multiaddr>>::new();
+                for (peer, mut address) in addresses {
+                    if peer == self.local_peer_id
+                        || Some(peer) == self.reachability.public_consumer_excluded_peer
+                        || address.len() > 1024
+                        || !self.permits_peer_address(&address)
+                        || self
+                            .reachability
+                            .public_consumer_excluded_peer
+                            .is_some_and(|excluded| {
+                                address.iter().any(|part| part == Protocol::P2p(excluded))
+                            })
+                    {
+                        continue;
+                    }
+                    // Rendezvous records can omit the final destination ID,
+                    // including on a /p2p-circuit address. Bind it to the
+                    // verified publisher; never overwrite a conflicting pin.
+                    match address.iter().last() {
+                        Some(Protocol::P2p(destination)) if destination != peer => continue,
+                        Some(Protocol::P2p(_)) => {}
+                        _ => address.push(Protocol::P2p(peer)),
+                    }
+                    let routes = seed_routes.entry(peer).or_default();
+                    if !routes.contains(&address) {
+                        routes.push(address.clone());
+                    }
+                    self.add_kademlia_address(peer, &address);
+                    self.swarm.add_peer_address(peer, address);
+                }
+                self.swarm.behaviour_mut().public_seed_routes.addresses = seed_routes;
+                let _ = reply.send(Ok(()));
+            }
+            Command::PreparePublicRelay { peer, reply } => {
+                let mut waiting = Vec::new();
+                let routes = self
+                    .swarm
+                    .behaviour()
+                    .public_seed_routes
+                    .addresses
+                    .get(&peer)
+                    .cloned()
+                    .unwrap_or_default();
+                let has_direct_route = routes
+                    .iter()
+                    .any(|address| relay_control_peer(address).is_none());
+                if self.swarm.is_connected(&peer)
+                    || routes
+                        .iter()
+                        .filter_map(relay_control_peer)
+                        .any(|(relay, _)| self.has_direct_connection(&relay))
+                {
+                    let _ = reply.send((waiting, has_direct_route));
+                    return;
+                }
+                for (relay, control_address) in routes.iter().filter_map(relay_control_peer) {
+                    if waiting.contains(&relay) {
+                        continue;
+                    }
+                    let opts = DialOpts::peer_id(relay)
+                        .condition(PeerCondition::NotDialing)
+                        .addresses(vec![control_address])
+                        .build();
+                    if matches!(
+                        self.swarm.dial(opts),
+                        Ok(()) | Err(libp2p::swarm::DialError::DialPeerConditionFalse(_))
+                    ) {
+                        waiting.push(relay);
+                    }
+                }
+                let _ = reply.send((waiting, has_direct_route));
+            }
             Command::AdvertiseCapabilities { reply } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot advertise capabilities"
+                    )));
+                    return;
+                }
                 use libp2p::kad::RecordKey;
                 let res = (|| -> Result<()> {
                     // Advertise one record per supported kind. Each is a
@@ -5020,6 +5428,12 @@ impl Driver {
                 kind_label,
                 reply,
             } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot discover non-public capabilities"
+                    )));
+                    return;
+                }
                 use libp2p::kad::RecordKey;
                 let capability_key = format!("/phase/capability/{}/{}", arch, kind_label);
                 let key = RecordKey::new(&capability_key.as_bytes());
@@ -5028,6 +5442,12 @@ impl Driver {
                 let _ = reply.send(Ok(()));
             }
             Command::PublishKadRecord { key, value, reply } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot publish DHT records"
+                    )));
+                    return;
+                }
                 use libp2p::kad::{Quorum, Record, RecordKey};
                 let res = (|| -> Result<()> {
                     let record_key = RecordKey::new(&key);
@@ -5056,6 +5476,12 @@ impl Driver {
                 );
             }
             Command::StartProvidingKey { key, reply } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot publish DHT providers"
+                    )));
+                    return;
+                }
                 if self.pending_provider_queries.len() >= MAX_PENDING_PROVIDER_QUERIES {
                     let _ = reply.send(Err(anyhow!("provider operation capacity reached")));
                     return;
@@ -5084,6 +5510,12 @@ impl Driver {
                 }
             }
             Command::GetProviderPeers { key, reply } => {
+                if self.reachability.public_consumer_only {
+                    let _ = reply.send(Err(anyhow!(
+                        "dedicated public consumer cannot discover DHT providers"
+                    )));
+                    return;
+                }
                 if let Err(error) = validate_kad_record_key(&key) {
                     let _ = reply.send(Err(error));
                     return;
@@ -5528,9 +5960,11 @@ impl Driver {
                         }
                     }
                 }
+                let excluded_peer = self.reachability.public_consumer_excluded_peer;
                 let peers = registrations
                     .into_iter()
                     .take(result_limit as usize)
+                    .filter(|registration| Some(registration.record.peer_id()) != excluded_peer)
                     .map(|registration| {
                         let peer_id = registration.record.peer_id();
                         let addresses: Vec<_> = registration

@@ -423,8 +423,23 @@ pub(super) async fn handle_chat_completions(
 
     job.model_cid = cid.to_hex();
     bound_job_for_route(&mut job, &decision.via);
-    let manifest = match http_manifest(JobSpec::Inference(job)).sign_with(&state.client_identity) {
+    let manifest = match state
+        .router
+        .sign_for_route(
+            &decision,
+            http_manifest(JobSpec::Inference(job)),
+            &state.client_identity,
+        )
+        .await
+    {
         Ok(manifest) => manifest,
+        Err(RouterError::Refused { reason }) => {
+            telemetry_guard.fail("refused");
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("router refused: {}", sanitize_for_log(&reason)),
+            );
+        }
         Err(error) => {
             tracing::error!(error = %error, "manifest signing failed (/v1/chat/completions)");
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "manifest signing failed");
@@ -827,7 +842,7 @@ pub(super) async fn handle_models(
     }
     if public_only {
         let mut data = Vec::new();
-        if state.node_config.snapshot().public_consume_enabled {
+        if public_ephemeral_active(&state).await {
             let mut seen = std::collections::HashSet::new();
             for (peer, caps) in state.registry.public_pool_offers().await {
                 if state.router.classify_remote_provider(&peer)

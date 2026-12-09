@@ -1388,6 +1388,10 @@ fn build_router(
         )
         .route("/api/lucid/status", get(handle_consumer_status))
         .route(
+            "/api/lucid/public-identity/rotate",
+            post(handle_public_identity_rotate),
+        )
+        .route(
             "/api/lucid/public-pool-stats",
             get(handle_public_pool_stats),
         )
@@ -2063,6 +2067,27 @@ fn capability_error(status: StatusCode, error: &str) -> Response {
     control_response(status, serde_json::json!({"ok":false,"error":error}))
 }
 
+fn capability_preflight_eligible(
+    result: Result<(), crate::router::CapabilityPreflightError>,
+) -> Result<bool, Box<Response>> {
+    use crate::router::CapabilityPreflightError;
+    match result {
+        Ok(()) => Ok(true),
+        Err(CapabilityPreflightError::InvalidInput) => Ok(false),
+        Err(CapabilityPreflightError::TransportUnavailable) => Err(Box::new(capability_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Public Pool ephemeral transport is unavailable",
+        ))),
+    }
+}
+
+async fn public_ephemeral_active(state: &AppState) -> bool {
+    match state.router.public_transport() {
+        Some(transport) if state.node_config.public_consume_enabled() => transport.active().await,
+        _ => false,
+    }
+}
+
 /// This guard runs before any user payload is submitted to a remote peer.
 fn public_capability_approval(
     request: &phase_protocol::CapabilityRequest,
@@ -2307,16 +2332,29 @@ async fn handle_capability_invoke(
     } else {
         crate::router::PeerTier::PublicPool
     };
+    if tier == crate::router::PeerTier::PublicPool
+        && state.node_config.public_consume_enabled()
+        && !public_ephemeral_active(&state).await
+    {
+        return capability_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Public Pool ephemeral transport is unavailable",
+        );
+    }
     let matching = candidates.iter().filter(|candidate| candidate.tier == tier);
-    let eligible = matching
-        .clone()
-        .filter(|candidate| {
+    let mut eligible = Vec::new();
+    for candidate in matching.clone() {
+        match capability_preflight_eligible(
             state
                 .router
                 .preflight_remote_capability(candidate, &request)
-                .is_ok()
-        })
-        .collect::<Vec<_>>();
+                .await,
+        ) {
+            Ok(true) => eligible.push(candidate),
+            Ok(false) => {}
+            Err(response) => return *response,
+        }
+    }
     let Some(candidate) = eligible.first().copied() else {
         return if matching.count() == 0 {
             capability_error(
@@ -2764,6 +2802,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
         };
 
     let tor_socks5_active = state.tor_socks5_proxy.is_some();
+    let public_ephemeral_active = public_ephemeral_active(&state).await;
     let public_pool_stats = state.router.public_pool_network_stats().await;
     control_response(
         StatusCode::OK,
@@ -2778,6 +2817,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "providing_enabled": if tor_socks5_active { false } else { node_cfg.providing_enabled },
             "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
             "public_consume_enabled": node_cfg.public_consume_enabled,
+            "public_ephemeral_active": public_ephemeral_active,
             "public_donate_enabled": if tor_socks5_active { false } else { node_cfg.public_donate_enabled },
             "public_donate_cluster_models": !tor_socks5_active && node_cfg.public_donate_cluster_models,
             "public_donate_bridged_capabilities": !tor_socks5_active && node_cfg.public_donate_bridged_capabilities,
@@ -2800,6 +2840,64 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
                 "max_concurrent_remote_jobs": policy_cfg.max_concurrent_remote_jobs,
             }
         }),
+    )
+}
+
+/// Rotate only the separate, in-memory public consumer transport. Never
+/// accept this control operation on non-loopback listeners, or return the
+/// ephemeral peer ID (including in error text).
+async fn handle_public_identity_rotate(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    if !monitor.loopback_bind {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"Public identity rotation requires local control"}),
+        );
+    }
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let _mutation_guard = state.node_config.lock_mutations().await;
+    if !state.node_config.public_consume_enabled() {
+        return control_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({"error":"Public Pool consumption is disabled"}),
+        );
+    }
+    let Some(transport) = state.router.public_transport() else {
+        return control_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+        );
+    };
+    use crate::public_guard::PublicRotationError;
+    match transport.rotate().await {
+        Ok(()) => {}
+        Err(PublicRotationError::Unsupported) => {
+            return control_response(
+                StatusCode::CONFLICT,
+                serde_json::json!({"error":"Public Pool ephemeral identity cannot be rotated in this node mode"}),
+            )
+        }
+        Err(PublicRotationError::Unavailable) => {
+            return control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+            )
+        }
+        Err(PublicRotationError::RateLimited) => {
+            return control_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({"error":"Public Pool identity rotation is rate limited; try again in 5 seconds"}),
+            )
+        }
+    }
+    control_response(
+        StatusCode::OK,
+        serde_json::json!({"public_ephemeral_active":transport.active().await}),
     )
 }
 
@@ -3579,7 +3677,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         }));
     }
 
-    if node_cfg.public_consume_enabled {
+    if public_ephemeral_active(&state).await {
         let public_offers = state.registry.public_pool_offers().await;
         let mut by_cid: std::collections::BTreeMap<
             String,
@@ -4417,6 +4515,29 @@ async fn handle_control_settings(
     let local_peer_id = state.discovery.local_peer_id().to_string();
     let _mutation_guard = state.node_config.lock_mutations().await;
     let prev_cfg = state.node_config.snapshot();
+    // An opt-in is a compound control mutation: establish that the requested
+    // transport can start before changing either persistent settings file.
+    // The router still observes the previous consent until node.toml commits.
+    let prepared_public_transport = if req.public_consume_enabled == Some(true) {
+        let Some(transport) = state.router.public_transport() else {
+            return control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+            );
+        };
+        if transport.reconcile(true).await.is_err() {
+            if !prev_cfg.public_consume_enabled {
+                let _ = transport.reconcile(false).await;
+            }
+            return control_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error":"Public Pool ephemeral transport is unavailable"}),
+            );
+        }
+        (!prev_cfg.public_consume_enabled).then_some(transport)
+    } else {
+        None
+    };
     let node_cfg = match state.node_config.update(|cfg| {
         if let Some(done) = req.onboarding_completed {
             cfg.onboarding_completed = done;
@@ -4510,6 +4631,11 @@ async fn handle_control_settings(
     }) {
         Ok(cfg) => cfg,
         Err(err) => {
+            // Validation or persistence failed before the new consent was
+            // committed; discard any newly prepared transport as well.
+            if let Some(transport) = prepared_public_transport {
+                let _ = transport.reconcile(false).await;
+            }
             return control_response(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({"error": err.to_string()}),
@@ -4568,6 +4694,9 @@ async fn handle_control_settings(
     }) {
         Ok(cfg) => cfg,
         Err(err) => {
+            if let Some(transport) = prepared_public_transport {
+                let _ = transport.reconcile(false).await;
+            }
             tracing::error!(error = %err, "failed to persist policy.toml in settings update; rolling back node.toml");
             let rb_result = state.node_config.update(|cfg| {
                 if req.onboarding_completed.is_some() {
@@ -4645,6 +4774,15 @@ async fn handle_control_settings(
             );
         }
     };
+    // Stop before clearing the peer catalog, under the same mutation guard,
+    // so an immediate disable/re-enable is a fresh identity and stale network
+    // work from the old generation cannot refill the catalog after revocation.
+    if req.public_consume_enabled == Some(false) {
+        if let Some(transport) = state.router.public_transport() {
+            let _ = transport.reconcile(false).await;
+        }
+        state.registry.clear_public_pool();
+    }
     if node_cfg.providing_enabled != prev_cfg.providing_enabled {
         if let Err(err) = state
             .registry
@@ -4657,11 +4795,6 @@ async fn handle_control_settings(
             tracing::warn!(error = %err, "failed to sync DHT model publication after settings update");
         }
     }
-
-    if prev_cfg.public_consume_enabled && !node_cfg.public_consume_enabled {
-        state.registry.clear_public_pool();
-    }
-
     control_response(
         StatusCode::OK,
         serde_json::json!({
@@ -5477,7 +5610,7 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
         }
         Err(error) => tracing::debug!(%error, "network model catalog unavailable"),
     }
-    if state.node_config.snapshot().public_consume_enabled {
+    if public_ephemeral_active(&state).await {
         let public_offers = state.registry.public_pool_offers().await;
         for (peer, caps) in public_offers {
             if state.router.classify_remote_provider(&peer)
@@ -6435,11 +6568,18 @@ async fn handle_generate(
         parallel_tool_calls: None,
     });
 
-    // Sign with the AppState identity. Each call's `created_at` differs by
-    // wall-clock so successive jobs get distinct manifest hashes (and
-    // therefore distinct JobIds) without needing a per-request UUID.
-    let manifest = match http_manifest(job_spec).sign_with(&state.client_identity) {
+    // Public routes sign with their isolated transport identity. Each call's
+    // `created_at` differs by wall-clock, keeping manifest hashes distinct.
+    let manifest = match state
+        .router
+        .sign_for_route(&decision, http_manifest(job_spec), &state.client_identity)
+        .await
+    {
         Ok(m) => m,
+        Err(RouterError::Refused { reason }) => {
+            telemetry_guard.fail("refused");
+            return refused_response(&reason);
+        }
         Err(e) => {
             tracing::error!(error = %e, "manifest signing failed (/api/generate)");
             return (StatusCode::INTERNAL_SERVER_ERROR, "manifest signing failed").into_response();
@@ -6794,8 +6934,16 @@ async fn handle_chat(
     // Real signed manifest. M5 swapped the pseudo-manifest UUID for a
     // canonical Ed25519 signature over the job spec; `created_at` carries
     // enough entropy to keep successive JobIds distinct.
-    let manifest = match http_manifest(job_spec).sign_with(&state.client_identity) {
+    let manifest = match state
+        .router
+        .sign_for_route(&decision, http_manifest(job_spec), &state.client_identity)
+        .await
+    {
         Ok(m) => m,
+        Err(RouterError::Refused { reason }) => {
+            telemetry_guard.fail("refused");
+            return refused_response(&reason);
+        }
         Err(e) => {
             tracing::error!(error = %e, "manifest signing failed (/api/chat)");
             return (StatusCode::INTERNAL_SERVER_ERROR, "manifest signing failed").into_response();

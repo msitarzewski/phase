@@ -1082,6 +1082,32 @@ struct BootstrapDnsRefreshConfig {
 /// answer replaces `last_dns_targets` so relay rotations retire old targets.
 type RelayTarget = (PeerId, String);
 
+fn public_bootstrap_targets(relay_targets: &[RelayTarget]) -> Vec<String> {
+    relay_targets
+        .iter()
+        .filter_map(|(_, addr)| addr.strip_suffix("/p2p-circuit").map(str::to_owned))
+        .collect()
+}
+
+fn public_transport_for_node(
+    ephemeral_identity: bool,
+    tor_socks5_active: bool,
+    effective_mode: NodeMode,
+    primary: Arc<Discovery>,
+    identity: NodeIdentity,
+) -> lucidd::public_guard::EphemeralPublicTransport {
+    use lucidd::public_guard::EphemeralPublicTransport;
+    if effective_mode == NodeMode::Infrastructure {
+        EphemeralPublicTransport::disabled()
+    } else if ephemeral_identity {
+        EphemeralPublicTransport::primary(primary, identity)
+    } else if tor_socks5_active {
+        EphemeralPublicTransport::disabled()
+    } else {
+        EphemeralPublicTransport::dedicated(*primary.local_peer_id())
+    }
+}
+
 fn reconcile_relay_targets(
     static_targets: &[RelayTarget],
     last_dns_targets: &[RelayTarget],
@@ -1126,9 +1152,31 @@ struct PublicReachability {
     registry: Arc<ModelRegistry>,
     config: Arc<lucidd::node_config::NodeConfigStore>,
     policy: Arc<PolicyEngine>,
+    transport: Arc<lucidd::public_guard::EphemeralPublicTransport>,
     /// Raw local RPC endpoints cannot prove a trusted helper identity.
     may_donate: bool,
     may_donate_capabilities: bool,
+}
+
+/// Reconcile public consumption only when the settings gate is available.
+/// A busy gate may cover model import/hydration or a compound settings
+/// update, so waiting here would stall unrelated relay and circle upkeep.
+async fn try_reconcile_public_transport(
+    config: &lucidd::node_config::NodeConfigStore,
+    transport: &lucidd::public_guard::EphemeralPublicTransport,
+    registry: &ModelRegistry,
+) -> bool {
+    // Share the gate used by HTTP settings and rotation. Never act on a
+    // partially committed or stale snapshot, even when skipping a busy tick.
+    let Some(_mutation) = config.try_lock_mutations() else {
+        return false;
+    };
+    let enabled = config.public_consume_enabled();
+    let _ = transport.reconcile(enabled).await;
+    if !enabled {
+        registry.clear_public_pool();
+    }
+    true
 }
 
 fn start_reachability_maintenance(
@@ -1159,6 +1207,7 @@ fn start_reachability_maintenance(
             std::collections::HashMap::<PeerId, tokio::time::Instant>::new();
         let mut public_discovery_due =
             std::collections::HashMap::<PeerId, tokio::time::Instant>::new();
+        let mut public_transport_generation = None;
         let mut public_registered = HashSet::<PeerId>::new();
         let mut public_catalog_due = now;
         let mut public_catalog_advertised = false;
@@ -1208,6 +1257,10 @@ fn start_reachability_maintenance(
                         "refreshed relay targets from bootstrap DNS"
                     );
                     relay_targets = updated_targets;
+                    public
+                        .transport
+                        .set_bootstrap_peers(public_bootstrap_targets(&relay_targets))
+                        .await;
                 }
                 last_dns_targets = updated_dns;
                 next_dns_refresh = now
@@ -1351,13 +1404,22 @@ fn start_reachability_maintenance(
                 public_capability_advertised = false;
                 public_catalog_due = now;
             }
-            if !public.config.public_consume_enabled() {
-                public.registry.clear_public_pool();
+            try_reconcile_public_transport(&public.config, &public.transport, &public.registry)
+                .await;
+            let public_discovery = public.transport.snapshot().await;
+            let current_public_generation = public_discovery
+                .as_ref()
+                .map(|snapshot| snapshot.generation());
+            if current_public_generation != public_transport_generation {
+                public_discovery_due.clear();
+                public_transport_generation = current_public_generation;
+            }
+            if public_discovery.is_none() {
                 public_discovery_due.clear();
             }
 
             let now = tokio::time::Instant::now();
-            for (rendezvous_node, _) in &relay_targets {
+            for (rendezvous_node, reservation_addr) in &relay_targets {
                 let registration_is_due = registration_due
                     .get(rendezvous_node)
                     .is_none_or(|due| now >= *due);
@@ -1470,14 +1532,24 @@ fn start_reachability_maintenance(
                     )
                     .await;
                 }
-                if public.config.public_consume_enabled()
-                    && public_discovery_due
-                        .get(rendezvous_node)
-                        .is_none_or(|due| now >= *due)
-                {
+                if let (Some(snapshot), true) = (
+                    public_discovery
+                        .as_ref()
+                        .filter(|snapshot| snapshot.discovery.is_active()),
+                    public.config.public_consume_enabled()
+                        && public_discovery_due
+                            .get(rendezvous_node)
+                            .is_none_or(|due| now >= *due),
+                ) {
+                    let public_discovery = &snapshot.discovery;
+                    // DNS relay additions need an outbound connection; no
+                    // circuit reservation is requested from the public swarm.
+                    if let Some(addr) = reservation_addr.strip_suffix("/p2p-circuit") {
+                        let _ = public_discovery.dial_peer(addr).await;
+                    }
                     match tokio::time::timeout(
                         REACHABILITY_OPERATION_TIMEOUT,
-                        discovery.discover_rendezvous(
+                        public_discovery.discover_rendezvous(
                             *rendezvous_node,
                             Some(PUBLIC_POOL_NAMESPACE),
                             RENDEZVOUS_DISCOVER_LIMIT,
@@ -1486,12 +1558,23 @@ fn start_reachability_maintenance(
                     .await
                     {
                         Ok(Ok(peers)) if public.config.public_consume_enabled() => {
-                            public
+                            let applied = public
                                 .registry
-                                .refresh_public_pool_peers(*rendezvous_node, peers)
+                                .refresh_public_pool_peers_via(
+                                    *rendezvous_node,
+                                    peers,
+                                    &public.transport,
+                                    snapshot,
+                                )
                                 .await;
-                            public_discovery_due
-                                .insert(*rendezvous_node, now + PUBLIC_DISCOVERY_REFRESH_INTERVAL);
+                            // Stale generations never evict live cache entries;
+                            // a replacement wakes this loop and starts a sweep.
+                            if applied {
+                                public_discovery_due.insert(
+                                    *rendezvous_node,
+                                    now + PUBLIC_DISCOVERY_REFRESH_INTERVAL,
+                                );
+                            }
                         }
                         _ => {
                             public_discovery_due
@@ -1500,7 +1583,10 @@ fn start_reachability_maintenance(
                     }
                 }
             }
-            tokio::time::sleep(RELAY_RECONCILE_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(RELAY_RECONCILE_INTERVAL) => {},
+                _ = public.transport.wait_for_refresh() => {},
+            }
         }
     })
 }
@@ -2075,6 +2161,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
     // on first run with a fully-commented default.
     let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
+    let public_transport = Arc::new(public_transport_for_node(
+        cli.ephemeral_identity,
+        tor_socks5_active,
+        effective_mode,
+        discovery.clone(),
+        node_identity.clone(),
+    ));
 
     // Ordinary nodes actively reserve circuit paths and use the same pinned
     // public peers as rendezvous servers. Relay client support is independent
@@ -2134,6 +2227,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &initial_dns_raw,
             MAX_RELAY_CLIENT_CANDIDATES,
         );
+        public_transport
+            .set_bootstrap_peers(public_bootstrap_targets(&relay_targets))
+            .await;
+        if let Err(error) = public_transport
+            .reconcile(node_cfg.public_consume_enabled)
+            .await
+        {
+            tracing::warn!(%error, "public consumption transport unavailable");
+        }
         if !tor_socks5_active {
             for (relay_peer, reservation_addr) in &relay_targets {
                 match discovery.listen(reservation_addr).await {
@@ -2150,34 +2252,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if relay_targets.is_empty() && dns_refresh_domains.is_empty() {
-            None
-        } else {
-            Some(start_reachability_maintenance(
-                discovery.clone(),
-                relay_targets,
-                last_dns_targets,
-                BootstrapDnsRefreshConfig {
-                    domains: dns_refresh_domains,
-                    allow_fallback: cli.dns_fallback,
-                    static_relay_targets,
-                },
-                !no_local_worker && cli.register_public_rendezvous,
-                !tor_socks5_active,
-                PublicReachability {
-                    registry: registry.clone(),
-                    config: node_config_store.clone(),
-                    policy: policy.clone(),
-                    may_donate_capabilities: !no_local_worker
-                        && !tor_socks5_active
-                        && matches!(cli.mode, NodeMode::Auto | NodeMode::Worker),
-                    may_donate: matches!(
-                        worker_choice,
-                        Some(WorkerChoice::LlamaCpp | WorkerChoice::Mlx)
-                    ) && cli.llama_rpc_servers.is_empty(),
-                },
-            ))
-        }
+        Some(start_reachability_maintenance(
+            discovery.clone(),
+            relay_targets,
+            last_dns_targets,
+            BootstrapDnsRefreshConfig {
+                domains: dns_refresh_domains,
+                allow_fallback: cli.dns_fallback,
+                static_relay_targets,
+            },
+            !no_local_worker && cli.register_public_rendezvous,
+            !tor_socks5_active,
+            PublicReachability {
+                registry: registry.clone(),
+                config: node_config_store.clone(),
+                policy: policy.clone(),
+                transport: public_transport.clone(),
+                may_donate_capabilities: !no_local_worker
+                    && !tor_socks5_active
+                    && matches!(cli.mode, NodeMode::Auto | NodeMode::Worker),
+                may_donate: matches!(
+                    worker_choice,
+                    Some(WorkerChoice::LlamaCpp | WorkerChoice::Mlx)
+                ) && cli.llama_rpc_servers.is_empty(),
+            },
+        ))
     } else {
         None
     };
@@ -2907,6 +3006,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_remote_access(Some(consumer.clone()), cli.allow_open_peers)
     .with_public_config(node_config_store.clone())
+    .with_public_transport(public_transport.clone())
     .with_canary_qualifier(canary_qualifier)
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
     .with_resident_models(resident_models.clone())
@@ -2922,10 +3022,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => router,
     });
 
-    // Outgoing manifests must be signed by the same persistent identity that
-    // authenticates this libp2p peer. Inbound peers bind the manifest signer
-    // to the delivering PeerId; an ephemeral client key makes normal
-    // peer-to-peer requests fail the default authorization policy.
+    // Trusted-circle manifests use the primary identity. Public routes select
+    // their separate transport identity through the router; in both cases the
+    // manifest signer must match the authenticated delivering PeerId.
     let serve_model_content =
         !tor_socks5_active && (cli.serve_model_content || node_cfg.serve_model_content);
     let client_identity = node_identity.clone();
@@ -3496,6 +3595,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|v| *v).await;
+            if let Some(task) = _reachability_maintenance {
+                task.abort();
+                let _ = task.await;
+            }
+            public_transport.shutdown().await;
             ac_sleep_guard.shutdown().await;
             // Withdraw the trusted-circle bridge and kill and reap the
             // auto-managed ggml-rpc-server first, rather than after HTTP
@@ -4110,6 +4214,124 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_maintenance_does_not_wait_for_compound_mutation_gate() {
+        use futures::FutureExt;
+        use lucidd::node_config::{NodeConfig, NodeConfigStore};
+        use lucidd::public_guard::EphemeralPublicTransport;
+
+        let identity = NodeIdentity::generate();
+        let primary = Arc::new(
+            Discovery::new_with_reachability(
+                DiscoveryConfig {
+                    identity: Some(identity.clone()),
+                    ..Default::default()
+                },
+                ReachabilityConfig {
+                    outbound_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let registry = ModelRegistry::new(
+            identity,
+            Arc::new(PhaseNetDhtTransport::new(primary.clone())),
+        );
+        let config = NodeConfigStore::in_memory(NodeConfig::default());
+        let transport = EphemeralPublicTransport::dedicated(*primary.local_peer_id());
+
+        let mutation = config.lock_mutations().await;
+        // Model a compound control mutation that may still roll back before
+        // releasing its gate. Maintenance must not observe this intermediate
+        // opt-in, nor keep the rest of its tick waiting for the lock.
+        config.set_public_consume_enabled(true).unwrap();
+        let mut continued = false;
+        let result = async {
+            let reconciled = try_reconcile_public_transport(&config, &transport, &registry).await;
+            continued = true;
+            reconciled
+        }
+        .now_or_never();
+        assert_eq!(result, Some(false));
+        assert!(continued);
+        assert!(!transport.active().await);
+        assert!(primary.is_active());
+        config.set_public_consume_enabled(false).unwrap();
+        drop(mutation);
+
+        assert!(try_reconcile_public_transport(&config, &transport, &registry).await);
+        assert!(!transport.active().await);
+        config.set_public_consume_enabled(true).unwrap();
+        assert!(try_reconcile_public_transport(&config, &transport, &registry).await);
+        assert!(transport.active().await);
+        config.set_public_consume_enabled(false).unwrap();
+        assert!(try_reconcile_public_transport(&config, &transport, &registry).await);
+        assert!(!transport.active().await);
+        primary.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn public_transport_mode_never_falls_back_to_persistent_primary() {
+        let identity = NodeIdentity::generate();
+        let primary = Arc::new(
+            Discovery::new_with_reachability(
+                DiscoveryConfig {
+                    identity: Some(identity.clone()),
+                    ..Default::default()
+                },
+                ReachabilityConfig {
+                    outbound_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        for (tor, mode) in [
+            (true, NodeMode::ConsumeOnly),
+            (false, NodeMode::Infrastructure),
+        ] {
+            let controller =
+                public_transport_for_node(false, tor, mode, primary.clone(), identity.clone());
+            assert!(controller.reconcile(true).await.is_err());
+            assert!(controller.acquire().await.is_err());
+        }
+        let controller = public_transport_for_node(
+            false,
+            false,
+            NodeMode::Worker,
+            primary.clone(),
+            identity.clone(),
+        );
+        controller.reconcile(true).await.unwrap();
+        assert_ne!(
+            controller
+                .acquire()
+                .await
+                .unwrap()
+                .discovery
+                .local_peer_id(),
+            primary.local_peer_id()
+        );
+        controller.reconcile(false).await.unwrap();
+        let gateway = public_transport_for_node(
+            true,
+            false,
+            NodeMode::ConsumeOnly,
+            primary.clone(),
+            identity,
+        );
+        gateway.reconcile(true).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &gateway.acquire().await.unwrap().discovery,
+            &primary
+        ));
+        assert!(gateway.rotate().await.is_err());
+        gateway.reconcile(false).await.unwrap();
+        assert!(primary.is_active());
+        primary.shutdown().await;
+    }
 
     #[test]
     fn native_consumer_cli_uses_explicit_private_control_and_outbound_mode() {

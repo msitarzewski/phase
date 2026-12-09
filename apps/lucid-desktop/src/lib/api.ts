@@ -74,6 +74,7 @@ export interface DaemonStatus {
   onboarding_completed: boolean;
   providing_enabled: boolean;
   public_consume_enabled?: boolean;
+  public_ephemeral_active?: boolean;
   public_donate_enabled?: boolean;
   /**
    * Offer this coordinator's pooled Trusted Circle model on the Public Pool

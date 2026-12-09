@@ -3832,6 +3832,7 @@ async fn make_wasm_test_app(
     Option<String>,
     Arc<crate::PolicyEngine>,
     Arc<crate::router::queue::SlotQueue>,
+    Arc<crate::public_guard::EphemeralPublicTransport>,
 ) {
     let temp = tempfile::tempdir().unwrap();
     let identity = NodeIdentity::generate();
@@ -3876,6 +3877,11 @@ async fn make_wasm_test_app(
         crate::router::queue::SlotQueueConfig::default(),
         policy.clone(),
     );
+    let public_transport = Arc::new(if tor_socks5_proxy.is_some() {
+        crate::public_guard::EphemeralPublicTransport::disabled()
+    } else {
+        crate::public_guard::EphemeralPublicTransport::dedicated(*discovery.local_peer_id())
+    });
     let lucid_router = Arc::new(
         LucidRouter::new(
             None,
@@ -3884,7 +3890,9 @@ async fn make_wasm_test_app(
             identity.clone(),
             discovery.clone(),
         )
-        .with_slot_queue(gpu_queue.clone()),
+        .with_slot_queue(gpu_queue.clone())
+        .with_public_config(node_config.clone())
+        .with_public_transport(public_transport.clone()),
     );
 
     let (wasm_engine, approved_cid) = if enable_wasm {
@@ -3945,7 +3953,15 @@ async fn make_wasm_test_app(
         tor_socks5_proxy,
     };
     let app = router_with_wasm(state, loopback_bind, wasm_engine);
-    (temp, app, token, approved_cid, policy, gpu_queue)
+    (
+        temp,
+        app,
+        token,
+        approved_cid,
+        policy,
+        gpu_queue,
+        public_transport,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3953,7 +3969,7 @@ async fn local_wasm_api_enforces_auth_default_disabled_and_tor_fail_closed() {
     use tower::ServiceExt as _;
 
     // 1. Default disabled + loopback Host + bearer auth enforcement.
-    let (_temp, app, token, _cid, _policy, _gpu) = make_wasm_test_app(false, None, true).await;
+    let (_temp, app, token, _cid, _policy, _gpu, _) = make_wasm_test_app(false, None, true).await;
 
     // Missing bearer token -> 401 Unauthorized on both endpoints.
     for (method, uri) in [
@@ -4021,7 +4037,7 @@ async fn local_wasm_api_enforces_auth_default_disabled_and_tor_fail_closed() {
     assert_eq!(exec_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // 2. Tor active fails closed even if a WasmEngine instance is present.
-    let (_tor_temp, tor_app, tor_token, tor_cid, _tor_policy, _tor_gpu) =
+    let (_tor_temp, tor_app, tor_token, tor_cid, _tor_policy, _tor_gpu, _) =
         make_wasm_test_app(true, Some("127.0.0.1:9050".to_string()), false).await;
     let tor_status = send_with_bearer(
         &tor_app,
@@ -4068,7 +4084,7 @@ async fn local_wasm_api_executes_approved_numerical_module_with_verified_receipt
 {
     use base64::Engine as _;
 
-    let (_temp, app, token, approved_cid, policy, gpu_queue) =
+    let (_temp, app, token, approved_cid, policy, gpu_queue, _) =
         make_wasm_test_app(true, None, false).await;
     let approved_cid = approved_cid.expect("approved cid");
 
@@ -4231,7 +4247,7 @@ async fn local_wasm_api_executes_approved_numerical_module_with_verified_receipt
 async fn public_pool_settings_and_headers_fail_closed() {
     use tower::ServiceExt as _;
 
-    let (_temp, app, token, _approved_cid, _policy, _gpu_queue) =
+    let (_temp, app, token, _approved_cid, _policy, _gpu_queue, _) =
         make_wasm_test_app(false, None, false).await;
 
     // Default-off: both public pool flags start false on /api/lucid/status.
@@ -4242,6 +4258,7 @@ async fn public_pool_settings_and_headers_fail_closed() {
         status_json["public_consume_enabled"],
         serde_json::json!(false)
     );
+    assert_eq!(status_json["public_ephemeral_active"], false);
     assert_eq!(
         status_json["public_donate_enabled"],
         serde_json::json!(false)
@@ -4287,7 +4304,7 @@ async fn public_pool_settings_and_headers_fail_closed() {
     assert_eq!(updated_json["public_donate_bridged_capabilities"], true);
 
     // Tor mode refuses public_donate_enabled: true with 409 Conflict.
-    let (_tor_temp, tor_app, tor_token, _, _, _) =
+    let (_tor_temp, tor_app, tor_token, _, _, _, _) =
         make_wasm_test_app(false, Some("127.0.0.1:9050".to_string()), false).await;
     let tor_donate = send_with_bearer(
         &tor_app,
@@ -4379,6 +4396,257 @@ async fn public_pool_settings_and_headers_fail_closed() {
         .unwrap();
     let public_tools_resp = app.clone().oneshot(public_tools_req).await.unwrap();
     assert_eq!(public_tools_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_identity_control_requires_loopback_auth_and_rotates_without_exposing_id() {
+    use tower::ServiceExt as _;
+
+    const ROTATE: &str = "/api/lucid/public-identity/rotate";
+    const STATUS: &str = "/api/lucid/status";
+    const SETTINGS: &str = "/api/lucid/settings";
+    let (_temp, app, token, _, _, _, transport) = make_wasm_test_app(false, None, true).await;
+    let unauth = send_with_bearer(&app, Method::POST, ROTATE, None, None).await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+    let disabled = send_with_bearer(&app, Method::POST, ROTATE, Some(&token), None).await;
+    assert_eq!(disabled.status, StatusCode::CONFLICT);
+    let enable = send_with_bearer(
+        &app,
+        Method::POST,
+        SETTINGS,
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled": true})),
+    )
+    .await;
+    assert_eq!(enable.status, StatusCode::OK);
+    let first = *transport.acquire().await.unwrap().discovery.local_peer_id();
+    let status = send_with_bearer(&app, Method::GET, STATUS, Some(&token), None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.json()["public_ephemeral_active"], true);
+    assert!(!String::from_utf8_lossy(&status.body).contains(&first.to_string()));
+
+    let wrong_host = Request::builder()
+        .method(Method::POST)
+        .uri(ROTATE)
+        .header(header::HOST, "not-local.example")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(wrong_host).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let rotated = send_with_bearer(&app, Method::POST, ROTATE, Some(&token), None).await;
+    assert_eq!(rotated.status, StatusCode::OK);
+    assert_eq!(
+        rotated.json(),
+        serde_json::json!({"public_ephemeral_active": true})
+    );
+    let second = *transport.acquire().await.unwrap().discovery.local_peer_id();
+    assert_ne!(first, second);
+    let limited = send_with_bearer(&app, Method::POST, ROTATE, Some(&token), None).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        *transport.acquire().await.unwrap().discovery.local_peer_id(),
+        second
+    );
+    let status = send_with_bearer(&app, Method::GET, STATUS, Some(&token), None).await;
+    assert_eq!(status.json()["public_ephemeral_active"], true);
+    assert!(!String::from_utf8_lossy(&status.body).contains(&second.to_string()));
+
+    let disable = send_with_bearer(
+        &app,
+        Method::POST,
+        SETTINGS,
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled": false})),
+    )
+    .await;
+    assert_eq!(disable.status, StatusCode::OK);
+    assert!(transport.acquire().await.is_err());
+    let status = send_with_bearer(&app, Method::GET, STATUS, Some(&token), None).await;
+    assert_eq!(status.json()["public_ephemeral_active"], false);
+
+    let (_remote_temp, remote_app, remote_token, _, _, _, _) =
+        make_wasm_test_app(false, None, false).await;
+    let non_loopback =
+        send_with_bearer(&remote_app, Method::POST, ROTATE, Some(&remote_token), None).await;
+    assert_eq!(non_loopback.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn public_identity_rotate_start_failure_returns_503_without_stopping_previous() {
+    let (_temp, app, token, _, _, _, transport) = make_wasm_test_app(false, None, true).await;
+    let enable = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled": true})),
+    )
+    .await;
+    assert_eq!(enable.status, StatusCode::OK);
+    let old = transport.snapshot().await.unwrap();
+    transport.fail_next_start();
+    let failure = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/public-identity/rotate",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        failure.json()["error"],
+        "Public Pool ephemeral transport is unavailable"
+    );
+    let current = transport.snapshot().await.unwrap();
+    assert_eq!(old.generation(), current.generation());
+    assert!(Arc::ptr_eq(&old.discovery, &current.discovery));
+    assert!(old.discovery.is_active());
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status.json()["public_ephemeral_active"], true);
+    transport.shutdown().await;
+}
+
+#[tokio::test]
+async fn unavailable_public_transport_does_not_persist_failed_opt_in() {
+    for tor_proxy in [None, Some("127.0.0.1:9050".to_string())] {
+        let (temp, app, token, _, policy, _, transport) =
+            make_wasm_test_app(false, tor_proxy.clone(), true).await;
+        let baseline = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/settings",
+            Some(&token),
+            Some(serde_json::json!({"device_name":"Before", "manual_pause":false})),
+        )
+        .await;
+        assert_eq!(baseline.status, StatusCode::OK);
+        let node_path = temp.path().join("node.toml");
+        let policy_path = temp.path().join("policy.toml");
+        let node_before = std::fs::read(&node_path).unwrap();
+        let policy_before = std::fs::read(&policy_path).unwrap();
+        // Test both permanent runtime shutdown and a genuinely disabled Tor
+        // controller, which must never create a clearnet swarm.
+        if tor_proxy.is_none() {
+            transport.shutdown().await;
+        }
+        let attempt = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/settings",
+            Some(&token),
+            Some(serde_json::json!({
+                "public_consume_enabled":true,
+                "device_name":"Changed",
+                "manual_pause":true
+            })),
+        )
+        .await;
+        assert_eq!(attempt.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            attempt.json()["error"],
+            "Public Pool ephemeral transport is unavailable"
+        );
+        let status =
+            send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+        let snapshot = status.json();
+        assert_eq!(snapshot["public_consume_enabled"], false);
+        assert_eq!(snapshot["public_ephemeral_active"], false);
+        assert_eq!(snapshot["device_name"], "Before");
+        assert!(!policy.config().manual_pause);
+        assert_eq!(std::fs::read(&node_path).unwrap(), node_before);
+        assert_eq!(std::fs::read(&policy_path).unwrap(), policy_before);
+        assert!(!transport.active().await);
+    }
+}
+
+#[tokio::test]
+async fn settings_validation_or_persistence_failure_discards_prepared_public_transport() {
+    let (temp, app, token, _, _, _, transport) = make_wasm_test_app(false, None, true).await;
+    let path = "/api/lucid/settings";
+    let baseline = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({"device_name":"Before"})),
+    )
+    .await;
+    assert_eq!(baseline.status, StatusCode::OK);
+    let node_path = temp.path().join("node.toml");
+    let node_before = std::fs::read(&node_path).unwrap();
+    let invalid = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({
+            "public_consume_enabled":true,
+            "cluster_slice_overrides":{"invalid":1}
+        })),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert!(!transport.active().await);
+    assert_eq!(std::fs::read(&node_path).unwrap(), node_before);
+
+    // Force an actual policy file rename failure independently of chmod/root.
+    let policy_path = temp.path().join("policy.toml");
+    std::fs::remove_file(&policy_path).unwrap();
+    std::fs::create_dir(&policy_path).unwrap();
+    let failed = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled":true})),
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!transport.active().await);
+    assert_eq!(std::fs::read(&node_path).unwrap(), node_before);
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status.json()["public_consume_enabled"], false);
+
+    // A later valid request with working persistence can still opt in.
+    std::fs::remove_dir(&policy_path).unwrap();
+    let enabled = send_with_bearer(
+        &app,
+        Method::POST,
+        path,
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled":true})),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert!(transport.active().await);
+}
+
+#[tokio::test]
+async fn capability_preflight_transport_loss_returns_503_not_invalid_input() {
+    use crate::router::CapabilityPreflightError;
+
+    // The controller was active during the earlier HTTP gate but was lost
+    // while signing the public preflight. This is not an invalid payload.
+    let response =
+        capability_preflight_eligible(Err(CapabilityPreflightError::TransportUnavailable))
+            .expect_err("transport loss must not be swallowed as invalid capability input");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        body["error"],
+        "Public Pool ephemeral transport is unavailable"
+    );
+    assert!(!capability_preflight_eligible(Err(CapabilityPreflightError::InvalidInput)).unwrap());
+    assert!(capability_preflight_eligible(Ok(())).unwrap());
 }
 
 #[tokio::test]
