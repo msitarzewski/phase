@@ -403,12 +403,14 @@ export function withAttachmentManifest(
  * Builds the request messages for a turn: the system prompt alone in the
  * system message, the latest compaction summary as a history turn pair, the
  * in-history turns after that summary, and the new user turn, with older
- * images pruned.
+ * images pruned. A Public Pool request never carries attachment manifests:
+ * file names, types and sizes stay on this device.
  */
 export function buildWireMessages(input: {
   systemPrompt: string | null | undefined;
   transcript: readonly TranscriptMessage[];
   userTurn?: ChatRequestMessage | null;
+  publicPool?: boolean;
 }): WireBuild {
   const markerIndex = lastCompactionIndex(input.transcript);
   const summary = markerIndex >= 0 ? input.transcript[markerIndex]!.content.trim() : "";
@@ -417,7 +419,7 @@ export function buildWireMessages(input: {
     if (!message.inHistory || message.kind === "compaction") continue;
     turns.push({
       role: message.role,
-      content: withAttachmentManifest(message.content, message.files),
+      content: input.publicPool ? message.content : withAttachmentManifest(message.content, message.files),
       images: message.images && message.images.length > 0 ? [...message.images] : undefined,
     });
   }
@@ -471,6 +473,24 @@ export function planCompaction(
 }
 
 /**
+ * After a compaction, files in the compacted-out turns keep their chips but
+ * free their bytes, as reopened threads do: no later request names them,
+ * so no tool should read them. Returns how many files were released.
+ */
+export function releaseCompactedFiles(transcript: TranscriptMessage[]): number {
+  const markerIndex = lastCompactionIndex(transcript);
+  let released = 0;
+  for (const message of transcript.slice(0, Math.max(0, markerIndex))) {
+    if (!message.files?.some((file) => file.base64 !== undefined)) continue;
+    message.files = message.files.map(({ base64, ...meta }) => {
+      if (base64 !== undefined) released += 1;
+      return meta;
+    });
+  }
+  return released;
+}
+
+/**
  * Shortens `text` to at most `maxChars` (marker included), keeping its head
  * and tail, so clipping an already clipped text is a no-op.
  */
@@ -500,9 +520,14 @@ function transcriptLabel(role: ChatRole): string {
 /**
  * Renders the excerpt to summarize within `budgetChars`, giving each entry
  * an equal share (long entries keep head and tail) and dropping the oldest
- * entries only if even the minimum shares do not fit.
+ * entries only if even the minimum shares do not fit. For a Public Pool
+ * model it names no attached file.
  */
-export function renderTranscriptForSummary(plan: CompactionPlan, budgetChars: number): string {
+export function renderTranscriptForSummary(
+  plan: CompactionPlan,
+  budgetChars: number,
+  options: { publicPool?: boolean } = {},
+): string {
   let entries: string[] = [];
   if (plan.previousSummary?.trim()) {
     entries.push(`Earlier summary:\n${plan.previousSummary.trim()}`);
@@ -510,7 +535,8 @@ export function renderTranscriptForSummary(plan: CompactionPlan, budgetChars: nu
   for (const message of plan.messages) {
     const imageCount = message.images?.length ?? 0;
     const imageNote = imageCount > 0 ? ` [${imageCount} image${imageCount === 1 ? "" : "s"} attached]` : "";
-    const fileNote = (message.files ?? []).map((file) => ` [${file.ref} attached: ${manifestName(file)}]`).join("");
+    const files = options.publicPool ? [] : (message.files ?? []);
+    const fileNote = files.map((file) => ` [${file.ref} attached: ${manifestName(file)}]`).join("");
     entries.push(`${transcriptLabel(message.role)}:${imageNote}${fileNote}\n${message.content.trim()}`);
   }
   const budget = Math.max(MIN_SUMMARY_ENTRY_CHARS, Math.floor(budgetChars));
@@ -533,11 +559,11 @@ export function renderTranscriptForSummary(plan: CompactionPlan, budgetChars: nu
 /** The summarization request sent to the active model by Compact. */
 export function buildCompactionRequest(
   plan: CompactionPlan,
-  options: { contextSize: number | null | undefined; factor?: number | null },
+  options: { contextSize: number | null | undefined; factor?: number | null; publicPool?: boolean },
 ): ChatRequestMessage[] {
   const sourceTokens = Math.floor(normalizeContextSize(options.contextSize) * SUMMARY_SOURCE_RATIO);
   const budgetChars = Math.floor((sourceTokens * CHARS_PER_TOKEN) / (options.factor ?? 1));
-  const excerpt = renderTranscriptForSummary(plan, budgetChars);
+  const excerpt = renderTranscriptForSummary(plan, budgetChars, { publicPool: options.publicPool });
   return [
     { role: "system", content: SUMMARY_SYSTEM_PROMPT },
     {

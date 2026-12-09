@@ -31,6 +31,7 @@ import {
   normalizeContextSize,
   planCompaction,
   pruneOlderImages,
+  releaseCompactedFiles,
   renderTranscriptForSummary,
   replyReserve,
   replyTokensForRequest,
@@ -410,6 +411,69 @@ describe("audio and PDF attachment manifest", () => {
     const rendered = renderTranscriptForSummary(plan, 10_000);
     assert.ok(rendered.startsWith('User: [audio-1 attached: "standup.wav"]\nTranscribe this'));
     assert.ok(!rendered.includes(WAV_B64));
+  });
+
+  // What a Public Pool provider must never learn about the user's files.
+  const FILE_METADATA = ["standup.wav", "Q3 report.pdf", "audio-1", "pdf-1", "audio/wav", "application/pdf", "44 bytes", "36 bytes", "Attached"];
+
+  test("a Public Pool request carries no attachment names, types or sizes", () => {
+    const transcript: TranscriptMessage[] = [
+      ...turn("Transcribe this", "Here is the transcript.", { files: [audio] }),
+      ...turn("And this report?", "It says revenue grew.", { files: [pdf] }),
+    ];
+    const build = buildWireMessages({
+      systemPrompt: "You are a helpful AI assistant.",
+      transcript,
+      userTurn: { role: "user", content: "Thanks" },
+      publicPool: true,
+    });
+    assert.deepEqual(
+      build.messages.map((m) => m.content),
+      ["You are a helpful AI assistant.", "Transcribe this", "Here is the transcript.", "And this report?", "It says revenue grew.", "Thanks"],
+    );
+    const wire = JSON.stringify(build.messages);
+    for (const leak of FILE_METADATA) assert.ok(!wire.includes(leak), leak);
+  });
+
+  test("a Public Pool compaction request never names an attached file", () => {
+    const plan = planCompaction(
+      [
+        ...turn("Transcribe this", "Done.", { files: [audio] }),
+        ...turn("Read the report", "Read.", { files: [pdf] }),
+        ...turn("q3", "a3"),
+        ...turn("q4", "a4"),
+      ],
+      1,
+    )!;
+    const rendered = renderTranscriptForSummary(plan, 10_000, { publicPool: true });
+    assert.ok(rendered.startsWith("User:\nTranscribe this"));
+    const request = JSON.stringify(buildCompactionRequest(plan, { contextSize: DEFAULT_CONTEXT_SIZE, publicPool: true }));
+    for (const leak of FILE_METADATA) {
+      assert.ok(!rendered.includes(leak), leak);
+      assert.ok(!request.includes(leak), leak);
+    }
+    // A private compaction still notes them.
+    assert.ok(JSON.stringify(buildCompactionRequest(plan, { contextSize: DEFAULT_CONTEXT_SIZE })).includes("standup.wav"));
+  });
+
+  test("compaction releases the bytes of compacted-out files and keeps their chips", () => {
+    const later: ChatFileAttachment = { ...audio, ref: "audio-2", name: "later.wav" };
+    const transcript: TranscriptMessage[] = [
+      ...turn("Transcribe this", "Done.", { files: [audio] }),
+      // A stopped turn before the summary is compacted out too.
+      { role: "user", content: "Read this", inHistory: false, files: [pdf] },
+      { role: "system", kind: "compaction", content: "Summary.", inHistory: true },
+      ...turn("And this one?", "Sure.", { files: [later] }),
+    ];
+    assert.equal(releaseCompactedFiles(transcript), 2);
+    assert.deepEqual(transcript[0]!.files, [{ ref: "audio-1", name: "standup.wav", mime: "audio/wav", byte_len: 44 }]);
+    assert.deepEqual(transcript[2]!.files, [{ ref: "pdf-1", name: "Q3 report.pdf", mime: "application/pdf", byte_len: 36 }]);
+    // Turns after the summary keep their bytes for tools.
+    assert.equal(transcript[4]!.files![0]!.base64, WAV_B64);
+    // The originals were replaced, not mutated, and a second pass is a no-op.
+    assert.equal(audio.base64, WAV_B64);
+    assert.equal(releaseCompactedFiles(transcript), 0);
+    assert.equal(releaseCompactedFiles(turn("q", "a", { files: [audio] })), 0);
   });
 });
 

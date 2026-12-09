@@ -462,16 +462,62 @@ fn save_thread_preserving_timestamps(
     Ok(thread)
 }
 
+/// Reads one thread file within the 4 MiB storage limit. A larger file is
+/// refused before it is read, and `take` stops a file that grows meanwhile:
+/// a load, rename or move never allocates for more than the limit.
+fn read_thread_file(path: &Path) -> Result<StoredChatThread> {
+    use std::io::Read as _;
+    let file = fs::File::open(path).context("Chat thread not found.")?;
+    let meta = file.metadata().context("Chat thread not found.")?;
+    if !meta.is_file() {
+        bail!("Chat thread not found.");
+    }
+    if meta.len() > MAX_THREAD_BYTES as u64 {
+        bail!("Saved chat thread is larger than the 4 MiB local storage limit.");
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_THREAD_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .context("Saved chat thread could not be read.")?;
+    if raw.len() > MAX_THREAD_BYTES {
+        bail!("Saved chat thread is larger than the 4 MiB local storage limit.");
+    }
+    serde_json::from_slice(&raw).context("Saved chat thread could not be read.")
+}
+
+pub(crate) fn load_thread_from_dir(state_dir: &Path, thread_id: &str) -> Result<StoredChatThread> {
+    read_thread_file(&thread_file_path(state_dir, thread_id)?)
+}
+
+pub(crate) fn rename_thread_in_dir(
+    state_dir: &Path,
+    thread_id: &str,
+    title: &str,
+) -> Result<ChatThreadSummary> {
+    let mut thread = load_thread_from_dir(state_dir, thread_id)?;
+    thread.title = normalize_title(title, &thread.messages);
+    let saved = save_thread_to_dir(state_dir, thread)?;
+    Ok(ChatThreadSummary {
+        id: saved.id,
+        title: saved.title,
+        model: saved.model,
+        folder: saved.folder,
+        pinned: saved.pinned,
+        created_at_ms: saved.created_at_ms,
+        updated_at_ms: saved.updated_at_ms,
+        message_count: saved.messages.len(),
+        preview: preview_text(&saved.messages),
+        match_snippet: None,
+    })
+}
+
 pub(crate) fn move_thread_in_dir(
     state_dir: &Path,
     thread_id: &str,
     folder: Option<Option<String>>,
     pinned: Option<bool>,
 ) -> Result<ChatThreadSummary> {
-    let path = thread_file_path(state_dir, thread_id)?;
-    let raw = fs::read(&path).context("Chat thread not found.")?;
-    let mut thread: StoredChatThread =
-        serde_json::from_slice(&raw).context("Saved chat thread could not be read.")?;
+    let mut thread = load_thread_from_dir(state_dir, thread_id)?;
     if let Some(next_folder) = folder {
         thread.folder = match next_folder {
             Some(name) if !name.trim().is_empty() => {
@@ -520,10 +566,7 @@ fn read_all_threads(state_dir: &Path) -> Vec<StoredChatThread> {
         if !meta.is_file() || meta.len() > MAX_THREAD_BYTES as u64 {
             continue;
         }
-        let Ok(raw) = fs::read(&path) else {
-            continue;
-        };
-        if let Ok(thread) = serde_json::from_slice::<StoredChatThread>(&raw) {
+        if let Ok(thread) = read_thread_file(&path) {
             threads.push(thread);
         }
     }
@@ -695,9 +738,7 @@ pub async fn load_chat_thread(
     if tor_locked() {
         return Err("Chat history is unavailable in Tor / TailsOS mode.".to_string());
     }
-    let path = thread_file_path(&ctrl.state_dir, &thread_id).map_err(|e| e.to_string())?;
-    let raw = fs::read(&path).map_err(|_| "Chat thread not found.".to_string())?;
-    serde_json::from_slice(&raw).map_err(|_| "Saved chat thread could not be read.".to_string())
+    load_thread_from_dir(&ctrl.state_dir, &thread_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -727,24 +768,7 @@ pub async fn rename_chat_thread(
     if tor_locked() {
         return Err("Chat history is unavailable in Tor / TailsOS mode.".to_string());
     }
-    let path = thread_file_path(&ctrl.state_dir, &thread_id).map_err(|e| e.to_string())?;
-    let raw = fs::read(&path).map_err(|_| "Chat thread not found.".to_string())?;
-    let mut thread: StoredChatThread = serde_json::from_slice(&raw)
-        .map_err(|_| "Saved chat thread could not be read.".to_string())?;
-    thread.title = normalize_title(&title, &thread.messages);
-    let saved = save_thread_to_dir(&ctrl.state_dir, thread).map_err(|e| e.to_string())?;
-    Ok(ChatThreadSummary {
-        id: saved.id,
-        title: saved.title,
-        model: saved.model,
-        folder: saved.folder,
-        pinned: saved.pinned,
-        created_at_ms: saved.created_at_ms,
-        updated_at_ms: saved.updated_at_ms,
-        message_count: saved.messages.len(),
-        preview: preview_text(&saved.messages),
-        match_snippet: None,
-    })
+    rename_thread_in_dir(&ctrl.state_dir, &thread_id, &title).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1046,6 +1070,47 @@ mod tests {
         assert_eq!(hits[0].id, id1);
         assert_eq!(hits[0].title, "How do I run Hermes over Tor?");
         assert!(hits[0].match_snippet.is_some());
+    }
+
+    #[test]
+    fn oversized_thread_files_are_refused_on_load_rename_and_move() {
+        let dir = tempfile::tempdir().unwrap();
+        // Well-formed but over the cap: written by another build, tool or hand edit,
+        // since saving refuses it.
+        let id = Uuid::new_v4().to_string();
+        let big = sample_thread(&id, "Big", &"x".repeat(MAX_THREAD_BYTES + 1024));
+        let path = thread_file_path(dir.path(), &id).unwrap();
+        ensure_private_dir(&history_dir(dir.path())).unwrap();
+        fs::write(&path, serde_json::to_vec(&big).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let errors = [
+            load_thread_from_dir(dir.path(), &id).map(|_| ()),
+            rename_thread_in_dir(dir.path(), &id, "Renamed").map(|_| ()),
+            move_thread_in_dir(dir.path(), &id, None, Some(true)).map(|_| ()),
+        ];
+        for result in errors {
+            let err = result.expect_err("an oversized thread must be refused");
+            assert!(
+                err.to_string().contains("larger than the 4 MiB"),
+                "unexpected error: {err:#}"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), before, "nothing is rewritten");
+
+        // Threads within the limit still load and rename.
+        let small = Uuid::new_v4().to_string();
+        save_thread_to_dir(dir.path(), sample_thread(&small, "Small", "hi")).unwrap();
+        assert_eq!(
+            load_thread_from_dir(dir.path(), &small).unwrap().title,
+            "Small"
+        );
+        assert_eq!(
+            rename_thread_in_dir(dir.path(), &small, "Renamed")
+                .unwrap()
+                .title,
+            "Renamed"
+        );
     }
 
     #[test]

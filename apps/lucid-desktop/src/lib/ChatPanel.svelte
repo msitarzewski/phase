@@ -2,6 +2,7 @@
   import { onDestroy, onMount, type Snippet } from "svelte";
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
+    AttachmentIntake,
     EMPTY_CAPABILITY_CATALOG,
     IMAGE_PROMPT_MAX_BYTES,
     IMAGE_SEED_MAX,
@@ -16,17 +17,24 @@
     capabilityToolResult,
     capabilityVerificationLabel,
     chatFileAttachmentBlocked,
+    chatFileBudgetProblem,
     chatFileKind,
     chatFileMime,
     chatFileProblem,
+    chatFileRefProblem,
     chatHistoryApi,
     chooseImageBackend,
     collectCapabilityInputs,
+    displayProviderName,
+    heldChatFileBytes,
+    imageCommandAttachmentProblem,
     isPublicPoolChat,
     meshToolDefinitions,
     parseImageToolArgs,
     parseMeshToolCall,
+    publicPoolChatBlocked,
     publicSpilloverPrompt,
+    regenerateAttachmentProblem,
     runCapabilityWithConsent,
     mergeTurnEvidence,
     newUuid,
@@ -83,6 +91,7 @@
     measureContextUsage,
     normalizeContextSize,
     planCompaction,
+    releaseCompactedFiles,
     replyReserve,
     replyTokensForRequest,
     withAttachmentManifest,
@@ -331,9 +340,10 @@
   /**
    * Attachments and earlier artifacts in this chat a capability may read, in
    * a stable order: `image-N`, `audio-N`, `pdf-N` and `artifact-N` refs.
+   * `live` is the turn still running; stopped and failed turns offer nothing.
    */
-  function capabilityInputs(pending: PendingInputs = {}): CapabilityInputRef[] {
-    return collectCapabilityInputs(messages, pending);
+  function capabilityInputs(pending: PendingInputs = {}, live: ChatMessage[] = []): CapabilityInputRef[] {
+    return collectCapabilityInputs(messages, pending, live);
   }
   /** Pending files with the refs they will be sent with. */
   function pendingFilesWithRefs(): ChatFileAttachment[] {
@@ -484,7 +494,8 @@
   }
   async function sendImage(prompt: string) {
     if (busy || !prompt || effectiveTorLocked || !lumenReady) return;
-    if (pendingImages.length) { error = "Use the dedicated PNG reference picker to edit an image."; return; }
+    const attachmentProblem = imageCommandAttachmentProblem({ images: pendingImages.length, files: pendingFiles.length });
+    if (attachmentProblem) { error = attachmentProblem; return; }
     const request = new AbortController();
     activeRequest = request;
     busy = true; error = null; followReply = true;
@@ -758,6 +769,15 @@
   let pendingImages = $state<PendingImage[]>([]);
   // WAV and PDF files for capability tools (transcription, OCR).
   let pendingFiles = $state<PendingFile[]>([]);
+  /** Files still being read; Send waits for them. */
+  let readingAttachments = $state(0);
+  const syncReadingAttachments = () => {
+    readingAttachments = imageIntake.inFlight + fileIntake.inFlight;
+  };
+  // Each read holds its slot until it lands, and a read that finishes after
+  // a thread switch is dropped instead of joining the new thread's composer.
+  const imageIntake = new AttachmentIntake(syncReadingAttachments);
+  const fileIntake = new AttachmentIntake(syncReadingAttachments);
   let isDragging = $state(false);
   let dragDepth = 0;
   let imageInputEl: HTMLInputElement;
@@ -931,28 +951,26 @@
     };
   }
 
+  /** Why the composer takes no files right now (a reply is running), or null. */
+  function composerBlocked(): string | null {
+    if (destroyed) return "This chat was closed.";
+    return busy ? "Wait for the reply to finish before attaching files." : null;
+  }
+
   async function attachImageFiles(files: File[]) {
     if (files.length === 0 || busy) return;
-    const remaining = MAX_PENDING_IMAGES - pendingImages.length;
-    if (remaining <= 0) {
-      error = `At most ${MAX_PENDING_IMAGES} images can be attached to one message.`;
-      return;
-    }
-    const batch = files.slice(0, remaining);
-    const added: PendingImage[] = [];
-    for (const file of batch) {
-      try {
-        added.push(await prepareImageFile(file));
-      } catch (err) {
-        error = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (added.length > 0) {
-      pendingImages = [...pendingImages, ...added];
-    }
-    if (files.length > remaining && !error) {
-      error = `Attached the first ${remaining} images (limit ${MAX_PENDING_IMAGES} per message).`;
-    }
+    const message = await imageIntake.attach(files, {
+      limit: MAX_PENDING_IMAGES,
+      pendingCount: () => pendingImages.length,
+      blocked: composerBlocked,
+      read: prepareImageFile,
+      accept: (image) => {
+        pendingImages = [...pendingImages, image];
+      },
+      fullMessage: `At most ${MAX_PENDING_IMAGES} images can be attached to one message.`,
+      partialMessage: (count) => `Attached the first ${count} images (limit ${MAX_PENDING_IMAGES} per message).`,
+    });
+    if (message && !destroyed) error = message;
   }
 
   function removePendingImage(id: string) {
@@ -971,28 +989,25 @@
 
   async function attachChatFiles(files: File[]) {
     if (files.length === 0 || busy) return;
-    // Fails closed in Tor mode and in Public Pool chats.
-    if (fileAttachBlocked) {
-      error = fileAttachBlocked;
-      return;
-    }
-    const remaining = MAX_PENDING_FILES - pendingFiles.length;
-    if (remaining <= 0) {
-      error = `At most ${MAX_PENDING_FILES} audio or PDF files can be attached to one message.`;
-      return;
-    }
-    const added: PendingFile[] = [];
-    for (const file of files.slice(0, remaining)) {
-      try {
-        added.push(await prepareChatFile(file));
-      } catch (err) {
-        error = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (added.length > 0) pendingFiles = [...pendingFiles, ...added];
-    if (files.length > remaining && !error) {
-      error = `Attached the first ${remaining} files (limit ${MAX_PENDING_FILES} audio or PDF files per message).`;
-    }
+    const message = await fileIntake.attach(files, {
+      limit: MAX_PENDING_FILES,
+      pendingCount: () => pendingFiles.length,
+      // Fails closed in Tor mode and in Public Pool chats, checked again once each file is read.
+      blocked: () => fileAttachBlocked ?? composerBlocked(),
+      read: prepareChatFile,
+      accept: (file) => {
+        pendingFiles = [...pendingFiles, file];
+      },
+      fullMessage: `At most ${MAX_PENDING_FILES} audio or PDF files can be attached to one message.`,
+      partialMessage: (count) => `Attached the first ${count} files (limit ${MAX_PENDING_FILES} audio or PDF files per message).`,
+      budget: {
+        size: (file) => file.size,
+        held: () => heldChatFileBytes(messages, pendingFiles),
+        // The per-file limits read better than the chat-wide one, so they come first.
+        problem: (file, held) => chatFileProblem(file) ?? chatFileBudgetProblem(file, held),
+      },
+    });
+    if (message && !destroyed) error = message;
   }
 
   function removePendingFile(id: string) {
@@ -1767,8 +1782,18 @@
   const fileAttachBlocked = $derived(
     chatFileAttachmentBlocked({ torLocked: effectiveTorLocked, publicPoolChat }),
   );
-  /** The Mesh pill: live capabilities this chat can reach, by route. */
-  const meshSummary = $derived(summarizeMeshCapabilities(capabilityCatalog, { localOnly: chatLocalOnly() }));
+  /** A chat with audio or PDF attachments never sends or compacts on the Public Pool. */
+  const publicPoolLock = $derived(publicPoolChatBlocked({ publicPoolChat, messages }));
+  /** Why the pending files can't be numbered (refs ran out), or null. */
+  const fileRefProblem = $derived(chatFileRefProblem(messages, pendingFiles));
+  /** The Mesh pill: live capabilities this chat can use, by route; paused on the Public Pool. */
+  const meshSummary = $derived(
+    summarizeMeshCapabilities(capabilityCatalog, {
+      localOnly: chatLocalOnly(),
+      publicPoolChat,
+      imageTool: imageToolAvailable(),
+    }),
+  );
   const showMeshPill = $derived(!effectiveTorLocked && capabilityCatalog.capabilities.length > 0);
 
   const networkReadiness = $derived.by<{
@@ -1840,16 +1865,16 @@
     }, delayMs);
   }
 
-  let canSend = $derived(imageCommand
-    ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && pendingImages.length === 0 && (!lumenReference || lumenCanEdit)
-    : networkReadiness.ready && Boolean(selectedModel) && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked));
+  let canSend = $derived(readingAttachments === 0 && (imageCommand
+    ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && !imageCommandAttachmentProblem({ images: pendingImages.length, files: pendingFiles.length }) && (!lumenReference || lumenCanEdit)
+    : networkReadiness.ready && Boolean(selectedModel) && !publicPoolLock && !fileRefProblem && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked)));
 
   // Live context gauge: the next request as the context manager would build it.
   let compactCommand = $derived(!imageCommand && COMPACT_COMMAND.test(draft.trim()));
   let contextFactor = $derived(
     contextCalibration && contextCalibration.model === selectedModel ? contextCalibration.factor : null,
   );
-  let contextHistory = $derived(buildWireMessages({ systemPrompt: null, transcript: messages }));
+  let contextHistory = $derived(buildWireMessages({ systemPrompt: null, transcript: messages, publicPool: publicPoolChat }));
   let contextToolTokens = $derived(estimateRequestTokens([], activeToolDefinitions().definitions));
   let contextUsage = $derived.by((): ContextUsage => {
     const draftText = imageCommand || compactCommand ? "" : draft.trim();
@@ -1860,7 +1885,7 @@
       estimated += estimateMessageTokens({
         role: "user",
         // Files cost only their manifest: their bytes never enter the prompt.
-        content: withAttachmentManifest(draftText, pendingFilesWithRefs()),
+        content: fileRefProblem ? draftText : withAttachmentManifest(draftText, pendingFilesWithRefs()),
         images: pendingImages.map((image) => image.dataUrl),
       });
       // New attachments replace the newest earlier images on the wire.
@@ -1876,7 +1901,7 @@
   );
   let compactionCount = $derived(messages.filter((m) => m.kind === "compaction").length);
   let canCompact = $derived(
-    !busy && Boolean(selectedModel) && networkReadiness.ready && planCompaction(messages) !== null,
+    !busy && Boolean(selectedModel) && networkReadiness.ready && !publicPoolLock && planCompaction(messages) !== null,
   );
   let showContextGauge = $derived(
     !imageCommand && Boolean(selectedModel) && (messages.length > 0 || contextUsage.level !== "normal"),
@@ -1977,6 +2002,8 @@
 
   onDestroy(() => {
     destroyed = true;
+    imageIntake.reset();
+    fileIntake.reset();
     if (searchTimer) clearTimeout(searchTimer);
     if (copiedTimer) clearTimeout(copiedTimer);
     if (activationTimer) clearTimeout(activationTimer);
@@ -2107,10 +2134,24 @@
     }
   }
 
+  /** Composer state that belongs to one thread: never carried into another. */
+  function clearComposerAttachments() {
+    imageIntake.reset();
+    fileIntake.reset();
+    pendingImages = [];
+    pendingFiles = [];
+  }
+
+  /** Bumped by every thread switch; a load that finishes after another switch is dropped. */
+  let threadLoad = 0;
+
   async function openThread(threadId: string) {
     if (busy) return;
+    const load = ++threadLoad;
     try {
       const loaded = await chatHistoryApi.loadThread(threadId);
+      if (destroyed || busy || load !== threadLoad) return;
+      clearComposerAttachments();
       currentThreadId = loaded.id;
       currentThreadTitle = loaded.title;
       currentThreadFolder = loaded.folder ?? null;
@@ -2167,7 +2208,7 @@
       expandedEvidenceIndex = null;
       showJumpToBottom = false;
     } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
+      if (load === threadLoad && !destroyed) error = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -2198,9 +2239,9 @@
 
   function startNewChat() {
     if (busy) return;
+    threadLoad += 1;
     messages = [];
-    pendingImages = [];
-    pendingFiles = [];
+    clearComposerAttachments();
     lumenReference = null;
     error = null;
     currentThreadId = newUuid();
@@ -2381,7 +2422,7 @@
     systemPrompt: string | null,
     userTurn: ChatRequestMessage,
   ): Promise<ChatRequestMessage[]> {
-    const build = buildWireMessages({ systemPrompt, transcript: messages, userTurn });
+    const build = buildWireMessages({ systemPrompt, transcript: messages, userTurn, publicPool: publicPoolChat });
     return Promise.all(
       build.messages.map(async (message) =>
         message.images && message.images.length > 0
@@ -2431,7 +2472,7 @@
     const plan = planCompaction(messages);
     if (!plan) return false;
     const firstKept = messages[plan.insertAt]!;
-    const summaryRequest = buildCompactionRequest(plan, { contextSize, factor: contextFactor });
+    const summaryRequest = buildCompactionRequest(plan, { contextSize, factor: contextFactor, publicPool: publicPoolChat });
     const summaryOutputTokens = replyTokensForRequest({
       contextSize,
       outputTokens: SUMMARY_MAX_OUTPUT_TOKENS,
@@ -2462,6 +2503,8 @@
       inHistory: true,
       evidence: reply.evidence,
     });
+    // Compacted-out files keep their chips; their bytes are no longer needed.
+    releaseCompactedFiles(messages);
     // Index-keyed UI state would now point at the wrong messages.
     expandedEvidenceIndex = null;
     copiedMessageIndex = null;
@@ -2473,6 +2516,10 @@
   /** One-click Compact and `/compact`. */
   async function compactConversation(): Promise<boolean> {
     if (busy || !selectedModel || !networkReadiness.ready) return false;
+    if (publicPoolLock) {
+      error = publicPoolLock;
+      return false;
+    }
     if (!planCompaction(messages)) {
       contextNotice = `Nothing to compact yet. The last ${KEEP_RECENT_TURNS} turns always stay verbatim.`;
       return false;
@@ -2516,6 +2563,12 @@
       if (await compactConversation()) draft = "";
       return;
     }
+    if (busy || readingAttachments > 0) return;
+    const blockedReason = publicPoolLock ?? fileRefProblem;
+    if (blockedReason) {
+      error = blockedReason;
+      return;
+    }
     let attached: string[];
     try {
       attached = await Promise.all(
@@ -2542,10 +2595,10 @@
       return;
     }
 
-    const { userContent, systemPrompt, activeTools, meshTools } = resolvePromptAndSkills(rawContent, {
-      images: attached,
-      files,
-    });
+    const pendingInputs: PendingInputs = { images: attached, files };
+    const resolved = resolvePromptAndSkills(rawContent, pendingInputs);
+    const { userContent, systemPrompt } = resolved;
+    let { activeTools, meshTools } = resolved;
     const request = new AbortController();
     activeRequest = request;
     busy = true;
@@ -2578,6 +2631,18 @@
     draft = "";
     pendingImages = [];
     pendingFiles = [];
+    /** Nothing was sent: the message goes back to the composer, files included. */
+    const handBack = (message: string | null) => {
+      const index = messages.indexOf(userMessage);
+      if (index >= 0) messages.splice(index, 2);
+      draft = sentDraft;
+      pendingImages = sentImages;
+      pendingFiles = sentFiles;
+      error = message;
+      activeRequest = undefined;
+      busy = false;
+      stopping = false;
+    };
 
     const userTurn: ChatRequestMessage = {
       role: "user",
@@ -2609,6 +2674,8 @@
         try {
           if (await summarizeEarlierTurns(request.signal)) {
             wireMessages = await buildTurnWire(systemPrompt, userTurn);
+            // Compaction released the compacted-out files: offer tools only what is left.
+            ({ activeTools, meshTools } = resolvePromptAndSkills(rawContent, pendingInputs));
             note = "Earlier turns were compacted automatically.";
           }
         } catch (compactErr) {
@@ -2620,25 +2687,13 @@
       }
     } catch (prepErr) {
       if (destroyed) return;
-      assistant.status = request.signal.aborted ? "stopped" : "interrupted";
-      assistant.statusMessage = null;
-      if (!request.signal.aborted) error = prepErr instanceof Error ? prepErr.message : String(prepErr);
-      activeRequest = undefined;
-      busy = false;
-      stopping = false;
+      // Stopped or failed before the message was sent (e.g. during auto-compact).
+      handBack(request.signal.aborted ? null : prepErr instanceof Error ? prepErr.message : String(prepErr));
       return;
     }
     if (overflow) {
       // Hand the message back to be shortened; nothing was sent or changed.
-      const index = messages.indexOf(userMessage);
-      if (index >= 0) messages.splice(index, 2);
-      draft = sentDraft;
-      pendingImages = sentImages;
-      pendingFiles = sentFiles;
-      error = overflow;
-      activeRequest = undefined;
-      busy = false;
-      stopping = false;
+      handBack(overflow);
       return;
     }
 
@@ -2659,6 +2714,10 @@
     const assistant = messages.at(-1);
     if (busy || !selectedModel || !networkReadiness.ready) return;
     if (!assistant || assistant.role !== "assistant" || !assistant.truncated) return;
+    if (publicPoolLock) {
+      error = publicPoolLock;
+      return;
+    }
     const { systemPrompt, activeTools, meshTools } = resolvePromptAndSkills("");
     const request = new AbortController();
     activeRequest = request;
@@ -2934,7 +2993,7 @@
             try {
               let execResult: MeshExecution;
               if (isMeshTool) {
-                const parsed = parseMeshToolCall(call.function.name, call.function.arguments, capabilityInputs(), {
+                const parsed = parseMeshToolCall(call.function.name, call.function.arguments, capabilityInputs({}, [...turn.commit, assistant]), {
                   catalog: capabilityCatalog,
                   localOnly: chatLocalOnly(),
                 });
@@ -3036,10 +3095,16 @@
   }
 
   async function regenerateLastReply() {
-    if (busy || messages.length < 2) return;
+    if (busy || readingAttachments > 0 || messages.length < 2) return;
     const last = messages.at(-1);
     const prevUser = messages.at(-2);
     if (!last || last.role !== "assistant" || !prevUser || prevUser.role !== "user") return;
+    // Refuse before anything is removed: files reopened from history have no bytes to re-send.
+    const problem = publicPoolLock ?? regenerateAttachmentProblem(prevUser.files);
+    if (problem) {
+      error = problem;
+      return;
+    }
     const promptText = prevUser.content;
     const promptImages = prevUser.images ?? [];
     messages = messages.slice(0, -2);
@@ -3053,7 +3118,6 @@
       height: 0,
       kb: Math.max(1, Math.round((dataUrl.length * 0.75) / 1024)),
     }));
-    // Files restored from history have no bytes left to re-send.
     pendingFiles = (prevUser.files ?? []).flatMap((file) =>
       file.base64
         ? [{ id: newUuid(), name: file.name, mime: file.mime, byte_len: file.byte_len, base64: file.base64 }]
@@ -3091,7 +3155,7 @@
           ...(m.files ?? []).map((file) => `_${file.ref}: ${file.name}, ${file.mime}, ${formatBytes(file.byte_len)}_`),
           ...(m.capabilityArtifacts ?? []).map(
             ({ artifact, ref }) =>
-              `_${ref}: ${artifact.output_mime}, Route: ${capabilityRouteLabel(artifact.route)}, Verification: ${capabilityVerificationLabel(artifact.verification)}, ${artifact.provider_name}, SHA-256 ${artifact.artifact_sha256}_`,
+              `_${ref}: ${artifact.output_mime}, Route: ${capabilityRouteLabel(artifact.route)}, Verification: ${capabilityVerificationLabel(artifact.verification)}, ${displayProviderName(artifact)}, SHA-256 ${artifact.artifact_sha256}_`,
           ),
         ];
         return [header, "", m.content || "_(no text)_", "", ...(artifacts.length ? [...artifacts, ""] : [])];
@@ -3285,6 +3349,12 @@
           <strong>{PUBLIC_POOL_DISCLOSURE}</strong>
           <span class="public-pool-notice-sub">Tools are off for this chat.</span>
         </span>
+      </div>
+    {/if}
+    {#if publicPoolLock}
+      <div class="vision-switch-banner" role="status">
+        <span>{publicPoolLock}</span>
+        <button type="button" class="primary small" onclick={startNewChat} disabled={busy}>New chat</button>
       </div>
     {/if}
     {#if compacting || contextNotice}
@@ -4189,11 +4259,17 @@
               onclick={toggleMeshPopover}
               aria-haspopup="dialog"
               aria-expanded={meshPopoverOpen}
-              aria-label={`LUCID Mesh: ${meshSummary.count} ${meshSummary.count === 1 ? "capability" : "capabilities"} available to this chat`}
-              title="Capabilities this chat can use"
+              aria-label={meshSummary.paused
+                ? "LUCID Mesh paused: Public Pool chats can't use Mesh tools"
+                : `LUCID Mesh: ${meshSummary.count} ${meshSummary.count === 1 ? "capability" : "capabilities"} available to this chat`}
+              title={meshSummary.paused ? "Mesh tools are off in Public Pool chats" : "Capabilities this chat can use"}
             >
               <span class="mesh-dot" aria-hidden="true"></span>
-              <span>Mesh · {meshSummary.count} {meshSummary.count === 1 ? "capability" : "capabilities"}</span>
+              {#if meshSummary.paused}
+                <span>Mesh paused on Public Pool</span>
+              {:else}
+                <span>Mesh · {meshSummary.count} {meshSummary.count === 1 ? "capability" : "capabilities"}</span>
+              {/if}
             </button>
             {#if meshPopoverOpen}
               <div class="mesh-popover" role="dialog" aria-label="LUCID Mesh capabilities">
@@ -4231,7 +4307,9 @@
                     </ul>
                   </section>
                 {:else}
-                  <p class="mesh-note">No capabilities are available to this chat.</p>
+                  {#if !meshSummary.paused}
+                    <p class="mesh-note">No capabilities are available to this chat.</p>
+                  {/if}
                 {/each}
                 {#if meshSummary.hiddenByLocalOnly > 0}
                   <p class="mesh-note">
@@ -4239,8 +4317,8 @@
                     {meshSummary.hiddenByLocalOnly === 1 ? "capability" : "capabilities"} on other devices.
                   </p>
                 {/if}
-                {#if publicPoolChat}
-                  <p class="mesh-note">Public Pool chats can't use Mesh tools.</p>
+                {#if meshSummary.paused}
+                  <p class="mesh-note">Public Pool chats can't use Mesh tools. Start a new chat with a private model to use them.</p>
                 {/if}
               </div>
             {/if}
@@ -4590,7 +4668,7 @@
                     <span
                       class="file-chip"
                       class:unavailable={!file.base64}
-                      title={`${fileSummary(file)} · ${file.ref}${file.base64 ? "" : " · not available after reopening this chat"}`}
+                      title={`${fileSummary(file)} · ${file.ref}${file.base64 ? "" : " · no longer available to tools (chat reopened or compacted)"}`}
                     >
                       {@render fileIcon(file.mime)}
                       <span class="file-chip-name truncate">{file.name}</span>
