@@ -1,0 +1,77 @@
+name: Bug Report
+description: Report a reproducible crash, routing bug, UI glitch, or incorrect behavior (NOT for security vulnerabilities).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities:** Please do **not** report security issues here. Use our private [GitHub Security Advisory form](https://github.com/msitarzewski/phase/security/advisories/new) instead (see `SECURITY.md`).
+
+        **Privacy reminder:** Never paste your `identity.key`, `tor-identity.key`, `control-*.token`, private invite links, or personal IP addresses.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `lucidd --version` or version shown in LUCID Desktop → Settings → About.
+      placeholder: "v0.2.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & GPU
+      options:
+        - macOS (Apple Silicon / Metal / MLX)
+        - Windows (x86_64 / CUDA)
+        - Windows (x86_64 / Vulkan or CPU)
+        - Linux (x86_64 / CUDA)
+        - Linux (x86_64 / ROCm, Vulkan, or CPU)
+        - Linux (ARM64)
+        - Cloud Relay / Headless Server
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode / Feature Area
+      options:
+        - Local Only (Chat / Models / Vision)
+        - Trusted Circle (Multi-device / GPU Pooling)
+        - LUMEN (Image Generation / Editing)
+        - PLASM (WebAssembly Compute)
+        - Open Public Community Pool (Opt-in)
+        - Stateless Web Chat Gateway
+        - Tor / TailsOS Mode
+        - Installer / Software Updates
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open LUCID Desktop / start `lucidd ...`
+        2. ...
+        3. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant sanitized logs (optional)
+      description: Redact any private PeerIds, hostnames, tokens, or IPs before pasting.
+      render: text

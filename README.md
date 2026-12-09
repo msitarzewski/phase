@@ -4,14 +4,14 @@
 
 Phase is a workload-neutral, Apache-2.0 peer-to-peer substrate (`libp2p 0.57`, persistent Ed25519 identities, signed job manifests, streaming execution receipts, and content-addressed blob transfer) built with `#![deny(unsafe_code)]`, zero accounts, zero billing, and zero vendor lock-in.
 
-- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Get LUCID & Releases](https://github.com/msitarzewski/phase/releases)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
+- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Get LUCID `v0.2.0` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.2.0)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
 - **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)**
 
 ---
 
 ## Start with LUCID in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Current beta release: **`v0.2.0-rc42`** — zero accounts, zero billing, zero lock-in.
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.2.0`** — zero accounts, zero billing, zero lock-in.
 
 - **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.2.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash
@@ -33,7 +33,7 @@ See [site/help/install.md](site/help/install.md) for checksum verification, offl
 
 ## The three flagships
 
-### LUCID — Private AI inference & GPU pooling (Shipping in v0.2 beta · AGPL-3.0-or-later)
+### LUCID — Private AI inference & GPU pooling (Shipping in `v0.2.0` · AGPL-3.0-or-later)
 
 Personal, private, powerful AI on your own machines and across friends or teams you explicitly invite — running locally or pooled across heterogeneous GPUs without accounts or cloud middlemen.
 
@@ -44,9 +44,9 @@ Personal, private, powerful AI on your own machines and across friends or teams 
 - **Default-deny circles, operator guardrails & native Tor/TailsOS mode:** Serving is off by default (`providing_enabled = false`); hot-reloadable `policy.toml` enforces battery, thermal, schedule, and concurrency limits; native zero-`unsafe` `--tor-socks5` and v3 `.onion` routing support TailsOS join-only workflows.
 - Also surfaces **LUMEN** image generation right inside LUCID Desktop's clean interface.
 
-### LUMEN — Decentralized image generation & editing (Merged on `main` · Active Qualification / Preview)
+### LUMEN — Decentralized image generation & editing (Shipping in `v0.2.0` · Opt-in)
 
-Decentralized, verifiable diffusion and image editing built on the Phase substrate (`crates/lumend`, integrated into `lucidd` at `7e3547a` and hardened with compile-time SHA-256-pinned managed `sd-cli` runtime distribution at `79af763`; default `share_images = false`, Tor & Windows ACL fail-closed; not yet bundled in default `v0.2.0-rc42` public installers).
+Decentralized, verifiable diffusion and image editing built on the Phase substrate (`crates/lumend`, integrated into `lucidd` with compile-time SHA-256-pinned managed `sd-cli` runtime distribution and one-click verified downloads in LUCID Desktop's unified **Models (Text | Images)** modal; default `share_images = false`, Tor & Windows ACL fail-closed).
 
 - **Open diffusion pipelines & pinned runtimes:** Targets `SD 1.5`, `FLUX.3 Klein`, and `Qwen-Image 2.1 Turbo` with local execution (consent-gated compile-time SHA-256-pinned `sd-cli` across 3 distributions / 70 verified member digests in `managed-runtimes.json`) and distributed leased GPU diffusion (`/phase/shard-rpc/leased/1.0.0`, `SlotQueue::try_acquire_exclusive`) over Phase's content-addressed artifact plane and Ed25519 `verify_strict` receipt verification.
 - **Unified user experience:** Surfaced cleanly inside LUCID Desktop alongside chat and multimodal vision, reusing the same default-deny circles, operator thermal/battery guardrails, and verified update pipeline. Consuming capacity never requires contributing capacity.
@@ -90,13 +90,16 @@ See the [authoritative v0.2 tracker](memory-bank/releases/lucid-v0.2/README.md) 
 
 ---
 
-## Security boundaries and honest current limits
+## Security boundaries, adversarial review, and honest limits
+
+See **[SECURITY.md](SECURITY.md)** for the full threat model, multi-round cross-model adversarial review record (3 independent frontier model families + 962+ automated tests, framed honestly as automated review that complements—never replaces—human audits), self-verification commands, and **Private Vulnerability Reporting** ([report privately](https://github.com/msitarzewski/phase/security/advisories/new) — no cash bug bounty; open source with credit and PRs warmly welcomed).
 
 - **What signed receipts prove (and do not prove):** Ed25519 `SignedReceipt` envelopes and replayed `CommitmentAccumulator` chains prove **attributable transcript integrity** — that a specific `PeerId` signed the exact streamed bytes for a `SignedManifest`. They do **not** prove absence of hidden weight quantization, model substitution, or hardware enclave isolation.
 - **Prompt visibility:** Serving peers process plaintext prompts. For sensitive prompts that must never leave your machine, keep serving local (`X-Lucid-Local-Only: true` or local-only mode).
 - **GPU pooling trust model:** Tier-1 Trusted-Circle GPU pooling carries **SSH-equivalent trust** among explicitly invited peers. Tier-2 `UntrustedSpotChecked` sharding remains **fail-closed**.
-- **Managed runtime isolation:** Optional portable Node.js `v24.23.0` LTS downloads are pinned by compile-time SHA-256 from `nodejs.org` only (no mutable remote index trust, 128 MiB cap, atomic swap + rollback) and remain disabled in Tor/TailsOS mode. See [docs/managed-runtimes.md](docs/managed-runtimes.md).
-- **Open gates before v0.2.0 final:** Public rendezvous registration quotas (public pool remains fail-closed behind invite-only Trusted Circles), independent correctness-evidence validator seam, Linux ARM64 VM qualification, multi-site relay redundancy, zero-push helper disk cache pre-seeding via `SignedFragmentManifest`, and full physical qualification of LUMEN diffusion.
+- **Open Public Pool & Stateless Web Gateway (`v0.2.0`, default-OFF):** Both `public_consume_enabled` and `public_donate_enabled` default strictly to `false`, enforce `Local > Trusted Circle > Public Pool` GPU preemption, reject tools/images/sharding/WASM on public routes, and guard private Desktop chats with `X-Lucid-No-Public-Fallback: true`. Dedicated per-session ephemeral Desktop libp2p transport swarms are scoped to **Phase B4** before considering default-on public participation.
+- **Managed runtime isolation:** Optional portable Node.js `v24.23.0` LTS, `llama.cpp b12977`, LUMEN `sd-cli`, and curated Starter Text/Vision/Image downloads are pinned by compile-time SHA-256 over strict HTTPS origin allowlists with held advisory `.tmp` locks through atomic rename, and remain disabled in Tor/TailsOS mode. See [docs/managed-runtimes.md](docs/managed-runtimes.md).
+- **Active post-`v0.2.0` roadmap tracks:** Phase B4 (per-session ephemeral Desktop transport swarm + hostile-testnet soak), native Windows & Linux LUMEN ACL qualification, Phase Boot Step 2 Linux VM image rebuild, independent correctness-evidence validator seam, and Linux ARM64 VM qualification.
 
 ---
 

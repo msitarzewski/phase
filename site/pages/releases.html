@@ -10,16 +10,16 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
   <p class="tagline">Simple, signed installers for Mac, Windows, and Linux.</p>
   <p class="lede">Pick your computer below, download the installer, and open LUCID. No account to create, no subscription, and every download is automatically checked to make sure it has not been tampered with.</p>
   <div class="cta">
-    <a class="button primary" href="https://github.com/msitarzewski/phase/releases">Get latest beta (v0.2.0-rc46)</a>
+    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.2.0">Download LUCID v0.2.0</a>
     <a class="button" href="help/install.html">Step-by-step install guide</a>
     <a class="button" href="help/first-chat.html">Your first chat</a>
   </div>
-  <p class="facts">Current published beta: v0.2.0-rc46 · v0.2.0 final staging on <code>main</code> · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux</p>
+  <p class="facts">Latest stable release: v0.2.0 · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux · Multi-region relays (US + EU)</p>
 </header>
 
 <section class="band" id="downloads">
   <h2>Choose your computer</h2>
-  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest published beta: <strong><code>v0.2.0-rc46</code></strong> (<a href="#v020-main">see what's ready on <code>main</code> for <code>v0.2.0</code></a>).</p>
+  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.2.0</code></strong> (<a href="#v020">read what's new in <code>v0.2.0</code></a>).</p>
 
   <div class="grid">
     <div class="card">
@@ -64,26 +64,26 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Plain-language highlights for everything merged on <code>main</code> heading into <code>v0.2.0</code> final, plus the latest published <code>v0.2.0-rc46</code> beta and earlier prereleases.</p>
+  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.2.0</code></strong> (Latest Stable Release) and earlier <code>v0.2.0-rc*</code> beta milestones.</p>
 
-  <article class="release-entry" id="v020-main">
-    <h3>On <code>main</code> — Staging for LUCID <code>v0.2.0</code> <span class="pill ok">Merged on main · 962 tests passing</span></h3>
-    <p class="release-meta">Audited by Codex &amp; Claude Code · Live-verified across 3 physical GPU hosts &amp; 9 workload types · December 2026</p>
-    <p>Everything below is merged and verified on <code>main</code> (ready for final <code>v0.2.0</code> installer packaging once multi-region Relay B failover completes):</p>
+  <article class="release-entry" id="v020">
+    <h3>LUCID <code>v0.2.0</code> <span class="pill ok">Latest Stable Release · v0.2.0</span></h3>
+    <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Verified Linux) · Multi-region Relays (US + EU) · December 2026</p>
+    <p>Signed, notarized stable release combining 3-wave Public Access, one-click verified Starter Text/Vision &amp; LUMEN image models, multi-round adversarial hardening (962+ tests passing), and dual-region US/EU relay failover:</p>
     <ul class="list">
       <li><strong>One-Click Verified Starter Text &amp; Vision Models:</strong> Brand-new installs with zero local models can download SHA-256-verified ungated HuggingFace GGUF starter packs (Small/Fast, Balanced Text+Vision with <code>mmproj</code>, and Power MoE) directly from the empty welcome screen or the unified <strong>Models (Text | Images)</strong> modal, with live progress, cancel, held advisory temp locks, and instant hot-import into chat.</li>
       <li><strong>One-Click Verified LUMEN Image Models &amp; Unified <code>Models</code> Modal:</strong> Download compile-time SHA-256-pinned <strong>Stable Diffusion 1.5</strong>, <strong>FLUX.3 Klein</strong> (txt2img + img2img reference editing), and <strong>Qwen-Image 2.1 Turbo</strong> right inside <strong>Models → Images</strong>, backed by a green <strong>Verified</strong> runtime badge, auto-saving Settings sliders (no extra Save button), and live 9-workload end-to-end verification.</li>
       <li><strong>Open Public Community Pool (B1–B3, Strictly Default-OFF):</strong> Independent opt-in toggles to chat via the public pool (<code>public_consume_enabled</code>) or contribute idle GPU capacity (<code>public_donate_enabled</code>); strict <code>Local &gt; Trusted Circle &gt; Public Pool</code> preemption (<code>acquire_preempting_public</code>); whole-model text-only public isolation; <code>X-Lucid-No-Public-Fallback</code> private-chat guard; persisted <code>Quarantined</code> reputation + CID-keyed canary probes with live-stream revocation; namespace-isolated rendezvous quotas (<code>phase-lucid-public-v1</code>); and honest <strong>Route</strong> vs. <strong>Verification</strong> provenance badges.</li>
       <li><strong>Speed/Ping Peer Elevation &amp; Live Pooled GPU Telemetry:</strong> Passive <code>libp2p::ping</code> RTT + connection path (<code>Direct &gt; DCUtR &gt; Relayed</code>) and client-observed throughput EWMA feed a pure total-order <code>CandidateRankKey</code> (reputation score band strictly outranks load and speed), while PII-free <code>public_pool_network_stats</code> exposes conservative Sybil-capped pooled GPU capacity (3-provider privacy floor for aggregate RTT/tok/s).</li>
       <li><strong>Stateless Web Chat Gateway (<code>--web-gateway-listen</code>):</strong> Zero-login, zero-prompt-logging browser chat UI requiring <code>--mode consume-only --ephemeral-identity</code> (private <code>0700</code> temp sidecars), strict SHA-256 hash-locked CSP, global (256) and per-IP (8) connection limits, 10s header/body timeouts, idle LRU rate-limit eviction, 5s health/catalog caching, and a persistent live pooled-GPU pulse banner.</li>
-      <li><strong>Dual-Validated Phase A Security Hardening:</strong> Apple Team ID <code>7JQGQ7CRH8</code> updater pinning + Mach-O check, stable <code>/releases/latest</code> channel filtering, isolated <code>slice-cache-v2</code> wire deduplication (verified <code>433</code> hits saving <code>16.0 GiB</code> across 3 real GPU hosts), Unix <code>RLIMIT_CORE = 0</code>, Tor <code>tor-identity.key</code> isolation, and atomic <code>NodeConfigStore::lock_mutations()</code> rollback.</li>
+      <li><strong>Multi-Region Relays &amp; Multi-Model Security Hardening:</strong> Dual-region PeerID-pinned DNS TXT bootstrap (US East + EU Frankfurt failover verified), Apple Team ID <code>7JQGQ7CRH8</code> updater pinning + Mach-O check, stable <code>/releases/latest</code> channel filtering, isolated <code>slice-cache-v2</code> wire deduplication (verified <code>433</code> hits saving <code>16.0 GiB</code> across 3 real GPU hosts), Unix <code>RLIMIT_CORE = 0</code>, Tor <code>tor-identity.key</code> isolation, and atomic <code>NodeConfigStore::lock_mutations()</code> rollback.</li>
     </ul>
   </article>
 
   <article class="release-entry" id="v020-rc46">
-    <h3>LUCID <code>v0.2.0-rc46</code> <span class="pill ok">Latest published beta · v0.2.0-rc46</span></h3>
+    <h3>LUCID <code>v0.2.0-rc46</code> <span class="pill">Earlier beta · v0.2.0-rc46</span></h3>
     <p class="release-meta">Published GitHub Release (Mac · Windows · Linux Desktop + CLI) · December 2026</p>
-    <p>Latest downloadable prerelease installers (building on <code>rc42</code>–<code>rc45</code> with Chat Context Management, managed LUMEN <code>sd-cli</code>, and PLASM Trusted Circle):</p>
+    <p>Final pre-release beta ahead of <code>v0.2.0</code> (building on <code>rc42</code>–<code>rc45</code> with Chat Context Management, managed LUMEN <code>sd-cli</code>, and PLASM Trusted Circle):</p>
     <ul class="list">
       <li><strong>Chat Context Management &amp; Configurable Reply Length:</strong> Live SVG token gauge (<code>75%</code>/<code>90%</code>), non-destructive <code>/compact</code> summarization kept strictly in untrusted history, old-image pruning, tool-loop guard, <code>1K–16K</code> local reply limits with <strong>Continue</strong>, and a strict <code>8192</code> remote peer cap.</li>
       <li><strong>Smoother Model Switching, Browser Tools &amp; Compact Activity Monitor:</strong> Clean helper memory release when switching large shared models, automatic Chrome/Edge/Brave/Vivaldi detection with one-click verified portable Node.js <code>v24.23.0</code> LTS, compact resizable Pin-able Activity Monitor, and pinned <code>llama.cpp b12977</code>.</li>

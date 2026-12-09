@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🔒 Report a Security Vulnerability (Private)
+    url: https://github.com/msitarzewski/phase/security/advisories/new
+    about: Please DO NOT open a public issue for security bugs. Report privately via GitHub Security Advisories (see SECURITY.md).
+  - name: 📖 Documentation & Honest Security Limits
+    url: https://phasebased.net/security.html
+    about: Read our threat model, setup guides, and known limits before opening an issue.

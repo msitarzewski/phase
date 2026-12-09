@@ -3,7 +3,7 @@
 LUCID starts in **consume-only** mode by default: it never shares your GPU or uploads model files unless you explicitly turn sharing on. You can chat privately on your own models, join a friend's private circle with a one-time link, watch live routing in Activity Monitor, or plug in Open WebUI, Pi, OpenCode, and Hermes Agent.
 
 > [!NOTE]
-> Pinned `llama.cpp b12977`, Chat Context Management, the **MCP `2026-07-28`** dual-era engine, the **Web Browser auto-launcher** (Chrome, Edge, Brave, Vivaldi, Chromium), 1-click **managed portable Node.js `v24.23.0` LTS**, compact resizable **Activity Monitor** with Pin toggle, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, and slice hydration / wire-dedup telemetry are included in **`v0.2.0-rc46`** (with one-click verified Starter Text/Vision & LUMEN downloads, Public Pool opt-in, and Route/Verification badges staged on `main` for `v0.2.0`). See [Download & Release Notes](../releases.html#release-notes) to upgrade.
+> Everything on this page—including pinned `llama.cpp b12977`, one-click SHA-256-verified Starter Text/Vision & LUMEN downloads, Chat Context Management, the **MCP `2026-07-28`** dual-era engine, the **Web Browser auto-launcher** (Chrome, Edge, Brave, Vivaldi, Chromium), 1-click **managed portable Node.js `v24.23.0` LTS**, compact resizable **Activity Monitor** with Pin toggle, Multimodal Vision, offline Markdown/KaTeX/Mermaid/HTML rendering, opt-in local chat history, slice hydration / wire-dedup telemetry, opt-in default-OFF **Public Community Pool** routing, and **Route / Verification** badges—ships in **`v0.2.0`**. See [Download & Release Notes](../releases.html#release-notes) to install or upgrade.
 
 ## Using the built-in Desktop Chat
 
@@ -97,14 +97,28 @@ Every reply displays provenance badges derived directly from verified HTTP heade
 | `remote-spot-checked` | Verified receipt **plus** a deterministic redundant spot-check peer returned an agreeing commitment. |
 | `trusted-circle-sharded` | Executed across your own opted-in Tier-1 Trusted-Circle GPUs. |
 
-On `main` (staging for `v0.2.0`), LUCID Desktop also separates **Route** (`Local`, `Trusted Circle`, or opt-in `Public Pool · Pseudonymous`) from **Verification** (`Receipt Verified`, `Canary Qualified`, or `Unverified`) so you always see both *where* a prompt went and *what* was verified:
+In **`v0.2.0`**, LUCID Desktop also separates **Route** (`Local`, `Trusted Circle`, or opt-in `Public Pool · Pseudonymous`) from **Verification** (`Receipt Verified`, `Canary Qualified`, or `Unverified`) so you always see both *where* a prompt went and *what* was verified:
 
 - **Private chats never spill to strangers:** Desktop sends `X-Lucid-No-Public-Fallback: true` on every Local and Trusted Circle chat so private system prompts, custom instructions, skills, or history can never silently fall back to a public provider.
-- **Public Community Pool (default-OFF):** If you opt into **Chat using the public community pool** in **Settings → General**, public models appear clearly labeled as `Public Pool · Pseudonymous`, send a stripped public-safe system prompt with zero local tool execution or image uploads, and route strictly to canary-qualified, non-quarantined providers (`X-Lucid-Public-Only: true`).
 - **One-click Starter Models:** On a fresh install with zero local models, the empty welcome screen and **Models → Text** recommend a SHA-256-verified starter Text or Vision model sized for your device's RAM.
 
 > [!NOTE]
 > A verified receipt proves *which peer* generated the exact tokens you received and that they were not modified in transit. It does not hide your prompt from the serving peer or prove the peer's hidden weight quantization. See [Cryptography, receipts and verification](cryptography-and-receipts.md).
+
+## Using the Open Public Community Pool (optional, default-OFF)
+
+Both public-pool controls start strictly **OFF** (`false`) in `v0.2.0` and are completely independent from your private Trusted Circle:
+
+### 1. Chat using community GPUs (great for thin laptops / zero local downloads)
+1. Open **Settings → General** (or the Welcome onboarding sheet) and enable **Chat using the public community pool** (`public_consume_enabled = true`).
+2. In the Chat model picker, select any model labeled **`Public Pool · Pseudonymous`**.
+3. Type your prompt—LUCID routes strictly to canary-qualified, non-quarantined community peers ranked by integrity & reputation band first, then load, direct connection path, ping RTT, and throughput.
+4. Safety lockouts on public turns: local tool execution, custom private system instructions, images, and multi-stranger prompt spraying are hard-disabled on public turns, and your private Local / Trusted Circle chats still carry `X-Lucid-No-Public-Fallback: true`.
+
+### 2. Contribute idle GPU capacity to the community pool
+1. Make sure you have at least one local text model installed (e.g. via **Models → Text** one-click starter downloads) and GPU sharing enabled.
+2. Open **Settings → General** and enable **Contribute idle GPU capacity to the public pool** (`public_donate_enabled = true`).
+3. **Your own work always wins:** LUCID's GPU scheduler enforces `Local > Trusted Circle > Public Pool` (`acquire_preempting_public`)—any local prompt or invited circle request preempts public strangers immediately. Public requests are restricted to whole-model text-only inference (no tools, no images, no GPU sharding, no blob pulls, no WASM). Turning the toggle off stops in-flight public drains immediately.
 
 ## Joining a trusted circle
 

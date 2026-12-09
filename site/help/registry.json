@@ -7,7 +7,7 @@
         {
           "slug": "install",
           "title": "Install LUCID",
-          "summary": "Download, verify, and auto-update LUCID (published beta v0.2.0-rc46; v0.2.0 final staging on main) on macOS Apple Silicon (.dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
+          "summary": "Download, verify, and auto-update LUCID v0.2.0 (latest stable release) on macOS Apple Silicon (Apple-notarized .dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user Azure-signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
         },
         {
           "slug": "first-chat",

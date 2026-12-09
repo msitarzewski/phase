@@ -31,7 +31,7 @@ What the script sets up (fail-closed):
 - Prints the node's exact PeerID-pinned multiaddr and DNS TXT record value.
 
 > [!NOTE]
-> Running without `sudo` installs a user systemd unit with `loginctl enable-linger` on port `4001` (port `443` requires root for `CAP_NET_BIND_SERVICE`). Public rendezvous serving stays disabled in `lucidd` infrastructure mode until upstream registration-count quotas are available.
+> Running without `sudo` installs a user systemd unit with `loginctl enable-linger` on port `4001` (port `443` requires root for `CAP_NET_BIND_SERVICE`). In `v0.2.0`, infrastructure relays enforce namespace-isolated rendezvous quotas (`phase-lucid-public-v1` cannot starve Trusted Circle discovery) alongside bounded Circuit Relay v2 caps.
 
 ### Hardened relay limits in `phase-net`
 
@@ -42,7 +42,7 @@ Circuit Relay v2 server mode is strictly bounded against abuse:
 
 ## PeerID-pinned DNS TXT bootstrap
 
-By default, `lucidd` resolves TXT records on `bootstrap.phasebased.net` via your system DNS resolver (`--bootstrap-dns`, up to 64 addresses per domain). Every TXT record must end with `/p2p/<PeerId>`, which Noise authenticates on dial.
+By default, `lucidd` resolves multi-region TXT records on `bootstrap.phasebased.net` (US East `nyc3` + EU Frankfurt `fra1` automatic failover) via your system DNS resolver (`--bootstrap-dns`, up to 64 addresses per domain). Every TXT record must end with `/p2p/<PeerId>`, which Noise authenticates on dial.
 
 To run your own private relay without touching the default bootstrap domain:
 
@@ -87,3 +87,34 @@ What `--tor-socks5` enforces automatically (fail-closed):
 2. **Avoid private LAN multiaddrs:** Even when TailsOS's kernel firewall blocks non-Tor internet traffic, only dial Tor `.onion` or public relay addresses when you require strict Tor-only routing.
 3. **Use TCP port `443` or v3 `.onion` relays:** Tor only carries TCP (never UDP/QUIC), and `.onion` relays keep traffic end-to-end inside Tor without using an exit node.
 4. **Use an ephemeral identity** (`--identity-path /tmp/ephemeral.key`) if you do not want sessions linked across reboots by `PeerId`.
+
+## Hosting a Stateless Public Web Chat Gateway (with Caddy HTTPS)
+
+In `v0.2.0`, `lucidd` can serve a zero-login, zero-prompt-logging browser chat page backed by live **Public Community Pool** providers. Bind `--web-gateway-listen` strictly to loopback (`127.0.0.1`) and put an automatic-TLS reverse proxy like **Caddy** in front of it:
+
+```bash
+# 1. Start lucidd in fail-closed stateless Web Chat Gateway mode
+lucidd \
+  --mode consume-only \
+  --ephemeral-identity \
+  --web-gateway-listen 127.0.0.1:8080
+```
+
+Fail-closed invariants enforced by `lucidd` automatically:
+
+- Refuses to start `--web-gateway-listen` unless paired with `--mode consume-only --ephemeral-identity` (isolated mode-`0700` temporary sidecars, zero persistent `identity.key`, zero prompt logs).
+- Serves a strict SHA-256 hash-locked CSP page (`/`), live `/api/gateway/health` and `/api/gateway/models` (5-second TTL cache, 3-provider privacy floor before surfacing aggregate RTT or throughput), and `/api/gateway/chat` (streaming SSE).
+- Built-in abuse limits: global `256` and per-IP `8` concurrent connection caps, 10-second header/body timeouts, IPv6 `/64` rate limiting with idle LRU eviction, and strict whole-model text-only isolation.
+
+Minimal `Caddyfile` to expose the gateway over HTTPS:
+
+```caddyfile
+chat.example.org {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}
+```
+
+> [!NOTE]
+> `flush_interval -1` ensures Caddy flushes streamed Server-Sent Events (SSE) tokens immediately without buffering. See [HTTP API reference](http-api.md#stateless-public-web-chat-gateway) for all gateway endpoints and headers.

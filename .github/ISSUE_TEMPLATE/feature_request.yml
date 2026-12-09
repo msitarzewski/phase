@@ -1,0 +1,30 @@
+name: Feature Request or Hardening Proposal
+description: Suggest an improvement, new capability, or non-sensitive security hardening idea.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you are reporting an active vulnerability or exploit, please use our private [GitHub Security Advisory form](https://github.com/msitarzewski/phase/security/advisories/new) instead.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What user need, operator workflow, or defense-in-depth goal does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you'd expect it to work (or link a draft PR if you'd like to contribute it!).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives / Trade-offs Considered (optional)

@@ -3,7 +3,7 @@
 **LUMEN** is Phase's decentralized image generation and reference-image editing workload. Built directly on the Apache-2.0 Phase substrate alongside [LUCID](install.md), LUMEN brings verified local and Trusted Circle diffusion into LUCID Desktop using the same Ed25519 node identities, signed job manifests, streaming progress commitments, and default-deny peer authorization.
 
 > [!NOTE]
-> **Live-verified on `main` (staging for `v0.2.0`):** First-party LUMEN image compute (`crates/lumend`, `lucidd` `image_engine` + trusted-circle cluster offload with default `share_images = false`, compile-time SHA-256-pinned managed `sd-cli` runtime across 3 distributions / 70 verified member digests, and **one-click SHA-256-verified downloads** for **SD 1.5**, **FLUX.3 Klein**, and **Qwen-Image 2.1 Turbo** inside LUCID Desktop's unified **Models (`Text | Images`)** modal) is merged on `main` and live-verified end-to-end across all three models—including `flux3-klein` reference-image editing, multimodal Vision inspection, two-Mac distributed diffusion, and instant mid-job revocation. It is **not yet bundled in `v0.2.0-rc46` default public installers** while native Windows/Linux ACL qualification and final `v0.2.0` installer packaging finish.
+> **Shipping Opt-In in `v0.2.0`:** First-party LUMEN image compute (`crates/lumend`, `lucidd` `image_engine` + trusted-circle cluster offload with default `share_images = false`, compile-time SHA-256-pinned managed `sd-cli` runtime across 3 distributions / 70 verified member digests, and **one-click SHA-256-verified downloads** for **SD 1.5**, **FLUX.3 Klein**, and **Qwen-Image 2.1 Turbo** inside LUCID Desktop's unified **Models (`Text | Images`)** modal) ships inside `v0.2.0` and is live-verified end-to-end across all three models—including `flux3-klein` reference-image editing, multimodal Vision inspection, two-Mac distributed diffusion, and instant mid-job revocation. Native Windows/Linux ACL qualification for remote image sharing continues next.
 
 ## Architecture on the Phase substrate
 
@@ -43,9 +43,9 @@ LUMEN integrates directly into LUCID Desktop's chat workspace rather than forcin
 
 ## Current qualification status
 
-LUMEN is merged and live-verified end-to-end on `main` across all three curated profiles (**SD 1.5** 512×512, **FLUX.3 Klein** 1024×1024 txt2img + img2img reference edit, and **Qwen-Image 2.1 Turbo** 1024×1024, plus multimodal Vision inspection and two-Mac distributed diffusion with default-deny refusal, mid-job revocation, and recovery), and is **staging for final `v0.2.0` installers** (not yet bundled in `v0.2.0-rc46`).
+LUMEN ships opt-in in `v0.2.0` and is live-verified end-to-end across all three curated profiles (**SD 1.5** 512×512, **FLUX.3 Klein** 1024×1024 txt2img + img2img reference edit, and **Qwen-Image 2.1 Turbo** 1024×1024, plus multimodal Vision inspection and two-Mac distributed diffusion with default-deny refusal, mid-job revocation, and recovery).
 
-What is now verified on `main` (`79af763`):
+What is verified in `v0.2.0`:
 - **Compile-time SHA-256-pinned managed `sd-cli` distribution (`managed-runtimes.json`):** 3 upstream distributions (`master-1195-f036d77`) with 70 verified archive & per-member digests, strict HTTPS origin allowlist, zip-slip/symlink/size-bomb defenses, explicit `confirm_permission: true` + native Desktop dialog, Unix directory `sync_all()` durability, and pre-spawn full distribution verification. Arbitrary executable URLs or paths over HTTP/IPC remain strictly rejected.
 - **Auto-route local fallback & lifecycle hardening:** When Cluster mode is enabled with a local-only managed runtime, `Auto` routes cleanly to local execution while explicit distributed requests are refused; helper GPU leases remain held until child process reaping succeeds; Tor / TailsOS mode fails closed across image APIs and runtime downloads; Windows managed provisioning fails closed pending native Windows ACL qualification.
 

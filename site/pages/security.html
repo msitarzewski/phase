@@ -49,7 +49,7 @@ description: Plain-language privacy and safety overview for everyday users, foll
     <li><strong>Worker, slice-cache &amp; KV-cache isolation:</strong> Each <code>llama-server</code> spawn gets a cleared environment, fresh 256-bit <code>LLAMA_API_KEY</code> (never in argv), and <code>--no-cache-prompt --cache-ram 0 --cache-reuse 0</code> so co-tenants cannot probe each other's prompt prefixes via timing. Cluster weight transfers use isolated <code>slice-cache-v2</code> with RAII temporary cleanup instead of legacy shared hardlinks.</li>
   </ul>
 
-  <h3 style="margin-top:26px">Open Public Pool &amp; Stateless Web Gateway isolation (on <code>main</code>, default-OFF)</h3>
+  <h3 style="margin-top:26px">Open Public Pool &amp; Stateless Web Gateway isolation (<code>v0.2.0</code>, default-OFF)</h3>
   <ul class="list">
     <li><strong>Independent default-OFF consent &amp; strict 3-tier preemption:</strong> <code>public_consume_enabled</code> and <code>public_donate_enabled</code> start strictly <code>false</code> and are independent from Trusted Circle sharing. Shared GPU scheduling enforces <code>Local &gt; Trusted Circle &gt; Public Pool</code> via <code>SlotQueue::acquire_preempting_public</code> so local and circle work always preempts public jobs immediately; turning off donation or pausing stops in-flight live and batch public drains.</li>
     <li><strong>Whole-model text-only public isolation &amp; private-chat guard:</strong> Public pool routes reject tools, tool history, images, GPU sharding, blob pulls, and WASM, use a separate <code>public_replay_cache</code>, and strip raw backend errors. Desktop sends <code>X-Lucid-No-Public-Fallback: true</code> on every private Local or Trusted Circle chat so private system prompts, custom instructions, skills, or history can never silently spill over to strangers; explicit public-pool chats use a minimal public-safe prompt with local tool execution locked off.</li>
@@ -81,9 +81,20 @@ description: Plain-language privacy and safety overview for everyday users, foll
   </ul>
 </section>
 
-<section class="band narrow">
+<section class="band" id="adversarial-review">
+  <h2>Adversarial review &amp; self-verification</h2>
+  <p class="intro">Before cutting <code>v0.2.0</code>, we ran multi-round adversarial code audits across <strong>three independent frontier model families</strong> (Google Gemini / Antigravity, OpenAI Codex, and Anthropic Claude Opus) targeting authentication boundaries, updater/downloader verification, live revocation, Public Pool isolation, and the stateless Web Chat Gateway—fixing every confirmed finding with dedicated regression tests (<strong>962+ passing automated tests</strong>).</p>
+  <ul class="list">
+    <li><strong>Real issues caught and locked down before release:</strong> Namespace-isolated rendezvous caps so public traffic cannot starve Trusted Circle namespaces; held advisory <code>.tmp</code> locks (<code>flock</code>) through atomic rename on verified model downloads; <code>X-Lucid-No-Public-Fallback: true</code> on private Desktop chats; isolated mode-<code>0700</code> ephemeral/Tor sidecars; global (256) and per-IP (8) Web Gateway connection caps with 10s timeouts and idle LRU eviction; total-order <code>CandidateRankKey</code> peer ranking; and immediate canary revocation on live-stream integrity strikes.</li>
+    <li><strong>Honest caveat:</strong> Multi-model automated adversarial review caught real bugs, <strong>not</strong> as a replacement for an independent human third-party security audit. Phase has not yet undergone a paid external human pen-test, and we welcome skeptical source inspection, bug reports, and hardening PRs from the community.</li>
+    <li><strong>Verify releases yourself:</strong> Check <code>SHA256SUMS.txt</code>, <code>spctl --assess --verbose=4 ~/Applications/LUCID.app</code>, <code>cargo audit</code>, <code>cargo deny check --warn unmaintained</code>, and <code>cargo test --workspace --locked</code>. Full copy-paste verification commands live in <a href="https://github.com/msitarzewski/phase/blob/main/SECURITY.md"><code>SECURITY.md</code></a>.</li>
+  </ul>
+</section>
+
+<section class="band narrow" id="reporting">
   <h2>Reporting a vulnerability</h2>
-  <p>Please report security issues privately through GitHub's <a href="https://github.com/msitarzewski/phase/security/advisories">Security Advisories</a> page on <code>msitarzewski/phase</code> rather than opening a public issue. Include reproduction steps, affected version, and impact.</p>
+  <p>Please report security issues privately through GitHub's <a href="https://github.com/msitarzewski/phase/security/advisories/new">Private Vulnerability Reporting</a> on <code>msitarzewski/phase</code> rather than opening a public issue. Include reproduction steps, affected version, platform, and impact (never attach <code>identity.key</code> or control tokens).</p>
+  <p><strong>No cash bug bounty (open source):</strong> Phase is an independent open-source project without a paid bounty program. We acknowledge private reports within <strong>72 hours</strong>, coordinate fixes with regression tests, credit reporters in advisories and release notes, and warmly welcome fix PRs. See <a href="https://github.com/msitarzewski/phase/blob/main/SECURITY.md"><code>SECURITY.md</code></a> for our full triage and escalation policy.</p>
 </section>
 
 </main>

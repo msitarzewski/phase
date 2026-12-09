@@ -177,7 +177,7 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 - **Request:** `{job_id?, signed_plan, input_base64, per_stage_timeout_ms? (default 30000, clamped 500..=60000)}`
 - **Response:** `{verified: true, trust_label, job_id, output_base64, verification, receipts}` + `X-Lucid-Trust-Label: trusted-circle-sharded`.
 
-## Stateless Public Web Chat Gateway (`/api/gateway/*`, on `main`)
+## Stateless Public Web Chat Gateway
 
 Enabled only when `lucidd` runs with `--mode consume-only --ephemeral-identity --web-gateway-listen <HOST:PORT>` (behind HTTPS in production). Zero login, zero prompt logging, strict SHA-256 hash-locked CSP, global (`256`) and per-IP (`8`) connection caps, `10s` header/body read timeouts, IPv6 `/64` rate limiting with idle LRU eviction, and a `5s` health/catalog cache:
 
