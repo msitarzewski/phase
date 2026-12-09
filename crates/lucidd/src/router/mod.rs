@@ -20,7 +20,8 @@
 //! 2. Operator policy ([`PolicyEngine::should_serve`]) says pause →
 //!    `Refused(PauseReason)`.
 //! 3. Local worker has the model loaded → `Local`.
-//! 4. Otherwise: DHT lookup; first authorized peer → `Peer { peer_id }`.
+//! 4. Otherwise: authorized circle provider, or explicitly opted-in public
+//!    text provider from the separate signed public catalog.
 //! 5. No peers → `Refused("no peers serving model X")`.
 //!
 //! ## Compatibility and admission boundaries
@@ -31,7 +32,8 @@
 //! - **Multi-peer failover.** When the DHT returns more than one peer for
 //!   a model, the first (registry-ranked) peer is the primary and the rest
 //!   ride along on the [`RouteDecision`] as `fallback_peers`; `execute`
-//!   walks them in order if the primary fails before output.
+//!   walks them in order if the primary fails before output. Public routes
+//!   never automatically retry or spot-check another stranger.
 //! - **No fits-in-VRAM check before local dispatch.** Worker layer does
 //!   its own admission control via `WorkerError::Capacity`. The router
 //!   surfaces that as a 503 to the client.
@@ -109,6 +111,15 @@ const MAX_SPOT_CHECK_OUTPUT_CHUNKS: u64 = 4_096;
 // ---------------------------------------------------------------------------
 // Public API types
 // ---------------------------------------------------------------------------
+
+/// Trust tier is assigned by the local operator and authenticated transport,
+/// never by a caller-supplied tier label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTier {
+    Local,
+    TrustedCircle,
+    PublicPool,
+}
 
 /// Where this request will be served.
 #[derive(Debug, Clone)]
@@ -255,6 +266,7 @@ tokio::task_local! {
     /// `X-Lucid-Local-Only`. The job spec has no field for it, so it rides
     /// along with the dispatch future, queued or not.
     static LOCAL_ONLY_DISPATCH: bool;
+    static PUBLIC_POOL_DISPATCH: bool;
 }
 
 /// Run a local dispatch with its `X-Lucid-Local-Only` posture visible to
@@ -277,6 +289,30 @@ pub(crate) fn local_only_dispatch() -> bool {
     LOCAL_ONLY_DISPATCH
         .try_with(|local_only| *local_only)
         .unwrap_or(false)
+}
+
+/// Public jobs have no cross-device placement or tool/image execution.
+pub(crate) fn is_public_text_job(job: &JobSpec) -> bool {
+    matches!(job, JobSpec::Inference(spec)
+        if !spec.uses_tools()
+            && spec.resume_from.is_none()
+            && spec.messages.iter().all(|message| message.images.is_empty()))
+}
+
+pub(crate) fn public_pool_dispatch() -> bool {
+    PUBLIC_POOL_DISPATCH
+        .try_with(|public| *public)
+        .unwrap_or(false)
+}
+
+pub(crate) async fn dispatch_with_public_pool<F, Fut>(public: bool, dispatch: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    PUBLIC_POOL_DISPATCH
+        .scope(public, dispatch_with_local_only(public, dispatch))
+        .await
 }
 
 /// A worker error that is really a refusal (slice quorum not met, or a
@@ -355,6 +391,7 @@ pub struct Router {
     evidence: Option<Arc<EvidenceRuntime>>,
     consumer: Option<Arc<ConsumerControl>>,
     allow_open_peers: bool,
+    public_config: Option<Arc<crate::node_config::NodeConfigStore>>,
     local_worker_uses_rpc_offload: bool,
     resident_models: ResidentModels,
     redundant_config: RedundantVerificationConfig,
@@ -465,6 +502,7 @@ impl Router {
             evidence: None,
             consumer: None,
             allow_open_peers: false,
+            public_config: None,
             local_worker_uses_rpc_offload: false,
             resident_models: ResidentModels::none(),
             redundant_config: RedundantVerificationConfig::default(),
@@ -511,6 +549,68 @@ impl Router {
         self.consumer = consumer;
         self.allow_open_peers = allow_open_peers;
         self
+    }
+
+    /// Attach live independent public-pool consent; the legacy open-peer
+    /// development option is not a public-pool permission.
+    pub fn with_public_config(mut self, config: Arc<crate::node_config::NodeConfigStore>) -> Self {
+        self.public_config = Some(config);
+        self
+    }
+
+    fn public_consuming(&self) -> bool {
+        self.public_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.public_consume_enabled())
+    }
+
+    fn peer_tier(&self, peer: &PeerId, issuers: &HashSet<PeerId>) -> Option<PeerTier> {
+        if peer == self.phase_net.local_peer_id() {
+            return None;
+        }
+        if self.remote_peer_allowed(peer, issuers, false) {
+            return Some(PeerTier::TrustedCircle);
+        }
+        if self.public_consuming()
+            && self.registry.is_public_pool_peer(peer)
+            && self.remote_peer_allowed(peer, issuers, true)
+        {
+            return Some(PeerTier::PublicPool);
+        }
+        // Legacy library-only development fixtures, not the daemon's pool.
+        if cfg!(test)
+            && self.public_config.is_none()
+            && self.allow_open_peers
+            && self.remote_peer_allowed(peer, issuers, true)
+        {
+            return Some(PeerTier::TrustedCircle);
+        }
+        None
+    }
+
+    fn eligible_remote_candidates(
+        &self,
+        offers: Vec<(PeerId, ModelCapabilities)>,
+        issuers: &HashSet<PeerId>,
+        public_text: bool,
+    ) -> Vec<(PeerId, ModelCapabilities)> {
+        let mut trusted = Vec::new();
+        let mut public = Vec::new();
+        for offer in offers {
+            match self.peer_tier(&offer.0, issuers) {
+                Some(PeerTier::TrustedCircle) => trusted.push(offer),
+                Some(PeerTier::PublicPool) if public_text && offer.1.supports_chat() => {
+                    public.push(offer)
+                }
+                _ => {}
+            }
+        }
+        // Never include public strangers in a Trusted Circle failover chain.
+        if trusted.is_empty() {
+            public
+        } else {
+            trusted
+        }
     }
 
     /// Mark the local worker as using Tier-1 RPC layer offload (`--llama-rpc-servers`).
@@ -662,7 +762,17 @@ impl Router {
         }
 
         let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
-        offers.retain(|(_, caps)| (virtual_alias && !exact) || matches_requested(caps));
+        offers.retain(|(_, caps)| {
+            eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
+        });
+        if offers.is_empty() && !requires_tools && !requires_vision && self.public_consuming() {
+            offers = self.registry.public_pool_offers().await;
+            let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
+            offers.retain(|(_, caps)| {
+                eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
+            });
+            offers = self.eligible_remote_candidates(offers, &authorized, true);
+        }
         // A model alias used by two authorized publishers for different
         // weights is ambiguous. CID requests can still select either one.
         let mut alias_cids = HashMap::new();
@@ -700,7 +810,13 @@ impl Router {
                 local_only,
                 model_id: caps.model_id.clone(),
                 via: RouteVia::Peer { peer_id },
-                fallback_peers: peers.map(|(peer, _)| peer).collect(),
+                fallback_peers: if self.peer_tier(&peer_id, &authorized)
+                    == Some(PeerTier::PublicPool)
+                {
+                    Vec::new()
+                } else {
+                    peers.map(|(peer, _)| peer).collect()
+                },
                 explanation,
             },
             caps,
@@ -1020,7 +1136,7 @@ impl Router {
         let peers: Vec<_> = peers
             .into_iter()
             .filter(|(peer, _)| {
-                self.remote_peer_allowed(peer, &authorized_issuers, self.allow_open_peers)
+                self.peer_tier(peer, &authorized_issuers) == Some(PeerTier::TrustedCircle)
             })
             .collect();
         let filtered = advertised > peers.len();
@@ -1040,6 +1156,16 @@ impl Router {
             after_tools > peers.len() || (local_vision_filtered && has_local_worker);
         let tool_filtered = authorized > after_tools
             || (requires_tools && local_has_model && has_local_worker && !local_vision_filtered);
+        let peers =
+            if peers.is_empty() && !requires_tools && !requires_vision && self.public_consuming() {
+                let offers = self
+                    .registry
+                    .find_public_pool_peers_by_model_id(remote_alias)
+                    .await;
+                self.eligible_remote_candidates(offers, &authorized_issuers, true)
+            } else {
+                peers
+            };
         let (peers, ranking_explanation) = self.rank_remote_candidates(peers).await;
         let mut iter = peers.into_iter();
         if let Some((peer_id, caps)) = iter.next() {
@@ -1052,7 +1178,12 @@ impl Router {
             // Keep the remaining peers in the registry's ranking order as the
             // failover chain — `execute()` walks them if the primary relay
             // fails.
-            let fallback_peers: Vec<PeerId> = iter.map(|(p, _)| p).collect();
+            let fallback_peers: Vec<PeerId> =
+                if self.peer_tier(&peer_id, &authorized_issuers) == Some(PeerTier::PublicPool) {
+                    Vec::new()
+                } else {
+                    iter.map(|(p, _)| p).collect()
+                };
             return (
                 RouteDecision {
                     local_only,
@@ -1119,8 +1250,13 @@ impl Router {
     /// `peer` (authorized circle peer, pinned peer, or open peer when enabled,
     /// and never operator-blocked).
     pub fn can_request_remote_provider(&self, peer: &PeerId) -> bool {
-        let authorized_issuers = self.authorized_issuers();
-        self.remote_peer_allowed(peer, &authorized_issuers, self.allow_open_peers)
+        self.classify_remote_provider(peer).is_some()
+    }
+
+    /// The current authorized provider tier, independently of receipt or
+    /// reputation verification. Callers must not treat PublicPool as verified.
+    pub fn classify_remote_provider(&self, peer: &PeerId) -> Option<PeerTier> {
+        self.peer_tier(peer, &self.authorized_issuers())
     }
 
     async fn rank_remote_candidates(
@@ -1287,19 +1423,51 @@ impl Router {
                         limit: JOB_RELAY_STREAM_MAX_OPEN_BYTES,
                     });
                 }
-                match self.execute_via_peer_tracked(*peer_id, job.clone()).await {
+                let issuers = self.authorized_issuers();
+                if self.peer_tier(peer_id, &issuers) == Some(PeerTier::PublicPool) {
+                    // Exactly one stranger receives a prompt, even on failure.
+                    if !is_public_text_job(&job.payload) {
+                        return Err(RouterError::Refused {
+                            reason: "public pool accepts whole-model text-only jobs".into(),
+                        });
+                    }
+                    return self
+                        .execute_via_peer_tracked(*peer_id, job, PeerTier::PublicPool)
+                        .await
+                        .map(|execution| (execution, None));
+                }
+                // A stale/hand-built route may contain public candidates.
+                // Never silently downgrade a trusted route to a stranger.
+                let fallback_peers: Vec<_> = decision
+                    .fallback_peers
+                    .iter()
+                    .copied()
+                    .filter(|peer| self.peer_tier(peer, &issuers) == Some(PeerTier::TrustedCircle))
+                    .collect();
+                match self
+                    .execute_via_peer_tracked(*peer_id, job.clone(), PeerTier::TrustedCircle)
+                    .await
+                {
                     Ok(execution) => Ok(self.attach_redundant_probe(
                         *peer_id,
-                        decision.fallback_peers.first().copied(),
+                        fallback_peers.first().copied(),
                         job,
                         execution,
                     )),
                     Err(first_err) => {
-                        for (index, fb) in decision.fallback_peers.iter().enumerate() {
+                        for (index, fb) in fallback_peers.iter().enumerate() {
+                            if self.peer_tier(fb, &self.authorized_issuers())
+                                != Some(PeerTier::TrustedCircle)
+                            {
+                                continue;
+                            }
                             warn!(failed_peer = %peer_id, next = %fb, "relay failed; failing over to next peer");
-                            match self.execute_via_peer_tracked(*fb, job.clone()).await {
+                            match self
+                                .execute_via_peer_tracked(*fb, job.clone(), PeerTier::TrustedCircle)
+                                .await
+                            {
                                 Ok(execution) => {
-                                    let duplicate = decision.fallback_peers[index + 1..]
+                                    let duplicate = fallback_peers[index + 1..]
                                         .iter()
                                         .copied()
                                         .find(|candidate| candidate != fb);
@@ -1323,6 +1491,7 @@ impl Router {
         &self,
         peer_id: PeerId,
         job: SignedManifest<JobSpec>,
+        tier: PeerTier,
     ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
         {
             if let Ok(mut map) = self.in_flight_by_peer.lock() {
@@ -1333,7 +1502,8 @@ impl Router {
             peer_id,
             counts: Arc::clone(&self.in_flight_by_peer),
         };
-        let (handle, mut inner_stream, verification) = self.execute_via_peer(peer_id, job).await?;
+        let (handle, mut inner_stream, verification) =
+            self.execute_via_peer_for_tier(peer_id, job, tier).await?;
         let tracked_stream: JobStream = Box::pin(stream! {
             let _guard = guard;
             while let Some(event) = futures::StreamExt::next(&mut inner_stream).await {
@@ -1498,7 +1668,12 @@ impl Router {
         // The live relay carries the check deadline to the server and cancels
         // when dropped. A batch fallback cannot cancel in-flight work.
         let (handle, mut stream, verification) = self
-            .execute_via_peer_live(peer, job.clone(), SPOT_CHECK_TIMEOUT)
+            .execute_via_peer_live(
+                peer,
+                job.clone(),
+                SPOT_CHECK_TIMEOUT,
+                PeerTier::TrustedCircle,
+            )
             .await
             .ok()?;
         if !matches!(
@@ -1523,24 +1698,64 @@ impl Router {
     /// Prefer the real v2 bidirectional stream. A v1 batch fallback is
     /// permitted only when protocol negotiation/default-handler refusal proves
     /// the peer has not enabled v2, and only before any output was delivered.
+    #[cfg(test)]
     async fn execute_via_peer(
         &self,
         peer_id: PeerId,
         job: SignedManifest<JobSpec>,
-    ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
-        if !self.remote_peer_allowed(&peer_id, &self.authorized_issuers(), self.allow_open_peers) {
-            return Err(RouterError::Refused {
+    ) -> Result<RoutedExecution, RouterError> {
+        self.execute_via_peer_for_tier(peer_id, job, PeerTier::TrustedCircle)
+            .await
+    }
+
+    async fn execute_via_peer_for_tier(
+        &self,
+        peer_id: PeerId,
+        job: SignedManifest<JobSpec>,
+        expected_tier: PeerTier,
+    ) -> Result<RoutedExecution, RouterError> {
+        let tier = self
+            .peer_tier(&peer_id, &self.authorized_issuers())
+            .ok_or_else(|| RouterError::Refused {
                 reason: "serving peer is no longer authorized for remote requests".to_string(),
+            })?;
+        if tier != expected_tier {
+            return Err(RouterError::Refused {
+                reason: "peer trust tier changed before dispatch".into(),
             });
         }
+        if tier == PeerTier::PublicPool && !is_public_text_job(&job.payload) {
+            return Err(RouterError::Refused {
+                reason: "public pool accepts whole-model text-only jobs".into(),
+            });
+        }
+        if tier == PeerTier::PublicPool {
+            let JobSpec::Inference(spec) = &job.payload else {
+                unreachable!("text job validated")
+            };
+            if !self
+                .registry
+                .public_pool_offers()
+                .await
+                .iter()
+                .any(|(peer, caps)| *peer == peer_id && caps.model_cid.to_hex() == spec.model_cid)
+                || self.peer_tier(&peer_id, &self.authorized_issuers())
+                    != Some(PeerTier::PublicPool)
+            {
+                return Err(RouterError::Refused {
+                    reason: "public provider offer is no longer eligible".into(),
+                });
+            }
+        }
         match self
-            .execute_via_peer_live(peer_id, job.clone(), RELAY_TIMEOUT)
+            .execute_via_peer_live(peer_id, job.clone(), RELAY_TIMEOUT, tier)
             .await
         {
             Ok(stream) => Ok(stream),
             Err(RouterError::Relay(reason))
-                if reason.contains("remote does not support")
-                    || reason.contains("no live relay handler installed") =>
+                if tier != PeerTier::PublicPool
+                    && (reason.contains("remote does not support")
+                        || reason.contains("no live relay handler installed")) =>
             {
                 warn!(peer = %peer_id, %reason, "live relay unavailable; using explicit v1 batch compatibility");
                 self.record_remote_outcome(
@@ -1551,6 +1766,13 @@ impl Router {
                     None,
                 )
                 .await;
+                if self.peer_tier(&peer_id, &self.authorized_issuers())
+                    != Some(PeerTier::TrustedCircle)
+                {
+                    return Err(RouterError::Refused {
+                        reason: "peer trust tier changed before batch dispatch".into(),
+                    });
+                }
                 let result = self.execute_via_peer_batch(peer_id, job.clone()).await;
                 if let Err(error) = &result {
                     self.record_remote_outcome(
@@ -1611,7 +1833,14 @@ impl Router {
         peer_id: PeerId,
         job: SignedManifest<JobSpec>,
         job_timeout: Duration,
+        tier: PeerTier,
     ) -> Result<(JobHandle, JobStream, ReceiptVerification), RouterError> {
+        // Recheck after any catalog/reputation awaits, before opening a stream.
+        if self.peer_tier(&peer_id, &self.authorized_issuers()) != Some(tier) {
+            return Err(RouterError::Refused {
+                reason: "peer trust tier changed before dispatch".into(),
+            });
+        }
         let manifest_hash = job
             .manifest_hash()
             .map_err(|e| RouterError::Relay(format!("manifest hash: {e}")))?;
@@ -1742,6 +1971,18 @@ impl Router {
                         };
                         match event {
                             JobEvent::Output(chunk) if !declared_terminal => {
+                                if tier == PeerTier::PublicPool && chunk.kind != "token" {
+                                    let _ = remote.cancel("unsupported public output").await;
+                                    let (output_commitment, output_chunk_count) = commitment.finalize();
+                                    persist_runtime_outcome(
+                                        &evidence_runtime, &evidence_context,
+                                        EvidenceOutcome::JobMismatch,
+                                        observed_commitment(output_commitment, output_chunk_count),
+                                    ).await;
+                                    yield failed_terminal_event(manifest_hash, output_commitment, output_chunk_count,
+                                        "public provider produced nontext output".into());
+                                    return;
+                                }
                                 if chunk.seq != expected_output_sequence {
                                     let _ = remote.cancel("invalid output sequence").await;
                                     let (output_commitment, output_chunk_count) = commitment.finalize();
@@ -2914,6 +3155,7 @@ struct InboundRelayContext {
     /// When set (Auto mode with implicit local worker), inbound remote jobs
     /// fail closed unless `providing_enabled` is currently `true` in `node.toml`.
     auto_providing_config: Option<Arc<crate::node_config::NodeConfigStore>>,
+    public_config: Option<Arc<crate::node_config::NodeConfigStore>>,
 }
 
 impl InboundRelayContext {
@@ -2941,10 +3183,23 @@ impl InboundRelayContext {
             telemetry: None,
             sharded_route: false,
             auto_providing_config: None,
+            public_config: None,
         }
     }
 
-    fn providing_allowed(&self) -> Result<(), &'static str> {
+    fn providing_allowed(&self, tier: PeerTier) -> Result<(), &'static str> {
+        if tier == PeerTier::PublicPool {
+            return if !self.sharded_route
+                && self
+                    .public_config
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.public_donate_enabled())
+            {
+                Ok(())
+            } else {
+                Err("public donation is disabled or model placement is not local")
+            };
+        }
         if self
             .auto_providing_config
             .as_ref()
@@ -2955,8 +3210,10 @@ impl InboundRelayContext {
         Ok(())
     }
 
-    fn route_label(&self) -> &'static str {
-        if self.sharded_route {
+    fn route_label(&self, tier: PeerTier) -> &'static str {
+        if tier == PeerTier::PublicPool {
+            "public-pool"
+        } else if self.sharded_route {
             crate::shard_plan::ShardTrustTier::TrustedCircle.trust_label()
         } else {
             "local"
@@ -3039,7 +3296,7 @@ async fn prepare_inbound_relay<S>(
     expected_job_id: Option<[u8; 32]>,
     context: &InboundRelayContext,
     admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller) -> Result<S, String>,
-) -> Result<(S, SignedManifest<JobSpec>, String), String> {
+) -> Result<(S, SignedManifest<JobSpec>, String, PeerTier), String> {
     let job: SignedManifest<JobSpec> =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode SignedManifest: {e}"))?;
     job.verify_for_remote_execution()
@@ -3051,7 +3308,11 @@ async fn prepare_inbound_relay<S>(
         return Err("stream job_id does not match signed manifest hash".to_string());
     }
 
-    authorize_inbound_submitter(context, &job, delivering_peer)?;
+    let tier = authorize_inbound_submitter(context, &job, delivering_peer)?;
+    context.providing_allowed(tier).map_err(str::to_string)?;
+    if tier == PeerTier::PublicPool && !is_public_text_job(&job.payload) {
+        return Err("public pool accepts whole-model text-only jobs".into());
+    }
     let config = context.policy.config();
 
     if let JobSpec::Inference(spec) = &job.payload {
@@ -3124,32 +3385,87 @@ async fn prepare_inbound_relay<S>(
     {
         return Err("image inputs are not supported by this peer's model".to_string());
     }
-    context.providing_allowed().map_err(str::to_string)?;
-    if let PolicyDecision::Pause { reason } = context.policy.should_serve(&local_model.model_id, 0)
-    {
-        return Err(pause_reason_string(&reason));
+    context.providing_allowed(tier).map_err(str::to_string)?;
+    if tier == PeerTier::PublicPool && !crate::registry::public_text_capabilities(local_model) {
+        return Err("public donation requires a text-generation backend".into());
     }
+    if tier == PeerTier::PublicPool
+        && !public_model_approved(
+            context,
+            &local_model.model_id,
+            &local_model.model_cid.to_hex(),
+        )
+    {
+        return Err("model not approved for public donation".into());
+    }
+    inbound_policy_allows(context, tier, &local_model.model_id)?;
 
     let model_id = local_model.model_id.clone();
-    let slot = admit_slot(&context.slots, QueueCaller::Peer(delivering_peer))?;
+    let caller = match tier {
+        PeerTier::Local => QueueCaller::Local,
+        PeerTier::TrustedCircle => QueueCaller::TrustedCircle(delivering_peer),
+        PeerTier::PublicPool => QueueCaller::PublicPool(delivering_peer),
+    };
+    let slot = admit_slot(&context.slots, caller)?;
     context.replay_cache.admit(&job, manifest_hash).await?;
 
-    Ok((slot, job, model_id))
+    Ok((slot, job, model_id, tier))
 }
 
-/// Attribution and authorization are separate requirements. Except for the
-/// explicit insecure development escape hatch, a remote submitter must be
-/// operator-authorized AND use that same identity on libp2p.
+/// Attribution and authorization remain separate. The daemon never treats
+/// the insecure legacy development flag as a public-pool opt-in.
 fn authorize_inbound_submitter(
     context: &InboundRelayContext,
     job: &SignedManifest<JobSpec>,
     delivering_peer: PeerId,
-) -> Result<(), String> {
-    let config = context.policy.config();
-    let authorized = context.policy.is_authorized_submitter(&job.signer_pubkey);
+) -> Result<PeerTier, String> {
     let peer_bound = signer_matches_peer(&job.signer_pubkey, delivering_peer);
-    if !authorized || (!config.allow_unauthenticated_jobs && !peer_bound) {
-        return Err("submitter not authorized or signer does not match delivering PeerId".into());
+    if peer_bound
+        && context
+            .policy
+            .is_explicitly_enrolled_submitter(&job.signer_pubkey)
+    {
+        return Ok(PeerTier::TrustedCircle);
+    }
+    if peer_bound
+        && context
+            .public_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.public_donate_enabled())
+    {
+        return Ok(PeerTier::PublicPool);
+    }
+    // Compatibility for existing library-only development handlers. The
+    // daemon always attaches public_config and never takes this branch.
+    if cfg!(test)
+        && context.public_config.is_none()
+        && context.policy.config().allow_unauthenticated_jobs
+    {
+        return Ok(PeerTier::TrustedCircle);
+    }
+    Err("submitter not authorized or signer does not match delivering PeerId".into())
+}
+
+fn public_model_approved(context: &InboundRelayContext, model_id: &str, cid: &str) -> bool {
+    context.public_config.as_ref().is_some_and(|cfg| {
+        let cfg = cfg.snapshot();
+        cfg.is_public_model_approved(model_id) || cfg.is_public_model_approved(cid)
+    })
+}
+
+fn inbound_policy_allows(
+    context: &InboundRelayContext,
+    tier: PeerTier,
+    model_id: &str,
+) -> Result<(), String> {
+    if tier == PeerTier::PublicPool {
+        // The public model allowlist is independent of the circle policy's
+        // serve_models; power, thermal, time and manual pauses still apply.
+        if context.policy.remote_compute_paused() {
+            return Err("public compute is paused".into());
+        }
+    } else if let PolicyDecision::Pause { reason } = context.policy.should_serve(model_id, 0) {
+        return Err(pause_reason_string(&reason));
     }
     Ok(())
 }
@@ -3168,6 +3484,7 @@ fn recheck_queued_inbound(
     job: &SignedManifest<JobSpec>,
     delivering_peer: PeerId,
     model_id: &str,
+    tier: PeerTier,
     holding_slot: bool,
 ) -> Result<(), String> {
     if job
@@ -3176,16 +3493,24 @@ fn recheck_queued_inbound(
     {
         return Err(QUEUED_MANIFEST_EXPIRED_REASON.to_string());
     }
-    authorize_inbound_submitter(context, job, delivering_peer)
+    let current_tier = authorize_inbound_submitter(context, job, delivering_peer)
         .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
+    if current_tier != tier {
+        return Err("policy: peer authorization changed while queued".into());
+    }
+    if tier == PeerTier::PublicPool
+        && !matches!(&job.payload, JobSpec::Inference(spec) if public_model_approved(context, model_id, &spec.model_cid))
+    {
+        return Err("policy: model not approved for public donation".into());
+    }
     context
-        .providing_allowed()
+        .providing_allowed(tier)
         .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
-    if let PolicyDecision::Pause { reason } = context.policy.should_serve(model_id, 0) {
-        return Err(format!(
-            "{POLICY_REFUSAL_PREFIX}{}",
-            pause_reason_string(&reason)
-        ));
+    inbound_policy_allows(context, tier, model_id)
+        .map_err(|reason| format!("{POLICY_REFUSAL_PREFIX}{reason}"))?;
+    if matches!(&job.payload, JobSpec::Inference(spec) if spec.max_tokens.is_none_or(|n| n == 0 || n > context.policy.config().remote_max_tokens_ceiling()))
+    {
+        return Err("policy: remote max_tokens ceiling changed".into());
     }
     if holding_slot && !context.slots.remote_dispatch_allowed() {
         return Err(queue::REMOTE_CLOSED_REASON.to_string());
@@ -3198,12 +3523,13 @@ const QUEUED_MANIFEST_EXPIRED_REASON: &str = "busy: manifest expired while queue
 /// A queued remote job reached the requester's whole-job deadline.
 const QUEUED_DEADLINE_REASON: &str = "busy: remote job deadline reached while queued";
 
-/// v1 batch admission: a free slot right now, or an immediate busy refusal.
-/// The batch protocol has no channel to report queue progress.
-fn admit_batch_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<SlotPermit, String> {
+/// v1 batch admission is immediate except when higher-tier work can reclaim
+/// an active public lease. Only that bounded preemption wait is supported;
+/// the batch protocol has no channel to report queue progress.
+fn admit_batch_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<Admission, String> {
     slots
-        .try_acquire(caller)
-        .ok_or_else(|| "busy: max concurrent remote jobs reached".to_string())
+        .admit_batch(caller)
+        .map_err(|rejection| rejection.to_string())
 }
 
 /// v2 live admission: a free slot or a bounded place in line.
@@ -3234,7 +3560,7 @@ pub fn make_inbound_relay_handlers(
 /// Build v1 and v2 inbound relay handlers on `queue`, the same slot queue
 /// the daemon's [`Router`] dispatches local work through
 /// ([`Router::with_slot_queue`]), so local and remote jobs share one set of
-/// execution slots and one fair waiting line.
+/// execution slots and one tier-prioritized waiting line.
 pub fn make_inbound_relay_handlers_with_queue(
     worker: Arc<dyn DynWorker>,
     registry: Arc<ModelRegistry>,
@@ -3285,6 +3611,39 @@ pub fn make_inbound_relay_handlers_with_providing_gate(
     context.sharded_route = sharded_route;
     context.auto_providing_config = auto_providing_config;
     inbound_relay_handlers(context)
+}
+
+/// Production relay entry point: live public and circle consent are separate,
+/// and signer-to-transport binding is mandatory for both tiers.
+#[allow(clippy::too_many_arguments)]
+pub fn make_inbound_relay_handlers_with_public_config(
+    worker: Arc<dyn DynWorker>,
+    registry: Arc<ModelRegistry>,
+    policy: Arc<PolicyEngine>,
+    queue: Arc<SlotQueue>,
+    telemetry: Arc<crate::ollama::TelemetryTracker>,
+    sharded_route: bool,
+    auto_providing_config: Option<Arc<crate::node_config::NodeConfigStore>>,
+    public_config: Arc<crate::node_config::NodeConfigStore>,
+) -> InboundRelayHandlers {
+    let mut context = InboundRelayContext::with_queue(worker, registry, policy, queue);
+    context.telemetry = Some(telemetry);
+    context.sharded_route = sharded_route;
+    context.auto_providing_config = auto_providing_config;
+    context.public_config = Some(public_config);
+    inbound_relay_handlers(context)
+}
+
+fn sanitize_public_event(tier: PeerTier, event: &mut JobEvent) {
+    if tier == PeerTier::PublicPool {
+        match event {
+            JobEvent::Final {
+                error: Some(error), ..
+            } => *error = "public inference failed".into(),
+            JobEvent::Progress(progress) => progress.message = None,
+            _ => {}
+        }
+    }
 }
 
 fn inbound_done_reason(completion: &Completion, error: Option<&String>) -> &'static str {
@@ -3344,7 +3703,7 @@ fn make_inbound_relay_stream_handler_with_context(
                 Ok(execution) => execution,
                 Err(_) => Err("remote job deadline reached before acceptance".to_string()),
             };
-            let (admission, job, model_id) = match execution {
+            let (admission, job, model_id, tier) = match execution {
                 Ok(execution) => execution,
                 Err(reason) => {
                     let reason = bounded_reason(&reason);
@@ -3364,9 +3723,16 @@ fn make_inbound_relay_stream_handler_with_context(
                 }
             };
 
-            let route_label = context.route_label();
+            let route_label = context.route_label(tier);
             let telemetry_guard = context.telemetry.as_ref().map(|tracker| {
-                let guard = tracker.begin("circle", &model_id);
+                let guard = tracker.begin(
+                    if tier == PeerTier::PublicPool {
+                        "public"
+                    } else {
+                        "circle"
+                    },
+                    &model_id,
+                );
                 guard.set_routed(&model_id, Some(route_label), Some(route_label));
                 guard
             });
@@ -3399,7 +3765,8 @@ fn make_inbound_relay_stream_handler_with_context(
                 Admission::Queued(mut ticket) => {
                     // Accept at once so the requester's acceptance timer
                     // stops, then report the position until a slot frees.
-                    let accepted = send_live_handler_frame_before(
+                    let accepted = send_pending_frame_before(
+                        tier,
                         &frames,
                         frame(sequence, JobRelayStreamFrameKind::Accepted),
                         deadline,
@@ -3439,7 +3806,7 @@ fn make_inbound_relay_stream_handler_with_context(
                             else {
                                 return;
                             };
-                            if !send_live_handler_frame_before(&frames, update, deadline).await {
+                            if !send_pending_frame_before(tier, &frames, update, deadline).await {
                                 return;
                             }
                             sequence += 1;
@@ -3455,7 +3822,7 @@ fn make_inbound_relay_stream_handler_with_context(
                                     if let Some(guard) = telemetry_guard {
                                         guard.fail("busy");
                                     }
-                                    let _ = send_live_handler_frame_before(
+                                    let _ = send_pending_frame_before(tier,
                                         &frames,
                                         frame(sequence, JobRelayStreamFrameKind::Failed {
                                             reason: "busy: slot queue closed".to_string(),
@@ -3474,12 +3841,13 @@ fn make_inbound_relay_stream_handler_with_context(
                                     &job,
                                     delivering_peer,
                                     &model_id,
+                                    tier,
                                     false,
                                 ) {
                                     if let Some(guard) = telemetry_guard {
                                         guard.fail("refused");
                                     }
-                                    let _ = send_live_handler_frame_before(
+                                    let _ = send_pending_frame_before(tier,
                                         &frames,
                                         frame(sequence, JobRelayStreamFrameKind::Failed {
                                             reason: bounded_reason(&reason),
@@ -3503,7 +3871,7 @@ fn make_inbound_relay_stream_handler_with_context(
                                 } else {
                                     QUEUED_DEADLINE_REASON
                                 };
-                                let _ = send_live_handler_frame_before(
+                                let _ = send_pending_frame_before(tier,
                                     &frames,
                                     frame(sequence, JobRelayStreamFrameKind::Failed {
                                         reason: reason.to_string(),
@@ -3525,12 +3893,13 @@ fn make_inbound_relay_stream_handler_with_context(
                 // checked again before it reaches the worker. Returning
                 // drops the slot permit, which passes the slot on.
                 if let Err(reason) =
-                    recheck_queued_inbound(&context, &job, delivering_peer, &model_id, true)
+                    recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)
                 {
                     if let Some(guard) = telemetry_guard {
                         guard.fail("refused");
                     }
-                    let _ = send_live_handler_frame_before(
+                    let _ = send_pending_frame_before(
+                        tier,
                         &frames,
                         frame(
                             sequence,
@@ -3547,10 +3916,30 @@ fn make_inbound_relay_stream_handler_with_context(
                 let Some(update) = progress_frame(sequence, queue::dispatched_progress()) else {
                     return;
                 };
-                if !send_live_handler_frame_before(&frames, update, deadline).await {
+                if !send_pending_frame_before(tier, &frames, update, deadline).await {
                     return;
                 }
                 sequence += 1;
+            }
+
+            if sequence == 0 {
+                if let Err(reason) =
+                    recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)
+                {
+                    let _ = send_pending_frame_before(
+                        tier,
+                        &frames,
+                        frame(
+                            sequence,
+                            JobRelayStreamFrameKind::Rejected {
+                                reason: bounded_reason(&reason),
+                            },
+                        ),
+                        deadline,
+                    )
+                    .await;
+                    return;
+                }
             }
 
             // Keep the usual rejection behavior for fast dispatch failures.
@@ -3559,17 +3948,31 @@ fn make_inbound_relay_stream_handler_with_context(
             let mut loading =
                 tokio::time::interval_at(TokioInstant::now() + keepalive_every, keepalive_every);
             loading.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let dispatch = timeout_at(deadline, context.worker.execute_boxed(job));
+            let public = tier == PeerTier::PublicPool;
+            let preemption = _permit.preemption_signal();
+            let dispatch = timeout_at(
+                deadline,
+                dispatch_with_public_pool(public, || context.worker.execute_boxed(job)),
+            );
             tokio::pin!(dispatch);
             let (handle, mut stream) = loop {
                 let kind = tokio::select! {
                     biased;
                     _ = controls.recv() => return,
                     _ = frames.closed() => return,
+                    _ = queue::wait_for_preemption(preemption.clone()) => {
+                        let kind = if sequence == 0 {
+                            JobRelayStreamFrameKind::Rejected { reason: "busy: public job preempted".into() }
+                        } else {
+                            JobRelayStreamFrameKind::Failed { reason: "busy: public job preempted".into() }
+                        };
+                        let _ = frames.try_send(frame(sequence, kind));
+                        return;
+                    }
                     result = &mut dispatch => {
                         let reason = match result {
                             Ok(Ok(execution)) => break execution,
-                            Ok(Err(error)) => bounded_reason(&format!("local worker dispatch failed: {error}")),
+                            Ok(Err(error)) => if public { "public inference dispatch failed".into() } else { bounded_reason(&format!("local worker dispatch failed: {error}")) },
                             Err(_) => "remote job deadline reached during dispatch".to_string(),
                         };
                         if let Some(guard) = telemetry_guard {
@@ -3580,7 +3983,7 @@ fn make_inbound_relay_stream_handler_with_context(
                         } else {
                             JobRelayStreamFrameKind::Failed { reason }
                         };
-                        let _ = send_live_handler_frame_before(&frames, frame(sequence, kind), deadline).await;
+                        let _ = send_pending_frame_before(tier, &frames, frame(sequence, kind), deadline).await;
                         return;
                     }
                     _ = loading.tick() => {
@@ -3599,13 +4002,15 @@ fn make_inbound_relay_stream_handler_with_context(
                         }
                     }
                 };
-                if !send_live_handler_frame_before(&frames, frame(sequence, kind), deadline).await {
+                if !send_pending_frame_before(tier, &frames, frame(sequence, kind), deadline).await
+                {
                     return;
                 }
                 sequence += 1;
             };
             if sequence == 0 {
-                if !send_live_handler_frame_before(
+                if !send_pending_frame_before(
+                    tier,
                     &frames,
                     frame(sequence, JobRelayStreamFrameKind::Accepted),
                     deadline,
@@ -3626,6 +4031,15 @@ fn make_inbound_relay_stream_handler_with_context(
             let mut keepalive_at = TokioInstant::now() + keepalive_every;
             loop {
                 tokio::select! {
+                    biased;
+                    _ = queue::wait_for_preemption(preemption.clone()) => {
+                        handle.cancel();
+                        let _ = frames.try_send(frame(sequence, JobRelayStreamFrameKind::Failed { reason: "busy: public job preempted".into() }));
+                        // Dropping the worker stream closes the backend request
+                        // before the shared permit is released.
+                        drop(stream);
+                        return;
+                    }
                     _ = tokio::time::sleep_until(deadline) => {
                         if let Some(guard) = telemetry_guard {
                             guard.fail("timeout");
@@ -3646,6 +4060,11 @@ fn make_inbound_relay_stream_handler_with_context(
                     // the worker's own first-token and inter-token watchdogs
                     // still bound a hung backend.
                     _ = tokio::time::sleep_until(keepalive_at) => {
+                        if public && (context.providing_allowed(tier).is_err() || context.policy.remote_compute_paused()) {
+                            handle.cancel();
+                            let _ = frames.try_send(frame(sequence, JobRelayStreamFrameKind::Failed { reason: "policy: public compute paused".into() }));
+                            return;
+                        }
                         let progress = ProgressUpdate {
                             kind: if saw_output { "keepalive" } else { "prefill" }.to_string(),
                             fraction: None,
@@ -3655,7 +4074,11 @@ fn make_inbound_relay_stream_handler_with_context(
                             handle.cancel();
                             return;
                         };
-                        if !send_live_handler_frame_before(&frames, update, deadline).await {
+                        if !tokio::select! {
+                            biased;
+                            _ = queue::wait_for_preemption(preemption.clone()) => false,
+                            sent = send_live_handler_frame_before(&frames, update, deadline) => sent,
+                        } {
                             handle.cancel();
                             return;
                         }
@@ -3666,10 +4089,12 @@ fn make_inbound_relay_stream_handler_with_context(
                         match control.map(|control| control.kind) {
                             Some(JobRelayStreamControlKind::Cancel { .. }) => {
                                 handle.cancel();
+                                if public { return; }
                             }
                             None => {
                                 controls_open = false;
                                 handle.cancel();
+                                if public { return; }
                             }
                             Some(JobRelayStreamControlKind::ReceiptAck) => {
                                 handle.cancel();
@@ -3678,9 +4103,16 @@ fn make_inbound_relay_stream_handler_with_context(
                         }
                     }
                     event = futures::StreamExt::next(&mut stream) => {
-                        let Some(event) = event else {
+                        let Some(mut event) = event else {
                             break;
                         };
+                        sanitize_public_event(tier, &mut event);
+                        if public && matches!(&event, JobEvent::Output(chunk) if chunk.kind != "token") {
+                            handle.cancel();
+                            let _ = frames.try_send(frame(sequence, JobRelayStreamFrameKind::Failed { reason: "public inference produced unsupported output".into() }));
+                            drop(stream);
+                            return;
+                        }
                         let terminal = matches!(event, JobEvent::Final { .. });
                         if saw_terminal {
                             handle.cancel();
@@ -3722,12 +4154,16 @@ fn make_inbound_relay_stream_handler_with_context(
                                 return;
                             }
                         };
-                        if !send_live_handler_frame_before(&frames, JobRelayStreamFrame {
-                            schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
-                            job_id: open.job_id,
-                            sequence,
-                            kind: JobRelayStreamFrameKind::Event { payload, terminal },
-                        }, deadline).await {
+                        if !tokio::select! {
+                            biased;
+                            _ = queue::wait_for_preemption(preemption.clone()) => false,
+                            sent = send_live_handler_frame_before(&frames, JobRelayStreamFrame {
+                                schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+                                job_id: open.job_id,
+                                sequence,
+                                kind: JobRelayStreamFrameKind::Event { payload, terminal },
+                            }, deadline) => sent,
+                        } {
                             handle.cancel();
                             return;
                         }
@@ -3761,7 +4197,21 @@ fn make_inbound_relay_stream_handler_with_context(
                 return;
             }
 
-            match timeout_at(deadline, handle.finish()).await {
+            let receipt_result = tokio::select! {
+                biased;
+                _ = queue::wait_for_preemption(preemption.clone()) => return,
+                receipt = timeout_at(deadline, handle.finish()) => receipt,
+            };
+            // Public inference is finished; do not reserve GPU slots while
+            // a slow peer receives an already computed receipt.
+            let _permit = if public {
+                drop(stream);
+                drop(_permit);
+                None
+            } else {
+                Some(_permit)
+            };
+            match receipt_result {
                 Err(_) => {
                     if let Some(guard) = telemetry_guard {
                         guard.fail("timeout");
@@ -3826,9 +4276,11 @@ fn make_inbound_relay_stream_handler_with_context(
                             job_id: open.job_id,
                             sequence,
                             kind: JobRelayStreamFrameKind::Failed {
-                                reason: bounded_reason(&format!(
-                                    "worker produced no receipt: {error}"
-                                )),
+                                reason: if public {
+                                    "public inference receipt unavailable".into()
+                                } else {
+                                    bounded_reason(&format!("worker produced no receipt: {error}"))
+                                },
                             },
                         },
                         deadline,
@@ -3850,6 +4302,21 @@ fn bounded_reason(reason: &str) -> String {
         end -= 1;
     }
     reason[..end].to_string()
+}
+
+// A public waiter may already own a newly granted permit in its ticket.
+// Avoid holding that permit (or a cold-load lease) behind network backpressure.
+async fn send_pending_frame_before(
+    tier: PeerTier,
+    frames: &tokio::sync::mpsc::Sender<JobRelayStreamFrame>,
+    frame: JobRelayStreamFrame,
+    deadline: TokioInstant,
+) -> bool {
+    if tier == PeerTier::PublicPool {
+        TokioInstant::now() < deadline && frames.try_send(frame).is_ok()
+    } else {
+        send_live_handler_frame_before(frames, frame, deadline).await
+    }
 }
 
 async fn send_live_handler_frame_before(
@@ -3895,26 +4362,47 @@ fn make_inbound_relay_handler_with_context_and_timeout(
         let context = context.clone();
         Box::pin(async move {
             let deadline = TokioInstant::now() + job_timeout;
-            let route_label = context.route_label();
             let execution = timeout_at(deadline, async {
-                let (permit, job, model_id) =
+                let (admission, job, model_id, tier) =
                     prepare_inbound_relay(delivering_peer, bytes, None, &context, admit_batch_slot)
                         .await?;
+                let permit = match admission {
+                    Admission::Ready(permit) => permit,
+                    Admission::Queued(mut ticket) => {
+                        let expiry = job.expires_at.map(|expires_at| TokioInstant::now() + (expires_at - chrono::Utc::now()).to_std().unwrap_or_default());
+                        let wait_deadline = ticket.wait_deadline(Some(expiry.map_or(deadline, |expiry| expiry.min(deadline))));
+                        loop {
+                            match timeout_at(wait_deadline, ticket.next_update()).await {
+                                Ok(TicketUpdate::Granted(permit)) => break permit,
+                                Ok(TicketUpdate::Moved(_)) => continue,
+                                Ok(TicketUpdate::Closed) => return Err("busy: slot queue closed".into()),
+                                Err(_) => return Err(QUEUE_WAIT_TIMEOUT_REASON.into()),
+                            }
+                        }
+                    }
+                };
+                recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)?;
+                let route_label = context.route_label(tier);
                 let telemetry_guard = context.telemetry.as_ref().map(|tracker| {
-                    let guard = tracker.begin("circle", &model_id);
+                    let guard = tracker.begin(if tier == PeerTier::PublicPool { "public" } else { "circle" }, &model_id);
                     guard.set_routed(&model_id, Some(route_label), Some(route_label));
                     guard
                 });
-                let (handle, stream) = match context.worker.execute_boxed(job).await {
+                let dispatch = dispatch_with_public_pool(tier == PeerTier::PublicPool, || context.worker.execute_boxed(job));
+                let (handle, stream) = match tokio::select! {
+                    biased;
+                    _ = queue::wait_for_preemption(permit.preemption_signal()) => return Err("busy: public job preempted".into()),
+                    result = dispatch => result,
+                } {
                     Ok(exec) => exec,
                     Err(error) => {
                         if let Some(guard) = telemetry_guard {
                             guard.fail("dispatch_error");
                         }
-                        return Err(format!("local worker dispatch failed: {error}"));
+                        return Err(if tier == PeerTier::PublicPool { "public inference dispatch failed".into() } else { format!("local worker dispatch failed: {error}") });
                     }
                 };
-                Ok((permit, handle, stream, telemetry_guard))
+                Ok((permit, handle, stream, telemetry_guard, tier))
             })
             .await;
             let execution = match execution {
@@ -3924,7 +4412,7 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             // Keep the shared validator's permit alive through the entire v1
             // batch drain and receipt/response encoding, matching the legacy
             // handler's semaphore lifetime.
-            let (_permit, handle, mut stream, telemetry_guard) = match execution {
+            let (permit, handle, mut stream, telemetry_guard, tier) = match execution {
                 Ok(execution) => execution,
                 Err(reason) => {
                     warn!(%reason, "relay: rejecting inbound batch request");
@@ -3936,8 +4424,29 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             let mut final_completion_tokens: Option<u64> = None;
             let mut final_done_reason: &'static str = "stop";
             loop {
-                match timeout_at(deadline, futures::StreamExt::next(&mut stream)).await {
-                    Ok(Some(event)) => {
+                match tokio::select! {
+                    biased;
+                    _ = queue::wait_for_preemption(permit.preemption_signal()) => {
+                        handle.cancel();
+                        // Dropping the worker stream closes the backend request
+                        // before the shared permit is released.
+                        drop(stream);
+                        return JobRelayResponse::Err { reason: "busy: public job preempted".into() };
+                    }
+                    event = timeout_at(deadline, futures::StreamExt::next(&mut stream)) => event,
+                } {
+                    Ok(Some(mut event)) => {
+                        sanitize_public_event(tier, &mut event);
+                        if tier == PeerTier::PublicPool
+                            && matches!(&event, JobEvent::Output(chunk) if chunk.kind != "token")
+                        {
+                            handle.cancel();
+                            drop(stream);
+                            drop(handle);
+                            return JobRelayResponse::Err {
+                                reason: "public inference produced unsupported output".into(),
+                            };
+                        }
                         match &event {
                             JobEvent::Output(_) => {
                                 if let Some(guard) = telemetry_guard.as_ref() {
@@ -4011,7 +4520,7 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             if let Some(guard) = telemetry_guard {
                 guard.finish(
                     final_done_reason,
-                    Some(route_label),
+                    Some(context.route_label(tier)),
                     final_completion_tokens,
                 );
             }
@@ -4039,3 +4548,494 @@ fn signer_matches_peer(signer_pubkey_hex: &str, delivering_peer: PeerId) -> bool
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod public_pool_tests {
+    use super::*;
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+    use crate::policy::{PolicyConfig, PolicyState};
+    use crate::registry::DhtTransport;
+    use phase_manifest::ManifestBuilder;
+    use phase_protocol::{ChatMessage, ChatRole, InferenceJobSpec, SamplingParams};
+
+    #[derive(Default)]
+    struct TestTransport(std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>);
+    #[async_trait::async_trait]
+    impl DhtTransport for TestTransport {
+        async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> anyhow::Result<()> {
+            self.0.lock().unwrap().insert(key, value);
+            Ok(())
+        }
+
+        async fn get_record(&self, key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+    }
+
+    fn text_job() -> JobSpec {
+        JobSpec::Inference(InferenceJobSpec {
+            model_cid: ModelCid([1; 32]).to_hex(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+                images: vec![],
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            }],
+            prompt: None,
+            resume_from: None,
+            sampling: SamplingParams::default(),
+            max_tokens: Some(32),
+            stream: true,
+            tools: vec![],
+            tool_choice: None,
+            parallel_tool_calls: None,
+        })
+    }
+
+    fn sign(identity: &NodeIdentity, job: JobSpec) -> SignedManifest<JobSpec> {
+        ManifestBuilder::new(job)
+            .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+            .sign_with(identity)
+            .unwrap()
+    }
+
+    async fn context(donate: bool, policy: PolicyConfig) -> InboundRelayContext {
+        let registry = Arc::new(ModelRegistry::new(
+            NodeIdentity::generate(),
+            Arc::new(TestTransport::default()),
+        ));
+        registry
+            .advertise_loaded(ModelCapabilities::now(
+                "test-model",
+                ModelCid([1; 32]),
+                "Q4_K_M",
+                4096,
+                1,
+                "llama.cpp",
+            ))
+            .await
+            .unwrap();
+        let policy = Arc::new(PolicyEngine::new_for_tests(policy, PolicyState::default()));
+        let mut context =
+            InboundRelayContext::new(Arc::new(crate::echo::EchoWorker::new()), registry, policy);
+        context.public_config = Some(NodeConfigStore::in_memory(NodeConfig {
+            public_donate_enabled: donate,
+            approved_provide_models: vec!["test-model".into()],
+            ..NodeConfig::default()
+        }));
+        context.auto_providing_config = context.public_config.clone();
+        context
+    }
+
+    #[tokio::test]
+    async fn explicit_public_consent_is_independent_of_circle_sharing() {
+        let client = NodeIdentity::generate();
+        let manifest = sign(&client, text_job());
+        let policy = PolicyConfig {
+            serve_models: vec![],
+            ..PolicyConfig::default()
+        };
+        let context = context(true, policy).await;
+        assert!(
+            !context
+                .public_config
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .providing_enabled
+        );
+        let result = prepare_inbound_relay(
+            node_identity_peer_id(&client),
+            serde_json::to_vec(&manifest).unwrap(),
+            None,
+            &context,
+            admit_live_slot,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Ok((Admission::Ready(_), _, _, PeerTier::PublicPool))
+        ));
+        context
+            .public_config
+            .as_ref()
+            .unwrap()
+            .set_public_donate_enabled(false)
+            .unwrap();
+        assert!(
+            authorize_inbound_submitter(&context, &manifest, node_identity_peer_id(&client))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn tier_assignment_respects_live_config_and_explicit_circle_enrollment() {
+        let enrolled = NodeIdentity::generate();
+        let stranger = NodeIdentity::generate();
+        let circle_job = sign(&enrolled, text_job());
+        let public_job = sign(&stranger, text_job());
+        let policy = PolicyConfig {
+            authorized_submitters: vec![circle_job.signer_pubkey.clone()],
+            allow_unauthenticated_jobs: true, // must never expand production permissions
+            ..PolicyConfig::default()
+        };
+        let context = context(false, policy).await;
+        assert_eq!(
+            authorize_inbound_submitter(&context, &circle_job, node_identity_peer_id(&enrolled)),
+            Ok(PeerTier::TrustedCircle)
+        );
+        assert!(authorize_inbound_submitter(
+            &context,
+            &public_job,
+            node_identity_peer_id(&stranger)
+        )
+        .is_err());
+        context
+            .public_config
+            .as_ref()
+            .unwrap()
+            .set_public_donate_enabled(true)
+            .unwrap();
+        assert_eq!(
+            authorize_inbound_submitter(&context, &public_job, node_identity_peer_id(&stranger)),
+            Ok(PeerTier::PublicPool)
+        );
+        assert!(authorize_inbound_submitter(
+            &context,
+            &circle_job,
+            node_identity_peer_id(&stranger)
+        )
+        .is_err());
+        assert!(authorize_inbound_submitter(
+            &context,
+            &public_job,
+            node_identity_peer_id(&enrolled)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn public_text_contract_excludes_tool_history_and_nontext_jobs() {
+        let mut job = text_job();
+        assert!(is_public_text_job(&job));
+        if let JobSpec::Inference(spec) = &mut job {
+            spec.messages[0].role = ChatRole::Tool;
+        }
+        assert!(!is_public_text_job(&job));
+
+        let mut job = text_job();
+        if let JobSpec::Inference(spec) = &mut job {
+            spec.tool_choice = Some(phase_protocol::ToolChoice::None);
+        }
+        assert!(!is_public_text_job(&job));
+        let mut job = text_job();
+        if let JobSpec::Inference(spec) = &mut job {
+            spec.messages[0].images.push("image".into());
+        }
+        assert!(!is_public_text_job(&job));
+
+        let mut job = text_job();
+        if let JobSpec::Inference(spec) = &mut job {
+            spec.messages[0].tool_calls.push(phase_protocol::ToolCall {
+                id: "call".into(),
+                r#type: "function".into(),
+                function: phase_protocol::ToolFunctionCall {
+                    name: "example".into(),
+                    arguments_json: "{}".into(),
+                },
+            });
+        }
+        assert!(!is_public_text_job(&job));
+        assert!(!is_public_text_job(&JobSpec::Embedding(
+            phase_protocol::EmbeddingJobSpec {
+                model_cid: ModelCid([1; 32]).to_hex(),
+                input: vec!["hello".into()],
+            }
+        )));
+        assert!(!is_public_text_job(&JobSpec::Wasm(
+            phase_protocol::WasmJobSpec {
+                module_cid: ModelCid([2; 32]).to_hex(),
+                input: vec![],
+                max_duration_ms: Some(100),
+                max_memory_bytes: Some(1024),
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn public_sharded_or_paused_provider_refused_before_queueing() {
+        let client = NodeIdentity::generate();
+        let manifest = sign(&client, text_job());
+        let mut context = context(true, PolicyConfig::default()).await;
+        context.sharded_route = true;
+        assert!(prepare_inbound_relay(
+            node_identity_peer_id(&client),
+            serde_json::to_vec(&manifest).unwrap(),
+            None,
+            &context,
+            admit_live_slot
+        )
+        .await
+        .is_err());
+        context.sharded_route = false;
+        context.policy.set_manual_pause(true).await;
+        assert!(prepare_inbound_relay(
+            node_identity_peer_id(&client),
+            serde_json::to_vec(&manifest).unwrap(),
+            None,
+            &context,
+            admit_live_slot
+        )
+        .await
+        .is_err());
+        assert_eq!(context.slots.stats().active_slots, 0);
+    }
+
+    #[test]
+    fn public_progress_and_errors_redacted_without_mutating_commitments() {
+        let mut progress = JobEvent::Progress(ProgressUpdate {
+            kind: "model_load".into(),
+            fraction: None,
+            message: Some("backend detail".into()),
+        });
+        sanitize_public_event(PeerTier::PublicPool, &mut progress);
+        assert!(matches!(
+            progress,
+            JobEvent::Progress(ProgressUpdate { message: None, .. })
+        ));
+        let result = JobResult {
+            job_spec_hash: [1; 32],
+            output_commitment: [2; 32],
+            output_chunk_count: 1,
+            completion: Completion::Error,
+            resumption: None,
+            metrics: JobMetrics::default(),
+        };
+        let mut event = JobEvent::Final {
+            result: result.clone(),
+            error: Some("backend detail".into()),
+        };
+        sanitize_public_event(PeerTier::PublicPool, &mut event);
+        assert!(
+            matches!(event, JobEvent::Final { result: actual, error: Some(error) } if actual == result && error == "public inference failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn public_route_requires_consent_and_never_has_stranger_fallbacks() {
+        let transport = Arc::new(TestTransport::default());
+        let own = NodeIdentity::generate();
+        let registry = Arc::new(ModelRegistry::new(own.clone(), transport.clone()));
+        let mut registrations = Vec::new();
+        for _ in 0..2 {
+            let identity = NodeIdentity::generate();
+            let provider = ModelRegistry::new(identity.clone(), transport.clone());
+            provider.set_dht_publish_enabled(false);
+            provider
+                .advertise_loaded(ModelCapabilities::now(
+                    "test-model",
+                    ModelCid([1; 32]),
+                    "Q4_K_M",
+                    4096,
+                    1,
+                    "llama.cpp",
+                ))
+                .await
+                .unwrap();
+            assert!(provider
+                .publish_public_catalog(&NodeConfig {
+                    public_donate_enabled: true,
+                    approved_provide_models: vec!["test-model".into()],
+                    ..Default::default()
+                })
+                .await
+                .unwrap());
+            registrations.push(phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: node_identity_peer_id(&identity),
+                addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                ttl_seconds: 600,
+            });
+        }
+        registry
+            .refresh_public_pool_peers(PeerId::random(), registrations)
+            .await;
+        let config = NodeConfigStore::in_memory(NodeConfig::default());
+        let discovery = Arc::new(
+            Discovery::new(phase_net::DiscoveryConfig {
+                identity: Some(own.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let policy = Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        ));
+        let router = Router::new(None, registry, policy, own, discovery)
+            .with_remote_access(None, true) // legacy flag must NOT opt into public
+            .with_public_config(config.clone());
+        assert!(matches!(
+            router.route("test-model", false).await.via,
+            RouteVia::Refused { .. }
+        ));
+        config.set_public_consume_enabled(true).unwrap();
+        let decision = router.route("test-model", false).await;
+        assert!(matches!(decision.via, RouteVia::Peer { .. }));
+        assert!(decision.fallback_peers.is_empty());
+        assert!(matches!(
+            router.route("test-model", true).await.via,
+            RouteVia::Refused { .. }
+        ));
+        assert!(matches!(
+            router
+                .route_with_capabilities("test-model", false, true, false)
+                .await
+                .0
+                .via,
+            RouteVia::Refused { .. }
+        ));
+        assert!(matches!(
+            router
+                .route_with_capabilities("test-model", false, false, true)
+                .await
+                .0
+                .via,
+            RouteVia::Refused { .. }
+        ));
+        let virtual_model = router.ready_chat_model("auto", false, false).await.unwrap();
+        assert!(virtual_model.decision.fallback_peers.is_empty());
+        config.set_public_consume_enabled(false).unwrap();
+        assert!(router
+            .execute(&decision, sign(&NodeIdentity::generate(), text_job()))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn running_public_batch_yields_slot_to_local_job() {
+        let client = NodeIdentity::generate();
+        let manifest = sign(&client, text_job());
+        let mut context = context(true, PolicyConfig::default()).await;
+        context.worker = Arc::new(crate::echo::EchoWorker {
+            token_delay: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let slots = context.slots.clone();
+        let handler =
+            make_inbound_relay_handler_with_context_and_timeout(context, Duration::from_secs(10));
+        let running = tokio::spawn(async move {
+            handler(
+                node_identity_peer_id(&client),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .await
+        });
+        timeout(Duration::from_secs(2), async {
+            while slots.stats().active_slots == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let Admission::Queued(mut ticket) = slots.admit(QueueCaller::Local).unwrap() else {
+            panic!("local work waits for cooperative preemption");
+        };
+        let response = timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(response, JobRelayResponse::Err { reason } if reason.contains("preempted"))
+        );
+        let permit = timeout(Duration::from_secs(2), async {
+            loop {
+                if let TicketUpdate::Granted(permit) = ticket.next_update().await {
+                    break permit;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(slots.stats().active_slots, 1);
+        drop(permit);
+        assert_eq!(slots.stats().active_slots, 0);
+    }
+    #[tokio::test]
+    async fn running_public_live_relay_yields_slot_to_trusted_circle() {
+        let client = NodeIdentity::generate();
+        let manifest = sign(&client, text_job());
+        let mut context = context(true, PolicyConfig::default()).await;
+        context.worker = Arc::new(crate::echo::EchoWorker {
+            token_delay: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let slots = context.slots.clone();
+        let handler = make_inbound_relay_stream_handler_with_context(context);
+        let (_control_tx, controls) = tokio::sync::mpsc::channel(4);
+        let (frames, mut frame_rx) = tokio::sync::mpsc::channel(8);
+        let open = JobRelayStreamOpen {
+            schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+            job_id: manifest.manifest_hash().unwrap(),
+            payload: serde_json::to_vec(&manifest).unwrap(),
+            deadline_unix_ms: unix_time_ms() + 10_000,
+            idle_timeout_ms: 5_000,
+        };
+        let running = tokio::spawn(handler(
+            node_identity_peer_id(&client),
+            open,
+            controls,
+            frames,
+        ));
+        let accepted = timeout(Duration::from_secs(2), frame_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(accepted.kind, JobRelayStreamFrameKind::Accepted));
+        let Admission::Queued(mut ticket) = slots
+            .admit(QueueCaller::TrustedCircle(PeerId::random()))
+            .unwrap()
+        else {
+            panic!("trusted work waits for public cancellation");
+        };
+        // A token may already be buffered before the trusted arrival.
+        let terminal = timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = frame_rx.recv().await.expect("preemption terminal frame");
+                if !matches!(frame.kind, JobRelayStreamFrameKind::Event { .. }) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(terminal.kind, JobRelayStreamFrameKind::Failed { reason } if reason.contains("preempted"))
+        );
+        timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        let permit = timeout(Duration::from_secs(2), async {
+            loop {
+                if let TicketUpdate::Granted(permit) = ticket.next_update().await {
+                    break permit;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(slots.stats().active_slots, 1);
+        drop(permit);
+        assert_eq!(slots.stats().active_slots, 0);
+    }
+}

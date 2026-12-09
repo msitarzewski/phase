@@ -474,10 +474,11 @@ fn unattached_rpc_peers(proxies: Option<&rpc_peers::RpcPeerProxySet>) -> Vec<Str
         .unwrap_or_default()
 }
 
-/// `X-Lucid-Local-Only` holds against the instance that would serve: one
-/// whose layers run on RPC helpers is refused.
+/// Whole-model local placement (required by public jobs and
+/// `X-Lucid-Local-Only`) holds against the actual instance that would serve:
+/// one whose layers run on RPC helpers is refused.
 fn require_local_instance(model: &LoadedModel, local_only: bool) -> Result<(), WorkerError> {
-    if local_only && model.residency.rpc_layer_offload {
+    if local_only && (model.residency.rpc_layer_offload || model.uses_rpc_offload) {
         return Err(local_only_offload_refused(&model.residency.model_id));
     }
     Ok(())
@@ -1243,7 +1244,7 @@ impl LlamaCppWorker {
                 return Err(WorkerError::Other(reason.clone()));
             }
         };
-        // X-Lucid-Local-Only: never load a plan (or a configured offload)
+        // Whole-model local execution: never load a plan (or a configured offload)
         // that ships activations to helpers; the instance is checked again
         // by the caller.
         let offloads = match &spawn_plan {
@@ -1439,6 +1440,12 @@ impl LlamaCppWorker {
         let mut rpc_endpoints = spawn_config.rpc_servers.clone();
         if let Some(proxies) = &rpc_peer_proxies {
             rpc_endpoints.extend(proxies.rpc_endpoints());
+        }
+        // Recheck the final launch parameters before starting a subprocess.
+        // A public job must never send activations to a helper, even if a
+        // future placement path adds RPC endpoints without marking its plan.
+        if local_only && !rpc_endpoints.is_empty() {
+            return Err(local_only_offload_refused(model_id));
         }
         // Tells the quorum which helpers' own tunnels failed (only those are
         // excluded); with nobody to blame the plan backs off briefly instead.
@@ -2199,6 +2206,12 @@ impl Worker for LlamaCppWorker {
         &self,
         job: SignedManifest<JobSpec>,
     ) -> Result<(JobHandle, JobStream), WorkerError> {
+        let public_pool = crate::router::public_pool_dispatch();
+        if public_pool && !crate::router::is_public_text_job(&job.payload) {
+            return Err(WorkerError::BadManifest(
+                "public pool supports whole-model text inference only".into(),
+            ));
+        }
         let manifest_hash = job
             .manifest_hash()
             .map_err(|e| WorkerError::BadManifest(e.to_string()))?;
@@ -2259,7 +2272,12 @@ impl Worker for LlamaCppWorker {
                     build_completion_request(&inference)
                         .map_err(|e| WorkerError::BadManifest(format!("invalid sampling: {e}")))?
                 };
-                self.require_rpc_offload_allowed()?;
+                // Public donation does not grant access to the cluster, even
+                // when the operator has opted into both modes. The actual
+                // local placement checks below are stricter than the RPC gate.
+                if !public_pool {
+                    self.require_rpc_offload_allowed()?;
+                }
 
                 // Load the model up front so dispatch-time errors are
                 // returned through `WorkerError` rather than as a single
@@ -2274,7 +2292,7 @@ impl Worker for LlamaCppWorker {
                     .cluster_quorum
                     .as_ref()
                     .map(|quorum| quorum.begin_generation(&inference.model_cid));
-                let local_only = crate::router::local_only_dispatch();
+                let local_only = public_pool || crate::router::local_only_dispatch();
                 let model = self
                     .ensure_loaded(&inference.model_cid, false, local_only)
                     .await?;
@@ -5220,3 +5238,58 @@ pub mod rpc_peers;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod public_pool_tests {
+    use super::*;
+    use phase_manifest::ManifestBuilder;
+
+    #[tokio::test]
+    async fn public_execution_refuses_non_text_workloads_before_model_load() {
+        let job = ManifestBuilder::new(JobSpec::Embedding(EmbeddingJobSpec {
+            model_cid: "missing-model".into(),
+            input: vec!["text".into()],
+        }))
+        .sign_with(&NodeIdentity::generate())
+        .unwrap();
+        let worker = LlamaCppWorker::new(NodeIdentity::generate(), LlamaCppConfig::default());
+        let result = crate::router::dispatch_with_public_pool(true, || worker.execute(job)).await;
+        assert!(matches!(
+            result,
+            Err(WorkerError::BadManifest(message)) if message.contains("whole-model text")
+        ));
+        assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_execution_refuses_rpc_placement_even_with_cluster_opt_in() {
+        let worker = LlamaCppWorker::new(
+            NodeIdentity::generate(),
+            LlamaCppConfig {
+                rpc_servers: vec!["127.0.0.1:50052".into()],
+                rpc_cluster_gate: Some(RpcClusterGate::new(|| true)),
+                ..LlamaCppConfig::default()
+            },
+        );
+        let job = ManifestBuilder::new(JobSpec::Inference(InferenceJobSpec {
+            model_cid: "missing-model".into(),
+            messages: Vec::new(),
+            prompt: Some("Hello".into()),
+            resume_from: None,
+            sampling: SamplingParams::default(),
+            max_tokens: Some(8),
+            stream: true,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+        }))
+        .sign_with(&NodeIdentity::generate())
+        .unwrap();
+        let result = crate::router::dispatch_with_public_pool(true, || worker.execute(job)).await;
+        assert!(matches!(
+            result,
+            Err(WorkerError::Other(message)) if message.contains("RPC layer offload")
+        ));
+        assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
+    }
+}

@@ -149,6 +149,10 @@ pub const ADVERTISEMENT_TTL: Duration = Duration::from_secs(15 * 60);
 /// publisher identity, so publishers cannot overwrite a shared model list.
 pub const CATALOG_SERVICE_KEY: &[u8] = b"phase/lucid/catalog/providers/v1";
 pub const CATALOG_KEY_PREFIX: &[u8] = b"phase/lucid/catalog/publisher/v1/";
+const PUBLIC_CATALOG_KEY_PREFIX: &[u8] = b"phase/lucid/public-catalog/publisher/v1/";
+const MAX_PUBLIC_RENDEZVOUS_SERVERS: usize = 16;
+const CATALOG_SIGNING_DOMAIN: &[u8] = b"phase:lucid:model-catalog:v1\0";
+const PUBLIC_CATALOG_SIGNING_DOMAIN: &[u8] = b"phase:lucid:public-model-catalog:v1\0";
 const CATALOG_SCHEMA_VERSION: u32 = 1;
 const MAX_CATALOG_MODELS: usize = 64;
 const MAX_CATALOG_PUBLISHERS: usize = 16;
@@ -1053,8 +1057,8 @@ struct SignedCatalog {
 }
 
 impl SignedCatalog {
-    fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let mut bytes = b"phase:lucid:model-catalog:v1\0".to_vec();
+    fn signing_bytes(&self, domain: &[u8]) -> Result<Vec<u8>> {
+        let mut bytes = domain.to_vec();
         bytes.extend(postcard::to_allocvec(&(
             self.schema_version,
             self.issued_at,
@@ -1066,6 +1070,14 @@ impl SignedCatalog {
     }
 
     fn sign(models: Vec<CatalogModel>, identity: &NodeIdentity) -> Result<Self> {
+        Self::sign_for_domain(models, identity, CATALOG_SIGNING_DOMAIN)
+    }
+
+    fn sign_for_domain(
+        models: Vec<CatalogModel>,
+        identity: &NodeIdentity,
+        domain: &[u8],
+    ) -> Result<Self> {
         let now = unix_ms_now();
         let mut catalog = Self {
             schema_version: CATALOG_SCHEMA_VERSION,
@@ -1077,14 +1089,14 @@ impl SignedCatalog {
         };
         catalog.signature = identity
             .signing_key()
-            .sign(&catalog.signing_bytes()?)
+            .sign(&catalog.signing_bytes(domain)?)
             .to_bytes()
             .to_vec();
-        catalog.validate(peer_id_from_ed25519_pubkey(&catalog.pubkey)?, now)?;
+        catalog.validate(peer_id_from_ed25519_pubkey(&catalog.pubkey)?, now, domain)?;
         Ok(catalog)
     }
 
-    fn validate(&self, publisher: PeerId, now: u64) -> Result<()> {
+    fn validate(&self, publisher: PeerId, now: u64, domain: &[u8]) -> Result<()> {
         if self.schema_version != CATALOG_SCHEMA_VERSION
             || self.models.len() > MAX_CATALOG_MODELS
             || self.issued_at == 0
@@ -1104,11 +1116,23 @@ impl SignedCatalog {
             .try_into()
             .map_err(|_| anyhow!("catalog signature has wrong length"))?;
         VerifyingKey::from_bytes(&self.pubkey)?
-            .verify(&self.signing_bytes()?, &Signature::from_bytes(signature))
+            .verify_strict(
+                &self.signing_bytes(domain)?,
+                &Signature::from_bytes(signature),
+            )
             .context("verify model catalog signature")?;
         let mut identities = std::collections::HashSet::new();
         for model in &self.models {
             model.caps.validate_at(now)?;
+            if domain == PUBLIC_CATALOG_SIGNING_DOMAIN
+                && (!public_text_capabilities(&model.caps)
+                    || model.size_bytes.is_some()
+                    || model.format.is_some())
+            {
+                bail!(
+                    "public catalog must contain text-only compute offers without content metadata"
+                );
+            }
             if !identities.insert(model.caps.model_cid) {
                 bail!("catalog repeats an exact model identity");
             }
@@ -1136,6 +1160,10 @@ impl SignedCatalog {
     }
 
     fn decode(bytes: &[u8], publisher: PeerId, now: u64) -> Result<Self> {
+        Self::decode_for_domain(bytes, publisher, now, CATALOG_SIGNING_DOMAIN)
+    }
+
+    fn decode_for_domain(bytes: &[u8], publisher: PeerId, now: u64, domain: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_CATALOG_BYTES {
             bail!("model catalog exceeds wire size limit");
         }
@@ -1150,7 +1178,7 @@ impl SignedCatalog {
         if !trailing.is_empty() {
             bail!("model catalog contains trailing bytes");
         }
-        catalog.validate(publisher, now)?;
+        catalog.validate(publisher, now, domain)?;
         Ok(catalog)
     }
 }
@@ -1272,6 +1300,31 @@ async fn publish_model_catalog(
     transport
         .put_record(catalog_publisher_key(&publisher), snapshot.encode()?)
         .await
+}
+
+fn public_catalog_publisher_key(publisher: &PeerId) -> Vec<u8> {
+    let mut key = PUBLIC_CATALOG_KEY_PREFIX.to_vec();
+    key.extend(publisher.to_bytes());
+    key
+}
+
+pub(crate) fn public_text_capabilities(caps: &ModelCapabilities) -> bool {
+    // Only real whole-model text backends, not embedding-only or image engines.
+    // A multimodal model can execute a text-only turn.
+    caps.supports_chat()
+        && matches!(
+            caps.backend.as_str(),
+            "llama.cpp" | "llama.cpp-vision" | "mlx"
+        )
+}
+
+/// Randomize a bounded candidate window after deduplication. Random keys
+/// come from libp2p's random PeerId generator, not the advertised PeerIds.
+fn randomize_peer_window(peers: &mut Vec<PeerId>, limit: usize) {
+    peers.sort_unstable();
+    peers.dedup();
+    peers.sort_by_cached_key(|_| PeerId::random());
+    peers.truncate(limit);
 }
 
 fn merge_catalog_models(records: &[CachedCatalogModel], now: u64) -> Vec<NetworkModel> {
@@ -1400,6 +1453,9 @@ pub struct ModelRegistry {
     /// Kademlia provider-set lookups so joined circle providers remain
     /// discoverable even when `CATALOG_SERVICE_KEY` provider lookups miss.
     known_publishers: Arc<std::sync::RwLock<Option<KnownPublishersProvider>>>,
+    /// Rendezvous-sourced public offers, isolated from trusted-circle DHT
+    /// advertisements. Every row is signed in a separate public domain.
+    public_pool_catalog: std::sync::RwLock<HashMap<PeerId, Vec<CachedCatalogModel>>>,
     /// Short-TTL, bounded cache of cryptographically verified, conflict-free
     /// alias→CID resolutions to avoid repeating WAN DHT lookups on every
     /// `/api/chat` request.
@@ -1503,10 +1559,246 @@ impl ModelRegistry {
             .ok()
             .and_then(|slot| slot.as_ref().map(|f| f()))
             .unwrap_or_default();
+        // Compare the full operator-owned membership, not a random subset.
+        // Sampling here would invalidate the refresh cache on every call.
         peers.sort_unstable();
         peers.dedup();
-        peers.truncate(MAX_CATALOG_PUBLISHERS);
         peers
+    }
+
+    /// Publish explicitly approved text compute capacity using a domain and
+    /// DHT key separate from the ordinary circle catalog. Never advertise
+    /// content-serving metadata or installed-only aliases here.
+    pub async fn publish_public_catalog(
+        &self,
+        config: &crate::node_config::NodeConfig,
+    ) -> Result<bool> {
+        if !config.public_donate_enabled()
+            || self
+                .dht_publish_locked_off
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let now = unix_ms_now();
+        let mut caps: Vec<_> = self
+            .loaded
+            .read()
+            .await
+            .values()
+            .filter(|caps| {
+                (config.is_public_model_approved(&caps.model_id)
+                    || config.is_public_model_approved(&caps.model_cid.to_hex()))
+                    && public_text_capabilities(caps)
+            })
+            .cloned()
+            .collect();
+        caps.sort_by_key(|caps| caps.model_cid.0);
+        caps.truncate(MAX_CATALOG_MODELS);
+        let models = caps
+            .into_iter()
+            .map(|mut caps| {
+                caps.advertised_at = now;
+                caps.valid_until = now + ADVERTISEMENT_TTL.as_millis() as u64;
+                CatalogModel {
+                    caps,
+                    size_bytes: None,
+                    format: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let has_models = !models.is_empty();
+        let catalog =
+            SignedCatalog::sign_for_domain(models, &self.identity, PUBLIC_CATALOG_SIGNING_DOMAIN)?;
+        let publisher = peer_id_from_ed25519_pubkey(&catalog.pubkey)?;
+        self.transport
+            .put_record(public_catalog_publisher_key(&publisher), catalog.encode()?)
+            .await?;
+        Ok(has_models)
+    }
+
+    /// Withdrawal does not turn on private publication or content sharing.
+    /// As with the private catalog, expiry remains the fallback if offline.
+    pub async fn withdraw_public_catalog(&self) -> Result<()> {
+        let catalog = SignedCatalog::sign_for_domain(
+            Vec::new(),
+            &self.identity,
+            PUBLIC_CATALOG_SIGNING_DOMAIN,
+        )?;
+        let publisher = peer_id_from_ed25519_pubkey(&catalog.pubkey)?;
+        self.transport
+            .put_record(public_catalog_publisher_key(&publisher), catalog.encode()?)
+            .await
+    }
+
+    /// Refresh a bounded randomized page of public offers from one explicitly
+    /// queried rendezvous server. Namespace membership alone is not enough:
+    /// every returned provider must publish a valid signer-bound public
+    /// catalog before it is considered a candidate.
+    pub async fn refresh_public_pool_peers(
+        &self,
+        rendezvous_server: PeerId,
+        registrations: Vec<phase_net::discovery::RendezvousPeer>,
+    ) {
+        let own_peer = peer_id_from_ed25519_pubkey(&self.identity.verifying_key().to_bytes()).ok();
+        let now = unix_ms_now();
+        let mut expiry_by_peer = HashMap::<PeerId, u64>::new();
+        for entry in registrations {
+            if entry.namespace != phase_net::discovery::PUBLIC_POOL_NAMESPACE
+                || entry.addresses.is_empty()
+                || entry.ttl_seconds == 0
+                || Some(entry.peer_id) == own_peer
+            {
+                continue;
+            }
+            let expires = now.saturating_add(entry.ttl_seconds.min(CATALOG_TTL.as_secs()) * 1000);
+            expiry_by_peer
+                .entry(entry.peer_id)
+                .and_modify(|previous| {
+                    *previous = (*previous).min(expires);
+                })
+                .or_insert(expires);
+        }
+        let mut peers: Vec<_> = expiry_by_peer.keys().copied().collect();
+        randomize_peer_window(&mut peers, MAX_CATALOG_PUBLISHERS);
+        let mut fetches = stream::iter(peers)
+            .map(|publisher| {
+                let transport = self.transport.clone();
+                async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        transport.get_record(public_catalog_publisher_key(&publisher)),
+                    )
+                    .await;
+                    (publisher, res)
+                }
+            })
+            .buffer_unordered(8);
+
+        let mut models = Vec::new();
+        let mut total_bytes = 0usize;
+        let query = async {
+            while let Some((publisher, fetched)) = fetches.next().await {
+                let Ok(Ok(records)) = fetched else { continue };
+                let mut newest: Option<SignedCatalog> = None;
+                for bytes in records {
+                    let Some(next_bytes) = total_bytes.checked_add(bytes.len()) else {
+                        break;
+                    };
+                    if next_bytes > MAX_CATALOG_TOTAL_BYTES {
+                        return;
+                    }
+                    total_bytes = next_bytes;
+                    if let Ok(record) = SignedCatalog::decode_for_domain(
+                        &bytes,
+                        publisher,
+                        now,
+                        PUBLIC_CATALOG_SIGNING_DOMAIN,
+                    ) {
+                        if newest
+                            .as_ref()
+                            .is_none_or(|previous| record.issued_at > previous.issued_at)
+                        {
+                            newest = Some(record);
+                        }
+                    }
+                }
+                if let Some(catalog) = newest {
+                    let expires_at = catalog.valid_until.min(expiry_by_peer[&publisher]);
+                    models.extend(catalog.models.into_iter().map(|model| CachedCatalogModel {
+                        publisher,
+                        expires_at,
+                        model,
+                    }));
+                }
+            }
+        };
+        let _ = tokio::time::timeout(CATALOG_QUERY_TIMEOUT, query).await;
+        if let Ok(mut cache) = self.public_pool_catalog.write() {
+            cache.retain(|_, models| models.iter().any(|entry| entry.expires_at > now));
+            if cache.contains_key(&rendezvous_server) || cache.len() < MAX_PUBLIC_RENDEZVOUS_SERVERS
+            {
+                cache.insert(rendezvous_server, models);
+            }
+        }
+    }
+
+    pub fn clear_public_pool(&self) {
+        if let Ok(mut catalog) = self.public_pool_catalog.write() {
+            catalog.clear();
+        }
+    }
+
+    pub fn is_public_pool_peer(&self, peer: &PeerId) -> bool {
+        let now = unix_ms_now();
+        self.public_pool_catalog.read().is_ok_and(|catalog| {
+            catalog.values().flatten().any(|entry| {
+                entry.publisher == *peer
+                    && entry.expires_at > now
+                    && entry.model.caps.validate_at(now).is_ok()
+            })
+        })
+    }
+
+    /// Public offers are deliberately not merged into private catalog/alias
+    /// resolution or the blob provider catalog. The router queries these
+    /// only after explicit request-level public consume authorization.
+    pub async fn public_pool_offers(&self) -> Vec<(PeerId, ModelCapabilities)> {
+        let now = unix_ms_now();
+        let mut offers = self
+            .public_pool_catalog
+            .read()
+            .map(|catalog| {
+                let mut seen = HashSet::new();
+                catalog
+                    .values()
+                    .flatten()
+                    .filter(|entry| {
+                        entry.expires_at > now
+                            && entry.model.caps.validate_at(now).is_ok()
+                            && seen.insert((entry.publisher, entry.model.caps.model_cid))
+                    })
+                    .map(|entry| (entry.publisher, entry.model.caps.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        offers.sort_by_cached_key(|_| PeerId::random());
+        offers
+    }
+
+    pub async fn find_public_pool_peers_by_model_id(
+        &self,
+        model_id: &str,
+    ) -> Vec<(PeerId, ModelCapabilities)> {
+        let normalized = normalize_model_alias(model_id).ok();
+        let cid = ModelCid::from_hex(model_id).ok();
+        let offers = self
+            .public_pool_offers()
+            .await
+            .into_iter()
+            .filter(|(_, caps)| {
+                cid == Some(caps.model_cid)
+                    || normalized.as_ref().is_some_and(|alias| {
+                        alias.strip_suffix(":latest").unwrap_or(alias)
+                            == caps
+                                .model_id
+                                .strip_suffix(":latest")
+                                .unwrap_or(&caps.model_id)
+                    })
+            })
+            .collect::<Vec<_>>();
+        // Alias disagreement is not silently resolved to a different model.
+        if cid.is_none()
+            && offers.first().is_some_and(|(_, first)| {
+                offers
+                    .iter()
+                    .any(|(_, caps)| caps.model_cid != first.model_cid)
+            })
+        {
+            Vec::new()
+        } else {
+            offers
+        }
     }
 
     /// Start a catalog discovery sweep in the background unless one is
@@ -1646,13 +1938,15 @@ impl ModelRegistry {
         known_publishers: &[PeerId],
     ) -> Result<(Vec<CachedCatalogModel>, HashSet<PeerId>, HashSet<PeerId>)> {
         let mut publishers = known_publishers.to_vec();
+        // Sample only when starting a refresh, preserving the existing
+        // cache invalidation on actual enrollment changes.
+        randomize_peer_window(&mut publishers, MAX_CATALOG_PUBLISHERS);
         match transport
             .get_provider_peers(CATALOG_SERVICE_KEY.to_vec())
             .await
         {
             Ok(mut discovered) => {
-                discovered.sort_unstable();
-                discovered.dedup();
+                randomize_peer_window(&mut discovered, MAX_CATALOG_PUBLISHERS);
                 for peer in discovered {
                     if !publishers.contains(&peer) {
                         publishers.push(peer);
@@ -1766,6 +2060,7 @@ impl ModelRegistry {
             network_catalog: Arc::new(RwLock::new(NetworkCatalogCache::default())),
             catalog_sweep: Arc::new(Mutex::new(())),
             known_publishers: Arc::new(std::sync::RwLock::new(None)),
+            public_pool_catalog: std::sync::RwLock::new(HashMap::new()),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1850,6 +2145,7 @@ impl ModelRegistry {
             network_catalog: Arc::new(RwLock::new(NetworkCatalogCache::default())),
             catalog_sweep: Arc::new(Mutex::new(())),
             known_publishers: Arc::new(std::sync::RwLock::new(None)),
+            public_pool_catalog: std::sync::RwLock::new(HashMap::new()),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -4252,6 +4548,172 @@ pub fn peer_id_from_ed25519_pubkey(pubkey: &[u8; 32]) -> Result<PeerId> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod public_catalog_tests {
+    use super::*;
+
+    fn text_caps() -> ModelCapabilities {
+        ModelCapabilities::now(
+            "approved:latest",
+            ModelCid([11; 32]),
+            "Q4_K_M",
+            8192,
+            1,
+            "llama.cpp",
+        )
+    }
+
+    #[test]
+    fn public_catalog_is_domain_separated_and_carries_no_content_metadata() {
+        let identity = NodeIdentity::generate();
+        let peer = peer_id_from_ed25519_pubkey(&identity.verifying_key().to_bytes()).unwrap();
+        let model = CatalogModel {
+            caps: text_caps(),
+            size_bytes: None,
+            format: None,
+        };
+        let private = SignedCatalog::sign(vec![model.clone()], &identity)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let public = SignedCatalog::sign_for_domain(
+            vec![model.clone()],
+            &identity,
+            PUBLIC_CATALOG_SIGNING_DOMAIN,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert!(SignedCatalog::decode(&public, peer, unix_ms_now()).is_err());
+        assert!(SignedCatalog::decode_for_domain(
+            &private,
+            peer,
+            unix_ms_now(),
+            PUBLIC_CATALOG_SIGNING_DOMAIN
+        )
+        .is_err());
+        assert!(SignedCatalog::decode_for_domain(
+            &public,
+            peer,
+            unix_ms_now(),
+            PUBLIC_CATALOG_SIGNING_DOMAIN
+        )
+        .is_ok());
+
+        let mut with_blob = model.clone();
+        with_blob.size_bytes = Some(1024);
+        with_blob.format = Some("gguf".into());
+        assert!(SignedCatalog::sign_for_domain(
+            vec![with_blob],
+            &identity,
+            PUBLIC_CATALOG_SIGNING_DOMAIN
+        )
+        .is_err());
+        let mut embedding = model;
+        embedding.caps.backend = LLAMA_CPP_EMBEDDING_BACKEND.into();
+        assert!(SignedCatalog::sign_for_domain(
+            vec![embedding],
+            &identity,
+            PUBLIC_CATALOG_SIGNING_DOMAIN
+        )
+        .is_err());
+    }
+
+    #[derive(Default)]
+    struct CatalogTransport(std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>);
+
+    #[async_trait]
+    impl DhtTransport for CatalogTransport {
+        async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+            self.0.lock().unwrap().insert(key, value);
+            Ok(())
+        }
+
+        async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .into_iter()
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn donation_and_discovery_are_independent_of_private_publication() {
+        let transport = Arc::new(CatalogTransport::default());
+        let donor = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+        let peer = peer_id_from_ed25519_pubkey(&donor.identity.verifying_key().to_bytes()).unwrap();
+        donor.set_dht_publish_enabled(false);
+        donor.advertise_loaded(text_caps()).await.unwrap();
+        let mut private = text_caps();
+        private.model_id = "unapproved".into();
+        private.model_cid = ModelCid([12; 32]);
+        donor.advertise_loaded(private).await.unwrap();
+
+        let config = crate::node_config::NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec!["approved".into()],
+            ..Default::default()
+        };
+        assert!(donor.publish_public_catalog(&config).await.unwrap());
+        assert!(!donor.dht_publish_enabled());
+        assert_eq!(transport.0.lock().unwrap().len(), 1);
+        assert!(transport
+            .0
+            .lock()
+            .unwrap()
+            .contains_key(&public_catalog_publisher_key(&peer)));
+
+        let consumer = ModelRegistry::new(NodeIdentity::generate(), transport.clone());
+        let relay = PeerId::random();
+        let mut registration = phase_net::discovery::RendezvousPeer {
+            namespace: "private".into(),
+            peer_id: peer,
+            addresses: vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+            ttl_seconds: 120,
+        };
+        consumer
+            .refresh_public_pool_peers(relay, vec![registration.clone()])
+            .await;
+        assert!(!consumer.is_public_pool_peer(&peer));
+        registration.namespace = phase_net::discovery::PUBLIC_POOL_NAMESPACE.into();
+        consumer
+            .refresh_public_pool_peers(relay, vec![registration.clone()])
+            .await;
+        assert!(consumer.is_public_pool_peer(&peer));
+        assert_eq!(
+            consumer
+                .find_public_pool_peers_by_model_id("approved")
+                .await
+                .len(),
+            1
+        );
+        assert!(consumer
+            .find_public_pool_peers_by_model_id("unapproved")
+            .await
+            .is_empty());
+        donor.withdraw_public_catalog().await.unwrap();
+        consumer
+            .refresh_public_pool_peers(relay, vec![registration])
+            .await;
+        assert!(!consumer.is_public_pool_peer(&peer));
+    }
+
+    #[test]
+    fn discovery_window_is_bounded_and_uses_fresh_random_order() {
+        let original = (0..128).map(|_| PeerId::random()).collect::<Vec<_>>();
+        let mut candidates = original.clone();
+        candidates.extend(original.iter().copied());
+        randomize_peer_window(&mut candidates, 16);
+        assert_eq!(candidates.len(), 16);
+        assert_eq!(candidates.iter().copied().collect::<HashSet<_>>().len(), 16);
+        assert!(candidates.iter().all(|peer| original.contains(peer)));
+    }
+}
 
 #[cfg(test)]
 mod tests;

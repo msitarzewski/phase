@@ -21,7 +21,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -124,6 +127,14 @@ pub struct NodeConfig {
     /// Explicit user consent to share local compute with authorized peers.
     /// Always `false` on a brand-new machine.
     pub providing_enabled: bool,
+    /// Explicit consent to send whole-model text prompts to public providers.
+    /// Independent of sharing within the Trusted Circle.
+    #[serde(default)]
+    pub public_consume_enabled: bool,
+    /// Explicit consent to donate approved whole-model text capacity to the
+    /// public pool. Never inferred from private sharing or clustering.
+    #[serde(default)]
+    pub public_donate_enabled: bool,
     /// Explicit allowlist of model names/CIDs the user granted permission to
     /// provide to peers. Never implicitly populated by probing disk.
     pub approved_provide_models: Vec<String>,
@@ -205,6 +216,8 @@ impl Default for NodeConfig {
             schema: NODE_CONFIG_SCHEMA,
             onboarding_completed: false,
             providing_enabled: false,
+            public_consume_enabled: false,
+            public_donate_enabled: false,
             approved_provide_models: Vec::new(),
             approved_model_sources: Vec::new(),
             approved_local_models: Vec::new(),
@@ -230,6 +243,36 @@ impl Default for NodeConfig {
 }
 
 impl NodeConfig {
+    pub fn public_consume_enabled(&self) -> bool {
+        self.public_consume_enabled
+    }
+
+    pub fn public_donate_enabled(&self) -> bool {
+        self.public_donate_enabled
+    }
+
+    pub fn set_public_consume_enabled(&mut self, enabled: bool) {
+        self.public_consume_enabled = enabled;
+    }
+
+    pub fn set_public_donate_enabled(&mut self, enabled: bool) {
+        self.public_donate_enabled = enabled;
+    }
+
+    /// Donation still requires an explicitly approved model. The public
+    /// opt-in is not permission to expose every locally imported model.
+    pub fn is_public_model_approved(&self, alias: &str) -> bool {
+        let Ok(alias) = crate::registry::normalize_model_alias(alias) else {
+            return false;
+        };
+        self.approved_provide_models.iter().any(|approved| {
+            crate::registry::normalize_model_alias(approved).is_ok_and(|approved| {
+                approved.strip_suffix(":latest").unwrap_or(&approved)
+                    == alias.strip_suffix(":latest").unwrap_or(&alias)
+            })
+        })
+    }
+
     /// The effective split mode. A manual split always wins, so an operator
     /// who typed one never has it silently replaced; clearing it (or turning
     /// automatic splitting on through [`Self::set_cluster_auto_split`])
@@ -273,6 +316,9 @@ pub struct NodeConfigStore {
     path: Option<PathBuf>,
     config: RwLock<NodeConfig>,
     mutation_lock: tokio::sync::Mutex<()>,
+    /// Process-lifetime mode restriction; direct update closures cannot
+    /// accidentally restore donation on a consume-only / Tor daemon.
+    public_donate_locked_off: AtomicBool,
 }
 
 impl NodeConfigStore {
@@ -310,6 +356,7 @@ impl NodeConfigStore {
             path: Some(resolved),
             config: RwLock::new(config),
             mutation_lock: tokio::sync::Mutex::new(()),
+            public_donate_locked_off: AtomicBool::new(false),
         }))
     }
 
@@ -319,6 +366,7 @@ impl NodeConfigStore {
             path: None,
             config: RwLock::new(config),
             mutation_lock: tokio::sync::Mutex::new(()),
+            public_donate_locked_off: AtomicBool::new(false),
         })
     }
 
@@ -333,6 +381,42 @@ impl NodeConfigStore {
             .clone()
     }
 
+    pub fn public_consume_enabled(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .public_consume_enabled
+    }
+
+    pub fn public_donate_enabled(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .public_donate_enabled
+    }
+
+    pub fn set_public_consume_enabled(&self, enabled: bool) -> Result<NodeConfig> {
+        self.update(|cfg| {
+            cfg.set_public_consume_enabled(enabled);
+            Ok(())
+        })
+    }
+
+    pub fn set_public_donate_enabled(&self, enabled: bool) -> Result<NodeConfig> {
+        self.update(|cfg| {
+            cfg.set_public_donate_enabled(enabled);
+            Ok(())
+        })
+    }
+
+    /// Effective donation stays disabled for this process. Do not silently
+    /// rewrite the operator's saved preference just by starting in this mode.
+    pub fn lock_public_donate_disabled(&self) {
+        let mut config = self.config.write().unwrap_or_else(|e| e.into_inner());
+        self.public_donate_locked_off.store(true, Ordering::Release);
+        config.public_donate_enabled = false;
+    }
+
     /// Apply a validated mutation and atomically persist `node.toml` (`0600`)
     /// before swapping the in-memory copy.
     pub fn update<F>(&self, mutate: F) -> Result<NodeConfig>
@@ -342,6 +426,9 @@ impl NodeConfigStore {
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
         mutate(&mut next)?;
+        if self.public_donate_locked_off.load(Ordering::Acquire) {
+            next.public_donate_enabled = false;
+        }
         validate_node_config(&next)?;
         if let Some(path) = &self.path {
             write_private_toml(path, &next)?;
@@ -574,9 +661,72 @@ mod tests {
         let cfg = NodeConfig::default();
         assert!(!cfg.onboarding_completed);
         assert!(!cfg.providing_enabled);
+        assert!(!cfg.public_consume_enabled());
+        assert!(!cfg.public_donate_enabled());
         assert!(cfg.approved_provide_models.is_empty());
         assert!(!cfg.serve_model_content);
         assert!(cfg.llama_server_binary.is_none());
+    }
+
+    #[test]
+    fn public_flags_round_trip_independently() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+        store.set_public_consume_enabled(true).unwrap();
+        assert!(store.public_consume_enabled());
+        assert!(!store.public_donate_enabled());
+        store.set_public_donate_enabled(true).unwrap();
+        store.set_public_consume_enabled(false).unwrap();
+        let config = NodeConfigStore::load_or_default(Some(path))
+            .unwrap()
+            .snapshot();
+        assert!(!config.public_consume_enabled());
+        assert!(config.public_donate_enabled());
+        assert!(!config.providing_enabled);
+        assert!(!config.cluster_enabled);
+    }
+
+    #[test]
+    fn consume_only_mode_lock_cannot_be_reenabled_by_mutation() {
+        let store = NodeConfigStore::in_memory(NodeConfig {
+            public_donate_enabled: true,
+            public_consume_enabled: true,
+            ..NodeConfig::default()
+        });
+        store.lock_public_donate_disabled();
+        assert!(
+            !store
+                .set_public_donate_enabled(true)
+                .unwrap()
+                .public_donate_enabled
+        );
+        assert!(
+            !store
+                .update(|cfg| {
+                    cfg.public_donate_enabled = true;
+                    cfg.providing_enabled = true;
+                    cfg.cluster_enabled = true;
+                    Ok(())
+                })
+                .unwrap()
+                .public_donate_enabled
+        );
+        assert!(store.public_consume_enabled());
+        assert!(store.snapshot().providing_enabled);
+        assert!(store.snapshot().cluster_enabled);
+    }
+
+    #[test]
+    fn public_model_permissions_require_explicit_alias_approval() {
+        let cfg = NodeConfig {
+            approved_provide_models: vec!["qwen3:latest".into()],
+            ..NodeConfig::default()
+        };
+        assert!(cfg.is_public_model_approved("qwen3"));
+        assert!(cfg.is_public_model_approved("qwen3:latest"));
+        assert!(!cfg.is_public_model_approved("qwen3:other"));
+        assert!(!cfg.is_public_model_approved("private"));
     }
 
     #[test]
@@ -630,6 +780,8 @@ mod tests {
             .unwrap()
             .snapshot();
         assert!(cfg.cluster_enabled);
+        assert!(!cfg.public_consume_enabled());
+        assert!(!cfg.public_donate_enabled());
         assert_eq!(cfg.cluster_helper_budget_bytes, None);
         assert!(cfg.cluster_slice_overrides.is_empty());
         assert!(cfg.cluster_auto_split, "automatic splitting defaults on");

@@ -35,7 +35,7 @@ use lucidd::reputation::{
 };
 use lucidd::router::queue::{SlotQueue, SlotQueueConfig};
 use lucidd::router::{
-    make_inbound_relay_handlers_with_providing_gate, RedundantVerificationConfig,
+    make_inbound_relay_handlers_with_public_config, RedundantVerificationConfig,
     Router as LucidRouter,
 };
 use lucidd::{
@@ -44,9 +44,10 @@ use lucidd::{
 };
 use phase_artifact_server::ArtifactStore;
 use phase_identity::{default_identity_path, NodeIdentity};
+use phase_net::discovery::PUBLIC_POOL_NAMESPACE;
 use phase_net::{
     is_allowed_tor_multiaddr, Discovery, DiscoveryConfig, Multiaddr, PeerId, ReachabilityConfig,
-    ReachabilityRole, RelayServerLimits, TorSocks5Config,
+    ReachabilityRole, RelayServerLimits, RendezvousServerLimits, TorSocks5Config,
 };
 use phase_protocol::DynWorker;
 
@@ -523,6 +524,8 @@ const LUCID_RENDEZVOUS_NAMESPACE: &str = "phase-lucid-workers";
 const ECHO_MAX_ACTIVE_SLOTS: usize = 4;
 const RENDEZVOUS_TTL_SECONDS: u64 = 2 * 60 * 60;
 const RENDEZVOUS_DISCOVER_LIMIT: u64 = 64;
+const PUBLIC_DISCOVERY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const PUBLIC_CATALOG_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const RENDEZVOUS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const REACHABILITY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const RELAY_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -1095,6 +1098,14 @@ fn reconcile_relay_targets(
     (merged, active_dns)
 }
 
+struct PublicReachability {
+    registry: Arc<ModelRegistry>,
+    config: Arc<lucidd::node_config::NodeConfigStore>,
+    policy: Arc<PolicyEngine>,
+    /// Static RPC configurations cannot promise whole-model local execution.
+    may_donate: bool,
+}
+
 fn start_reachability_maintenance(
     discovery: Arc<Discovery>,
     mut relay_targets: Vec<(PeerId, String)>,
@@ -1102,6 +1113,7 @@ fn start_reachability_maintenance(
     dns_refresh: BootstrapDnsRefreshConfig,
     register_worker: bool,
     reserve_circuits: bool,
+    public: PublicReachability,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let now = tokio::time::Instant::now();
@@ -1118,6 +1130,13 @@ fn start_reachability_maintenance(
             .map(|(peer, _)| (*peer, now))
             .collect::<std::collections::HashMap<_, _>>();
         let mut reserve_failures = std::collections::HashMap::<PeerId, u32>::new();
+        let mut public_registration_due =
+            std::collections::HashMap::<PeerId, tokio::time::Instant>::new();
+        let mut public_discovery_due =
+            std::collections::HashMap::<PeerId, tokio::time::Instant>::new();
+        let mut public_registered = HashSet::<PeerId>::new();
+        let mut public_catalog_due = now;
+        let mut public_catalog_advertised = false;
         let mut next_dns_refresh = if relay_targets.is_empty() {
             now + DNS_BOOTSTRAP_EMPTY_RETRY_INTERVAL
         } else {
@@ -1146,11 +1165,16 @@ fn start_reachability_maintenance(
                             reserve_due.insert(*peer, now);
                             registration_due.insert(*peer, now);
                             discovery_due.insert(*peer, now);
+                            public_registration_due.insert(*peer, now);
+                            public_discovery_due.insert(*peer, now);
                         }
                     }
                     reserve_due.retain(|peer, _| new_peers.contains(peer));
                     registration_due.retain(|peer, _| new_peers.contains(peer));
                     discovery_due.retain(|peer, _| new_peers.contains(peer));
+                    public_registration_due.retain(|peer, _| new_peers.contains(peer));
+                    public_discovery_due.retain(|peer, _| new_peers.contains(peer));
+                    public_registered.retain(|peer| new_peers.contains(peer));
                     reserve_failures.retain(|peer, _| new_peers.contains(peer));
                     tracing::info!(
                         previous = relay_targets.len(),
@@ -1203,6 +1227,7 @@ fn start_reachability_maintenance(
                             reserve_due.insert(*relay_peer, now + RELAY_RECONCILE_INTERVAL);
                             // Force immediate rendezvous re-registration with the fresh circuit.
                             registration_due.insert(*relay_peer, now);
+                            public_registration_due.insert(*relay_peer, now);
                             restored_any = true;
                             tracing::info!(relay = %relay_peer, "circuit-relay reservation restored");
                         }
@@ -1252,6 +1277,45 @@ fn start_reachability_maintenance(
                         }
                     }
                 }
+            }
+
+            // Whole-model public donations and consumption are two separate
+            // live opt-ins. An empty approved offer set never registers.
+            let now = tokio::time::Instant::now();
+            let donate = public.may_donate
+                && has_relay_address
+                && public.config.public_donate_enabled()
+                && !public.policy.remote_compute_paused();
+            if donate && now >= public_catalog_due {
+                match tokio::time::timeout(
+                    REACHABILITY_OPERATION_TIMEOUT,
+                    public
+                        .registry
+                        .publish_public_catalog(&public.config.snapshot()),
+                )
+                .await
+                {
+                    Ok(Ok(has_models)) => public_catalog_advertised = has_models,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "public text catalog publication failed");
+                        public_catalog_advertised = false;
+                    }
+                    Err(_) => public_catalog_advertised = false,
+                }
+                public_catalog_due = now + PUBLIC_CATALOG_REFRESH_INTERVAL;
+            }
+            if !donate && public_catalog_advertised {
+                let _ = tokio::time::timeout(
+                    REACHABILITY_OPERATION_TIMEOUT,
+                    public.registry.withdraw_public_catalog(),
+                )
+                .await;
+                public_catalog_advertised = false;
+                public_catalog_due = now;
+            }
+            if !public.config.public_consume_enabled() {
+                public.registry.clear_public_pool();
+                public_discovery_due.clear();
             }
 
             let now = tokio::time::Instant::now();
@@ -1326,6 +1390,74 @@ fn start_reachability_maintenance(
                             discovery_due
                                 .insert(*rendezvous_node, now + REACHABILITY_RETRY_INTERVAL);
                             tracing::warn!(relay = %rendezvous_node, "rendezvous discovery timed out");
+                        }
+                    }
+                }
+
+                let public_donate = public_catalog_advertised
+                    && public.may_donate
+                    && public.config.public_donate_enabled()
+                    && !public.policy.remote_compute_paused()
+                    && has_relay_address;
+                if public_donate
+                    && public_registration_due
+                        .get(rendezvous_node)
+                        .is_none_or(|due| now >= *due)
+                {
+                    let result = tokio::time::timeout(
+                        REACHABILITY_OPERATION_TIMEOUT,
+                        discovery.register_rendezvous(
+                            *rendezvous_node,
+                            PUBLIC_POOL_NAMESPACE,
+                            Some(RENDEZVOUS_TTL_SECONDS),
+                        ),
+                    )
+                    .await;
+                    let success = matches!(result, Ok(Ok(())));
+                    public_registration_due.insert(
+                        *rendezvous_node,
+                        now + if success {
+                            std::time::Duration::from_secs(90 * 60)
+                        } else {
+                            REACHABILITY_RETRY_INTERVAL
+                        },
+                    );
+                    // Track even timed-out requests: the relay may have accepted.
+                    public_registered.insert(*rendezvous_node);
+                } else if !public_donate && public_registered.remove(rendezvous_node) {
+                    public_registration_due.remove(rendezvous_node);
+                    let _ = tokio::time::timeout(
+                        REACHABILITY_OPERATION_TIMEOUT,
+                        discovery.unregister_rendezvous(*rendezvous_node, PUBLIC_POOL_NAMESPACE),
+                    )
+                    .await;
+                }
+                if public.config.public_consume_enabled()
+                    && public_discovery_due
+                        .get(rendezvous_node)
+                        .is_none_or(|due| now >= *due)
+                {
+                    match tokio::time::timeout(
+                        REACHABILITY_OPERATION_TIMEOUT,
+                        discovery.discover_rendezvous(
+                            *rendezvous_node,
+                            Some(PUBLIC_POOL_NAMESPACE),
+                            RENDEZVOUS_DISCOVER_LIMIT,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(peers)) if public.config.public_consume_enabled() => {
+                            public
+                                .registry
+                                .refresh_public_pool_peers(*rendezvous_node, peers)
+                                .await;
+                            public_discovery_due
+                                .insert(*rendezvous_node, now + PUBLIC_DISCOVERY_REFRESH_INTERVAL);
+                        }
+                        _ => {
+                            public_discovery_due
+                                .insert(*rendezvous_node, now + REACHABILITY_RETRY_INTERVAL);
                         }
                     }
                 }
@@ -1620,6 +1752,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let no_local_worker = cli.no_local_worker || effective_mode != NodeMode::Worker;
+    if no_local_worker || tor_socks5_active {
+        node_config_store.lock_public_donate_disabled();
+        node_cfg = node_config_store.snapshot();
+    }
     if effective_mode == NodeMode::Infrastructure && cli.external_addresses.is_empty() {
         return Err(
             "--mode infrastructure requires at least one operator-confirmed --external-address"
@@ -1762,10 +1898,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             outbound_only: false,
             autonat_server: !cli.no_autonat_server,
             relay_server: (!cli.no_relay_server).then(RelayServerLimits::default),
-            // The upstream rendezvous store has TTL bounds but no global,
-            // per-peer, or per-namespace registration quotas. Public serving
-            // stays fail-closed until that admission layer exists.
-            rendezvous_server: None,
+            // Explicit infrastructure mode enables the bounded rendezvous
+            // handler; ordinary peers never run a rendezvous server.
+            rendezvous_server: Some(RendezvousServerLimits::default()),
             ..ReachabilityConfig::default()
         }
     } else {
@@ -1816,6 +1951,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = discovery.bootstrap().await {
         tracing::warn!(error = %e, "discovery bootstrap failed (continuing)");
     }
+
+    // Model registry, backed by phase-net's Kademlia DHT.
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let alias_replay_path = cli
+        .alias_replay_state
+        .clone()
+        .unwrap_or_else(|| identity_sidecar_path(&identity_path, ".alias-replay-state-v1.json"));
+    let registry = Arc::new(ModelRegistry::new_with_alias_replay_state(
+        node_identity.clone(),
+        transport.clone(),
+        alias_replay_path,
+    )?);
+    if matches!(effective_mode, NodeMode::ConsumeOnly) {
+        // Consume-only (including Tor Join-Only) permanently suppresses DHT
+        // publication so live control mutations can never advertise local models.
+        registry.lock_dht_publish_disabled();
+    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() && !node_cfg.providing_enabled {
+        // Local-only Auto mode keeps verified local models usable locally
+        // without publishing aliases or catalogs onto Kademlia until opted in.
+        registry.set_dht_publish_enabled(false);
+    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() {
+        // Auto mode with sharing enabled restricts DHT publication strictly to
+        // operator-approved models so private local models are never published
+        // on startup scans or subsequent imports.
+        registry.set_dht_allowed_models(Some(&node_cfg.approved_provide_models));
+    }
+
+    // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
+    // on first run with a fully-commented default.
+    let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
 
     // Ordinary nodes actively reserve circuit paths and use the same pinned
     // public peers as rendezvous servers. Relay client support is independent
@@ -1905,41 +2070,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 !no_local_worker && cli.register_public_rendezvous,
                 !tor_socks5_active,
+                PublicReachability {
+                    registry: registry.clone(),
+                    config: node_config_store.clone(),
+                    policy: policy.clone(),
+                    may_donate: matches!(
+                        worker_choice,
+                        Some(WorkerChoice::LlamaCpp | WorkerChoice::Mlx)
+                    ) && llama_rpc_peers.is_empty()
+                        && cli.llama_rpc_servers.is_empty(),
+                },
             ))
         }
     } else {
         None
     };
 
-    // Model registry, backed by phase-net's Kademlia DHT.
-    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
-    let alias_replay_path = cli
-        .alias_replay_state
-        .clone()
-        .unwrap_or_else(|| identity_sidecar_path(&identity_path, ".alias-replay-state-v1.json"));
-    let registry = Arc::new(ModelRegistry::new_with_alias_replay_state(
-        node_identity.clone(),
-        transport.clone(),
-        alias_replay_path,
-    )?);
-    if matches!(effective_mode, NodeMode::ConsumeOnly) {
-        // Consume-only (including Tor Join-Only) permanently suppresses DHT
-        // publication so live control mutations can never advertise local models.
-        registry.lock_dht_publish_disabled();
-    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() && !node_cfg.providing_enabled {
-        // Local-only Auto mode keeps verified local models usable locally
-        // without publishing aliases or catalogs onto Kademlia until opted in.
-        registry.set_dht_publish_enabled(false);
-    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() {
-        // Auto mode with sharing enabled restricts DHT publication strictly to
-        // operator-approved models so private local models are never published
-        // on startup scans or subsequent imports.
-        registry.set_dht_allowed_models(Some(&node_cfg.approved_provide_models));
-    }
-
-    // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
-    // on first run with a fully-commented default.
-    let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
     match policy.reconcile_approved_provide_models(
         node_cfg.providing_enabled,
         &node_cfg.approved_provide_models,
@@ -2423,7 +2569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(worker), Some(queue)) = (local_worker.clone(), slot_queue.clone()) {
         let auto_providing_gate =
             (cli.mode == NodeMode::Auto && cli.worker.is_none()).then(|| node_config_store.clone());
-        let handlers = make_inbound_relay_handlers_with_providing_gate(
+        let handlers = make_inbound_relay_handlers_with_public_config(
             worker,
             registry.clone(),
             policy.clone(),
@@ -2431,6 +2577,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             monitor_telemetry.clone(),
             local_worker_uses_rpc_offload,
             auto_providing_gate,
+            node_config_store.clone(),
         );
         if let Err(e) = discovery.set_job_relay_handler(Some(handlers.batch)).await {
             tracing::warn!(error = %e, "set_job_relay_handler failed");
@@ -2617,6 +2764,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovery.clone(),
     )
     .with_remote_access(Some(consumer.clone()), cli.allow_open_peers)
+    .with_public_config(node_config_store.clone())
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
     .with_resident_models(resident_models.clone())
     .with_evidence_runtime(evidence)
@@ -2662,7 +2810,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let plane = content_plane
             .as_ref()
             .ok_or("--serve-model-content requires a configured content store")?;
-        discovery.set_blob_stream_handler(Some(plane.blob_stream_handler()))?;
+        // Even an explicitly opted-in content server is circle-only. A
+        // public inference registration never grants model/blob access.
+        let handler = plane.blob_stream_handler();
+        let circle = consumer.clone();
+        let content_policy = policy.clone();
+        let local_peer = *discovery.local_peer_id();
+        let authorized_handler: phase_net::BlobStreamHandler =
+            Arc::new(move |peer, request, frames| {
+                let authorized = peer == local_peer
+                    || circle
+                        .authorized_circle_peers(&content_policy)
+                        .contains(&peer);
+                let handler = handler.clone();
+                Box::pin(async move {
+                    if authorized {
+                        handler(peer, request, frames).await;
+                    } else {
+                        let _ = frames
+                            .send(phase_net::BlobStreamFrame {
+                                schema_version: phase_net::BLOB_STREAM_SCHEMA_VERSION,
+                                content_id: request.content_id,
+                                kind: phase_net::BlobStreamFrameKind::Rejected {
+                                    reason: "content unavailable".to_string(),
+                                },
+                            })
+                            .await;
+                    }
+                })
+            });
+        discovery.set_blob_stream_handler(Some(authorized_handler))?;
         tracing::info!("verified model-content serving enabled");
     }
 

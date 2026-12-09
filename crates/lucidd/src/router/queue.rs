@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Fair, bounded FIFO admission for model execution slots.
+//! Bounded, tier-prioritized FIFO admission for model execution slots.
 //!
 //! One [`SlotQueue`] is shared by every path that can start work on this
 //! node's worker: local HTTP dispatch through the [`super::Router`], the v2
@@ -8,7 +8,7 @@
 //! default, so a local chat and a remote job never double-book
 //! `llama-server` (which would stall the first request into its hang
 //! watchdog). Work that cannot start right away waits in arrival order
-//! instead of failing immediately.
+//! within its priority tier instead of failing immediately.
 //!
 //! ## Bounds
 //!
@@ -27,10 +27,13 @@
 //!
 //! ## Ordering
 //!
-//! A freed slot goes to the oldest waiter that is allowed to run. Remote
-//! waiters held back only by the remote ceiling do not block an eligible
-//! local waiter behind them. A new arrival is only admitted immediately when
-//! no earlier waiter could take the slot, so nobody overtakes the queue.
+//! A freed slot goes to the highest-priority eligible waiter, FIFO within
+//! each tier: Local > Trusted Circle > Public Pool. A newly arriving caller
+//! cannot overtake an eligible waiter in its own or a higher tier.
+//! Higher tiers can displace queued Public Pool jobs when the queue is full.
+//! Active Public Pool leases receive a cancellation signal when they block
+//! higher-tier work; they retain the slot until execution has stopped and
+//! their RAII guard is dropped.
 //!
 //! ## No leaks
 //!
@@ -106,12 +109,39 @@ impl Default for SlotQueueConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueueCaller {
     Local,
+    /// Legacy spelling for a Trusted Circle caller.
     Peer(PeerId),
+    TrustedCircle(PeerId),
+    PublicPool(PeerId),
 }
 
 impl QueueCaller {
     fn is_remote(self) -> bool {
-        matches!(self, Self::Peer(_))
+        !matches!(self, Self::Local)
+    }
+
+    fn is_public(self) -> bool {
+        matches!(self, Self::PublicPool(_))
+    }
+
+    // Lower values run first.
+    fn priority(self) -> u8 {
+        match self {
+            Self::Local => 0,
+            Self::Peer(_) | Self::TrustedCircle(_) => 1,
+            Self::PublicPool(_) => 2,
+        }
+    }
+
+    // A peer's quota is shared between tiers (including if trust changes
+    // while its earlier requests are still waiting).
+    fn quota_key(self) -> Self {
+        match self {
+            Self::Local => Self::Local,
+            Self::Peer(peer) | Self::TrustedCircle(peer) | Self::PublicPool(peer) => {
+                Self::Peer(peer)
+            }
+        }
     }
 }
 
@@ -144,6 +174,9 @@ pub enum QueueRejection {
     /// The operator's remote ceiling is `0`: remote jobs are not accepted.
     #[error("{REMOTE_CLOSED_REASON}")]
     RemoteClosed,
+    /// A legacy batch request refused rather than joining the general queue.
+    #[error("busy: max concurrent remote jobs reached")]
+    Busy,
 }
 
 /// Outcome of [`SlotQueue::admit`].
@@ -176,6 +209,10 @@ impl std::fmt::Debug for SlotQueue {
 struct QueueState {
     active_total: usize,
     active_remote: usize,
+    /// Live public leases, in activation order. A signaled lease still
+    /// counts as active until its owner has finished cancellation/cleanup.
+    active_public: Vec<(u64, watch::Sender<bool>)>,
+    next_lease_id: u64,
     exclusive: bool,
     next_waiter_id: u64,
     waiters: VecDeque<Waiter>,
@@ -198,30 +235,49 @@ impl QueueState {
             && (!caller.is_remote() || self.active_remote < remote_limit)
     }
 
-    fn activate(&mut self, caller: QueueCaller) {
+    fn activate(&mut self, caller: QueueCaller) -> Option<(u64, watch::Receiver<bool>)> {
         self.active_total += 1;
         if caller.is_remote() {
             self.active_remote += 1;
         }
+        if caller.is_public() {
+            self.next_lease_id = self.next_lease_id.wrapping_add(1);
+            let id = self.next_lease_id;
+            let (tx, rx) = watch::channel(false);
+            self.active_public.push((id, tx));
+            Some((id, rx))
+        } else {
+            None
+        }
     }
 
-    fn deactivate(&mut self, remote: bool) {
+    fn deactivate(&mut self, permit: &SlotPermit) {
         debug_assert!(self.active_total > 0, "slot permit underflow");
         self.active_total = self.active_total.saturating_sub(1);
-        if remote {
+        if permit.remote {
             debug_assert!(self.active_remote > 0, "remote slot permit underflow");
             self.active_remote = self.active_remote.saturating_sub(1);
+        }
+        if let Some((id, _)) = &permit.public_lease {
+            self.active_public.retain(|(active_id, _)| active_id != id);
+        }
+        if permit.exclusive {
+            self.exclusive = false;
         }
     }
 
     fn queued(&self, caller: QueueCaller) -> usize {
-        self.queued_by_caller.get(&caller).copied().unwrap_or(0)
+        self.queued_by_caller
+            .get(&caller.quota_key())
+            .copied()
+            .unwrap_or(0)
     }
 
     fn release_queued(&mut self, caller: QueueCaller) {
         if caller.is_remote() {
             self.queued_remote = self.queued_remote.saturating_sub(1);
         }
+        let caller = caller.quota_key();
         if let Some(count) = self.queued_by_caller.get_mut(&caller) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -296,32 +352,48 @@ impl SlotQueue {
     }
 
     /// Take a slot only if one is free right now; never queue. Used by the
-    /// v1 batch relay, which has no channel for progress updates.
+    /// non-queueing callers. A higher tier can request public cancellation,
+    /// but must retry to acquire a slot if it does not wait with a ticket.
     pub fn try_acquire(self: &Arc<Self>, caller: QueueCaller) -> Option<SlotPermit> {
         let mut state = self.lock_state();
-        self.promote_locked(&mut state);
+        self.promote_eligible_locked(&mut state, caller.priority());
         let remote_limit = self.remote_limit();
-        if !state.can_activate(caller, self.config.max_active_slots, remote_limit) {
-            return None;
+        let permit = state
+            .can_activate(caller, self.config.max_active_slots, remote_limit)
+            .then(|| self.permit(&mut state, caller));
+        self.promote_locked(&mut state);
+        if permit.is_none() {
+            self.signal_preemption_locked(&state, Some(caller));
         }
-        state.activate(caller);
-        Some(self.permit(caller))
+        permit
     }
 
     /// An exclusive device lease for another workload sharing this GPU.
-    /// Earlier eligible waiters keep their priority. Dropping the permit
-    /// returns the queue to its usual concurrency.
+    /// Public requests deliberately cannot take exclusive workload leases.
+    /// Dropping the permit returns the queue to its usual concurrency.
     pub fn try_acquire_exclusive(self: &Arc<Self>, caller: QueueCaller) -> Option<SlotPermit> {
+        if caller.is_public() {
+            return None;
+        }
         let mut state = self.lock_state();
-        self.promote_locked(&mut state);
+        self.promote_eligible_locked(&mut state, caller.priority());
         if state.active_total != 0
             || !state.can_activate(caller, self.config.max_active_slots, self.remote_limit())
         {
+            self.promote_locked(&mut state);
+            // An exclusive caller needs every public lease to finish, not
+            // just a single ordinary slot.
+            if state.active_total == state.active_public.len()
+                && (!caller.is_remote() || self.remote_limit() > 0)
+            {
+                for (_, signal) in &state.active_public {
+                    signal.send_replace(true);
+                }
+            }
             return None;
         }
-        state.activate(caller);
+        let mut permit = self.permit(&mut state, caller);
         state.exclusive = true;
-        let mut permit = self.permit(caller);
         permit.exclusive = true;
         Some(permit)
     }
@@ -330,51 +402,107 @@ impl SlotQueue {
     /// caller's share of it is full, or for a remote caller while the remote
     /// ceiling is `0`.
     pub fn admit(self: &Arc<Self>, caller: QueueCaller) -> Result<Admission, QueueRejection> {
+        self.admit_inner(caller, true)
+    }
+
+    /// Legacy batch calls normally refuse rather than queue (the wire
+    /// protocol cannot send progress). Allow a higher-tier batch call to
+    /// wait when active public work can release sufficient capacity; it
+    /// then receives the same ordered handoff as live calls.
+    pub fn admit_batch(self: &Arc<Self>, caller: QueueCaller) -> Result<Admission, QueueRejection> {
+        self.admit_inner(caller, false)
+    }
+
+    fn admit_inner(
+        self: &Arc<Self>,
+        caller: QueueCaller,
+        allow_general_queue: bool,
+    ) -> Result<Admission, QueueRejection> {
         let mut state = self.lock_state();
-        // Earlier waiters that became eligible (for example after a policy
-        // reload raised the remote ceiling) go first.
-        self.promote_locked(&mut state);
         let remote_limit = self.remote_limit();
         if caller.is_remote() && remote_limit == 0 {
             // Never queue work that could not be promoted.
+            self.promote_locked(&mut state);
             return Err(QueueRejection::RemoteClosed);
         }
+        // Earlier waiters of the same or higher tier that became eligible
+        // (for example on a policy reload) go first.
+        self.promote_eligible_locked(&mut state, caller.priority());
         if state.can_activate(caller, self.config.max_active_slots, remote_limit) {
-            state.activate(caller);
-            return Ok(Admission::Ready(self.permit(caller)));
+            let permit = self.permit(&mut state, caller);
+            self.promote_locked(&mut state);
+            return Ok(Admission::Ready(permit));
         }
-        if state.waiters.len() >= self.config.max_queue_depth
-            || (caller.is_remote() && state.queued_remote >= self.max_queued_remote())
-        {
-            return Err(QueueRejection::QueueFull);
+        if !allow_general_queue {
+            let public_active = state.active_public.len();
+            let public_blocks = !caller.is_public()
+                && public_active > 0
+                && state.active_total - public_active < self.config.max_active_slots
+                && (!caller.is_remote() || state.active_remote - public_active < remote_limit);
+            if !public_blocks {
+                self.promote_locked(&mut state);
+                return Err(QueueRejection::Busy);
+            }
         }
-        let caller_cap = match caller {
-            QueueCaller::Local => self.config.max_queued_local,
-            QueueCaller::Peer(_) => self.config.max_queued_per_peer,
+        let caller_cap = if caller.is_remote() {
+            self.config.max_queued_per_peer
+        } else {
+            self.config.max_queued_local
         };
+        let full = state.waiters.len() >= self.config.max_queue_depth
+            || (caller.is_remote() && state.queued_remote >= self.max_queued_remote());
+        if full {
+            if !caller.is_public()
+                && state.queued(caller) < caller_cap
+                && state
+                    .waiters
+                    .back()
+                    .is_some_and(|waiter| waiter.caller.is_public())
+            {
+                // A lower-priority public backlog must not be able to occupy
+                // all of a Trusted Circle caller's available queue capacity.
+                // Dropping the grant sender cleanly closes that public ticket.
+                if let Some(waiter) = state.waiters.pop_back() {
+                    state.release_queued(waiter.caller);
+                }
+            } else {
+                self.promote_locked(&mut state);
+                return Err(QueueRejection::QueueFull);
+            }
+        }
         if state.queued(caller) >= caller_cap {
+            self.promote_locked(&mut state);
             return Err(QueueRejection::CallerLimit);
         }
 
         state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
         let id = state.next_waiter_id;
-        let position = u32::try_from(state.waiters.len() + 1).unwrap_or(u32::MAX);
+        let index = state
+            .waiters
+            .iter()
+            .position(|waiter| waiter.caller.priority() > caller.priority())
+            .unwrap_or(state.waiters.len());
+        let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let depth = u32::try_from(state.waiters.len() + 1).unwrap_or(u32::MAX);
         let (grant_tx, grant_rx) = oneshot::channel();
-        let (status_tx, status_rx) = watch::channel(QueueStatus {
-            position,
-            depth: position,
-        });
-        state.waiters.push_back(Waiter {
-            id,
-            caller,
-            grant: grant_tx,
-            status: status_tx,
-        });
-        *state.queued_by_caller.entry(caller).or_default() += 1;
+        let (status_tx, status_rx) = watch::channel(QueueStatus { position, depth });
+        state.waiters.insert(
+            index,
+            Waiter {
+                id,
+                caller,
+                grant: grant_tx,
+                status: status_tx,
+            },
+        );
+        *state
+            .queued_by_caller
+            .entry(caller.quota_key())
+            .or_default() += 1;
         if caller.is_remote() {
             state.queued_remote += 1;
         }
-        state.publish_positions();
+        self.promote_locked(&mut state);
         Ok(Admission::Queued(QueueTicket {
             queue: Arc::clone(self),
             id,
@@ -407,11 +535,12 @@ impl SlotQueue {
             .saturating_sub(self.config.max_queued_local)
     }
 
-    fn permit(self: &Arc<Self>, caller: QueueCaller) -> SlotPermit {
+    fn permit(self: &Arc<Self>, state: &mut QueueState, caller: QueueCaller) -> SlotPermit {
         SlotPermit {
             queue: Some(Arc::clone(self)),
             remote: caller.is_remote(),
             exclusive: false,
+            public_lease: state.activate(caller),
         }
     }
 
@@ -422,28 +551,89 @@ impl SlotQueue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hand free slots to the oldest eligible waiters, then re-number.
-    /// Called with the lock held; never awaits.
+    /// Hand free slots to eligible waiters, then re-number and signal any
+    /// public work blocking higher priorities. Never awaits.
     fn promote_locked(self: &Arc<Self>, state: &mut QueueState) {
+        self.promote_eligible_locked(state, u8::MAX);
+        self.signal_preemption_locked(state, None);
+    }
+
+    /// Promote within the given maximum (numerical) priority. During a new
+    /// arrival, this prevents lower tiers from claiming a newly eligible slot
+    /// before the higher-priority arrival itself is considered.
+    fn promote_eligible_locked(self: &Arc<Self>, state: &mut QueueState, through_priority: u8) {
         let remote_limit = self.remote_limit();
         let max_active = self.config.max_active_slots;
         while let Some(waiter) = state
             .waiters
             .iter()
-            .position(|waiter| state.can_activate(waiter.caller, max_active, remote_limit))
+            .position(|waiter| {
+                waiter.caller.priority() <= through_priority
+                    && state.can_activate(waiter.caller, max_active, remote_limit)
+            })
             .and_then(|index| state.waiters.remove(index))
         {
             state.release_queued(waiter.caller);
-            state.activate(waiter.caller);
-            if let Err(mut returned) = waiter.grant.send(self.permit(waiter.caller)) {
+            let permit = self.permit(state, waiter.caller);
+            if let Err(mut returned) = waiter.grant.send(permit) {
                 // The waiter went away between being chosen and the handoff.
                 // Undo the activation here, under the lock (dropping an armed
                 // permit would re-enter this mutex), and try the next waiter.
                 returned.queue = None;
-                state.deactivate(returned.remote);
+                state.deactivate(&returned);
             }
         }
         state.publish_positions();
+    }
+
+    /// Signal only as many public leases as would be needed to satisfy the
+    /// higher-priority demand. Already-signaled permits are counted as
+    /// prospective releases here, but remain active in the actual table.
+    fn signal_preemption_locked(&self, state: &QueueState, additional: Option<QueueCaller>) {
+        if state.active_public.is_empty() {
+            return;
+        }
+        let remote_limit = self.remote_limit();
+        let mut available = state
+            .active_public
+            .iter()
+            .filter(|(_, signal)| !*signal.borrow())
+            .map(|(_, signal)| signal)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let pending = state.active_public.len() - available.len();
+        let mut active_total = state.active_total - pending;
+        let mut active_remote = state.active_remote - pending;
+        for priority in 0..=1 {
+            let callers = state
+                .waiters
+                .iter()
+                .map(|waiter| waiter.caller)
+                .chain(additional)
+                .filter(|caller| caller.priority() == priority);
+            for caller in callers {
+                if caller.is_remote() && remote_limit == 0 {
+                    continue;
+                }
+                let needed_slots = (active_total + 1).saturating_sub(self.config.max_active_slots);
+                let needed_remote = if caller.is_remote() {
+                    (active_remote + 1).saturating_sub(remote_limit)
+                } else {
+                    0
+                };
+                let needed = needed_slots.max(needed_remote);
+                // If even every public release would not unblock this
+                // caller, it is waiting on non-public work instead.
+                if needed > available.len() {
+                    continue;
+                }
+                for signal in available.by_ref().take(needed) {
+                    signal.send_replace(true);
+                }
+                active_total = active_total - needed + 1;
+                active_remote = active_remote - needed + usize::from(caller.is_remote());
+            }
+        }
     }
 }
 
@@ -454,6 +644,27 @@ pub struct SlotPermit {
     queue: Option<Arc<SlotQueue>>,
     remote: bool,
     exclusive: bool,
+    public_lease: Option<(u64, watch::Receiver<bool>)>,
+}
+
+impl SlotPermit {
+    /// A public lease's cancellation signal. Clone before moving the permit
+    /// into execution; cancellation must stop the worker before the permit
+    /// is dropped. Local and Trusted Circle leases have no such signal.
+    pub fn preemption_signal(&self) -> Option<watch::Receiver<bool>> {
+        self.public_lease.as_ref().map(|(_, signal)| signal.clone())
+    }
+}
+
+/// Wait for public preemption, cancel-safely; for a non-public permit (or a
+/// public permit normally released without preemption), this never resolves.
+pub async fn wait_for_preemption(signal: Option<watch::Receiver<bool>>) {
+    if let Some(mut signal) = signal {
+        if signal.wait_for(|requested| *requested).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 impl std::fmt::Debug for SlotPermit {
@@ -471,10 +682,7 @@ impl Drop for SlotPermit {
             return;
         };
         let mut state = queue.lock_state();
-        state.deactivate(self.remote);
-        if self.exclusive {
-            state.exclusive = false;
-        }
+        state.deactivate(self);
         queue.promote_locked(&mut state);
     }
 }
@@ -767,7 +975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiters_are_served_in_arrival_order() {
+    async fn waiters_are_served_by_tier_then_arrival_order() {
         let queue = one_slot();
         let running = ready(queue.admit(QueueCaller::Local));
         let mut first = queued(queue.admit(QueueCaller::Local));
@@ -776,17 +984,17 @@ mod tests {
         let mut third = queued(queue.admit(QueueCaller::Local));
         assert_eq!(
             positions(&[&first, &second, &third]),
-            [(1, 3), (2, 3), (3, 3)]
+            [(1, 3), (3, 3), (2, 3)]
         );
         assert_eq!(queue.stats().queued, 3);
 
         drop(running);
-        let running = first.granted().await.expect("first waiter is served first");
-        assert_eq!(positions(&[&second, &third]), [(1, 2), (2, 2)]);
+        let running = first.granted().await.expect("oldest local first");
+        assert_eq!(positions(&[&second, &third]), [(2, 2), (1, 2)]);
         drop(running);
-        let running = second.granted().await.expect("then the second");
+        let running = third.granted().await.expect("next local");
         drop(running);
-        let running = third.granted().await.expect("then the third");
+        let running = second.granted().await.expect("then trusted");
         assert_eq!(
             queue.stats(),
             QueueStats {
@@ -798,6 +1006,262 @@ mod tests {
         );
         drop(running);
         assert_eq!(queue.stats().active_slots, 0);
+    }
+
+    #[tokio::test]
+    async fn all_three_tiers_are_ordered_with_fifo_inside_each_tier() {
+        let queue = one_slot();
+        let running = ready(queue.admit(QueueCaller::Local));
+        let mut public_first = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let mut trusted_first = queued(queue.admit(QueueCaller::TrustedCircle(PeerId::random())));
+        let mut public_second = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let mut local = queued(queue.admit(QueueCaller::Local));
+        let mut trusted_second = queued(queue.admit(QueueCaller::Peer(PeerId::random())));
+        assert_eq!(
+            positions(&[
+                &public_first,
+                &trusted_first,
+                &public_second,
+                &local,
+                &trusted_second,
+            ]),
+            [(4, 5), (2, 5), (5, 5), (1, 5), (3, 5)]
+        );
+
+        drop(running);
+        for ticket in [
+            &mut local,
+            &mut trusted_first,
+            &mut trusted_second,
+            &mut public_first,
+            &mut public_second,
+        ] {
+            let permit = tokio::time::timeout(Duration::from_secs(1), ticket.granted())
+                .await
+                .expect("highest priority ticket must run next")
+                .expect("ticket granted");
+            assert_eq!(queue.stats().active_slots, 1);
+            drop(permit);
+        }
+        assert_eq!(queue.stats().active_slots, 0);
+        assert_eq!(queue.stats().queued, 0);
+    }
+
+    #[tokio::test]
+    async fn new_trusted_arrival_precedes_public_waiter_when_remote_ceiling_rises() {
+        let limit = Arc::new(AtomicUsize::new(1));
+        let queue = SlotQueue::new(
+            SlotQueueConfig {
+                max_active_slots: 3,
+                ..Default::default()
+            },
+            {
+                let limit = Arc::clone(&limit);
+                move || limit.load(Ordering::SeqCst)
+            },
+        );
+        let first = ready(queue.admit(QueueCaller::TrustedCircle(PeerId::random())));
+        let mut public = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        limit.store(2, Ordering::SeqCst);
+        let second = ready(queue.admit(QueueCaller::TrustedCircle(PeerId::random())));
+        assert_eq!(queue.stats().active_slots, 2);
+        assert_eq!(queue.stats().queued, 1);
+        drop(first);
+        let public = public.granted().await.unwrap();
+        assert!(!*public.preemption_signal().unwrap().borrow());
+        drop(second);
+        drop(public);
+        assert_eq!(queue.stats().active_slots, 0);
+    }
+
+    #[tokio::test]
+    async fn local_preempts_public_without_releasing_the_slot_early() {
+        let queue = one_slot();
+        let public = ready(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let signal = public.preemption_signal().expect("public is preemptible");
+        let mut second_public = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        assert!(!*signal.borrow(), "other public work does not preempt");
+        let mut trusted = queued(queue.admit(QueueCaller::TrustedCircle(PeerId::random())));
+        tokio::time::timeout(Duration::from_secs(1), wait_for_preemption(Some(signal)))
+            .await
+            .expect("trusted arrival signals active public lease");
+        let mut local = queued(queue.admit(QueueCaller::Local));
+        assert_eq!(
+            positions(&[&second_public, &trusted, &local]),
+            [(3, 3), (2, 3), (1, 3)]
+        );
+        assert_eq!(queue.stats().active_slots, 1);
+        assert!(
+            queue.try_acquire(QueueCaller::Local).is_none(),
+            "preempting work cannot enter until the public worker has stopped"
+        );
+        drop(public);
+
+        let local = local.granted().await.unwrap();
+        assert!(local.preemption_signal().is_none());
+        drop(local);
+        let trusted = trusted.granted().await.unwrap();
+        assert!(trusted.preemption_signal().is_none());
+        drop(trusted);
+        let public = second_public.granted().await.unwrap();
+        assert!(!*public.preemption_signal().unwrap().borrow());
+        drop(public);
+        let state = queue.lock_state();
+        assert_eq!(state.active_total, 0);
+        assert_eq!(state.active_remote, 0);
+        assert!(state.active_public.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_revocation_cancels_only_enough_leases_for_higher_tier_demand() {
+        let queue = SlotQueue::new(
+            SlotQueueConfig {
+                max_active_slots: 3,
+                ..SlotQueueConfig::default()
+            },
+            || 2,
+        );
+        let public_first = ready(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let public_second = ready(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let local = ready(queue.admit(QueueCaller::Local));
+        let mut trusted_waiter = queued(queue.admit(QueueCaller::TrustedCircle(PeerId::random())));
+        let signal_first = public_first.preemption_signal().unwrap();
+        let signal_second = public_second.preemption_signal().unwrap();
+        assert!(*signal_first.borrow());
+        assert!(
+            !*signal_second.borrow(),
+            "one release satisfies one request"
+        );
+        trusted_waiter.refresh();
+        assert!(
+            !*signal_second.borrow(),
+            "repeated wakeups cannot over-preempt"
+        );
+        drop(public_first);
+        let trusted = trusted_waiter.granted().await.unwrap();
+
+        // The active remote ceiling is still full; a new local request
+        // preempts just the remaining public lease.
+        let mut local_waiter = queued(queue.admit(QueueCaller::Local));
+        assert!(*signal_second.borrow());
+        drop(public_second);
+        let next_local = local_waiter.granted().await.unwrap();
+        assert_eq!(queue.stats().active_slots, 3);
+        drop(trusted);
+        drop(local);
+        drop(next_local);
+        assert_eq!(queue.stats().active_slots, 0);
+        let state = queue.lock_state();
+        assert_eq!(state.active_remote, 0);
+        assert!(state.active_public.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_batch_queues_for_public_preemption_but_not_general_contention() {
+        let queue = one_slot();
+        let public = ready(queue.admit_batch(QueueCaller::PublicPool(PeerId::random())));
+        let mut next_public = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let mut trusted = queued(queue.admit_batch(QueueCaller::TrustedCircle(PeerId::random())));
+        assert!(*public.preemption_signal().unwrap().borrow());
+        assert_eq!(positions(&[&next_public, &trusted]), [(2, 2), (1, 2)]);
+        drop(public);
+        let trusted = trusted.granted().await.unwrap();
+        assert_eq!(
+            queue
+                .admit_batch(QueueCaller::TrustedCircle(PeerId::random()))
+                .err(),
+            Some(QueueRejection::Busy),
+            "trusted contention keeps legacy immediate-busy behavior"
+        );
+        assert_eq!(
+            queue
+                .admit_batch(QueueCaller::PublicPool(PeerId::random()))
+                .err(),
+            Some(QueueRejection::Busy)
+        );
+        drop(trusted);
+        drop(next_public.granted().await.unwrap());
+        assert_eq!(queue.stats().active_slots, 0);
+        assert_eq!(queue.stats().queued, 0);
+    }
+
+    #[tokio::test]
+    async fn public_queue_saturation_does_not_block_trusted_admission() {
+        let queue = queue(SlotQueueConfig {
+            max_queue_depth: 3,
+            max_queued_local: 1,
+            ..Default::default()
+        });
+        let running = ready(queue.admit(QueueCaller::Local));
+        let mut public_first = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let mut public_evicted = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        assert_eq!(
+            queue.admit(QueueCaller::PublicPool(PeerId::random())).err(),
+            Some(QueueRejection::QueueFull)
+        );
+        let mut trusted = queued(queue.admit(QueueCaller::TrustedCircle(PeerId::random())));
+        assert_eq!(public_evicted.granted().await.unwrap_err(), QueueClosed);
+        assert_eq!(positions(&[&public_first, &trusted]), [(2, 2), (1, 2)]);
+        drop(running);
+        drop(trusted.granted().await.unwrap());
+        drop(public_first.granted().await.unwrap());
+        assert_eq!(queue.stats().active_slots, 0);
+        assert_eq!(queue.stats().queued, 0);
+        let state = queue.lock_state();
+        assert!(state.queued_by_caller.is_empty());
+        assert_eq!(state.queued_remote, 0);
+        assert_eq!(state.active_remote, 0);
+        assert!(state.active_public.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preempting_an_unclaimed_public_handoff_returns_the_slot() {
+        let queue = one_slot();
+        let running = ready(queue.admit(QueueCaller::Local));
+        let mut public = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        drop(running);
+        // The public lease has been granted but is still in the ticket.
+        let mut local = queued(queue.admit(QueueCaller::Local));
+        let public = public.granted().await.unwrap();
+        assert!(*public.preemption_signal().unwrap().borrow());
+        drop(public);
+        let local = local.granted().await.unwrap();
+        drop(local);
+        let state = queue.lock_state();
+        assert_eq!(state.active_total, 0);
+        assert_eq!(state.active_remote, 0);
+        assert!(state.active_public.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_public_handoff_removes_its_preemption_record() {
+        let queue = one_slot();
+        let running = ready(queue.admit(QueueCaller::Local));
+        let mut closed = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let mut public = queued(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        closed.grant.close();
+        drop(running);
+        let running = public.granted().await.unwrap();
+        let mut local = queued(queue.admit(QueueCaller::Local));
+        assert!(*running.preemption_signal().unwrap().borrow());
+        assert_eq!(queue.lock_state().active_public.len(), 1);
+        drop(running);
+        drop(local.granted().await.unwrap());
+        assert!(queue.lock_state().active_public.is_empty());
+        assert_eq!(queue.stats().active_slots, 0);
+    }
+
+    #[test]
+    fn per_peer_wait_cap_is_shared_between_tiers() {
+        let queue = one_slot();
+        let _running = ready(queue.admit(QueueCaller::Local));
+        let peer = PeerId::random();
+        let _public = queued(queue.admit(QueueCaller::PublicPool(peer)));
+        let _trusted = queued(queue.admit(QueueCaller::TrustedCircle(peer)));
+        assert_eq!(
+            queue.admit(QueueCaller::Peer(peer)).err(),
+            Some(QueueRejection::CallerLimit)
+        );
     }
 
     #[test]
@@ -949,16 +1413,16 @@ mod tests {
         assert_eq!(
             third.status_changed().await,
             Some(QueueStatus {
-                position: 2,
+                position: 1,
                 depth: 2,
             })
         );
-        assert_eq!(positions(&[&second, &third]), [(1, 2), (2, 2)]);
+        assert_eq!(positions(&[&second, &third]), [(2, 2), (1, 2)]);
         // The peer's share has room again.
         let again = queued(queue.admit(peer));
         assert_eq!(
             positions(&[&second, &third, &again]),
-            [(1, 3), (2, 3), (3, 3)]
+            [(2, 3), (1, 3), (3, 3)]
         );
         drop(second);
         drop(again);
@@ -1007,14 +1471,19 @@ mod tests {
         let queue = queue(SlotQueueConfig {
             max_active_slots: 2,
             max_queue_depth: 64,
-            max_queued_local: 64,
+            max_queued_local: 32,
             ..SlotQueueConfig::default()
         });
         let mut tasks = Vec::new();
         for index in 0..200_u64 {
             let queue = Arc::clone(&queue);
             tasks.push(tokio::spawn(async move {
-                match queue.admit(QueueCaller::Local) {
+                let caller = match index % 5 {
+                    0 | 1 => QueueCaller::PublicPool(PeerId::random()),
+                    2 => QueueCaller::TrustedCircle(PeerId::random()),
+                    _ => QueueCaller::Local,
+                };
+                match queue.admit(caller) {
                     Ok(Admission::Ready(permit)) => {
                         tokio::task::yield_now().await;
                         drop(permit);
@@ -1043,6 +1512,7 @@ mod tests {
         assert_eq!(stats.queued, 0, "{stats:?}");
         let state = queue.lock_state();
         assert_eq!(state.active_remote, 0);
+        assert!(state.active_public.is_empty());
         assert_eq!(state.queued_remote, 0);
         assert!(state.queued_by_caller.is_empty());
     }

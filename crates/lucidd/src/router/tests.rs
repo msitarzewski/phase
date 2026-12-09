@@ -3642,52 +3642,140 @@ async fn a_queued_v2_relay_fails_busy_when_its_wait_runs_out() {
 
 #[tokio::test]
 async fn local_and_remote_work_share_one_slot_and_one_line() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
     let worker = HeldWorker::new();
     let queue = one_slot_queue(SlotQueueConfig::default());
     let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
-    let handlers = make_inbound_relay_handlers_with_queue(
+    let trusted_client = NodeIdentity::generate();
+    let public_client = NodeIdentity::generate();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![hex::encode(trusted_client.peer_id_bytes())],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let mut context = InboundRelayContext::with_queue(
         Arc::new(worker.clone()),
         registry_with_model("qwen3-mini").await,
-        queue_test_policy(),
+        policy,
         Arc::clone(&queue),
     );
+    context.public_config = Some(NodeConfigStore::in_memory(NodeConfig {
+        public_donate_enabled: true,
+        approved_provide_models: vec!["qwen3-mini".into()],
+        ..NodeConfig::default()
+    }));
+    let handlers = inbound_relay_handlers(context);
     let decision = router.route("qwen3-mini", false).await;
     let client = NodeIdentity::generate();
     let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+    let trusted_job = inference_manifest(&trusted_client, &loaded_test_model_cid(), Some(4));
+    let public_job = inference_manifest(&public_client, &loaded_test_model_cid(), Some(4));
 
-    // A local chat holds the only slot...
+    // A local chat holds the only slot. Legacy batch requests still refuse
+    // immediately when there is no public lease to preempt.
     let (_handle, mut local, _) = router.execute(&decision, manifest()).await.unwrap();
-    // ...so a peer's v1 batch job is refused at once and its v2 job queues.
-    let batch = (handlers.batch)(PeerId::random(), serde_json::to_vec(&manifest()).unwrap()).await;
+    let batch = (handlers.batch)(
+        peer_id_of(&trusted_client),
+        serde_json::to_vec(&trusted_job).unwrap(),
+    )
+    .await;
     assert!(matches!(batch, JobRelayResponse::Err { ref reason } if reason.contains("busy")));
-    let mut remote = start_live_relay(&handlers.stream, PeerId::random(), &manifest(), 30_000);
+
+    // Arrive in reverse priority order: public first, then Trusted Circle,
+    // then another local chat. Admission must not follow cross-tier FIFO.
+    let mut public = start_live_relay(
+        &handlers.stream,
+        peer_id_of(&public_client),
+        &public_job,
+        30_000,
+    );
     assert!(matches!(
-        next_frame(&mut remote).await.kind,
+        next_frame(&mut public).await.kind,
         JobRelayStreamFrameKind::Accepted
     ));
-    assert!(frame_progress(&next_frame(&mut remote).await)
-        .and_then(|progress| queue::parse_queued_progress(&progress))
-        .is_some());
-    // And a later local request waits behind the peer, not ahead of it.
+    assert_eq!(
+        frame_progress(&next_frame(&mut public).await)
+            .and_then(|progress| queue::parse_queued_progress(&progress)),
+        Some(queue::QueueStatus {
+            position: 1,
+            depth: 1
+        })
+    );
+    let mut trusted = start_live_relay(
+        &handlers.stream,
+        peer_id_of(&trusted_client),
+        &trusted_job,
+        30_000,
+    );
+    assert!(matches!(
+        next_frame(&mut trusted).await.kind,
+        JobRelayStreamFrameKind::Accepted
+    ));
+    assert_eq!(
+        frame_progress(&next_frame(&mut trusted).await)
+            .and_then(|progress| queue::parse_queued_progress(&progress)),
+        Some(queue::QueueStatus {
+            position: 1,
+            depth: 2
+        })
+    );
     let (_late_handle, mut late_local, _) = router.execute(&decision, manifest()).await.unwrap();
     assert_eq!(
         queue_position_of(&next_job_event(&mut late_local).await),
-        Some((2, 2))
+        Some((1, 3))
     );
     assert_eq!(worker.calls(), 1, "the backend is never double-booked");
 
+    // Release the held local job: the late local request runs next.
     worker.release_one();
-    drain_to_final(&mut local).await;
-    worker.release_one();
-    let mut receipt_seen = false;
-    while let Some(frame) = remote.frames.recv().await {
-        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
-    }
-    assert!(receipt_seen);
+    let (result, _) = drain_to_final(&mut local).await;
+    assert_eq!(result.completion, Completion::Stop);
+    assert!(matches!(
+        next_job_event(&mut late_local).await,
+        JobEvent::Progress(progress) if progress.kind == queue::DISPATCHED_PROGRESS_KIND
+    ));
+    assert_eq!(queue.stats().queued, 2);
     worker.release_one();
     let (result, _) = drain_to_final(&mut late_local).await;
     assert_eq!(result.completion, Completion::Stop);
-    assert_eq!(worker.calls(), 3);
+
+    // The trusted relay must dispatch before the earlier public relay.
+    loop {
+        let frame = next_frame(&mut trusted).await;
+        let progress = frame_progress(&frame).expect("trusted queue or dispatch progress");
+        if progress.kind == queue::DISPATCHED_PROGRESS_KIND {
+            break;
+        }
+    }
+    assert_eq!(queue.stats().queued, 1);
+    worker.release_one();
+    let mut receipt_seen = false;
+    while let Some(frame) = trusted.frames.recv().await {
+        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
+    }
+    assert!(receipt_seen);
+    trusted.task.await.unwrap();
+
+    loop {
+        let frame = next_frame(&mut public).await;
+        let progress = frame_progress(&frame).expect("public queue or dispatch progress");
+        if progress.kind == queue::DISPATCHED_PROGRESS_KIND {
+            break;
+        }
+    }
+    assert_eq!(queue.stats().queued, 0);
+    worker.release_one();
+    let mut receipt_seen = false;
+    while let Some(frame) = public.frames.recv().await {
+        receipt_seen |= matches!(frame.kind, JobRelayStreamFrameKind::Receipt { .. });
+    }
+    assert!(receipt_seen);
+    public.task.await.unwrap();
+    assert_eq!(worker.calls(), 4);
+    assert_eq!(queue.stats().active_slots, 0);
 }
 
 #[test]
