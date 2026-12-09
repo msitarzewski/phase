@@ -1311,6 +1311,16 @@ async fn test_app_with(
     foreign_advertiser: Option<&NodeIdentity>,
     configure: impl FnOnce(LucidRouter) -> LucidRouter,
 ) -> (Router, tempfile::TempDir) {
+    test_app_with_bind(make_worker, backend, foreign_advertiser, configure, false).await
+}
+
+async fn test_app_with_bind(
+    make_worker: impl FnOnce(&NodeIdentity) -> Option<Arc<dyn phase_protocol::DynWorker>>,
+    backend: &str,
+    foreign_advertiser: Option<&NodeIdentity>,
+    configure: impl FnOnce(LucidRouter) -> LucidRouter,
+    loopback_bind: bool,
+) -> (Router, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let identity = NodeIdentity::generate();
     let worker = make_worker(&identity);
@@ -1383,7 +1393,7 @@ async fn test_app_with(
         shard_stage_bridge_port: None,
         tor_socks5_proxy: None,
     };
-    (router(state, false), temp)
+    (router(state, loopback_bind), temp)
 }
 
 fn scripted_tool_worker(identity: &NodeIdentity) -> Arc<dyn phase_protocol::DynWorker> {
@@ -2831,7 +2841,10 @@ async fn send_with_bearer(
     body: Option<serde_json::Value>,
 ) -> CollectedResponse {
     use tower::ServiceExt as _;
-    let mut request = Request::builder().method(method).uri(path);
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1");
     if let Some(token) = token {
         request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
     }
@@ -4234,6 +4247,11 @@ async fn public_pool_settings_and_headers_fail_closed() {
         serde_json::json!(false)
     );
 
+    assert_eq!(
+        status_json["public_donate_cluster_models"],
+        serde_json::json!(false)
+    );
+
     // Independent opt-in updates persist via /api/lucid/settings.
     let updated = send_with_bearer(
         &app,
@@ -4242,7 +4260,8 @@ async fn public_pool_settings_and_headers_fail_closed() {
         Some(&token),
         Some(serde_json::json!({
             "public_consume_enabled": true,
-            "public_donate_enabled": true
+            "public_donate_enabled": true,
+            "public_donate_cluster_models": true
         })),
     )
     .await;
@@ -4254,6 +4273,11 @@ async fn public_pool_settings_and_headers_fail_closed() {
     );
     assert_eq!(
         updated_json["public_donate_enabled"],
+        serde_json::json!(true)
+    );
+
+    assert_eq!(
+        updated_json["public_donate_cluster_models"],
         serde_json::json!(true)
     );
 
@@ -4269,6 +4293,15 @@ async fn public_pool_settings_and_headers_fail_closed() {
     )
     .await;
     assert_eq!(tor_donate.status, StatusCode::CONFLICT);
+    let tor_cluster = send_with_bearer(
+        &tor_app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&tor_token),
+        Some(serde_json::json!({"public_donate_cluster_models": true})),
+    )
+    .await;
+    assert_eq!(tor_cluster.status, StatusCode::CONFLICT);
 
     // X-Lucid-Local-Only + X-Lucid-Public-Only fails closed with 400.
     let conflict_req = Request::builder()
@@ -4332,4 +4365,359 @@ async fn public_pool_settings_and_headers_fail_closed() {
         .unwrap();
     let public_tools_resp = app.clone().oneshot(public_tools_req).await.unwrap();
     assert_eq!(public_tools_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn capability_public_fallback_requires_explicit_consent() {
+    let mut request: phase_protocol::CapabilityRequest =
+        serde_json::from_value(serde_json::json!({
+            "capability_id":"image.generate", "params":{"prompt":"private"}
+        }))
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER_NO_PUBLIC_FALLBACK, HeaderValue::from_static("true"));
+    let response = public_capability_approval(&request, &headers, 2).expect("approval required");
+    assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    let value: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "ok":false,"error":"public_pool_approval_required","public_fallback_available":true,
+            "capability_id":"image.generate","provider_count":2
+        })
+    );
+    assert!(public_capability_approval(&request, &headers, 0).is_none());
+    request.allow_public_pool = Some(true);
+    assert!(public_capability_approval(&request, &headers, 2).is_none());
+    request.allow_public_pool = None;
+    headers.insert(
+        HEADER_ALLOW_PUBLIC_CAPABILITY,
+        HeaderValue::from_static("true"),
+    );
+    assert!(public_capability_approval(&request, &headers, 2).is_none());
+    headers.clear();
+    request.allow_public_pool = Some(false);
+    assert_eq!(
+        public_capability_approval(&request, &headers, 2)
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+async fn capability_http_request(
+    app: &Router,
+    token: &str,
+    method: Method,
+    path: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, HeaderMap, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:11434")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(HEADER_NO_PUBLIC_FALLBACK, "true")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let data = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+    let value = serde_json::from_slice(&data).unwrap();
+    (parts.status, parts.headers, value)
+}
+
+#[tokio::test]
+async fn capability_catalog_and_native_invocation_reuse_local_chat() {
+    let (app, temp) = test_app_with_bind(
+        |identity| {
+            Some(Arc::new(crate::echo::EchoWorker {
+                identity: identity.clone(),
+                token_delay: std::time::Duration::ZERO,
+            }))
+        },
+        "llama.cpp",
+        None,
+        |router| router,
+        true,
+    )
+    .await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let (status, _, catalog) = capability_http_request(
+        &app,
+        token.trim(),
+        Method::GET,
+        "/api/lucid/capabilities",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["capabilities"][0]["capability_id"], "text.generate");
+    assert_eq!(catalog["capabilities"][0]["route"], "local");
+    let (status, headers, result) = capability_http_request(
+        &app,
+        token.trim(),
+        Method::POST,
+        "/api/lucid/capabilities/invoke",
+        serde_json::json!({
+            "capability_id":"text.generate", "model_id": TOOL_MODEL, "params":{"prompt":"hello"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["output_text"], "olleh");
+    assert_eq!(result["verification"], "local");
+    assert_eq!(result["route"], "local");
+    assert_eq!(headers[HEADER_ROUTE], "local");
+    assert_eq!(headers[HEADER_VERIFICATION], "local");
+    use sha2::Digest as _;
+    assert_eq!(
+        result["artifact_sha256"],
+        hex::encode(sha2::Sha256::digest(b"olleh"))
+    );
+}
+
+#[tokio::test]
+async fn capability_http_routes_local_bridge_and_validates_output() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = Router::new().route("/v1/bridge/invoke", post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer callback-secret");
+        assert_eq!(body["capability_id"], "text.translate");
+        assert_eq!(body["params"]["text"], "hello");
+        Json(serde_json::json!({"ok":true,"output_mime":"text/plain","output_text":"bonjour","latency_ms":10}))
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap();
+    });
+    let (app, temp) = test_app_with_bind(
+        |_| None,
+        "llama.cpp",
+        None,
+        |router| router.with_slot_queue(SlotQueue::new(Default::default(), || 4)),
+        true,
+    )
+    .await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let token = token.trim();
+    let (status, _, _) = capability_http_request(&app, token, Method::POST, "/api/lucid/bridge/register", serde_json::json!({
+        "provider_id":"worker-a", "provider_name":"Racksworth", "callback_url":format!("http://{address}"), "callback_token":"callback-secret",
+        "capabilities":[{"capability_id":"text.translate","model_id":"translate-v1","display_name":"Translator","input_mimes":[],"output_mime":"text/plain","max_input_bytes":4096,"max_output_bytes":4096,"estimated_memory_mib":100,"public_share_eligible":false,"share_scope":"local_only"}]
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, catalog) = capability_http_request(
+        &app,
+        token,
+        Method::GET,
+        "/api/lucid/capabilities",
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["bridged_providers"][0]["provider_id"], "worker-a");
+    assert_eq!(catalog["capabilities"][0]["model_id"], "translate-v1");
+    assert!(!catalog.to_string().contains("callback-secret"));
+    let (status, headers, value) = capability_http_request(&app, token, Method::POST, "/api/lucid/capabilities/invoke", serde_json::json!({"capability_id":"text.translate","params":{"text":"hello","src":"en","dst":"fr"}})).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["output_text"], "bonjour");
+    assert_eq!(value["provider_name"], "Racksworth");
+    assert_eq!(headers[HEADER_ROUTE], "local");
+    assert_eq!(headers[HEADER_VERIFICATION], "local");
+    server.abort();
+}
+
+#[tokio::test]
+async fn scoped_bridge_tokens_are_rejected_outside_bridge_and_require_loopback() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let bridge = std::fs::read_to_string(temp.path().join("bridge.token")).unwrap();
+    let control = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    assert_ne!(bridge, control);
+    assert_eq!(bridge.len(), 64);
+    assert!(bridge.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(temp.path().join("bridge.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    for (method, path) in [
+        (Method::POST, "/api/lucid/invites"),
+        (Method::POST, "/api/lucid/invitations"),
+        (Method::POST, "/api/lucid/policy"),
+        (Method::POST, "/api/lucid/config"),
+        (Method::POST, "/api/lucid/settings"),
+        (Method::POST, "/api/chat"),
+        (Method::GET, "/api/tags"),
+        (Method::GET, "/api/lucid/capabilities"),
+        (Method::POST, "/api/lucid/capabilities/invoke"),
+    ] {
+        let response = send_with_bearer(
+            &app,
+            method,
+            path,
+            Some(&bridge),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let body = serde_json::json!({
+        "provider_id": "racksworth",
+        "provider_name": "Racksworth",
+        "callback_url": "http://127.0.0.1:1234",
+        "callback_token": "local-secret",
+        "capabilities": [{
+            "capability_id": "image.generate", "model_id": "model", "display_name": "Image",
+            "input_mimes": [], "output_mime": "image/png", "max_input_bytes": 0,
+            "max_output_bytes": 32, "estimated_memory_mib": 16,
+            "public_share_eligible": false, "share_scope": "local_only"
+        }]
+    });
+    let register = "/api/lucid/bridge/register";
+    use tower::ServiceExt as _;
+    for (path, credentials, expected) in [
+        (
+            register,
+            vec![format!("Bearer {control}"), format!("Bearer {bridge}")],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/api/chat",
+            vec![format!("Bearer {control}"), format!("Bearer {bridge}")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/chat",
+            vec![format!("bearer   {bridge}")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/chat",
+            vec![format!("Bearer {control}, Bearer {bridge}")],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::CONTENT_TYPE, "application/json");
+        for credential in credentials {
+            request = request.header(header::AUTHORIZATION, credential);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    let bad_host = Request::builder()
+        .method(Method::POST)
+        .uri(register)
+        .header(header::HOST, "nonloopback.example")
+        .header(header::AUTHORIZATION, format!("Bearer {bridge}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(bad_host).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_with_bearer(&app, Method::POST, register, None, Some(body.clone()))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_with_bearer(
+            &app,
+            Method::POST,
+            register,
+            Some(&bridge),
+            Some(body.clone())
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/bridge/heartbeat",
+            Some(&control),
+            Some(serde_json::json!({"provider_id":"racksworth"}))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/bridge/unregister",
+            Some(&bridge),
+            Some(serde_json::json!({"provider_id":"racksworth"}))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/bridge/heartbeat",
+            Some(&bridge),
+            Some(serde_json::json!({"provider_id":"racksworth"}))
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    let mut nonloopback = body.clone();
+    nonloopback["callback_url"] = serde_json::json!("http://localhost:1234");
+    assert_eq!(
+        send_with_bearer(
+            &app,
+            Method::POST,
+            register,
+            Some(&control),
+            Some(nonloopback)
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    let mut public = body.clone();
+    public["capabilities"][0]["share_scope"] = serde_json::json!("public_pool");
+    assert_eq!(
+        send_with_bearer(&app, Method::POST, register, Some(&control), Some(public))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let (unbound, unbound_temp) = test_app_with(|_| None, "llama.cpp", None, |router| router).await;
+    let token = std::fs::read_to_string(unbound_temp.path().join("bridge.token")).unwrap();
+    assert_eq!(
+        send_with_bearer(&unbound, Method::POST, register, Some(&token), Some(body))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
 }

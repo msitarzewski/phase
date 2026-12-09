@@ -254,6 +254,10 @@ pub struct LlamaCppConfig {
     /// worker without a gate refuses every job.
     pub rpc_cluster_gate: Option<RpcClusterGate>,
 
+    /// Separate live opt-in for coordinator-owned public cluster dispatch.
+    /// Absent gates always refuse, even with an authorized private RPC route.
+    pub public_cluster_gate: Option<RpcClusterGate>,
+
     /// Store the KV cache as `q8_0` (`--cache-type-k q8_0 --cache-type-v
     /// q8_0`): about half the memory per token of context, so roughly twice
     /// the context fits in the same memory, at a small quality cost. Off by
@@ -447,6 +451,7 @@ impl Default for LlamaCppConfig {
             rpc_peer_offload: None,
             tensor_split: None,
             rpc_cluster_gate: None,
+            public_cluster_gate: None,
             kv_cache_q8: false,
             cluster_quorum: None,
             slice_hydration: None,
@@ -692,6 +697,9 @@ struct LoadedModel {
     instance: u64,
     /// True when this instance holds active cluster `--rpc` tunnels to helpers.
     uses_rpc_offload: bool,
+    /// Read-only attachment state for this exact spawn generation. Present
+    /// only for authenticated peer proxies, never arbitrary raw RPC servers.
+    rpc_attachment_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Clears a model's "loading" quorum state however the load ends.
@@ -1069,6 +1077,67 @@ impl LlamaCppWorker {
     /// host — routing and privacy decisions must treat it accordingly.
     pub fn uses_rpc_layer_offload(&self) -> bool {
         !self.inner.config.rpc_servers.is_empty() || self.inner.config.rpc_peer_offload.is_some()
+    }
+
+    /// Describe only the effective whole-model route. Raw local tunnel
+    /// endpoints cannot prove the helper's enrolled identity and are never
+    /// eligible for public work. Automatic plans must currently have quorum;
+    /// manual peer splits require an already healthy, fully attached model.
+    pub fn public_text_placement(&self, model_cid: &str) -> crate::registry::PublicTextPlacement {
+        use crate::registry::PublicTextPlacement;
+        let config = &self.inner.config;
+        if !config.rpc_servers.is_empty() {
+            return PublicTextPlacement::Unavailable;
+        }
+        let uses_helpers = if let Some(quorum) = &config.cluster_quorum {
+            match quorum.spawn_plan(model_cid) {
+                SpawnPlan::Ready(plan) => {
+                    if plan.uses_helpers()
+                        && !config.rpc_peer_offload.as_ref().is_some_and(|offload| {
+                            plan.helpers
+                                .iter()
+                                .all(|peer| offload.peers().contains(peer))
+                        })
+                    {
+                        return PublicTextPlacement::Unavailable;
+                    }
+                    plan.uses_helpers()
+                }
+                SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => {
+                    return PublicTextPlacement::Unavailable
+                }
+            }
+        } else if config.rpc_peer_offload.is_some() {
+            // Manual placement has no signed capacity-offer/quorum proof. Use
+            // the exact CID's healthy warm instance and its actual attachments
+            // instead of claiming that a merely configured peer can serve.
+            if !self
+                .inner
+                .loaded_models
+                .get(model_cid)
+                .is_some_and(|model| {
+                    !model.is_failed()
+                        && model.uses_rpc_offload
+                        && model.residency.healthy_since().is_some()
+                        && model
+                            .rpc_attachment_probe
+                            .as_ref()
+                            .is_some_and(|ready| ready())
+                })
+            {
+                return PublicTextPlacement::Unavailable;
+            }
+            true
+        } else {
+            false
+        };
+        if !uses_helpers {
+            PublicTextPlacement::Local
+        } else if self.rpc_gate().is_open() {
+            PublicTextPlacement::TrustedCluster
+        } else {
+            PublicTextPlacement::Unavailable
+        }
     }
 
     /// Models resident right now: every loaded instance whose current
@@ -1532,7 +1601,7 @@ impl LlamaCppWorker {
         // An RPC cold load can take minutes; if the operator withdrew the
         // trusted-circle opt-in meanwhile, refuse admission (kill & reap
         // `child` before `port_guard` drops).
-        if !self.rpc_offload_permitted() {
+        if !rpc_endpoints.is_empty() && !self.rpc_offload_permitted() {
             let _ = child.kill().await;
             return Err(rpc_offload_refused());
         }
@@ -1579,6 +1648,9 @@ impl LlamaCppWorker {
         // `embeddings` flag so a crashed embedding instance comes back as an
         // embedding instance, and with the same API key so in-flight handles
         // stay valid across a restart.
+        let rpc_attachment_probe = rpc_peer_proxies
+            .as_ref()
+            .map(rpc_peers::RpcPeerProxySet::attachment_probe);
         let supervisor_input = SupervisorInput {
             model_id: model_id.to_string(),
             port_guard,
@@ -1621,6 +1693,7 @@ impl LlamaCppWorker {
                 .next_instance
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             uses_rpc_offload: offloads,
+            rpc_attachment_probe,
         });
         drop(load_report);
         // `load_gate` makes this insert a single-flight commit. Keep the
@@ -2272,10 +2345,32 @@ impl Worker for LlamaCppWorker {
                     build_completion_request(&inference)
                         .map_err(|e| WorkerError::BadManifest(format!("invalid sampling: {e}")))?
                 };
-                // Public donation does not grant access to the cluster, even
-                // when the operator has opted into both modes. The actual
-                // local placement checks below are stricter than the RPC gate.
-                if !public_pool {
+                // The hardened ingress alone may authorize virtual-cluster
+                // execution. Recheck actual worker readiness here; requests
+                // themselves cannot select helpers or escape local-only.
+                let local_only = crate::router::local_only_dispatch();
+                if public_pool && !local_only {
+                    if self.public_text_placement(&inference.model_cid)
+                        != crate::registry::PublicTextPlacement::TrustedCluster
+                    {
+                        return Err(WorkerError::Other(
+                            "public cluster placement unavailable".into(),
+                        ));
+                    }
+                    // Live consent is checked again after a potentially long load.
+                    if !self
+                        .inner
+                        .config
+                        .public_cluster_gate
+                        .as_ref()
+                        .is_some_and(RpcClusterGate::is_open)
+                    {
+                        return Err(WorkerError::Other(
+                            "public cluster donation disabled".into(),
+                        ));
+                    }
+                }
+                if !public_pool || !local_only {
                     self.require_rpc_offload_allowed()?;
                 }
 
@@ -2292,11 +2387,26 @@ impl Worker for LlamaCppWorker {
                     .cluster_quorum
                     .as_ref()
                     .map(|quorum| quorum.begin_generation(&inference.model_cid));
-                let local_only = public_pool || crate::router::local_only_dispatch();
                 let model = self
                     .ensure_loaded(&inference.model_cid, false, local_only)
                     .await?;
                 require_local_instance(&model, local_only)?;
+                if public_pool
+                    && !local_only
+                    && (!model.uses_rpc_offload
+                        || !self
+                            .inner
+                            .config
+                            .public_cluster_gate
+                            .as_ref()
+                            .is_some_and(RpcClusterGate::is_open)
+                        || self.public_text_placement(&inference.model_cid)
+                            != crate::registry::PublicTextPlacement::TrustedCluster)
+                {
+                    return Err(WorkerError::Other(
+                        "public cluster placement unavailable".into(),
+                    ));
+                }
                 if !uses_chat_completions && !inference.messages.is_empty() {
                     apply_chat_template(
                         &self.inner.client,
@@ -5245,6 +5355,58 @@ mod public_pool_tests {
     use phase_manifest::ManifestBuilder;
 
     #[tokio::test]
+    async fn public_cluster_placement_requires_ready_enrolled_rpc_plan() {
+        use crate::cluster::quorum::test_support::cluster;
+        use crate::registry::PublicTextPlacement::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cid = "6262626262626262626262626262626262626262626262626262626262626262";
+        let fixture = cluster(cid, 3, &[4, 4]);
+        let identity = NodeIdentity::generate();
+        let discovery = Arc::new(
+            phase_net::Discovery::new(phase_net::DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let offload = rpc_peers::RpcPeerOffload::new(
+            discovery,
+            fixture.helpers.clone(),
+            rpc_peers::RpcPeerTunnelConfig::default(),
+        )
+        .unwrap();
+        let enrolled = Arc::new(AtomicBool::new(true));
+        let gate = enrolled.clone();
+        let worker = LlamaCppWorker::new(
+            identity,
+            LlamaCppConfig {
+                rpc_peer_offload: Some(offload),
+                rpc_cluster_gate: Some(RpcClusterGate::new(move || gate.load(Ordering::Acquire))),
+                cluster_quorum: Some(fixture.handle.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(worker.public_text_placement(cid), Unavailable);
+        fixture.poll().await;
+        fixture.poll().await;
+        assert_eq!(worker.public_text_placement(cid), TrustedCluster);
+        enrolled.store(false, Ordering::Release);
+        assert_eq!(worker.public_text_placement(cid), Unavailable);
+        enrolled.store(true, Ordering::Release);
+        fixture.skew_wall_clock(Duration::from_secs(600));
+        assert_eq!(worker.public_text_placement(cid), Unavailable);
+        let raw_worker = LlamaCppWorker::new(
+            NodeIdentity::generate(),
+            LlamaCppConfig {
+                rpc_servers: vec!["127.0.0.1:50052".into()],
+                rpc_cluster_gate: Some(RpcClusterGate::new(|| true)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(raw_worker.public_text_placement(cid), Unavailable);
+    }
+
+    #[tokio::test]
     async fn public_execution_refuses_non_text_workloads_before_model_load() {
         let job = ManifestBuilder::new(JobSpec::Embedding(EmbeddingJobSpec {
             model_cid: "missing-model".into(),
@@ -5258,6 +5420,62 @@ mod public_pool_tests {
             result,
             Err(WorkerError::BadManifest(message)) if message.contains("whole-model text")
         ));
+        assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_cluster_dispatch_still_requires_live_worker_consent() {
+        let cid = "6262626262626262626262626262626262626262626262626262626262626262";
+        let fixture = crate::cluster::quorum::test_support::cluster(cid, 3, &[4, 4]);
+        fixture.poll().await;
+        fixture.poll().await;
+        let identity = NodeIdentity::generate();
+        let discovery = Arc::new(
+            phase_net::Discovery::new(phase_net::DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let worker = LlamaCppWorker::new(
+            identity,
+            LlamaCppConfig {
+                rpc_peer_offload: Some(
+                    rpc_peers::RpcPeerOffload::new(
+                        discovery,
+                        fixture.helpers.clone(),
+                        rpc_peers::RpcPeerTunnelConfig::default(),
+                    )
+                    .unwrap(),
+                ),
+                rpc_cluster_gate: Some(RpcClusterGate::new(|| true)),
+                public_cluster_gate: Some(RpcClusterGate::new(|| false)),
+                cluster_quorum: Some(fixture.handle.clone()),
+                ..Default::default()
+            },
+        );
+        let job = ManifestBuilder::new(JobSpec::Inference(InferenceJobSpec {
+            model_cid: cid.into(),
+            messages: Vec::new(),
+            prompt: Some("Hello".into()),
+            resume_from: None,
+            sampling: SamplingParams::default(),
+            max_tokens: Some(8),
+            stream: true,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+        }))
+        .sign_with(&NodeIdentity::generate())
+        .unwrap();
+        // Simulate a coordinator dispatch whose opt-in was revoked after ingress.
+        let result = crate::router::dispatch_with_public_pool(true, || {
+            crate::router::dispatch_with_local_only(false, || worker.execute(job))
+        })
+        .await;
+        assert!(
+            matches!(result, Err(WorkerError::Other(message)) if message == "public cluster donation disabled")
+        );
         assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
     }
 

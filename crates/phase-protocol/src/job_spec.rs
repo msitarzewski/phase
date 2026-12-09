@@ -48,6 +48,8 @@ pub enum JobSpec {
     Embedding(EmbeddingJobSpec),
     /// A bounded image generation request (LUMEN).
     ImageGen(ImageGenJobSpec),
+    /// A high-level, bounded capability catalog or invocation request.
+    Capability(crate::CapabilityJobSpec),
     // Future variants slot in here. Examples that have been considered:
     //   FineTune(FineTuneJobSpec),
     //   Render(RenderJobSpec),
@@ -63,6 +65,7 @@ impl JobSpec {
             JobSpec::Inference(_) => JobSpecKind::Inference,
             JobSpec::Embedding(_) => JobSpecKind::Embedding,
             JobSpec::ImageGen(_) => JobSpecKind::ImageGen,
+            JobSpec::Capability(_) => JobSpecKind::Capability,
         }
     }
 }
@@ -81,6 +84,7 @@ pub enum JobSpecKind {
     Inference,
     Embedding,
     ImageGen,
+    Capability,
 }
 
 /// Generate one image from an exact, content-addressed checkpoint.

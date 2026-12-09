@@ -1499,9 +1499,16 @@ pub struct ModelRegistry {
     /// Kademlia provider-set lookups so joined circle providers remain
     /// discoverable even when `CATALOG_SERVICE_KEY` provider lookups miss.
     known_publishers: Arc<std::sync::RwLock<Option<KnownPublishersProvider>>>,
+    /// Live worker-owned placement view, shared by public advertisement and ingress.
+    public_text_placement: std::sync::RwLock<Option<PublicTextPlacementProvider>>,
     /// Rendezvous-sourced public offers, isolated from trusted-circle DHT
     /// advertisements. Every row is signed in a separate public domain.
     public_pool_catalog: std::sync::RwLock<HashMap<PeerId, Vec<CachedCatalogModel>>>,
+    // Signature-verified namespace members, including providers whose
+    // text catalog is empty but which may offer non-text bridged work via
+    // the authenticated capability catalog relay. Never used for text routing.
+    public_capability_publishers: std::sync::RwLock<HashMap<PeerId, HashMap<PeerId, u64>>>,
+    public_capability_presence: std::sync::RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Short-TTL, bounded cache of cryptographically verified, conflict-free
     /// alias→CID resolutions to avoid repeating WAN DHT lookups on every
     /// `/api/chat` request.
@@ -1531,6 +1538,17 @@ pub struct ModelRegistry {
 
 type CachedModelPeers = (Vec<(PeerId, ModelCapabilities)>, tokio::time::Instant);
 type KnownPublishersProvider = Arc<dyn Fn() -> Vec<PeerId> + Send + Sync>;
+
+/// Readiness of coordinator-owned whole-model text execution. This never
+/// exposes helper identities or placement metadata on the public wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicTextPlacement {
+    Local,
+    TrustedCluster,
+    Unavailable,
+}
+
+type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Send + Sync>;
 
 impl ModelRegistry {
     async fn refresh_network_catalog(&self) {
@@ -1612,6 +1630,45 @@ impl ModelRegistry {
         peers
     }
 
+    /// Install the actual worker's placement/readiness check. A sharded
+    /// provider must prove a current enrolled-helper route; callers cannot
+    /// upgrade a local-only dispatch with a flag in a request.
+    pub fn set_public_text_placement_provider(&self, provider: PublicTextPlacementProvider) {
+        *self
+            .public_text_placement
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    pub(crate) fn public_text_placement(
+        &self,
+        config: &crate::node_config::NodeConfig,
+        cid: &str,
+        require_resolver: bool,
+    ) -> PublicTextPlacement {
+        if !config.public_donate_enabled()
+            || self
+                .dht_publish_locked_off
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return PublicTextPlacement::Unavailable;
+        }
+        let provider = match self.public_text_placement.read() {
+            Ok(slot) => slot.clone(),
+            Err(_) => return PublicTextPlacement::Unavailable,
+        };
+        match provider.map(|provider| provider(cid)) {
+            Some(PublicTextPlacement::TrustedCluster)
+                if !config.public_cluster_donation_enabled() =>
+            {
+                PublicTextPlacement::Unavailable
+            }
+            Some(placement) => placement,
+            None if require_resolver => PublicTextPlacement::Unavailable,
+            None => PublicTextPlacement::Local,
+        }
+    }
+
     /// Publish explicitly approved text compute capacity using a domain and
     /// DHT key separate from the ordinary circle catalog. Never advertise
     /// content-serving metadata or installed-only aliases here.
@@ -1636,6 +1693,8 @@ impl ModelRegistry {
                 (config.is_public_model_approved(&caps.model_id)
                     || config.is_public_model_approved(&caps.model_cid.to_hex()))
                     && public_text_capabilities(caps)
+                    && self.public_text_placement(config, &caps.model_cid.to_hex(), false)
+                        != PublicTextPlacement::Unavailable
             })
             .cloned()
             .collect();
@@ -1722,6 +1781,7 @@ impl ModelRegistry {
             .buffer_unordered(8);
 
         let mut models = Vec::new();
+        let mut publishers = HashMap::new();
         let mut verified_total_bytes = 0usize;
         let query = async {
             while let Some((publisher, fetched)) = fetches.next().await {
@@ -1762,6 +1822,7 @@ impl ModelRegistry {
                 }
                 if let Some(catalog) = newest {
                     let expires_at = catalog.valid_until.min(expiry_by_peer[&publisher]);
+                    publishers.insert(publisher, expires_at);
                     models.extend(catalog.models.into_iter().map(|model| CachedCatalogModel {
                         publisher,
                         expires_at,
@@ -1778,10 +1839,60 @@ impl ModelRegistry {
                 cache.insert(rendezvous_server, models);
             }
         }
+        if let Ok(mut cache) = self.public_capability_publishers.write() {
+            cache.retain(|_, publishers| publishers.values().any(|expiry| *expiry > now));
+            if cache.contains_key(&rendezvous_server) || cache.len() < MAX_PUBLIC_RENDEZVOUS_SERVERS
+            {
+                cache.insert(rendezvous_server, publishers);
+            }
+        }
+    }
+
+    /// Public capability probes are admitted only for signature-verified
+    /// rendezvous members. A live catalog response is still required before
+    /// any individual capability can be offered to a local consumer.
+    pub(crate) fn public_capability_publishers(&self) -> Vec<PeerId> {
+        let now = unix_ms_now();
+        let mut peers = self
+            .public_capability_publishers
+            .read()
+            .ok()
+            .map(|cache| {
+                cache
+                    .values()
+                    .flat_map(|publishers| publishers.iter())
+                    .filter_map(|(peer, expiry)| (*expiry > now).then_some(*peer))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        peers.sort_unstable();
+        peers.dedup();
+        peers
+    }
+
+    pub fn set_public_capability_presence(&self, provider: Arc<dyn Fn() -> bool + Send + Sync>) {
+        if let Ok(mut slot) = self.public_capability_presence.write() {
+            *slot = Some(provider);
+        }
+    }
+
+    pub fn has_public_capability(&self) -> bool {
+        !self
+            .dht_publish_locked_off
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .public_capability_presence
+                .read()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|f| f()))
+                .unwrap_or(false)
     }
 
     pub fn clear_public_pool(&self) {
         if let Ok(mut catalog) = self.public_pool_catalog.write() {
+            catalog.clear();
+        }
+        if let Ok(mut catalog) = self.public_capability_publishers.write() {
             catalog.clear();
         }
     }
@@ -2156,7 +2267,10 @@ impl ModelRegistry {
             network_catalog: Arc::new(RwLock::new(NetworkCatalogCache::default())),
             catalog_sweep: Arc::new(Mutex::new(())),
             known_publishers: Arc::new(std::sync::RwLock::new(None)),
+            public_text_placement: std::sync::RwLock::new(None),
             public_pool_catalog: std::sync::RwLock::new(HashMap::new()),
+            public_capability_publishers: std::sync::RwLock::new(HashMap::new()),
+            public_capability_presence: std::sync::RwLock::new(None),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2241,7 +2355,10 @@ impl ModelRegistry {
             network_catalog: Arc::new(RwLock::new(NetworkCatalogCache::default())),
             catalog_sweep: Arc::new(Mutex::new(())),
             known_publishers: Arc::new(std::sync::RwLock::new(None)),
+            public_text_placement: std::sync::RwLock::new(None),
             public_pool_catalog: std::sync::RwLock::new(HashMap::new()),
+            public_capability_publishers: std::sync::RwLock::new(HashMap::new()),
+            public_capability_presence: std::sync::RwLock::new(None),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -4797,6 +4914,78 @@ mod public_catalog_tests {
             .refresh_public_pool_peers(relay, vec![registration])
             .await;
         assert!(!consumer.is_public_pool_peer(&peer));
+    }
+
+    #[tokio::test]
+    async fn cluster_public_catalog_requires_separate_consent_and_live_readiness() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let identity = NodeIdentity::generate();
+        let peer = peer_id_from_ed25519_pubkey(&identity.verifying_key().to_bytes()).unwrap();
+        let transport = Arc::new(CatalogTransport::default());
+        let donor = ModelRegistry::new(identity, transport.clone());
+        donor.set_dht_publish_enabled(false);
+        let caps = text_caps();
+        let cid = caps.model_cid;
+        donor.advertise_loaded(caps).await.unwrap();
+        let ready = Arc::new(AtomicBool::new(true));
+        let readiness = ready.clone();
+        donor.set_public_text_placement_provider(Arc::new(move |_| {
+            if readiness.load(Ordering::Acquire) {
+                PublicTextPlacement::TrustedCluster
+            } else {
+                PublicTextPlacement::Unavailable
+            }
+        }));
+        let mut config = crate::node_config::NodeConfig {
+            public_donate_enabled: true,
+            cluster_enabled: true,
+            approved_provide_models: vec!["approved".into()],
+            ..Default::default()
+        };
+        assert!(!donor.publish_public_catalog(&config).await.unwrap());
+        config.public_donate_cluster_models = true;
+        config.cluster_enabled = false;
+        assert!(!donor.publish_public_catalog(&config).await.unwrap());
+        config.cluster_enabled = true;
+        assert!(donor.publish_public_catalog(&config).await.unwrap());
+        let encoded = transport
+            .0
+            .lock()
+            .unwrap()
+            .get(&public_catalog_publisher_key(&peer))
+            .unwrap()
+            .clone();
+        let published = SignedCatalog::decode_for_domain(
+            &encoded,
+            peer,
+            unix_ms_now(),
+            PUBLIC_CATALOG_SIGNING_DOMAIN,
+        )
+        .unwrap();
+        assert_eq!(published.models.len(), 1);
+        assert_eq!(published.models[0].caps.model_cid, cid);
+        assert_eq!(published.models[0].size_bytes, None);
+        assert_eq!(published.models[0].format, None);
+        // No separate helper records, and only the coordinator signs the catalog.
+        assert_eq!(transport.0.lock().unwrap().len(), 1);
+        ready.store(false, Ordering::Release);
+        assert!(!donor.publish_public_catalog(&config).await.unwrap());
+        let encoded = transport
+            .0
+            .lock()
+            .unwrap()
+            .get(&public_catalog_publisher_key(&peer))
+            .unwrap()
+            .clone();
+        assert!(SignedCatalog::decode_for_domain(
+            &encoded,
+            peer,
+            unix_ms_now(),
+            PUBLIC_CATALOG_SIGNING_DOMAIN
+        )
+        .unwrap()
+        .models
+        .is_empty());
     }
 
     #[test]

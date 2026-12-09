@@ -4414,3 +4414,263 @@ async fn wan_sharded_model_delegates_to_enrolled_home_peer_unless_local_only_or_
         lan.via
     );
 }
+
+/// Real loopback Noise transport + bridge callback, with the namespace's
+/// signature-verified (empty) text catalog proving that bridge-only providers
+/// never become public inference candidates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
+    use crate::capability_bridge::{BridgeRegistration, BridgeRegistry};
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+    use phase_protocol::{CapabilityDescriptor, CapabilityRequest, ShareScope};
+    use tower::ServiceExt as _;
+    timeout(Duration::from_secs(45), async {
+    let worker_identity = NodeIdentity::generate();
+    let client_identity = NodeIdentity::generate();
+    let worker_net = discovery_for(&worker_identity);
+    let client_net = discovery_for(&client_identity);
+    let worker_peer = *worker_net.local_peer_id();
+    dial_loopback_fixture(&client_net, &worker_net).await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_callback = calls.clone();
+    let callback = axum::Router::new().route(
+        "/v1/bridge/invoke",
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+            let calls = calls_for_callback.clone();
+            async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(headers["authorization"], "Bearer worker-secret");
+            assert_eq!(body["model_id"], "translator");
+            assert_eq!(body["params"]["text"], "Hello");
+            axum::Json(serde_json::json!({"ok":true,"output_mime":"text/plain","output_text":"Bonjour","latency_ms":1}))
+        }}),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let callback_url = format!("http://{}", listener.local_addr().unwrap());
+    let callback_task = tokio::spawn(async move {
+        axum::serve(listener, callback).await.unwrap();
+    });
+
+    let bridge = Arc::new(BridgeRegistry::new().unwrap());
+    let descriptor = CapabilityDescriptor {
+        capability_id: "text.translate".into(),
+        model_id: "translator".into(),
+        display_name: "Translation".into(),
+        input_mimes: vec![],
+        output_mime: "text/plain".into(),
+        max_input_bytes: 4096,
+        max_output_bytes: 4096,
+        estimated_memory_mib: 512,
+        public_share_eligible: true,
+        share_scope: ShareScope::PublicPool,
+    };
+    let mut private_descriptor = descriptor.clone();
+    private_descriptor.model_id = "private-translator".into();
+    private_descriptor.share_scope = ShareScope::LocalOnly;
+    bridge
+        .register(BridgeRegistration {
+            provider_id: "worker".into(),
+            provider_name: "Private installation name".into(),
+            callback_url,
+            callback_token: "worker-secret".into(),
+            capabilities: vec![private_descriptor, descriptor.clone()],
+        })
+        .unwrap();
+
+    let transport = Arc::new(MockDht::default());
+    let worker_registry = ModelRegistry::new(worker_identity.clone(), transport.clone());
+    let worker_config = NodeConfigStore::in_memory(NodeConfig {
+        public_donate_enabled: true,
+        ..Default::default()
+    });
+    assert!(!worker_registry
+        .publish_public_catalog(&worker_config.snapshot())
+        .await
+        .unwrap());
+    let worker_policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let queue = SlotQueue::with_policy(SlotQueueConfig::default(), worker_policy.clone());
+    worker_net
+        .set_job_relay_stream_handler(Some(make_capability_relay_handler(
+            None,
+            bridge.clone(),
+            None,
+            queue,
+            worker_identity.clone(),
+            worker_policy.clone(),
+            worker_config.clone(),
+        )))
+        .unwrap();
+
+    let client_registry = Arc::new(ModelRegistry::new(
+        client_identity.clone(),
+        transport.clone(),
+    ));
+    client_registry
+        .refresh_public_pool_peers(
+            PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: worker_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+    assert!(!client_registry.is_public_pool_peer(&worker_peer));
+    let client_policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let client_config = NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        ..Default::default()
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        client_identity.clone(),
+        transport,
+        client_policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path).unwrap();
+    let router = Arc::new(
+        Router::new(
+            None,
+            client_registry.clone(),
+            client_policy.clone(),
+            client_identity.clone(),
+            client_net.clone(),
+        )
+        .with_remote_access(Some(consumer.clone()), false)
+        .with_public_config(client_config.clone()),
+    );
+    let app = crate::ollama::router(
+        crate::ollama::AppState {
+            router: router.clone(),
+            client_identity: client_identity.clone(),
+            registry: client_registry,
+            model_dir: None,
+            artifact_store: None,
+            verified_model_dir: None,
+            content_plane: None,
+            consumer,
+            discovery: client_net,
+            policy: client_policy.clone(),
+            node_config: client_config.clone(),
+            cached_probe: Default::default(),
+            runtime_lock: Default::default(),
+            started_at: TokioInstant::now(),
+            shard_stage_bridge_port: None,
+            tor_socks5_proxy: None,
+        },
+        true,
+    );
+    let offers = router.remote_capabilities().await;
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].tier, PeerTier::PublicPool);
+    assert_eq!(offers[0].descriptor, descriptor);
+    assert_eq!(offers[0].provider_name, "Public capability provider");
+
+    let request = CapabilityRequest {
+        capability_id: "text.translate".into(),
+        model_id: Some("translator".into()),
+        params: serde_json::json!({"text":"Hello","src":"en","dst":"fr"}),
+        input_mime: None,
+        input_base64: None,
+        allow_public_pool: Some(true),
+    };
+    let mut private_request = request.clone();
+    private_request.allow_public_pool = None;
+    let guarded = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/lucid/capabilities/invoke")
+        .header("Host", "127.0.0.1:11434")
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .header("Content-Type", "application/json")
+        .header("X-Lucid-No-Public-Fallback", "true")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&private_request).unwrap(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(guarded).await.unwrap();
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::PRECONDITION_REQUIRED
+    );
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"], "public_pool_approval_required");
+    assert_eq!(body["public_fallback_available"], true);
+    assert_eq!(body["capability_id"], "text.translate");
+    assert_eq!(body["provider_count"], 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let approved = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/lucid/capabilities/invoke")
+        .header("Host", "127.0.0.1:11434")
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .header("Content-Type", "application/json")
+        .header("X-Lucid-No-Public-Fallback", "true")
+        .body(axum::body::Body::from(serde_json::to_vec(&request).unwrap()))
+        .unwrap();
+    let response = app.oneshot(approved).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(response.headers()["x-lucid-route"], "public-pool");
+    assert_eq!(response.headers()["x-lucid-verification"], "receipt-verified");
+    let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(body["output_text"], "Bonjour");
+    assert_eq!(body["provider_name"], "Public capability provider");
+    assert_eq!(body["artifact_sha256"], hex::encode(Sha256::digest(b"Bonjour")));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    worker_config.set_public_donate_enabled(false).unwrap();
+    assert!(router
+        .invoke_remote_capability(&offers[0], request.clone())
+        .await
+        .is_err());
+    client_config.set_public_consume_enabled(false).unwrap();
+    assert!(router.remote_capabilities().await.is_empty());
+    client_policy
+        .update_config(|policy| {
+            policy
+                .authorized_submitters
+                .push(hex::encode(worker_identity.verifying_key().to_bytes()))
+        })
+        .unwrap();
+    assert!(router.remote_capabilities().await.is_empty());
+    worker_policy
+        .update_config(|policy| {
+            policy
+                .authorized_submitters
+                .push(hex::encode(client_identity.verifying_key().to_bytes()))
+        })
+        .unwrap();
+    let trusted = router.remote_capabilities().await;
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].tier, PeerTier::TrustedCircle);
+    assert_eq!(trusted[0].provider_name, "Private installation name");
+    assert_eq!(
+        router
+            .invoke_remote_capability(&trusted[0], request)
+            .await
+            .unwrap()
+            .output_text
+            .as_deref(),
+        Some("Bonjour")
+    );
+    bridge.unregister("worker").unwrap();
+    assert!(router.remote_capabilities().await.is_empty());
+    callback_task.abort();
+    }).await.expect("capability integration deadline");
+}

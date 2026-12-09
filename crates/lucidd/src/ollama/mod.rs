@@ -81,6 +81,8 @@ const MAX_EMBED_INPUTS: usize = 128;
 const MAX_EMBED_DIMENSIONS: usize = 65_536;
 /// Request body bound: the input cap plus JSON escaping and message framing.
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CAPABILITY_HTTP_BODY_BYTES: usize =
+    (phase_protocol::MAX_CAPABILITY_INPUT_BYTES as usize).div_ceil(3) * 4 + 128 * 1024;
 const MAX_ROUTE_EXPLANATION_BYTES: usize = 192;
 
 // ---------------------------------------------------------------------------
@@ -523,6 +525,7 @@ struct InFlightActivation {
 /// PeerIds in exported snapshots.
 #[derive(Clone)]
 struct MonitorState {
+    loopback_bind: bool,
     telemetry: Arc<TelemetryTracker>,
     rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
     resident_models: Option<ResidentModelsProvider>,
@@ -1007,6 +1010,8 @@ fn loopback_cors() -> CorsLayer {
             header::AUTHORIZATION,
             HeaderName::from_static(HEADER_LOCAL_ONLY),
             HeaderName::from_static(HEADER_PUBLIC_ONLY),
+            HeaderName::from_static(HEADER_NO_PUBLIC_FALLBACK),
+            HeaderName::from_static(HEADER_ALLOW_PUBLIC_CAPABILITY),
         ])
         .expose_headers([
             HeaderName::from_static("x-phase-worker"),
@@ -1233,6 +1238,54 @@ async fn require_loopback_host(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// A bridge credential cannot authenticate any other route, even a public
+/// Ollama compatibility endpoint that otherwise needs no authorization.
+/// Check before extracting the body and reject duplicate Authorization fields.
+async fn bridge_scope_guard(
+    State((consumer, loopback_bind)): State<(Arc<crate::consumer::ConsumerControl>, bool)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_bridge_route = matches!(
+        request.uri().path(),
+        "/api/lucid/bridge/register"
+            | "/api/lucid/bridge/heartbeat"
+            | "/api/lucid/bridge/unregister"
+    );
+    let mut authorizations = request.headers().get_all(header::AUTHORIZATION).iter();
+    let first = authorizations.next();
+    if is_bridge_route {
+        if !loopback_bind {
+            return control_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({"error":"Loopback bridge required."}),
+            );
+        }
+        if authorizations.next().is_some()
+            || !first
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    consumer.authorize_bearer(value) || consumer.authorize_bridge_bearer(value)
+                })
+        {
+            return control_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error":"Local bridge authorization required."}),
+            );
+        }
+    } else if first
+        .into_iter()
+        .chain(authorizations)
+        .any(|value| consumer.contains_bridge_credential(value.as_bytes()))
+    {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"Bridge credentials are restricted to bridge endpoints."}),
+        );
+    }
+    next.run(request).await
+}
+
 pub fn router(state: AppState, loopback_bind: bool) -> Router {
     build_router(state, loopback_bind, None, None, None, None, None, None)
 }
@@ -1281,6 +1334,7 @@ fn build_router(
         _ => None,
     };
     let monitor = MonitorState {
+        loopback_bind,
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
         rpc_traffic,
         resident_models: resident_models_provider.clone(),
@@ -1312,6 +1366,12 @@ fn build_router(
             post(openai::handle_chat_completions),
         )
         .route("/v1/models", get(openai::handle_models))
+        .route("/api/lucid/capabilities", get(handle_capabilities))
+        .route(
+            "/api/lucid/capabilities/invoke",
+            post(handle_capability_invoke)
+                .layer(DefaultBodyLimit::max(MAX_CAPABILITY_HTTP_BODY_BYTES)),
+        )
         .route("/api/lucid/status", get(handle_consumer_status))
         .route(
             "/api/lucid/public-pool-stats",
@@ -1362,6 +1422,18 @@ fn build_router(
         )
         .route("/api/lucid/wasm", get(handle_wasm_status))
         .route(
+            "/api/lucid/bridge/register",
+            post(handle_bridge_register).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/lucid/bridge/heartbeat",
+            post(handle_bridge_heartbeat).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/lucid/bridge/unregister",
+            post(handle_bridge_unregister).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/lucid/wasm/execute",
             post(handle_wasm_execute).layer(DefaultBodyLimit::max(
                 crate::wasm_engine::MAX_WASM_HTTP_BODY_BYTES,
@@ -1404,6 +1476,10 @@ fn build_router(
         .layer(Extension(monitor))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(loopback_cors())
+        .layer(middleware::from_fn_with_state(
+            (state.consumer.clone(), loopback_bind),
+            bridge_scope_guard,
+        ))
         .with_state(state);
     if loopback_bind {
         app.layer(middleware::from_fn(require_loopback_host))
@@ -1770,6 +1846,502 @@ fn control_response(status: StatusCode, value: serde_json::Value) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+fn bridge_response(result: Result<(), crate::capability_bridge::BridgeError>) -> Response {
+    use crate::capability_bridge::BridgeError;
+    match result {
+        Ok(()) => control_response(StatusCode::OK, serde_json::json!({"ok": true})),
+        Err(error) => {
+            let status = match error {
+                BridgeError::Unavailable => StatusCode::NOT_FOUND,
+                BridgeError::ProviderLimit => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            control_response(
+                status,
+                serde_json::json!({"ok":false,"error": error.to_string()}),
+            )
+        }
+    }
+}
+
+async fn handle_bridge_register(
+    State(state): State<AppState>,
+    Json(request): Json<crate::capability_bridge::BridgeRegistration>,
+) -> Response {
+    bridge_response(state.consumer.bridge_registry().register(request))
+}
+
+async fn handle_bridge_heartbeat(
+    State(state): State<AppState>,
+    Json(request): Json<crate::capability_bridge::BridgeProviderId>,
+) -> Response {
+    bridge_response(
+        state
+            .consumer
+            .bridge_registry()
+            .heartbeat(&request.provider_id),
+    )
+}
+
+async fn handle_bridge_unregister(
+    State(state): State<AppState>,
+    Json(request): Json<crate::capability_bridge::BridgeProviderId>,
+) -> Response {
+    bridge_response(
+        state
+            .consumer
+            .bridge_registry()
+            .unregister(&request.provider_id),
+    )
+}
+
+const HEADER_ALLOW_PUBLIC_CAPABILITY: &str = "x-lucid-allow-public-capability";
+
+/// These capability APIs are private control operations, not a second public
+/// ingress. Explicit loopback binding is required as well as the control token.
+fn capability_gate(
+    state: &AppState,
+    monitor: &MonitorState,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if !monitor.loopback_bind || state.tor_socks5_proxy.is_some() {
+        return Some(control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"ok":false,"error":"Capability API requires local control"}),
+        ));
+    }
+    authorize_control(state, headers)
+}
+
+async fn native_capability_descriptors(
+    state: &AppState,
+    monitor: &MonitorState,
+) -> Vec<phase_protocol::CapabilityDescriptor> {
+    use phase_protocol::{CapabilityDescriptor, ShareScope};
+    let mut descriptors = monitor
+        .image_engine
+        .as_ref()
+        .map(|engine| engine.capability_descriptors())
+        .unwrap_or_default();
+    // Resolve against the real worker and live policy; cached remote models
+    // and sharded coordinators are not on-device native capability offers.
+    for model in state.registry.local_models() {
+        if !model.supports_chat() {
+            continue;
+        }
+        let (decision, _) = state
+            .router
+            .route_with_capabilities(&model.model_id, true, false, false)
+            .await;
+        if !matches!(decision.via, RouteVia::Local) {
+            continue;
+        }
+        let text = CapabilityDescriptor {
+            capability_id: "text.generate".into(),
+            model_id: model.model_id.clone(),
+            display_name: model.model_id.clone(),
+            input_mimes: Vec::new(),
+            output_mime: "text/plain".into(),
+            max_input_bytes: 64 * 1024,
+            max_output_bytes: 1024 * 1024,
+            estimated_memory_mib: 0,
+            public_share_eligible: false,
+            share_scope: ShareScope::LocalOnly,
+        };
+        if model.supports_vision() {
+            descriptors.push(CapabilityDescriptor {
+                capability_id: "image.describe".into(),
+                input_mimes: vec!["image/png".into(), "image/jpeg".into()],
+                max_input_bytes: MAX_HTTP_INPUT_BYTES as u64,
+                ..text.clone()
+            });
+        }
+        descriptors.push(text);
+    }
+    descriptors
+        .sort_by(|a, b| (&a.capability_id, &a.model_id).cmp(&(&b.capability_id, &b.model_id)));
+    descriptors
+}
+
+fn native_capability_provider_name(
+    descriptor: &phase_protocol::CapabilityDescriptor,
+) -> &'static str {
+    if descriptor.capability_id == "image.generate" {
+        "LUMEN"
+    } else {
+        "LUCID"
+    }
+}
+
+fn capability_catalog_entry(
+    descriptor: &phase_protocol::CapabilityDescriptor,
+    provider_name: &str,
+    route: &str,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(descriptor).expect("serializable descriptor");
+    value["provider_name"] = serde_json::json!(provider_name);
+    value["route"] = serde_json::json!(route);
+    value
+}
+
+async fn handle_capabilities(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = capability_gate(&state, &monitor, &headers) {
+        return response;
+    }
+    let bridge = state.consumer.bridge_registry();
+    let mut capabilities = native_capability_descriptors(&state, &monitor)
+        .await
+        .iter()
+        .map(|descriptor| {
+            capability_catalog_entry(
+                descriptor,
+                native_capability_provider_name(descriptor),
+                "local",
+            )
+        })
+        .collect::<Vec<_>>();
+    for candidate in bridge.all_candidates() {
+        capabilities.push(capability_catalog_entry(
+            &candidate.descriptor,
+            &candidate.provider_name,
+            "local",
+        ));
+    }
+    for candidate in state.router.remote_capabilities().await {
+        let route = match candidate.tier {
+            crate::router::PeerTier::TrustedCircle => "trusted-circle",
+            crate::router::PeerTier::PublicPool => "public-pool",
+            crate::router::PeerTier::Local => continue,
+        };
+        capabilities.push(capability_catalog_entry(
+            &candidate.descriptor,
+            &candidate.provider_name,
+            route,
+        ));
+    }
+    control_response(
+        StatusCode::OK,
+        serde_json::json!({"ok":true,"capabilities":capabilities,"bridged_providers":bridge.providers()}),
+    )
+}
+
+fn capability_matches(
+    request: &phase_protocol::CapabilityRequest,
+    descriptor: &phase_protocol::CapabilityDescriptor,
+) -> bool {
+    request.capability_id == descriptor.capability_id
+        && request
+            .model_id
+            .as_ref()
+            .is_none_or(|model| model == &descriptor.model_id)
+}
+
+fn capability_error(status: StatusCode, error: &str) -> Response {
+    control_response(status, serde_json::json!({"ok":false,"error":error}))
+}
+
+/// This guard runs before any user payload is submitted to a remote peer.
+fn public_capability_approval(
+    request: &phase_protocol::CapabilityRequest,
+    headers: &HeaderMap,
+    provider_count: usize,
+) -> Option<Response> {
+    if provider_count == 0 {
+        return None;
+    }
+    let explicitly_allowed = request.allow_public_pool == Some(true)
+        || parse_truthy_header(headers, HEADER_ALLOW_PUBLIC_CAPABILITY);
+    if !explicitly_allowed && parse_no_public_fallback(headers) {
+        return Some(control_response(
+            StatusCode::PRECONDITION_REQUIRED,
+            serde_json::json!({
+                "ok":false,"error":"public_pool_approval_required","public_fallback_available":true,
+                "capability_id":request.capability_id,"provider_count":provider_count
+            }),
+        ));
+    }
+    if !explicitly_allowed && request.allow_public_pool == Some(false) {
+        return Some(capability_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Public Pool capability fallback is disabled",
+        ));
+    }
+    None
+}
+
+fn capability_result(
+    descriptor: &phase_protocol::CapabilityDescriptor,
+    provider_name: &str,
+    route: &'static str,
+    verification: &'static str,
+    output: phase_protocol::CapabilityOutput,
+) -> Response {
+    let mut result = serde_json::to_value(output).expect("serializable capability output");
+    result["ok"] = serde_json::json!(true);
+    result["capability_id"] = serde_json::json!(descriptor.capability_id);
+    result["model_id"] = serde_json::json!(descriptor.model_id);
+    result["route"] = serde_json::json!(route);
+    result["verification"] = serde_json::json!(verification);
+    result["provider_name"] = serde_json::json!(provider_name);
+    let mut response = control_response(StatusCode::OK, result);
+    response
+        .headers_mut()
+        .insert(HEADER_ROUTE, HeaderValue::from_static(route));
+    response
+        .headers_mut()
+        .insert(HEADER_VERIFICATION, HeaderValue::from_static(verification));
+    response
+}
+
+async fn invoke_native_capability(
+    state: &AppState,
+    monitor: &MonitorState,
+    descriptor: &phase_protocol::CapabilityDescriptor,
+    request: phase_protocol::CapabilityRequest,
+) -> Result<phase_protocol::CapabilityOutput, String> {
+    request.validate_for(descriptor)?;
+    if descriptor.capability_id == "image.generate" {
+        return monitor
+            .image_engine
+            .as_ref()
+            .ok_or_else(|| "Image engine unavailable".to_owned())?
+            .invoke_capability(
+                descriptor,
+                request,
+                crate::router::queue::QueueCaller::Local,
+            )
+            .await;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TextParams {
+        prompt: String,
+        max_tokens: Option<u32>,
+    }
+    let params = serde_json::from_value::<TextParams>(request.params)
+        .map_err(|_| "Invalid text capability parameters".to_owned())?;
+    if descriptor.capability_id == "image.describe" && request.input_base64.is_none() {
+        return Err("Vision capability requires an image".into());
+    }
+    if descriptor.capability_id == "text.generate" && request.input_base64.is_some() {
+        return Err("Text capability does not accept an image".into());
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER_LOCAL_ONLY, HeaderValue::from_static("true"));
+    let start = std::time::Instant::now();
+    // Preserve all established chat validation, local-only routing, queue
+    // admission, output validation and receipt handling.
+    let response = handle_chat(
+        State(state.clone()),
+        Extension(monitor.clone()),
+        headers,
+        Json(ChatRequest {
+            model: descriptor.model_id.clone(),
+            messages: vec![WireMessage {
+                role: "user".into(),
+                content: params.prompt,
+                images: request.input_base64.into_iter().collect(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                tool_name: None,
+                name: None,
+                thinking: None,
+            }],
+            stream: Some(false),
+            keep_alive: None,
+            options: params
+                .max_tokens
+                .map(|tokens| serde_json::json!({"num_predict":tokens})),
+            format: None,
+            tools: None,
+            tool_choice: None,
+            think: None,
+        }),
+    )
+    .await;
+    if !response.status().is_success() {
+        return Err("Local text execution failed".into());
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_HTTP_BODY_BYTES)
+        .await
+        .map_err(|_| "Invalid local text result".to_owned())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid local text result".to_owned())?;
+    let text = value["message"]["content"]
+        .as_str()
+        .ok_or_else(|| "Invalid local text result".to_owned())?;
+    phase_protocol::CapabilityOutput::from_payload(
+        descriptor,
+        "text/plain".into(),
+        Some(text.to_owned()),
+        None,
+        start.elapsed().as_millis() as u64,
+    )
+}
+
+async fn handle_capability_invoke(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    request: Request,
+) -> Response {
+    if let Some(response) = capability_gate(&state, &monitor, request.headers()) {
+        return response;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_CAPABILITY_HTTP_BODY_BYTES).await else {
+        return capability_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Capability request too large",
+        );
+    };
+    let Ok(request) = serde_json::from_slice::<phase_protocol::CapabilityRequest>(&bytes) else {
+        return capability_error(StatusCode::BAD_REQUEST, "Invalid capability request");
+    };
+    if request.capability_id.is_empty()
+        || request.capability_id.len() > 80
+        || !request.params.is_object()
+    {
+        return capability_error(StatusCode::BAD_REQUEST, "Invalid capability request");
+    }
+    // Never retry a failed invocation at a lower-trust provider: it may have
+    // already executed, and its payload may be private.
+    if let Some(descriptor) = native_capability_descriptors(&state, &monitor)
+        .await
+        .into_iter()
+        .find(|descriptor| capability_matches(&request, descriptor))
+    {
+        if request.validate_for(&descriptor).is_err() {
+            return capability_error(StatusCode::BAD_REQUEST, "Invalid capability input");
+        }
+        return match invoke_native_capability(&state, &monitor, &descriptor, request).await {
+            Ok(output) => capability_result(
+                &descriptor,
+                native_capability_provider_name(&descriptor),
+                "local",
+                "local",
+                output,
+            ),
+            Err(_) => {
+                capability_error(StatusCode::BAD_GATEWAY, "Local capability execution failed")
+            }
+        };
+    }
+    let bridge = state.consumer.bridge_registry();
+    if let Some(candidate) = bridge
+        .candidates(&request.capability_id, request.model_id.as_deref())
+        .into_iter()
+        .next()
+    {
+        if request.validate_for(&candidate.descriptor).is_err() {
+            return capability_error(StatusCode::BAD_REQUEST, "Invalid capability input");
+        }
+        if !matches!(
+            state
+                .policy
+                .should_serve_self(&candidate.descriptor.model_id),
+            crate::policy::PolicyDecision::Allow
+        ) {
+            return capability_error(StatusCode::SERVICE_UNAVAILABLE, "Local compute is paused");
+        }
+        let Some(queue) = state.router.slot_queue() else {
+            return capability_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Bridge execution unavailable",
+            );
+        };
+        return match bridge
+            .invoke(
+                &candidate,
+                request.params,
+                request.input_mime,
+                request.input_base64,
+                queue,
+                crate::router::queue::QueueCaller::Local,
+            )
+            .await
+        {
+            Ok(output) => capability_result(
+                &candidate.descriptor,
+                &candidate.provider_name,
+                "local",
+                "local",
+                output,
+            ),
+            Err(_) => capability_error(
+                StatusCode::BAD_GATEWAY,
+                "Local bridge capability execution failed",
+            ),
+        };
+    }
+    if parse_local_only(&parts.headers) {
+        return capability_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No local capability provider available",
+        );
+    }
+    let candidates = state
+        .router
+        .remote_capabilities()
+        .await
+        .into_iter()
+        .filter(|candidate| capability_matches(&request, &candidate.descriptor))
+        .collect::<Vec<_>>();
+    let selected = if let Some(trusted) = candidates
+        .iter()
+        .find(|candidate| candidate.tier == crate::router::PeerTier::TrustedCircle)
+    {
+        Some(trusted)
+    } else {
+        let count = candidates
+            .iter()
+            .filter(|candidate| candidate.tier == crate::router::PeerTier::PublicPool)
+            .map(|candidate| candidate.peer)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if let Some(response) = public_capability_approval(&request, &parts.headers, count) {
+            return response;
+        }
+        candidates
+            .iter()
+            .find(|candidate| candidate.tier == crate::router::PeerTier::PublicPool)
+    };
+    let Some(candidate) = selected else {
+        return capability_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No capability provider available",
+        );
+    };
+    if request.validate_for(&candidate.descriptor).is_err() {
+        return capability_error(StatusCode::BAD_REQUEST, "Invalid capability input");
+    }
+    let route = if candidate.tier == crate::router::PeerTier::TrustedCircle {
+        "trusted-circle"
+    } else {
+        "public-pool"
+    };
+    match state
+        .router
+        .invoke_remote_capability(candidate, request)
+        .await
+    {
+        Ok(output) => capability_result(
+            &candidate.descriptor,
+            &candidate.provider_name,
+            route,
+            "receipt-verified",
+            output,
+        ),
+        Err(_) => capability_error(
+            StatusCode::BAD_GATEWAY,
+            "Remote capability execution failed",
+        ),
+    }
 }
 
 async fn handle_image_status(
@@ -2190,6 +2762,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
             "public_consume_enabled": node_cfg.public_consume_enabled,
             "public_donate_enabled": if tor_socks5_active { false } else { node_cfg.public_donate_enabled },
+            "public_donate_cluster_models": !tor_socks5_active && node_cfg.public_donate_cluster_models,
             "public_pool_stats": public_pool_stats,
             "tor_socks5_active": tor_socks5_active,
             "tor_socks5_proxy": state.tor_socks5_proxy,
@@ -3768,6 +4341,7 @@ struct SettingsUpdateRequest {
     /// Independent opt-in to donate idle whole-model text capacity to the public community pool.
     #[serde(default)]
     public_donate_enabled: Option<bool>,
+    public_donate_cluster_models: Option<bool>,
     /// Friendly human-readable name for this device (`null` or empty resets to OS name).
     #[serde(default, deserialize_with = "present_or_null")]
     device_name: Option<Option<String>>,
@@ -3801,7 +4375,8 @@ async fn handle_control_settings(
         && (req.providing_enabled == Some(true)
             || req.cluster_enabled == Some(true)
             || req.serve_model_content == Some(true)
-            || req.public_donate_enabled == Some(true))
+            || req.public_donate_enabled == Some(true)
+            || req.public_donate_cluster_models == Some(true))
     {
         return control_response(
             StatusCode::CONFLICT,
@@ -3883,6 +4458,9 @@ async fn handle_control_settings(
         }
         if let Some(public_donate) = req.public_donate_enabled {
             cfg.public_donate_enabled = public_donate;
+        }
+        if let Some(cluster_donate) = req.public_donate_cluster_models {
+            cfg.public_donate_cluster_models = cluster_donate;
         }
         if let Some(name_opt) = req.device_name.clone() {
             cfg.device_name = name_opt
@@ -4014,6 +4592,9 @@ async fn handle_control_settings(
                 if req.public_donate_enabled.is_some() {
                     cfg.public_donate_enabled = prev_cfg.public_donate_enabled;
                 }
+                if req.public_donate_cluster_models.is_some() {
+                    cfg.public_donate_cluster_models = prev_cfg.public_donate_cluster_models;
+                }
                 if req.device_name.is_some() {
                     cfg.device_name = prev_cfg.device_name.clone();
                 }
@@ -4061,6 +4642,7 @@ async fn handle_control_settings(
             "providing_enabled": node_cfg.providing_enabled,
             "public_consume_enabled": node_cfg.public_consume_enabled,
             "public_donate_enabled": if state.tor_socks5_proxy.is_some() { false } else { node_cfg.public_donate_enabled },
+            "public_donate_cluster_models": state.tor_socks5_proxy.is_none() && node_cfg.public_donate_cluster_models,
             "serve_model_content": node_cfg.serve_model_content,
             "cluster_enabled": node_cfg.cluster_enabled,
             "cluster_rpc_peers": node_cfg.cluster_rpc_peers,

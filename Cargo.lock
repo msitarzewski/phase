@@ -2988,6 +2988,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.18",
@@ -3559,9 +3560,11 @@ name = "phase-protocol"
 version = "0.1.0"
 dependencies = [
  "async-stream",
+ "base64",
  "bytes",
  "futures-core",
  "futures-util",
+ "hex",
  "phase-identity",
  "phase-manifest",
  "phase-receipt",

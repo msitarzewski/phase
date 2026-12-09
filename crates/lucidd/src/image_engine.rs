@@ -1378,9 +1378,147 @@ impl ImageEngine {
     /// Acquire shared GPU exclusivity before starting a background worker.
     /// Dropping the HTTP body cancels the job and the permit remains held
     /// until the stopped worker has actually returned its terminal receipt.
+    /// List only installed LUMEN models. Sharing is independent of local use
+    /// and is restricted to the Trusted Circle until public image qualification.
+    pub fn capability_descriptors(&self) -> Vec<phase_protocol::CapabilityDescriptor> {
+        let Ok(config) = read_config(&self.state) else {
+            return Vec::new();
+        };
+        if config.runtime.as_ref().is_none_or(|runtime| {
+            !fs::symlink_metadata(&runtime.path).is_ok_and(|meta| meta.is_file())
+        }) || (config.managed_runtime
+            && crate::runtime_manager::managed_sd_cli_available().is_err())
+        {
+            return Vec::new();
+        }
+        config
+            .models
+            .iter()
+            .filter(|model| {
+                std::iter::once(&model.weights)
+                    .chain(model.text_encoder.iter())
+                    .chain(model.vae.iter())
+                    .all(|file| fs::symlink_metadata(&file.path).is_ok_and(|meta| meta.is_file()))
+            })
+            .map(|model| phase_protocol::CapabilityDescriptor {
+                capability_id: "image.generate".into(),
+                model_id: model.alias.clone(),
+                display_name: model.alias.clone(),
+                input_mimes: Vec::new(),
+                output_mime: "image/png".into(),
+                max_input_bytes: 8192,
+                max_output_bytes: MAX_IMAGE as u64,
+                estimated_memory_mib: config.max_vram_gib.saturating_mul(1024),
+                public_share_eligible: false,
+                share_scope: if config.share_images {
+                    phase_protocol::ShareScope::TrustedCircle
+                } else {
+                    phase_protocol::ShareScope::LocalOnly
+                },
+            })
+            .collect()
+    }
+
+    /// Use the existing verified LUMEN artifact path instead of reimplementing
+    /// worker execution. The caller cannot select distributed placement, paths,
+    /// runtimes or helper identities through capability parameters.
+    pub async fn invoke_capability(
+        self: &Arc<Self>,
+        descriptor: &phase_protocol::CapabilityDescriptor,
+        request: phase_protocol::CapabilityRequest,
+        caller: QueueCaller,
+    ) -> std::result::Result<phase_protocol::CapabilityOutput, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            prompt: String,
+            width: Option<u32>,
+            height: Option<u32>,
+            size: Option<String>,
+            seed: Option<u32>,
+        }
+        let descriptor = self
+            .capability_descriptors()
+            .into_iter()
+            .find(|current| {
+                current.capability_id == descriptor.capability_id
+                    && current.model_id == descriptor.model_id
+            })
+            .ok_or_else(|| "Image capability unavailable".to_owned())?;
+        request.validate_for(&descriptor)?;
+        if matches!(caller, QueueCaller::PublicPool(_))
+            || (!matches!(caller, QueueCaller::Local)
+                && descriptor.share_scope != phase_protocol::ShareScope::TrustedCircle)
+        {
+            return Err("Image capability is not shared with this caller".into());
+        }
+        if request.input_mime.is_some() || request.input_base64.is_some() {
+            return Err("Image generation does not accept an input artifact".into());
+        }
+        let params: Params = serde_json::from_value(request.params)
+            .map_err(|_| "Invalid image generation parameters".to_owned())?;
+        let (width, height) = match (params.size.as_deref(), params.width, params.height) {
+            (Some(size), None, None) => size
+                .split_once('x')
+                .and_then(|(width, height)| {
+                    Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?))
+                })
+                .ok_or_else(|| "Invalid image size".to_owned())?,
+            (None, Some(width), Some(height)) => (width, height),
+            (None, None, None) => (512, 512),
+            _ => return Err("Specify either size or width and height".into()),
+        };
+        let mut events = self
+            .start_for(
+                GenerateRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    model: descriptor.model_id.clone(),
+                    prompt: params.prompt,
+                    width,
+                    height,
+                    seed: params
+                        .seed
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u32),
+                    reference_data_url: None,
+                    execution: ImageRoute::Local,
+                },
+                caller,
+            )
+            .await
+            .map_err(|_| "Image generation unavailable".to_owned())?;
+        while let Some(event) = events.recv().await {
+            match event["type"].as_str() {
+                Some("result") => {
+                    let data = event["data_url"]
+                        .as_str()
+                        .and_then(|value| value.strip_prefix("data:image/png;base64,"))
+                        .ok_or_else(|| "Invalid image result".to_owned())?;
+                    return phase_protocol::CapabilityOutput::from_payload(
+                        &descriptor,
+                        "image/png".to_owned(),
+                        None,
+                        Some(data.to_owned()),
+                        event["duration_ms"].as_u64().unwrap_or_default(),
+                    );
+                }
+                Some("error") => break,
+                _ => {}
+            }
+        }
+        Err("Image generation failed or was cancelled".into())
+    }
+
     pub async fn start(
         self: &Arc<Self>,
         request: GenerateRequest,
+    ) -> Result<mpsc::Receiver<Value>> {
+        self.start_for(request, QueueCaller::Local).await
+    }
+
+    async fn start_for(
+        self: &Arc<Self>,
+        request: GenerateRequest,
+        caller: QueueCaller,
     ) -> Result<mpsc::Receiver<Value>> {
         request.validate()?;
         ensure!(
@@ -1397,6 +1535,14 @@ impl ImageEngine {
         let config = read_config(&self.state)?;
         if config.managed_runtime {
             crate::runtime_manager::managed_sd_cli_available()?;
+        }
+        if !matches!(caller, QueueCaller::Local) {
+            ensure!(
+                config.share_images
+                    && !matches!(caller, QueueCaller::PublicPool(_))
+                    && !self.policy.remote_compute_paused(),
+                "Remote image generation is not permitted"
+            );
         }
         let distributed = resolve_image_route(
             request.execution,
@@ -1424,7 +1570,7 @@ impl ImageEngine {
             .context("GPU is in use by text RPC")?;
         let permit = self
             .queue
-            .acquire_preempting_public(QueueCaller::Local, true, std::time::Duration::from_secs(3))
+            .acquire_preempting_public(caller, true, std::time::Duration::from_secs(3))
             .await
             .context("GPU is busy with another workload")?;
         let (tx, rx) = mpsc::channel(16);
@@ -1852,6 +1998,54 @@ mod tests {
                 ..Default::default()
             };
             save_config(state.path(), &config).unwrap();
+            let descriptors = engine.capability_descriptors();
+            assert_eq!(descriptors.len(), 1);
+            assert_eq!(descriptors[0].capability_id, "image.generate");
+            assert_eq!(
+                descriptors[0].share_scope,
+                phase_protocol::ShareScope::LocalOnly
+            );
+            assert!(!descriptors[0].public_share_eligible);
+            let capability_request = phase_protocol::CapabilityRequest {
+                capability_id: "image.generate".into(),
+                model_id: Some("fixture".into()),
+                params: json!({"prompt":"test fixture","width":64,"height":64,"seed":1}),
+                input_mime: None,
+                input_base64: None,
+                allow_public_pool: None,
+            };
+            assert!(engine
+                .invoke_capability(
+                    &descriptors[0],
+                    capability_request.clone(),
+                    QueueCaller::TrustedCircle(phase_net::PeerId::random())
+                )
+                .await
+                .is_err());
+            let shared = Config {
+                share_images: true,
+                ..config
+            };
+            save_config(state.path(), &shared).unwrap();
+            let descriptors = engine.capability_descriptors();
+            assert_eq!(
+                descriptors[0].share_scope,
+                phase_protocol::ShareScope::TrustedCircle
+            );
+            assert!(engine
+                .invoke_capability(
+                    &descriptors[0],
+                    capability_request.clone(),
+                    QueueCaller::PublicPool(phase_net::PeerId::random())
+                )
+                .await
+                .is_err());
+            let mut invalid = capability_request;
+            invalid.params["runtime"] = json!("untrusted override");
+            assert!(engine
+                .invoke_capability(&descriptors[0], invalid, QueueCaller::Local)
+                .await
+                .is_err());
             let mut events = engine
                 .start(GenerateRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),

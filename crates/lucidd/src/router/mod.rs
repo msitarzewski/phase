@@ -60,6 +60,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore}
 use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use tracing::{debug, error, info, warn};
 
+mod capabilities;
+pub use capabilities::{make_capability_relay_handler, RemoteCapability};
 pub mod queue;
 pub(crate) mod tools;
 
@@ -84,7 +86,9 @@ const INBOUND_RELAY_JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 use crate::consumer::ConsumerControl;
 use crate::policy::{PauseReason, PolicyDecision, PolicyEngine};
-use crate::registry::{normalize_model_alias, ModelCapabilities, ModelCid, ModelRegistry};
+use crate::registry::{
+    normalize_model_alias, ModelCapabilities, ModelCid, ModelRegistry, PublicTextPlacement,
+};
 use crate::reputation::{
     AssessmentClass, EvidenceContext, EvidenceOutcome, EvidenceRuntime, SpotCheckEvidence,
     SPOT_CHECK_METHOD,
@@ -294,7 +298,8 @@ pub(crate) fn local_only_dispatch() -> bool {
         .unwrap_or(false)
 }
 
-/// Public jobs have no cross-device placement or tool/image execution.
+/// Public jobs are whole-model text requests; only coordinator-owned enrolled
+/// helper placement may be separately opted in by the provider.
 pub(crate) fn is_public_text_job(job: &JobSpec) -> bool {
     matches!(job, JobSpec::Inference(spec)
         if !spec.uses_tools()
@@ -3837,15 +3842,14 @@ impl InboundRelayContext {
 
     fn providing_allowed(&self, tier: PeerTier) -> Result<(), &'static str> {
         if tier == PeerTier::PublicPool {
-            return if !self.sharded_route
-                && self
-                    .public_config
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.public_donate_enabled())
+            return if self
+                .public_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.public_donate_enabled())
             {
                 Ok(())
             } else {
-                Err("public donation is disabled or model placement is not local")
+                Err("public donation is disabled")
             };
         }
         if self
@@ -4099,11 +4103,80 @@ fn authorize_inbound_submitter(
     Err("submitter not authorized or signer does not match delivering PeerId".into())
 }
 
+fn public_model_placement(
+    context: &InboundRelayContext,
+    model_id: &str,
+    cid: &str,
+) -> PublicTextPlacement {
+    let Some(cfg) = &context.public_config else {
+        return PublicTextPlacement::Unavailable;
+    };
+    let cfg = cfg.snapshot();
+    if !(cfg.is_public_model_approved(model_id) || cfg.is_public_model_approved(cid)) {
+        return PublicTextPlacement::Unavailable;
+    }
+    context
+        .registry
+        .public_text_placement(&cfg, cid, context.sharded_route)
+}
+
 fn public_model_approved(context: &InboundRelayContext, model_id: &str, cid: &str) -> bool {
-    context.public_config.as_ref().is_some_and(|cfg| {
-        let cfg = cfg.snapshot();
-        cfg.is_public_model_approved(model_id) || cfg.is_public_model_approved(cid)
+    public_model_placement(context, model_id, cid) != PublicTextPlacement::Unavailable
+}
+
+/// This retains the admitted placement across dispatch and live streaming;
+/// a lost quorum, revoked opt-in or unenrolled helper fails closed.
+struct PublicTextAdmission {
+    cid: String,
+    model_id: String,
+    placement: PublicTextPlacement,
+}
+
+impl PublicTextAdmission {
+    fn from_job(
+        context: &InboundRelayContext,
+        tier: PeerTier,
+        model_id: &str,
+        job: &JobSpec,
+    ) -> Result<Option<Self>, String> {
+        if tier != PeerTier::PublicPool {
+            return Ok(None);
+        }
+        let JobSpec::Inference(spec) = job else {
+            return Err("public text inference required".into());
+        };
+        let placement = public_model_placement(context, model_id, &spec.model_cid);
+        if placement == PublicTextPlacement::Unavailable {
+            return Err("policy: public model unavailable".into());
+        }
+        Ok(Some(Self {
+            cid: spec.model_cid.clone(),
+            model_id: model_id.to_string(),
+            placement,
+        }))
+    }
+
+    fn active(&self, context: &InboundRelayContext) -> bool {
+        !context.policy.remote_compute_paused()
+            && public_model_placement(context, &self.model_id, &self.cid) == self.placement
+    }
+}
+
+async fn dispatch_inbound_text<F, Fut>(
+    admission: Option<&PublicTextAdmission>,
+    dispatch: F,
+) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future,
+{
+    let public = admission.is_some();
+    let cluster = admission
+        .is_some_and(|admission| admission.placement == PublicTextPlacement::TrustedCluster);
+    dispatch_with_public_pool(public, || {
+        dispatch_with_local_only(public && !cluster, dispatch)
     })
+    .await
 }
 
 fn inbound_policy_allows(
@@ -4602,10 +4675,31 @@ fn make_inbound_relay_stream_handler_with_context(
                 tokio::time::interval_at(TokioInstant::now() + keepalive_every, keepalive_every);
             loading.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let public = tier == PeerTier::PublicPool;
+            let public_admission =
+                match PublicTextAdmission::from_job(&context, tier, &model_id, &job.payload) {
+                    Ok(admission) => admission,
+                    Err(reason) => {
+                        let kind = if sequence == 0 {
+                            JobRelayStreamFrameKind::Rejected { reason }
+                        } else {
+                            JobRelayStreamFrameKind::Failed { reason }
+                        };
+                        let _ = send_pending_frame_before(
+                            tier,
+                            &frames,
+                            frame(sequence, kind),
+                            deadline,
+                        )
+                        .await;
+                        return;
+                    }
+                };
             let preemption = _permit.preemption_signal();
             let dispatch = timeout_at(
                 deadline,
-                dispatch_with_public_pool(public, || context.worker.execute_boxed(job)),
+                dispatch_inbound_text(public_admission.as_ref(), || {
+                    context.worker.execute_boxed(job)
+                }),
             );
             tokio::pin!(dispatch);
             let (handle, mut stream) = loop {
@@ -4640,6 +4734,12 @@ fn make_inbound_relay_stream_handler_with_context(
                         return;
                     }
                     _ = loading.tick() => {
+                        if public_admission.as_ref().is_some_and(|admission| !admission.active(&context)) {
+                            let reason = "policy: public model unavailable".into();
+                            let kind = if sequence == 0 { JobRelayStreamFrameKind::Rejected { reason } } else { JobRelayStreamFrameKind::Failed { reason } };
+                            let _ = frames.try_send(frame(sequence, kind));
+                            return;
+                        }
                         if sequence == 0 {
                             JobRelayStreamFrameKind::Accepted
                         } else {
@@ -4713,7 +4813,7 @@ fn make_inbound_relay_stream_handler_with_context(
                     // the worker's own first-token and inter-token watchdogs
                     // still bound a hung backend.
                     _ = tokio::time::sleep_until(keepalive_at) => {
-                        if public && (context.providing_allowed(tier).is_err() || context.policy.remote_compute_paused()) {
+                        if public_admission.as_ref().is_some_and(|admission| !admission.active(&context)) {
                             handle.cancel();
                             let _ = frames.try_send(frame(sequence, JobRelayStreamFrameKind::Failed { reason: "policy: public compute paused".into() }));
                             return;
@@ -4759,7 +4859,7 @@ fn make_inbound_relay_stream_handler_with_context(
                         let Some(mut event) = event else {
                             break;
                         };
-                        if public && (context.providing_allowed(tier).is_err() || context.policy.remote_compute_paused()) {
+                        if public_admission.as_ref().is_some_and(|admission| !admission.active(&context)) {
                             handle.cancel();
                             let _ = frames.try_send(frame(sequence, JobRelayStreamFrameKind::Failed { reason: "policy: public compute paused".into() }));
                             drop(stream);
@@ -5047,7 +5147,8 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                     guard.set_routed(&model_id, Some(route_label), Some(route_label));
                     guard
                 });
-                let dispatch = dispatch_with_public_pool(tier == PeerTier::PublicPool, || context.worker.execute_boxed(job));
+                let public_admission = PublicTextAdmission::from_job(&context, tier, &model_id, &job.payload)?;
+                let dispatch = dispatch_inbound_text(public_admission.as_ref(), || context.worker.execute_boxed(job));
                 let (handle, stream) = match tokio::select! {
                     biased;
                     _ = queue::wait_for_preemption(permit.preemption_signal()) => return Err("busy: public job preempted".into()),
@@ -5061,7 +5162,7 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                         return Err(if tier == PeerTier::PublicPool { "public inference dispatch failed".into() } else { format!("local worker dispatch failed: {error}") });
                     }
                 };
-                Ok((permit, handle, stream, telemetry_guard, tier))
+                Ok((permit, handle, stream, telemetry_guard, tier, public_admission))
             })
             .await;
             let execution = match execution {
@@ -5071,13 +5172,14 @@ fn make_inbound_relay_handler_with_context_and_timeout(
             // Keep the shared validator's permit alive through the entire v1
             // batch drain and receipt/response encoding, matching the legacy
             // handler's semaphore lifetime.
-            let (permit, handle, mut stream, telemetry_guard, tier) = match execution {
-                Ok(execution) => execution,
-                Err(reason) => {
-                    warn!(%reason, "relay: rejecting inbound batch request");
-                    return JobRelayResponse::Err { reason };
-                }
-            };
+            let (permit, handle, mut stream, telemetry_guard, tier, public_admission) =
+                match execution {
+                    Ok(execution) => execution,
+                    Err(reason) => {
+                        warn!(%reason, "relay: rejecting inbound batch request");
+                        return JobRelayResponse::Err { reason };
+                    }
+                };
 
             let mut events: Vec<JobEvent> = Vec::new();
             let mut final_completion_tokens: Option<u64> = None;
@@ -5095,9 +5197,9 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                     event = timeout_at(deadline, futures::StreamExt::next(&mut stream)) => event,
                 } {
                     Ok(Some(mut event)) => {
-                        if tier == PeerTier::PublicPool
-                            && (context.providing_allowed(tier).is_err()
-                                || context.policy.remote_compute_paused())
+                        if public_admission
+                            .as_ref()
+                            .is_some_and(|admission| !admission.active(&context))
                         {
                             handle.cancel();
                             drop(stream);
@@ -5176,6 +5278,11 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                 }
             };
 
+            if tier == PeerTier::PublicPool && receipt_bytes.is_empty() {
+                return JobRelayResponse::Err {
+                    reason: "public inference receipt unavailable".into(),
+                };
+            }
             let encoded = match serde_json::to_vec(&events) {
                 Ok(b) => b,
                 Err(e) => {
@@ -5470,6 +5577,111 @@ mod public_pool_tests {
         assert_eq!(context.slots.stats().active_slots, 0);
     }
 
+    /// A simulated coordinator worker makes the dispatch posture observable;
+    /// receipt signing is still the real EchoWorker implementation.
+    struct ClusterWitness(crate::echo::EchoWorker);
+    impl phase_protocol::Worker for ClusterWitness {
+        fn supported_kinds(&self) -> &[phase_protocol::JobSpecKind] {
+            phase_protocol::Worker::supported_kinds(&self.0)
+        }
+        async fn execute(
+            &self,
+            job: SignedManifest<JobSpec>,
+        ) -> Result<(JobHandle, JobStream), WorkerError> {
+            assert!(public_pool_dispatch());
+            assert!(!local_only_dispatch());
+            phase_protocol::Worker::execute(&self.0, job).await
+        }
+    }
+
+    #[tokio::test]
+    async fn opted_in_cluster_uses_only_coordinator_text_ingress_and_receipt() {
+        let stranger = NodeIdentity::generate();
+        let coordinator = NodeIdentity::generate();
+        let mut context = context(true, PolicyConfig::default()).await;
+        context.sharded_route = true;
+        context
+            .registry
+            .set_public_text_placement_provider(Arc::new(|_| PublicTextPlacement::TrustedCluster));
+        let config = context.public_config.clone().unwrap();
+        config
+            .update(|cfg| {
+                cfg.cluster_enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        let rejected = sign(&stranger, text_job());
+        assert!(prepare_inbound_relay(
+            node_identity_peer_id(&stranger),
+            serde_json::to_vec(&rejected).unwrap(),
+            None,
+            &context,
+            admit_live_slot
+        )
+        .await
+        .is_err());
+        assert_eq!(context.slots.stats().active_slots, 0);
+        config
+            .update(|cfg| {
+                cfg.public_donate_cluster_models = true;
+                Ok(())
+            })
+            .unwrap();
+        let mut bad_job = text_job();
+        if let JobSpec::Inference(spec) = &mut bad_job {
+            spec.messages[0]
+                .images
+                .push("data:image/png;base64,abc".into());
+        }
+        let bad_manifest = sign(&stranger, bad_job);
+        assert!(prepare_inbound_relay(
+            node_identity_peer_id(&stranger),
+            serde_json::to_vec(&bad_manifest).unwrap(),
+            None,
+            &context,
+            admit_live_slot
+        )
+        .await
+        .is_err());
+        assert_eq!(context.slots.stats().active_slots, 0);
+        context.worker = Arc::new(ClusterWitness(crate::echo::EchoWorker {
+            identity: coordinator.clone(),
+            token_delay: Duration::ZERO,
+        }));
+        let manifest = sign(&stranger, text_job());
+        let admission = PublicTextAdmission::from_job(
+            &context,
+            PeerTier::PublicPool,
+            "test-model",
+            &manifest.payload,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(admission.active(&context));
+        let handler = make_inbound_relay_handler_with_context(context.clone());
+        let response = handler(
+            node_identity_peer_id(&stranger),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .await;
+        let JobRelayResponse::Ok { receipt, .. } = response else {
+            panic!("coordinator text relay did not complete");
+        };
+        let receipt: SignedReceipt<JobResult> = serde_json::from_slice(&receipt).unwrap();
+        receipt.verify().unwrap();
+        assert_eq!(
+            receipt.worker_pubkey,
+            hex::encode(coordinator.verifying_key().to_bytes())
+        );
+        config
+            .update(|cfg| {
+                cfg.public_donate_cluster_models = false;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!admission.active(&context));
+    }
+
     #[test]
     fn public_progress_and_errors_redacted_without_mutating_commitments() {
         let mut progress = JobEvent::Progress(ProgressUpdate {
@@ -5641,14 +5853,28 @@ mod public_pool_tests {
         assert_eq!(slots.stats().active_slots, 0);
     }
     #[tokio::test]
-    async fn running_public_live_relay_yields_slot_to_trusted_circle() {
+    async fn running_public_cluster_live_relay_yields_slot_to_trusted_circle() {
         let client = NodeIdentity::generate();
         let manifest = sign(&client, text_job());
         let mut context = context(true, PolicyConfig::default()).await;
-        context.worker = Arc::new(crate::echo::EchoWorker {
+        context.sharded_route = true;
+        context
+            .registry
+            .set_public_text_placement_provider(Arc::new(|_| PublicTextPlacement::TrustedCluster));
+        context
+            .public_config
+            .as_ref()
+            .unwrap()
+            .update(|cfg| {
+                cfg.cluster_enabled = true;
+                cfg.public_donate_cluster_models = true;
+                Ok(())
+            })
+            .unwrap();
+        context.worker = Arc::new(ClusterWitness(crate::echo::EchoWorker {
             token_delay: Duration::from_secs(5),
             ..Default::default()
-        });
+        }));
         let slots = context.slots.clone();
         let handler = make_inbound_relay_stream_handler_with_context(context);
         let (_control_tx, controls) = tokio::sync::mpsc::channel(4);

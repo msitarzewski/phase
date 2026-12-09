@@ -17,6 +17,7 @@
 
 pub(crate) mod backend_io;
 pub mod bench;
+pub mod capability_bridge;
 pub mod cluster;
 pub mod consumer;
 pub mod content;

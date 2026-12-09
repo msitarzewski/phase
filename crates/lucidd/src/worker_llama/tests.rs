@@ -22,6 +22,7 @@ fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<
         plan_fingerprint: None,
         instance: 0,
         uses_rpc_offload: false,
+        rpc_attachment_probe: None,
     })
 }
 
@@ -1102,6 +1103,7 @@ async fn closing_rpc_gate_at_runtime_kills_resident_rpc_backed_children() {
         plan_fingerprint: None,
         instance: 0,
         uses_rpc_offload: true,
+        rpc_attachment_probe: None,
     });
     worker
         .inner
@@ -1142,6 +1144,7 @@ async fn shutdown_signals_supervisor_and_wait_stopped_observes_completion() {
         plan_fingerprint: None,
         instance: 0,
         uses_rpc_offload: false,
+        rpc_attachment_probe: None,
     };
     assert!(!model.wait_stopped(Duration::from_millis(50)).await);
     model.shutdown();
@@ -2775,8 +2778,56 @@ fn fake_instance(
         plan_fingerprint: plan,
         instance,
         uses_rpc_offload: offloads,
+        rpc_attachment_probe: None,
     });
     (model, stopped_tx)
+}
+
+#[tokio::test]
+async fn static_public_rpc_requires_healthy_cid_and_live_attached_helpers() {
+    use crate::registry::PublicTextPlacement::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cid = "6262626262626262626262626262626262626262626262626262626262626262";
+    let identity = NodeIdentity::generate();
+    let discovery = Arc::new(
+        phase_net::Discovery::new(phase_net::DiscoveryConfig {
+            identity: Some(identity.clone()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let worker = LlamaCppWorker::new(
+        identity,
+        LlamaCppConfig {
+            rpc_peer_offload: Some(
+                rpc_peers::RpcPeerOffload::new(
+                    discovery,
+                    vec![phase_net::PeerId::random()],
+                    rpc_peers::RpcPeerTunnelConfig::default(),
+                )
+                .unwrap(),
+            ),
+            rpc_cluster_gate: Some(RpcClusterGate::new(|| true)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(worker.public_text_placement(cid), Unavailable);
+    let attached = Arc::new(AtomicBool::new(false));
+    let attached_probe = attached.clone();
+    let (model, _stopped) = fake_instance(None, 1, true);
+    let mut model = Arc::into_inner(model).unwrap();
+    model.rpc_attachment_probe = Some(Arc::new(move || attached_probe.load(Ordering::Acquire)));
+    let model = Arc::new(model);
+    worker.inner.loaded_models.insert(cid.into(), model.clone());
+    assert_eq!(worker.public_text_placement(cid), Unavailable);
+    attached.store(true, Ordering::Release);
+    assert_eq!(worker.public_text_placement(cid), TrustedCluster);
+    assert_eq!(worker.public_text_placement("other-cid"), Unavailable);
+    attached.store(false, Ordering::Release);
+    assert_eq!(worker.public_text_placement(cid), Unavailable);
+    attached.store(true, Ordering::Release);
+    model.residency.mark_down();
+    assert_eq!(worker.public_text_placement(cid), Unavailable);
 }
 
 #[tokio::test]
@@ -3134,6 +3185,7 @@ async fn unload_idle_other_models_preserves_target_busy_and_embeddings() {
             plan_fingerprint: None,
             instance,
             uses_rpc_offload: false,
+            rpc_attachment_probe: None,
         })
     };
 

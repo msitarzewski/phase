@@ -23,6 +23,7 @@ use phase_identity::NodeIdentity;
 use phase_net::PeerId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::task::JoinHandle;
 
 use crate::policy::PolicyEngine;
@@ -370,6 +371,8 @@ pub struct ConsumerControl {
     transport: Arc<dyn DhtTransport>,
     store: Arc<EnrollmentStore>,
     token: String,
+    bridge_token: String,
+    bridge_registry: Arc<crate::capability_bridge::BridgeRegistry>,
     enrollment: RwLock<EnrollmentStatus>,
     enrolling: std::sync::atomic::AtomicBool,
 }
@@ -397,7 +400,34 @@ impl ConsumerControl {
         ledger_path: PathBuf,
         token_path: PathBuf,
     ) -> Result<Arc<Self>> {
+        let bridge_token_path = token_path.with_file_name("bridge.token");
+        Self::open_with_bridge_token(
+            identity,
+            transport,
+            policy,
+            ledger_path,
+            token_path,
+            bridge_token_path,
+        )
+    }
+
+    /// The bridge credential has a distinct file, secret, and authorizer.
+    pub fn open_with_bridge_token(
+        identity: NodeIdentity,
+        transport: Arc<dyn DhtTransport>,
+        policy: Arc<PolicyEngine>,
+        ledger_path: PathBuf,
+        token_path: PathBuf,
+        bridge_token_path: PathBuf,
+    ) -> Result<Arc<Self>> {
         let token = control_token(&token_path)?;
+        let bridge_token = control_token(&bridge_token_path)?;
+        if token_matches(&bridge_token, &token)
+            || bool::from(decode_key(&bridge_token)?.ct_eq(&identity.signing_key().to_bytes()))
+        {
+            bail!("bridge token must not reuse the control credential or identity secret");
+        }
+        let bridge_registry = Arc::new(crate::capability_bridge::BridgeRegistry::new()?);
         let store = Arc::new(EnrollmentStore::open(
             ledger_path,
             hex(&identity.peer_id_bytes()),
@@ -416,6 +446,8 @@ impl ConsumerControl {
             transport,
             store,
             token,
+            bridge_token,
+            bridge_registry,
             enrollment: RwLock::new(initial),
             enrolling: std::sync::atomic::AtomicBool::new(false),
         }))
@@ -426,14 +458,29 @@ impl ConsumerControl {
         let Some(value) = authorization.strip_prefix("Bearer ") else {
             return false;
         };
-        if value.len() != self.token.len() {
-            return false;
-        }
-        value
-            .bytes()
-            .zip(self.token.bytes())
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+        token_matches(value, &self.token)
+    }
+
+    /// Bridge bearer recognition is separate from full control authorization.
+    /// Recognize case-insensitive bearer schemes so other, unauthenticated
+    /// routes can explicitly reject the scoped credential as well.
+    pub fn authorize_bridge_bearer(&self, authorization: &str) -> bool {
+        let mut parts = authorization.split_ascii_whitespace();
+        matches!((parts.next(), parts.next(), parts.next()), (Some(scheme), Some(value), None)
+            if scheme.eq_ignore_ascii_case("Bearer") && token_matches(value, &self.bridge_token))
+    }
+
+    /// Detect a scoped credential even in a malformed or comma-combined
+    /// Authorization header so it cannot reach another handler that ignores
+    /// authentication (e.g. local chat).
+    pub fn contains_bridge_credential(&self, authorization: &[u8]) -> bool {
+        authorization
+            .split(|byte| !byte.is_ascii_alphanumeric())
+            .any(|part| token_matches_bytes(part, self.bridge_token.as_bytes()))
+    }
+
+    pub fn bridge_registry(&self) -> &Arc<crate::capability_bridge::BridgeRegistry> {
+        &self.bridge_registry
     }
 
     pub fn enrollment_status(&self) -> EnrollmentStatus {
@@ -1025,6 +1072,14 @@ pub(crate) fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     result
 }
+fn token_matches(value: &str, secret: &str) -> bool {
+    token_matches_bytes(value.as_bytes(), secret.as_bytes())
+}
+
+fn token_matches_bytes(value: &[u8], secret: &[u8]) -> bool {
+    bool::from(value.ct_eq(secret))
+}
+
 fn control_token(path: &Path) -> Result<String> {
     ensure_parent(path)?;
     if let Some(bytes) = read_private(path, 64)? {
@@ -1350,6 +1405,58 @@ mod tests {
                 tmp.path().join("control.token")
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn bridge_token_path_is_private_and_must_be_independent() {
+        let tmp = TempDir::new().unwrap();
+        let token_path = tmp.path().join("control.token");
+        let bridge_path = tmp.path().join("custom-bridge.token");
+        let identity = NodeIdentity::generate();
+        let open = |path: PathBuf| {
+            ConsumerControl::open_with_bridge_token(
+                identity.clone(),
+                Arc::new(MemoryDht::default()),
+                Arc::new(PolicyEngine::new_for_tests(
+                    PolicyConfig::default(),
+                    PolicyState::default(),
+                )),
+                tmp.path().join("enrollment.json"),
+                token_path.clone(),
+                path,
+            )
+        };
+        // An explicit override cannot alias the control token, either as the
+        // same path or as a second path containing the same secret.
+        assert!(open(token_path.clone()).is_err());
+        let control = fs::read_to_string(&token_path).unwrap();
+        atomic_private_write(&bridge_path, control.as_bytes()).unwrap();
+        assert!(open(bridge_path.clone()).is_err());
+        atomic_private_write(&bridge_path, control.to_ascii_uppercase().as_bytes()).unwrap();
+        assert!(open(bridge_path.clone()).is_err());
+        atomic_private_write(
+            &bridge_path,
+            hex(&identity.signing_key().to_bytes()).as_bytes(),
+        )
+        .unwrap();
+        assert!(open(bridge_path.clone()).is_err());
+        fs::remove_file(&bridge_path).unwrap();
+        let opened = open(bridge_path.clone()).unwrap();
+        let bridge = fs::read_to_string(&bridge_path).unwrap();
+        assert!(opened.authorize_bridge_bearer(&format!("Bearer {bridge}")));
+        assert!(!opened.authorize_bearer(&format!("Bearer {bridge}")));
+        assert!(!opened.authorize_bridge_bearer(&format!("Bearer {control}")));
+        assert!(!opened.authorize_bridge_bearer(&format!("Bearer {bridge}, Bearer {control}")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&bridge_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::set_permissions(&bridge_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(open(bridge_path).is_err());
         }
     }
 

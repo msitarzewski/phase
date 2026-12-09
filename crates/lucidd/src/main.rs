@@ -352,6 +352,11 @@ struct Cli {
     #[arg(long)]
     control_token_file: Option<PathBuf>,
 
+    /// Private scoped bridge token file (or LUCID_BRIDGE_TOKEN_FILE).
+    /// Defaults to bridge.token alongside the node identity.
+    #[arg(long)]
+    bridge_token_file: Option<PathBuf>,
+
     /// Append-only local execution-evidence store. By default this is placed
     /// beside the persistent identity as `reputation-evidence-v1.log`, which
     /// keeps evidence scoped to the observer PeerId that produced it.
@@ -1121,8 +1126,9 @@ struct PublicReachability {
     registry: Arc<ModelRegistry>,
     config: Arc<lucidd::node_config::NodeConfigStore>,
     policy: Arc<PolicyEngine>,
-    /// Static RPC configurations cannot promise whole-model local execution.
+    /// Raw local RPC endpoints cannot prove a trusted helper identity.
     may_donate: bool,
+    may_donate_capabilities: bool,
 }
 
 fn start_reachability_maintenance(
@@ -1156,6 +1162,7 @@ fn start_reachability_maintenance(
         let mut public_registered = HashSet::<PeerId>::new();
         let mut public_catalog_due = now;
         let mut public_catalog_advertised = false;
+        let mut public_capability_advertised = false;
         let mut next_dns_refresh = if relay_targets.is_empty() {
             now + DNS_BOOTSTRAP_EMPTY_RETRY_INTERVAL
         } else {
@@ -1301,11 +1308,14 @@ fn start_reachability_maintenance(
             // Whole-model public donations and consumption are two separate
             // live opt-ins. An empty approved offer set never registers.
             let now = tokio::time::Instant::now();
-            let donate = public.may_donate
+            let bridge_ready =
+                public.may_donate_capabilities && public.registry.has_public_capability();
+            let donate = (public.may_donate || bridge_ready)
                 && has_relay_address
                 && public.config.public_donate_enabled()
                 && !public.policy.remote_compute_paused();
-            if donate && now >= public_catalog_due {
+            if donate && (now >= public_catalog_due || bridge_ready != public_capability_advertised)
+            {
                 match tokio::time::timeout(
                     REACHABILITY_OPERATION_TIMEOUT,
                     public
@@ -1314,22 +1324,30 @@ fn start_reachability_maintenance(
                 )
                 .await
                 {
-                    Ok(Ok(has_models)) => public_catalog_advertised = has_models,
+                    Ok(Ok(has_models)) => {
+                        public_catalog_advertised = has_models;
+                        public_capability_advertised = bridge_ready;
+                    }
                     Ok(Err(error)) => {
                         tracing::warn!(%error, "public text catalog publication failed");
                         public_catalog_advertised = false;
+                        public_capability_advertised = false;
                     }
-                    Err(_) => public_catalog_advertised = false,
+                    Err(_) => {
+                        public_catalog_advertised = false;
+                        public_capability_advertised = false;
+                    }
                 }
                 public_catalog_due = now + PUBLIC_CATALOG_REFRESH_INTERVAL;
             }
-            if !donate && public_catalog_advertised {
+            if !donate && (public_catalog_advertised || public_capability_advertised) {
                 let _ = tokio::time::timeout(
                     REACHABILITY_OPERATION_TIMEOUT,
                     public.registry.withdraw_public_catalog(),
                 )
                 .await;
                 public_catalog_advertised = false;
+                public_capability_advertised = false;
                 public_catalog_due = now;
             }
             if !public.config.public_consume_enabled() {
@@ -1413,8 +1431,8 @@ fn start_reachability_maintenance(
                     }
                 }
 
-                let public_donate = public_catalog_advertised
-                    && public.may_donate
+                let public_donate = ((public_catalog_advertised && public.may_donate)
+                    || (public_capability_advertised && bridge_ready))
                     && public.config.public_donate_enabled()
                     && !public.policy.remote_compute_paused()
                     && has_relay_address;
@@ -1870,10 +1888,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if cli.alias_replay_state.is_some()
             || cli.control_token_file.is_some()
+            || cli.bridge_token_file.is_some()
+            || std::env::var_os("LUCID_BRIDGE_TOKEN_FILE").is_some()
             || cli.evidence_store.is_some()
         {
             return Err(
-                "--ephemeral-identity cannot be combined with persistent sidecar paths (--alias-replay-state, --control-token-file, --evidence-store)".into(),
+                "--ephemeral-identity cannot be combined with persistent sidecar paths (--alias-replay-state, --control-token-file, --bridge-token-file, --evidence-store, LUCID_BRIDGE_TOKEN_FILE)".into(),
             );
         }
         let dir = tempfile::Builder::new()
@@ -2147,11 +2167,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     registry: registry.clone(),
                     config: node_config_store.clone(),
                     policy: policy.clone(),
+                    may_donate_capabilities: !no_local_worker
+                        && !tor_socks5_active
+                        && matches!(cli.mode, NodeMode::Auto | NodeMode::Worker),
                     may_donate: matches!(
                         worker_choice,
                         Some(WorkerChoice::LlamaCpp | WorkerChoice::Mlx)
-                    ) && llama_rpc_peers.is_empty()
-                        && cli.llama_rpc_servers.is_empty(),
+                    ) && cli.llama_rpc_servers.is_empty(),
                 },
             ))
         }
@@ -2177,7 +2199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    let consumer = lucidd::consumer::ConsumerControl::open(
+    let consumer = lucidd::consumer::ConsumerControl::open_with_bridge_token(
         node_identity.clone(),
         transport,
         policy.clone(),
@@ -2185,8 +2207,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.control_token_file
             .clone()
             .unwrap_or_else(|| identity_sidecar_path(&identity_path, ".control-token")),
+        cli.bridge_token_file
+            .clone()
+            .or_else(|| std::env::var_os("LUCID_BRIDGE_TOKEN_FILE").map(PathBuf::from))
+            .unwrap_or_else(|| {
+                identity_path.with_file_name(if tor_socks5_active {
+                    "tor-bridge.token"
+                } else {
+                    "bridge.token"
+                })
+            }),
     )?;
+    consumer.bridge_registry().spawn_expiry_task();
     let _enrollment_server = consumer.spawn_server();
+    let public_bridge = consumer.bridge_registry().clone();
+    registry.set_public_capability_presence(Arc::new(move || {
+        public_bridge.all_candidates().iter().any(|candidate| {
+            candidate.descriptor.share_scope == phase_protocol::ShareScope::PublicPool
+                && candidate.descriptor.public_share_eligible
+        })
+    }));
     // Always include enrolled trusted-circle issuers as direct catalog
     // publishers so clients discover their circle providers' models even if
     // WAN Kademlia provider-set discovery misses or times out.
@@ -2492,9 +2532,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     // Layer offload ships prompt-derived activations to RPC
                     // peers, so it follows the live `cluster_enabled` opt-in.
-                    rpc_cluster_gate: Some(lucidd::worker_llama::RpcClusterGate::from_node_config(
-                        node_config_store.clone(),
-                    )),
+                    rpc_cluster_gate: Some({
+                        let store = node_config_store.clone();
+                        let consumer = consumer.clone();
+                        let policy = policy.clone();
+                        let peers = llama_rpc_peers.clone();
+                        // Every configured Noise tunnel endpoint must remain
+                        // explicitly enrolled. Raw loopback deployments are
+                        // never public-eligible, but keep their private gate.
+                        lucidd::worker_llama::RpcClusterGate::new(move || {
+                            store.snapshot().cluster_enabled
+                                && (peers.is_empty() || {
+                                    let enrolled = consumer.authorized_circle_peers(&policy);
+                                    peers.iter().all(|peer| enrolled.contains(peer))
+                                })
+                        })
+                    }),
+                    public_cluster_gate: Some({
+                        let store = node_config_store.clone();
+                        lucidd::worker_llama::RpcClusterGate::new(move || {
+                            store.snapshot().public_cluster_donation_enabled()
+                        })
+                    }),
                     ..Default::default()
                 };
                 tracing::info!(?config, "worker: llama-cpp");
@@ -2503,6 +2562,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // PeerId (a random key would fail that bind). See the echo arm.
                 let worker_identity = node_identity.clone();
                 let worker = Arc::new(LlamaCppWorker::new(worker_identity, config));
+                let public_worker = Arc::downgrade(&worker);
+                registry.set_public_text_placement_provider(Arc::new(move |cid| {
+                    public_worker.upgrade().map_or(
+                        lucidd::registry::PublicTextPlacement::Unavailable,
+                        |worker| worker.public_text_placement(cid),
+                    )
+                }));
                 let llama_for_activate = worker.clone();
                 model_activator = Some(Arc::new(move |op: ModelActivationOp| {
                     let worker = llama_for_activate.clone();
@@ -2615,8 +2681,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !cli.no_local_worker
         && matches!(cli.mode, NodeMode::Auto | NodeMode::Worker)
         && worker_choice != Some(WorkerChoice::Mlx);
-    let slot_queue: Option<Arc<SlotQueue>> = (local_worker.is_some() || image_execution_enabled)
-        .then(|| {
+    // Even a bridge-only node must share one execution queue between its
+    // native API and registered local capability workers.
+    let slot_queue: Option<Arc<SlotQueue>> =
+        (local_worker.is_some() || image_execution_enabled || addr.ip().is_loopback()).then(|| {
             let max_active_slots = if worker_choice == Some(WorkerChoice::Echo) {
                 ECHO_MAX_ACTIVE_SLOTS
             } else {
@@ -3038,6 +3106,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.install_cluster_handlers(text_capacity_handler)?;
     } else if let Some(handler) = text_capacity_handler {
         discovery.set_capacity_offer_handler(Some(handler))?;
+    }
+    if !tor_socks5_active
+        && !cli.no_local_worker
+        && matches!(cli.mode, NodeMode::Auto | NodeMode::Worker)
+    {
+        if let Some(queue) = router.slot_queue().cloned() {
+            let handler = lucidd::router::make_capability_relay_handler(
+                inference_stream_handler.take(),
+                consumer.bridge_registry().clone(),
+                image_engine.clone(),
+                queue,
+                node_identity.clone(),
+                policy.clone(),
+                node_config_store.clone(),
+            );
+            discovery.set_job_relay_stream_handler(Some(handler.clone()))?;
+            inference_stream_handler = Some(handler);
+        }
     }
     let state = AppState {
         router,
@@ -4028,6 +4114,8 @@ mod tests {
             "--outbound-only",
             "--control-token-file",
             "/tmp/lucid-private/control.token",
+            "--bridge-token-file",
+            "/tmp/lucid-private/custom-bridge.token",
         ])
         .expect("native consumer CLI contract");
         assert!(cli.outbound_only);
@@ -4035,6 +4123,10 @@ mod tests {
         assert_eq!(
             cli.control_token_file,
             Some(PathBuf::from("/tmp/lucid-private/control.token"))
+        );
+        assert_eq!(
+            cli.bridge_token_file,
+            Some(PathBuf::from("/tmp/lucid-private/custom-bridge.token"))
         );
         assert!(cli.listen_addresses.is_empty());
     }

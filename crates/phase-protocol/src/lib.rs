@@ -26,10 +26,16 @@
 #![deny(missing_debug_implementations)]
 #![deny(unsafe_code)]
 
+mod capability;
 mod commitment;
 mod job_spec;
 mod worker;
 
+pub use capability::{
+    validate_media_bytes, CapabilityDescriptor, CapabilityJobSpec, CapabilityOffer,
+    CapabilityOutput, CapabilityRequest, ShareScope, MAX_CAPABILITY_INPUT_BYTES,
+    MAX_CAPABILITY_OUTPUT_BYTES,
+};
 pub use commitment::CommitmentAccumulator;
 pub use job_spec::{
     ChatMessage, ChatRole, Completion, ConversationToken, EmbeddingJobSpec, ImageGenComponents,
@@ -159,6 +165,7 @@ mod smoke {
             JobSpecKind::Inference,
             JobSpecKind::Embedding,
             JobSpecKind::ImageGen,
+            JobSpecKind::Capability,
         ];
         for k in kinds {
             let json = serde_json::to_string(&k).unwrap();

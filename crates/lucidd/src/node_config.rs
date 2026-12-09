@@ -135,6 +135,9 @@ pub struct NodeConfig {
     /// public pool. Never inferred from private sharing or clustering.
     #[serde(default)]
     pub public_donate_enabled: bool,
+    /// Separate opt-in to donate coordinator-served Trusted Circle sharded models.
+    #[serde(default)]
+    pub public_donate_cluster_models: bool,
     /// Explicit allowlist of model names/CIDs the user granted permission to
     /// provide to peers. Never implicitly populated by probing disk.
     pub approved_provide_models: Vec<String>,
@@ -218,6 +221,7 @@ impl Default for NodeConfig {
             providing_enabled: false,
             public_consume_enabled: false,
             public_donate_enabled: false,
+            public_donate_cluster_models: false,
             approved_provide_models: Vec::new(),
             approved_model_sources: Vec::new(),
             approved_local_models: Vec::new(),
@@ -249,6 +253,12 @@ impl NodeConfig {
 
     pub fn public_donate_enabled(&self) -> bool {
         self.public_donate_enabled
+    }
+
+    /// Effective virtual-provider consent requires both donation toggles and
+    /// the existing trusted-circle cluster opt-in.
+    pub fn public_cluster_donation_enabled(&self) -> bool {
+        self.public_donate_enabled && self.public_donate_cluster_models && self.cluster_enabled
     }
 
     pub fn set_public_consume_enabled(&mut self, enabled: bool) {
@@ -382,6 +392,7 @@ impl NodeConfigStore {
             .clone();
         if self.public_donate_locked_off.load(Ordering::Acquire) {
             cfg.public_donate_enabled = false;
+            cfg.public_donate_cluster_models = false;
         }
         cfg
     }
@@ -432,12 +443,19 @@ impl NodeConfigStore {
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
         let saved_donate = next.public_donate_enabled;
+        let saved_cluster_donate = next.public_donate_cluster_models;
         mutate(&mut next)?;
         if self.public_donate_locked_off.load(Ordering::Acquire)
             && next.public_donate_enabled
             && !saved_donate
         {
             next.public_donate_enabled = false;
+        }
+        if self.public_donate_locked_off.load(Ordering::Acquire)
+            && next.public_donate_cluster_models
+            && !saved_cluster_donate
+        {
+            next.public_donate_cluster_models = false;
         }
         validate_node_config(&next)?;
         if let Some(path) = &self.path {
@@ -446,6 +464,7 @@ impl NodeConfigStore {
         *guard = next.clone();
         if self.public_donate_locked_off.load(Ordering::Acquire) {
             next.public_donate_enabled = false;
+            next.public_donate_cluster_models = false;
         }
         Ok(next)
     }
@@ -676,6 +695,8 @@ mod tests {
         assert!(!cfg.providing_enabled);
         assert!(!cfg.public_consume_enabled());
         assert!(!cfg.public_donate_enabled());
+        assert!(!cfg.public_donate_cluster_models);
+        assert!(!cfg.public_cluster_donation_enabled());
         assert!(cfg.approved_provide_models.is_empty());
         assert!(!cfg.serve_model_content);
         assert!(cfg.llama_server_binary.is_none());
@@ -698,6 +719,38 @@ mod tests {
         assert!(config.public_donate_enabled());
         assert!(!config.providing_enabled);
         assert!(!config.cluster_enabled);
+    }
+
+    #[test]
+    fn cluster_donation_requires_all_three_live_opt_ins_and_persists() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+        assert!(
+            !toml::from_str::<NodeConfig>("schema = 1")
+                .unwrap()
+                .public_donate_cluster_models
+        );
+        store
+            .update(|cfg| {
+                cfg.public_donate_cluster_models = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.snapshot().public_cluster_donation_enabled());
+        store.set_public_donate_enabled(true).unwrap();
+        assert!(!store.snapshot().public_cluster_donation_enabled());
+        store
+            .update(|cfg| {
+                cfg.cluster_enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        let reopened = NodeConfigStore::load_or_default(Some(path)).unwrap();
+        assert!(reopened.snapshot().public_cluster_donation_enabled());
+        reopened.lock_public_donate_disabled();
+        assert!(!reopened.snapshot().public_donate_cluster_models);
+        assert!(!reopened.snapshot().public_cluster_donation_enabled());
     }
 
     #[test]

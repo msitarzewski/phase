@@ -575,6 +575,27 @@ impl RpcPeerProxySet {
             .collect()
     }
 
+    /// A read-only readiness check for the exact model's current spawn. The
+    /// supervisor retains ownership of the listeners and tunnel lifetimes;
+    /// consumers can only observe whether every configured peer is attached.
+    pub(crate) fn attachment_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let generation = self.spawn_generation.clone();
+        let attachments: Vec<_> = self
+            .proxies
+            .iter()
+            .map(|proxy| proxy.attached.clone())
+            .collect();
+        Arc::new(move || {
+            let generation = generation.load(Ordering::SeqCst);
+            !attachments.is_empty()
+                && attachments.iter().all(|attachment| {
+                    attachment.lock().is_ok_and(|attachment| {
+                        attachment.generation == generation && attachment.tunnels > 0
+                    })
+                })
+        })
+    }
+
     /// Start a new spawn generation before respawning the owning model:
     /// tunnels of the previous child (which may linger while closing) no
     /// longer count as attached.
