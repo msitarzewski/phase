@@ -35,7 +35,28 @@ main { width:min(100% - 32px, 820px); margin:24px auto; }
 .turn .label { color:var(--muted); font-size:12px; font-weight:650; }
 .turn .text { white-space:pre-wrap; margin:0; max-width:100%; }
 .turn.user .text { padding:12px 16px; background:var(--soft); border-radius:16px 16px 4px 16px; }
-.turn.assistant .text { padding:4px 0 8px; }
+.turn.assistant .text { white-space:normal; padding:4px 0 8px; display:flex; flex-direction:column; gap:10px; }
+.md-p { margin:0; white-space:pre-wrap; }
+.md-h { margin:6px 0 0; line-height:1.25; letter-spacing:-.02em; }
+.md-h1 { font-size:1.35em; } .md-h2 { font-size:1.18em; } .md-h3 { font-size:1.05em; }
+.md-list { margin:0; padding-left:22px; display:flex; flex-direction:column; gap:4px; }
+.md-quote { margin:0; padding:6px 12px; border-left:3px solid var(--accent); background:var(--soft); border-radius:0 8px 8px 0; color:var(--muted); }
+.md-hr { border:0; border-top:1px solid var(--line); margin:4px 0; }
+.md-code { font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--soft); padding:1px 5px; border-radius:5px; }
+.md-pre-wrap { border:1px solid var(--line); border-radius:10px; overflow:hidden; background:var(--panel); }
+.md-pre-bar { display:flex; justify-content:space-between; align-items:center; padding:5px 10px; font-size:11px; font-weight:650; color:var(--muted); border-bottom:1px solid var(--line); background:var(--soft); }
+.md-pre-bar button { padding:2px 8px; font-size:11px; border-radius:6px; }
+.md-pre { margin:0; padding:10px 12px; overflow-x:auto; font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:pre; }
+.md-table-wrap { overflow-x:auto; }
+.md-table { border-collapse:collapse; width:100%; font-size:13px; }
+.md-table th,.md-table td { border:1px solid var(--line); padding:6px 10px; text-align:left; }
+.md-table th { background:var(--soft); font-weight:650; }
+.md-a { color:var(--accent); text-decoration:underline; }
+.think { border:1px solid var(--line); border-radius:10px; padding:6px 10px; background:var(--panel); font-size:13px; color:var(--muted); }
+.think summary { cursor:pointer; font-weight:650; user-select:none; }
+.think-body { margin-top:6px; white-space:pre-wrap; }
+.meta.verified { color:#157f4b; border-color:#157f4b44; background:#157f4b12; }
+@media (prefers-color-scheme: dark) { .meta.verified { color:#5de29a; border-color:#5de29a44; background:#5de29a14; } }
 .composer { border:1px solid var(--line); background:var(--panel); padding:12px; border-radius:17px; box-shadow:0 8px 28px #00000008; }
 textarea { width:100%; min-height:88px; resize:vertical; border:0; background:transparent; padding:8px; }
 .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
@@ -96,12 +117,140 @@ function turn(role, label, content) {
   const title = document.createElement("div");
   title.className = "label";
   title.textContent = label;
-  const text = document.createElement("p");
+  const text = document.createElement(role === "assistant" ? "div" : "p");
   text.className = "text";
-  text.textContent = content;
+  if (content) text.textContent = content;
   box.append(title, text);
   transcript.append(box);
   return {box, text};
+}
+function appendInline(parent, str) {
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https:\/\/[^\s)]+)\))/g;
+  let last = 0, m;
+  while ((m = re.exec(str)) !== null) {
+    if (m.index > last) parent.append(document.createTextNode(str.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith("`")) {
+      const el = document.createElement("code"); el.className = "md-code"; el.textContent = tok.slice(1, -1); parent.append(el);
+    } else if (tok.startsWith("**")) {
+      const el = document.createElement("strong"); el.textContent = tok.slice(2, -2); parent.append(el);
+    } else if (tok.startsWith("*")) {
+      const el = document.createElement("em"); el.textContent = tok.slice(1, -1); parent.append(el);
+    } else if (m[2] && m[3]) {
+      const a = document.createElement("a"); a.className = "md-a"; a.href = m[3]; a.textContent = m[2]; a.target = "_blank"; a.rel = "noopener noreferrer"; parent.append(a);
+    }
+    last = re.lastIndex;
+  }
+  if (last < str.length) parent.append(document.createTextNode(str.slice(last)));
+}
+function renderMarkdownBlocks(container, raw) {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const fence = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
+    if (fence) {
+      const lang = fence[1] || "code";
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      const wrap = document.createElement("div"); wrap.className = "md-pre-wrap";
+      const bar = document.createElement("div"); bar.className = "md-pre-bar";
+      const lbl = document.createElement("span"); lbl.textContent = lang;
+      const btn = document.createElement("button"); btn.type = "button"; btn.textContent = "Copy";
+      const codeText = codeLines.join("\n");
+      btn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(codeText).then(() => { btn.textContent = "Copied"; window.setTimeout(() => { btn.textContent = "Copy"; }, 1200); }).catch(() => {});
+      });
+      bar.append(lbl, btn);
+      const pre = document.createElement("pre"); pre.className = "md-pre"; pre.textContent = codeText;
+      wrap.append(bar, pre);
+      container.append(wrap);
+      continue;
+    }
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      const lvl = Math.min(heading[1].length, 3);
+      const h = document.createElement("h" + (lvl + 1));
+      h.className = "md-h md-h" + lvl;
+      appendInline(h, heading[2]);
+      container.append(h);
+      i++; continue;
+    }
+    if (/^(\*{3,}|-{3,}|_{3,})\s*$/.test(line)) {
+      const hr = document.createElement("hr"); hr.className = "md-hr"; container.append(hr); i++; continue;
+    }
+    if (line.startsWith(">")) {
+      const qLines = [];
+      while (i < lines.length && lines[i].startsWith(">")) { qLines.push(lines[i].replace(/^>\s?/, "")); i++; }
+      const bq = document.createElement("blockquote"); bq.className = "md-quote";
+      appendInline(bq, qLines.join("\n"));
+      container.append(bq);
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const splitRow = r => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) { rows.push(splitRow(lines[i])); i++; }
+      const tw = document.createElement("div"); tw.className = "md-table-wrap";
+      const tbl = document.createElement("table"); tbl.className = "md-table";
+      const thead = document.createElement("thead"), tr = document.createElement("tr");
+      for (const hCell of headers) { const th = document.createElement("th"); appendInline(th, hCell); tr.append(th); }
+      thead.append(tr); tbl.append(thead);
+      const tbody = document.createElement("tbody");
+      for (const r of rows) {
+        const rowEl = document.createElement("tr");
+        for (let c = 0; c < headers.length; c++) { const td = document.createElement("td"); appendInline(td, r[c] || ""); rowEl.append(td); }
+        tbody.append(rowEl);
+      }
+      tbl.append(tbody); tw.append(tbl); container.append(tw);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = document.createElement("ul"); ul.className = "md-list";
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = document.createElement("li"); appendInline(li, lines[i].replace(/^\s*[-*]\s+/, "")); ul.append(li); i++;
+      }
+      container.append(ul); continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol"); ol.className = "md-list";
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement("li"); appendInline(li, lines[i].replace(/^\s*\d+\.\s+/, "")); ol.append(li); i++;
+      }
+      container.append(ol); continue;
+    }
+    const pLines = [];
+    while (i < lines.length && lines[i].trim() && !/^(```|#{1,4}\s|>|\s*[-*]\s+|\s*\d+\.\s+|(\*{3,}|-{3,}|_{3,})\s*$)/.test(lines[i])) {
+      pLines.push(lines[i]); i++;
+    }
+    const p = document.createElement("p"); p.className = "md-p";
+    appendInline(p, pLines.join("\n"));
+    container.append(p);
+  }
+}
+function renderAssistant(container, raw) {
+  container.replaceChildren();
+  let rest = raw;
+  const thinkRe = /<think>([\s\S]*?)(<\/think>|$)/i;
+  const m = rest.match(thinkRe);
+  if (m) {
+    const before = rest.slice(0, m.index).trim();
+    if (before) renderMarkdownBlocks(container, before);
+    const thinkText = m[1].trim();
+    const closed = m[2].length > 0;
+    const det = document.createElement("details"); det.className = "think";
+    const sum = document.createElement("summary"); sum.textContent = closed ? "Model reasoning" : "Thinking…";
+    const body = document.createElement("div"); body.className = "think-body"; body.textContent = thinkText;
+    det.append(sum, body);
+    container.append(det);
+    rest = rest.slice(m.index + m[0].length);
+  }
+  if (rest.trim()) renderMarkdownBlocks(container, rest);
 }
 function reset() {
   history.length = 0;
@@ -166,13 +315,45 @@ async function chat() {
   const reply = turn("assistant", label, "");
   const chip = document.createElement("div");
   chip.className = "meta";
-  chip.textContent = "Public Pool · Unverified · Streaming";
+  chip.textContent = "Public Pool · Streaming · Receipt pending";
   reply.box.append(chip);
   controller = new AbortController();
   prompt.value = "";
   status.textContent = "Connecting…";
   updateControls();
-  let complete = false;
+  let complete = false, rawReply = "", renderScheduled = false;
+  const scheduleRender = () => {
+    if (renderScheduled) return;
+    renderScheduled = true;
+    window.requestAnimationFrame(() => { renderScheduled = false; renderAssistant(reply.text, rawReply); });
+  };
+  const processFrame = frame => {
+    const payload = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+    if (!payload) return;
+    const event = JSON.parse(payload);
+    if (typeof event.token === "string") {
+      rawReply += event.token;
+      scheduleRender();
+      status.textContent = "Streaming…";
+    }
+    if (event.done === true) {
+      complete = true;
+      renderAssistant(reply.text, rawReply);
+      const labels = {receipt_verified:"Receipt Verified", canary_qualified:"Canary Qualified", spot_checked:"Spot-Checked"};
+      const verification = event.error ? "Unverified" : labels[event.verification] || "Unverified";
+      const elapsed = typeof event.latency_ms === "number" ? " · " + (event.latency_ms / 1000).toFixed(1) + "s" : "";
+      chip.textContent = "Public Pool · " + verification + elapsed;
+      if (!event.error && (event.verification === "receipt_verified" || event.verification === "spot_checked")) {
+        chip.classList.add("verified");
+      }
+      if (event.error) {
+        status.textContent = "Response interrupted. Try again.";
+      } else {
+        history.push({role:"user", content}, {role:"assistant", content:rawReply});
+        status.textContent = "Ready";
+      }
+    }
+  };
   try {
     const res = await fetch("/api/gateway/chat", {
       method:"POST", headers:{"Content-Type":"application/json"},
@@ -187,34 +368,19 @@ async function chat() {
     try {
       while (!complete) {
         const {value, done} = await reader.read();
-        buffer += decoder.decode(value, {stream:!done});
+        if (value) buffer += decoder.decode(value, {stream:!done}).replace(/\r\n/g, "\n");
+        else if (done) buffer += decoder.decode().replace(/\r\n/g, "\n");
         let boundary;
         while ((boundary = buffer.indexOf("\n\n")) !== -1) {
           const frame = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
-          const payload = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-          if (!payload) continue;
-          const event = JSON.parse(payload);
-          if (typeof event.token === "string") {
-            reply.text.append(document.createTextNode(event.token));
-            status.textContent = "Streaming…";
-          }
-          if (event.done === true) {
-            complete = true;
-            const labels = {receipt_verified:"Receipt Verified", canary_qualified:"Canary Qualified", spot_checked:"Spot-Checked"};
-            const verification = event.error ? "Unverified" : labels[event.verification] || "Unverified";
-            const elapsed = typeof event.latency_ms === "number" ? " · " + (event.latency_ms / 1000).toFixed(1) + "s" : "";
-            chip.textContent = "Public Pool · " + verification + elapsed;
-            if (event.error) {
-              status.textContent = "Response interrupted. Try again.";
-            } else {
-              history.push({role:"user", content}, {role:"assistant", content:reply.text.textContent});
-              status.textContent = "Ready";
-            }
-            break;
-          }
+          processFrame(frame);
+          if (complete) break;
         }
-        if (done) break;
+        if (done) {
+          if (!complete && buffer.trim()) processFrame(buffer);
+          break;
+        }
       }
     } finally {
       await reader.cancel().catch(() => {});
@@ -224,8 +390,9 @@ async function chat() {
     status.textContent = error.name === "AbortError" ? "Stopped" : "Connection interrupted. Try again.";
   } finally {
     if (!complete) {
+      renderAssistant(reply.text, rawReply);
       chip.textContent = "Public Pool · Unverified · Incomplete";
-      if (!reply.text.textContent) reply.text.textContent = "No response received.";
+      if (!rawReply) reply.text.textContent = "No response received.";
     }
     controller = null;
     updateControls();
