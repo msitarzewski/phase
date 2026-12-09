@@ -5,7 +5,10 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  IMAGE_SEED_MAX,
   IMAGE_TOOL_NAME,
+  MAX_CAPABILITY_TEXT_BYTES,
+  base64DecodedLength,
   capabilityIdForTool,
   capabilityRouteLabel,
   capabilityToolResult,
@@ -15,6 +18,7 @@ import {
   meshToolDefinitions,
   normalizeCapabilityCatalog,
   normalizeInvokeOutcome,
+  parseImageToolArgs,
   parseMeshToolCall,
   publicSpilloverPrompt,
   runCapabilityWithConsent,
@@ -25,6 +29,7 @@ import {
   type CapabilityInvokeRequest,
 } from "../src/lib/chatClient.ts";
 import {
+  GLB_PREVIEW_LIMITS,
   SVG_ARTIFACT_CSP,
   SVG_FRAME_ATTRIBUTES,
   artifactKind,
@@ -49,8 +54,11 @@ function entry(overrides: Partial<CapabilityEntry> = {}): CapabilityEntry {
     display_name: "FLUX.3 Klein",
     input_mimes: [],
     output_mime: "image/png",
+    max_input_bytes: 25 * 1024 * 1024,
+    max_output_bytes: 64 * 1024 * 1024,
     estimated_memory_mib: 9000,
     public_share_eligible: true,
+    share_scope: "public_pool",
     route: "local",
     provider_name: "Racksworth",
     source: "bridge",
@@ -127,6 +135,48 @@ describe("capability tool registration", () => {
     assert.deepEqual(meshToolDefinitions(jpegOnly, { localOnly: false, inputs: [IMAGE_REF] }), []);
   });
 
+  test("renderable types lucidd can't route are never advertised as tools", () => {
+    // SVG keeps its sandboxed renderer, but no daemon can produce it today.
+    const tools = meshToolDefinitions(
+      catalog(
+        entry({ capability_id: "image.generate", output_mime: "image/svg+xml" }),
+        entry({ capability_id: "audio.speak", output_mime: "audio/mpeg" }),
+        entry({ capability_id: "music.generate", output_mime: "audio/ogg" }),
+      ),
+      { localOnly: false, inputs: [] },
+    );
+    assert.deepEqual(tools, []);
+    assert.equal(chooseImageBackend(catalog(entry({ output_mime: "image/svg+xml" })), { lumenReady: false, localOnly: false }), null);
+  });
+
+  test("an input is offered only within the provider's size limit and a routable type", () => {
+    const ocr = (maxInputBytes: number) =>
+      catalog(entry({ capability_id: "document.ocr", output_mime: "text/markdown", input_mimes: ["image/png"], max_input_bytes: maxInputBytes }));
+    // IMAGE_REF decodes to 4 bytes.
+    assert.equal(base64DecodedLength(IMAGE_REF.base64), 4);
+    assert.deepEqual(meshToolDefinitions(ocr(3), { localOnly: false, inputs: [IMAGE_REF] }), []);
+    assert.equal(meshToolDefinitions(ocr(4), { localOnly: false, inputs: [IMAGE_REF] }).length, 1);
+    // The model can't name an oversized input either.
+    assert.throws(
+      () => parseMeshToolCall("mesh_ocr", { input: "image-1" }, [IMAGE_REF], { catalog: ocr(3), localOnly: false }),
+      /needs an input/,
+    );
+    assert.equal(
+      parseMeshToolCall("mesh_ocr", { input: "image-1" }, [IMAGE_REF], { catalog: ocr(4), localOnly: false }).input,
+      IMAGE_REF,
+    );
+    // WebP and MP3 render here, but lucidd can't route them as inputs.
+    const webp: CapabilityInputRef = { ref: "image-2", label: "image 2", mime: "image/webp", base64: "UklGRg==" };
+    const mp3: CapabilityInputRef = { ref: "artifact-2", label: "song", mime: "audio/mpeg", base64: "SUQz" };
+    const permissive = catalog(
+      entry({ capability_id: "document.ocr", output_mime: "text/plain", input_mimes: ["image/webp"] }),
+      entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/mpeg"] }),
+    );
+    assert.deepEqual(meshToolDefinitions(permissive, { localOnly: false, inputs: [webp, mp3] }), []);
+    assert.throws(() => parseMeshToolCall("mesh_ocr", { input: "image-2" }, [webp]), /needs an input/);
+    assert.throws(() => parseMeshToolCall("mesh_transcribe", { input: "artifact-2" }, [mp3]), /needs an input/);
+  });
+
   test("tool names map to capabilities, including the existing image tool", () => {
     assert.equal(capabilityIdForTool(IMAGE_TOOL_NAME), "image.generate");
     assert.equal(capabilityIdForTool("mesh_speak"), "audio.speak");
@@ -168,6 +218,87 @@ describe("capability tool call parsing", () => {
     // An input of the wrong type is never sent, even if the model names it.
     refuse("mesh_ocr", { input: "artifact-1" }, /needs an input/, [AUDIO_REF]);
     refuse("generate_image", { prompt: "p" }, /Unknown capability tool/);
+  });
+
+  test("3D parts go in the prompt: providers accept no parts_spec", () => {
+    const [tool] = meshToolDefinitions(catalog(entry({ capability_id: "mesh3d.generate", output_mime: "model/gltf-binary" })), {
+      localOnly: false,
+      inputs: [],
+    });
+    assert.deepEqual(Object.keys(definitionOf(tool!).parameters.properties), ["prompt"]);
+    assert.deepEqual(parseMeshToolCall("mesh_generate_3d", { prompt: "a chair: four legs, a seat, a back" }, []).params, {
+      prompt: "a chair: four legs, a seat, a back",
+    });
+    assert.throws(() => parseMeshToolCall("mesh_generate_3d", { prompt: "chair", parts_spec: "legs" }, []), /does not accept: parts_spec/);
+  });
+
+  test("language and voice names follow lucidd's remote identifier rule", () => {
+    const tools = meshToolDefinitions(
+      catalog(
+        entry({ capability_id: "text.translate", output_mime: "text/plain" }),
+        entry({ capability_id: "audio.speak", output_mime: "audio/wav" }),
+        entry({ capability_id: "audio.transcribe", output_mime: "text/plain", input_mimes: ["audio/wav"] }),
+      ),
+      { localOnly: false, inputs: [AUDIO_REF] },
+    );
+    const pattern = (tool: string, key: string) =>
+      definitionOf(tools.find((t) => t.name === tool)!).parameters.properties[key].pattern as string;
+    for (const [tool, key] of [
+      ["mesh_translate", "target_language"],
+      ["mesh_translate", "source_language"],
+      ["mesh_speak", "voice"],
+      ["mesh_transcribe", "language"],
+    ] as const) {
+      const regex = new RegExp(pattern(tool, key));
+      for (const ok of ["en", "pt-BR", "zh_Hans", "en_US-lessac"]) assert.ok(regex.test(ok), `${key} ${ok}`);
+      for (const bad of ["Brazilian Portuguese", ".", "..", "en:US", "", "é"]) assert.ok(!regex.test(bad), `${key} ${bad}`);
+    }
+    assert.deepEqual(parseMeshToolCall("mesh_translate", { text: "hola", target_language: "pt-BR", source_language: "es" }, []).params, {
+      text: "hola",
+      src: "es",
+      dst: "pt-BR",
+    });
+    for (const bad of ["Brazilian Portuguese", "..", "en:US"]) {
+      assert.throws(() => parseMeshToolCall("mesh_translate", { text: "hola", target_language: bad }, []), /short code/);
+    }
+    assert.throws(() => parseMeshToolCall("mesh_speak", { text: "hi", voice: "Lessac (US)" }, []), /short code/);
+    assert.throws(() => parseMeshToolCall("mesh_transcribe", { language: "en us", input: "artifact-1" }, [AUDIO_REF]), /short code/);
+  });
+
+  test("free text stays within lucidd's 16 KiB UTF-8 limit, without NUL", () => {
+    assert.equal(MAX_CAPABILITY_TEXT_BYTES, 16 * 1024);
+    // 16,000 characters fit as ASCII, but not as two-byte characters.
+    assert.equal(parseMeshToolCall("mesh_translate", { text: "a".repeat(16_000), target_language: "en" }, []).params.text, "a".repeat(16_000));
+    assert.throws(() => parseMeshToolCall("mesh_translate", { text: "é".repeat(16_000), target_language: "en" }, []), /text/);
+    assert.throws(() => parseMeshToolCall("mesh_translate", { text: "a\u0000b", target_language: "en" }, []), /text/);
+  });
+});
+
+describe("generate_image arguments", () => {
+  test("match LUMEN: paired 64-multiple sizes, a 32-bit seed, a 4096-byte prompt", () => {
+    assert.deepEqual(parseImageToolArgs({ prompt: "a lighthouse" }), { prompt: "a lighthouse" });
+    assert.deepEqual(parseImageToolArgs({ prompt: "p", width: 512, height: 768, seed: IMAGE_SEED_MAX }), {
+      prompt: "p",
+      width: 512,
+      height: 768,
+      seed: 4_294_967_295,
+    });
+    assert.deepEqual(parseImageToolArgs({ prompt: "p", width: null, height: null, seed: 0 }), { prompt: "p", seed: 0 });
+    const refuse = (args: unknown, pattern: RegExp) => assert.throws(() => parseImageToolArgs(args), pattern);
+    refuse({ prompt: "p", width: 512 }, /together/);
+    refuse({ prompt: "p", height: 512 }, /together/);
+    refuse({ prompt: "p", width: 500, height: 512 }, /multiples of 64/);
+    refuse({ prompt: "p", width: 2048, height: 512 }, /multiples of 64/);
+    refuse({ prompt: "p", width: 0, height: 0 }, /multiples of 64/);
+    refuse({ prompt: "p", seed: IMAGE_SEED_MAX + 1 }, /seed/);
+    refuse({ prompt: "p", seed: -1 }, /seed/);
+    refuse({ prompt: "p", seed: 1.5 }, /seed/);
+    refuse({ prompt: "p", steps: 20 }, /takes a prompt/);
+    refuse({ prompt: "" }, /prompt/);
+    refuse({ prompt: "x".repeat(4097) }, /4096 bytes/);
+    refuse({ prompt: "é".repeat(2049) }, /4096 bytes/);
+    refuse({ prompt: "a\u0000b" }, /prompt/);
+    refuse(["p"], /takes a prompt/);
   });
 });
 
@@ -216,6 +347,39 @@ describe("capability catalog normalization", () => {
     assert.equal(normalized.capabilities.length, 1);
     assert.deepEqual(normalized.bridged_providers.map((p) => p.provider_name), ["Racksworth"]);
     assert.deepEqual(normalizeCapabilityCatalog(null), { capabilities: [], bridged_providers: [] });
+  });
+
+  test("keeps declared limits and scope, and drops entries that contradict them", () => {
+    const kept = normalizeCapabilityCatalog({
+      capabilities: [
+        entry({ capability_id: "document.ocr", output_mime: "text/markdown", input_mimes: ["image/webp", "image/png"], max_input_bytes: 1024, max_output_bytes: 2048, share_scope: "trusted_circle" }),
+      ],
+    }).capabilities;
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0]!.max_input_bytes, 1024);
+    assert.equal(kept[0]!.max_output_bytes, 2048);
+    assert.equal(kept[0]!.share_scope, "trusted_circle");
+    // A type lucidd can't route is skipped; the entry stays usable.
+    assert.deepEqual(kept[0]!.input_mimes, ["image/png"]);
+
+    const dropped = [
+      entry({ share_scope: "public" as never }),
+      entry({ share_scope: undefined as never }),
+      entry({ max_input_bytes: 25 * 1024 * 1024 + 1 }),
+      entry({ max_input_bytes: -1 }),
+      entry({ max_output_bytes: 0 }),
+      entry({ max_output_bytes: 64 * 1024 * 1024 + 1 }),
+      entry({ output_mime: "image/svg+xml" }),
+      entry({ output_mime: "text/csv" }),
+      entry({ input_mimes: Array.from({ length: 9 }, () => "image/png") }),
+      // The route may not go further than the declared scope.
+      entry({ route: "trusted-circle", source: "peer", share_scope: "local_only" }),
+      entry({ route: "public-pool", source: "peer", share_scope: "trusted_circle" }),
+      entry({ share_scope: "public_pool", public_share_eligible: false }),
+    ];
+    for (const item of dropped) {
+      assert.deepEqual(normalizeCapabilityCatalog({ capabilities: [item] }).capabilities, [], JSON.stringify(item));
+    }
   });
 });
 
@@ -358,6 +522,10 @@ describe("HTTP 428 Public Pool consent flow", () => {
       { output_text: "also text" },
       { latency_ms: -1 },
       { provider_name: "x".repeat(81) },
+      // Renderable here, but not a type lucidd can route: refused as a result.
+      { output_mime: "image/svg+xml", output_base64: "PHN2Zy8+" },
+      { output_mime: "audio/mpeg", output_base64: "SUQz" },
+      { output_mime: "text/csv", output_base64: undefined, output_text: "a,b" },
     ];
     for (const patch of bad) {
       assert.throws(() => normalizeInvokeOutcome(okOutcome(patch), request), undefined, JSON.stringify(patch));
@@ -527,6 +695,83 @@ describe(".glb header validation", () => {
     const start = performance.now();
     assert.equal(glbPreviewGeometry(repeated(1_000_000), 45_000, 30), null);
     assert.ok(performance.now() - start < 1_000);
+  });
+
+  test("thousands of invalid or unsupported primitives exit fast on the work budget", () => {
+    const header = validateGlb(triangleGlb());
+    const json = header.json as Record<string, any>;
+    // A large accessor table made every per-primitive lookup expensive. No
+    // primitive here is valid, so none ever touches the vertex budget.
+    json.accessors = [...json.accessors, ...Array.from({ length: 200_000 }, () => ({ type: "MAT4" }))];
+    json.meshes = [
+      {
+        primitives: Array.from({ length: 20_000 }, (_, i) =>
+          i % 4 === 0
+            ? { attributes: { POSITION: 999_999 } }
+            : i % 4 === 1
+              ? { mode: 1, attributes: { POSITION: 0 } }
+              : i % 4 === 2
+                ? { attributes: { POSITION: 2 } }
+                : "junk",
+        ),
+      },
+    ];
+    json.nodes = Array.from({ length: 4_000 }, () => ({ mesh: 0 }));
+    json.scenes = [{ nodes: json.nodes.map((_: unknown, i: number) => i) }];
+    const start = performance.now();
+    assert.equal(glbPreviewGeometry(header), null);
+    assert.ok(performance.now() - start < 500, `took ${performance.now() - start} ms`);
+  });
+
+  test("node, primitive and accessor work have independent budgets", () => {
+    // 200 invalid primitives, then the one real triangle.
+    const header = validateGlb(triangleGlb());
+    const json = header.json as Record<string, any>;
+    json.meshes[0].primitives = [
+      ...Array.from({ length: 200 }, () => ({ attributes: { POSITION: 99 } })),
+      { attributes: { POSITION: 0 }, indices: 1 },
+    ];
+    assert.notEqual(glbPreviewGeometry(header), null);
+    assert.equal(glbPreviewGeometry(header, 45_000, 2_000_000, { primitives: 200 }), null);
+    assert.equal(glbPreviewGeometry(header, 45_000, 2_000_000, { accessors: 200 }), null);
+    assert.notEqual(glbPreviewGeometry(header, 45_000, 2_000_000, { primitives: 201, accessors: 202 }), null);
+    // More nodes than the budget: no preview, without walking them.
+    json.nodes = Array.from({ length: GLB_PREVIEW_LIMITS.nodes + 1 }, () => ({ mesh: 0 }));
+    json.scenes = [{ nodes: [0] }];
+    assert.equal(glbPreviewGeometry(header), null);
+  });
+
+  test("a deep node chain is walked without recursion, and cycles end", () => {
+    const header = validateGlb(triangleGlb());
+    const json = header.json as Record<string, any>;
+    const depth = 50_000;
+    json.nodes = Array.from({ length: depth }, (_, i) =>
+      i < depth - 1 ? { children: [i + 1], translation: [1, 0, 0] } : { mesh: 0 },
+    );
+    json.scenes = [{ nodes: [0] }];
+    const geometry = glbPreviewGeometry(header, 45_000, 2_000_000, { nodes: depth })!;
+    assert.notEqual(geometry, null);
+    // Every ancestor's transform applies.
+    assert.equal(geometry.positions[0], depth - 1);
+    json.nodes = [{ children: [1] }, { children: [0], mesh: 0 }];
+    json.scenes = [{ nodes: [0] }];
+    assert.notEqual(glbPreviewGeometry(header), null);
+  });
+
+  test("a non-object table entry never shifts later indices", () => {
+    const header = validateGlb(triangleGlb());
+    const json = header.json as Record<string, any>;
+    json.accessors = [null, ...json.accessors];
+    json.bufferViews = ["junk", ...json.bufferViews];
+    json.accessors[1].bufferView = 1;
+    json.accessors[2].bufferView = 2;
+    json.meshes = [null, { primitives: [{ attributes: { POSITION: 1 }, indices: 2 }] }];
+    json.nodes = [7, { mesh: 1, translation: [10, 0, 0] }];
+    json.scenes = [{ nodes: [1] }];
+    const geometry = glbPreviewGeometry(header)!;
+    assert.deepEqual(Array.from(geometry.positions), [10, 0, 0, 11, 0, 0, 10, 1, 0]);
+    // The summary reads the same accessors.
+    assert.equal(summarizeGlb(json).vertices, 3);
   });
 });
 

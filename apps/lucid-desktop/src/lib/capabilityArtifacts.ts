@@ -212,8 +212,12 @@ export function validateGlb(bytes: Uint8Array): GlbHeader {
 }
 
 type Json = Record<string, unknown>;
-const list = (value: unknown): Json[] =>
-  Array.isArray(value) ? value.filter((item): item is Json => !!item && typeof item === "object") : [];
+const isJson = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
+/** Objects only, for counting. Not for index lookups: it drops entries. */
+const list = (value: unknown): Json[] => (Array.isArray(value) ? value.filter(isJson) : []);
+/** Index-stable: an entry that is not an object becomes null, never shifts later indices. */
+const table = (value: unknown): (Json | null)[] =>
+  Array.isArray(value) ? value.map((item) => (isJson(item) ? item : null)) : [];
 const int = (value: unknown): number | null =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -237,7 +241,7 @@ export interface GlbSummary {
 
 export function summarizeGlb(json: Json): GlbSummary {
   const meshes = list(json.meshes);
-  const accessors = list(json.accessors);
+  const accessors = table(json.accessors);
   let primitives = 0;
   let vertices = 0;
   let triangles = 0;
@@ -342,16 +346,34 @@ function localMatrix(node: Json): Mat4 {
 
 const COMPONENT_BYTES: Record<number, number> = { 5121: 1, 5123: 2, 5125: 4, 5126: 4 };
 
-/** A bounded accessor view into the BIN chunk; null for anything unsupported. */
-function accessorView(json: Json, bin: Uint8Array, index: unknown, type: string, componentTypes: number[]) {
-  const accessor = list(json.accessors)[int(index) ?? -1];
+/** The glTF tables an accessor lookup reads, each normalized once per preview. */
+interface GlbTables {
+  accessors: (Json | null)[];
+  bufferViews: (Json | null)[];
+  buffers: (Json | null)[];
+}
+
+/**
+ * A bounded accessor view into the BIN chunk; null for anything unsupported.
+ * Constant work per call: every table is already normalized.
+ */
+function accessorView(
+  tables: GlbTables,
+  bin: Uint8Array,
+  data: DataView,
+  index: unknown,
+  type: string,
+  componentTypes: readonly number[],
+) {
+  const accessor = tables.accessors[int(index) ?? -1];
   if (!accessor || accessor.type !== type || accessor.sparse !== undefined) return null;
   const componentType = int(accessor.componentType) ?? 0;
   if (!componentTypes.includes(componentType)) return null;
-  const view = list(json.bufferViews)[int(accessor.bufferView) ?? -1];
+  const view = tables.bufferViews[int(accessor.bufferView) ?? -1];
+  if (!view) return null;
   // Only the embedded BIN chunk (buffer 0 without a URI) is ever read.
-  const buffer = list(json.buffers)[int(view?.buffer) ?? -1];
-  if (!view || int(view.buffer) !== 0 || !buffer || buffer.uri !== undefined) return null;
+  const buffer = tables.buffers[int(view.buffer) ?? -1];
+  if (int(view.buffer) !== 0 || !buffer || buffer.uri !== undefined) return null;
   const components = type === "VEC3" ? 3 : 1;
   const size = COMPONENT_BYTES[componentType]!;
   const count = int(accessor.count) ?? 0;
@@ -360,7 +382,6 @@ function accessorView(json: Json, bin: Uint8Array, index: unknown, type: string,
   const viewEnd = (int(view.byteOffset) ?? 0) + (int(view.byteLength) ?? 0);
   const last = offset + (count - 1) * stride + size * components;
   if (count === 0 || stride < size * components || last > viewEnd || viewEnd > bin.length) return null;
-  const data = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
   const read = (i: number, c = 0) => {
     const at = offset + i * stride + c * size;
     switch (componentType) {
@@ -374,11 +395,32 @@ function accessorView(json: Json, bin: Uint8Array, index: unknown, type: string,
 }
 
 /**
+ * Work limits for the canvas preview, independent of the vertex budget.
+ * Exceeding any of them means no preview, never a stalled UI thread.
+ */
+export interface GlbPreviewLimits {
+  /** Scene nodes. A node visit or a node reference costs one step; a tree of n nodes takes 2n. */
+  nodes: number;
+  /** Primitives examined across every drawn mesh instance, valid or not. */
+  primitives: number;
+  /** Accessor lookups (POSITION and indices), valid or not. */
+  accessors: number;
+}
+
+export const GLB_PREVIEW_LIMITS: Readonly<GlbPreviewLimits> = Object.freeze({
+  nodes: 4_096,
+  primitives: 16_384,
+  accessors: 32_768,
+});
+
+/**
  * Triangle-mesh wireframe for the zero-network canvas preview, with node
  * transforms applied. Bounded: at most `maxEdges` edges are kept (triangles
  * are sampled evenly beyond that), and the vertices and indices read across
  * every node and primitive share one budget, so a small file that reuses one
- * large accessor many times cannot exhaust memory. Null when nothing can be
+ * large accessor many times cannot exhaust memory. Node, primitive and
+ * accessor work have their own budgets, charged before anything is checked,
+ * so invalid or unsupported entries cost work too. Null when nothing can be
  * previewed, e.g. Draco-compressed, externally referenced or over-budget
  * geometry.
  */
@@ -386,50 +428,93 @@ export function glbPreviewGeometry(
   header: GlbHeader,
   maxEdges = 45_000,
   maxVertices = 2_000_000,
+  limits: Partial<GlbPreviewLimits> = {},
 ): GlbPreviewGeometry | null {
   const json = header.json;
   const bin = header.bin;
   if (!header.ok || !json || !bin) return null;
   if (Array.isArray(json.extensionsRequired) && json.extensionsRequired.length > 0) return null;
-  const nodes = list(json.nodes);
-  const meshes = list(json.meshes);
-  const scenes = list(json.scenes);
-  const sceneIndex = int(json.scene) ?? 0;
-  let roots = (Array.isArray(scenes[sceneIndex]?.nodes) ? (scenes[sceneIndex]!.nodes as unknown[]) : [])
-    .map(int)
-    .filter((i): i is number => i !== null && i < nodes.length);
+  const budget = { ...GLB_PREVIEW_LIMITS, ...limits };
+  if (Array.isArray(json.nodes) && json.nodes.length > budget.nodes) return null;
+  // Every table is normalized once, index-stable, before any per-primitive work.
+  const nodes = table(json.nodes);
+  const meshes = table(json.meshes);
+  const scenes = table(json.scenes);
+  const tables: GlbTables = {
+    accessors: table(json.accessors),
+    bufferViews: table(json.bufferViews),
+    buffers: table(json.buffers),
+  };
+  const data = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const childrenOf = (node: Json): unknown[] => (Array.isArray(node.children) ? node.children : []);
+
+  const scene = scenes[int(json.scene) ?? 0];
+  let roots: unknown[] = Array.isArray(scene?.nodes) ? scene.nodes : [];
+  if (roots.length > budget.nodes) return null;
   if (roots.length === 0) {
-    const children = new Set(nodes.flatMap((node) => (Array.isArray(node.children) ? node.children.map(int) : [])));
-    roots = nodes.map((_, i) => i).filter((i) => !children.has(i));
+    const isChild = new Uint8Array(nodes.length);
+    for (const node of nodes) {
+      if (!node) continue;
+      const children = childrenOf(node);
+      if (children.length > nodes.length) return null;
+      for (const child of children) {
+        const index = int(child);
+        if (index !== null && index < nodes.length) isChild[index] = 1;
+      }
+    }
+    roots = nodes.map((_, i) => i).filter((i) => !isChild[i]);
   }
 
+  // Iterative depth-first walk: nothing recurses, so a deep chain cannot
+  // overflow the stack. A node is queued at most once, so cycles and shared
+  // nodes cost one step each.
   const draws: { mesh: Json; matrix: Mat4 }[] = [];
-  const visited = new Set<number>();
-  const walk = (index: number, parent: Mat4) => {
-    // Cycles and shared nodes are visited once; depth is bounded by count.
-    if (visited.has(index) || visited.size > 4096) return;
-    visited.add(index);
-    const node = nodes[index]!;
-    const matrix = multiply(parent, localMatrix(node));
+  const queued = new Uint8Array(nodes.length);
+  const stack: { index: number; parent: Mat4 }[] = [];
+  let nodeSteps = budget.nodes * 2;
+  const enqueue = (references: unknown[], parent: Mat4): boolean => {
+    for (let i = references.length - 1; i >= 0; i -= 1) {
+      nodeSteps -= 1;
+      if (nodeSteps < 0) return false;
+      const index = int(references[i]);
+      if (index === null || index >= nodes.length || queued[index] || !nodes[index]) continue;
+      queued[index] = 1;
+      stack.push({ index, parent });
+    }
+    return true;
+  };
+  if (!enqueue(roots, IDENTITY)) return null;
+  for (let next = stack.pop(); next; next = stack.pop()) {
+    nodeSteps -= 1;
+    if (nodeSteps < 0) return null;
+    const node = nodes[next.index]!;
+    const matrix = multiply(next.parent, localMatrix(node));
     const mesh = meshes[int(node.mesh) ?? -1];
     if (mesh) draws.push({ mesh, matrix });
-    for (const child of Array.isArray(node.children) ? node.children.map(int) : []) {
-      if (child !== null && child < nodes.length) walk(child, matrix);
-    }
-  };
-  for (const root of roots) walk(root, IDENTITY);
-  if (draws.length === 0 && meshes.length > 0) draws.push({ mesh: meshes[0]!, matrix: IDENTITY });
+    if (!enqueue(childrenOf(node), matrix)) return null;
+  }
+  if (draws.length === 0) {
+    const first = meshes.find((mesh): mesh is Json => mesh !== null);
+    if (first) draws.push({ mesh: first, matrix: IDENTITY });
+  }
 
   // Collect triangles first so sampling can be even across the whole model.
   const parts: { positions: Float32Array; triangles: Uint32Array }[] = [];
   let totalTriangles = 0;
   let vertexBudget = maxVertices;
   let indexBudget = maxVertices * 3;
+  let primitiveSteps = budget.primitives;
+  let accessorSteps = budget.accessors;
   for (const { mesh, matrix } of draws) {
-    for (const primitive of list(mesh.primitives)) {
-      if ((primitive.mode ?? 4) !== 4) continue;
-      const attributes = primitive.attributes as Json | undefined;
-      const position = accessorView(json, bin, attributes?.POSITION, "VEC3", [5126]);
+    for (const primitive of Array.isArray(mesh.primitives) ? mesh.primitives : []) {
+      // Charged before any check: invalid and unsupported primitives cost work too.
+      primitiveSteps -= 1;
+      if (primitiveSteps < 0) return null;
+      if (!isJson(primitive) || (primitive.mode ?? 4) !== 4) continue;
+      const attributes = isJson(primitive.attributes) ? primitive.attributes : undefined;
+      accessorSteps -= 1;
+      if (accessorSteps < 0) return null;
+      const position = accessorView(tables, bin, data, attributes?.POSITION, "VEC3", [5126]);
       if (!position) continue;
       // Checked before anything is allocated for this primitive.
       vertexBudget -= position.count;
@@ -445,7 +530,9 @@ export function glbPreviewGeometry(
       }
       let triangles: Uint32Array;
       if (primitive.indices !== undefined) {
-        const indices = accessorView(json, bin, primitive.indices, "SCALAR", [5121, 5123, 5125]);
+        accessorSteps -= 1;
+        if (accessorSteps < 0) return null;
+        const indices = accessorView(tables, bin, data, primitive.indices, "SCALAR", [5121, 5123, 5125]);
         if (!indices) continue;
         indexBudget -= indices.count;
         if (indexBudget < 0) return null;

@@ -17,6 +17,9 @@ const CAPABILITIES_PATH: &str = "/api/lucid/capabilities";
 const INVOKE_PATH: &str = "/api/lucid/capabilities/invoke";
 const NO_PUBLIC_FALLBACK: &str = "X-Lucid-No-Public-Fallback";
 const LOCAL_ONLY: &str = "X-Lucid-Local-Only";
+/// lucidd repeats a result's route and verification in these headers.
+const ROUTE_HEADER: &str = "x-lucid-route";
+const VERIFICATION_HEADER: &str = "x-lucid-verification";
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_CAPABILITIES: usize = 256;
 const MAX_BRIDGED_PROVIDERS: usize = 32;
@@ -32,22 +35,38 @@ const INVOKE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CANCELLED: &str = "Capability request cancelled";
 const MAX_EARLY_CANCELS: usize = 16;
 
+/// Most private first: a catalog over `MAX_CAPABILITIES` keeps this order.
 const ROUTES: [&str; 3] = ["local", "trusted-circle", "public-pool"];
 const SOURCES: [&str; 3] = ["native", "bridge", "peer"];
 const VERIFICATIONS: [&str; 3] = ["local", "receipt-verified", "canary-qualified"];
+const SHARE_SCOPES: [&str; 3] = ["local_only", "trusted_circle", "public_pool"];
 
-/// Inputs Desktop may send. Each is magic-byte checked before it leaves.
-const INPUT_MIMES: [&str; 7] = [
+/// Inputs Desktop may send: the types lucidd can route today
+/// (`phase-protocol` `known_mime`). Each is magic-byte checked before it leaves.
+const INPUT_MIMES: [&str; 5] = [
     "image/png",
     "image/jpeg",
-    "image/webp",
     "audio/wav",
     "audio/x-wav",
-    "audio/mpeg",
     "application/pdf",
 ];
 
-/// Outputs Desktop can render inline. Anything else is refused.
+/// Outputs lucidd can route today (`phase-protocol` `known_mime`; PDF is an
+/// input only). Only these are offered as tools or accepted as results.
+const ROUTABLE_OUTPUT_MIMES: [&str; 9] = [
+    "image/png",
+    "image/jpeg",
+    "audio/wav",
+    "audio/x-wav",
+    "video/mp4",
+    "model/gltf-binary",
+    "text/plain",
+    "text/markdown",
+    "application/json",
+];
+
+/// Outputs Desktop can verify and render inline (SVG only as an image in a
+/// sandboxed, network-less frame). A superset of the routable types.
 const OUTPUT_MIMES: [&str; 16] = [
     "image/png",
     "image/jpeg",
@@ -142,18 +161,32 @@ fn text_mime(mime: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct CapabilityEntry {
     capability_id: String,
     model_id: String,
     display_name: String,
     input_mimes: Vec<String>,
     output_mime: String,
+    max_input_bytes: u64,
+    max_output_bytes: u64,
     estimated_memory_mib: u32,
     public_share_eligible: bool,
+    share_scope: &'static str,
     route: &'static str,
     provider_name: String,
     source: &'static str,
+}
+
+/// The provider's declared scope must allow the route it was reached by
+/// (lucidd's `scope_allows`).
+fn scope_allows_route(scope: &str, route: &str, public_share_eligible: bool) -> bool {
+    match route {
+        "local" => true,
+        "trusted-circle" => scope != "local_only",
+        "public-pool" => scope == "public_pool" && public_share_eligible,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -180,19 +213,31 @@ fn parse_entry(value: &serde_json::Value) -> Option<CapabilityEntry> {
     let display_name = str_field(value, "display_name").filter(|name| valid_display_text(name))?;
     let provider_name =
         str_field(value, "provider_name").filter(|name| valid_display_text(name))?;
-    let output_mime = str_field(value, "output_mime").filter(|mime| valid_mime(mime))?;
+    let output_mime = str_field(value, "output_mime")
+        .and_then(|mime| allowlisted(mime, &ROUTABLE_OUTPUT_MIMES))?;
     let input_mimes = value.get("input_mimes")?.as_array()?;
     if input_mimes.len() > MAX_INPUT_MIMES {
         return None;
     }
+    // Malformed types drop the entry; types lucidd can't route are skipped.
     let input_mimes = input_mimes
         .iter()
-        .map(|mime| {
-            mime.as_str()
-                .filter(|mime| valid_mime(mime))
-                .map(str::to_owned)
-        })
-        .collect::<Option<Vec<_>>>()?;
+        .map(|mime| mime.as_str().filter(|mime| valid_mime(mime)))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .filter(|mime| INPUT_MIMES.contains(mime))
+        .map(str::to_owned)
+        .collect();
+    let max_input_bytes = value
+        .get("max_input_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|bytes| *bytes <= MAX_INPUT_BYTES as u64)?;
+    let max_output_bytes = value
+        .get("max_output_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|bytes| (1..=MAX_OUTPUT_BYTES as u64).contains(bytes))?;
+    let share_scope =
+        str_field(value, "share_scope").and_then(|scope| allowlisted(scope, &SHARE_SCOPES))?;
     let estimated_memory_mib = value
         .get("estimated_memory_mib")
         .and_then(serde_json::Value::as_u64)
@@ -200,8 +245,11 @@ fn parse_entry(value: &serde_json::Value) -> Option<CapabilityEntry> {
     let public_share_eligible = value.get("public_share_eligible")?.as_bool()?;
     let route = str_field(value, "route").and_then(|route| allowlisted(route, &ROUTES))?;
     let source = str_field(value, "source").and_then(|source| allowlisted(source, &SOURCES))?;
-    // A peer is never this device, and restricted weights never reach the pool.
-    if (source == "peer" && route == "local") || (route == "public-pool" && !public_share_eligible)
+    // A peer is never this device, restricted weights never reach the pool,
+    // and no route goes further than the provider's declared scope.
+    if (source == "peer" && route == "local")
+        || (share_scope == "public_pool" && !public_share_eligible)
+        || !scope_allows_route(share_scope, route, public_share_eligible)
     {
         return None;
     }
@@ -211,8 +259,11 @@ fn parse_entry(value: &serde_json::Value) -> Option<CapabilityEntry> {
         display_name: display_name.to_owned(),
         input_mimes,
         output_mime: output_mime.to_owned(),
+        max_input_bytes,
+        max_output_bytes,
         estimated_memory_mib,
         public_share_eligible,
+        share_scope,
         route,
         provider_name: provider_name.to_owned(),
         source,
@@ -236,39 +287,50 @@ fn parse_bridged_provider(value: &serde_json::Value) -> Option<BridgedProvider> 
     })
 }
 
+/// Most private route first; anything unknown sorts last.
+fn route_rank(route: &str) -> usize {
+    ROUTES
+        .iter()
+        .position(|known| *known == route)
+        .unwrap_or(ROUTES.len())
+}
+
 /// Invalid entries are dropped one by one: a malformed bridged studio must
-/// not hide valid local capabilities, and must never be shown as one.
+/// not hide valid local capabilities, and must never be shown as one. A
+/// catalog over the limit is cut, never refused whole, so many Public Pool
+/// offers cannot hide this device's or the Trusted Circle's: valid entries
+/// are ordered this device, Trusted Circle, Public Pool (lucidd's own order
+/// within each) before the cut. The body is already bounded in bytes.
 fn parse_catalog(body: &serde_json::Value) -> Result<CapabilityCatalog> {
     if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         bail!("LUCID did not return a capability catalog");
     }
-    let list = |key: &str, max: usize| -> Result<&[serde_json::Value]> {
-        let items = match body.get(key) {
-            None | Some(serde_json::Value::Null) => &[][..],
+    let list = |key: &str| -> Result<&[serde_json::Value]> {
+        match body.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(&[][..]),
             Some(value) => value
                 .as_array()
                 .map(Vec::as_slice)
-                .context("Invalid capability catalog")?,
-        };
-        if items.len() > max {
-            bail!("Capability catalog is too large");
+                .context("Invalid capability catalog"),
         }
-        Ok(items)
     };
-    let mut capabilities: Vec<CapabilityEntry> = Vec::new();
-    for entry in list("capabilities", MAX_CAPABILITIES)?
+    let mut seen = std::collections::HashSet::new();
+    let mut capabilities: Vec<CapabilityEntry> = list("capabilities")?
         .iter()
         .filter_map(parse_entry)
-    {
-        if !capabilities.contains(&entry) {
-            capabilities.push(entry);
-        }
-    }
+        .filter(|entry| seen.insert(entry.clone()))
+        .collect();
+    // Stable: lucidd's ranking survives within each route.
+    capabilities.sort_by_key(|entry| route_rank(entry.route));
+    capabilities.truncate(MAX_CAPABILITIES);
     let mut bridged_providers: Vec<BridgedProvider> = Vec::new();
-    for provider in list("bridged_providers", MAX_BRIDGED_PROVIDERS)?
+    for provider in list("bridged_providers")?
         .iter()
         .filter_map(parse_bridged_provider)
     {
+        if bridged_providers.len() == MAX_BRIDGED_PROVIDERS {
+            break;
+        }
         if !bridged_providers
             .iter()
             .any(|known| known.provider_id == provider.provider_id)
@@ -622,6 +684,9 @@ fn parse_success(
         .and_then(serde_json::Value::as_u64)
         .context("Capability result has no latency")?;
     let output_mime = str_field(body, "output_mime").context("Capability result has no type")?;
+    if !ROUTABLE_OUTPUT_MIMES.contains(&output_mime) {
+        bail!("LUCID can’t display this artifact type");
+    }
     let output_text = match body.get("output_text") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.as_str().context("Invalid capability text")?),
@@ -681,6 +746,27 @@ fn parse_public_approval(
     })
 }
 
+/// When lucidd repeats the route or verification in a header, the header
+/// must say exactly what the validated body says: a single value, no other.
+/// Absent headers are fine; a disagreement fails closed.
+fn check_provenance_headers(
+    headers: &reqwest::header::HeaderMap,
+    artifact: &CapabilityArtifact,
+) -> Result<()> {
+    for (name, expected) in [
+        (ROUTE_HEADER, artifact.route),
+        (VERIFICATION_HEADER, artifact.verification),
+    ] {
+        let mut values = headers.get_all(name).iter();
+        if let Some(first) = values.next() {
+            if values.next().is_some() || first.to_str().ok() != Some(expected) {
+                bail!("LUCID returned conflicting provenance for this capability result");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A short, printable message from an error body; never raw bytes.
 fn error_message(bytes: &[u8], fallback: &str) -> String {
     let message = serde_json::from_slice::<serde_json::Value>(bytes)
@@ -724,14 +810,15 @@ async fn post_invoke(
     })?;
     let status = response.status();
     if status.is_success() {
+        let headers = response.headers().clone();
         let bytes = read_bounded_reqwest_bytes(response, MAX_RESPONSE_BYTES)
             .await
             .map_err(|_| "The capability artifact exceeded its size limit.".to_string())?;
         let body: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| "LUCID returned an invalid capability result.".to_string())?;
-        return parse_success(request, &body)
-            .map(|artifact| InvokeOutcome::Ok { artifact })
-            .map_err(|e| e.to_string());
+        let artifact = parse_success(request, &body).map_err(|e| e.to_string())?;
+        check_provenance_headers(&headers, &artifact).map_err(|e| e.to_string())?;
+        return Ok(InvokeOutcome::Ok { artifact });
     }
     let bytes = read_bounded_reqwest_bytes(response, MAX_ERROR_BODY_BYTES)
         .await
@@ -982,8 +1069,11 @@ mod tests {
             "display_name": "FLUX.3 Klein",
             "input_mimes": ["image/png"],
             "output_mime": "image/png",
+            "max_input_bytes": 26214400u64,
+            "max_output_bytes": 67108864u64,
             "estimated_memory_mib": 9000,
             "public_share_eligible": true,
+            "share_scope": "public_pool",
             "route": "local",
             "provider_name": "Racksworth",
             "source": "bridge"
@@ -1032,6 +1122,14 @@ mod tests {
         restricted["public_share_eligible"] = serde_json::json!(false);
         let mut public_peer = mutate("route", serde_json::json!("public-pool"));
         public_peer["source"] = serde_json::json!("peer");
+        // No route goes further than the provider's declared scope.
+        let mut trusted_local_only = mutate("route", serde_json::json!("trusted-circle"));
+        trusted_local_only["source"] = serde_json::json!("peer");
+        trusted_local_only["share_scope"] = serde_json::json!("local_only");
+        let mut public_trusted_scope = public_peer.clone();
+        public_trusted_scope["share_scope"] = serde_json::json!("trusted_circle");
+        let mut ineligible_public_scope = mutate("share_scope", serde_json::json!("public_pool"));
+        ineligible_public_scope["public_share_eligible"] = serde_json::json!(false);
         let body = serde_json::json!({
             "ok": true,
             "capabilities": [
@@ -1052,9 +1150,21 @@ mod tests {
                 mutate("input_mimes", serde_json::to_value(vec!["image/png"; 9]).unwrap()),
                 mutate("estimated_memory_mib", serde_json::json!(-1)),
                 mutate("public_share_eligible", serde_json::json!("yes")),
+                // Renderable, but not a type lucidd can route today.
+                mutate("output_mime", serde_json::json!("image/svg+xml")),
+                mutate("output_mime", serde_json::json!("audio/mpeg")),
+                // Descriptor limits and scope are required and bounded.
+                mutate("max_input_bytes", serde_json::json!(MAX_INPUT_BYTES + 1)),
+                mutate("max_output_bytes", serde_json::json!(0)),
+                mutate("max_output_bytes", serde_json::json!(MAX_OUTPUT_BYTES + 1)),
+                mutate("share_scope", serde_json::json!("public")),
+                mutate("share_scope", serde_json::Value::Null),
                 peer_local,
                 restricted,
                 public_peer,
+                trusted_local_only,
+                public_trusted_scope,
+                ineligible_public_scope,
             ],
             "bridged_providers": [
                 {"provider_id": "racksworth", "provider_name": "Racksworth", "capability_count": 6, "last_heartbeat_ms": 1765300000000u64},
@@ -1069,6 +1179,11 @@ mod tests {
         assert_eq!(catalog.capabilities[0].source, "bridge");
         assert_eq!(catalog.capabilities[1].route, "public-pool");
         assert_eq!(catalog.capabilities[1].source, "peer");
+        // Limits and scope reach the WebView unchanged.
+        let ipc = serde_json::to_value(&catalog.capabilities[0]).unwrap();
+        assert_eq!(ipc["max_input_bytes"], 26214400u64);
+        assert_eq!(ipc["max_output_bytes"], 67108864u64);
+        assert_eq!(ipc["share_scope"], "public_pool");
         assert_eq!(catalog.bridged_providers.len(), 1);
         assert_eq!(catalog.bridged_providers[0].provider_name, "Racksworth");
         assert_eq!(catalog.bridged_providers[0].capability_count, 6);
@@ -1078,9 +1193,69 @@ mod tests {
             parse_catalog(&serde_json::json!({"ok": true})).unwrap(),
             CapabilityCatalog::default()
         );
-        let many = serde_json::to_value(vec![entry(); MAX_CAPABILITIES + 1]).unwrap();
-        let oversized = serde_json::json!({"ok": true, "capabilities": many});
-        assert!(parse_catalog(&oversized).is_err());
+        assert!(parse_catalog(&serde_json::json!({"ok": true, "capabilities": {}})).is_err());
+    }
+
+    #[test]
+    fn catalog_inputs_are_limited_to_types_lucidd_routes() {
+        let mut mixed = entry();
+        mixed["capability_id"] = serde_json::json!("document.ocr");
+        mixed["output_mime"] = serde_json::json!("text/markdown");
+        mixed["input_mimes"] =
+            serde_json::json!(["image/webp", "image/png", "audio/mpeg", "application/pdf"]);
+        let mut malformed = mixed.clone();
+        malformed["input_mimes"] = serde_json::json!(["image/png", "Image/PNG"]);
+        let catalog = parse_catalog(&serde_json::json!({
+            "ok": true, "capabilities": [mixed, malformed]
+        }))
+        .unwrap();
+        assert_eq!(catalog.capabilities.len(), 1);
+        assert_eq!(
+            catalog.capabilities[0].input_mimes,
+            vec!["image/png".to_string(), "application/pdf".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_oversized_catalog_keeps_the_most_private_routes_instead_of_failing() {
+        let offer = |route: &str, index: usize| {
+            let mut entry = entry();
+            entry["model_id"] = serde_json::json!(format!("model-{index}"));
+            entry["route"] = serde_json::json!(route);
+            if route != "local" {
+                entry["source"] = serde_json::json!("peer");
+            }
+            entry
+        };
+        // Public Pool offers arrive first and alone exceed the limit.
+        let mut entries: Vec<_> = (0..MAX_CAPABILITIES + 40)
+            .map(|i| offer("public-pool", i))
+            .collect();
+        entries.extend((0..3).map(|i| offer("trusted-circle", 1000 + i)));
+        entries.extend((0..2).map(|i| offer("local", 2000 + i)));
+        let providers: Vec<_> = (0..MAX_BRIDGED_PROVIDERS + 5)
+            .map(|i| {
+                serde_json::json!({
+                    "provider_id": format!("studio-{i}"), "provider_name": "Studio",
+                    "capability_count": 1, "last_heartbeat_ms": 1
+                })
+            })
+            .collect();
+        let catalog = parse_catalog(&serde_json::json!({
+            "ok": true, "capabilities": entries, "bridged_providers": providers
+        }))
+        .unwrap();
+        assert_eq!(catalog.capabilities.len(), MAX_CAPABILITIES);
+        let routes: Vec<_> = catalog.capabilities.iter().map(|e| e.route).collect();
+        assert_eq!(routes[..2], ["local", "local"]);
+        assert_eq!(routes[2..5], ["trusted-circle"; 3]);
+        assert!(routes[5..].iter().all(|route| *route == "public-pool"));
+        // lucidd's own order is kept within a route.
+        assert_eq!(catalog.capabilities[0].model_id, "model-2000");
+        assert_eq!(catalog.capabilities[2].model_id, "model-1000");
+        assert_eq!(catalog.capabilities[5].model_id, "model-0");
+        assert_eq!(catalog.bridged_providers.len(), MAX_BRIDGED_PROVIDERS);
+        assert_eq!(catalog.bridged_providers[0].provider_id, "studio-0");
     }
 
     #[test]
@@ -1122,6 +1297,15 @@ mod tests {
             input.validate().is_err(),
             "input type outside the allowlist"
         );
+        // Renderable here, but lucidd can't route them: never sent.
+        for (mime, bytes) in [
+            ("image/webp", b"RIFF\0\0\0\0WEBPVP8 ".to_vec()),
+            ("audio/mpeg", b"ID3\x04\0".to_vec()),
+        ] {
+            input.input_mime = Some(mime.into());
+            input.input_base64 = Some(STANDARD.encode(bytes));
+            assert!(input.validate().is_err(), "{mime}");
+        }
 
         let mut local = request("image.generate");
         local.local_only = true;
@@ -1175,6 +1359,9 @@ mod tests {
             &success(&png(), "application/octet-stream", "local", "local")
         )
         .is_err());
+        // Renderable, but not a type lucidd routes today.
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+        assert!(parse_success(&req, &success(svg, "image/svg+xml", "local", "local")).is_err());
 
         let mut other = success(&png(), "image/png", "local", "local");
         other["capability_id"] = serde_json::json!("video.generate");
@@ -1409,6 +1596,16 @@ mod tests {
         status: &str,
         body: serde_json::Value,
     ) -> (String, serde_json::Value) {
+        serve_once_with(listener, status, "", body).await
+    }
+
+    /// `serve_once`, with extra response header lines (each ending `\r\n`).
+    async fn serve_once_with(
+        listener: tokio::net::TcpListener,
+        status: &str,
+        extra_headers: &str,
+        body: serde_json::Value,
+    ) -> (String, serde_json::Value) {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let body_start = loop {
@@ -1435,7 +1632,7 @@ mod tests {
         socket
             .write_all(
                 format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
                     payload.len()
                 )
                 .as_bytes(),
@@ -1443,6 +1640,82 @@ mod tests {
             .await
             .unwrap();
         (head, sent)
+    }
+
+    #[test]
+    fn provenance_headers_must_agree_with_the_validated_body() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let req = request("image.generate");
+        let local = parse_success(&req, &success(&png(), "image/png", "local", "local")).unwrap();
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.append(*name, HeaderValue::from_static(value));
+            }
+            map
+        };
+        // Absent, or exactly what the body says: accepted.
+        assert!(check_provenance_headers(&HeaderMap::new(), &local).is_ok());
+        assert!(check_provenance_headers(
+            &headers(&[(ROUTE_HEADER, "local"), (VERIFICATION_HEADER, "local")]),
+            &local
+        )
+        .is_ok());
+        assert!(
+            check_provenance_headers(&headers(&[(VERIFICATION_HEADER, "local")]), &local).is_ok()
+        );
+        // Any disagreement, repetition or odd spelling fails closed.
+        for pairs in [
+            vec![(ROUTE_HEADER, "trusted-circle")],
+            vec![(VERIFICATION_HEADER, "receipt-verified")],
+            vec![(ROUTE_HEADER, "local"), (ROUTE_HEADER, "local")],
+            vec![(ROUTE_HEADER, "local, local")],
+            vec![(ROUTE_HEADER, "Local")],
+            vec![(ROUTE_HEADER, " local")],
+            vec![(ROUTE_HEADER, "")],
+        ] {
+            assert!(
+                check_provenance_headers(&headers(&pairs), &local).is_err(),
+                "{pairs:?}"
+            );
+        }
+        let mut odd = HeaderMap::new();
+        odd.insert(ROUTE_HEADER, HeaderValue::from_bytes(b"loc\xffal").unwrap());
+        assert!(check_provenance_headers(&odd, &local).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_invoke_whose_headers_contradict_its_body_is_refused() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = success(&png(), "image/png", "local", "local");
+
+        // lucidd's own shape: headers repeat the body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_once_with(
+            listener,
+            "200 OK",
+            "x-lucid-route: local\r\nx-lucid-verification: local\r\n",
+            body.clone(),
+        ));
+        let outcome = post_invoke(&client, port, "t", &request("image.generate")).await;
+        server.await.unwrap();
+        assert!(matches!(outcome, Ok(InvokeOutcome::Ok { .. })));
+
+        // A header claiming another route than the body: refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_once_with(
+            listener,
+            "200 OK",
+            "x-lucid-route: trusted-circle\r\nx-lucid-verification: local\r\n",
+            body,
+        ));
+        let error = post_invoke(&client, port, "t", &request("image.generate"))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.contains("conflicting provenance"), "{error}");
     }
 
     #[tokio::test]
