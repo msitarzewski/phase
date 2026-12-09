@@ -35,6 +35,7 @@ pub mod shard_plan;
 pub mod shard_worker;
 pub mod updater;
 pub mod wasm_engine;
+pub mod web_gateway;
 pub mod worker_llama;
 pub mod worker_mlx;
 
