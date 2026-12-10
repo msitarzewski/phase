@@ -1,12 +1,26 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-09
-**Sprint**: **`v0.3.0` Release — Phase B4 Ephemeral Desktop Transport, Multimodal WAV/PDF Chat & Capability Mesh, Virtual Cluster Public Provider & Dual-Region US+EU Web Chat Gateways**
-**Status**: **LUCID `v0.3.0` is merged, 3-model adversarially audited & hardened (`b0f1d0c`, `48c20f3`), and cutting signed/notarized release across all platforms and the 7-host fleet.** Includes Phase B4 isolated outbound-only ephemeral `libp2p` transport swarm on persistent Desktop/daemon nodes (zero persistent `PeerId` leakage, 30-min idle + authenticated manual rotation, self-PeerId exclusion, fail-closed), Capability Mesh + Racksworth `"Share with LUCID"` Bridge + magic-byte-validated WAV/PDF chat attachments & live Mesh Capabilities popover, Virtual Cluster Public Provider (`public_donate_cluster_models`, 35B 3-GPU live HTTPS proof in 365 ms), and dual-region stateless Web Chat Gateways at [`https://chat.phasebased.net/`](https://chat.phasebased.net/) (US East) and [`https://eu.chat.phasebased.net/`](https://eu.chat.phasebased.net/) (EU Frankfurt). Both Desktop public-pool toggles remain strictly **OFF by default**.
+**Last Updated**: 2026-12-10
+**Sprint**: **`v0.3.1` Stable Release & `public-pool-hardening-v0.3.2` — Day-0 Onboarding Fix, 12-Locale Web Gateways, Verified Helpers, Clickable Receipt Provenance & Server-Side `Auto` Cross-Model Load Balancing**
+**Status**: **Signed & Apple-notarized `LUCID v0.3.1` (`417a171`) is published, and `public-pool-hardening-v0.3.2` (`c7e70e8`) is merged on `main` and live on both US East ([`https://chat.phasebased.net/`](https://chat.phasebased.net/)) and EU Frankfurt ([`https://eu.chat.phasebased.net/`](https://eu.chat.phasebased.net/)) Web Chat Gateways (both relay `identity.key`s preserved).** Live `scripts/bench-gateway.py --model auto` verified `4/4 (100% receipt_verified)` with real cross-model fan-out and `0 ms` queue wait. Desktop provenance drawer updates (`ChatPanel.svelte`) are verified on `main` for the next Desktop tag (`v0.3.2`).
 
 ---
 
 ## Current Focus
+
+### `v0.3.1` Day-0 Onboarding, Web Gateway Hardening & Server-Side `Auto` Load Balancing (`417a171` → `c7e70e8`, 2026-12-10)
+
+- **Task Record:** [261210_v031-onboarding-web-hardening-and-auto-lb.md](tasks/2026-12/261210_v031-onboarding-web-hardening-and-auto-lb.md)
+- **`LUCID v0.3.1` Signed & Apple-Notarized (`417a171`):** Fixed clean-room stranger Public Pool catalog shadowing/DHT leaks (`handle_lucid_models`, `handle_tags`), redesigned Day-0 onboarding (`OnboardingSheet.svelte` + live fast-poll card + actionable refusals), fixed all 10 adversarial review findings, passed clean-room stranger E2E gate, and published signed/stapled `v0.3.1` (`SHA256SUMS.txt` across 9 assets).
+- **12-Locale Web Gateways, Deterministic Helpers, Grounding & Firm-Ack BYOK (`5bf1c4d` → `331f382`):** Added Hindi & Marathi (12 locales), Lab-grouped humanized model menu, live queue/prep status, `.md` export, `2048`-token reply cap, always-on UTC clock + verified math/unit/calendar SSE chips + zero-leak browser `Local clock` chip, post-cutoff `<live_web_results>` grounding fix, and opt-in `localStorage` BYOK key persistence (unchecked by default) with personal-device reminder and required firm-ack checkbox.
+- **Wave `public-pool-hardening-v0.3.2` (`c7e70e8`, Agent Room + 4 Glass Tabs, adversarially reviewed):**
+  - Published `docs/RECEIPT-SPEC.md` (with real Rust+Python verified signed test vector), clickable 12-locale Receipt Provenance drawer (`web_gateway.html`, `0 innerHTML`, `129 keys × 12 locales`), and Desktop `ChatPanel.svelte` honest scope + sanitized Copy provenance JSON (GPU count only).
+  - Implemented gateway-side `"model": "auto"` `AutoBalancer` (open-weight capability banding, leak-proof RAII `ModelLease`, decaying passive backpressure, idle `preferred_model` KV-cache stickiness, zero-spray anti-retry invariant, enriched terminal SSE stage timings `queue_wait_ms` / `ttft_ms` / `generation_ms` / `model`), 30-client churn stress test (`30/30` integration + `12/12` unit), and `scripts/bench-gateway.py` (`635` dry-run checks).
+  - Published `docs/community-infrastructure.md`, added symlink-safe opt-in `--enable-web-gateway` to `scripts/setup-cloud-relay.sh`, synced `SECURITY.md`, `README.md`, `scripts/build_site.py`, and `site/help/`, and published `phasebased.net`.
+- **Next Active Roadmap Tracks:**
+  1. Cut signed/notarized `v0.3.2` Desktop release when ready (picking up the `ChatPanel.svelte` provenance drawer + any next Desktop polish).
+  2. Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination.
+  3. Native Windows/Linux LUMEN ACL qualification; Phase Boot Step 2 Linux VM image rebuild; independent correctness-evidence validator seam; Linux ARM64 VM qualification; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user).
 
 ### `v0.3.0` Capability Mesh, Virtual Cluster Public Provider, Racksworth Bridge & Live Hosted Web Chat (`e0f3398` → `c346672`, 2026-12-09)
 

@@ -1,13 +1,13 @@
 # Table of Contents: Phase Memory Bank
 
-**Last Updated**: 2026-12-09
+**Last Updated**: 2026-12-10
 **Version**: 1.0
 
 ---
 
 ## Overview
 
-This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, **shipped & notarized LUCID `v0.2.0` stable** (verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B3 default-OFF, stateless Web Chat Gateway, RTT/speed peer elevation, pooled GPU telemetry, multi-region US+EU relays, `SECURITY.md` + GitHub Private Vulnerability Reporting), the merged LUMEN and PLASM Trusted Circle integrations, and **`v0.3.0-dev` on `main`** (Capability Mesh, Virtual Cluster Public Provider, Racksworth `"Share with LUCID"` Bridge, and live hosted Web Chat at `https://chat.phasebased.net/` with SSE catalog, SSRF-hardened web search/fetch + BYOK Brave/Tavily keys, and opt-in browser IndexedDB history).
+This Memory Bank contains all project knowledge, decisions, patterns, plans, and progress tracking for Phase development: the November 2025 MVP + Phase Boot, the May 2026 Phase Core extraction + LUCID flagship, security hardening, LUCID v0.1.1, **shipped & notarized LUCID `v0.2.0` / `v0.3.0` / `v0.3.1` stable** (verified one-click LUMEN + Starter Text/Vision downloads, 3-tier Public Pool B1–B4 ephemeral transport default-OFF, Capability Mesh + Racksworth bridge, Day-0 onboarding overhaul, `SECURITY.md` + `docs/RECEIPT-SPEC.md` + `docs/community-infrastructure.md`), and **live dual-region US/EU Web Chat Gateways** (`https://chat.phasebased.net/`, `https://eu.chat.phasebased.net/`) with 12 locales, deterministic verified helpers, post-cutoff web grounding + firm-ack BYOK keys, clickable Receipt Provenance drawers, and server-side `"model": "auto"` cross-model load balancing (`c7e70e8`).
 
 **Navigation**: This TOC is your starting point. Jump to specific files based on what you need.
 
@@ -22,8 +22,8 @@ This Memory Bank contains all project knowledge, decisions, patterns, plans, and
 | [projectbrief.md](./projectbrief.md) | Vision, goals, MVP scope | Rarely (major pivots) | 2025-11-08 |
 | [systemPatterns.md](./systemPatterns.md) | Architecture patterns | Pattern discovery | 2026-08-09 |
 | [techContext.md](./techContext.md) | Tech stack decisions | New tech adoption | 2026-11-25 |
-| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-09 |
-| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-09 |
+| [activeContext.md](./activeContext.md) | Current sprint focus | Weekly | 2026-12-10 |
+| [progress.md](./progress.md) | Status, blockers | Weekly | 2026-12-10 |
 | [plans/public-access-and-open-network-plan.md](./plans/public-access-and-open-network-plan.md) | 3-Wave Public Access & Open Network Plan | Milestone | 2026-12-08 |
 | [plans/v030-capability-mesh-and-racksworth-bridge.md](./plans/v030-capability-mesh-and-racksworth-bridge.md) | `v0.3.0` Capability Mesh, Virtual Cluster & Racksworth Bridge RFC | Milestone | 2026-12-09 |
 | [projectRules.md](./projectRules.md) | Coding standards & Cross-Model Audit Protocol | New patterns | 2026-12-08 |

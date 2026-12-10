@@ -90,31 +90,40 @@ What `--tor-socks5` enforces automatically (fail-closed):
 
 ## Hosting a Stateless Public Web Chat Gateway (with Caddy HTTPS)
 
-In `v0.3.0`, `lucidd` can serve a zero-login, zero-prompt-logging browser chat page backed by live **Public Community Pool** providers (live today at [chat.phasebased.net](https://chat.phasebased.net/) US East and [eu.chat.phasebased.net](https://eu.chat.phasebased.net/) EU Frankfurt). Bind `--web-gateway-listen` strictly to loopback (`127.0.0.1`) and put an automatic-TLS reverse proxy like **Caddy** in front of it (without `encode zstd` so Safari and SSE streaming work cleanly):
+In `v0.3.0+`, `lucidd` can serve a zero-login, zero-prompt-logging browser chat page backed by live **Public Community Pool** providers (live today at [chat.phasebased.net](https://chat.phasebased.net/) US East and [eu.chat.phasebased.net](https://eu.chat.phasebased.net/) EU Frankfurt). Bind `--web-gateway-listen` strictly to loopback (`127.0.0.1`) and put an automatic-TLS reverse proxy like **Caddy** in front of it (without `encode zstd` so Safari and SSE streaming work cleanly).
+
+You can install a decoupled, systemd-hardened gateway alongside a Cloud Relay in one command via `sudo bash setup-cloud-relay.sh --ip 203.0.113.10 --port 443 --enable-web-gateway`, or run it standalone with a minimal `node.toml` that opts into consuming the Public Pool (without `public_consume_enabled = true`, the gateway finds no providers):
+
+```toml
+# ~/.config/lucidd/node.toml (or /var/lib/lucidd-webgw/.config/lucidd/node.toml)
+schema = 1
+public_consume_enabled = true
+```
 
 ```bash
-# 1. Start lucidd in fail-closed stateless Web Chat Gateway mode
+# Start lucidd in fail-closed stateless Web Chat Gateway mode
 lucidd \
   --mode consume-only \
   --ephemeral-identity \
-  --web-gateway-listen 127.0.0.1:8080
+  --web-gateway-listen 127.0.0.1:8788 \
+  --web-gateway-trusted-proxy 127.0.0.1
 ```
 
 Fail-closed invariants enforced by `lucidd` automatically:
 
 - Refuses to start `--web-gateway-listen` unless paired with `--mode consume-only --ephemeral-identity` (isolated mode-`0700` temporary sidecars, zero persistent `identity.key`, zero prompt logs).
-- Serves a strict SHA-256 hash-locked CSP page (`/`), live `/api/gateway/health` and `/api/gateway/models` (5-second TTL cache, 3-provider privacy floor before surfacing aggregate RTT or throughput), and `/api/gateway/chat` (streaming SSE).
+- Serves a strict SHA-256 hash-locked CSP page (`/`), live `/api/gateway/health` and `/api/gateway/models` (5-second TTL cache, 3-provider privacy floor before surfacing aggregate RTT or throughput), live `/api/gateway/events` SSE catalog, and `/api/gateway/chat` (streaming SSE with server-side `model: "auto"` cross-model load balancing, stage timing telemetry, and clickable cryptographic provenance receipts).
 - Built-in abuse limits: global `256` and per-IP `8` concurrent connection caps, 10-second header/body timeouts, IPv6 `/64` rate limiting with idle LRU eviction, and strict whole-model text-only isolation.
 
 Minimal `Caddyfile` to expose the gateway over HTTPS:
 
 ```caddyfile
 chat.example.org {
-    reverse_proxy 127.0.0.1:8080 {
+    reverse_proxy 127.0.0.1:8788 {
         flush_interval -1
     }
 }
 ```
 
 > [!NOTE]
-> `flush_interval -1` ensures Caddy flushes streamed Server-Sent Events (SSE) tokens immediately without buffering. See [HTTP API reference](http-api.md#stateless-public-web-chat-gateway) for all gateway endpoints and headers.
+> `flush_interval -1` ensures Caddy flushes streamed Server-Sent Events (SSE) tokens immediately without buffering. For the complete hardened systemd unit, identity-key preservation rules, and benchmarking workflow, see the [Community Relay & Web Gateway Operator Guide](https://github.com/msitarzewski/phase/blob/main/docs/community-infrastructure.md), the [Receipt Verification Specification](https://github.com/msitarzewski/phase/blob/main/docs/RECEIPT-SPEC.md), and the [HTTP API reference](http-api.md#stateless-public-web-chat-gateway).
