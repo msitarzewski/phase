@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -19,12 +20,12 @@ use axum::{
     response::Response,
     Router,
 };
-use futures_util::{stream, Stream};
+use futures_util::{future::join_all, stream, Stream, StreamExt};
 use lucidd::web_gateway::{
-    build_web_gateway_router, send_gateway_web_get_with_resolver, ByokSearchConfig, GatewayBackend,
-    GatewayError, GatewayEvent, GatewayRequest, GatewayStream, PublicModel, PublicNetworkStats,
-    SearchProvider, Verification, WebGatewayConfig, WebGatewayState, WebGrounder, WebGrounding,
-    WebSource,
+    build_web_gateway_router, send_gateway_web_get_with_resolver, ByokSearchConfig, ChatFailure,
+    GatewayBackend, GatewayError, GatewayEvent, GatewayRequest, GatewayStream, PublicModel,
+    PublicNetworkStats, SearchProvider, Verification, WebGatewayConfig, WebGatewayState,
+    WebGrounder, WebGrounding, WebSource,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -474,9 +475,13 @@ async fn web_gateway_streams_text_and_terminal_provenance() {
     assert_eq!(events[0], json!({"token":"Hello "}));
     assert_eq!(events[1], json!({"token":"<world>"}));
     assert_eq!(events[2]["done"], true);
+    assert_eq!(events[2]["model"], "public-model");
     assert_eq!(events[2]["route"], "public_pool");
     assert_eq!(events[2]["verification"], "receipt_verified");
     assert!(events[2]["latency_ms"].is_u64());
+    assert_eq!(events[2]["queue_wait_ms"], 0);
+    assert!(events[2]["ttft_ms"].is_u64());
+    assert!(events[2]["generation_ms"].is_u64());
 }
 
 #[tokio::test]
@@ -522,6 +527,10 @@ async fn web_gateway_stream_timeout_is_terminal_and_releases_lease() {
     let events = frames(&body(post(&router, IP, input()).await).await);
     assert_eq!(events[0]["error"], "Request timed out.");
     assert_eq!(events[0]["verification"], "unverified");
+    assert_eq!(events[0]["model"], "public-model");
+    assert!(events[0]["ttft_ms"].is_null(), "no token, no TTFT");
+    assert_eq!(events[0]["generation_ms"], 0);
+    assert_eq!(events[0]["queue_wait_ms"], 0);
     assert_eq!(post(&router, IP, input()).await.status(), StatusCode::OK);
 }
 
@@ -699,8 +708,6 @@ async fn web_gateway_idle_lru_eviction_prevents_ip_table_lockout() {
 
 #[tokio::test]
 async fn web_gateway_events_emits_initial_sanitized_catalog_snapshot() {
-    use futures_util::StreamExt;
-
     let router = app(
         Arc::new(MockBackend {
             stats: Some(PublicNetworkStats {
@@ -1154,4 +1161,552 @@ async fn web_gateway_always_injects_utc_clock_and_verified_math_unit_calendar_he
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gateway-side `"model": "auto"` load balancing.
+// ---------------------------------------------------------------------------
+
+/// Per-model mock provider behaviour for Auto routing tests.
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    /// Two tokens, then a receipt-verified finish.
+    Fast,
+    /// `queued` → 250 ms → `loading` → 50 ms → token → 100 ms → finish.
+    QueuedSlow,
+    /// One token, 20 ms, then the provider drops mid-stream.
+    MidStreamDrop,
+    /// Never yields; counts its drop (client disconnect / deadline).
+    Pending,
+    /// Dispatch itself fails with this category.
+    Fail(ChatFailure),
+}
+
+struct RoutedBackend {
+    catalog: Mutex<Vec<&'static str>>,
+    routes: Mutex<HashMap<&'static str, Route>>,
+    dispatched: Mutex<Vec<String>>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl RoutedBackend {
+    fn new(routes: &[(&'static str, Route)]) -> Arc<Self> {
+        Arc::new(Self {
+            catalog: Mutex::new(routes.iter().map(|(id, _)| *id).collect()),
+            routes: Mutex::new(routes.iter().copied().collect()),
+            dispatched: Mutex::new(Vec::new()),
+            dropped: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn set_route(&self, model: &'static str, route: Route) {
+        self.routes.lock().unwrap().insert(model, route);
+    }
+
+    fn dispatched(&self) -> Vec<String> {
+        self.dispatched.lock().unwrap().clone()
+    }
+
+    fn dispatch_count(&self, model: &str) -> usize {
+        self.dispatched
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.as_str() == model)
+            .count()
+    }
+}
+
+#[async_trait]
+impl GatewayBackend for RoutedBackend {
+    async fn models(&self) -> Result<Vec<PublicModel>, GatewayError> {
+        Ok(self
+            .catalog
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|id| PublicModel {
+                id: (*id).into(),
+                display_name: (*id).into(),
+            })
+            .collect())
+    }
+
+    async fn chat(&self, request: GatewayRequest) -> Result<GatewayStream, GatewayError> {
+        self.chat_detailed(request).await.map_err(|_| GatewayError)
+    }
+
+    async fn chat_detailed(&self, request: GatewayRequest) -> Result<GatewayStream, ChatFailure> {
+        let route = *self
+            .routes
+            .lock()
+            .unwrap()
+            .get(request.model.as_str())
+            .expect("gateway dispatches only catalog models");
+        self.dispatched.lock().unwrap().push(request.model);
+        match route {
+            Route::Fail(failure) => Err(failure),
+            Route::Pending => Ok(Box::pin(PendingStream(self.dropped.clone()))),
+            Route::Fast => Ok(Box::pin(stream::iter([
+                Ok(GatewayEvent::Token("fast ".into())),
+                Ok(GatewayEvent::Token("reply".into())),
+                Ok(GatewayEvent::Finished(Verification::ReceiptVerified)),
+            ]))),
+            Route::QueuedSlow => Ok(Box::pin(async_stream::stream! {
+                yield Ok::<_, GatewayError>(GatewayEvent::Status {
+                    phase: "queued",
+                    position: Some(1),
+                    depth: Some(2),
+                });
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                yield Ok(GatewayEvent::Status { phase: "loading", position: None, depth: None });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                yield Ok(GatewayEvent::Token("slow".into()));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                yield Ok(GatewayEvent::Finished(Verification::SpotChecked));
+            })),
+            Route::MidStreamDrop => Ok(Box::pin(async_stream::stream! {
+                yield Ok::<_, GatewayError>(GatewayEvent::Token("partial".into()));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                yield Err(GatewayError);
+            })),
+        }
+    }
+}
+
+fn routed_app(backend: Arc<RoutedBackend>) -> (Router, WebGatewayState) {
+    let state = WebGatewayState::new(backend, WebGatewayConfig::default()).unwrap();
+    (build_web_gateway_router(state.clone()), state)
+}
+
+fn auto_input() -> Value {
+    json!({"model":"auto","messages":[{"role":"user","content":"Hello"}]})
+}
+
+fn auto_preferring(model: &str) -> Value {
+    let mut payload = auto_input();
+    payload["preferred_model"] = json!(model);
+    payload
+}
+
+fn pinned(model: &str) -> Value {
+    let mut payload = input();
+    payload["model"] = json!(model);
+    payload
+}
+
+fn client_ip(i: usize) -> String {
+    format!("198.51.100.{}:40000", 10 + i)
+}
+
+async fn terminal(response: Response) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    frames(&body(response).await).pop().expect("terminal frame")
+}
+
+#[tokio::test]
+async fn web_gateway_auto_concurrent_streams_fan_out_across_capable_models() {
+    let backend = RoutedBackend::new(&[
+        ("llama3.2-1b", Route::Fast),
+        ("qwen3-32b", Route::Fast),
+        ("gemma-3-12b", Route::Fast),
+    ]);
+    let (router, state) = routed_app(backend.clone());
+
+    // Two overlapping Auto streams (the second spelled `AUTO`): the first takes
+    // the strongest model, the second spills to the other capable model rather
+    // than piling onto Model #1 or dropping to the 1B.
+    let first = post(&router, &client_ip(0), auto_input()).await;
+    let mut shouting = auto_input();
+    shouting["model"] = json!("AUTO");
+    let second = post(&router, &client_ip(1), shouting).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(backend.dispatched(), ["qwen3-32b", "gemma-3-12b"]);
+    assert_eq!(state.model_in_flight("qwen3-32b"), 1);
+    assert_eq!(state.model_in_flight("gemma-3-12b"), 1);
+
+    // A pinned model still validates against the catalog and routes directly,
+    // even while busy: it is never rebalanced.
+    let third = post(&router, &client_ip(2), pinned("qwen3-32b")).await;
+    assert_eq!(third.status(), StatusCode::OK);
+    assert_eq!(state.model_in_flight("qwen3-32b"), 2);
+
+    for (response, model) in [
+        (first, "qwen3-32b"),
+        (second, "gemma-3-12b"),
+        (third, "qwen3-32b"),
+    ] {
+        let done = terminal(response).await;
+        assert_eq!(done["done"], true);
+        assert_eq!(done["model"], model);
+        assert_eq!(done["verification"], "receipt_verified");
+    }
+    assert_eq!(state.total_model_in_flight(), 0);
+    assert_eq!(backend.dispatch_count("llama3.2-1b"), 0);
+}
+
+#[tokio::test]
+async fn web_gateway_auto_soft_stickiness_reuses_idle_preferred_and_spills_when_busy() {
+    let backend = RoutedBackend::new(&[("qwen3-14b", Route::Fast), ("gemma-3-12b", Route::Fast)]);
+    let (router, state) = routed_app(backend.clone());
+
+    // Turn 1, no hint: strongest raw capability.
+    let turn1 = terminal(post(&router, &client_ip(0), auto_input()).await).await;
+    assert_eq!(turn1["model"], "qwen3-14b");
+    // Turn 2 hints the thread's last served model: idle and uncongested, so the
+    // +25 stickiness keeps it even though it scores 4 points lower.
+    let turn2 = terminal(post(&router, &client_ip(1), auto_preferring("gemma-3-12b")).await).await;
+    assert_eq!(turn2["model"], "gemma-3-12b");
+    // Busy preferred model: no bonus; the turn spills to the idle capable model.
+    let busy = post(&router, &client_ip(2), pinned("gemma-3-12b")).await;
+    assert_eq!(busy.status(), StatusCode::OK);
+    let turn3 = terminal(post(&router, &client_ip(3), auto_preferring("gemma-3-12b")).await).await;
+    assert_eq!(turn3["model"], "qwen3-14b");
+    drop(busy);
+    assert_eq!(state.total_model_in_flight(), 0);
+
+    // The hint is ignored for pinned requests and inert when not a live model.
+    let mut pinned_with_hint = pinned("qwen3-14b");
+    pinned_with_hint["preferred_model"] = json!("gemma-3-12b");
+    let pinned_turn = terminal(post(&router, &client_ip(4), pinned_with_hint).await).await;
+    assert_eq!(pinned_turn["model"], "qwen3-14b");
+    for hint in [
+        json!("not-live-70b"),
+        json!("../../etc/passwd"),
+        json!(""),
+        Value::Null,
+    ] {
+        let mut payload = auto_input();
+        payload["preferred_model"] = hint;
+        let done = terminal(post(&router, &client_ip(5), payload).await).await;
+        assert_eq!(done["model"], "qwen3-14b");
+    }
+
+    // The new field widens nothing: tool/multimodal/unknown fields still fail
+    // closed, as does a non-string hint, before any dispatch.
+    let before = backend.dispatched().len();
+    for (field, value) in [
+        ("tools", json!([])),
+        ("images", json!([])),
+        ("preferred", json!("qwen3-14b")),
+        ("preferred_model", json!(["qwen3-14b"])),
+    ] {
+        let mut payload = auto_preferring("qwen3-14b");
+        payload[field] = value;
+        assert_eq!(
+            post(&router, &client_ip(6), payload).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{field}"
+        );
+    }
+    assert_eq!(backend.dispatched().len(), before);
+    assert_eq!(state.total_model_in_flight(), 0);
+}
+
+#[derive(Clone, Copy)]
+enum Upstream {
+    Serve,
+    QueuedThenServe,
+    Status(u16),
+}
+
+/// Real loopback upstream speaking the public-pool SSE wire format, with
+/// per-model behaviour and a record of every dispatch it received.
+async fn loopback_routed_fixture(
+    modes: &[(&'static str, Upstream)],
+) -> (
+    Router,
+    WebGatewayState,
+    Arc<Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{
+        routing::{get, post},
+        Json,
+    };
+    use lucidd::web_gateway::LoopbackGatewayBackend;
+    let modes: Arc<HashMap<&'static str, Upstream>> = Arc::new(modes.iter().copied().collect());
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let catalog: Vec<Value> = modes
+        .keys()
+        .map(|id| json!({"id": id, "vision": false, "x_lucid_access": "public-pool"}))
+        .collect();
+    let upstream = Router::new()
+        .route(
+            "/v1/models",
+            get(move || async move { Json(json!({ "data": catalog })) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post({
+                let (modes, hits) = (modes.clone(), hits.clone());
+                move |Json(payload): Json<Value>| async move {
+                    let model = payload["model"].as_str().unwrap_or_default().to_owned();
+                    hits.lock().unwrap().push(model.clone());
+                    let mode = modes
+                        .get(model.as_str())
+                        .copied()
+                        .unwrap_or(Upstream::Status(500));
+                    let queued = match mode {
+                        Upstream::Status(code) => {
+                            return Response::builder()
+                                .status(code)
+                                .body(Body::from("raw busy error from secret-peer"))
+                                .unwrap();
+                        }
+                        Upstream::QueuedThenServe => ": lucid-status queued position=1 depth=2\n\n",
+                        Upstream::Serve => "",
+                    };
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header("x-lucid-routed-via", "public-pool")
+                        .body(Body::from(format!(
+                            concat!(
+                                "{}data: {{\"choices\":[{{\"delta\":{{\"content\":\"Hi\"}}}}]}}\n\n",
+                                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],",
+                                "\"x_lucid_verification\":\"receipt-verified\"}}\n\n",
+                                "data: [DONE]\n\n"
+                            ),
+                            queued
+                        )))
+                        .unwrap()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = LoopbackGatewayBackend::new(listener.local_addr().unwrap().port()).unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let state = WebGatewayState::new(Arc::new(backend), WebGatewayConfig::default()).unwrap();
+    (build_web_gateway_router(state.clone()), state, hits, server)
+}
+
+#[tokio::test]
+async fn web_gateway_auto_backpressure_cools_congested_model_without_prompt_spray() {
+    // Passive queue signal over the real SSE wire adapter.
+    let (router, state, hits, server) = loopback_routed_fixture(&[
+        ("qwen3-14b", Upstream::QueuedThenServe),
+        ("gemma-3-12b", Upstream::Serve),
+    ])
+    .await;
+    let first = frames(&body(post(&router, IP, auto_input()).await).await);
+    assert!(first.iter().any(|frame| frame["status"] == "queued"));
+    let done = first.last().unwrap();
+    assert_eq!(done["model"], "qwen3-14b");
+    assert!(done["queue_wait_ms"].is_u64());
+    assert!(done["ttft_ms"].is_u64());
+    // Even when preferred, the queued model is skipped on the NEXT Auto turn.
+    let next = terminal(post(&router, IP, auto_preferring("qwen3-14b")).await).await;
+    assert_eq!(next["model"], "gemma-3-12b");
+    assert_eq!(*hits.lock().unwrap(), ["qwen3-14b", "gemma-3-12b"]);
+    assert_eq!(state.total_model_in_flight(), 0);
+    server.abort();
+
+    // Hard busy (429 → ProviderBusy) and no-provider (503 → NoProviderReady):
+    // the failed turn reaches exactly one provider, is never silently retried
+    // on a second stranger, returns the sanitized error, and the next turn
+    // routes around the congested model.
+    for code in [429_u16, 503] {
+        let (router, state, hits, server) = loopback_routed_fixture(&[
+            ("qwen3-14b", Upstream::Status(code)),
+            ("gemma-3-12b", Upstream::Serve),
+        ])
+        .await;
+        let failed = post(&router, IP, auto_input()).await;
+        assert_eq!(
+            failed.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream {code}"
+        );
+        let text = body(failed).await;
+        assert!(!text.contains("secret-peer"));
+        assert!(serde_json::from_str::<Value>(&text).unwrap()["error"].is_string());
+        assert_eq!(
+            *hits.lock().unwrap(),
+            ["qwen3-14b"],
+            "upstream {code}: failed prompt was sprayed to a second provider"
+        );
+        assert_eq!(state.total_model_in_flight(), 0);
+        let next = terminal(post(&router, IP, auto_input()).await).await;
+        assert_eq!(next["model"], "gemma-3-12b", "upstream {code}");
+        assert_eq!(*hits.lock().unwrap(), ["qwen3-14b", "gemma-3-12b"]);
+        server.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_gateway_auto_lease_released_on_client_drop_dispatch_error_and_timeout() {
+    let backend =
+        RoutedBackend::new(&[("qwen3-14b", Route::Pending), ("gemma-3-12b", Route::Fast)]);
+    let state = WebGatewayState::new(
+        backend.clone(),
+        WebGatewayConfig {
+            request_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = build_web_gateway_router(state.clone());
+
+    // Abrupt client disconnect mid-stream releases the reservation.
+    let held = post(&router, &client_ip(0), auto_input()).await;
+    assert_eq!(held.status(), StatusCode::OK);
+    assert_eq!(state.model_in_flight("qwen3-14b"), 1);
+    drop(held);
+    assert_eq!(
+        backend.dropped.load(Ordering::SeqCst),
+        1,
+        "upstream cancelled"
+    );
+    assert_eq!(state.total_model_in_flight(), 0);
+
+    // No phantom load: the next Auto turn picks Model #1 cleanly.
+    backend.set_route("qwen3-14b", Route::Fast);
+    let next = terminal(post(&router, &client_ip(1), auto_input()).await).await;
+    assert_eq!(next["model"], "qwen3-14b");
+
+    // A dispatch-time failure releases too (and a timeout is not backpressure).
+    backend.set_route("qwen3-14b", Route::Fail(ChatFailure::TimedOut));
+    assert_eq!(
+        post(&router, &client_ip(2), auto_input()).await.status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    assert_eq!(state.total_model_in_flight(), 0);
+
+    // Stream deadline: the terminal frame names the served model, then releases.
+    backend.set_route("qwen3-14b", Route::Pending);
+    let events = frames(&body(post(&router, &client_ip(3), auto_input()).await).await);
+    let done = events.last().unwrap();
+    assert_eq!(done["error"], "Request timed out.");
+    assert_eq!(done["model"], "qwen3-14b");
+    assert!(done["ttft_ms"].is_null());
+    assert_eq!(done["generation_ms"], 0);
+    assert_eq!(state.total_model_in_flight(), 0);
+    assert_eq!(backend.dispatched(), ["qwen3-14b"; 4]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_gateway_auto_thirty_clients_with_provider_churn_leak_no_leases() {
+    const CLIENTS: usize = 30;
+    let models = ["qwen3-14b", "gemma-3-12b", "llama-3.1-8b"];
+    let backend = RoutedBackend::new(&[
+        ("qwen3-14b", Route::Fast),
+        ("gemma-3-12b", Route::QueuedSlow),
+        ("llama-3.1-8b", Route::MidStreamDrop),
+    ]);
+    let (router, state) = routed_app(backend.clone());
+
+    // Phase 1: 30 distinct clients dispatch concurrently and every stream stays
+    // open, so each selection observes all earlier reservations.
+    let responses = join_all((0..CLIENTS).map(|i| {
+        let router = router.clone();
+        async move { post(&router, &client_ip(i), auto_input()).await }
+    }))
+    .await;
+    assert!(responses.iter().all(|r| r.status() == StatusCode::OK));
+    assert_eq!(state.total_model_in_flight(), CLIENTS);
+    assert_eq!(
+        backend.dispatched().len(),
+        CLIENTS,
+        "exactly one dispatch per turn"
+    );
+    for model in models {
+        assert_eq!(
+            backend.dispatch_count(model),
+            CLIENTS / 3,
+            "{model} fan-out"
+        );
+        assert_eq!(state.model_in_flight(model), CLIENTS / 3);
+    }
+
+    // Phase 2: consume concurrently through provider churn (queued/slow and
+    // mid-stream drops); every fifth client disconnects after its first frame.
+    let outcomes = join_all(
+        responses
+            .into_iter()
+            .enumerate()
+            .map(|(i, response)| async move {
+                if i % 5 == 4 {
+                    let mut data = response.into_body().into_data_stream();
+                    assert!(data.next().await.is_some());
+                    None
+                } else {
+                    Some(frames(&body(response).await))
+                }
+            }),
+    )
+    .await;
+    let mut served: HashMap<String, usize> = HashMap::new();
+    for events in outcomes.into_iter().flatten() {
+        let done = events.last().unwrap();
+        assert_eq!(done["done"], true);
+        assert_eq!(done["route"], "public_pool");
+        for field in ["latency_ms", "queue_wait_ms", "ttft_ms", "generation_ms"] {
+            assert!(done[field].is_u64(), "{field} in {done}");
+        }
+        let model = done["model"].as_str().unwrap();
+        *served.entry(model.to_owned()).or_default() += 1;
+        match model {
+            "qwen3-14b" => {
+                assert_eq!(done["verification"], "receipt_verified");
+                assert!(done["error"].is_null());
+                assert_eq!(done["queue_wait_ms"], 0);
+            }
+            "gemma-3-12b" => {
+                assert!(events.iter().any(|e| e["status"] == "queued"));
+                assert_eq!(done["verification"], "spot_checked");
+                assert!(done["error"].is_null());
+                assert!(done["queue_wait_ms"].as_u64().unwrap() >= 250);
+                assert!(done["ttft_ms"].as_u64().unwrap() >= 300);
+                assert!(done["generation_ms"].as_u64().unwrap() >= 100);
+            }
+            "llama-3.1-8b" => {
+                assert_eq!(done["error"], "Public pool stream interrupted.");
+                assert_eq!(done["verification"], "unverified");
+                assert_eq!(done["queue_wait_ms"], 0);
+                assert!(done["generation_ms"].as_u64().unwrap() >= 20);
+            }
+            other => panic!("served a model outside the catalog: {other}"),
+        }
+    }
+    assert_eq!(served.values().sum::<usize>(), CLIENTS - CLIENTS / 5);
+    assert!(models
+        .iter()
+        .all(|m| served.get(*m).copied().unwrap_or(0) > 0));
+    assert_eq!(state.total_model_in_flight(), 0, "leaked model leases");
+    assert_eq!(
+        backend.dispatched().len(),
+        CLIENTS,
+        "no retries during churn"
+    );
+
+    // Phase 3: the queued 12B is cooling down, so with the top model busy the
+    // next overlapping Auto turn takes the 8B instead of the higher-raw 12B.
+    let a = post(&router, &client_ip(40), auto_input()).await;
+    let b = post(&router, &client_ip(41), auto_input()).await;
+    assert_eq!(
+        backend.dispatched().split_off(CLIENTS),
+        ["qwen3-14b", "llama-3.1-8b"]
+    );
+    drop((a, b));
+    assert_eq!(state.total_model_in_flight(), 0);
+
+    // Phase 4: catalog churn — a provider leaves. Auto never routes to it and
+    // pinning it fails closed.
+    backend
+        .catalog
+        .lock()
+        .unwrap()
+        .retain(|m| *m != "qwen3-14b");
+    let after = terminal(post(&router, &client_ip(42), auto_input()).await).await;
+    assert_eq!(after["model"], "llama-3.1-8b");
+    assert_eq!(
+        post(&router, &client_ip(43), pinned("qwen3-14b"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(state.total_model_in_flight(), 0);
 }

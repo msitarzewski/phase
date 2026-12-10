@@ -378,6 +378,26 @@ main {
   padding:3px 10px; border-radius:999px; width:fit-content;
 }
 .meta.verified { color:var(--tip); border-color:var(--tip-border); background:var(--tip-bg); }
+.meta-btn:disabled { opacity:1; cursor:default; }
+.meta-btn:not(:disabled):hover { border-color:var(--border-strong); color:var(--text-muted); }
+.meta-btn.verified:not(:disabled):hover { border-color:var(--tip); color:var(--tip); }
+.meta .meta-chev { width:10px; height:10px; opacity:.7; transition:transform .15s; }
+.meta-btn:disabled .meta-chev { display:none; }
+.meta-btn[aria-expanded="true"] .meta-chev { transform:rotate(180deg); }
+.prov-drawer {
+  display:flex; flex-direction:column; gap:8px; max-width:min(100%, 540px);
+  padding:10px 12px; border-radius:12px; border:1px solid var(--border); background:var(--surface);
+  font-size:12px; line-height:1.45; color:var(--text-muted);
+}
+.prov-drawer[hidden] { display:none; }
+.prov-grid { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:4px 12px; margin:0; }
+.prov-grid dt { color:var(--text-dim); font-weight:600; }
+.prov-grid dd { margin:0; color:var(--text); overflow-wrap:anywhere; }
+.prov-model-id { font:11.5px/1.4 var(--mono); color:var(--text-dim); }
+.prov-note { margin:0; }
+.prov-note strong { color:var(--text); font-weight:650; }
+.prov-link { color:var(--link); font-weight:600; text-decoration:underline; text-underline-offset:2px; width:fit-content; }
+@media (max-width:480px) { .prov-grid { grid-template-columns:minmax(0, 1fr); gap:1px; } .prov-grid dd { margin-bottom:5px; } }
 
 /* Pinned Bottom Composer Dock */
 .dock {
@@ -680,6 +700,10 @@ const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl
 
 const history = [];
 let richTurns = [];
+// Model the server picked for this thread's last successful reply; sent back as
+// a soft `preferred_model` hint in Auto mode so a warm KV cache can be reused.
+let lastResolvedModel = "";
+let provSeq = 0;
 let currentChatId = null;
 let lastHealth = null;
 let controller = null, loaded = false, webEnabled = false;
@@ -773,6 +797,16 @@ const I18N = {
     queuedStatus: "In queue · #{pos} of {depth}", queuedWait: "Waiting in queue…",
     preparingModel: "Preparing model…", exportChat: "Export chat (.md)", exported: "Chat exported",
     verifiedHelper: "Verified", localClock: "Local clock",
+    provDrawerAria: "Receipt provenance", provRoute: "Route & verification", provServedModel: "Served model", provTiming: "Timing",
+    provQueue: "Queue {v}", provFirstToken: "First token {v}", provGeneration: "Generation {v}", provTotal: "Total {v}",
+    provProvesLabel: "What this proves:",
+    provProvesReceipt: "Signed by the serving volunteer node for this exact reply and tamper-evident in transit.",
+    provProvesSpot: "A second node independently re-checked this reply and its output commitment matched.",
+    provProvesCanary: "The serving node passed the canary baseline check for this model. This reply's own receipt was still pending, so its signature is not verified.",
+    provProvesNone: "Nothing about who served this reply — no receipt was verified.",
+    provLimitsLabel: "What this does not prove:",
+    provLimits: "Does not prove hardware enclave (TEE) weight attestation or that a volunteer node did not log your prompt.",
+    provSpecLink: "Read Receipt Spec",
   },
   es: {
     pageTitle: "LUCID — Chat del Pool Público",
@@ -843,6 +877,16 @@ const I18N = {
     queuedStatus: "En cola · #{pos} de {depth}", queuedWait: "Esperando en la cola…",
     preparingModel: "Preparando modelo…", exportChat: "Exportar chat (.md)", exported: "Chat exportado",
     verifiedHelper: "Verificado", localClock: "Hora local",
+    provDrawerAria: "Procedencia del recibo", provRoute: "Ruta y verificación", provServedModel: "Modelo servido", provTiming: "Tiempos",
+    provQueue: "Cola {v}", provFirstToken: "Primer token {v}", provGeneration: "Generación {v}", provTotal: "Total {v}",
+    provProvesLabel: "Qué demuestra:",
+    provProvesReceipt: "Firmada por el nodo voluntario que la sirvió para esta respuesta exacta; cualquier alteración en tránsito sería detectable.",
+    provProvesSpot: "Un segundo nodo volvió a comprobar esta respuesta de forma independiente y su compromiso de salida coincidió.",
+    provProvesCanary: "El nodo que la sirvió superó la prueba canario de referencia para este modelo. El recibo de esta respuesta seguía pendiente, así que su firma no está verificada.",
+    provProvesNone: "Nada sobre quién sirvió esta respuesta: no se verificó ningún recibo.",
+    provLimitsLabel: "Qué no demuestra:",
+    provLimits: "No demuestra la atestación de pesos en un enclave de hardware (TEE) ni que un nodo voluntario no haya registrado tu mensaje.",
+    provSpecLink: "Leer la especificación del recibo",
   },
   fr: {
     pageTitle: "LUCID — Chat du Pool Public",
@@ -913,6 +957,16 @@ const I18N = {
     queuedStatus: "En file · #{pos} sur {depth}", queuedWait: "En attente dans la file…",
     preparingModel: "Préparation du modèle…", exportChat: "Exporter le chat (.md)", exported: "Chat exporté",
     verifiedHelper: "Vérifié", localClock: "Heure locale",
+    provDrawerAria: "Provenance du reçu", provRoute: "Route et vérification", provServedModel: "Modèle utilisé", provTiming: "Durées",
+    provQueue: "File d'attente {v}", provFirstToken: "Premier jeton {v}", provGeneration: "Génération {v}", provTotal: "Total {v}",
+    provProvesLabel: "Ce que cela prouve :",
+    provProvesReceipt: "Signée par le nœud volontaire qui l'a servie, pour cette réponse précise ; toute altération en transit serait détectable.",
+    provProvesSpot: "Un second nœud a revérifié cette réponse de façon indépendante et son engagement de sortie correspondait.",
+    provProvesCanary: "Le nœud a réussi le test canari de référence pour ce modèle. Le reçu de cette réponse était encore en attente : sa signature n'est donc pas vérifiée.",
+    provProvesNone: "Rien sur le nœud qui a servi cette réponse : aucun reçu n'a été vérifié.",
+    provLimitsLabel: "Ce que cela ne prouve pas :",
+    provLimits: "Ne prouve ni l'attestation des poids dans une enclave matérielle (TEE), ni qu'un nœud volontaire n'a pas enregistré votre message.",
+    provSpecLink: "Lire la spécification des reçus",
   },
   de: {
     pageTitle: "LUCID — Public-Pool-Chat",
@@ -983,6 +1037,16 @@ const I18N = {
     queuedStatus: "Warteschlange · #{pos} von {depth}", queuedWait: "Wartet in der Warteschlange…",
     preparingModel: "Modell wird vorbereitet…", exportChat: "Chat exportieren (.md)", exported: "Chat exportiert",
     verifiedHelper: "Verifiziert", localClock: "Ortszeit",
+    provDrawerAria: "Herkunft der Quittung", provRoute: "Route & Verifizierung", provServedModel: "Ausgeliefertes Modell", provTiming: "Zeiten",
+    provQueue: "Warteschlange {v}", provFirstToken: "Erstes Token {v}", provGeneration: "Generierung {v}", provTotal: "Gesamt {v}",
+    provProvesLabel: "Was das beweist:",
+    provProvesReceipt: "Vom ausliefernden Freiwilligen-Knoten für genau diese Antwort signiert; Manipulationen während der Übertragung wären erkennbar.",
+    provProvesSpot: "Ein zweiter Knoten hat diese Antwort unabhängig nachgeprüft, und sein Ausgabe-Commitment stimmte überein.",
+    provProvesCanary: "Der ausliefernde Knoten hat die Canary-Basisprüfung für dieses Modell bestanden. Die Quittung für diese Antwort stand noch aus, daher ist ihre Signatur nicht verifiziert.",
+    provProvesNone: "Nichts darüber, wer diese Antwort geliefert hat – es wurde keine Quittung verifiziert.",
+    provLimitsLabel: "Was das nicht beweist:",
+    provLimits: "Beweist weder eine Gewichts-Attestierung per Hardware-Enklave (TEE) noch, dass ein Freiwilligen-Knoten deinen Prompt nicht protokolliert hat.",
+    provSpecLink: "Quittungs-Spezifikation lesen",
   },
   pt: {
     pageTitle: "LUCID — Chat do Pool Público",
@@ -1053,6 +1117,16 @@ const I18N = {
     queuedStatus: "Na fila · #{pos} de {depth}", queuedWait: "Aguardando na fila…",
     preparingModel: "Preparando modelo…", exportChat: "Exportar chat (.md)", exported: "Chat exportado",
     verifiedHelper: "Verificado", localClock: "Hora local",
+    provDrawerAria: "Procedência do recibo", provRoute: "Rota e verificação", provServedModel: "Modelo utilizado", provTiming: "Tempos",
+    provQueue: "Fila {v}", provFirstToken: "Primeiro token {v}", provGeneration: "Geração {v}", provTotal: "Total {v}",
+    provProvesLabel: "O que isto prova:",
+    provProvesReceipt: "Assinada pelo nó voluntário que a serviu, para esta resposta exata; qualquer adulteração em trânsito seria detectável.",
+    provProvesSpot: "Um segundo nó reverificou esta resposta de forma independente e o compromisso de saída coincidiu.",
+    provProvesCanary: "O nó que a serviu passou no teste canário de referência para este modelo. O recibo desta resposta ainda estava pendente, então sua assinatura não foi verificada.",
+    provProvesNone: "Nada sobre quem serviu esta resposta — nenhum recibo foi verificado.",
+    provLimitsLabel: "O que isto não prova:",
+    provLimits: "Não prova atestação de pesos em enclave de hardware (TEE) nem que um nó voluntário não registrou seu prompt.",
+    provSpecLink: "Ler a especificação do recibo",
   },
   it: {
     pageTitle: "LUCID — Chat del Pool Pubblico",
@@ -1123,6 +1197,16 @@ const I18N = {
     queuedStatus: "In coda · #{pos} di {depth}", queuedWait: "In attesa nella coda…",
     preparingModel: "Preparazione del modello…", exportChat: "Esporta chat (.md)", exported: "Chat esportata",
     verifiedHelper: "Verificato", localClock: "Ora locale",
+    provDrawerAria: "Provenienza della ricevuta", provRoute: "Percorso e verifica", provServedModel: "Modello utilizzato", provTiming: "Tempi",
+    provQueue: "Coda {v}", provFirstToken: "Primo token {v}", provGeneration: "Generazione {v}", provTotal: "Totale {v}",
+    provProvesLabel: "Cosa dimostra:",
+    provProvesReceipt: "Firmata dal nodo volontario che l'ha servita, per questa risposta esatta; qualsiasi manomissione in transito sarebbe rilevabile.",
+    provProvesSpot: "Un secondo nodo ha ricontrollato questa risposta in modo indipendente e il suo impegno di output corrispondeva.",
+    provProvesCanary: "Il nodo ha superato il controllo canary di riferimento per questo modello. La ricevuta di questa risposta era ancora in sospeso, quindi la sua firma non è verificata.",
+    provProvesNone: "Nulla su chi ha servito questa risposta: nessuna ricevuta è stata verificata.",
+    provLimitsLabel: "Cosa non dimostra:",
+    provLimits: "Non dimostra l'attestazione dei pesi in un'enclave hardware (TEE) né che un nodo volontario non abbia registrato il tuo prompt.",
+    provSpecLink: "Leggi la specifica delle ricevute",
   },
   ja: {
     pageTitle: "LUCID — パブリックプール・チャット",
@@ -1193,6 +1277,16 @@ const I18N = {
     queuedStatus: "待機中 · {pos}/{depth}番目", queuedWait: "順番を待っています…",
     preparingModel: "モデルを準備中…", exportChat: "チャットを書き出す (.md)", exported: "書き出しました",
     verifiedHelper: "検証済み", localClock: "現地時刻",
+    provDrawerAria: "レシートの来歴", provRoute: "経路と検証", provServedModel: "応答したモデル", provTiming: "所要時間",
+    provQueue: "待機 {v}", provFirstToken: "最初のトークン {v}", provGeneration: "生成 {v}", provTotal: "合計 {v}",
+    provProvesLabel: "証明されること：",
+    provProvesReceipt: "応答したボランティアノードがこの返信そのものに署名しており、転送中の改ざんは検出できます。",
+    provProvesSpot: "別のノードがこの返信を独立して再確認し、出力コミットメントが一致しました。",
+    provProvesCanary: "応答したノードはこのモデルのカナリア基準チェックに合格しています。この返信のレシートはまだ保留中のため、署名は検証されていません。",
+    provProvesNone: "誰が応答したかについては何も証明されません。レシートは検証されていません。",
+    provLimitsLabel: "証明されないこと：",
+    provLimits: "ハードウェアエンクレーブ（TEE）による重みの証明や、ボランティアノードがプロンプトを記録していないことは証明しません。",
+    provSpecLink: "レシート仕様を読む",
   },
   ko: {
     pageTitle: "LUCID — 퍼블릭 풀 채팅",
@@ -1263,6 +1357,16 @@ const I18N = {
     queuedStatus: "대기열 · {pos}/{depth}번째", queuedWait: "대기열에서 기다리는 중…",
     preparingModel: "모델 준비 중…", exportChat: "채팅 내보내기 (.md)", exported: "채팅을 내보냈습니다",
     verifiedHelper: "검증됨", localClock: "현지 시각",
+    provDrawerAria: "영수증 출처", provRoute: "경로 및 검증", provServedModel: "응답한 모델", provTiming: "소요 시간",
+    provQueue: "대기 {v}", provFirstToken: "첫 토큰 {v}", provGeneration: "생성 {v}", provTotal: "총 {v}",
+    provProvesLabel: "증명하는 것:",
+    provProvesReceipt: "응답한 자원봉사 노드가 바로 이 답변에 서명했으며, 전송 중 변조는 감지할 수 있습니다.",
+    provProvesSpot: "두 번째 노드가 이 답변을 독립적으로 재확인했고 출력 커밋먼트가 일치했습니다.",
+    provProvesCanary: "응답한 노드는 이 모델의 카나리 기준 검사를 통과했습니다. 이 답변의 영수증은 아직 대기 중이어서 서명이 검증되지 않았습니다.",
+    provProvesNone: "누가 이 답변을 제공했는지는 증명하지 않습니다. 검증된 영수증이 없습니다.",
+    provLimitsLabel: "증명하지 않는 것:",
+    provLimits: "하드웨어 엔클레이브(TEE) 가중치 증명이나 자원봉사 노드가 프롬프트를 기록하지 않았다는 사실은 증명하지 않습니다.",
+    provSpecLink: "영수증 사양 읽기",
   },
   zh: {
     pageTitle: "LUCID — 公共算力池对话",
@@ -1333,6 +1437,16 @@ const I18N = {
     queuedStatus: "排队中 · 第 {pos}/{depth} 位", queuedWait: "正在排队等待…",
     preparingModel: "正在准备模型…", exportChat: "导出对话 (.md)", exported: "对话已导出",
     verifiedHelper: "已验证", localClock: "本地时间",
+    provDrawerAria: "回执来源", provRoute: "路由与验证", provServedModel: "实际服务模型", provTiming: "耗时",
+    provQueue: "排队 {v}", provFirstToken: "首个令牌 {v}", provGeneration: "生成 {v}", provTotal: "总计 {v}",
+    provProvesLabel: "可以证明：",
+    provProvesReceipt: "由提供服务的志愿节点针对这条回复签名，传输途中的篡改可被发现。",
+    provProvesSpot: "另一个节点独立复核了这条回复，其输出承诺一致。",
+    provProvesCanary: "提供服务的节点已通过该模型的金丝雀基准检查。这条回复的回执仍在等待中，因此其签名未经验证。",
+    provProvesNone: "无法证明由谁提供了这条回复——没有回执通过验证。",
+    provLimitsLabel: "不能证明：",
+    provLimits: "不能证明硬件安全飞地（TEE）权重证明，也不能证明志愿节点没有记录你的提示词。",
+    provSpecLink: "阅读回执规范",
   },
   ar: {
     pageTitle: "LUCID — دردشة المجمع العام",
@@ -1403,6 +1517,16 @@ const I18N = {
     queuedStatus: "في قائمة الانتظار · {pos} من {depth}", queuedWait: "بانتظار دور في القائمة…",
     preparingModel: "جارٍ تجهيز النموذج…", exportChat: "تصدير المحادثة (.md)", exported: "تم تصدير المحادثة",
     verifiedHelper: "تم التحقق", localClock: "الوقت المحلي",
+    provDrawerAria: "مصدر الإيصال", provRoute: "المسار والتحقق", provServedModel: "النموذج المستخدم", provTiming: "التوقيت",
+    provQueue: "الانتظار {v}", provFirstToken: "أول رمز {v}", provGeneration: "التوليد {v}", provTotal: "الإجمالي {v}",
+    provProvesLabel: "ما الذي يثبته:",
+    provProvesReceipt: "موقّع من العقدة التطوعية التي قدّمت هذا الرد بعينه، وأي عبث أثناء النقل يمكن اكتشافه.",
+    provProvesSpot: "أعادت عقدة ثانية التحقق من هذا الرد بشكل مستقل وتطابق التزام المخرجات.",
+    provProvesCanary: "اجتازت العقدة المقدِّمة اختبار الكناري المرجعي لهذا النموذج. كان إيصال هذا الرد لا يزال معلّقًا، لذا لم يتم التحقق من توقيعه.",
+    provProvesNone: "لا شيء عن الجهة التي قدّمت هذا الرد — لم يتم التحقق من أي إيصال.",
+    provLimitsLabel: "ما الذي لا يثبته:",
+    provLimits: "لا يثبت مصادقة الأوزان عبر جيب عتادي آمن (TEE)، ولا أن العقدة التطوعية لم تسجّل رسالتك.",
+    provSpecLink: "اقرأ مواصفات الإيصال",
   },
   hi: {
     pageTitle: "LUCID — पब्लिक पूल चैट",
@@ -1473,6 +1597,16 @@ const I18N = {
     queuedStatus: "कतार में · {pos}/{depth}", queuedWait: "कतार में प्रतीक्षारत…",
     preparingModel: "मॉडल तैयार हो रहा है…", exportChat: "चैट निर्यात करें (.md)", exported: "चैट निर्यात हुई",
     verifiedHelper: "सत्यापित", localClock: "स्थानीय समय",
+    provDrawerAria: "रसीद का स्रोत", provRoute: "रूट और सत्यापन", provServedModel: "जवाब देने वाला मॉडल", provTiming: "समय",
+    provQueue: "कतार {v}", provFirstToken: "पहला टोकन {v}", provGeneration: "जनरेशन {v}", provTotal: "कुल {v}",
+    provProvesLabel: "यह क्या साबित करता है:",
+    provProvesReceipt: "जवाब देने वाले स्वयंसेवी नोड ने ठीक इसी जवाब पर हस्ताक्षर किए हैं, और रास्ते में हुई छेड़छाड़ पकड़ी जा सकती है।",
+    provProvesSpot: "एक दूसरे नोड ने इस जवाब की स्वतंत्र रूप से दोबारा जाँच की और उसका आउटपुट कमिटमेंट मेल खाया।",
+    provProvesCanary: "जवाब देने वाले नोड ने इस मॉडल की कैनरी बेसलाइन जाँच पास की है। इस जवाब की रसीद अभी लंबित थी, इसलिए इसके हस्ताक्षर सत्यापित नहीं हैं।",
+    provProvesNone: "यह जवाब किसने दिया, इसके बारे में कुछ भी साबित नहीं होता — कोई रसीद सत्यापित नहीं हुई।",
+    provLimitsLabel: "यह क्या साबित नहीं करता:",
+    provLimits: "यह हार्डवेयर एन्क्लेव (TEE) वेट अटेस्टेशन साबित नहीं करता, न ही यह कि किसी स्वयंसेवी नोड ने आपका प्रॉम्प्ट लॉग नहीं किया।",
+    provSpecLink: "रसीद स्पेक पढ़ें",
   },
   mr: {
     pageTitle: "LUCID — पब्लिक पूल चॅट",
@@ -1543,6 +1677,16 @@ const I18N = {
     queuedStatus: "रांगेत · {pos}/{depth}", queuedWait: "रांगेत प्रतीक्षा करत आहे…",
     preparingModel: "मॉडेल तयार होत आहे…", exportChat: "चॅट एक्सपोर्ट करा (.md)", exported: "चॅट एक्सपोर्ट झाली",
     verifiedHelper: "सत्यापित", localClock: "स्थानिक वेळ",
+    provDrawerAria: "पावतीचा स्रोत", provRoute: "मार्ग आणि पडताळणी", provServedModel: "उत्तर देणारे मॉडेल", provTiming: "वेळ",
+    provQueue: "रांग {v}", provFirstToken: "पहिला टोकन {v}", provGeneration: "निर्मिती {v}", provTotal: "एकूण {v}",
+    provProvesLabel: "हे काय सिद्ध करते:",
+    provProvesReceipt: "उत्तर देणाऱ्या स्वयंसेवी नोडने नेमक्या याच उत्तरावर स्वाक्षरी केली आहे, आणि वाटेत झालेली छेडछाड ओळखता येते.",
+    provProvesSpot: "दुसऱ्या नोडने हे उत्तर स्वतंत्रपणे पुन्हा तपासले आणि त्याचे आउटपुट कमिटमेंट जुळले.",
+    provProvesCanary: "उत्तर देणाऱ्या नोडने या मॉडेलची कॅनरी बेसलाइन तपासणी उत्तीर्ण केली आहे. या उत्तराची पावती अद्याप प्रलंबित होती, त्यामुळे तिची स्वाक्षरी पडताळलेली नाही.",
+    provProvesNone: "हे उत्तर कोणी दिले याबद्दल काहीही सिद्ध होत नाही — कोणतीही पावती पडताळली गेली नाही.",
+    provLimitsLabel: "हे काय सिद्ध करत नाही:",
+    provLimits: "हे हार्डवेअर एन्क्लेव्ह (TEE) वेट अटेस्टेशन सिद्ध करत नाही, तसेच स्वयंसेवी नोडने तुमचा प्रॉम्प्ट लॉग केला नाही हेही सिद्ध करत नाही.",
+    provSpecLink: "पावती स्पेक वाचा",
   },
 };
 function resolveLang(rawList) {
@@ -1860,16 +2004,18 @@ function syncSaveToggleUi() {
     saveChatsSub.textContent = saveChatsEnabled ? t("saveChatsOn") : t("saveChatsOff");
   }
 }
-async function persistCurrentChat(modelName) {
+async function persistCurrentChat() {
   if (!saveChatsEnabled || richTurns.length === 0) return;
   if (!currentChatId) currentChatId = "chat-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   const firstUser = richTurns.find(t => t.role === "user");
   const rawTitle = firstUser ? firstUser.content.trim().replace(/\s+/g, " ") : t("newChat");
   const title = rawTitle.length > 52 ? rawTitle.slice(0, 52) + "…" : rawTitle;
+  const selection = model.value && model.value !== AUTO_MODEL ? model.value : AUTO_MODEL;
   await idbSaveChat({
     id: currentChatId,
     title,
-    model: modelName || model.value || "",
+    model: lastResolvedModel || (selection === AUTO_MODEL ? "" : selection),
+    selection,
     updatedAt: Date.now(),
     history: history.slice(),
     turns: richTurns.slice(),
@@ -1893,7 +2039,7 @@ if (saveChatsToggle) {
       await idbClearAll();
       currentChatId = null;
     } else if (richTurns.length > 0) {
-      await persistCurrentChat(model.value);
+      await persistCurrentChat();
     }
     syncSaveToggleUi();
     await renderSidebarChats();
@@ -1942,6 +2088,163 @@ function createShieldIcon() {
   p2.setAttribute("d", "m9 12 2 2 4-4");
   svg.append(p1, p2);
   return svg;
+}
+function createChevronIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "meta-chev");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", "m6 9 6 6 6-6");
+  svg.append(p);
+  return svg;
+}
+
+/* Receipt provenance drawer (DOM APIs only; rebuilt on open so it follows the current language) */
+const RECEIPT_SPEC_URL = "https://github.com/msitarzewski/phase/blob/main/docs/RECEIPT-SPEC.md";
+const PROV_VERIFICATIONS = ["receipt_verified", "canary_qualified", "spot_checked", "unverified"];
+function msField(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+function modelIdField(v) {
+  return typeof v === "string" && v.length > 0 && v.length <= 160 ? v : "";
+}
+function verificationText(v) {
+  const labels = {receipt_verified:t("receiptVerified"), canary_qualified:t("canaryQualified"), spot_checked:t("spotChecked")};
+  return labels[v] || t("unverified");
+}
+function formatMs(ms) {
+  return ms < 1000 ? formatDecimal(ms, 0) + "ms" : formatDecimal(ms / 1000, 1) + "s";
+}
+// Normalizes a persisted assistant turn (or a terminal `done` event mapped to
+// the same shape). Turns saved before provenance existed return null.
+function provFromTurn(item) {
+  if (!item || typeof item.verification !== "string") return null;
+  return {
+    verification: PROV_VERIFICATIONS.includes(item.verification) ? item.verification : "unverified",
+    resolvedModel: modelIdField(item.resolvedModel),
+    queueWaitMs: msField(item.queueWaitMs),
+    ttftMs: msField(item.ttftMs),
+    generationMs: msField(item.generationMs),
+    latencyMs: msField(item.latencyMs),
+  };
+}
+function servedModelLabel(id) {
+  if (!id) return "";
+  const info = catalogModels.find(m => m.id === id) || parseModelInfo(id, id);
+  const human = [info.name, info.size].filter(Boolean).join(" ");
+  return human && human !== id ? human : "";
+}
+function renderProvenanceDrawer(drawer, prov) {
+  drawer.replaceChildren();
+  drawer.setAttribute("aria-label", t("provDrawerAria"));
+  const grid = document.createElement("dl");
+  grid.className = "prov-grid";
+  const addRow = (label, ...nodes) => {
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.append(...nodes);
+    grid.append(dt, dd);
+  };
+  addRow(t("provRoute"), t("publicPool") + " · " + verificationText(prov.verification));
+  if (prov.resolvedModel) {
+    const idEl = document.createElement("span");
+    idEl.className = "prov-model-id";
+    idEl.setAttribute("dir", "ltr");
+    idEl.textContent = prov.resolvedModel;
+    const human = servedModelLabel(prov.resolvedModel);
+    if (human) addRow(t("provServedModel"), human + " · ", idEl);
+    else addRow(t("provServedModel"), idEl);
+  }
+  const timing = [];
+  if (prov.queueWaitMs !== null) timing.push(t("provQueue", {v: formatMs(prov.queueWaitMs)}));
+  if (prov.ttftMs !== null) timing.push(t("provFirstToken", {v: formatMs(prov.ttftMs)}));
+  if (prov.generationMs !== null) timing.push(t("provGeneration", {v: formatMs(prov.generationMs)}));
+  if (prov.latencyMs !== null) timing.push(t("provTotal", {v: formatMs(prov.latencyMs)}));
+  if (timing.length) addRow(t("provTiming"), timing.join(" · "));
+  // Canary qualification means this reply's receipt was still pending, so only
+  // a verified receipt (optionally spot-checked) earns the signature claim.
+  const proves = [];
+  if (prov.verification === "receipt_verified" || prov.verification === "spot_checked") proves.push(t("provProvesReceipt"));
+  if (prov.verification === "spot_checked") proves.push(t("provProvesSpot"));
+  if (prov.verification === "canary_qualified") proves.push(t("provProvesCanary"));
+  if (!proves.length) proves.push(t("provProvesNone"));
+  const note = (label, text) => {
+    const p = document.createElement("p");
+    p.className = "prov-note";
+    const strong = document.createElement("strong");
+    strong.textContent = label;
+    p.append(strong, " ", text);
+    return p;
+  };
+  const link = document.createElement("a");
+  link.className = "prov-link";
+  link.href = RECEIPT_SPEC_URL;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = t("provSpecLink");
+  drawer.append(grid, note(t("provProvesLabel"), proves.join(" ")), note(t("provLimitsLabel"), t("provLimits")), link);
+}
+// The per-reply receipt pill: a status label while streaming, then a button
+// that toggles the provenance drawer once the terminal event supplied data.
+function createReceiptChip(box) {
+  const chip = document.createElement("button");
+  chip.type = "button";
+  chip.className = "meta meta-btn";
+  chip.disabled = true;
+  chip.setAttribute("aria-expanded", "false");
+  const drawer = document.createElement("div");
+  drawer.className = "prov-drawer";
+  drawer.id = "prov-" + (++provSeq);
+  drawer.setAttribute("role", "region");
+  drawer.hidden = true;
+  chip.setAttribute("aria-controls", drawer.id);
+  let prov = null;
+  const collapse = () => {
+    drawer.hidden = true;
+    chip.setAttribute("aria-expanded", "false");
+  };
+  chip.addEventListener("click", () => {
+    if (!prov) return;
+    const open = drawer.hidden;
+    if (open) renderProvenanceDrawer(drawer, prov);
+    drawer.hidden = !open;
+    chip.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) scrollToBottom(false);
+  });
+  box.append(chip, drawer);
+  return {
+    setStatus(text) {
+      prov = null;
+      collapse();
+      chip.disabled = true;
+      chip.classList.remove("verified");
+      chip.removeAttribute("title");
+      chip.textContent = text;
+    },
+    finish(text, verified, nextProv) {
+      prov = nextProv || null;
+      collapse();
+      chip.replaceChildren();
+      chip.classList.toggle("verified", Boolean(verified));
+      if (verified) chip.append(createShieldIcon());
+      chip.append(document.createTextNode(text));
+      const servedHuman = prov && prov.resolvedModel ? servedModelLabel(prov.resolvedModel) : "";
+      const served = servedHuman ? servedHuman + " (" + prov.resolvedModel + ")" : (prov && prov.resolvedModel) || "";
+      const title = [served ? t("answeredBy", {m: served}) : "", verified ? t("receiptTitle") : ""].filter(Boolean).join(" · ");
+      if (title) chip.title = title;
+      else chip.removeAttribute("title");
+      if (prov) chip.append(createChevronIcon());
+      chip.disabled = !prov;
+    },
+  };
 }
 function updateControls() {
   const busy = controller !== null;
@@ -2178,6 +2481,7 @@ function renderEmptyHero() {
 function reset() {
   history.length = 0;
   richTurns = [];
+  lastResolvedModel = "";
   currentChatId = null;
   transcript.replaceChildren();
   renderEmptyHero();
@@ -2193,6 +2497,13 @@ function loadSavedChat(record) {
     for (const m of record.history) history.push(m);
   }
   currentChatId = record.id;
+  lastResolvedModel = "";
+  for (let i = richTurns.length - 1; i >= 0; i--) {
+    const item = richTurns[i];
+    if (item && item.role === "assistant" && modelIdField(item.resolvedModel)) { lastResolvedModel = item.resolvedModel; break; }
+  }
+  // Chats saved before server-side Auto stored the client-picked model here.
+  if (!lastResolvedModel && modelIdField(record.model) && record.model !== AUTO_MODEL) lastResolvedModel = record.model;
   transcript.replaceChildren();
   if (richTurns.length === 0) {
     renderEmptyHero();
@@ -2210,18 +2521,15 @@ function loadSavedChat(record) {
         }
         renderAssistant(r.text, item.content || "");
         if (item.chipText) {
-          const chip = document.createElement("div");
-          chip.className = "meta" + (item.verified ? " verified" : "");
-          if (item.verified) chip.append(createShieldIcon());
-          chip.append(document.createTextNode(item.chipText));
-          r.box.append(chip);
+          createReceiptChip(r.box).finish(item.chipText, item.verified, provFromTurn(item));
         }
       }
     }
     scrollToBottom(true);
   }
-  if (record.model && Array.from(model.options).some(o => o.value === record.model)) {
-    selectModel(record.model);
+  const savedSelection = typeof record.selection === "string" ? record.selection : record.model;
+  if (savedSelection && Array.from(model.options).some(o => o.value === savedSelection)) {
+    selectModel(savedSelection);
   }
   renderSidebarChats();
 }
@@ -2307,7 +2615,7 @@ function parseModelInfo(rawId, displayName) {
   }
   const cleanName = keep.join(" ").trim() || baseNoTag;
 
-  // Deterministic capability score so Auto always picks the strongest live model.
+  // Deterministic capability score so the menu lists the strongest live models first.
   let score = 0;
   if (paramsB !== null && Number.isFinite(paramsB)) {
     score += Math.log2(paramsB + 1) * 18;
@@ -2335,16 +2643,6 @@ function parseModelInfo(rawId, displayName) {
     quant,
     score,
   };
-}
-
-function bestAutoModel() {
-  return catalogModels.length ? catalogModels[0] : null;
-}
-
-function resolveSendModel() {
-  if (!catalogModels.length) return null;
-  if (model.value === AUTO_MODEL || !model.value) return bestAutoModel();
-  return catalogModels.find(m => m.id === model.value) || bestAutoModel();
 }
 
 function syncModelButtonLabel() {
@@ -2539,23 +2837,23 @@ async function chat() {
     status.textContent = t("chatLimit");
     return;
   }
-  transcript.querySelector(".empty")?.remove();
+  // Auto lets the server pick the model (`model: "auto"`), with the thread's last
+  // served model as a soft `preferred_model` hint; a pinned model is sent as-is.
   const isAutoSelection = model.value === AUTO_MODEL || !model.value;
-  const resolvedInfo = resolveSendModel();
-  if (!resolvedInfo) return;
-  const currentModel = resolvedInfo.id;
-  const label = isAutoSelection ? "LUCID" : resolvedInfo.name;
-  const modelProvenanceNote = t("answeredBy", {m: resolvedInfo.name + (resolvedInfo.raw !== resolvedInfo.name ? " (" + resolvedInfo.raw + ")" : "")});
+  const pinnedInfo = isAutoSelection ? null : catalogModels.find(m => m.id === model.value) || null;
+  if (!catalogModels.length || (!isAutoSelection && !pinnedInfo)) return;
+  transcript.querySelector(".empty")?.remove();
+  const requestedModel = isAutoSelection ? "auto" : pinnedInfo.id;
+  const preferredModel = isAutoSelection ? lastResolvedModel : "";
+  const label = isAutoSelection ? "LUCID" : pinnedInfo.name;
   const userTurn = turn("user", t("you"), content);
   const reply = turn("assistant", label, "");
   const sourcesBox = document.createElement("div");
   sourcesBox.className = "sources";
   sourcesBox.hidden = true;
   reply.box.insertBefore(sourcesBox, reply.text);
-  const chip = document.createElement("div");
-  chip.className = "meta";
-  chip.textContent = webEnabled ? t("searchingWebChip") : t("streamingPendingChip");
-  reply.box.append(chip);
+  const receipt = createReceiptChip(reply.box);
+  receipt.setStatus(webEnabled ? t("searchingWebChip") : t("streamingPendingChip"));
   scrollToBottom(true);
   const useWeb = webEnabled;
   controller = new AbortController();
@@ -2595,7 +2893,7 @@ async function chat() {
       capturedSources = event.sources;
       capturedProvider = typeof event.web_provider === "string" ? event.web_provider : "";
       renderSourcesBox(sourcesBox, event.sources, capturedProvider, capturedHelpers);
-      chip.textContent = t("streamingPendingChip");
+      receipt.setStatus(t("streamingPendingChip"));
       status.textContent = t("streaming");
       scrollToBottom(false);
     }
@@ -2604,7 +2902,7 @@ async function chat() {
       note.className = "web-note";
       note.textContent = event.web_notice;
       reply.box.insertBefore(note, reply.text);
-      chip.textContent = t("streamingPendingChip");
+      receipt.setStatus(t("streamingPendingChip"));
     }
     if (typeof event.status === "string" && !rawReply) {
       let statusLabel = "";
@@ -2617,11 +2915,11 @@ async function chat() {
       }
       if (statusLabel) {
         status.textContent = statusLabel;
-        chip.textContent = t("publicPool") + " · " + statusLabel;
+        receipt.setStatus(t("publicPool") + " · " + statusLabel);
       }
     }
     if (typeof event.token === "string") {
-      if (!rawReply) chip.textContent = t("streamingPendingChip");
+      if (!rawReply) receipt.setStatus(t("streamingPendingChip"));
       rawReply += event.token;
       scheduleRender();
       status.textContent = t("streaming");
@@ -2629,20 +2927,19 @@ async function chat() {
     if (event.done === true) {
       complete = true;
       renderAssistant(reply.text, rawReply);
-      const labels = {receipt_verified:t("receiptVerified"), canary_qualified:t("canaryQualified"), spot_checked:t("spotChecked")};
-      const verification = event.error ? t("unverified") : labels[event.verification] || t("unverified");
-      const elapsed = typeof event.latency_ms === "number" ? " · " + formatDecimal(event.latency_ms / 1000, 1) + "s" : "";
-      finalVerified = !event.error && (event.verification === "receipt_verified" || event.verification === "spot_checked");
-      finalChipText = t("publicPool") + " · " + verification + elapsed;
-      chip.replaceChildren();
-      if (finalVerified) {
-        chip.append(createShieldIcon());
-        chip.classList.add("verified");
-        chip.title = modelProvenanceNote + " · " + t("receiptTitle");
-      } else {
-        chip.title = modelProvenanceNote;
-      }
-      chip.append(document.createTextNode(finalChipText));
+      // The served model comes from the terminal event; "auto" itself is never a served model.
+      const prov = provFromTurn({
+        verification: !event.error && typeof event.verification === "string" ? event.verification : "unverified",
+        resolvedModel: modelIdField(event.model) || (isAutoSelection ? "" : requestedModel),
+        queueWaitMs: event.queue_wait_ms,
+        ttftMs: event.ttft_ms,
+        generationMs: event.generation_ms,
+        latencyMs: event.latency_ms,
+      });
+      const elapsed = prov.latencyMs !== null ? " · " + formatDecimal(prov.latencyMs / 1000, 1) + "s" : "";
+      finalVerified = prov.verification === "receipt_verified" || prov.verification === "spot_checked";
+      finalChipText = t("publicPool") + " · " + verificationText(prov.verification) + elapsed;
+      receipt.finish(finalChipText, finalVerified, prov);
       scrollToBottom(false);
       if (event.error) {
         failureDetail = typeof event.error === "string" ? event.error : t("errDropped");
@@ -2651,13 +2948,18 @@ async function chat() {
           complete = false;
         }
       } else {
+        if (prov.resolvedModel) lastResolvedModel = prov.resolvedModel;
         history.push({role:"user", content}, {role:"assistant", content:rawReply});
         richTurns.push(
           {role:"user", content},
-          {role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider, helpers:capturedHelpers, chipText:finalChipText, verified:finalVerified}
+          {
+            role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider, helpers:capturedHelpers,
+            chipText:finalChipText, verified:finalVerified, verification:prov.verification, resolvedModel:prov.resolvedModel,
+            queueWaitMs:prov.queueWaitMs, ttftMs:prov.ttftMs, generationMs:prov.generationMs, latencyMs:prov.latencyMs,
+          }
         );
         status.textContent = "";
-        persistCurrentChat(currentModel);
+        persistCurrentChat();
       }
     }
   };
@@ -2669,7 +2971,9 @@ async function chat() {
     }
     const res = await fetch("/api/gateway/chat", {
       method:"POST", headers:reqHeaders,
-      body:JSON.stringify({model:currentModel, messages, web_search:useWeb}), signal:controller.signal, cache:"no-store"
+      body:JSON.stringify(preferredModel
+        ? {model:requestedModel, preferred_model:preferredModel, messages, web_search:useWeb}
+        : {model:requestedModel, messages, web_search:useWeb}), signal:controller.signal, cache:"no-store"
     });
     if (!res.ok) {
       let msg = res.status === 429
@@ -2716,7 +3020,7 @@ async function chat() {
   } finally {
     if (!complete) {
       if (rawReply) renderAssistant(reply.text, rawReply);
-      chip.textContent = t("incompleteChip");
+      receipt.setStatus(t("incompleteChip"));
       if (!rawReply) {
         reply.text.replaceChildren();
         const card = document.createElement("div");
@@ -2872,6 +3176,10 @@ function exportChatMarkdown() {
     lines.push(String(turnItem.content || "").trim(), "");
     if (turnItem.chipText) {
       lines.push("_" + turnItem.chipText + "_", "");
+    }
+    const servedModel = modelIdField(turnItem.resolvedModel);
+    if (turnItem.role === "assistant" && servedModel) {
+      lines.push("_" + t("provServedModel") + ":_ `" + servedModel.replace(/`/g, "") + "`", "");
     }
     lines.push("---", "");
   }

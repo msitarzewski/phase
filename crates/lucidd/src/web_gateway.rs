@@ -84,6 +84,16 @@ const HN_ALGOLIA_BY_DATE_API_URL: &str = "https://hn.algolia.com/api/v1/search_b
 const TECHCRUNCH_RSS_URL: &str = "https://techcrunch.com/feed/";
 const BBC_TECH_RSS_URL: &str = "https://feeds.bbci.co.uk/news/technology/rss.xml";
 const BBC_WORLD_RSS_URL: &str = "https://feeds.bbci.co.uk/news/rss.xml";
+/// Request alias (case-insensitive) for gateway-side load-balanced selection.
+const AUTO_MODEL_ALIAS: &str = "auto";
+const AUTO_IN_FLIGHT_PENALTY: i32 = 80;
+const AUTO_IDLE_STICKINESS_BONUS: i32 = 25;
+const AUTO_QUEUED_PENALTY: u32 = 60;
+const AUTO_QUEUED_PENALTY_TTL: Duration = Duration::from_secs(15);
+const AUTO_BUSY_PENALTY: u32 = 140;
+const AUTO_BUSY_PENALTY_TTL: Duration = Duration::from_secs(30);
+const AUTO_FAMILY_BONUS: i32 = 30;
+const AUTO_STRONG_FAMILIES: &[&str] = &["gemma", "qwen", "deepseek", "llama", "mistral", "phi"];
 
 /// Normalize a client IP into a rate-limit bucket key: exact IPv4 (/32) or
 /// IPv6 /64 prefix so a single IPv6 host cannot spray /128 addresses to
@@ -114,11 +124,17 @@ pub struct ChatMessage {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatInput {
+    /// A live public model ID, or `"auto"` (case-insensitive) for
+    /// gateway-side load-balanced selection.
     model: String,
     messages: Vec<ChatMessage>,
     max_tokens: Option<u64>,
     #[serde(default)]
     web_search: bool,
+    /// Soft Auto-only stickiness hint (the thread's last served model). It is
+    /// never forwarded and is ignored unless it names a live public model.
+    #[serde(default)]
+    preferred_model: Option<String>,
 }
 
 /// Sanitized web source surfaced to the browser UI as a clickable citation chip.
@@ -328,6 +344,7 @@ pub struct WebGatewayState {
     web_lookup_slots: Arc<Semaphore>,
     event_slots: Arc<Semaphore>,
     snapshot_cache: Arc<tokio::sync::RwLock<Option<CachedGatewaySnapshot>>>,
+    auto_balancer: AutoBalancer,
 }
 
 impl WebGatewayState {
@@ -356,12 +373,24 @@ impl WebGatewayState {
             web_lookup_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_WEB_LOOKUPS)),
             event_slots: Arc::new(Semaphore::new(MAX_GATEWAY_EVENT_SUBSCRIBERS)),
             snapshot_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            auto_balancer: AutoBalancer::default(),
         })
     }
 
     pub fn with_web_grounder(mut self, grounder: Arc<dyn WebGrounder>) -> Self {
         self.web_grounder = grounder;
         self
+    }
+
+    /// Live gateway-dispatched streams for one public model (Auto and pinned).
+    /// Aggregate, PII-free diagnostics for health checks and tests.
+    pub fn model_in_flight(&self, model_id: &str) -> usize {
+        self.auto_balancer.lock().in_flight(model_id)
+    }
+
+    /// Live gateway-dispatched streams across all public models.
+    pub fn total_model_in_flight(&self) -> usize {
+        self.auto_balancer.lock().in_flight.values().sum()
     }
 
     fn client_ip(&self, peer: SocketAddr, headers: &HeaderMap) -> Result<IpAddr, GatewayError> {
@@ -515,6 +544,261 @@ impl Drop for Lease {
             }
         }
     }
+}
+
+/// Decaying passive backpressure on one model: `penalty` score points at
+/// `set_at`, falling linearly to zero over `ttl`.
+#[derive(Clone, Copy, Debug)]
+struct BackpressureEntry {
+    penalty: u32,
+    set_at: Instant,
+    ttl: Duration,
+}
+
+impl BackpressureEntry {
+    fn current(&self, now: Instant) -> u32 {
+        let remaining = self
+            .ttl
+            .saturating_sub(now.saturating_duration_since(self.set_at));
+        if remaining.is_zero() {
+            return 0;
+        }
+        let scaled =
+            (u128::from(self.penalty) * remaining.as_nanos()).div_ceil(self.ttl.as_nanos());
+        u32::try_from(scaled).unwrap_or(self.penalty)
+    }
+}
+
+#[derive(Default)]
+struct AutoBalancerInner {
+    in_flight: HashMap<String, usize>,
+    backpressure: HashMap<String, BackpressureEntry>,
+}
+
+impl AutoBalancerInner {
+    fn prune(&mut self, now: Instant) {
+        self.backpressure.retain(|_, entry| entry.current(now) > 0);
+    }
+
+    fn in_flight(&self, model: &str) -> usize {
+        self.in_flight.get(model).copied().unwrap_or(0)
+    }
+
+    fn backpressure(&self, model: &str, now: Instant) -> u32 {
+        self.backpressure
+            .get(model)
+            .map_or(0, |entry| entry.current(now))
+    }
+
+    /// `capability - 80·in_flight - backpressure + idle_stickiness`, where the
+    /// +25 stickiness applies only to an idle, uncongested preferred model.
+    fn effective_score(&self, model: &str, preferred: Option<&str>, now: Instant) -> i32 {
+        let in_flight = self.in_flight(model);
+        let backpressure = self.backpressure(model, now);
+        let stickiness = if preferred == Some(model) && in_flight == 0 && backpressure == 0 {
+            AUTO_IDLE_STICKINESS_BONUS
+        } else {
+            0
+        };
+        capability_score(model)
+            .saturating_sub(
+                i32::try_from(in_flight)
+                    .unwrap_or(i32::MAX)
+                    .saturating_mul(AUTO_IN_FLIGHT_PENALTY),
+            )
+            .saturating_sub(i32::try_from(backpressure).unwrap_or(i32::MAX))
+            .saturating_add(stickiness)
+    }
+
+    fn reserve(&mut self, model: &str) {
+        *self.in_flight.entry(model.to_owned()).or_insert(0) += 1;
+    }
+}
+
+/// Gateway-side `"model": "auto"` load balancer. Counts every dispatched
+/// stream (Auto or pinned) per model and keeps decaying passive backpressure
+/// from queue/busy signals. It only *chooses* where a new turn goes: a prompt
+/// that was already dispatched is never re-sent to a second provider.
+#[derive(Clone, Default)]
+struct AutoBalancer {
+    inner: Arc<Mutex<AutoBalancerInner>>,
+}
+
+impl AutoBalancer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AutoBalancerInner> {
+        // Critical sections cannot panic; recover from poisoning regardless so
+        // a lease is always released.
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reserve a pinned model chosen by the client.
+    fn acquire(&self, model: &str) -> ModelLease {
+        self.lock().reserve(model);
+        ModelLease {
+            balancer: self.clone(),
+            model: model.to_owned(),
+        }
+    }
+
+    /// Atomically pick the best live candidate and reserve it, so concurrent
+    /// Auto turns observe each other's reservations. Ties go to the
+    /// lexicographically smallest model ID.
+    fn select_and_acquire(
+        &self,
+        candidates: &[PublicModel],
+        preferred: Option<&str>,
+    ) -> Option<ModelLease> {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.prune(now);
+        let chosen = candidates
+            .iter()
+            .map(|m| (inner.effective_score(&m.id, preferred, now), m.id.as_str()))
+            .max_by(|(score_a, id_a), (score_b, id_b)| {
+                score_a.cmp(score_b).then_with(|| id_b.cmp(id_a))
+            })?
+            .1
+            .to_owned();
+        inner.reserve(&chosen);
+        drop(inner);
+        Some(ModelLease {
+            balancer: self.clone(),
+            model: chosen,
+        })
+    }
+
+    /// Bump (never stack) a model's backpressure: a new signal replaces the
+    /// current one only if it is at least as strong right now.
+    fn record_backpressure(&self, model: &str, penalty: u32, ttl: Duration) {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        inner.prune(now);
+        if inner.backpressure(model, now) <= penalty {
+            inner.backpressure.insert(
+                model.to_owned(),
+                BackpressureEntry {
+                    penalty,
+                    set_at: now,
+                    ttl,
+                },
+            );
+        }
+    }
+
+    fn release(&self, model: &str) {
+        let mut inner = self.lock();
+        if let Some(count) = inner.in_flight.get_mut(model) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.in_flight.remove(model);
+            }
+        }
+    }
+}
+
+/// RAII reservation of one in-flight stream on one model. Moved into the SSE
+/// body so it is released on completion, timeout, backend error, or an
+/// abrupt client disconnect (dropping the body drops the lease).
+struct ModelLease {
+    balancer: AutoBalancer,
+    model: String,
+}
+
+impl ModelLease {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn record_backpressure(&self, penalty: u32, ttl: Duration) {
+        self.balancer.record_backpressure(&self.model, penalty, ttl);
+    }
+}
+
+impl Drop for ModelLease {
+    fn drop(&mut self) {
+        self.balancer.release(&self.model);
+    }
+}
+
+/// First `(\d+(?:\.\d+)?)b` parameter-size marker in a lowercase model ID
+/// (`qwen3-30b-a3b` → 30, `deepseek-r1:1.5b` → 1.5). The `b` must end the
+/// token so `8bit` or `7bf16`-style suffixes are not sizes.
+fn parse_param_billions(lower: &str) -> Option<f64> {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let starts_number = bytes[i].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.'));
+        if !starts_number {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let ends_with_b = bytes.get(i) == Some(&b'b')
+            && !matches!(bytes.get(i + 1), Some(next) if next.is_ascii_alphanumeric());
+        if ends_with_b {
+            if let Ok(value) = lower[start..i].parse::<f64>() {
+                if value > 0.0 {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A known open-weight family name at the start of an ID segment
+/// (`meta-llama-3`, `deepseek-r1-distill-qwen`), not inside a word (`dolphin`).
+fn has_strong_family(lower: &str) -> bool {
+    AUTO_STRONG_FAMILIES.iter().any(|family| {
+        lower
+            .match_indices(family)
+            .any(|(at, _)| at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphabetic())
+    })
+}
+
+/// Deterministic Auto capability score from the self-declared model ID.
+///
+/// | size              | points                           |
+/// |-------------------|----------------------------------|
+/// | ≤ 3B (tiny)       | 100–110                          |
+/// | 3B–6.5B (small)   | 170–187                          |
+/// | ≥ 6.5B (capable)  | 230 + 20·log2(B/7), capped at +45 |
+/// | unknown size      | 230 (treated as capable)         |
+///
+/// plus +30 for a strong family. Every capable pair is < 80 apart, so one
+/// in-flight stream on any capable model spills to another idle capable
+/// model; every capable model minus 80 still outranks any tiny model, so a
+/// tiny model only takes overflow once larger models carry more load.
+fn capability_score(model_id: &str) -> i32 {
+    let lower = model_id.to_ascii_lowercase();
+    let size = match parse_param_billions(&lower) {
+        Some(b) if b <= 3.0 => 100 + (b / 3.0 * 10.0).round() as i32,
+        Some(b) if b < 6.5 => 170 + ((b - 3.0) * 5.0).round() as i32,
+        Some(b) => 230 + ((b / 7.0).log2().max(0.0) * 20.0).round().min(45.0) as i32,
+        None => 230,
+    };
+    let family = if has_strong_family(&lower) {
+        AUTO_FAMILY_BONUS
+    } else {
+        0
+    };
+    size + family
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
@@ -846,18 +1130,26 @@ async fn chat(
             return response;
         }
     }
-    let start = Instant::now();
-    let deadline = start + state.config.request_timeout;
-    match public_models_bounded(&state, &state.chat_catalog_slots, deadline).await {
-        Ok(models) if models.iter().any(|m| m.id == input.model) => {}
-        Ok(_) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "Model is not available in the public pool.",
-            )
-        }
+    let started_at = Instant::now();
+    let deadline = started_at + state.config.request_timeout;
+    let auto = input.model.eq_ignore_ascii_case(AUTO_MODEL_ALIAS);
+    let catalog = match public_models_bounded(&state, &state.chat_catalog_slots, deadline).await {
+        Ok(models) => models,
         Err(_) => return upstream_error(),
+    };
+    if auto {
+        if catalog.is_empty() {
+            return ChatFailure::NoProviderReady.into_response();
+        }
+    } else if !catalog.iter().any(|m| m.id == input.model) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Model is not available in the public pool.",
+        );
     }
+    let preferred_model = input
+        .preferred_model
+        .filter(|preferred| auto && catalog.iter().any(|m| &m.id == preferred));
     let mut web_sources: Vec<WebSource> = Vec::new();
     let mut web_context: Option<String> = None;
     let mut web_notice: Option<String> = None;
@@ -926,8 +1218,20 @@ async fn chat(
         }
     }
     inject_gateway_context(&mut messages, web_context.as_deref(), &helpers);
+    // Reserve the model before dispatch so concurrent Auto turns see it.
+    let model_lease = if auto {
+        match state
+            .auto_balancer
+            .select_and_acquire(&catalog, preferred_model.as_deref())
+        {
+            Some(lease) => lease,
+            None => return ChatFailure::NoProviderReady.into_response(),
+        }
+    } else {
+        state.auto_balancer.acquire(&input.model)
+    };
     let request = GatewayRequest {
-        model: input.model,
+        model: model_lease.model().to_owned(),
         messages,
         max_tokens: input
             .max_tokens
@@ -936,11 +1240,22 @@ async fn chat(
     };
     let upstream = match timeout_at(deadline, state.backend.chat_detailed(request)).await {
         Ok(Ok(stream)) => stream,
-        Ok(Err(failure)) => return failure.into_response(),
+        Ok(Err(failure)) => {
+            // Public Pool anti-spray: this prompt was already dispatched once.
+            // Never silently re-send it to a second stranger; cool the model
+            // down so *subsequent* turns route around it, and fail this one.
+            if matches!(
+                failure,
+                ChatFailure::ProviderBusy | ChatFailure::NoProviderReady
+            ) {
+                model_lease.record_backpressure(AUTO_BUSY_PENALTY, AUTO_BUSY_PENALTY_TTL);
+            }
+            return failure.into_response();
+        }
         Err(_) => return ChatFailure::TimedOut.into_response(),
     };
     let events = async_stream::stream! {
-        // Moving the lease into the body releases concurrency even when the
+        // Moving both leases into the body releases them even when the
         // response is dropped without polling; no detached producer exists.
         if !helpers.is_empty() {
             yield Ok::<_, Infallible>(
@@ -961,6 +1276,11 @@ async fn chat(
         }
         let mut upstream = upstream;
         let mut bytes = 0_usize;
+        // Stage timings: the first queue interval (first `queued` status until
+        // a non-queued status or the first token) and the first visible token.
+        let mut first_queued_at: Option<Instant> = None;
+        let mut queue_wait: Option<Duration> = None;
+        let mut first_token_at: Option<Instant> = None;
         let (verification, failure) = loop {
             if Instant::now() >= deadline {
                 break (Verification::Unverified, Some("Request timed out."));
@@ -971,6 +1291,15 @@ async fn chat(
                     position,
                     depth,
                 }))) => {
+                    let now = Instant::now();
+                    if phase == "queued" {
+                        model_lease.record_backpressure(AUTO_QUEUED_PENALTY, AUTO_QUEUED_PENALTY_TTL);
+                        if first_queued_at.is_none() && queue_wait.is_none() {
+                            first_queued_at = Some(now);
+                        }
+                    } else if let Some(queued_at) = first_queued_at.take() {
+                        queue_wait = Some(now.saturating_duration_since(queued_at));
+                    }
                     let mut evt = json!({"status": phase});
                     if let Some(pos) = position {
                         evt["position"] = json!(pos);
@@ -986,6 +1315,13 @@ async fn chat(
                         break (Verification::Unverified, Some("Response exceeded the size limit."));
                     }
                     if !text.is_empty() {
+                        if first_token_at.is_none() {
+                            let now = Instant::now();
+                            first_token_at = Some(now);
+                            if let Some(queued_at) = first_queued_at.take() {
+                                queue_wait = Some(now.saturating_duration_since(queued_at));
+                            }
+                        }
                         yield Ok::<_, Infallible>(Event::default().data(json!({"token": text}).to_string()));
                     }
                 }
@@ -995,10 +1331,26 @@ async fn chat(
             }
         };
         drop(upstream);
+        let completed_at = Instant::now();
+        if let Some(queued_at) = first_queued_at.take() {
+            // Still queued when the stream ended: report the time actually waited.
+            queue_wait = Some(completed_at.saturating_duration_since(queued_at));
+        }
+        let resolved_model = model_lease.model().to_owned();
+        // Release before the terminal frame so a client that has read `done`
+        // never observes its own stream as still in flight.
+        drop(model_lease);
         drop(lease);
         let mut terminal = json!({
-            "done": true, "route": "public_pool", "verification": verification,
-            "latency_ms": start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+            "done": true,
+            "model": resolved_model,
+            "route": "public_pool",
+            "verification": verification,
+            "latency_ms": duration_ms(completed_at.saturating_duration_since(started_at)),
+            "queue_wait_ms": queue_wait.map_or(0, duration_ms),
+            "ttft_ms": first_token_at.map(|at| duration_ms(at.saturating_duration_since(started_at))),
+            "generation_ms": first_token_at
+                .map_or(0, |at| duration_ms(completed_at.saturating_duration_since(at))),
         });
         if let Some(message) = failure {
             terminal["error"] = json!(message);
@@ -3567,5 +3919,194 @@ mod tests {
         bad_hdrs.insert("x-lucid-search-provider", HeaderValue::from_static("evil"));
         bad_hdrs.insert("x-lucid-search-key", HeaderValue::from_static("key"));
         assert!(extract_byok_search_config(&bad_hdrs).is_err());
+    }
+
+    fn catalog(ids: &[&str]) -> Vec<PublicModel> {
+        ids.iter()
+            .map(|id| PublicModel {
+                id: (*id).to_owned(),
+                display_name: (*id).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn auto_parses_parameter_size_markers() {
+        for (id, expected) in [
+            ("qwen3-30b-a3b", Some(30.0)),
+            ("deepseek-r1:1.5b", Some(1.5)),
+            ("llama3.2:1b", Some(1.0)),
+            ("gemma3:27b", Some(27.0)),
+            ("qwen2.5-7b-instruct", Some(7.0)),
+            ("phi4-mini:3.8b", Some(3.8)),
+            ("gemma-3n-e4b", Some(4.0)),
+            ("llama-8bit", None),
+            ("qwen3.8", None),
+            ("gemma-4", None),
+            ("model-0b", None),
+        ] {
+            assert_eq!(parse_param_billions(id), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn auto_capability_score_orders_tiers_and_families() {
+        let s = capability_score;
+        assert!(s("qwen3-32b") > s("qwen3-14b"));
+        assert!(s("gemma3:26b") > s("gemma-3-12b"));
+        assert!(s("qwen3-14b") > s("qwen3-9b"));
+        assert!(s("qwen3-9b") > s("qwen3-8b"));
+        assert!(s("qwen3-8b") > s("qwen3-7b"));
+        assert!(s("qwen3-7b") > s("qwen3-4b"));
+        assert!(s("qwen3-4b") > s("qwen3-3b"));
+        assert!(s("qwen3-3b") > s("qwen3-1b"));
+        assert_eq!(s("qwen3-8b") - s("acme-8b"), AUTO_FAMILY_BONUS);
+        assert_eq!(s("Meta-Llama-3.1-8B"), s("qwen3-8b"));
+        // Family names only count at a segment start: `dolphin` is not `phi`.
+        assert_eq!(s("dolphin-8b"), s("acme-8b"));
+        // Huge self-declared sizes are capped inside the capable band.
+        assert_eq!(s("llama-405b"), s("llama-9999b"));
+
+        let capable: Vec<i32> = [
+            "6.7", "7", "8", "9", "12", "14", "20", "27", "32", "70", "405",
+        ]
+        .iter()
+        .flat_map(|b| [s(&format!("qwen-{b}b")), s(&format!("acme-{b}b"))])
+        .chain([s("qwen3.8"), s("acme-model")])
+        .collect();
+        let tiny: Vec<i32> = ["0.5", "1", "1.5", "3"]
+            .iter()
+            .flat_map(|b| [s(&format!("qwen-{b}b")), s(&format!("acme-{b}b"))])
+            .collect();
+        for &a in &capable {
+            for &b in &capable {
+                // One stream on any capable model spills to any idle capable one.
+                assert!(a - AUTO_IN_FLIGHT_PENALTY < b, "{a} vs {b}");
+            }
+            for &t in &tiny {
+                // ...but never to a tiny model while larger ones are lightly loaded.
+                assert!(a - AUTO_IN_FLIGHT_PENALTY > t, "{a} vs tiny {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_balancer_spills_overflows_and_breaks_ties_by_id() {
+        let balancer = AutoBalancer::default();
+        let models = catalog(&["gemma-3-12b", "llama3.2-1b", "qwen3-14b"]);
+        let mut leases = Vec::new();
+        let mut picks = Vec::new();
+        for _ in 0..5 {
+            let lease = balancer.select_and_acquire(&models, None).unwrap();
+            picks.push(lease.model().to_owned());
+            leases.push(lease);
+        }
+        assert_eq!(
+            picks,
+            [
+                "qwen3-14b",
+                "gemma-3-12b",
+                "qwen3-14b",
+                "gemma-3-12b",
+                // Tiny model only takes overflow once both capable models are loaded.
+                "llama3.2-1b",
+            ]
+        );
+        assert_eq!(balancer.lock().in_flight("qwen3-14b"), 2);
+        drop(leases);
+        assert!(balancer.lock().in_flight.is_empty());
+
+        let tied = catalog(&["zeta-7b", "alpha-7b"]);
+        let first = balancer.select_and_acquire(&tied, None).unwrap();
+        assert_eq!(first.model(), "alpha-7b");
+        let second = balancer.select_and_acquire(&tied, None).unwrap();
+        assert_eq!(second.model(), "zeta-7b");
+        assert!(balancer.select_and_acquire(&[], None).is_none());
+    }
+
+    #[test]
+    fn auto_balancer_stickiness_only_for_idle_uncongested_preferred_model() {
+        let balancer = AutoBalancer::default();
+        let models = catalog(&["gemma-3-12b", "qwen3-14b"]);
+        let idle = balancer
+            .select_and_acquire(&models, Some("gemma-3-12b"))
+            .unwrap();
+        assert_eq!(idle.model(), "gemma-3-12b");
+        // Busy preferred model gets no bonus and the turn spills.
+        let busy = balancer
+            .select_and_acquire(&models, Some("gemma-3-12b"))
+            .unwrap();
+        assert_eq!(busy.model(), "qwen3-14b");
+        drop((idle, busy));
+        // Congested preferred model gets no bonus either.
+        balancer.record_backpressure("gemma-3-12b", 1, AUTO_QUEUED_PENALTY_TTL);
+        let congested = balancer
+            .select_and_acquire(&models, Some("gemma-3-12b"))
+            .unwrap();
+        assert_eq!(congested.model(), "qwen3-14b");
+        // Unknown preferred IDs are inert.
+        drop(congested);
+        let unknown = balancer
+            .select_and_acquire(&models, Some("not-live-7b"))
+            .unwrap();
+        assert_eq!(unknown.model(), "qwen3-14b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_backpressure_decays_never_stacks_and_is_pruned() {
+        let balancer = AutoBalancer::default();
+        let models = catalog(&["gemma-3-12b", "qwen3-14b"]);
+        balancer.record_backpressure("qwen3-14b", AUTO_QUEUED_PENALTY, AUTO_QUEUED_PENALTY_TTL);
+        assert_eq!(
+            balancer.lock().backpressure("qwen3-14b", Instant::now()),
+            60
+        );
+        let pick = balancer.select_and_acquire(&models, None).unwrap();
+        assert_eq!(pick.model(), "gemma-3-12b");
+        drop(pick);
+
+        tokio::time::advance(Duration::from_millis(7_500)).await;
+        assert_eq!(
+            balancer.lock().backpressure("qwen3-14b", Instant::now()),
+            30
+        );
+        tokio::time::advance(Duration::from_millis(7_500)).await;
+        assert_eq!(balancer.lock().backpressure("qwen3-14b", Instant::now()), 0);
+        let pick = balancer.select_and_acquire(&models, None).unwrap();
+        assert_eq!(pick.model(), "qwen3-14b");
+        drop(pick);
+        assert!(
+            balancer.lock().backpressure.is_empty(),
+            "expired entry pruned"
+        );
+
+        balancer.record_backpressure("qwen3-14b", AUTO_BUSY_PENALTY, AUTO_BUSY_PENALTY_TTL);
+        balancer.record_backpressure("qwen3-14b", AUTO_QUEUED_PENALTY, AUTO_QUEUED_PENALTY_TTL);
+        assert_eq!(
+            balancer.lock().backpressure("qwen3-14b", Instant::now()),
+            140
+        );
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(
+            balancer.lock().backpressure("qwen3-14b", Instant::now()),
+            47
+        );
+        balancer.record_backpressure("qwen3-14b", AUTO_QUEUED_PENALTY, AUTO_QUEUED_PENALTY_TTL);
+        assert_eq!(
+            balancer.lock().backpressure("qwen3-14b", Instant::now()),
+            60
+        );
+    }
+
+    #[test]
+    fn model_lease_releases_and_cleans_in_flight_map() {
+        let balancer = AutoBalancer::default();
+        let a = balancer.acquire("qwen3-14b");
+        let b = balancer.acquire("qwen3-14b");
+        assert_eq!(balancer.lock().in_flight("qwen3-14b"), 2);
+        drop(a);
+        assert_eq!(balancer.lock().in_flight("qwen3-14b"), 1);
+        drop(b);
+        assert!(balancer.lock().in_flight.is_empty());
     }
 }

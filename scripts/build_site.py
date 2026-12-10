@@ -34,6 +34,24 @@ OUT = ROOT / "_site"
 BASE_URL = os.environ.get("PHASE_SITE_BASE_URL", "https://phasebased.net/").rstrip("/") + "/"
 CUSTOM_DOMAIN = os.environ.get("PHASE_SITE_CUSTOM_DOMAIN", "phasebased.net").strip()
 REPO = "https://github.com/msitarzewski/phase"
+# Repository-only specs and operator guides (docs/, not mirrored into site/help).
+# Shared by the footer, the docs hub cards, and llms.txt / llms-full.txt.
+REPO_GUIDES = [
+    (
+        f"{REPO}/blob/main/docs/RECEIPT-SPEC.md",
+        "Receipt Specification",
+        "Receipt Spec",
+        "SignedReceipt v1 wire format, signed bytes, LUCID binding checks, a verifiable test vector, "
+        "and the Proven / Not Proven verification matrix.",
+    ),
+    (
+        f"{REPO}/blob/main/docs/community-infrastructure.md",
+        "Run a Community Relay or Web Gateway",
+        "Run a Relay or Gateway",
+        "Operator guide for independent Community Relays and mirrored Public Web Gateways: "
+        "hardened systemd unit, Caddy TLS with unbuffered SSE, identity-key backup, and zero-PII practice.",
+    ),
+]
 
 OVERVIEW_MENU = [
     ("index.html", "Overview", "Phase & LUCID AI"),
@@ -68,6 +86,7 @@ FOOTER_COLUMNS = [
             ("help/index.html", "Documentation"),
             ("help/http-api.html", "HTTP API"),
             ("help/protocols.html", "Network Protocols"),
+            *[(url, short) for url, _, short, _ in REPO_GUIDES],
             ("llms.txt", "llms.txt"),
             ("llms-full.txt", "llms-full.txt"),
             (REPO, "Source on GitHub"),
@@ -344,6 +363,14 @@ def build_help(layout: str, registry: dict):
                 f'<p>{html.escape(p["summary"])}</p></a>'
             )
         hub.append("</div></div>")
+    hub.append('<div class="hub-group"><h2>Specifications &amp; Operator Guides</h2><div class="grid">')
+    for url, title, _, summary in REPO_GUIDES:
+        hub.append(
+            f'<a class="card" href="{url}">'
+            f"<h3>{html.escape(title)}</h3>"
+            f"<p>{html.escape(summary)}</p></a>"
+        )
+    hub.append("</div></div>")
     hub.append("</main></div>")
     render(
         layout,
@@ -393,6 +420,10 @@ def llms_core_sections() -> list[str]:
         "- **Control, Telemetry & Web Gateway APIs**: Bearer-authenticated `/api/lucid/*` (status, cluster rebalance & telemetry, peers, invites, policy, starter/image model downloads), loopback PII-free `/api/lucid/public-pool-stats`, `X-Lucid-Public-Only` / `X-Lucid-No-Public-Fallback` / `X-Lucid-Route` / `X-Lucid-Verification` / `X-Lucid-Trust-Label` headers, and optional stateless `/api/gateway/{health,models,chat}` web chat gateway.",
         "- **MCP & Local Tools**: Visual Stdio MCP host implementing MCP `2026-07-28`, receipt-verified inline Tool Approval Cards, built-in Tor `.onion` DuckDuckGo Search & Fetch, Chromium/Edge CDP browser auto-launcher, and optional compile-time SHA-256-pinned Node.js `v24.23.0` LTS (disabled in Tor mode).",
         "- **Phase libp2p Wire Protocols** (Noise-encrypted over QUIC, TCP, Circuit Relay v2, DCUtR, or fail-closed Tor SOCKS5): `/phase/reachability/1.0.0`, `/phase/job-offer/1.0.0`, `/phase/job-relay/1.0.0`, `/phase/job-relay/2.0.0`, `/phase/blob/1.0.0`, `/phase/capacity-offer/1.0.0`, `/phase/shard-stage/1.0.0`, `/phase/shard-rpc/1.0.0`, `/phase/shard-rpc/2.0.0`, `/phase/shard-hydrate/1.0.0`.",
+        "",
+        "## Specifications & Operator Guides",
+        "",
+        *[f"- [{title}]({url}): {summary}" for url, title, _, summary in REPO_GUIDES],
     ]
 
 

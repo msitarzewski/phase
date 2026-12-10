@@ -68,7 +68,7 @@ Every control below is enforced directly in code and verified in CI (`.github/wo
 4. **Network, Identity & Circle Boundaries:**
    - Persistent 32-byte Ed25519 keys stored atomically at `0600` (`phase-identity`); standalone Tor mode enforces a separate `tor-identity.key` and refuses clearnet key reuse.
    - Noise XX (TCP & Circuit Relay v2), TLS 1.3 (QUIC v1), and native zero-`unsafe` `--tor-socks5` (SOCKS5h remote DNS + v3 `.onion` relays).
-   - `phase-manifest` and `phase-receipt` enforce `verify_strict` (weak-key rejection, `signer_pubkey` ↔ `PeerId` binding, 15-minute max TTL, 5-minute clock-skew window).
+   - `phase-manifest` and `phase-receipt` enforce `verify_strict` (weak-key rejection, `signer_pubkey` ↔ `PeerId` binding, 15-minute max TTL, 5-minute clock-skew window). The exact receipt wire format, signed bytes, binding checks, and test vector are specified in **[docs/RECEIPT-SPEC.md](docs/RECEIPT-SPEC.md)**.
    - Default-deny policy (`providing_enabled = false`, `authorized_submitters = []`, `share_images = false`, `share_wasm = false`) with 250 ms live revocation checks across active shard-RPC tunnels.
 5. **Open Public Pool, Phase B4 Ephemeral Desktop Transport & Stateless Web Gateways (`v0.3.0`, Default-OFF):**
    - `public_consume_enabled` and `public_donate_enabled` are strictly `false` by default and independent from Trusted Circle sharing.
@@ -100,7 +100,7 @@ Examples of real security and robustness bugs caught and fixed through those adv
 We explicitly document what Phase and LUCID do **not** guarantee today so nobody relies on unbuilt security properties:
 
 - **Plaintext prompts at the serving peer:** Transport encryption (Noise/QUIC/Tor) hides your prompt from relays, ISPs, and network observers—*not* from the machine executing your inference. Keep sensitive prompts strictly local (`X-Lucid-Local-Only: true` or local models).
-- **Receipts prove attribution, not enclave secrecy or model faithfulness:** A verified `SignedReceipt` proves which `PeerId` signed the exact output bytes for a `SignedManifest`, not that the remote machine ran unquantized weights inside a hardware TEE.
+- **Receipts prove attribution, not enclave secrecy or model faithfulness:** A verified `SignedReceipt` proves which `PeerId` signed the exact output bytes for a `SignedManifest`, not that the remote machine ran unquantized weights inside a hardware TEE. See the Proven / Not Proven matrix in **[docs/RECEIPT-SPEC.md](docs/RECEIPT-SPEC.md#1-verification-matrix)**.
 - **Trusted Circle GPU pooling carries SSH-equivalent peer trust:** Sharing raw GPU memory over `/phase/shard-rpc/*` is strictly for devices you own or people you deeply trust. Untrusted public GPU sharding remains fail-closed.
 - **Network-layer IP correlation without Tor:** In `v0.3.0`, persistent Desktop nodes isolate Public Pool consumption onto a dedicated ephemeral libp2p transport swarm (Phase B4) so volunteer providers never see your Trusted Circle `PeerId`. However, relay operators and directly-dialed peers still observe your IP address on clearnet; use Tor (`--tor-socks5`) when IP-level anonymity is required. Both Desktop public-pool toggles remain strictly `false` by default.
 - **DNS bootstrap without DNSSEC:** Default `TXT` lookups on `bootstrap.phasebased.net` pin each relay's `PeerId` in the multiaddr, but do not enforce DNSSEC. Pass `--no-default-bootstrap --relay-peer <multiaddr>` for strict out-of-band pinning.

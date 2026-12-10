@@ -535,6 +535,8 @@
   let expandedEvidenceIndex = $state<number | null>(null);
   let copiedMessageIndex = $state<number | null>(null);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedProvenanceIndex = $state<number | null>(null);
+  let provenanceCopiedTimer: ReturnType<typeof setTimeout> | null = null;
   let followReply = true;
   let activeRequest: AbortController | undefined;
   let destroyed = false;
@@ -1645,6 +1647,55 @@
       ev.verification === "canary-qualified";
   }
 
+  /**
+   * Plain-English scope of what this reply's provenance does and does not
+   * prove. Canary qualification means the receipt was still pending, so only
+   * a verified receipt (or spot check) earns the signature claim.
+   */
+  function provenanceScopeNote(message: ChatMessage): string {
+    const ev = message.evidence;
+    if (!ev) return "";
+    if (ev.route === "local") {
+      return message.shardSummary
+        ? "Inference ran on this device with helper GPUs from your Trusted Circle — the shard summary lists which devices took part."
+        : "Inference ran strictly on this device.";
+    }
+    if (ev.verification === "receipt-verified" || ev.verification === "spot-checked") {
+      return "Proves cryptographic signature & response integrity from the serving peer — does not prove TEE weight attestation or remote non-logging.";
+    }
+    if (ev.verification === "canary-qualified") {
+      return "The serving node passed the canary baseline, but this reply's receipt was still pending — its signature is not verified. Does not prove TEE weight attestation or remote non-logging.";
+    }
+    return "No receipt was verified for this reply — neither the serving peer's signature nor response integrity is proven.";
+  }
+
+  /** Sanitized provenance record: route facts only, never prompts, replies, device names or tokens. */
+  function provenanceJson(message: ChatMessage): string {
+    const ev = message.evidence;
+    const gpuMatch = message.shardSummary?.match(/^(\d+-GPU)/);
+    return JSON.stringify(
+      {
+        route: ev?.route ?? "unknown",
+        verification: ev?.verification ?? "unknown",
+        receipt_verified: ev?.receipt_verified ?? null,
+        model: message.model ?? null,
+        sharded_gpus: gpuMatch ? gpuMatch[1] : message.shardSummary ? "sharded" : null,
+        spec: "phase-receipt:v1",
+      },
+      null,
+      2,
+    );
+  }
+
+  async function copyProvenanceWithFeedback(message: ChatMessage, idx: number) {
+    await onCopy(provenanceJson(message), "provenance JSON");
+    copiedProvenanceIndex = idx;
+    if (provenanceCopiedTimer) clearTimeout(provenanceCopiedTimer);
+    provenanceCopiedTimer = setTimeout(() => {
+      if (!destroyed) copiedProvenanceIndex = null;
+    }, 1500);
+  }
+
   function folderThreadCount(folderName: string): number {
     return threads.filter((t) => t.folder === folderName).length;
   }
@@ -2006,6 +2057,7 @@
     fileIntake.reset();
     if (searchTimer) clearTimeout(searchTimer);
     if (copiedTimer) clearTimeout(copiedTimer);
+    if (provenanceCopiedTimer) clearTimeout(provenanceCopiedTimer);
     if (activationTimer) clearTimeout(activationTimer);
     if (telemetryPollTimer) clearTimeout(telemetryPollTimer);
     if (pendingApproval) {
@@ -4822,6 +4874,14 @@
                         Receipt: {message.evidence.receipt_verified ? "verified" : "unverified"}
                       </span>
                     {/if}
+                    <p class="evidence-note">{provenanceScopeNote(message)}</p>
+                    <button
+                      type="button"
+                      class="evidence-copy-btn"
+                      onclick={() => void copyProvenanceWithFeedback(message, msgIdx)}
+                    >
+                      {copiedProvenanceIndex === msgIdx ? "Copied" : "Copy provenance JSON"}
+                    </button>
                   </div>
                 {/if}
               {/if}
@@ -7668,8 +7728,34 @@
   .evidence-details {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
     margin-top: 6px;
+  }
+
+  .evidence-note {
+    flex-basis: 100%;
+    margin: 2px 0 0;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 1.45;
+  }
+
+  .evidence-copy-btn {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 560;
+    cursor: pointer;
+    transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .evidence-copy-btn:hover {
+    color: var(--text);
+    background: var(--bg-subtle);
   }
 
   .badge {

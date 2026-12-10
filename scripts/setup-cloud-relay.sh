@@ -14,6 +14,11 @@
 #   - Opens ONLY the configured inbound TCP relay port in ufw (leaves other
 #     services, SSH, Caddy, and Tailscale untouched).
 #   - Rejects loopback, RFC1918, and Tailscale CGNAT (100.64.0.0/10) IPs.
+#   - Optional `--enable-web-gateway` (root only, default OFF) adds a separate,
+#     sandboxed `lucidd-web-gateway.service` on 127.0.0.1:8788 running its own
+#     copy of the binary (`lucidd-webgw`) with an in-memory ephemeral identity,
+#     a private HOME, and no access to the relay's identity.key. Relay-only
+#     installs are unchanged. Guide: docs/community-infrastructure.md
 
 set -euo pipefail
 
@@ -25,8 +30,14 @@ RELAY_PORT=4001
 SKIP_FIREWALL=0
 ENABLE_ONION=0
 REINIT_IDENTITY=0
+ENABLE_WEB_GATEWAY=0
 PREFIX="${HOME}/.local"
 SERVICE_USER="lucid"
+# Web gateway (only used with --enable-web-gateway). The gateway's own loopback
+# HTTP API must not collide with the relay's 127.0.0.1:11434.
+WEB_GATEWAY_LISTEN="127.0.0.1:8788"
+WEB_GATEWAY_API_PORT=11436
+WEB_GATEWAY_STATE_DIR="/var/lib/lucidd-webgw"
 
 usage() {
     cat <<'EOF'
@@ -45,6 +56,8 @@ Options:
   --no-firewall         Skip adding the relay TCP rule to ufw
   --enable-onion        Also expose the relay as a Tor v3 .onion hidden service (requires root + tor)
   --reinit-identity     Allow minting a new relay identity when existing relay config/unit lacks identity.key
+  --enable-web-gateway  Also install a separate sandboxed lucidd-web-gateway.service (consume-only,
+                        ephemeral identity, 127.0.0.1:8788) behind your own HTTPS proxy (requires root)
   -h, --help            Show this help
 EOF
 }
@@ -60,6 +73,7 @@ while [[ $# -gt 0 ]]; do
         --no-firewall) SKIP_FIREWALL=1; shift ;;
         --enable-onion) ENABLE_ONION=1; shift ;;
         --reinit-identity) REINIT_IDENTITY=1; shift ;;
+        --enable-web-gateway) ENABLE_WEB_GATEWAY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -75,6 +89,170 @@ guard_relay_identity_reprovision() {
         echo "Restore $identity_file from backup or re-run with --reinit-identity to rotate intentionally." >&2
         exit 1
     fi
+}
+
+# Opt-in stateless Public Pool web chat gateway (root mode only). Runs from a
+# separate binary copy so relay and gateway upgrades stay decoupled, with an
+# ephemeral in-memory identity and a private HOME; the relay's
+# ${SVC_HOME}/.config (including identity.key) is made inaccessible to it.
+install_web_gateway() {
+    local gw_bin="${SVC_PREFIX}/bin/lucidd-webgw"
+    local gw_unit="/etc/systemd/system/lucidd-web-gateway.service"
+
+    echo ""
+    echo "==> Installing decoupled web gateway binary ${gw_bin}..."
+    install -m 0755 -o "$SERVICE_USER" -g "$SERVICE_USER" "${SVC_PREFIX}/bin/lucidd" "${gw_bin}.new"
+    mv -f "${gw_bin}.new" "$gw_bin"
+
+    # The gateway's node.toml only opts into consuming the Public Pool. It
+    # never provides, shares, or clusters. Existing operator edits are kept.
+    # Security: root creates only the top-level /var/lib/lucidd-webgw directory
+    # (refusing symlinks); all subpaths and node.toml are created as the
+    # unprivileged service user with symlink checks + noclobber so a compromised
+    # gateway process cannot trick root into chown/writing outside its state dir.
+    if [[ -L "$WEB_GATEWAY_STATE_DIR" ]]; then
+        echo "ERROR: ${WEB_GATEWAY_STATE_DIR} must not be a symlink." >&2
+        exit 1
+    fi
+    install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$WEB_GATEWAY_STATE_DIR"
+    runuser -u "$SERVICE_USER" -- sh -s -- "$WEB_GATEWAY_STATE_DIR" <<'EOSU'
+set -eu
+umask 077
+state_dir="$1"
+cfg_parent="${state_dir}/.config"
+cfg_dir="${cfg_parent}/lucidd"
+node_toml="${cfg_dir}/node.toml"
+for p in "$state_dir" "$cfg_parent" "$cfg_dir" "$node_toml"; do
+    if [ -L "$p" ]; then
+        echo "ERROR: refusing symlink inside gateway state directory: $p" >&2
+        exit 1
+    fi
+done
+mkdir -p "$cfg_dir"
+chmod 0700 "$cfg_parent" "$cfg_dir"
+if [ ! -e "$node_toml" ]; then
+    set -C
+    cat > "$node_toml" <<'EOTOML'
+# Managed by setup-cloud-relay.sh (--enable-web-gateway).
+# Consume-only: whole-model text chats from the opt-in Public Pool.
+schema = 1
+public_consume_enabled = true
+EOTOML
+    chmod 0600 "$node_toml"
+elif [ ! -f "$node_toml" ]; then
+    echo "ERROR: ${node_toml} exists and is not a regular file." >&2
+    exit 1
+elif ! grep -Eq '^[[:space:]]*public_consume_enabled[[:space:]]*=[[:space:]]*true' "$node_toml"; then
+    echo "WARNING: ${node_toml} does not set public_consume_enabled = true; the gateway will find no providers." >&2
+fi
+EOSU
+
+    cat > "$gw_unit" <<EOF
+[Unit]
+Description=lucidd — stateless Public Pool web chat gateway (consume-only, ephemeral identity)
+Documentation=https://github.com/msitarzewski/phase/blob/main/docs/community-infrastructure.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+UMask=0077
+# Private HOME: node.toml + seeded policy.toml only. No identity, no prompts.
+StateDirectory=lucidd-webgw
+StateDirectoryMode=0700
+Environment=HOME=${WEB_GATEWAY_STATE_DIR}
+Environment=LUCIDD_HOST=127.0.0.1
+Environment=LUCIDD_PORT=${WEB_GATEWAY_API_PORT}
+Environment=RUST_LOG=warn
+ExecStart=${gw_bin} --mode consume-only --ephemeral-identity --web-gateway-listen ${WEB_GATEWAY_LISTEN} --web-gateway-trusted-proxy 127.0.0.1
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lucidd-webgw
+LimitNOFILE=65536
+TasksMax=512
+MemoryMax=1G
+CPUQuota=200%
+CapabilityBoundingSet=
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+# The relay's config and identity.key are invisible to the gateway.
+InaccessiblePaths=-${SVC_HOME}/.config
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "$gw_unit"
+
+    echo "==> Enabling and starting sandboxed lucidd-web-gateway.service (User=${SERVICE_USER}, ${WEB_GATEWAY_LISTEN})..."
+    systemctl daemon-reload
+    systemctl enable --now lucidd-web-gateway.service
+    systemctl restart lucidd-web-gateway.service
+
+    local code="000"
+    for _ in $(seq 1 30); do
+        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${WEB_GATEWAY_LISTEN}/api/gateway/health" 2>/dev/null || true)"
+        if [[ -n "$code" && "$code" != "000" ]]; then
+            break
+        fi
+        sleep 1
+    done
+    echo ""
+    systemctl --no-pager status lucidd-web-gateway.service | head -n 12 || true
+    echo ""
+    if [[ "$code" == "200" ]]; then
+        echo "Web gateway is UP on http://${WEB_GATEWAY_LISTEN} (health 200)."
+    elif [[ -n "$code" && "$code" != "000" ]]; then
+        echo "Web gateway is listening on http://${WEB_GATEWAY_LISTEN} (health HTTP ${code}: public pool catalog not reachable yet; recheck in a minute)."
+    else
+        echo "WARNING: web gateway did not answer on ${WEB_GATEWAY_LISTEN} within 30s. Inspect with:" >&2
+        echo "  journalctl -u lucidd-web-gateway.service -n 80 --no-pager" >&2
+    fi
+    cat <<EOF
+
+================================================================
+Next: publish the gateway over HTTPS with Caddy (replace chat.example.org
+with a domain whose A/AAAA record points at ${PUBLIC_IP}):
+
+chat.example.org {
+	# No 'encode' directive: compression would buffer SSE token streams.
+	# No 'log' directive: Caddy keeps no access log unless you add one.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy ${WEB_GATEWAY_LISTEN} {
+		flush_interval -1
+	}
+}
+
+Caddy replaces any client-supplied X-Forwarded-For with the real client IP,
+which the gateway reads because it trusts 127.0.0.1 as its proxy.
+Open 80/tcp and 443/tcp for Caddy yourself (this script never does).
+
+Upgrade the gateway alone: install a verified lucidd as ${gw_bin} and
+'systemctl restart lucidd-web-gateway'. Relay upgrades never touch it, and
+the gateway never reads or writes ${IDENTITY_FILE}.
+Guide: docs/community-infrastructure.md
+================================================================
+EOF
 }
 
 case "$RELAY_PORT" in
@@ -104,6 +282,11 @@ if [[ "$ENABLE_ONION" -eq 1 ]]; then
         echo "ERROR: --enable-onion requires the 'tor' package. Install it (e.g. 'apt update && apt install -y tor') and re-run." >&2
         exit 1
     fi
+fi
+
+if [[ "$ENABLE_WEB_GATEWAY" -eq 1 && "$(id -u)" -ne 0 ]]; then
+    echo "ERROR: --enable-web-gateway requires root setup so the gateway runs as a separate sandboxed system service under the unprivileged '${SERVICE_USER}' user." >&2
+    exit 1
 fi
 
 is_public_ipv4() {
@@ -378,4 +561,8 @@ if [[ -n "$PEER_ID" ]]; then
 else
     echo "Cloud Relay started, but PeerId was not spotted in logs yet. Inspect with:"
     echo "  ${JOURNAL_CMD[*]}"
+fi
+
+if [[ "$ENABLE_WEB_GATEWAY" -eq 1 ]]; then
+    install_web_gateway
 fi

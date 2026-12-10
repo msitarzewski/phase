@@ -5,7 +5,7 @@
 Phase is a workload-neutral, Apache-2.0 peer-to-peer substrate (`libp2p 0.57`, persistent Ed25519 identities, signed job manifests, streaming execution receipts, and content-addressed blob transfer) built with `#![deny(unsafe_code)]`, zero accounts, zero billing, and zero vendor lock-in.
 
 - **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.1` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.1)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
-- **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)**
+- **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)** · **[Receipt Spec](docs/RECEIPT-SPEC.md)** · **[Run a Relay or Web Gateway](docs/community-infrastructure.md)**
 
 ---
 
@@ -94,7 +94,7 @@ See the [authoritative v0.2 tracker](memory-bank/releases/lucid-v0.2/README.md) 
 
 See **[SECURITY.md](SECURITY.md)** for the full threat model, multi-round cross-model adversarial review record (3 independent frontier model families + **1,160+ automated tests**, framed honestly as automated review that complements—never replaces—human audits), self-verification commands, and **Private Vulnerability Reporting** ([report privately](https://github.com/msitarzewski/phase/security/advisories/new) — no cash bug bounty; open source with credit and PRs warmly welcomed).
 
-- **What signed receipts prove (and do not prove):** Ed25519 `SignedReceipt` envelopes and replayed `CommitmentAccumulator` chains prove **attributable transcript integrity** — that a specific `PeerId` signed the exact streamed bytes for a `SignedManifest`. They do **not** prove absence of hidden weight quantization, model substitution, or hardware enclave isolation.
+- **What signed receipts prove (and do not prove):** Ed25519 `SignedReceipt` envelopes and replayed `CommitmentAccumulator` chains prove **attributable transcript integrity** — that a specific `PeerId` signed the exact streamed bytes for a `SignedManifest`. They do **not** prove absence of hidden weight quantization, model substitution, or hardware enclave isolation. Wire format, verification steps, and test vector: [docs/RECEIPT-SPEC.md](docs/RECEIPT-SPEC.md).
 - **Prompt visibility:** Serving peers process plaintext prompts. For sensitive prompts that must never leave your machine, keep serving local (`X-Lucid-Local-Only: true` or local-only mode).
 - **GPU pooling trust model:** Tier-1 Trusted-Circle GPU pooling carries **SSH-equivalent trust** among explicitly invited peers. Tier-2 `UntrustedSpotChecked` sharding remains **fail-closed**.
 - **Open Public Pool, Phase B4 Ephemeral Desktop Transport & Dual-Region Web Gateways (`v0.3.0`, default-OFF):** Both `public_consume_enabled` and `public_donate_enabled` default strictly to `false`, enforce `Local > Trusted Circle > Public Pool` GPU preemption, reject tools/images/sharding/WASM on public text routes, guard private Desktop chats with `X-Lucid-No-Public-Fallback: true`, and lock WAV/PDF attachment threads strictly private. In `v0.3.0`, **Phase B4** isolates persistent Desktop Public Pool consumption onto a dedicated outbound-only in-memory `libp2p` swarm (`NodeIdentity::generate()`, 30-min idle + rate-limited manual rotation, zero persistent `PeerId` leakage).
@@ -127,11 +127,14 @@ phase/
 │   ├── check-managed-runtimes.py  # Audits & updates compile-time SHA-256 Node.js LTS pins
 │   ├── install-lucid.sh           # Verified macOS & Linux installer
 │   ├── install-lucid.ps1          # Verified Windows x86_64 installer
-│   ├── setup-cloud-relay.sh       # One-command unprivileged Linux Cloud Relay setup
+│   ├── setup-cloud-relay.sh       # One-command unprivileged Linux Cloud Relay (+ opt-in web gateway) setup
+│   ├── bench-gateway.py           # Zero-dependency Web Chat Gateway benchmark (p50/p95/p99, Auto model mix)
 │   ├── sign-macos-release.sh      # Local Mac Keychain Developer ID + notarization + staple
 │   ├── sign-windows-binary.ps1    # Shared CI + local Azure Artifact Signing script
 │   └── phase-validate.sh          # Fingerprinted build/test/security/release validation harness
 ├── docs/
+│   ├── RECEIPT-SPEC.md            # SignedReceipt v1 wire format, verification steps & Proven/Not Proven matrix
+│   ├── community-infrastructure.md # Operator guide: Community Relay + mirrored Public Web Gateway
 │   ├── friends-and-family-quickstart.md
 │   ├── managed-runtimes.md        # Managed Node.js LTS security boundaries & SLA runbook
 │   ├── tails-and-tor-guide.md
