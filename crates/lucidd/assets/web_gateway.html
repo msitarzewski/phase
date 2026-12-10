@@ -110,14 +110,14 @@ textarea:focus,textarea:focus-visible { outline:none; }
 body.sidebar-open .scrim { opacity:1; pointer-events:auto; }
 .sidebar {
   width:272px; flex:0 0 272px;
-  background:var(--surface); border-right:1px solid var(--border);
+  background:var(--surface); border-inline-end:1px solid var(--border);
   display:flex; flex-direction:column; min-height:0;
-  transition:margin-left .2s ease, transform .2s ease;
+  transition:margin-inline-start .2s ease, transform .2s ease;
   z-index:40;
 }
-body:not(.sidebar-open) .sidebar { margin-left:-272px; }
+body:not(.sidebar-open) .sidebar { margin-inline-start:-272px; }
 .sb-head {
-  height:56px; padding:0 12px 0 16px; display:flex; align-items:center; justify-content:space-between;
+  height:56px; padding-inline:16px 12px; display:flex; align-items:center; justify-content:space-between;
   border-bottom:1px solid var(--border); flex:0 0 auto;
 }
 .sb-title { font-size:13px; font-weight:700; letter-spacing:.02em; color:var(--text-muted); text-transform:uppercase; }
@@ -133,11 +133,12 @@ body:not(.sidebar-open) .sidebar { margin-left:-272px; }
   border:1px solid var(--border-strong); background:var(--surface-raised); padding:0; flex:0 0 auto;
 }
 .switch::after {
-  content:""; position:absolute; top:2px; left:2px; width:16px; height:16px;
+  content:""; position:absolute; top:2px; inset-inline-start:2px; width:16px; height:16px;
   border-radius:50%; background:var(--text-muted); transition:transform .16s, background .16s;
 }
 .switch[aria-checked="true"] { background:var(--brand); border-color:var(--brand); }
 .switch[aria-checked="true"]::after { transform:translateX(16px); background:#fff; }
+[dir="rtl"] .switch[aria-checked="true"]::after { transform:translateX(-16px); }
 .sb-list {
   flex:1 1 auto; min-height:0; overflow-y:auto; padding:10px 8px;
   display:flex; flex-direction:column; gap:3px;
@@ -150,7 +151,7 @@ body:not(.sidebar-open) .sidebar { margin-left:-272px; }
 .sb-item:hover { background:var(--surface-raised); }
 .sb-item.active { background:var(--brand-tint); }
 .sb-item-btn {
-  flex:1; min-width:0; border:0; background:transparent; text-align:left;
+  flex:1; min-width:0; border:0; background:transparent; text-align:start;
   padding:7px 8px; border-radius:8px; display:flex; flex-direction:column; gap:2px;
 }
 .sb-item-title {
@@ -186,7 +187,30 @@ header {
   background:var(--void); border-bottom:1px solid var(--border);
 }
 .hdr-left,.hdr-right { display:flex; align-items:center; gap:8px; min-width:0; }
-.hdr-right { margin-left:auto; }
+.hdr-right { margin-inline-start:auto; }
+.lang-wrap { position:relative; }
+.lang-btn {
+  height:34px; padding:0 9px; border-radius:9px;
+  border:1px solid var(--border); background:var(--surface); color:var(--text-muted);
+  display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:650;
+  white-space:nowrap;
+}
+.lang-btn:hover { background:var(--surface-raised); color:var(--text); border-color:var(--border-strong); }
+.lang-btn svg { width:14px; height:14px; flex:0 0 auto; }
+.lang-menu {
+  position:absolute; inset-inline-end:0; top:calc(100% + 8px); z-index:35;
+  min-width:170px; max-height:300px; overflow-y:auto;
+  background:var(--surface); border:1px solid var(--border-strong);
+  border-radius:14px; padding:6px; box-shadow:var(--shadow);
+  display:flex; flex-direction:column; gap:2px;
+}
+.lang-opt {
+  width:100%; border:0; background:transparent; text-align:start;
+  padding:7px 10px; border-radius:9px; font-size:13px; font-weight:550; color:var(--text);
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
+}
+.lang-opt:hover { background:var(--surface-raised); }
+.lang-opt[aria-selected="true"] { background:var(--brand-tint); color:var(--link); font-weight:650; }
 .icon-btn {
   width:34px; height:34px; padding:0; border-radius:9px;
   border:1px solid transparent; background:transparent; color:var(--text-muted);
@@ -269,7 +293,9 @@ main {
 .turn.user .text {
   margin:0; max-width:min(85%, 640px); padding:11px 16px;
   background:var(--surface-raised); border:1px solid var(--border);
-  border-radius:20px 20px 6px 20px; white-space:pre-wrap;
+  border-start-start-radius:20px; border-start-end-radius:20px;
+  border-end-end-radius:6px; border-end-start-radius:20px;
+  white-space:pre-wrap;
 }
 .turn.assistant .text {
   white-space:normal; padding:2px 0 4px; display:flex; flex-direction:column; gap:10px;
@@ -277,15 +303,19 @@ main {
 .md-p { margin:0; white-space:pre-wrap; }
 .md-h { margin:8px 0 0; line-height:1.25; letter-spacing:-.02em; color:var(--text); }
 .md-h1 { font-size:1.32em; } .md-h2 { font-size:1.16em; } .md-h3 { font-size:1.04em; }
-.md-list { margin:0; padding-left:22px; display:flex; flex-direction:column; gap:5px; }
+.md-list { margin:0; padding-inline-start:22px; display:flex; flex-direction:column; gap:5px; }
 .md-quote {
-  margin:0; padding:8px 14px; border-left:3px solid var(--brand);
-  background:var(--brand-tint); border-radius:0 10px 10px 0; color:var(--text-muted);
+  margin:0; padding:8px 14px; border-inline-start:3px solid var(--brand);
+  background:var(--brand-tint);
+  border-start-start-radius:0; border-end-start-radius:0;
+  border-start-end-radius:10px; border-end-end-radius:10px;
+  color:var(--text-muted);
 }
 .md-hr { border:0; border-top:1px solid var(--border); margin:6px 0; }
 .md-code {
   font:13px/1.45 var(--mono); background:var(--surface-raised);
   border:1px solid var(--border); padding:1px 5px; border-radius:6px;
+  direction:ltr; unicode-bidi:isolate;
 }
 .md-pre-wrap { border:1px solid var(--border); border-radius:12px; overflow:hidden; background:var(--surface); }
 .md-pre-bar {
@@ -298,10 +328,10 @@ main {
   border:1px solid var(--border); background:var(--surface); color:var(--text-muted);
 }
 .md-pre-bar button:hover { color:var(--text); border-color:var(--border-strong); }
-.md-pre { margin:0; padding:12px 14px; overflow-x:auto; font:13px/1.5 var(--mono); white-space:pre; }
+.md-pre { margin:0; padding:12px 14px; overflow-x:auto; font:13px/1.5 var(--mono); white-space:pre; direction:ltr; text-align:left; }
 .md-table-wrap { overflow-x:auto; }
 .md-table { border-collapse:collapse; width:100%; font-size:13px; }
-.md-table th,.md-table td { border:1px solid var(--border); padding:7px 10px; text-align:left; }
+.md-table th,.md-table td { border:1px solid var(--border); padding:7px 10px; text-align:start; }
 .md-table th { background:var(--surface-raised); font-weight:650; }
 .md-a { color:var(--link); text-decoration:underline; text-underline-offset:2px; }
 
@@ -385,7 +415,7 @@ textarea {
 textarea::placeholder { color:var(--text-dim); }
 .controls { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .ctrl-left { display:flex; align-items:center; gap:6px; flex-wrap:wrap; position:relative; }
-.ctrl-right { margin-left:auto; display:flex; align-items:center; gap:8px; }
+.ctrl-right { margin-inline-start:auto; display:flex; align-items:center; gap:8px; }
 
 /* Model Selector Menu Inside Composer */
 .model-wrap { position:relative; }
@@ -399,7 +429,7 @@ textarea::placeholder { color:var(--text-dim); }
 .model-btn-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .model-btn svg { width:13px; height:13px; color:var(--text-dim); flex:0 0 auto; }
 .model-menu {
-  position:absolute; left:0; bottom:calc(100% + 8px); z-index:25;
+  position:absolute; inset-inline-start:0; bottom:calc(100% + 8px); z-index:25;
   min-width:240px; max-width:min(340px, 86vw); max-height:260px; overflow-y:auto;
   background:var(--surface); border:1px solid var(--border-strong);
   border-radius:14px; padding:6px; box-shadow:var(--shadow);
@@ -410,7 +440,7 @@ textarea::placeholder { color:var(--text-dim); }
   letter-spacing:.05em; color:var(--text-dim);
 }
 .model-opt {
-  width:100%; border:0; background:transparent; text-align:left;
+  width:100%; border:0; background:transparent; text-align:start;
   padding:8px 10px; border-radius:9px; font-size:13px; font-weight:550; color:var(--text);
   display:flex; align-items:center; justify-content:space-between; gap:8px;
 }
@@ -447,7 +477,8 @@ footer a { color:var(--link); text-decoration:none; }
 footer a:hover { text-decoration:underline; }
 
 @media (max-width: 859px) {
-  .sidebar { position:fixed; top:0; left:0; bottom:0; margin-left:0 !important; transform:translateX(-100%); }
+  .sidebar { position:fixed; top:0; inset-inline-start:0; bottom:0; margin-inline-start:0 !important; transform:translateX(-100%); }
+  [dir="rtl"] .sidebar { transform:translateX(100%); }
   body.sidebar-open .sidebar { transform:translateX(0); }
 }
 @media (max-width: 640px) {
@@ -461,33 +492,33 @@ footer a:hover { text-decoration:underline; }
 </head>
 <body>
 <div id="scrim" class="scrim" aria-hidden="true"></div>
-<aside id="sidebar" class="sidebar" aria-label="Local chat history">
+<aside id="sidebar" class="sidebar" aria-label="Local chat history" data-i18n-aria="sidebarAria">
   <div class="sb-head">
-    <span class="sb-title">Chats</span>
-    <button id="sidebar-close" class="icon-btn" type="button" aria-label="Close history" title="Close history">
+    <span class="sb-title" data-i18n="chats">Chats</span>
+    <button id="sidebar-close" class="icon-btn" type="button" aria-label="Close history" title="Close history" data-i18n-aria="closeHistory" data-i18n-title="closeHistory">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
     </button>
   </div>
   <div class="sb-storage">
     <div class="sb-toggle-row">
-      <span class="sb-toggle-label">Save chats in browser</span>
-      <button id="save-chats-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="Save chats in browser IndexedDB"></button>
+      <span class="sb-toggle-label" data-i18n="saveChatsLabel">Save chats in browser</span>
+      <button id="save-chats-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="Save chats in browser IndexedDB" data-i18n-aria="saveChatsAria"></button>
     </div>
     <p id="save-chats-sub" class="sb-sub">Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.</p>
   </div>
   <div id="chat-list" class="sb-list" role="list"></div>
   <div class="sb-foot">
-    <button id="clear-history" class="sb-clear-all" type="button" hidden>Clear local history</button>
+    <button id="clear-history" class="sb-clear-all" type="button" data-i18n="clearHistory" hidden>Clear local history</button>
   </div>
 </aside>
 
 <div class="shell">
   <header>
     <div class="hdr-left">
-      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle chat history" title="Chat history">
+      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle chat history" title="Chat history" data-i18n-aria="toggleHistory" data-i18n-title="chatHistory">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
       </button>
-      <button id="new-chat" class="icon-btn" type="button" aria-label="New chat" title="New chat">
+      <button id="new-chat" class="icon-btn" type="button" aria-label="New chat" title="New chat" data-i18n-aria="newChat" data-i18n-title="newChat">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-6"/><path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/></svg>
       </button>
       <a class="brand" href="https://phasebased.net/" target="_blank" rel="noopener noreferrer">
@@ -497,80 +528,87 @@ footer a:hover { text-decoration:underline; }
       </a>
     </div>
     <div class="hdr-right">
-      <span class="pill" title="Ephemeral session identity · Cryptographic Ed25519 receipts">
+      <span class="pill" title="Ephemeral session identity · Cryptographic Ed25519 receipts" data-i18n-title="pillTitle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
-        <span class="pill-text">Public Pool · Pseudonymous</span>
+        <span class="pill-text" data-i18n="pillText">Public Pool · Pseudonymous</span>
       </span>
-      <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light or dark theme" title="Switch theme">
+      <div class="lang-wrap">
+        <button id="lang-btn" class="lang-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language" title="Language" data-i18n-aria="language" data-i18n-title="language">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          <span id="lang-code">EN</span>
+        </button>
+        <div id="lang-menu" class="lang-menu" role="listbox" aria-label="Language" data-i18n-aria="language" hidden></div>
+      </div>
+      <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light or dark theme" title="Switch theme" data-i18n-aria="switchThemeAria" data-i18n-title="switchTheme">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/></svg>
       </button>
-      <a class="cta" href="https://phasebased.net/releases.html">Get LUCID</a>
+      <a class="cta" href="https://phasebased.net/releases.html" data-i18n="getLucid">Get LUCID</a>
     </div>
   </header>
 
   <main>
-    <aside id="notice" class="notice" aria-label="Privacy notice">
-      <p>Zero login, zero prompt logging. Prompts run on volunteer LUCID community nodes with cryptographic receipts — volunteer providers can see your prompt; do not share sensitive data.</p>
-      <button id="dismiss" type="button" aria-label="Dismiss privacy notice">Close</button>
+    <aside id="notice" class="notice" aria-label="Privacy notice" data-i18n-aria="privacyNoticeAria">
+      <p data-i18n="privacyNotice">Zero login, zero prompt logging. Prompts run on volunteer LUCID community nodes with cryptographic receipts — volunteer providers can see your prompt; do not share sensitive data.</p>
+      <button id="dismiss" type="button" aria-label="Dismiss privacy notice" data-i18n="close" data-i18n-aria="dismissNotice">Close</button>
     </aside>
     <div id="pool-pulse" class="pulse" hidden></div>
-    <section id="transcript" aria-label="Chat transcript">
+    <section id="transcript" aria-label="Chat transcript" data-i18n-aria="transcriptAria">
       <div class="empty" id="empty">
         <img class="empty-mark only-dark" src="/assets/icon-dark.png" alt="" width="56" height="56">
         <img class="empty-mark only-light" src="/assets/icon-light.png" alt="" width="56" height="56">
-        <h1>Ask the community.</h1>
-        <p>Live, cryptographically verified AI on the LUCID Public Pool. No account required.</p>
+        <h1 data-i18n="heroTitle">Ask the community.</h1>
+        <p data-i18n="heroSub">Live, cryptographically verified AI on the LUCID Public Pool. No account required.</p>
       </div>
     </section>
     <div class="dock">
       <div id="web-key-panel" class="key-panel" hidden>
         <div class="key-row">
-          <label for="search-provider" hidden>Search provider</label>
-          <select id="search-provider" aria-label="Search API provider">
+          <label for="search-provider" hidden data-i18n="searchProvider">Search provider</label>
+          <select id="search-provider" aria-label="Search API provider" data-i18n-aria="searchProvider">
             <option value="brave">Brave Search</option>
             <option value="tavily">Tavily</option>
           </select>
-          <label for="search-key-input" hidden>API key</label>
-          <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" autocomplete="off" spellcheck="false" maxlength="256">
-          <button id="save-key" class="btn-save" type="button">Save for tab</button>
-          <button id="clear-key" type="button">Clear</button>
+          <label for="search-key-input" hidden data-i18n="apiKey">API key</label>
+          <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" data-i18n-placeholder="keyPlaceholder" autocomplete="off" spellcheck="false" maxlength="256">
+          <button id="save-key" class="btn-save" type="button" data-i18n="saveForTab">Save for tab</button>
+          <button id="clear-key" type="button" data-i18n="clear">Clear</button>
         </div>
-        <p class="key-note">Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (<code>sessionStorage</code>) — never stored on this gateway, never logged, and never sent to AI peers.</p>
+        <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
       </div>
       <div class="composer">
-        <label for="prompt" hidden>Message</label>
-        <textarea id="prompt" rows="1" placeholder="Ask anything…" maxlength="16384" aria-label="Your message"></textarea>
+        <label for="prompt" hidden data-i18n="message">Message</label>
+        <textarea id="prompt" rows="1" placeholder="Ask anything…" maxlength="16384" aria-label="Your message" data-i18n-placeholder="askAnything" data-i18n-aria="yourMessage" dir="auto"></textarea>
         <div class="controls">
           <div class="ctrl-left">
             <div class="model-wrap">
-              <select id="model" aria-label="Choose public model" hidden></select>
+              <select id="model" aria-label="Choose public model" data-i18n-aria="chooseModel" hidden></select>
               <button id="model-btn" class="model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" disabled>
-                <span id="model-btn-label" class="model-btn-label">Loading models…</span>
+                <span id="model-btn-label" class="model-btn-label" data-i18n="loadingModels">Loading models…</span>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </button>
-              <div id="model-menu" class="model-menu" role="listbox" aria-label="Available public models" hidden></div>
+              <div id="model-menu" class="model-menu" role="listbox" aria-label="Available public models" data-i18n-aria="availableModels" hidden></div>
             </div>
-            <button id="web-toggle" class="chip-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway">
+            <button id="web-toggle" class="chip-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway" data-i18n-title="webToggleTitle">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-              <span>Web</span>
+              <span data-i18n="web">Web</span>
             </button>
-            <button id="web-key-btn" class="chip-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)">
+            <button id="web-key-btn" class="chip-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)" data-i18n-title="keyBtnTitle">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
-              <span id="web-key-label">Key</span>
+              <span id="web-key-label" data-i18n="key">Key</span>
             </button>
           </div>
           <div class="ctrl-right">
             <span id="status" role="status" aria-live="polite">Connecting…</span>
-            <button id="stop" class="stop-btn" type="button" aria-label="Stop generating" title="Stop" hidden>
+            <button id="stop" class="stop-btn" type="button" aria-label="Stop generating" title="Stop" data-i18n-aria="stopGenerating" data-i18n-title="stop" hidden>
               <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
             </button>
-            <button id="send" class="send-btn" type="button" aria-label="Send message" title="Send" disabled>
+            <button id="send" class="send-btn" type="button" aria-label="Send message" title="Send" data-i18n-aria="sendMessage" data-i18n-title="send" disabled>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
             </button>
           </div>
         </div>
       </div>
-      <footer>Want private local &amp; Circle AI? <a href="https://phasebased.net/releases.html">Download LUCID</a> · Gateways: <a href="https://chat.phasebased.net/">US East</a> · <a href="https://eu.chat.phasebased.net/">EU Frankfurt</a></footer>
+      <footer><span data-i18n="footerLead">Want private local &amp; Circle AI?</span> <a href="https://phasebased.net/releases.html" data-i18n="downloadLucid">Download LUCID</a> · <span data-i18n="gateways">Gateways:</span> <a href="https://chat.phasebased.net/" data-i18n="gwUs">US East</a> · <a href="https://eu.chat.phasebased.net/" data-i18n="gwEu">EU Frankfurt</a></footer>
     </div>
   </main>
 </div>
@@ -586,16 +624,759 @@ const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webK
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
-const themeToggle = byId("theme-toggle");
+const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
 
 const history = [];
 let richTurns = [];
 let currentChatId = null;
+let lastHealth = null;
 let controller = null, loaded = false, webEnabled = false;
 let searchKey = "", searchProvider = "brave";
 let saveChatsEnabled = false;
 let dbPromise = null;
 const textLimit = 16384;
+
+/* Zero-tracking client-side i18n (navigator.languages + manual override, 10 locales, RTL-ready) */
+const LANGS = [
+  ["en", "EN", "English", "ltr"],
+  ["es", "ES", "Español", "ltr"],
+  ["fr", "FR", "Français", "ltr"],
+  ["de", "DE", "Deutsch", "ltr"],
+  ["pt", "PT", "Português", "ltr"],
+  ["it", "IT", "Italiano", "ltr"],
+  ["ja", "JA", "日本語", "ltr"],
+  ["ko", "KO", "한국어", "ltr"],
+  ["zh", "ZH", "简体中文", "ltr"],
+  ["ar", "AR", "العربية", "rtl"],
+];
+const I18N = {
+  en: {
+    pageTitle: "LUCID — Public Pool Chat",
+    chats: "Chats", sidebarAria: "Local chat history", closeHistory: "Close history",
+    saveChatsLabel: "Save chats in browser", saveChatsAria: "Save chats in browser IndexedDB",
+    saveChatsOff: "Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.",
+    saveChatsOn: "On — chats are stored privately in this browser's IndexedDB only. Turning off clears saved chats.",
+    sbEmptyOff: "Local chat saving is off. Enable the switch above to keep conversations in your browser's IndexedDB.",
+    sbEmptyNone: "No saved chats yet. Your conversations will appear here as you chat.",
+    untitledChat: "Untitled chat", deleteChat: "Delete chat", clearHistory: "Clear local history",
+    toggleHistory: "Toggle chat history", chatHistory: "Chat history", newChat: "New chat",
+    pillTitle: "Ephemeral session identity · Cryptographic Ed25519 receipts",
+    pillText: "Public Pool · Pseudonymous",
+    language: "Language", switchThemeAria: "Toggle light or dark theme", switchTheme: "Switch theme",
+    getLucid: "Get LUCID",
+    privacyNoticeAria: "Privacy notice",
+    privacyNotice: "Zero login, zero prompt logging. Prompts run on volunteer LUCID community nodes with cryptographic receipts — volunteer providers can see your prompt; do not share sensitive data.",
+    close: "Close", dismissNotice: "Dismiss privacy notice", transcriptAria: "Chat transcript",
+    heroTitle: "Ask the community.",
+    heroSub: "Live, cryptographically verified AI on the LUCID Public Pool. No account required.",
+    searchProvider: "Search provider", apiKey: "API key",
+    keyPlaceholder: "Optional API key (kept in this tab only)",
+    saveForTab: "Save for tab", clear: "Clear",
+    keyNote: "Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.",
+    message: "Message", askAnything: "Ask anything…", yourMessage: "Your message",
+    chooseModel: "Choose public model", loadingModels: "Loading models…",
+    availableModels: "Available public models", publicPoolModels: "Public Pool Models",
+    noPublicModels: "No public models", waitingModels: "Waiting for models…",
+    webToggleTitle: "Search the public web or fetch HTTPS URLs in your message via the gateway",
+    web: "Web", keyBtnTitle: "Optional bring-your-own Brave or Tavily search key (this tab only)", key: "Key",
+    connecting: "Connecting…", stopGenerating: "Stop generating", stop: "Stop",
+    sendMessage: "Send message", send: "Send",
+    footerLead: "Want private local & Circle AI?", downloadLucid: "Download LUCID",
+    gateways: "Gateways:", gwUs: "US East", gwEu: "EU Frankfurt",
+    you: "You", copy: "Copy", copied: "Copied",
+    modelReasoning: "Model reasoning", thinking: "Thinking…",
+    chatLimit: "Chat limit reached — start a new chat.",
+    searchingWebChip: "Public Pool · Searching web…",
+    streamingPendingChip: "Public Pool · Streaming · Receipt pending",
+    searchingWeb: "Searching web…", streaming: "Streaming…",
+    publicPool: "Public Pool",
+    receiptVerified: "Receipt Verified", canaryQualified: "Canary Qualified",
+    spotChecked: "Spot-Checked", unverified: "Unverified",
+    receiptTitle: "Cryptographically signed Ed25519 execution receipt verified by this gateway",
+    errDropped: "Connection to the volunteer provider dropped mid-response.",
+    errRateLimit: "Rate limit reached — wait a few seconds and click Retry.",
+    errTimeout: "The volunteer provider took too long to respond (it may be waking up or loading the model) — click Retry or pick another model.",
+    errUnavailable: "No volunteer provider for this model is ready right now — click Retry or pick another model.",
+    errUnreachable: "Couldn't reach a verified Public Pool provider for this model — click Retry or switch models.",
+    errDroppedEarly: "Connection to the volunteer provider dropped before finishing — click Retry to try again.",
+    errStopped: "Generation stopped.",
+    errNetwork: "Network connection to the gateway was interrupted — click Retry to try again.",
+    incompleteChip: "Public Pool · Unverified · Incomplete",
+    errNoReply: "No response received from the volunteer provider — click Retry or try another model.",
+    retry: "Retry",
+    webOnTabKey: "Web on (tab key)", webOn: "Web on", tabKeySaved: "Tab key saved", keyCleared: "Key cleared",
+    clusterVerified: "Cluster Verified",
+    clusterVerifiedTitle: "Cryptographically verified LUCID Public Pool cluster",
+    pooledGpuTb: "{v} TB pooled GPU", pooledGpuGb: "{v} GB pooled GPU",
+    providers: {one: "{n} provider", other: "{n} providers"},
+    models: {one: "{n} model", other: "{n} models"},
+  },
+  es: {
+    pageTitle: "LUCID — Chat del Pool Público",
+    chats: "Chats", sidebarAria: "Historial local de chats", closeHistory: "Cerrar historial",
+    saveChatsLabel: "Guardar chats en el navegador", saveChatsAria: "Guardar chats en IndexedDB del navegador",
+    saveChatsOff: "Desactivado por defecto. Actívalo para guardar conversaciones localmente en la base de datos de este navegador (IndexedDB). Nada se guarda en el servidor.",
+    saveChatsOn: "Activado — los chats se guardan en privado solo en IndexedDB de este navegador. Al desactivarlo se borran.",
+    sbEmptyOff: "El guardado local está desactivado. Activa el interruptor de arriba para guardar conversaciones en tu navegador.",
+    sbEmptyNone: "Aún no hay chats guardados. Tus conversaciones aparecerán aquí.",
+    untitledChat: "Chat sin título", deleteChat: "Eliminar chat", clearHistory: "Borrar historial local",
+    toggleHistory: "Mostrar u ocultar historial", chatHistory: "Historial de chats", newChat: "Nuevo chat",
+    pillTitle: "Identidad de sesión efímera · Recibos criptográficos Ed25519",
+    pillText: "Pool Público · Seudónimo",
+    language: "Idioma", switchThemeAria: "Cambiar tema claro u oscuro", switchTheme: "Cambiar tema",
+    getLucid: "Obtener LUCID",
+    privacyNoticeAria: "Aviso de privacidad",
+    privacyNotice: "Sin registro ni guardado de mensajes. Tus consultas se ejecutan en nodos voluntarios de la comunidad LUCID con recibos criptográficos — los nodos pueden ver tu mensaje; no compartas datos sensibles.",
+    close: "Cerrar", dismissNotice: "Cerrar aviso de privacidad", transcriptAria: "Conversación",
+    heroTitle: "Pregunta a la comunidad.",
+    heroSub: "IA en vivo verificada criptográficamente en el Pool Público de LUCID. Sin cuenta.",
+    searchProvider: "Proveedor de búsqueda", apiKey: "Clave API",
+    keyPlaceholder: "Clave API opcional (solo en esta pestaña)",
+    saveForTab: "Guardar en pestaña", clear: "Borrar",
+    keyNote: "Usa tu propia clave de Brave o Tavily para resultados web completos. Solo se guarda en esta pestaña (sessionStorage) — nunca en el servidor, sin registros y nunca se envía a los nodos de IA.",
+    message: "Mensaje", askAnything: "Pregunta lo que quieras…", yourMessage: "Tu mensaje",
+    chooseModel: "Elegir modelo público", loadingModels: "Cargando modelos…",
+    availableModels: "Modelos públicos disponibles", publicPoolModels: "Modelos del Pool Público",
+    noPublicModels: "Sin modelos públicos", waitingModels: "Esperando modelos…",
+    webToggleTitle: "Buscar en la web pública o leer URLs HTTPS de tu mensaje a través de la pasarela",
+    web: "Web", keyBtnTitle: "Clave opcional de Brave o Tavily (solo en esta pestaña)", key: "Clave",
+    connecting: "Conectando…", stopGenerating: "Detener generación", stop: "Detener",
+    sendMessage: "Enviar mensaje", send: "Enviar",
+    footerLead: "¿Quieres IA privada local y en círculo?", downloadLucid: "Descargar LUCID",
+    gateways: "Pasarelas:", gwUs: "EE. UU. Este", gwEu: "UE Fráncfort",
+    you: "Tú", copy: "Copiar", copied: "Copiado",
+    modelReasoning: "Razonamiento del modelo", thinking: "Pensando…",
+    chatLimit: "Límite del chat alcanzado — inicia un nuevo chat.",
+    searchingWebChip: "Pool Público · Buscando en la web…",
+    streamingPendingChip: "Pool Público · Transmitiendo · Recibo pendiente",
+    searchingWeb: "Buscando en la web…", streaming: "Transmitiendo…",
+    publicPool: "Pool Público",
+    receiptVerified: "Recibo verificado", canaryQualified: "Canario verificado",
+    spotChecked: "Comprobado", unverified: "Sin verificar",
+    receiptTitle: "Recibo criptográfico Ed25519 verificado por esta pasarela",
+    errDropped: "Se perdió la conexión con el nodo voluntario a mitad de la respuesta.",
+    errRateLimit: "Límite de velocidad alcanzado — espera unos segundos y pulsa Reintentar.",
+    errTimeout: "El nodo voluntario tardó demasiado en responder — pulsa Reintentar o elige otro modelo.",
+    errUnavailable: "No hay ningún nodo voluntario listo para este modelo ahora — pulsa Reintentar o elige otro.",
+    errUnreachable: "No se pudo conectar con un nodo verificado del Pool Público — pulsa Reintentar o cambia de modelo.",
+    errDroppedEarly: "La conexión con el nodo voluntario se cortó antes de terminar — pulsa Reintentar.",
+    errStopped: "Generación detenida.",
+    errNetwork: "Se interrumpió la conexión con la pasarela — pulsa Reintentar.",
+    incompleteChip: "Pool Público · Sin verificar · Incompleto",
+    errNoReply: "No se recibió respuesta del nodo voluntario — pulsa Reintentar o prueba otro modelo.",
+    retry: "Reintentar",
+    webOnTabKey: "Web activa (clave local)", webOn: "Web activa", tabKeySaved: "Clave guardada", keyCleared: "Clave borrada",
+    clusterVerified: "Clúster verificado",
+    clusterVerifiedTitle: "Clúster del Pool Público de LUCID verificado criptográficamente",
+    pooledGpuTb: "{v} TB de GPU compartida", pooledGpuGb: "{v} GB de GPU compartida",
+    providers: {one: "{n} proveedor", other: "{n} proveedores"},
+    models: {one: "{n} modelo", other: "{n} modelos"},
+  },
+  fr: {
+    pageTitle: "LUCID — Chat du Pool Public",
+    chats: "Discussions", sidebarAria: "Historique local des discussions", closeHistory: "Fermer l'historique",
+    saveChatsLabel: "Enregistrer dans le navigateur", saveChatsAria: "Enregistrer les discussions dans IndexedDB",
+    saveChatsOff: "Désactivé par défaut. Activez pour stocker les conversations localement dans ce navigateur (IndexedDB). Rien n'est jamais enregistré sur le serveur.",
+    saveChatsOn: "Activé — les discussions restent en privé dans IndexedDB de ce navigateur. Désactiver efface l'historique.",
+    sbEmptyOff: "La sauvegarde locale est désactivée. Activez l'option ci-dessus pour conserver vos discussions dans ce navigateur.",
+    sbEmptyNone: "Aucune discussion enregistrée. Vos échanges apparaîtront ici.",
+    untitledChat: "Discussion sans titre", deleteChat: "Supprimer la discussion", clearHistory: "Effacer l'historique local",
+    toggleHistory: "Afficher ou masquer l'historique", chatHistory: "Historique", newChat: "Nouvelle discussion",
+    pillTitle: "Identité éphémère · Reçus cryptographiques Ed25519",
+    pillText: "Pool Public · Pseudonyme",
+    language: "Langue", switchThemeAria: "Changer de thème clair ou sombre", switchTheme: "Changer de thème",
+    getLucid: "Télécharger LUCID",
+    privacyNoticeAria: "Avis de confidentialité",
+    privacyNotice: "Sans compte, sans journalisation. Les requêtes tournent sur des nœuds volontaires LUCID avec reçus cryptographiques — les fournisseurs voient votre message ; ne partagez aucune donnée sensible.",
+    close: "Fermer", dismissNotice: "Fermer l'avis", transcriptAria: "Transcription",
+    heroTitle: "Demandez à la communauté.",
+    heroSub: "IA en direct, vérifiée cryptographiquement sur le Pool Public LUCID. Sans inscription.",
+    searchProvider: "Moteur de recherche", apiKey: "Clé API",
+    keyPlaceholder: "Clé API facultative (cet onglet uniquement)",
+    saveForTab: "Garder pour l'onglet", clear: "Effacer",
+    keyNote: "Utilisez votre propre clé Brave ou Tavily pour une recherche web complète. Conservée uniquement dans cet onglet (sessionStorage) — jamais stockée, jamais journalisée, jamais transmise aux pairs IA.",
+    message: "Message", askAnything: "Posez votre question…", yourMessage: "Votre message",
+    chooseModel: "Choisir un modèle public", loadingModels: "Chargement des modèles…",
+    availableModels: "Modèles publics disponibles", publicPoolModels: "Modèles du Pool Public",
+    noPublicModels: "Aucun modèle public", waitingModels: "En attente de modèles…",
+    webToggleTitle: "Rechercher sur le web ou lire les URL HTTPS de votre message via la passerelle",
+    web: "Web", keyBtnTitle: "Clé API Brave ou Tavily facultative (cet onglet uniquement)", key: "Clé",
+    connecting: "Connexion…", stopGenerating: "Arrêter la génération", stop: "Arrêter",
+    sendMessage: "Envoyer le message", send: "Envoyer",
+    footerLead: "Envie d'une IA privée locale et en cercle ?", downloadLucid: "Télécharger LUCID",
+    gateways: "Passerelles :", gwUs: "US Est", gwEu: "UE Francfort",
+    you: "Vous", copy: "Copier", copied: "Copié",
+    modelReasoning: "Raisonnement du modèle", thinking: "Réflexion…",
+    chatLimit: "Limite atteinte — démarrez une nouvelle discussion.",
+    searchingWebChip: "Pool Public · Recherche web…",
+    streamingPendingChip: "Pool Public · En cours · Reçu en attente",
+    searchingWeb: "Recherche web…", streaming: "Réception…",
+    publicPool: "Pool Public",
+    receiptVerified: "Reçu vérifié", canaryQualified: "Canari qualifié",
+    spotChecked: "Vérifié par sondage", unverified: "Non vérifié",
+    receiptTitle: "Reçu d'exécution Ed25519 vérifié par cette passerelle",
+    errDropped: "La connexion au nœud volontaire a été interrompue en cours de réponse.",
+    errRateLimit: "Limite de fréquence atteinte — patientez quelques secondes et réessayez.",
+    errTimeout: "Le nœud volontaire a mis trop de temps à répondre — réessayez ou changez de modèle.",
+    errUnavailable: "Aucun nœud volontaire n'est prêt pour ce modèle — réessayez ou choisissez-en un autre.",
+    errUnreachable: "Impossible de joindre un fournisseur vérifié — réessayez ou changez de modèle.",
+    errDroppedEarly: "La connexion au nœud volontaire a coupé avant la fin — cliquez sur Réessayer.",
+    errStopped: "Génération arrêtée.",
+    errNetwork: "Connexion réseau interrompue avec la passerelle — cliquez sur Réessayer.",
+    incompleteChip: "Pool Public · Non vérifié · Incomplet",
+    errNoReply: "Aucune réponse reçue du nœud volontaire — réessayez ou essayez un autre modèle.",
+    retry: "Réessayer",
+    webOnTabKey: "Web actif (clé d'onglet)", webOn: "Web actif", tabKeySaved: "Clé enregistrée", keyCleared: "Clé effacée",
+    clusterVerified: "Cluster vérifié",
+    clusterVerifiedTitle: "Cluster du Pool Public LUCID vérifié cryptographiquement",
+    pooledGpuTb: "{v} To de GPU mutualisé", pooledGpuGb: "{v} Go de GPU mutualisé",
+    providers: {one: "{n} fournisseur", other: "{n} fournisseurs"},
+    models: {one: "{n} modèle", other: "{n} modèles"},
+  },
+  de: {
+    pageTitle: "LUCID — Public-Pool-Chat",
+    chats: "Chats", sidebarAria: "Lokaler Chatverlauf", closeHistory: "Verlauf schließen",
+    saveChatsLabel: "Chats im Browser speichern", saveChatsAria: "Chats in Browser-IndexedDB speichern",
+    saveChatsOff: "Standardmäßig aus. Aktivieren, um Chats lokal in der Datenbank dieses Browsers (IndexedDB) zu speichern. Auf dem Server wird nichts gespeichert.",
+    saveChatsOn: "An — Chats werden privat nur in IndexedDB dieses Browsers gespeichert. Ausschalten löscht sie.",
+    sbEmptyOff: "Lokales Speichern ist aus. Schalte den Regler oben ein, um Chats in deinem Browser zu behalten.",
+    sbEmptyNone: "Noch keine gespeicherten Chats. Deine Unterhaltungen erscheinen hier.",
+    untitledChat: "Unbenannter Chat", deleteChat: "Chat löschen", clearHistory: "Lokalen Verlauf löschen",
+    toggleHistory: "Chatverlauf umschalten", chatHistory: "Chatverlauf", newChat: "Neuer Chat",
+    pillTitle: "Flüchtige Sitzungsidentität · Kryptografische Ed25519-Quittungen",
+    pillText: "Public Pool · Pseudonym",
+    language: "Sprache", switchThemeAria: "Helles oder dunkles Design umschalten", switchTheme: "Design wechseln",
+    getLucid: "LUCID holen",
+    privacyNoticeAria: "Datenschutzhinweis",
+    privacyNotice: "Kein Login, kein Prompt-Logging. Anfragen laufen auf freiwilligen LUCID-Community-Knoten mit kryptografischen Quittungen — Anbieter können deinen Prompt sehen; keine sensiblen Daten teilen.",
+    close: "Schließen", dismissNotice: "Hinweis schließen", transcriptAria: "Chatverlauf",
+    heroTitle: "Frag die Community.",
+    heroSub: "Kryptografisch verifizierte KI live im LUCID Public Pool. Ohne Konto.",
+    searchProvider: "Suchanbieter", apiKey: "API-Schlüssel",
+    keyPlaceholder: "Optionaler API-Schlüssel (nur dieser Tab)",
+    saveForTab: "Für Tab speichern", clear: "Löschen",
+    keyNote: "Nutze deinen eigenen Brave- oder Tavily-Schlüssel für vollständige Websuche. Nur in diesem Tab (sessionStorage) — niemals auf dem Gateway gespeichert, protokolliert oder an KI-Peers gesendet.",
+    message: "Nachricht", askAnything: "Frag irgendwas…", yourMessage: "Deine Nachricht",
+    chooseModel: "Öffentliches Modell wählen", loadingModels: "Lade Modelle…",
+    availableModels: "Verfügbare öffentliche Modelle", publicPoolModels: "Public-Pool-Modelle",
+    noPublicModels: "Keine öffentlichen Modelle", waitingModels: "Warte auf Modelle…",
+    webToggleTitle: "Im Web suchen oder HTTPS-URLs deiner Nachricht über das Gateway abrufen",
+    web: "Web", keyBtnTitle: "Optionaler eigener Brave- oder Tavily-Schlüssel (nur dieser Tab)", key: "Schlüssel",
+    connecting: "Verbinde…", stopGenerating: "Generierung stoppen", stop: "Stopp",
+    sendMessage: "Nachricht senden", send: "Senden",
+    footerLead: "Private lokale & Circle-KI gewünscht?", downloadLucid: "LUCID laden",
+    gateways: "Gateways:", gwUs: "US Ost", gwEu: "EU Frankfurt",
+    you: "Du", copy: "Kopieren", copied: "Kopiert",
+    modelReasoning: "Gedankengang", thinking: "Denkt nach…",
+    chatLimit: "Chat-Limit erreicht — starte einen neuen Chat.",
+    searchingWebChip: "Public Pool · Durchsucht das Web…",
+    streamingPendingChip: "Public Pool · Streamt · Quittung ausstehend",
+    searchingWeb: "Websuche läuft…", streaming: "Antwortet…",
+    publicPool: "Public Pool",
+    receiptVerified: "Quittung verifiziert", canaryQualified: "Canary-geprüft",
+    spotChecked: "Stichprobengeprüft", unverified: "Unverifiziert",
+    receiptTitle: "Kryptografisch signierte Ed25519-Quittung von diesem Gateway verifiziert",
+    errDropped: "Verbindung zum freiwilligen Anbieter mitten in der Antwort abgebrochen.",
+    errRateLimit: "Ratenlimit erreicht — warte kurz und klicke auf Erneut versuchen.",
+    errTimeout: "Der freiwillige Anbieter hat zu lange gebraucht — erneut versuchen oder anderes Modell wählen.",
+    errUnavailable: "Kein freiwilliger Anbieter für dieses Modell bereit — erneut versuchen oder anderes Modell wählen.",
+    errUnreachable: "Kein verifizierter Public-Pool-Anbieter erreichbar — erneut versuchen oder Modell wechseln.",
+    errDroppedEarly: "Verbindung zum Anbieter vor Abschluss getrennt — klicke auf Erneut versuchen.",
+    errStopped: "Generierung gestoppt.",
+    errNetwork: "Netzwerkverbindung zum Gateway unterbrochen — klicke auf Erneut versuchen.",
+    incompleteChip: "Public Pool · Unverifiziert · Unvollständig",
+    errNoReply: "Keine Antwort vom freiwilligen Anbieter erhalten — erneut versuchen oder anderes Modell testen.",
+    retry: "Erneut versuchen",
+    webOnTabKey: "Web an (Tab-Schlüssel)", webOn: "Web an", tabKeySaved: "Schlüssel gespeichert", keyCleared: "Schlüssel gelöscht",
+    clusterVerified: "Cluster verifiziert",
+    clusterVerifiedTitle: "Kryptografisch verifizierter LUCID-Public-Pool-Cluster",
+    pooledGpuTb: "{v} TB gepoolte GPU", pooledGpuGb: "{v} GB gepoolte GPU",
+    providers: {one: "{n} Anbieter", other: "{n} Anbieter"},
+    models: {one: "{n} Modell", other: "{n} Modelle"},
+  },
+  pt: {
+    pageTitle: "LUCID — Chat do Pool Público",
+    chats: "Conversas", sidebarAria: "Histórico local de conversas", closeHistory: "Fechar histórico",
+    saveChatsLabel: "Salvar chats no navegador", saveChatsAria: "Salvar chats no IndexedDB do navegador",
+    saveChatsOff: "Desativado por padrão. Ative para guardar conversas localmente no banco de dados deste navegador (IndexedDB). Nada é salvo no servidor.",
+    saveChatsOn: "Ativado — conversas salvas em privado apenas no IndexedDB deste navegador. Desativar apaga tudo.",
+    sbEmptyOff: "O salvamento local está desativado. Ative a opção acima para manter conversas no seu navegador.",
+    sbEmptyNone: "Nenhuma conversa salva ainda. Seus chats aparecerão aqui.",
+    untitledChat: "Conversa sem título", deleteChat: "Excluir conversa", clearHistory: "Limpar histórico local",
+    toggleHistory: "Alternar histórico", chatHistory: "Histórico", newChat: "Nova conversa",
+    pillTitle: "Identidade efêmera · Recibos criptográficos Ed25519",
+    pillText: "Pool Público · Pseudônimo",
+    language: "Idioma", switchThemeAria: "Alternar tema claro ou escuro", switchTheme: "Alternar tema",
+    getLucid: "Baixar LUCID",
+    privacyNoticeAria: "Aviso de privacidade",
+    privacyNotice: "Sem login, sem registro de mensagens. Seus prompts rodam em nós voluntários da comunidade LUCID com recibos criptográficos — os provedores podem ver seu prompt; não envie dados sensíveis.",
+    close: "Fechar", dismissNotice: "Fechar aviso", transcriptAria: "Transcrição do chat",
+    heroTitle: "Pergunte à comunidade.",
+    heroSub: "IA ao vivo verificada criptograficamente no Pool Público LUCID. Sem conta.",
+    searchProvider: "Provedor de busca", apiKey: "Chave de API",
+    keyPlaceholder: "Chave de API opcional (apenas nesta aba)",
+    saveForTab: "Salvar na aba", clear: "Limpar",
+    keyNote: "Traga sua chave Brave ou Tavily para busca web completa. Mantida só nesta aba (sessionStorage) — nunca armazenada no gateway, sem logs e nunca enviada aos nós de IA.",
+    message: "Mensagem", askAnything: "Pergunte qualquer coisa…", yourMessage: "Sua mensagem",
+    chooseModel: "Escolher modelo público", loadingModels: "Carregando modelos…",
+    availableModels: "Modelos públicos disponíveis", publicPoolModels: "Modelos do Pool Público",
+    noPublicModels: "Sem modelos públicos", waitingModels: "Aguardando modelos…",
+    webToggleTitle: "Pesquisar na web pública ou buscar URLs HTTPS da mensagem pelo gateway",
+    web: "Web", keyBtnTitle: "Chave opcional Brave ou Tavily (apenas nesta aba)", key: "Chave",
+    connecting: "Conectando…", stopGenerating: "Parar geração", stop: "Parar",
+    sendMessage: "Enviar mensagem", send: "Enviar",
+    footerLead: "Quer IA privada local e em círculo?", downloadLucid: "Baixar LUCID",
+    gateways: "Gateways:", gwUs: "EUA Leste", gwEu: "UE Frankfurt",
+    you: "Você", copy: "Copiar", copied: "Copiado",
+    modelReasoning: "Raciocínio do modelo", thinking: "Pensando…",
+    chatLimit: "Limite do chat atingido — inicie uma nova conversa.",
+    searchingWebChip: "Pool Público · Pesquisando na web…",
+    streamingPendingChip: "Pool Público · Transmitindo · Recibo pendente",
+    searchingWeb: "Pesquisando…", streaming: "Transmitindo…",
+    publicPool: "Pool Público",
+    receiptVerified: "Recibo verificado", canaryQualified: "Canário qualificado",
+    spotChecked: "Verificado", unverified: "Não verificado",
+    receiptTitle: "Recibo criptográfico Ed25519 verificado por este gateway",
+    errDropped: "A conexão com o provedor voluntário caiu durante a resposta.",
+    errRateLimit: "Limite atingido — aguarde alguns segundos e clique em Tentar novamente.",
+    errTimeout: "O provedor voluntário demorou demais — tente novamente ou escolha outro modelo.",
+    errUnavailable: "Nenhum provedor voluntário pronto para este modelo — tente novamente ou troque de modelo.",
+    errUnreachable: "Não foi possível alcançar um provedor verificado — tente novamente ou troque de modelo.",
+    errDroppedEarly: "A conexão caiu antes de concluir — clique em Tentar novamente.",
+    errStopped: "Geração interrompida.",
+    errNetwork: "Conexão de rede com o gateway interrompida — clique em Tentar novamente.",
+    incompleteChip: "Pool Público · Não verificado · Incompleto",
+    errNoReply: "Nenhuma resposta recebida do provedor voluntário — tente novamente ou escolha outro modelo.",
+    retry: "Tentar novamente",
+    webOnTabKey: "Web ativa (chave da aba)", webOn: "Web ativa", tabKeySaved: "Chave salva", keyCleared: "Chave removida",
+    clusterVerified: "Cluster verificado",
+    clusterVerifiedTitle: "Cluster do Pool Público LUCID verificado criptograficamente",
+    pooledGpuTb: "{v} TB de GPU combinada", pooledGpuGb: "{v} GB de GPU combinada",
+    providers: {one: "{n} provedor", other: "{n} provedores"},
+    models: {one: "{n} modelo", other: "{n} modelos"},
+  },
+  it: {
+    pageTitle: "LUCID — Chat del Pool Pubblico",
+    chats: "Chat", sidebarAria: "Cronologia locale delle chat", closeHistory: "Chiudi cronologia",
+    saveChatsLabel: "Salva chat nel browser", saveChatsAria: "Salva chat in IndexedDB del browser",
+    saveChatsOff: "Disattivato per impostazione predefinita. Attiva per salvare le chat localmente in questo browser (IndexedDB). Nulla viene salvato sul server.",
+    saveChatsOn: "Attivo — le chat restano private solo in IndexedDB di questo browser. Disattivare cancella tutto.",
+    sbEmptyOff: "Il salvataggio locale è disattivato. Attiva l'interruttore sopra per conservare le conversazioni.",
+    sbEmptyNone: "Nessuna chat salvata. Le tue conversazioni appariranno qui.",
+    untitledChat: "Chat senza titolo", deleteChat: "Elimina chat", clearHistory: "Cancella cronologia locale",
+    toggleHistory: "Mostra o nascondi cronologia", chatHistory: "Cronologia", newChat: "Nuova chat",
+    pillTitle: "Identità effimera · Ricevute crittografiche Ed25519",
+    pillText: "Pool Pubblico · Pseudonimo",
+    language: "Lingua", switchThemeAria: "Cambia tema chiaro o scuro", switchTheme: "Cambia tema",
+    getLucid: "Scarica LUCID",
+    privacyNoticeAria: "Avviso sulla privacy",
+    privacyNotice: "Nessun accesso, nessun log dei prompt. I prompt girano su nodi volontari LUCID con ricevute crittografiche — i nodi possono leggere il tuo prompt; non condividere dati sensibili.",
+    close: "Chiudi", dismissNotice: "Chiudi avviso", transcriptAria: "Trascrizione chat",
+    heroTitle: "Chiedi alla community.",
+    heroSub: "IA dal vivo verificata crittograficamente sul Pool Pubblico LUCID. Senza account.",
+    searchProvider: "Motore di ricerca", apiKey: "Chiave API",
+    keyPlaceholder: "Chiave API opzionale (solo questa scheda)",
+    saveForTab: "Salva per scheda", clear: "Cancella",
+    keyNote: "Usa la tua chiave Brave o Tavily per risultati web completi. Conservata solo in questa scheda (sessionStorage) — mai sul gateway, mai registrata e mai inviata ai peer IA.",
+    message: "Messaggio", askAnything: "Chiedi qualsiasi cosa…", yourMessage: "Il tuo messaggio",
+    chooseModel: "Scegli modello pubblico", loadingModels: "Caricamento modelli…",
+    availableModels: "Modelli pubblici disponibili", publicPoolModels: "Modelli del Pool Pubblico",
+    noPublicModels: "Nessun modello pubblico", waitingModels: "In attesa di modelli…",
+    webToggleTitle: "Cerca sul web o recupera URL HTTPS del messaggio tramite il gateway",
+    web: "Web", keyBtnTitle: "Chiave API Brave o Tavily opzionale (solo questa scheda)", key: "Chiave",
+    connecting: "Connessione…", stopGenerating: "Ferma generazione", stop: "Ferma",
+    sendMessage: "Invia messaggio", send: "Invia",
+    footerLead: "Vuoi IA privata locale e in cerchia?", downloadLucid: "Scarica LUCID",
+    gateways: "Gateway:", gwUs: "USA Est", gwEu: "UE Francoforte",
+    you: "Tu", copy: "Copia", copied: "Copiato",
+    modelReasoning: "Ragionamento del modello", thinking: "Sta pensando…",
+    chatLimit: "Limite chat raggiunto — avvia una nuova chat.",
+    searchingWebChip: "Pool Pubblico · Ricerca web…",
+    streamingPendingChip: "Pool Pubblico · Streaming · Ricevuta in attesa",
+    searchingWeb: "Ricerca web…", streaming: "In corso…",
+    publicPool: "Pool Pubblico",
+    receiptVerified: "Ricevuta verificata", canaryQualified: "Canary verificato",
+    spotChecked: "Verificato a campione", unverified: "Non verificato",
+    receiptTitle: "Ricevuta crittografica Ed25519 verificata da questo gateway",
+    errDropped: "Connessione al nodo volontario persa durante la risposta.",
+    errRateLimit: "Limite raggiunto — attendi qualche secondo e premi Riprova.",
+    errTimeout: "Il nodo volontario ha impiegato troppo tempo — riprova o cambia modello.",
+    errUnavailable: "Nessun nodo volontario pronto per questo modello — riprova o scegline un altro.",
+    errUnreachable: "Impossibile raggiungere un nodo verificato — riprova o cambia modello.",
+    errDroppedEarly: "La connessione si è interrotta prima del termine — premi Riprova.",
+    errStopped: "Generazione interrotta.",
+    errNetwork: "Connessione di rete al gateway interrotta — premi Riprova.",
+    incompleteChip: "Pool Pubblico · Non verificato · Incompleto",
+    errNoReply: "Nessuna risposta ricevuta dal nodo volontario — riprova o prova un altro modello.",
+    retry: "Riprova",
+    webOnTabKey: "Web attivo (chiave scheda)", webOn: "Web attivo", tabKeySaved: "Chiave salvata", keyCleared: "Chiave rimossa",
+    clusterVerified: "Cluster verificato",
+    clusterVerifiedTitle: "Cluster del Pool Pubblico LUCID verificato crittograficamente",
+    pooledGpuTb: "{v} TB di GPU condivisa", pooledGpuGb: "{v} GB di GPU condivisa",
+    providers: {one: "{n} nodo", other: "{n} nodi"},
+    models: {one: "{n} modello", other: "{n} modelli"},
+  },
+  ja: {
+    pageTitle: "LUCID — パブリックプール・チャット",
+    chats: "チャット", sidebarAria: "ローカルのチャット履歴", closeHistory: "履歴を閉じる",
+    saveChatsLabel: "ブラウザに履歴を保存", saveChatsAria: "ブラウザのIndexedDBにチャットを保存",
+    saveChatsOff: "初期状態はオフです。オンにするとこのブラウザ内（IndexedDB）のみに会話が保存されます。サーバーには一切保存されません。",
+    saveChatsOn: "オン — 会話はこのブラウザのIndexedDBのみに保存されます。オフにすると消去されます。",
+    sbEmptyOff: "ローカル保存はオフです。上のスイッチをオンにするとこのブラウザに会話を保存できます。",
+    sbEmptyNone: "保存されたチャットはまだありません。",
+    untitledChat: "無題のチャット", deleteChat: "チャットを削除", clearHistory: "ローカル履歴を消去",
+    toggleHistory: "チャット履歴を切り替え", chatHistory: "チャット履歴", newChat: "新しいチャット",
+    pillTitle: "一時セッションID · Ed25519 暗号レシート",
+    pillText: "パブリックプール · 匿名",
+    language: "言語", switchThemeAria: "ライト・ダークテーマを切り替え", switchTheme: "テーマ切替",
+    getLucid: "LUCID を入手",
+    privacyNoticeAria: "プライバシー通知",
+    privacyNotice: "ログイン不要・プロンプト記録なし。プロンプトは暗号レシート付きのボランティアLUCIDノードで処理されます。ノード提供者はプロンプトを閲覧できるため、機密情報は入力しないでください。",
+    close: "閉じる", dismissNotice: "通知を閉じる", transcriptAria: "チャット内容",
+    heroTitle: "コミュニティに聞く。",
+    heroSub: "LUCIDパブリックプールの暗号検証済みAI。アカウント不要。",
+    searchProvider: "検索プロバイダー", apiKey: "APIキー",
+    keyPlaceholder: "任意のAPIキー（このタブ内のみ保持）",
+    saveForTab: "タブに保存", clear: "クリア",
+    keyNote: "Brave または Tavily のAPIキーでフルWeb検索が利用できます。このタブ（sessionStorage）のみに保持され、ゲートウェイ保存・ログ記録・AIピア送信は一切行われません。",
+    message: "メッセージ", askAnything: "何でも聞いてください…", yourMessage: "メッセージを入力",
+    chooseModel: "公開モデルを選択", loadingModels: "モデル読み込み中…",
+    availableModels: "利用可能な公開モデル", publicPoolModels: "パブリックプール・モデル",
+    noPublicModels: "利用可能なモデルなし", waitingModels: "モデル待機中…",
+    webToggleTitle: "ゲートウェイ経由で公開Web検索またはHTTPS URLを取得",
+    web: "Web", keyBtnTitle: "任意のBrave/Tavily検索キー（このタブのみ）", key: "キー",
+    connecting: "接続中…", stopGenerating: "生成を停止", stop: "停止",
+    sendMessage: "送信", send: "送信",
+    footerLead: "ローカルやサークルでプライベートAIを使うには？", downloadLucid: "LUCIDをダウンロード",
+    gateways: "ゲートウェイ:", gwUs: "米国東部", gwEu: "欧州フランクフルト",
+    you: "あなた", copy: "コピー", copied: "コピー済み",
+    modelReasoning: "モデルの推論", thinking: "思考中…",
+    chatLimit: "チャット上限に達しました — 新しいチャットを開始してください。",
+    searchingWebChip: "パブリックプール · Web検索中…",
+    streamingPendingChip: "パブリックプール · 受信中 · レシート確認待ち",
+    searchingWeb: "Web検索中…", streaming: "受信中…",
+    publicPool: "パブリックプール",
+    receiptVerified: "レシート検証済み", canaryQualified: "カナリア検証済み",
+    spotChecked: "スポット検査済み", unverified: "未検証",
+    receiptTitle: "このゲートウェイで検証されたEd25519暗号実行レシート",
+    errDropped: "応答の途中でボランティアノードとの接続が切断されました。",
+    errRateLimit: "レート制限に達しました — 数秒待って再試行してください。",
+    errTimeout: "ボランティアノードの応答がタイムアウトしました — 再試行するか別のモデルを選んでください。",
+    errUnavailable: "現在このモデルに対応できるノードがありません — 再試行するか別のモデルを選んでください。",
+    errUnreachable: "検証済みノードに接続できませんでした — 再試行するかモデルを切り替えてください。",
+    errDroppedEarly: "完了前にボランティアノードとの接続が切れました — 再試行してください。",
+    errStopped: "生成を停止しました。",
+    errNetwork: "ゲートウェイとの接続が中断されました — 再試行してください。",
+    incompleteChip: "パブリックプール · 未検証 · 未完了",
+    errNoReply: "ボランティアノードから応答がありませんでした — 再試行するか別のモデルをお試しください。",
+    retry: "再試行",
+    webOnTabKey: "Webオン（タブキー）", webOn: "Webオン", tabKeySaved: "キーを保存しました", keyCleared: "キーを消去しました",
+    clusterVerified: "クラスター検証済み",
+    clusterVerifiedTitle: "暗号検証済みLUCIDパブリックプール・クラスター",
+    pooledGpuTb: "共有GPU {v} TB", pooledGpuGb: "共有GPU {v} GB",
+    providers: {other: "{n} ノード"},
+    models: {other: "{n} モデル"},
+  },
+  ko: {
+    pageTitle: "LUCID — 퍼블릭 풀 채팅",
+    chats: "채팅", sidebarAria: "로컬 채팅 기록", closeHistory: "기록 닫기",
+    saveChatsLabel: "브라우저에 채팅 저장", saveChatsAria: "브라우저 IndexedDB에 채팅 저장",
+    saveChatsOff: "기본값은 꺼짐입니다. 켜면 이 브라우저(IndexedDB)에만 대화가 저장되며 서버에는 저장되지 않습니다.",
+    saveChatsOn: "켜짐 — 대화는 이 브라우저의 IndexedDB에만 비공개로 저장됩니다. 끄면 모두 삭제됩니다.",
+    sbEmptyOff: "로컬 저장이 꺼져 있습니다. 위 스위치를 켜면 브라우저에 대화를 보관할 수 있습니다.",
+    sbEmptyNone: "저장된 채팅이 아직 없습니다.",
+    untitledChat: "제목 없는 채팅", deleteChat: "채팅 삭제", clearHistory: "로컬 기록 지우기",
+    toggleHistory: "채팅 기록 열기/닫기", chatHistory: "채팅 기록", newChat: "새 채팅",
+    pillTitle: "임시 세션 ID · Ed25519 암호화 영수증",
+    pillText: "퍼블릭 풀 · 익명",
+    language: "언어", switchThemeAria: "라이트/다크 테마 전환", switchTheme: "테마 전환",
+    getLucid: "LUCID 받기",
+    privacyNoticeAria: "개인정보 안내",
+    privacyNotice: "로그인 없음, 프롬프트 기록 없음. 메시지는 암호화 영수증이 포함된 자원봉사 LUCID 노드에서 실행됩니다. 제공자가 프롬프트를 볼 수 있으므로 민감한 정보는 입력하지 마세요.",
+    close: "닫기", dismissNotice: "안내 닫기", transcriptAria: "대화 내용",
+    heroTitle: "커뮤니티에 물어보세요.",
+    heroSub: "LUCID 퍼블릭 풀의 암호화 검증 실시간 AI. 계정 불필요.",
+    searchProvider: "검색 제공자", apiKey: "API 키",
+    keyPlaceholder: "선택 API 키 (이 탭에만 유지)",
+    saveForTab: "탭에 저장", clear: "지우기",
+    keyNote: "Brave 또는 Tavily 키로 전체 웹 검색을 사용할 수 있습니다. 이 탭(sessionStorage)에만 유지되며 게이트웨이에 저장되거나 AI 피어로 전송되지 않습니다.",
+    message: "메시지", askAnything: "무엇이든 물어보세요…", yourMessage: "메시지 입력",
+    chooseModel: "공개 모델 선택", loadingModels: "모델 불러오는 중…",
+    availableModels: "사용 가능한 공개 모델", publicPoolModels: "퍼블릭 풀 모델",
+    noPublicModels: "공개 모델 없음", waitingModels: "모델 대기 중…",
+    webToggleTitle: "게이트웨이를 통해 공개 웹 검색 또는 HTTPS URL 가져오기",
+    web: "웹", keyBtnTitle: "선택 Brave/Tavily 검색 키 (이 탭 전용)", key: "키",
+    connecting: "연결 중…", stopGenerating: "생성 중지", stop: "중지",
+    sendMessage: "메시지 전송", send: "전송",
+    footerLead: "내 기기와 서클에서 비공개 AI를 쓰고 싶다면?", downloadLucid: "LUCID 다운로드",
+    gateways: "게이트웨이:", gwUs: "미국 동부", gwEu: "유럽 프랑크푸르트",
+    you: "나", copy: "복사", copied: "복사됨",
+    modelReasoning: "모델 추론", thinking: "생각 중…",
+    chatLimit: "채팅 한도에 도달했습니다 — 새 채팅을 시작하세요.",
+    searchingWebChip: "퍼블릭 풀 · 웹 검색 중…",
+    streamingPendingChip: "퍼블릭 풀 · 스트리밍 · 영수증 확인 중",
+    searchingWeb: "웹 검색 중…", streaming: "응답 중…",
+    publicPool: "퍼블릭 풀",
+    receiptVerified: "영수증 검증됨", canaryQualified: "카나리 검증됨",
+    spotChecked: "표본 검증됨", unverified: "미검증",
+    receiptTitle: "이 게이트웨이가 검증한 Ed25519 암호화 실행 영수증",
+    errDropped: "응답 도중 자원봉사 제공자와의 연결이 끊어졌습니다.",
+    errRateLimit: "요청 한도에 도달했습니다 — 잠시 후 다시 시도하세요.",
+    errTimeout: "자원봉사 제공자 응답이 너무 오래 걸렸습니다 — 다시 시도하거나 다른 모델을 선택하세요.",
+    errUnavailable: "현재 이 모델을 실행할 수 있는 제공자가 없습니다 — 다시 시도하거나 다른 모델을 선택하세요.",
+    errUnreachable: "검증된 퍼블릭 풀 제공자에 연결할 수 없습니다 — 다시 시도하거나 모델을 바꾸세요.",
+    errDroppedEarly: "응답이 끝나기 전에 연결이 끊어졌습니다 — 다시 시도하세요.",
+    errStopped: "생성이 중지되었습니다.",
+    errNetwork: "게이트웨이와의 네트워크 연결이 끊어졌습니다 — 다시 시도하세요.",
+    incompleteChip: "퍼블릭 풀 · 미검증 · 미완료",
+    errNoReply: "자원봉사 제공자로부터 응답을 받지 못했습니다 — 다시 시도하거나 다른 모델을 선택하세요.",
+    retry: "다시 시도",
+    webOnTabKey: "웹 켜짐 (탭 키)", webOn: "웹 켜짐", tabKeySaved: "키 저장됨", keyCleared: "키 지워짐",
+    clusterVerified: "클러스터 검증됨",
+    clusterVerifiedTitle: "암호화 검증된 LUCID 퍼블릭 풀 클러스터",
+    pooledGpuTb: "공유 GPU {v} TB", pooledGpuGb: "공유 GPU {v} GB",
+    providers: {other: "제공자 {n}개"},
+    models: {other: "모델 {n}개"},
+  },
+  zh: {
+    pageTitle: "LUCID — 公共算力池对话",
+    chats: "对话", sidebarAria: "本地对话记录", closeHistory: "关闭记录",
+    saveChatsLabel: "在浏览器中保存对话", saveChatsAria: "在浏览器 IndexedDB 中保存对话",
+    saveChatsOff: "默认关闭。开启后仅保存在当前浏览器的本地数据库（IndexedDB）中，服务器绝不保存。",
+    saveChatsOn: "已开启 — 对话仅私密保存在本浏览器的 IndexedDB 中，关闭后将立即清空。",
+    sbEmptyOff: "本地保存已关闭。开启上方开关即可将对话保存在浏览器中。",
+    sbEmptyNone: "暂无已保存的对话，你的对话将显示在这里。",
+    untitledChat: "未命名对话", deleteChat: "删除对话", clearHistory: "清空本地记录",
+    toggleHistory: "切换对话记录", chatHistory: "对话记录", newChat: "新对话",
+    pillTitle: "临时会话身份 · Ed25519 加密回执",
+    pillText: "公共算力池 · 匿名",
+    language: "语言", switchThemeAria: "切换浅色或深色主题", switchTheme: "切换主题",
+    getLucid: "获取 LUCID",
+    privacyNoticeAria: "隐私提示",
+    privacyNotice: "无需登录，不记录提示词。消息在带加密回执的 LUCID 社区志愿节点上运行——志愿节点可见你的提示词，请勿输入敏感信息。",
+    close: "关闭", dismissNotice: "关闭隐私提示", transcriptAria: "对话内容",
+    heroTitle: "向社区提问。",
+    heroSub: "由 LUCID 公共算力池驱动的实时加密验证 AI，无需账号。",
+    searchProvider: "搜索服务商", apiKey: "API 密钥",
+    keyPlaceholder: "可选 API 密钥（仅保留在当前标签页）",
+    saveForTab: "仅本页保存", clear: "清除",
+    keyNote: "可使用自己的 Brave 或 Tavily 搜索密钥获取全网结果。仅保存在当前标签页（sessionStorage）——绝不存入网关、不记录日志、不发送给 AI 节点。",
+    message: "消息", askAnything: "随便问点什么…", yourMessage: "你的消息",
+    chooseModel: "选择公共模型", loadingModels: "正在加载模型…",
+    availableModels: "可用公共模型", publicPoolModels: "公共算力池模型",
+    noPublicModels: "暂无公共模型", waitingModels: "等待模型上线…",
+    webToggleTitle: "通过网关搜索公开网页或抓取消息中的 HTTPS 链接",
+    web: "联网", keyBtnTitle: "可选自带 Brave 或 Tavily 搜索密钥（仅当前标签页）", key: "密钥",
+    connecting: "连接中…", stopGenerating: "停止生成", stop: "停止",
+    sendMessage: "发送消息", send: "发送",
+    footerLead: "想要私密本地和信任圈 AI？", downloadLucid: "下载 LUCID",
+    gateways: "网关：", gwUs: "美东", gwEu: "欧洲法兰克福",
+    you: "你", copy: "复制", copied: "已复制",
+    modelReasoning: "模型思考过程", thinking: "思考中…",
+    chatLimit: "已达对话上限 — 请开启新对话。",
+    searchingWebChip: "公共算力池 · 正在联网搜索…",
+    streamingPendingChip: "公共算力池 · 生成中 · 等待回执",
+    searchingWeb: "正在搜索…", streaming: "生成中…",
+    publicPool: "公共算力池",
+    receiptVerified: "回执已验证", canaryQualified: "金丝雀已验证",
+    spotChecked: "已抽检", unverified: "未验证",
+    receiptTitle: "由本网关验证的 Ed25519 加密执行回执",
+    errDropped: "响应中途与志愿节点断开连接。",
+    errRateLimit: "已触发频率限制 — 请稍等几秒后点击重试。",
+    errTimeout: "志愿节点响应超时（可能正在唤醒或加载模型）— 请重试或切换模型。",
+    errUnavailable: "当前没有就绪的志愿节点运行此模型 — 请重试或选择其他模型。",
+    errUnreachable: "无法连接到已验证的公共算力池节点 — 请重试或切换模型。",
+    errDroppedEarly: "志愿节点在完成前断开连接 — 请点击重试。",
+    errStopped: "已停止生成。",
+    errNetwork: "与网关的网络连接中断 — 请点击重试。",
+    incompleteChip: "公共算力池 · 未验证 · 未完成",
+    errNoReply: "未收到志愿节点的回复 — 请点击重试或尝试其他模型。",
+    retry: "重试",
+    webOnTabKey: "已联网（标签页密钥）", webOn: "已联网", tabKeySaved: "密钥已保存", keyCleared: "密钥已清除",
+    clusterVerified: "集群已验证",
+    clusterVerifiedTitle: "经加密验证的 LUCID 公共算力池集群",
+    pooledGpuTb: "{v} TB 共享 GPU", pooledGpuGb: "{v} GB 共享 GPU",
+    providers: {other: "{n} 个节点"},
+    models: {other: "{n} 个模型"},
+  },
+  ar: {
+    pageTitle: "LUCID — دردشة المجمع العام",
+    chats: "المحادثات", sidebarAria: "سجل المحادثات المحلي", closeHistory: "إغلاق السجل",
+    saveChatsLabel: "حفظ المحادثات في المتصفح", saveChatsAria: "حفظ المحادثات في IndexedDB بالمتصفح",
+    saveChatsOff: "مغلق افتراضيًا. فعّله لحفظ المحادثات محليًا في قاعدة بيانات هذا المتصفح (IndexedDB). لا يُحفظ شيء على الخادم مطلقًا.",
+    saveChatsOn: "مفعّل — تُحفظ المحادثات بخصوصية في IndexedDB بهذا المتصفح فقط. إيقافه يمسحها فورًا.",
+    sbEmptyOff: "الحفظ المحلي متوقف. فعّل المفتاح أعلاه للاحتفاظ بالمحادثات في متصفحك.",
+    sbEmptyNone: "لا توجد محادثات محفوظة بعد. ستظهر محادثاتك هنا.",
+    untitledChat: "محادثة بدون عنوان", deleteChat: "حذف المحادثة", clearHistory: "مسح السجل المحلي",
+    toggleHistory: "إظهار أو إخفاء السجل", chatHistory: "سجل المحادثات", newChat: "محادثة جديدة",
+    pillTitle: "هوية جلسة مؤقتة · إيصالات Ed25519 مشفرة",
+    pillText: "المجمع العام · مستعار",
+    language: "اللغة", switchThemeAria: "تبديل المظهر الفاتح أو الداكن", switchTheme: "تبديل المظهر",
+    getLucid: "احصل على LUCID",
+    privacyNoticeAria: "إشعار الخصوصية",
+    privacyNotice: "دون تسجيل دخول ودون حفظ للرسائل. تعمل رسائلك على عقد LUCID تطوعية بإيصالات مشفرة — يمكن للمتطوع رؤية رسالتك؛ لا تشارك بيانات حساسة.",
+    close: "إغلاق", dismissNotice: "إغلاق إشعار الخصوصية", transcriptAria: "نص المحادثة",
+    heroTitle: "اسأل المجتمع.",
+    heroSub: "ذكاء اصطناعي مباشر وموثّق بالتشفير على مجمع LUCID العام. دون حساب.",
+    searchProvider: "مزود البحث", apiKey: "مفتاح API",
+    keyPlaceholder: "مفتاح API اختياري (لهذا التبويب فقط)",
+    saveForTab: "حفظ للتبويب", clear: "مسح",
+    keyNote: "أضف مفتاح Brave أو Tavily الخاص بك لنتائج ويب شاملة. يُحفظ في هذا التبويب فقط (sessionStorage) — لا يُخزن على البوابة ولا يُسجل ولا يُرسل لعقد الذكاء الاصطناعي.",
+    message: "رسالة", askAnything: "اسأل أي شيء…", yourMessage: "رسالتك",
+    chooseModel: "اختر نموذجًا عامًا", loadingModels: "جارٍ تحميل النماذج…",
+    availableModels: "النماذج العامة المتاحة", publicPoolModels: "نماذج المجمع العام",
+    noPublicModels: "لا توجد نماذج عامة", waitingModels: "بانتظار النماذج…",
+    webToggleTitle: "ابحث في الويب العام أو اجلب روابط HTTPS في رسالتك عبر البوابة",
+    web: "الويب", keyBtnTitle: "مفتاح بحث Brave أو Tavily اختياري (لهذا التبويب فقط)", key: "مفتاح",
+    connecting: "جارٍ الاتصال…", stopGenerating: "إيقاف التوليد", stop: "إيقاف",
+    sendMessage: "إرسال الرسالة", send: "إرسال",
+    footerLead: "تريد ذكاءً اصطناعيًا خاصًا على أجهزتك ودائرتك؟", downloadLucid: "حمّل LUCID",
+    gateways: "البوابات:", gwUs: "شرق أمريكا", gwEu: "أوروبا فرانكفورت",
+    you: "أنت", copy: "نسخ", copied: "تم النسخ",
+    modelReasoning: "تفكير النموذج", thinking: "يفكر…",
+    chatLimit: "بلغت المحادثة حدها الأقصى — ابدأ محادثة جديدة.",
+    searchingWebChip: "المجمع العام · يبحث في الويب…",
+    streamingPendingChip: "المجمع العام · بث مباشر · بانتظار الإيصال",
+    searchingWeb: "يبحث في الويب…", streaming: "جارٍ البث…",
+    publicPool: "المجمع العام",
+    receiptVerified: "إيصال موثّق", canaryQualified: "مؤهّل بالاختبار",
+    spotChecked: "مفحوص عشوائيًا", unverified: "غير موثّق",
+    receiptTitle: "إيصال تنفيذ Ed25519 موقّع وموثّق عبر هذه البوابة",
+    errDropped: "انقطع الاتصال بالعقدة التطوعية أثناء الرد.",
+    errRateLimit: "تم بلوغ حد الطلبات — انتظر بضع ثوانٍ ثم اضغط إعادة المحاولة.",
+    errTimeout: "استغرقت العقدة التطوعية وقتًا طويلًا للرد — أعد المحاولة أو اختر نموذجًا آخر.",
+    errUnavailable: "لا توجد عقدة تطوعية جاهزة لهذا النموذج الآن — أعد المحاولة أو اختر نموذجًا آخر.",
+    errUnreachable: "تعذر الوصول إلى مزود موثّق في المجمع العام — أعد المحاولة أو بدّل النموذج.",
+    errDroppedEarly: "انقطع الاتصال بالعقدة التطوعية قبل الاكتمال — اضغط إعادة المحاولة.",
+    errStopped: "تم إيقاف التوليد.",
+    errNetwork: "انقطع اتصال الشبكة بالبوابة — اضغط إعادة المحاولة.",
+    incompleteChip: "المجمع العام · غير موثّق · غير مكتمل",
+    errNoReply: "لم يصل رد من العقدة التطوعية — أعد المحاولة أو جرّب نموذجًا آخر.",
+    retry: "إعادة المحاولة",
+    webOnTabKey: "الويب مفعّل (مفتاح التبويب)", webOn: "الويب مفعّل", tabKeySaved: "تم حفظ المفتاح", keyCleared: "تم مسح المفتاح",
+    clusterVerified: "المجموعة موثّقة",
+    clusterVerifiedTitle: "مجمع LUCID العام الموثّق بالتشفير",
+    pooledGpuTb: "{v} تيرابايت GPU مشتركة", pooledGpuGb: "{v} جيجابايت GPU مشتركة",
+    providers: {zero: "٠ مزودين", one: "مزود واحد", two: "مزودان", few: "{n} مزودين", many: "{n} مزودًا", other: "{n} مزود"},
+    models: {zero: "٠ نماذج", one: "نموذج واحد", two: "نموذجان", few: "{n} نماذج", many: "{n} نموذجًا", other: "{n} نموذج"},
+  },
+};
+function resolveLang(rawList) {
+  const list = Array.isArray(rawList) ? rawList : [rawList];
+  for (const raw of list) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const base = raw.trim().toLowerCase().split(/[-_]/)[0];
+    if (Object.prototype.hasOwnProperty.call(I18N, base)) return base;
+  }
+  return "en";
+}
+let currentLang = "en";
+try {
+  const savedLang = window.localStorage.getItem("lucid_lang");
+  if (savedLang && Object.prototype.hasOwnProperty.call(I18N, savedLang)) currentLang = savedLang;
+  else currentLang = resolveLang(navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language]);
+} catch (_) {}
+function t(key, vars) {
+  const dict = I18N[currentLang] || I18N.en;
+  let val = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : (I18N.en[key] || key);
+  if (typeof val !== "string") return String(key);
+  if (vars) {
+    for (const k of Object.keys(vars)) val = val.split("{" + k + "}").join(String(vars[k]));
+  }
+  return val;
+}
+function tPlural(key, n) {
+  const dict = I18N[currentLang] || I18N.en;
+  const table = dict[key] || I18N.en[key] || {other: "{n}"};
+  let cat = "other";
+  try { cat = new Intl.PluralRules(currentLang).select(n); } catch (_) { cat = n === 1 ? "one" : "other"; }
+  const tpl = table[cat] || table.other || String(n);
+  let numStr = String(n);
+  try { numStr = new Intl.NumberFormat(currentLang).format(n); } catch (_) {}
+  return tpl.split("{n}").join(numStr);
+}
+function formatDecimal(val, frac) {
+  try { return new Intl.NumberFormat(currentLang, {minimumFractionDigits: frac, maximumFractionDigits: frac}).format(val); }
+  catch (_) { return val.toFixed(frac); }
+}
+function closeLangMenu() {
+  if (langMenu) langMenu.hidden = true;
+  if (langBtn) langBtn.setAttribute("aria-expanded", "false");
+}
+function renderLangMenu() {
+  if (!langMenu) return;
+  langMenu.replaceChildren();
+  for (const [code, shortCode, nativeName] of LANGS) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "lang-opt";
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", code === currentLang ? "true" : "false");
+    const nameEl = document.createElement("span");
+    nameEl.textContent = nativeName;
+    const tagEl = document.createElement("span");
+    tagEl.style.opacity = "0.6";
+    tagEl.style.fontSize = "11px";
+    tagEl.textContent = code === currentLang ? "✓" : shortCode;
+    item.append(nameEl, tagEl);
+    item.addEventListener("click", () => {
+      setLanguage(code, true);
+      closeLangMenu();
+    });
+    langMenu.append(item);
+  }
+}
+function applyI18n() {
+  const entry = LANGS.find(l => l[0] === currentLang) || LANGS[0];
+  document.documentElement.lang = entry[0];
+  document.documentElement.dir = entry[3];
+  document.title = t("pageTitle");
+  if (langCodeEl) langCodeEl.textContent = entry[1];
+  for (const el of document.querySelectorAll("[data-i18n]")) {
+    const k = el.getAttribute("data-i18n");
+    if (k === "key" && searchKey) continue;
+    if (k === "loadingModels" && loaded) continue;
+    el.textContent = t(k);
+  }
+  for (const el of document.querySelectorAll("[data-i18n-aria]")) el.setAttribute("aria-label", t(el.getAttribute("data-i18n-aria")));
+  for (const el of document.querySelectorAll("[data-i18n-title]")) el.setAttribute("title", t(el.getAttribute("data-i18n-title")));
+  for (const el of document.querySelectorAll("[data-i18n-placeholder]")) el.setAttribute("placeholder", t(el.getAttribute("data-i18n-placeholder")));
+  syncKeyUi();
+  syncSaveToggleUi();
+  renderSidebarChats();
+  if (!loaded && modelBtnLabel) modelBtnLabel.textContent = t("noPublicModels");
+  if (!controller) status.textContent = loaded ? "" : t("waitingModels");
+  if (lastHealth) applyPoolPulse(lastHealth);
+  if (modelMenu && !modelMenu.hidden) renderModelMenu();
+  const emptyBox = transcript.querySelector(".empty");
+  if (emptyBox) {
+    const h1 = emptyBox.querySelector("h1");
+    const p = emptyBox.querySelector("p");
+    if (h1) h1.textContent = t("heroTitle");
+    if (p) p.textContent = t("heroSub");
+  }
+}
+function setLanguage(code, persist) {
+  if (!Object.prototype.hasOwnProperty.call(I18N, code)) return;
+  currentLang = code;
+  if (persist) {
+    try { window.localStorage.setItem("lucid_lang", code); } catch (_) {}
+  }
+  applyI18n();
+}
+if (langBtn && langMenu) {
+  langBtn.addEventListener("click", e => {
+    e.stopPropagation();
+    closeModelMenu();
+    const open = langMenu.hidden;
+    if (open) renderLangMenu();
+    langMenu.hidden = !open;
+    langBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("click", e => {
+    if (!langMenu.hidden && !langMenu.contains(e.target) && e.target !== langBtn) closeLangMenu();
+  });
+}
 
 /* Theme toggle */
 try {
@@ -623,7 +1404,7 @@ function syncKeyUi() {
   if (searchProviderEl) searchProviderEl.value = searchProvider;
   if (searchKeyInput && document.activeElement !== searchKeyInput) searchKeyInput.value = searchKey;
   if (webKeyBtn) webKeyBtn.classList.toggle("active", Boolean(searchKey));
-  if (webKeyLabel) webKeyLabel.textContent = searchKey ? (searchProvider === "tavily" ? "Tavily" : "Brave") : "Key";
+  if (webKeyLabel) webKeyLabel.textContent = searchKey ? (searchProvider === "tavily" ? "Tavily" : "Brave") : t("key");
 }
 syncKeyUi();
 
@@ -702,9 +1483,9 @@ function formatShortTime(ts) {
     const d = new Date(ts);
     const now = new Date();
     if (d.toDateString() === now.toDateString()) {
-      return d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+      return new Intl.DateTimeFormat(currentLang, {hour: "numeric", minute: "2-digit"}).format(d);
     }
-    return d.toLocaleDateString([], {month: "short", day: "numeric"});
+    return new Intl.DateTimeFormat(currentLang, {month: "short", day: "numeric"}).format(d);
   } catch (_) { return ""; }
 }
 async function renderSidebarChats() {
@@ -713,7 +1494,7 @@ async function renderSidebarChats() {
   if (!saveChatsEnabled) {
     const empty = document.createElement("div");
     empty.className = "sb-empty";
-    empty.textContent = "Local chat saving is off. Enable the switch above to keep conversations in your browser's IndexedDB.";
+    empty.textContent = t("sbEmptyOff");
     chatListEl.append(empty);
     if (clearHistoryBtn) clearHistoryBtn.hidden = true;
     return;
@@ -723,7 +1504,7 @@ async function renderSidebarChats() {
   if (chats.length === 0) {
     const empty = document.createElement("div");
     empty.className = "sb-empty";
-    empty.textContent = "No saved chats yet. Your conversations will appear here as you chat.";
+    empty.textContent = t("sbEmptyNone");
     chatListEl.append(empty);
     return;
   }
@@ -736,7 +1517,8 @@ async function renderSidebarChats() {
     openBtn.className = "sb-item-btn";
     const title = document.createElement("span");
     title.className = "sb-item-title";
-    title.textContent = c.title || "Untitled chat";
+    title.setAttribute("dir", "auto");
+    title.textContent = c.title || t("untitledChat");
     const meta = document.createElement("span");
     meta.className = "sb-item-meta";
     meta.textContent = [c.model || "", formatShortTime(c.updatedAt)].filter(Boolean).join(" · ");
@@ -749,8 +1531,8 @@ async function renderSidebarChats() {
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "sb-del";
-    delBtn.setAttribute("aria-label", "Delete chat");
-    delBtn.title = "Delete chat";
+    delBtn.setAttribute("aria-label", t("deleteChat"));
+    delBtn.title = t("deleteChat");
     delBtn.textContent = "×";
     delBtn.addEventListener("click", async e => {
       e.stopPropagation();
@@ -765,16 +1547,14 @@ async function renderSidebarChats() {
 function syncSaveToggleUi() {
   if (saveChatsToggle) saveChatsToggle.setAttribute("aria-checked", saveChatsEnabled ? "true" : "false");
   if (saveChatsSub) {
-    saveChatsSub.textContent = saveChatsEnabled
-      ? "On — chats are stored privately in this browser's IndexedDB only. Turning off clears saved chats."
-      : "Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.";
+    saveChatsSub.textContent = saveChatsEnabled ? t("saveChatsOn") : t("saveChatsOff");
   }
 }
 async function persistCurrentChat(modelName) {
   if (!saveChatsEnabled || richTurns.length === 0) return;
   if (!currentChatId) currentChatId = "chat-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   const firstUser = richTurns.find(t => t.role === "user");
-  const rawTitle = firstUser ? firstUser.content.trim().replace(/\s+/g, " ") : "New chat";
+  const rawTitle = firstUser ? firstUser.content.trim().replace(/\s+/g, " ") : t("newChat");
   const title = rawTitle.length > 52 ? rawTitle.slice(0, 52) + "…" : rawTitle;
   await idbSaveChat({
     id: currentChatId,
@@ -900,6 +1680,7 @@ function turn(role, label, content) {
   title.textContent = label;
   const text = document.createElement(role === "assistant" ? "div" : "p");
   text.className = "text";
+  text.setAttribute("dir", "auto");
   if (content) text.textContent = content;
   box.append(title, text);
   transcript.append(box);
@@ -940,10 +1721,10 @@ function renderMarkdownBlocks(container, raw) {
       const wrap = document.createElement("div"); wrap.className = "md-pre-wrap";
       const bar = document.createElement("div"); bar.className = "md-pre-bar";
       const lbl = document.createElement("span"); lbl.textContent = lang;
-      const btn = document.createElement("button"); btn.type = "button"; btn.textContent = "Copy";
+      const btn = document.createElement("button"); btn.type = "button"; btn.textContent = t("copy");
       const codeText = codeLines.join("\n");
       btn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(codeText).then(() => { btn.textContent = "Copied"; window.setTimeout(() => { btn.textContent = "Copy"; }, 1200); }).catch(() => {});
+        navigator.clipboard?.writeText(codeText).then(() => { btn.textContent = t("copied"); window.setTimeout(() => { btn.textContent = t("copy"); }, 1200); }).catch(() => {});
       });
       bar.append(lbl, btn);
       const pre = document.createElement("pre"); pre.className = "md-pre"; pre.textContent = codeText;
@@ -1026,7 +1807,7 @@ function renderAssistant(container, raw) {
     const thinkText = m[1].trim();
     const closed = m[2].length > 0;
     const det = document.createElement("details"); det.className = "think";
-    const sum = document.createElement("summary"); sum.textContent = closed ? "Model reasoning" : "Thinking…";
+    const sum = document.createElement("summary"); sum.textContent = closed ? t("modelReasoning") : t("thinking");
     const body = document.createElement("div"); body.className = "think-body"; body.textContent = thinkText;
     det.append(sum, body);
     container.append(det);
@@ -1050,9 +1831,9 @@ function renderEmptyHero() {
   lightImg.width = 56;
   lightImg.height = 56;
   const heading = document.createElement("h1");
-  heading.textContent = "Ask the community.";
+  heading.textContent = t("heroTitle");
   const detail = document.createElement("p");
-  detail.textContent = "Live, cryptographically verified AI on the LUCID Public Pool. No account required.";
+  detail.textContent = t("heroSub");
   box.append(darkImg, lightImg, heading, detail);
   transcript.append(box);
 }
@@ -1062,7 +1843,7 @@ function reset() {
   currentChatId = null;
   transcript.replaceChildren();
   renderEmptyHero();
-  status.textContent = loaded ? "" : "Waiting for models…";
+  status.textContent = loaded ? "" : t("waitingModels");
   updateControls();
   renderSidebarChats();
   prompt.focus();
@@ -1078,23 +1859,23 @@ function loadSavedChat(record) {
   if (richTurns.length === 0) {
     renderEmptyHero();
   } else {
-    for (const t of richTurns) {
-      if (t.role === "user") {
-        turn("user", "You", t.content || "");
+    for (const item of richTurns) {
+      if (item.role === "user") {
+        turn("user", t("you"), item.content || "");
       } else {
-        const r = turn("assistant", t.label || record.model || "LUCID", "");
-        if (Array.isArray(t.sources) && t.sources.length > 0) {
+        const r = turn("assistant", item.label || record.model || "LUCID", "");
+        if (Array.isArray(item.sources) && item.sources.length > 0) {
           const sb = document.createElement("div");
           sb.className = "sources";
-          renderSourcesBox(sb, t.sources);
+          renderSourcesBox(sb, item.sources);
           r.box.insertBefore(sb, r.text);
         }
-        renderAssistant(r.text, t.content || "");
-        if (t.chipText) {
+        renderAssistant(r.text, item.content || "");
+        if (item.chipText) {
           const chip = document.createElement("div");
-          chip.className = "meta" + (t.verified ? " verified" : "");
-          if (t.verified) chip.append(createShieldIcon());
-          chip.append(document.createTextNode(t.chipText));
+          chip.className = "meta" + (item.verified ? " verified" : "");
+          if (item.verified) chip.append(createShieldIcon());
+          chip.append(document.createTextNode(item.chipText));
           r.box.append(chip);
         }
       }
@@ -1115,7 +1896,7 @@ function closeModelMenu() {
 function selectModel(val) {
   model.value = val;
   const opt = Array.from(model.options).find(o => o.value === val);
-  if (modelBtnLabel) modelBtnLabel.textContent = opt ? opt.textContent : (val || "No public models");
+  if (modelBtnLabel) modelBtnLabel.textContent = opt ? opt.textContent : (val || t("noPublicModels"));
   if (modelMenu) {
     for (const btn of modelMenu.querySelectorAll(".model-opt")) {
       btn.setAttribute("aria-selected", btn.dataset.val === val ? "true" : "false");
@@ -1128,7 +1909,7 @@ function renderModelMenu() {
   modelMenu.replaceChildren();
   const head = document.createElement("div");
   head.className = "model-menu-head";
-  head.textContent = "Public Pool Models";
+  head.textContent = t("publicPoolModels");
   modelMenu.append(head);
   for (const opt of Array.from(model.options)) {
     if (!opt.value) continue;
@@ -1154,6 +1935,7 @@ function renderModelMenu() {
 if (modelBtn && modelMenu) {
   modelBtn.addEventListener("click", e => {
     e.stopPropagation();
+    closeLangMenu();
     const open = modelMenu.hidden;
     if (open) renderModelMenu();
     modelMenu.hidden = !open;
@@ -1163,6 +1945,12 @@ if (modelBtn && modelMenu) {
     if (!modelMenu.hidden && !modelMenu.contains(e.target) && e.target !== modelBtn) closeModelMenu();
   });
 }
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    closeModelMenu();
+    closeLangMenu();
+  }
+});
 
 function applyModels(models) {
   const prev = model.value;
@@ -1181,10 +1969,10 @@ function applyModels(models) {
     const nextVal = prev && Array.from(model.options).some(opt => opt.value === prev) ? prev : model.options[0].value;
     selectModel(nextVal);
   } else {
-    model.replaceChildren(new Option("No public models", ""));
-    if (modelBtnLabel) modelBtnLabel.textContent = "No public models";
+    model.replaceChildren(new Option(t("noPublicModels"), ""));
+    if (modelBtnLabel) modelBtnLabel.textContent = t("noPublicModels");
   }
-  if (!controller) status.textContent = loaded ? "" : "Waiting for models…";
+  if (!controller) status.textContent = loaded ? "" : t("waitingModels");
   updateControls();
 }
 async function loadModels() {
@@ -1204,13 +1992,13 @@ async function chat() {
   const content = prompt.value.trim();
   const messages = [...history, {role:"user", content}];
   if (messages.length > 20 || messages.reduce((n, m) => n + Array.from(m.content).length, 0) > textLimit) {
-    status.textContent = "Chat limit reached — start a new chat.";
+    status.textContent = t("chatLimit");
     return;
   }
   transcript.querySelector(".empty")?.remove();
   const currentModel = model.value;
   const label = model.selectedOptions[0]?.textContent || currentModel;
-  const userTurn = turn("user", "You", content);
+  const userTurn = turn("user", t("you"), content);
   const reply = turn("assistant", label, "");
   const sourcesBox = document.createElement("div");
   sourcesBox.className = "sources";
@@ -1218,14 +2006,14 @@ async function chat() {
   reply.box.insertBefore(sourcesBox, reply.text);
   const chip = document.createElement("div");
   chip.className = "meta";
-  chip.textContent = webEnabled ? "Public Pool · Searching web…" : "Public Pool · Streaming · Receipt pending";
+  chip.textContent = webEnabled ? t("searchingWebChip") : t("streamingPendingChip");
   reply.box.append(chip);
   scrollToBottom(true);
   const useWeb = webEnabled;
   controller = new AbortController();
   prompt.value = "";
   resizePrompt();
-  status.textContent = useWeb ? "Searching web…" : "Connecting…";
+  status.textContent = useWeb ? t("searchingWeb") : t("connecting");
   updateControls();
   let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
   let capturedSources = [], capturedProvider = "", finalChipText = "", finalVerified = false;
@@ -1247,8 +2035,8 @@ async function chat() {
       capturedSources = event.sources;
       capturedProvider = typeof event.web_provider === "string" ? event.web_provider : "";
       renderSourcesBox(sourcesBox, event.sources, capturedProvider);
-      chip.textContent = "Public Pool · Streaming · Receipt pending";
-      status.textContent = "Streaming…";
+      chip.textContent = t("streamingPendingChip");
+      status.textContent = t("streaming");
       scrollToBottom(false);
     }
     if (typeof event.web_notice === "string" && event.web_notice) {
@@ -1256,31 +2044,31 @@ async function chat() {
       note.className = "web-note";
       note.textContent = event.web_notice;
       reply.box.insertBefore(note, reply.text);
-      chip.textContent = "Public Pool · Streaming · Receipt pending";
+      chip.textContent = t("streamingPendingChip");
     }
     if (typeof event.token === "string") {
       rawReply += event.token;
       scheduleRender();
-      status.textContent = "Streaming…";
+      status.textContent = t("streaming");
     }
     if (event.done === true) {
       complete = true;
       renderAssistant(reply.text, rawReply);
-      const labels = {receipt_verified:"Receipt Verified", canary_qualified:"Canary Qualified", spot_checked:"Spot-Checked"};
-      const verification = event.error ? "Unverified" : labels[event.verification] || "Unverified";
-      const elapsed = typeof event.latency_ms === "number" ? " · " + (event.latency_ms / 1000).toFixed(1) + "s" : "";
+      const labels = {receipt_verified:t("receiptVerified"), canary_qualified:t("canaryQualified"), spot_checked:t("spotChecked")};
+      const verification = event.error ? t("unverified") : labels[event.verification] || t("unverified");
+      const elapsed = typeof event.latency_ms === "number" ? " · " + formatDecimal(event.latency_ms / 1000, 1) + "s" : "";
       finalVerified = !event.error && (event.verification === "receipt_verified" || event.verification === "spot_checked");
-      finalChipText = "Public Pool · " + verification + elapsed;
+      finalChipText = t("publicPool") + " · " + verification + elapsed;
       chip.replaceChildren();
       if (finalVerified) {
         chip.append(createShieldIcon());
         chip.classList.add("verified");
-        chip.title = "Cryptographically signed Ed25519 execution receipt verified by this gateway";
+        chip.title = t("receiptTitle");
       }
       chip.append(document.createTextNode(finalChipText));
       scrollToBottom(false);
       if (event.error) {
-        failureDetail = typeof event.error === "string" ? event.error : "Connection to the volunteer provider dropped mid-response.";
+        failureDetail = typeof event.error === "string" ? event.error : t("errDropped");
         status.textContent = failureDetail;
         if (!rawReply) {
           complete = false;
@@ -1308,12 +2096,12 @@ async function chat() {
     });
     if (!res.ok) {
       let msg = res.status === 429
-        ? "Rate limit reached — wait a few seconds and click Retry."
+        ? t("errRateLimit")
         : res.status === 504
-          ? "The volunteer provider took too long to respond (it may be waking up or loading the model) — click Retry or pick another model."
+          ? t("errTimeout")
           : res.status === 503
-            ? "No volunteer provider for this model is ready right now — click Retry or pick another model."
-            : "Couldn't reach a verified Public Pool provider for this model — click Retry or switch models.";
+            ? t("errUnavailable")
+            : t("errUnreachable");
       try { const errJson = await res.json(); if (errJson && typeof errJson.error === "string") msg = errJson.error; } catch (_) {}
       failureDetail = msg;
       status.textContent = msg;
@@ -1342,27 +2130,27 @@ async function chat() {
       await reader.cancel().catch(() => {});
     }
     if (!complete && !failureDetail) {
-      failureDetail = "Connection to the volunteer provider dropped before finishing — click Retry to try again.";
+      failureDetail = t("errDroppedEarly");
       status.textContent = failureDetail;
     }
   } catch (error) {
-    failureDetail = error.name === "AbortError" ? "Generation stopped." : "Network connection to the gateway was interrupted — click Retry to try again.";
+    failureDetail = error.name === "AbortError" ? t("errStopped") : t("errNetwork");
     status.textContent = failureDetail;
   } finally {
     if (!complete) {
       if (rawReply) renderAssistant(reply.text, rawReply);
-      chip.textContent = "Public Pool · Unverified · Incomplete";
+      chip.textContent = t("incompleteChip");
       if (!rawReply) {
         reply.text.replaceChildren();
         const card = document.createElement("div");
         card.className = "err-card";
         const msgEl = document.createElement("span");
         msgEl.className = "err-card-msg";
-        msgEl.textContent = failureDetail || "No response received from the volunteer provider — click Retry or try another model.";
+        msgEl.textContent = failureDetail || t("errNoReply");
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "retry-btn";
-        retryBtn.textContent = "Retry";
+        retryBtn.textContent = t("retry");
         retryBtn.addEventListener("click", () => {
           if (controller) return;
           userTurn.box.remove();
@@ -1388,7 +2176,7 @@ if (webToggle) {
   webToggle.addEventListener("click", () => {
     webEnabled = !webEnabled;
     webToggle.setAttribute("aria-pressed", webEnabled ? "true" : "false");
-    if (!controller) status.textContent = webEnabled ? (searchKey ? "Web on (tab key)" : "Web on") : "";
+    if (!controller) status.textContent = webEnabled ? (searchKey ? t("webOnTabKey") : t("webOn")) : "";
   });
 }
 if (webKeyBtn && webKeyPanel) {
@@ -1420,7 +2208,7 @@ if (saveKeyBtn) {
     syncKeyUi();
     if (webKeyPanel) webKeyPanel.hidden = true;
     if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = val ? "Tab key saved" : "Key cleared";
+    if (!controller) status.textContent = val ? t("tabKeySaved") : t("keyCleared");
   });
 }
 if (clearKeyBtn) {
@@ -1431,7 +2219,7 @@ if (clearKeyBtn) {
     syncKeyUi();
     if (webKeyPanel) webKeyPanel.hidden = true;
     if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = "Key cleared";
+    if (!controller) status.textContent = t("keyCleared");
   });
 }
 if (newChat) newChat.addEventListener("click", reset);
@@ -1445,20 +2233,21 @@ prompt.addEventListener("keydown", event => {
 function formatPoolPower(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
   const tb = bytes / 1e12;
-  if (tb >= 1) return (tb >= 10 ? tb.toFixed(0) : tb.toFixed(1)) + " TB pooled GPU";
+  if (tb >= 1) return t("pooledGpuTb", {v: formatDecimal(tb, tb >= 10 ? 0 : 1)});
   const gb = bytes / 1e9;
-  return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + " GB pooled GPU";
+  return t("pooledGpuGb", {v: formatDecimal(gb, gb >= 100 ? 0 : 1)});
 }
 function applyPoolPulse(h) {
   const pulse = byId("pool-pulse");
   if (!pulse || !h || typeof h !== "object") return;
+  lastHealth = h;
   const parts = [];
   const cap = formatPoolPower(h.pooled_gpu_bytes);
   if (cap) parts.push(cap);
-  if (h.providers_online > 0) parts.push(h.providers_online + (h.providers_online === 1 ? " provider" : " providers"));
-  if (h.models_available > 0) parts.push(h.models_available + (h.models_available === 1 ? " model" : " models"));
-  if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(Math.round(h.median_rtt_ms) + " ms");
-  if (Number.isFinite(h.avg_tok_per_s) && h.avg_tok_per_s > 0) parts.push(h.avg_tok_per_s.toFixed(1) + " tok/s");
+  if (h.providers_online > 0) parts.push(tPlural("providers", h.providers_online));
+  if (h.models_available > 0) parts.push(tPlural("models", h.models_available));
+  if (Number.isFinite(h.median_rtt_ms) && h.median_rtt_ms > 0) parts.push(formatDecimal(Math.round(h.median_rtt_ms), 0) + " ms");
+  if (Number.isFinite(h.avg_tok_per_s) && h.avg_tok_per_s > 0) parts.push(formatDecimal(h.avg_tok_per_s, 1) + " tok/s");
   if (parts.length > 0) {
     pulse.replaceChildren();
     const dot = document.createElement("span");
@@ -1466,8 +2255,8 @@ function applyPoolPulse(h) {
     dot.setAttribute("aria-hidden", "true");
     const ver = document.createElement("span");
     ver.className = "pulse-verified";
-    ver.title = "Cryptographically verified LUCID Public Pool cluster";
-    ver.append(createShieldIcon(), document.createTextNode("Cluster Verified"));
+    ver.title = t("clusterVerifiedTitle");
+    ver.append(createShieldIcon(), document.createTextNode(t("clusterVerified")));
     pulse.append(dot, ver, document.createTextNode(" · " + parts.join(" · ")));
     pulse.hidden = false;
   } else {
@@ -1518,6 +2307,7 @@ function connectCatalogEvents() {
     startFallbackPolling();
   };
 }
+applyI18n();
 connectCatalogEvents();
 }
 </script>

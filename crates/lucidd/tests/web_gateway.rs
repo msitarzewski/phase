@@ -909,6 +909,10 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("id=\"web-key-panel\""));
     assert!(html.contains("sessionStorage"));
     assert!(html.contains("id=\"new-chat\""));
+    assert!(html.contains("id=\"lang-btn\""));
+    assert!(html.contains("id=\"lang-menu\""));
+    assert!(html.contains("navigator.languages"));
+    assert!(html.contains("Intl.PluralRules"));
     assert!(html.contains("100dvh"));
     assert!(html.contains("createShieldIcon"));
     assert!(!html.contains("innerHTML"));
