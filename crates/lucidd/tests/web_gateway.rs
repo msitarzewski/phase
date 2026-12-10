@@ -1093,3 +1093,64 @@ async fn web_gateway_forwards_sanitized_queue_status_comments_and_drops_unknowns
     assert!(!text.contains("\"position\":1"));
     server.abort();
 }
+
+#[tokio::test]
+async fn web_gateway_always_injects_utc_clock_and_verified_math_unit_calendar_helpers() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+
+    let cases: &[(&str, Option<&str>)] = &[
+        ("What is 17.5% of 482.30?", Some("17.5% of 482.3 = 84.4025")),
+        ("Convert 72 F to C please", Some("72 °F = 22.222222 °C")),
+        (
+            "What day of the week is 2027-07-04?",
+            Some("2027-07-04 is Sunday"),
+        ),
+        (
+            "Calculate (1420 * 365) / 12",
+            Some("(1420 * 365) / 12 = 43191.666667"),
+        ),
+        ("Tell me a short poem about rain.", None),
+    ];
+
+    for (idx, (prompt, expected_helper)) in cases.iter().enumerate() {
+        let ip = format!("198.51.100.{}:40000", 10 + idx);
+        let resp = post(
+            &router,
+            &ip,
+            json!({
+                "model": "public-model",
+                "messages": [{"role": "user", "content": prompt}]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse_text = body(resp).await;
+        let recorded = mock.requests.lock().unwrap();
+        let req = &recorded[idx];
+        assert_eq!(req.messages[0].role, "system");
+        assert!(
+            req.messages[0].content.contains("Current UTC date:"),
+            "every turn must receive UTC clock grounding"
+        );
+        if let Some(needle) = expected_helper {
+            assert!(
+                sse_text.contains(needle),
+                "SSE stream missing expected helper '{needle}' for '{prompt}': {sse_text}"
+            );
+            assert!(
+                req.messages[0]
+                    .content
+                    .contains("<verified_gateway_helpers>")
+                    && req.messages[0].content.contains(needle),
+                "system prompt missing verified helper '{needle}': {}",
+                req.messages[0].content
+            );
+        } else {
+            assert!(
+                !sse_text.contains("\"helpers\""),
+                "plain prose should not trigger false-positive helper chips: {sse_text}"
+            );
+        }
+    }
+}
