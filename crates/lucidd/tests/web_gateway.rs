@@ -915,6 +915,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("मराठी"));
     assert!(html.contains("navigator.languages"));
     assert!(html.contains("Intl.PluralRules"));
+    assert!(html.contains("parseModelInfo"));
+    assert!(html.contains("AUTO_MODEL"));
     assert!(html.contains("100dvh"));
     assert!(html.contains("createShieldIcon"));
     assert!(!html.contains("innerHTML"));

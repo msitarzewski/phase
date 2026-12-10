@@ -430,23 +430,50 @@ textarea::placeholder { color:var(--text-dim); }
 .model-btn svg { width:13px; height:13px; color:var(--text-dim); flex:0 0 auto; }
 .model-menu {
   position:absolute; inset-inline-start:0; bottom:calc(100% + 8px); z-index:25;
-  min-width:240px; max-width:min(340px, 86vw); max-height:260px; overflow-y:auto;
+  min-width:270px; max-width:min(360px, 88vw); max-height:320px; overflow-y:auto;
   background:var(--surface); border:1px solid var(--border-strong);
   border-radius:14px; padding:6px; box-shadow:var(--shadow);
   display:flex; flex-direction:column; gap:2px;
 }
 .model-menu-head {
-  padding:5px 9px 6px; font-size:11px; font-weight:700; text-transform:uppercase;
-  letter-spacing:.05em; color:var(--text-dim);
+  padding:5px 9px 4px; font-size:10.5px; font-weight:700; text-transform:uppercase;
+  letter-spacing:.06em; color:var(--text-dim);
+}
+.model-menu-div {
+  height:1px; background:var(--border); margin:5px 6px;
 }
 .model-opt {
   width:100%; border:0; background:transparent; text-align:start;
   padding:8px 10px; border-radius:9px; font-size:13px; font-weight:550; color:var(--text);
-  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
 }
 .model-opt:hover { background:var(--surface-raised); }
 .model-opt[aria-selected="true"] { background:var(--brand-tint); color:var(--link); font-weight:650; }
+.model-opt-main {
+  min-width:0; flex:1 1 auto; display:flex; flex-direction:column; gap:2px;
+}
+.model-opt-row {
+  display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap;
+}
 .model-opt-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.model-opt-sub {
+  font-size:11px; font-weight:450; color:var(--text-dim);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.model-opt-raw {
+  font-family:var(--mono); font-size:10.5px; font-weight:450; color:var(--text-dim);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; opacity:.85;
+}
+.model-tag {
+  font-size:10px; font-weight:650; padding:1px 6px; border-radius:999px;
+  border:1px solid var(--border); background:var(--surface-raised); color:var(--text-muted);
+  white-space:nowrap;
+}
+.model-tag.rec {
+  border-color:color-mix(in srgb, var(--brand) 38%, var(--border));
+  background:var(--brand-tint); color:var(--link);
+}
+.model-opt-check { flex:0 0 auto; font-size:13px; font-weight:700; }
 
 .chip-btn {
   display:inline-flex; align-items:center; gap:5px;
@@ -712,6 +739,9 @@ const I18N = {
     pooledGpuTb: "{v} TB pooled GPU", pooledGpuGb: "{v} GB pooled GPU",
     providers: {one: "{n} provider", other: "{n} providers"},
     models: {one: "{n} model", other: "{n} models"},
+    autoLabel: "Auto", autoDesc: "Best available model automatically",
+    recommended: "Recommended", specificModel: "Choose a specific model",
+    communityLab: "Community", answeredBy: "Model: {m}",
   },
   es: {
     pageTitle: "LUCID — Chat del Pool Público",
@@ -773,6 +803,9 @@ const I18N = {
     pooledGpuTb: "{v} TB de GPU compartida", pooledGpuGb: "{v} GB de GPU compartida",
     providers: {one: "{n} proveedor", other: "{n} proveedores"},
     models: {one: "{n} modelo", other: "{n} modelos"},
+    autoLabel: "Auto", autoDesc: "El mejor modelo disponible automáticamente",
+    recommended: "Recomendado", specificModel: "Elegir un modelo específico",
+    communityLab: "Comunidad", answeredBy: "Modelo: {m}",
   },
   fr: {
     pageTitle: "LUCID — Chat du Pool Public",
@@ -834,6 +867,9 @@ const I18N = {
     pooledGpuTb: "{v} To de GPU mutualisé", pooledGpuGb: "{v} Go de GPU mutualisé",
     providers: {one: "{n} fournisseur", other: "{n} fournisseurs"},
     models: {one: "{n} modèle", other: "{n} modèles"},
+    autoLabel: "Auto", autoDesc: "Meilleur modèle disponible automatiquement",
+    recommended: "Recommandé", specificModel: "Choisir un modèle précis",
+    communityLab: "Communauté", answeredBy: "Modèle : {m}",
   },
   de: {
     pageTitle: "LUCID — Public-Pool-Chat",
@@ -895,6 +931,9 @@ const I18N = {
     pooledGpuTb: "{v} TB gepoolte GPU", pooledGpuGb: "{v} GB gepoolte GPU",
     providers: {one: "{n} Anbieter", other: "{n} Anbieter"},
     models: {one: "{n} Modell", other: "{n} Modelle"},
+    autoLabel: "Auto", autoDesc: "Automatisch das beste verfügbare Modell",
+    recommended: "Empfohlen", specificModel: "Bestimmtes Modell wählen",
+    communityLab: "Community", answeredBy: "Modell: {m}",
   },
   pt: {
     pageTitle: "LUCID — Chat do Pool Público",
@@ -956,6 +995,9 @@ const I18N = {
     pooledGpuTb: "{v} TB de GPU combinada", pooledGpuGb: "{v} GB de GPU combinada",
     providers: {one: "{n} provedor", other: "{n} provedores"},
     models: {one: "{n} modelo", other: "{n} modelos"},
+    autoLabel: "Auto", autoDesc: "Melhor modelo disponível automaticamente",
+    recommended: "Recomendado", specificModel: "Escolher um modelo específico",
+    communityLab: "Comunidade", answeredBy: "Modelo: {m}",
   },
   it: {
     pageTitle: "LUCID — Chat del Pool Pubblico",
@@ -1017,6 +1059,9 @@ const I18N = {
     pooledGpuTb: "{v} TB di GPU condivisa", pooledGpuGb: "{v} GB di GPU condivisa",
     providers: {one: "{n} nodo", other: "{n} nodi"},
     models: {one: "{n} modello", other: "{n} modelli"},
+    autoLabel: "Auto", autoDesc: "Miglior modello disponibile automaticamente",
+    recommended: "Consigliato", specificModel: "Scegli un modello specifico",
+    communityLab: "Community", answeredBy: "Modello: {m}",
   },
   ja: {
     pageTitle: "LUCID — パブリックプール・チャット",
@@ -1078,6 +1123,9 @@ const I18N = {
     pooledGpuTb: "共有GPU {v} TB", pooledGpuGb: "共有GPU {v} GB",
     providers: {other: "{n} ノード"},
     models: {other: "{n} モデル"},
+    autoLabel: "自動", autoDesc: "利用可能な最適モデルを自動選択",
+    recommended: "おすすめ", specificModel: "モデルを指定する",
+    communityLab: "コミュニティ", answeredBy: "モデル: {m}",
   },
   ko: {
     pageTitle: "LUCID — 퍼블릭 풀 채팅",
@@ -1139,6 +1187,9 @@ const I18N = {
     pooledGpuTb: "공유 GPU {v} TB", pooledGpuGb: "공유 GPU {v} GB",
     providers: {other: "제공자 {n}개"},
     models: {other: "모델 {n}개"},
+    autoLabel: "자동", autoDesc: "사용 가능한 최적 모델 자동 선택",
+    recommended: "추천", specificModel: "특정 모델 선택",
+    communityLab: "커뮤니티", answeredBy: "모델: {m}",
   },
   zh: {
     pageTitle: "LUCID — 公共算力池对话",
@@ -1200,6 +1251,9 @@ const I18N = {
     pooledGpuTb: "{v} TB 共享 GPU", pooledGpuGb: "{v} GB 共享 GPU",
     providers: {other: "{n} 个节点"},
     models: {other: "{n} 个模型"},
+    autoLabel: "自动", autoDesc: "自动选择当前最佳可用模型",
+    recommended: "推荐", specificModel: "选择指定模型",
+    communityLab: "社区", answeredBy: "模型：{m}",
   },
   ar: {
     pageTitle: "LUCID — دردشة المجمع العام",
@@ -1261,6 +1315,9 @@ const I18N = {
     pooledGpuTb: "{v} تيرابايت GPU مشتركة", pooledGpuGb: "{v} جيجابايت GPU مشتركة",
     providers: {zero: "٠ مزودين", one: "مزود واحد", two: "مزودان", few: "{n} مزودين", many: "{n} مزودًا", other: "{n} مزود"},
     models: {zero: "٠ نماذج", one: "نموذج واحد", two: "نموذجان", few: "{n} نماذج", many: "{n} نموذجًا", other: "{n} نموذج"},
+    autoLabel: "تلقائي", autoDesc: "أفضل نموذج متاح تلقائيًا",
+    recommended: "موصى به", specificModel: "اختر نموذجًا محددًا",
+    communityLab: "المجتمع", answeredBy: "النموذج: {m}",
   },
   hi: {
     pageTitle: "LUCID — पब्लिक पूल चैट",
@@ -1322,6 +1379,9 @@ const I18N = {
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
     providers: {one: "{n} प्रदाता", other: "{n} प्रदाता"},
     models: {one: "{n} मॉडल", other: "{n} मॉडल"},
+    autoLabel: "ऑटो", autoDesc: "सबसे बेहतर उपलब्ध मॉडल अपने-आप चुनें",
+    recommended: "अनुशंसित", specificModel: "कोई विशिष्ट मॉडल चुनें",
+    communityLab: "कम्युनिटी", answeredBy: "मॉडल: {m}",
   },
   mr: {
     pageTitle: "LUCID — पब्लिक पूल चॅट",
@@ -1383,6 +1443,9 @@ const I18N = {
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
     providers: {one: "{n} प्रदाता", other: "{n} प्रदाते"},
     models: {one: "{n} मॉडेल", other: "{n} मॉडेल्स"},
+    autoLabel: "ऑटो", autoDesc: "सर्वोत्तम उपलब्ध मॉडेल आपोआप निवडा",
+    recommended: "शिफारस केलेले", specificModel: "विशिष्ट मॉडेल निवडा",
+    communityLab: "कम्युनिटी", answeredBy: "मॉडेल: {m}",
   },
 };
 function resolveLang(rawList) {
@@ -1468,7 +1531,8 @@ function applyI18n() {
   syncKeyUi();
   syncSaveToggleUi();
   renderSidebarChats();
-  if (!loaded && modelBtnLabel) modelBtnLabel.textContent = t("noPublicModels");
+  if (loaded) syncModelButtonLabel();
+  else if (modelBtnLabel) modelBtnLabel.textContent = t("noPublicModels");
   if (!controller) status.textContent = loaded ? "" : t("waitingModels");
   if (lastHealth) applyPoolPulse(lastHealth);
   if (modelMenu && !modelMenu.hidden) renderModelMenu();
@@ -2017,43 +2081,245 @@ function closeModelMenu() {
   if (modelMenu) modelMenu.hidden = true;
   if (modelBtn) modelBtn.setAttribute("aria-expanded", "false");
 }
+const AUTO_MODEL = "__auto__";
+let catalogModels = [];
+
+function parseModelInfo(rawId, displayName) {
+  const raw = String(displayName || rawId || "").trim();
+  const baseNoTag = raw.replace(/:latest$/i, "");
+  const lower = baseNoTag.toLowerCase();
+
+  // Detect lab / provider family cleanly from known open-weight families.
+  const labRules = [
+    [/^deepseek\b/, "DeepSeek", "DeepSeek"],
+    [/^qwen/, "Qwen", "Qwen"],
+    [/^gemma/, "Google", "Gemma"],
+    [/^(meta-)?llama/, "Meta", "Llama"],
+    [/^(mistral|mixtral|ministral|devstral|codestral)/, "Mistral", null],
+    [/^phi[-_\s\d]/, "Microsoft", "Phi"],
+    [/^nemotron/, "NVIDIA", "Nemotron"],
+    [/^lfm/, "Liquid AI", "LFM"],
+    [/^granite/, "IBM", "Granite"],
+    [/^gpt-oss/, "OpenAI", "GPT-OSS"],
+    [/^(kimi|moonshot)/, "Moonshot", "Kimi"],
+    [/^glm/, "Zhipu", "GLM"],
+    [/^olmo/, "AllenAI", "OLMo"],
+  ];
+  let lab = "";
+  for (const [re, labName] of labRules) {
+    if (re.test(lower)) { lab = labName; break; }
+  }
+
+  // Extract quantization tag (Q8_0, Q4_K_M, IQ3_XXS, IQ3XXS, BF16, FP16, etc.).
+  let quant = "";
+  let nameSource = baseNoTag;
+  const quantMatch = baseNoTag.match(/(?:^|[-_:.])((?:i?q\d+(?:(?:_[a-z0-9]+)+|[a-z]+)?)|(?:bf16|fp16|f16|fp8|int4|int8))(?=$|[-_:.])/i);
+  if (quantMatch) {
+    quant = quantMatch[1].toUpperCase().replace(/^IQ(\d)(XXS|XS|S|M|L)$/i, "IQ$1_$2");
+    nameSource = baseNoTag.replace(quantMatch[0], " ");
+  }
+
+  // Extract parameter size (e.g. 70B, 35B, 27B, 9B, 1.5B) and optional MoE active params (A3B).
+  let sizeLabel = "";
+  let paramsB = null;
+  const sizeMatch = baseNoTag.match(/(?:^|[-_:.])(\d+(?:\.\d+)?)b(?=$|[-_:.])/i);
+  if (sizeMatch) {
+    paramsB = parseFloat(sizeMatch[1]);
+    sizeLabel = sizeMatch[1] + "B";
+  }
+
+  // Build concise, mom-readable model name (strip quant, date codes, imatrix/distill/ud/it/qat noise).
+  const tokens = nameSource
+    .replace(/([a-z])(\d)/gi, (m, a, b) => (a.toLowerCase() === "v" || a.toLowerCase() === "q" || a.toLowerCase() === "a") ? m : a + " " + b)
+    .split(/[-_:\s]+/)
+    .filter(Boolean);
+  const keep = [];
+  let stopAfterDistill = false;
+  for (const tok of tokens) {
+    const tl = tok.toLowerCase();
+    if (tl === "distill" || tl === "distilled") { stopAfterDistill = true; continue; }
+    if (stopAfterDistill) continue;
+    if (/^\d{4}$/.test(tl) || /^\d{6,8}$/.test(tl)) continue; // build/date stamp like 1017, 0731
+    if (/^(i?q\d+.*|bf16|fp16|f16|fp8|int4|int8|imatrix|ud|it|instruct|qat|gguf|bench|latest|chat)$/.test(tl)) continue;
+    if (/^\d+(?:\.\d+)?b$/.test(tl) || /^a\d+(?:\.\d+)?b$/.test(tl)) continue;
+    if (tl === "deepseek") keep.push("DeepSeek");
+    else if (tl === "qwen") keep.push("Qwen");
+    else if (tl === "gemma") keep.push("Gemma");
+    else if (tl === "llama") keep.push("Llama");
+    else if (tl === "lfm") keep.push("LFM");
+    else if (tl === "gpt") keep.push("GPT");
+    else if (tl === "oss") keep.push("OSS");
+    else if (tl === "olmo") keep.push("OLMo");
+    else if (tl === "glm") keep.push("GLM");
+    else if (/^v\d/.test(tl)) keep.push(tok.toUpperCase());
+    else if (/^\d/.test(tl)) keep.push(tok);
+    else keep.push(tok.charAt(0).toUpperCase() + tok.slice(1).toLowerCase());
+  }
+  const cleanName = keep.join(" ").trim() || baseNoTag;
+
+  // Deterministic capability score so Auto always picks the strongest live model.
+  let score = 0;
+  if (paramsB !== null && Number.isFinite(paramsB)) {
+    score += Math.log2(paramsB + 1) * 18;
+  } else if (/^IQ[23]/i.test(quant)) {
+    // Unnumbered extreme-quants (e.g. qwen3.8-iq3xxs) are flagship large models.
+    score += 90;
+  } else {
+    score += 55;
+  }
+  if (/^(BF16|FP16|F16)$/.test(quant)) score += 14;
+  else if (/^Q8/.test(quant)) score += 12;
+  else if (/^Q6/.test(quant)) score += 10;
+  else if (/^Q5/.test(quant)) score += 8;
+  else if (/^(Q4|IQ4)/.test(quant)) score += 6;
+  else if (/^IQ3/.test(quant)) score -= 4;
+  else if (/^IQ2/.test(quant)) score -= 8;
+  if (/(distill|mini|tiny|nano|small)/.test(lower)) score -= 4;
+
+  return {
+    id: rawId,
+    raw,
+    lab,
+    name: cleanName,
+    size: sizeLabel,
+    quant,
+    score,
+  };
+}
+
+function bestAutoModel() {
+  return catalogModels.length ? catalogModels[0] : null;
+}
+
+function resolveSendModel() {
+  if (!catalogModels.length) return null;
+  if (model.value === AUTO_MODEL || !model.value) return bestAutoModel();
+  return catalogModels.find(m => m.id === model.value) || bestAutoModel();
+}
+
+function syncModelButtonLabel() {
+  if (!modelBtnLabel) return;
+  if (!loaded || !catalogModels.length) {
+    modelBtnLabel.textContent = t("noPublicModels");
+    return;
+  }
+  if (model.value === AUTO_MODEL) {
+    modelBtnLabel.textContent = t("autoLabel");
+    return;
+  }
+  const info = catalogModels.find(m => m.id === model.value);
+  modelBtnLabel.textContent = info ? info.name : t("autoLabel");
+}
+
 function selectModel(val) {
-  model.value = val;
-  const opt = Array.from(model.options).find(o => o.value === val);
-  if (modelBtnLabel) modelBtnLabel.textContent = opt ? opt.textContent : (val || t("noPublicModels"));
+  const valid = val === AUTO_MODEL || catalogModels.some(m => m.id === val);
+  model.value = valid ? val : AUTO_MODEL;
+  syncModelButtonLabel();
   if (modelMenu) {
     for (const btn of modelMenu.querySelectorAll(".model-opt")) {
-      btn.setAttribute("aria-selected", btn.dataset.val === val ? "true" : "false");
+      btn.setAttribute("aria-selected", btn.dataset.val === model.value ? "true" : "false");
     }
   }
   closeModelMenu();
 }
+
 function renderModelMenu() {
   if (!modelMenu) return;
   modelMenu.replaceChildren();
-  const head = document.createElement("div");
-  head.className = "model-menu-head";
-  head.textContent = t("publicPoolModels");
-  modelMenu.append(head);
-  for (const opt of Array.from(model.options)) {
-    if (!opt.value) continue;
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "model-opt";
-    item.setAttribute("role", "option");
-    item.dataset.val = opt.value;
-    item.setAttribute("aria-selected", opt.value === model.value ? "true" : "false");
-    const name = document.createElement("span");
-    name.className = "model-opt-name";
-    name.textContent = opt.textContent;
-    item.append(name);
-    if (opt.value === model.value) {
-      const check = document.createElement("span");
-      check.textContent = "✓";
-      item.append(check);
+  if (!catalogModels.length) return;
+
+  // 1. Default Auto option (mom-friendly, zero jargon — automatically picks best live model)
+  const autoBtn = document.createElement("button");
+  autoBtn.type = "button";
+  autoBtn.className = "model-opt";
+  autoBtn.setAttribute("role", "option");
+  autoBtn.dataset.val = AUTO_MODEL;
+  autoBtn.setAttribute("aria-selected", model.value === AUTO_MODEL ? "true" : "false");
+
+  const autoMain = document.createElement("span");
+  autoMain.className = "model-opt-main";
+  const autoRow = document.createElement("span");
+  autoRow.className = "model-opt-row";
+  const autoName = document.createElement("span");
+  autoName.className = "model-opt-name";
+  autoName.textContent = t("autoLabel");
+  const recTag = document.createElement("span");
+  recTag.className = "model-tag rec";
+  recTag.textContent = t("recommended");
+  autoRow.append(autoName, recTag);
+  const autoSub = document.createElement("span");
+  autoSub.className = "model-opt-sub";
+  autoSub.textContent = t("autoDesc");
+  autoMain.append(autoRow, autoSub);
+  autoBtn.append(autoMain);
+  if (model.value === AUTO_MODEL) {
+    const check = document.createElement("span");
+    check.className = "model-opt-check";
+    check.textContent = "✓";
+    autoBtn.append(check);
+  }
+  autoBtn.addEventListener("click", () => selectModel(AUTO_MODEL));
+  modelMenu.append(autoBtn);
+
+  // 2. Divider + Lab-grouped specific models for curious / power users
+  const div = document.createElement("div");
+  div.className = "model-menu-div";
+  modelMenu.append(div);
+
+  const groups = new Map();
+  for (const info of catalogModels) {
+    const labKey = info.lab || t("communityLab");
+    if (!groups.has(labKey)) groups.set(labKey, []);
+    groups.get(labKey).push(info);
+  }
+  for (const [labName, items] of groups.entries()) {
+    const head = document.createElement("div");
+    head.className = "model-menu-head";
+    head.textContent = labName;
+    modelMenu.append(head);
+    for (const info of items) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "model-opt";
+      item.setAttribute("role", "option");
+      item.dataset.val = info.id;
+      item.setAttribute("aria-selected", info.id === model.value ? "true" : "false");
+      item.title = info.raw;
+
+      const main = document.createElement("span");
+      main.className = "model-opt-main";
+      const row = document.createElement("span");
+      row.className = "model-opt-row";
+      const nameEl = document.createElement("span");
+      nameEl.className = "model-opt-name";
+      nameEl.textContent = info.name;
+      row.append(nameEl);
+      if (info.size) {
+        const sizeTag = document.createElement("span");
+        sizeTag.className = "model-tag";
+        sizeTag.textContent = info.size;
+        row.append(sizeTag);
+      }
+      if (info.quant) {
+        const qTag = document.createElement("span");
+        qTag.className = "model-tag";
+        qTag.textContent = info.quant;
+        row.append(qTag);
+      }
+      const rawEl = document.createElement("span");
+      rawEl.className = "model-opt-raw";
+      rawEl.textContent = info.raw;
+      main.append(row, rawEl);
+      item.append(main);
+      if (info.id === model.value) {
+        const check = document.createElement("span");
+        check.className = "model-opt-check";
+        check.textContent = "✓";
+        item.append(check);
+      }
+      item.addEventListener("click", () => selectModel(info.id));
+      modelMenu.append(item);
     }
-    item.addEventListener("click", () => selectModel(opt.value));
-    modelMenu.append(item);
   }
 }
 if (modelBtn && modelMenu) {
@@ -2078,19 +2344,23 @@ document.addEventListener("keydown", e => {
 
 function applyModels(models) {
   const prev = model.value;
+  catalogModels = [];
   model.replaceChildren();
   if (Array.isArray(models)) {
     for (const item of models) {
       if (!item || typeof item.id !== "string") continue;
-      const option = document.createElement("option");
-      option.value = item.id;
-      option.textContent = typeof item.display_name === "string" && item.display_name ? item.display_name : item.id;
-      model.append(option);
+      const disp = typeof item.display_name === "string" && item.display_name ? item.display_name : item.id;
+      catalogModels.push(parseModelInfo(item.id, disp));
     }
   }
-  loaded = model.options.length > 0;
+  catalogModels.sort((a, b) => (b.score - a.score) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  loaded = catalogModels.length > 0;
   if (loaded) {
-    const nextVal = prev && Array.from(model.options).some(opt => opt.value === prev) ? prev : model.options[0].value;
+    model.append(new Option(t("autoLabel"), AUTO_MODEL));
+    for (const info of catalogModels) {
+      model.append(new Option(info.name, info.id));
+    }
+    const nextVal = prev && prev !== AUTO_MODEL && catalogModels.some(m => m.id === prev) ? prev : AUTO_MODEL;
     selectModel(nextVal);
   } else {
     model.replaceChildren(new Option(t("noPublicModels"), ""));
@@ -2120,8 +2390,12 @@ async function chat() {
     return;
   }
   transcript.querySelector(".empty")?.remove();
-  const currentModel = model.value;
-  const label = model.selectedOptions[0]?.textContent || currentModel;
+  const isAutoSelection = model.value === AUTO_MODEL || !model.value;
+  const resolvedInfo = resolveSendModel();
+  if (!resolvedInfo) return;
+  const currentModel = resolvedInfo.id;
+  const label = isAutoSelection ? "LUCID" : resolvedInfo.name;
+  const modelProvenanceNote = t("answeredBy", {m: resolvedInfo.name + (resolvedInfo.raw !== resolvedInfo.name ? " (" + resolvedInfo.raw + ")" : "")});
   const userTurn = turn("user", t("you"), content);
   const reply = turn("assistant", label, "");
   const sourcesBox = document.createElement("div");
@@ -2187,7 +2461,9 @@ async function chat() {
       if (finalVerified) {
         chip.append(createShieldIcon());
         chip.classList.add("verified");
-        chip.title = t("receiptTitle");
+        chip.title = modelProvenanceNote + " · " + t("receiptTitle");
+      } else {
+        chip.title = modelProvenanceNote;
       }
       chip.append(document.createTextNode(finalChipText));
       scrollToBottom(false);
