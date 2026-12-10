@@ -396,7 +396,17 @@ main {
 }
 .key-row input { flex:1; min-width:160px; }
 .key-row .btn-save { background:var(--brand); color:#fff; border-color:transparent; font-weight:650; }
-.key-row .btn-save:hover { background:var(--brand-hi); }
+.key-row .btn-save:hover:not(:disabled) { background:var(--brand-hi); }
+.key-row .btn-save:disabled { opacity:.45; cursor:not-allowed; }
+.key-opt { display:flex; align-items:center; gap:7px; color:var(--text); cursor:pointer; user-select:none; }
+.key-opt input,.key-ack input { accent-color:var(--brand); width:14px; height:14px; margin:0; flex:0 0 auto; cursor:pointer; }
+.key-warn {
+  padding:9px 11px; border-radius:11px; border:1px solid rgba(220,38,38,.35);
+  background:var(--brand-soft); display:flex; flex-direction:column; gap:7px;
+}
+.key-warn[hidden] { display:none; }
+.key-warn-text { margin:0; color:var(--text); line-height:1.45; }
+.key-ack { display:flex; align-items:center; gap:7px; font-weight:650; color:var(--text); cursor:pointer; user-select:none; }
 .key-note { margin:0; color:var(--text-dim); line-height:1.45; }
 
 .composer {
@@ -603,7 +613,18 @@ footer a:hover { text-decoration:underline; }
           <button id="save-key" class="btn-save" type="button" data-i18n="saveForTab">Save for tab</button>
           <button id="clear-key" type="button" data-i18n="clear">Clear</button>
         </div>
-        <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
+        <label class="key-opt">
+          <input id="persist-key" type="checkbox">
+          <span data-i18n="rememberKeyBrowser">Remember in this browser (localStorage)</span>
+        </label>
+        <div id="persist-key-warn" class="key-warn" hidden>
+          <p class="key-warn-text" data-i18n="rememberKeyWarn">Your search key will stay saved in this browser across restarts until you clear it. Only enable this on a personal device you control — never on a shared or public computer.</p>
+          <label class="key-ack">
+            <input id="persist-key-ack" type="checkbox">
+            <span data-i18n="rememberKeyAck">I understand — this is my personal device</span>
+          </label>
+        </div>
+        <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
       </div>
       <div class="composer">
         <label for="prompt" hidden data-i18n="message">Message</label>
@@ -652,6 +673,7 @@ const prompt = byId("prompt"), transcript = byId("transcript");
 const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), exportChatBtn = byId("export-chat"), status = byId("status"), webToggle = byId("web-toggle");
 const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
+const persistKeyEl = byId("persist-key"), persistKeyWarn = byId("persist-key-warn"), persistKeyAckEl = byId("persist-key-ack");
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
 const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
@@ -661,7 +683,7 @@ let richTurns = [];
 let currentChatId = null;
 let lastHealth = null;
 let controller = null, loaded = false, webEnabled = false;
-let searchKey = "", searchProvider = "brave";
+let searchKey = "", searchProvider = "brave", searchKeyPersisted = false;
 let saveChatsEnabled = false;
 let dbPromise = null;
 const textLimit = 16384;
@@ -704,7 +726,7 @@ const I18N = {
     searchProvider: "Search provider", apiKey: "API key",
     keyPlaceholder: "Optional API key (kept in this tab only)",
     saveForTab: "Save for tab", clear: "Clear",
-    keyNote: "Bring your own Brave or Tavily search key for full-web results. Kept in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.",
+    keyNote: "Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.",
     message: "Message", askAnything: "Ask anything…", yourMessage: "Your message",
     chooseModel: "Choose public model", loadingModels: "Loading models…",
     availableModels: "Available public models", publicPoolModels: "Public Pool Models",
@@ -736,7 +758,10 @@ const I18N = {
     incompleteChip: "Public Pool · Unverified · Incomplete",
     errNoReply: "No response received from the volunteer provider — click Retry or try another model.",
     retry: "Retry",
-    webOnTabKey: "Web on (tab key)", webOn: "Web on", tabKeySaved: "Tab key saved", keyCleared: "Key cleared",
+    webOnTabKey: "Web on (tab key)", webOn: "Web on", tabKeySaved: "Tab key saved", browserKeySaved: "Key saved in this browser", keyCleared: "Key cleared",
+    rememberKeyBrowser: "Remember in this browser (localStorage)",
+    rememberKeyWarn: "Your search key will stay saved in this browser across restarts until you clear it. Only enable this on a personal device you control — never on a shared or public computer.",
+    rememberKeyAck: "I understand — this is my personal device", saveInBrowser: "Save in browser",
     clusterVerified: "Cluster Verified",
     clusterVerifiedTitle: "Cryptographically verified LUCID Public Pool cluster",
     pooledGpuTb: "{v} TB pooled GPU", pooledGpuGb: "{v} GB pooled GPU",
@@ -803,7 +828,10 @@ const I18N = {
     incompleteChip: "Pool Público · Sin verificar · Incompleto",
     errNoReply: "No se recibió respuesta del nodo voluntario — pulsa Reintentar o prueba otro modelo.",
     retry: "Reintentar",
-    webOnTabKey: "Web activa (clave local)", webOn: "Web activa", tabKeySaved: "Clave guardada", keyCleared: "Clave borrada",
+    webOnTabKey: "Web activa (clave local)", webOn: "Web activa", tabKeySaved: "Clave guardada", browserKeySaved: "Clave guardada en este navegador", keyCleared: "Clave borrada",
+    rememberKeyBrowser: "Recordar en este navegador (localStorage)",
+    rememberKeyWarn: "Tu clave de búsqueda permanecerá guardada en este navegador tras reiniciar hasta que la borres. Actívalo solo en un dispositivo personal bajo tu control, nunca en un equipo compartido o público.",
+    rememberKeyAck: "Entiendo — este es mi dispositivo personal", saveInBrowser: "Guardar en navegador",
     clusterVerified: "Clúster verificado",
     clusterVerifiedTitle: "Clúster del Pool Público de LUCID verificado criptográficamente",
     pooledGpuTb: "{v} TB de GPU compartida", pooledGpuGb: "{v} GB de GPU compartida",
@@ -870,7 +898,10 @@ const I18N = {
     incompleteChip: "Pool Public · Non vérifié · Incomplet",
     errNoReply: "Aucune réponse reçue du nœud volontaire — réessayez ou essayez un autre modèle.",
     retry: "Réessayer",
-    webOnTabKey: "Web actif (clé d'onglet)", webOn: "Web actif", tabKeySaved: "Clé enregistrée", keyCleared: "Clé effacée",
+    webOnTabKey: "Web actif (clé d'onglet)", webOn: "Web actif", tabKeySaved: "Clé enregistrée", browserKeySaved: "Clé enregistrée dans ce navigateur", keyCleared: "Clé effacée",
+    rememberKeyBrowser: "Mémoriser dans ce navigateur (localStorage)",
+    rememberKeyWarn: "Votre clé de recherche restera enregistrée dans ce navigateur après redémarrage jusqu'à son effacement. Activez cette option uniquement sur un appareil personnel, jamais sur un ordinateur partagé ou public.",
+    rememberKeyAck: "Je comprends — c'est mon appareil personnel", saveInBrowser: "Enregistrer",
     clusterVerified: "Cluster vérifié",
     clusterVerifiedTitle: "Cluster du Pool Public LUCID vérifié cryptographiquement",
     pooledGpuTb: "{v} To de GPU mutualisé", pooledGpuGb: "{v} Go de GPU mutualisé",
@@ -937,7 +968,10 @@ const I18N = {
     incompleteChip: "Public Pool · Unverifiziert · Unvollständig",
     errNoReply: "Keine Antwort vom freiwilligen Anbieter erhalten — erneut versuchen oder anderes Modell testen.",
     retry: "Erneut versuchen",
-    webOnTabKey: "Web an (Tab-Schlüssel)", webOn: "Web an", tabKeySaved: "Schlüssel gespeichert", keyCleared: "Schlüssel gelöscht",
+    webOnTabKey: "Web an (Tab-Schlüssel)", webOn: "Web an", tabKeySaved: "Schlüssel gespeichert", browserKeySaved: "Schlüssel im Browser gespeichert", keyCleared: "Schlüssel gelöscht",
+    rememberKeyBrowser: "In diesem Browser merken (localStorage)",
+    rememberKeyWarn: "Dein Suchschlüssel bleibt über Neustarts hinweg in diesem Browser gespeichert, bis du ihn löschst. Nur auf einem eigenen persönlichen Gerät aktivieren — niemals auf einem geteilten oder öffentlichen Computer.",
+    rememberKeyAck: "Verstanden — dies ist mein persönliches Gerät", saveInBrowser: "Im Browser speichern",
     clusterVerified: "Cluster verifiziert",
     clusterVerifiedTitle: "Kryptografisch verifizierter LUCID-Public-Pool-Cluster",
     pooledGpuTb: "{v} TB gepoolte GPU", pooledGpuGb: "{v} GB gepoolte GPU",
@@ -1004,7 +1038,10 @@ const I18N = {
     incompleteChip: "Pool Público · Não verificado · Incompleto",
     errNoReply: "Nenhuma resposta recebida do provedor voluntário — tente novamente ou escolha outro modelo.",
     retry: "Tentar novamente",
-    webOnTabKey: "Web ativa (chave da aba)", webOn: "Web ativa", tabKeySaved: "Chave salva", keyCleared: "Chave removida",
+    webOnTabKey: "Web ativa (chave da aba)", webOn: "Web ativa", tabKeySaved: "Chave salva", browserKeySaved: "Chave salva neste navegador", keyCleared: "Chave removida",
+    rememberKeyBrowser: "Lembrar neste navegador (localStorage)",
+    rememberKeyWarn: "Sua chave de busca permanecerá salva neste navegador entre reinicializações até você removê-la. Ative apenas em um dispositivo pessoal sob seu controle — nunca em um computador compartilhado ou público.",
+    rememberKeyAck: "Entendi — este é meu dispositivo pessoal", saveInBrowser: "Salvar no navegador",
     clusterVerified: "Cluster verificado",
     clusterVerifiedTitle: "Cluster do Pool Público LUCID verificado criptograficamente",
     pooledGpuTb: "{v} TB de GPU combinada", pooledGpuGb: "{v} GB de GPU combinada",
@@ -1071,7 +1108,10 @@ const I18N = {
     incompleteChip: "Pool Pubblico · Non verificato · Incompleto",
     errNoReply: "Nessuna risposta ricevuta dal nodo volontario — riprova o prova un altro modello.",
     retry: "Riprova",
-    webOnTabKey: "Web attivo (chiave scheda)", webOn: "Web attivo", tabKeySaved: "Chiave salvata", keyCleared: "Chiave rimossa",
+    webOnTabKey: "Web attivo (chiave scheda)", webOn: "Web attivo", tabKeySaved: "Chiave salvata", browserKeySaved: "Chiave salvata nel browser", keyCleared: "Chiave rimossa",
+    rememberKeyBrowser: "Ricorda in questo browser (localStorage)",
+    rememberKeyWarn: "La tua chiave di ricerca resterà salvata in questo browser tra i riavvii finché non la cancelli. Attiva questa opzione solo su un dispositivo personale sotto il tuo controllo, mai su un computer condiviso o pubblico.",
+    rememberKeyAck: "Ho capito — è il mio dispositivo personale", saveInBrowser: "Salva nel browser",
     clusterVerified: "Cluster verificato",
     clusterVerifiedTitle: "Cluster del Pool Pubblico LUCID verificato crittograficamente",
     pooledGpuTb: "{v} TB di GPU condivisa", pooledGpuGb: "{v} GB di GPU condivisa",
@@ -1138,7 +1178,10 @@ const I18N = {
     incompleteChip: "パブリックプール · 未検証 · 未完了",
     errNoReply: "ボランティアノードから応答がありませんでした — 再試行するか別のモデルをお試しください。",
     retry: "再試行",
-    webOnTabKey: "Webオン（タブキー）", webOn: "Webオン", tabKeySaved: "キーを保存しました", keyCleared: "キーを消去しました",
+    webOnTabKey: "Webオン（タブキー）", webOn: "Webオン", tabKeySaved: "キーを保存しました", browserKeySaved: "このブラウザにキーを保存しました", keyCleared: "キーを消去しました",
+    rememberKeyBrowser: "このブラウザに記憶する（localStorage）",
+    rememberKeyWarn: "検索キーは消去するまでブラウザ再起動後も保存されます。共有・公共の端末では使わず、ご自身の個人端末でのみ有効にしてください。",
+    rememberKeyAck: "理解しました — 自分の個人端末です", saveInBrowser: "ブラウザに保存",
     clusterVerified: "クラスター検証済み",
     clusterVerifiedTitle: "暗号検証済みLUCIDパブリックプール・クラスター",
     pooledGpuTb: "共有GPU {v} TB", pooledGpuGb: "共有GPU {v} GB",
@@ -1205,7 +1248,10 @@ const I18N = {
     incompleteChip: "퍼블릭 풀 · 미검증 · 미완료",
     errNoReply: "자원봉사 제공자로부터 응답을 받지 못했습니다 — 다시 시도하거나 다른 모델을 선택하세요.",
     retry: "다시 시도",
-    webOnTabKey: "웹 켜짐 (탭 키)", webOn: "웹 켜짐", tabKeySaved: "키 저장됨", keyCleared: "키 지워짐",
+    webOnTabKey: "웹 켜짐 (탭 키)", webOn: "웹 켜짐", tabKeySaved: "키 저장됨", browserKeySaved: "이 브라우저에 키가 저장됨", keyCleared: "키 지워짐",
+    rememberKeyBrowser: "이 브라우저에 기억하기 (localStorage)",
+    rememberKeyWarn: "검색 키는 지울 때까지 브라우저를 재시작해도 계속 저장됩니다. 공용 컴퓨터가 아닌 본인의 개인 기기에서만 사용하세요.",
+    rememberKeyAck: "이해했습니다 — 내 개인 기기입니다", saveInBrowser: "브라우저에 저장",
     clusterVerified: "클러스터 검증됨",
     clusterVerifiedTitle: "암호화 검증된 LUCID 퍼블릭 풀 클러스터",
     pooledGpuTb: "공유 GPU {v} TB", pooledGpuGb: "공유 GPU {v} GB",
@@ -1272,7 +1318,10 @@ const I18N = {
     incompleteChip: "公共算力池 · 未验证 · 未完成",
     errNoReply: "未收到志愿节点的回复 — 请点击重试或尝试其他模型。",
     retry: "重试",
-    webOnTabKey: "已联网（标签页密钥）", webOn: "已联网", tabKeySaved: "密钥已保存", keyCleared: "密钥已清除",
+    webOnTabKey: "已联网（标签页密钥）", webOn: "已联网", tabKeySaved: "密钥已保存", browserKeySaved: "密钥已保存在此浏览器", keyCleared: "密钥已清除",
+    rememberKeyBrowser: "在此浏览器中记住（localStorage）",
+    rememberKeyWarn: "在您手动清除前，搜索密钥将在浏览器重启后继续保留。请仅在您个人掌控的设备上启用，切勿在共享或公共电脑上开启。",
+    rememberKeyAck: "我已了解 — 这是我的个人设备", saveInBrowser: "保存到浏览器",
     clusterVerified: "集群已验证",
     clusterVerifiedTitle: "经加密验证的 LUCID 公共算力池集群",
     pooledGpuTb: "{v} TB 共享 GPU", pooledGpuGb: "{v} GB 共享 GPU",
@@ -1339,7 +1388,10 @@ const I18N = {
     incompleteChip: "المجمع العام · غير موثّق · غير مكتمل",
     errNoReply: "لم يصل رد من العقدة التطوعية — أعد المحاولة أو جرّب نموذجًا آخر.",
     retry: "إعادة المحاولة",
-    webOnTabKey: "الويب مفعّل (مفتاح التبويب)", webOn: "الويب مفعّل", tabKeySaved: "تم حفظ المفتاح", keyCleared: "تم مسح المفتاح",
+    webOnTabKey: "الويب مفعّل (مفتاح التبويب)", webOn: "الويب مفعّل", tabKeySaved: "تم حفظ المفتاح", browserKeySaved: "تم حفظ المفتاح في هذا المتصفح", keyCleared: "تم مسح المفتاح",
+    rememberKeyBrowser: "تذكّر المفتاح في هذا المتصفح (localStorage)",
+    rememberKeyWarn: "سيبقى مفتاح البحث محفوظًا في هذا المتصفح بعد إعادة التشغيل حتى تمسحه. فعّل هذا الخيار فقط على جهازك الشخصي، وليس على جهاز مشترك أو عام.",
+    rememberKeyAck: "أفهم — هذا جهازي الشخصي", saveInBrowser: "حفظ في المتصفح",
     clusterVerified: "المجموعة موثّقة",
     clusterVerifiedTitle: "مجمع LUCID العام الموثّق بالتشفير",
     pooledGpuTb: "{v} تيرابايت GPU مشتركة", pooledGpuGb: "{v} جيجابايت GPU مشتركة",
@@ -1406,7 +1458,10 @@ const I18N = {
     incompleteChip: "पब्लिक पूल · असत्यापित · अधूरा",
     errNoReply: "स्वयंसेवी प्रदाता से कोई जवाब नहीं मिला — पुनः प्रयास करें या दूसरा मॉडल आज़माएँ।",
     retry: "पुनः प्रयास",
-    webOnTabKey: "वेब चालू (टैब कुंजी)", webOn: "वेब चालू", tabKeySaved: "टैब कुंजी सहेजी गई", keyCleared: "कुंजी हटाई गई",
+    webOnTabKey: "वेब चालू (टैब कुंजी)", webOn: "वेब चालू", tabKeySaved: "टैब कुंजी सहेजी गई", browserKeySaved: "इस ब्राउज़र में कुंजी सहेजी गई", keyCleared: "कुंजी हटाई गई",
+    rememberKeyBrowser: "इस ब्राउज़र में याद रखें (localStorage)",
+    rememberKeyWarn: "जब तक आप इसे हटाते नहीं, आपकी सर्च कुंजी ब्राउज़र रीस्टार्ट के बाद भी सहेजी रहेगी। इसे केवल अपने निजी डिवाइस पर चालू करें — साझा या सार्वजनिक कंप्यूटर पर कभी नहीं।",
+    rememberKeyAck: "मैं समझता हूँ — यह मेरा निजी डिवाइस है", saveInBrowser: "ब्राउज़र में सहेजें",
     clusterVerified: "क्लस्टर सत्यापित",
     clusterVerifiedTitle: "क्रिप्टोग्राफ़िक रूप से सत्यापित LUCID पब्लिक पूल क्लस्टर",
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
@@ -1473,7 +1528,10 @@ const I18N = {
     incompleteChip: "पब्लिक पूल · असत्यापित · अपूर्ण",
     errNoReply: "स्वयंसेवी प्रदात्याकडून कोणतेही उत्तर मिळाले नाही — पुन्हा प्रयत्न करा किंवा दुसरे मॉडेल निवडा.",
     retry: "पुन्हा प्रयत्न करा",
-    webOnTabKey: "वेब चालू (टॅब की)", webOn: "वेब चालू", tabKeySaved: "टॅब की जतन झाली", keyCleared: "की साफ झाली",
+    webOnTabKey: "वेब चालू (टॅब की)", webOn: "वेब चालू", tabKeySaved: "टॅब की जतन झाली", browserKeySaved: "या ब्राउझरमध्ये की जतन झाली", keyCleared: "की साफ झाली",
+    rememberKeyBrowser: "या ब्राउझरमध्ये लक्षात ठेवा (localStorage)",
+    rememberKeyWarn: "तुम्ही ती साफ करेपर्यंत तुमची शोध की ब्राउझर रीस्टार्टनंतरही जतन राहील. हे फक्त तुमच्या वैयक्तिक डिव्हाइसवरच सुरू करा — सामायिक किंवा सार्वजनिक संगणकावर कधीही नाही.",
+    rememberKeyAck: "मला समजले — हे माझे वैयक्तिक डिव्हाइस आहे", saveInBrowser: "ब्राउझरमध्ये जतन करा",
     clusterVerified: "क्लस्टर सत्यापित",
     clusterVerifiedTitle: "क्रिप्टोग्राफिकरीत्या सत्यापित LUCID पब्लिक पूल क्लस्टर",
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
@@ -1620,18 +1678,43 @@ if (themeToggle) {
   });
 }
 
-/* BYOK tab-only sessionStorage */
+/* BYOK search key storage (tab-only sessionStorage by default; opt-in localStorage with firm ack) */
 try {
-  const savedKey = window.sessionStorage.getItem("lucid_search_key");
-  const savedProv = window.sessionStorage.getItem("lucid_search_provider");
-  if (savedProv === "brave" || savedProv === "tavily") searchProvider = savedProv;
-  if (typeof savedKey === "string" && savedKey.trim()) searchKey = savedKey.trim();
+  const savedSessionKey = window.sessionStorage.getItem("lucid_search_key");
+  const savedSessionProv = window.sessionStorage.getItem("lucid_search_provider");
+  const savedLocalKey = window.localStorage.getItem("lucid_search_key");
+  const savedLocalProv = window.localStorage.getItem("lucid_search_provider");
+  if (typeof savedSessionKey === "string" && savedSessionKey.trim()) {
+    searchKey = savedSessionKey.trim();
+    if (savedSessionProv === "brave" || savedSessionProv === "tavily") searchProvider = savedSessionProv;
+    searchKeyPersisted = false;
+  } else if (typeof savedLocalKey === "string" && savedLocalKey.trim()) {
+    searchKey = savedLocalKey.trim();
+    if (savedLocalProv === "brave" || savedLocalProv === "tavily") searchProvider = savedLocalProv;
+    searchKeyPersisted = true;
+  } else if (savedSessionProv === "brave" || savedSessionProv === "tavily") {
+    searchProvider = savedSessionProv;
+  } else if (savedLocalProv === "brave" || savedLocalProv === "tavily") {
+    searchProvider = savedLocalProv;
+  }
 } catch (_) {}
+if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
+if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
+function syncPersistUi() {
+  const wantPersist = Boolean(persistKeyEl && persistKeyEl.checked);
+  if (persistKeyWarn) persistKeyWarn.hidden = !wantPersist;
+  const acked = Boolean(persistKeyAckEl && persistKeyAckEl.checked);
+  if (saveKeyBtn) {
+    saveKeyBtn.textContent = wantPersist ? t("saveInBrowser") : t("saveForTab");
+    saveKeyBtn.disabled = wantPersist && !acked;
+  }
+}
 function syncKeyUi() {
-  if (searchProviderEl) searchProviderEl.value = searchProvider;
-  if (searchKeyInput && document.activeElement !== searchKeyInput) searchKeyInput.value = searchKey;
+  if (searchProviderEl && (!webKeyPanel || webKeyPanel.hidden)) searchProviderEl.value = searchProvider;
+  if (searchKeyInput && document.activeElement !== searchKeyInput && (!webKeyPanel || webKeyPanel.hidden)) searchKeyInput.value = searchKey;
   if (webKeyBtn) webKeyBtn.classList.toggle("active", Boolean(searchKey));
   if (webKeyLabel) webKeyLabel.textContent = searchKey ? (searchProvider === "tavily" ? "Tavily" : "Brave") : t("key");
+  syncPersistUi();
 }
 syncKeyUi();
 
@@ -2678,21 +2761,56 @@ if (webKeyBtn && webKeyPanel) {
     const open = webKeyPanel.hidden;
     webKeyPanel.hidden = !open;
     webKeyBtn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open && searchKeyInput) searchKeyInput.focus();
+    if (open) {
+      if (searchProviderEl) searchProviderEl.value = searchProvider;
+      if (searchKeyInput) searchKeyInput.value = searchKey;
+      if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
+      if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
+      syncPersistUi();
+      if (searchKeyInput) searchKeyInput.focus();
+    }
   });
+}
+if (persistKeyEl) {
+  persistKeyEl.addEventListener("change", () => {
+    if (!persistKeyEl.checked && persistKeyAckEl) persistKeyAckEl.checked = false;
+    syncPersistUi();
+  });
+}
+if (persistKeyAckEl) {
+  persistKeyAckEl.addEventListener("change", syncPersistUi);
 }
 if (saveKeyBtn) {
   saveKeyBtn.addEventListener("click", () => {
     const val = (searchKeyInput ? searchKeyInput.value : "").trim();
     const prov = searchProviderEl && searchProviderEl.value === "tavily" ? "tavily" : "brave";
+    const wantPersist = Boolean(persistKeyEl && persistKeyEl.checked);
+    const acked = Boolean(persistKeyAckEl && persistKeyAckEl.checked);
+    if (val && wantPersist && !acked) {
+      syncKeyUi();
+      return;
+    }
     searchKey = val;
     searchProvider = prov;
     try {
-      if (val) {
+      if (val && wantPersist) {
+        window.localStorage.setItem("lucid_search_key", val);
+        window.localStorage.setItem("lucid_search_provider", prov);
+        window.sessionStorage.removeItem("lucid_search_key");
+        window.sessionStorage.removeItem("lucid_search_provider");
+        searchKeyPersisted = true;
+      } else if (val) {
         window.sessionStorage.setItem("lucid_search_key", val);
         window.sessionStorage.setItem("lucid_search_provider", prov);
+        window.localStorage.removeItem("lucid_search_key");
+        window.localStorage.removeItem("lucid_search_provider");
+        searchKeyPersisted = false;
       } else {
         window.sessionStorage.removeItem("lucid_search_key");
+        window.sessionStorage.removeItem("lucid_search_provider");
+        window.localStorage.removeItem("lucid_search_key");
+        window.localStorage.removeItem("lucid_search_provider");
+        searchKeyPersisted = false;
       }
     } catch (_) {}
     if (val && !webEnabled && webToggle) {
@@ -2702,14 +2820,22 @@ if (saveKeyBtn) {
     syncKeyUi();
     if (webKeyPanel) webKeyPanel.hidden = true;
     if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = val ? t("tabKeySaved") : t("keyCleared");
+    if (!controller) status.textContent = val ? (wantPersist ? t("browserKeySaved") : t("tabKeySaved")) : t("keyCleared");
   });
 }
 if (clearKeyBtn) {
   clearKeyBtn.addEventListener("click", () => {
     searchKey = "";
+    searchKeyPersisted = false;
     if (searchKeyInput) searchKeyInput.value = "";
-    try { window.sessionStorage.removeItem("lucid_search_key"); } catch (_) {}
+    if (persistKeyEl) persistKeyEl.checked = false;
+    if (persistKeyAckEl) persistKeyAckEl.checked = false;
+    try {
+      window.sessionStorage.removeItem("lucid_search_key");
+      window.sessionStorage.removeItem("lucid_search_provider");
+      window.localStorage.removeItem("lucid_search_key");
+      window.localStorage.removeItem("lucid_search_provider");
+    } catch (_) {}
     syncKeyUi();
     if (webKeyPanel) webKeyPanel.hidden = true;
     if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
