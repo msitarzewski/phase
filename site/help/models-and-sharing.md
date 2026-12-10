@@ -2,7 +2,7 @@
 
 LUCID offers one-click SHA-256-verified starter model downloads, discovers existing local GGUF models without copying or modifying them, lets you opt in to serving specific models to your Trusted Circle (or the default-OFF Public Community Pool), and can download verified models peer-to-peer with exact-offset resume.
 
-## One-click verified Starter Text & Vision models (`v0.2.0`)
+## One-click verified Starter Text & Vision models (`v0.3.0`)
 
 Brand-new installs with zero local models do not need to hunt for GGUF files manually. Inside the unified **Models (`Text | Images`)** modal or directly on the empty Chat welcome screen, LUCID recommends a hardware-appropriate starter pack across tiers (Small/Fast, Balanced Text+Vision with companion `mmproj`, and Power MoE):
 

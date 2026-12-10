@@ -5,22 +5,22 @@ Install LUCID in under a minute on **macOS Apple Silicon**, **Windows 11 / 10 (`
 Every GitHub Release ships a unified `SHA256SUMS.txt`, and every installer verifies checksums and platform code signatures before unpacking anything.
 
 > [!NOTE]
-> Download the latest stable release **`v0.2.0`** for pinned **`llama.cpp b12977`** (Metal, CUDA, Vulkan, CPU), one-click verified Starter Text/Vision & LUMEN Image downloads, cross-platform day-one installers (including Apple-notarized macOS `.dmg`, Azure Artifact Signed Windows CUDA/Vulkan Desktop setup, Linux `.deb`, and 1-click managed portable Node.js `v24.23.0` LTS), Chat Context Management (`/compact`, live token gauge, `1K–16K` local reply limits), the **MCP `2026-07-28`** dual-era engine and **Web Browser auto-launcher**, compact resizable **Activity Monitor** with Pin toggle, **Discrete Slice Quorum**, Multimodal Vision, opt-in default-OFF Public Community Pool (B1–B3) + Stateless Web Chat Gateway, and verified in-app Software Updates.
+> Download the latest stable release **`v0.3.0`** for pinned **`llama.cpp b12977`** (Metal, CUDA, Vulkan, CPU), one-click verified Starter Text/Vision & LUMEN Image downloads, **Phase B4 isolated ephemeral Public Pool transport**, **Capability Mesh** (WAV/PDF chat attachments, inline artifact cards, live Mesh Capabilities popover, and bridged studios), **Virtual Cluster Public Provider**, cross-platform day-one installers (Apple-notarized macOS `.dmg`, Azure Artifact Signed Windows CUDA/Vulkan Desktop setup, Linux `.deb`, and 1-click managed portable Node.js `v24.23.0` LTS), Chat Context Management (`/compact`, live token gauge, `1K–16K` local reply limits), **MCP `2026-07-28`** + Web Browser auto-launcher, compact resizable **Activity Monitor**, **Discrete Slice Quorum**, Multimodal Vision, dual-region Stateless Web Chat Gateways (`chat.phasebased.net` & `eu.chat.phasebased.net`), and verified in-app Software Updates.
 
-## Cross-platform day-one matrix (`v0.2.0`)
+## Cross-platform day-one matrix (`v0.3.0`)
 
 | Platform | Desktop Installer | Standalone CLI | Pinned `llama.cpp b12977` Backends | Verification |
 |---|---|---|---|---|
-| **macOS Apple Silicon** (macOS 14+) | `LUCID_0.2.0_aarch64.dmg` | `scripts/install-lucid.sh` | Metal + optional Apple Silicon MLX | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
+| **macOS Apple Silicon** (macOS 14+) | `LUCID_0.3.0_aarch64.dmg` | `scripts/install-lucid.sh` | Metal + optional Apple Silicon MLX | SHA-256 + Developer ID + Apple Notarization (`spctl`) |
 | **Windows (`x86_64`)** | Per-user signed `-setup.exe` (zero UAC) | `scripts/install-lucid.ps1` | CUDA 12 / Vulkan / CPU + managed portable Node.js `v24.23.0` LTS | SHA-256 + Authenticode + RFC 3161 + publisher pin |
-| **Linux (`x86_64`)** | `LUCID_0.2.0_amd64.deb` | `scripts/install-lucid.sh` (baseline `x86-64` tarball) | CUDA 12.8 / Vulkan / CPU | SHA-256 (`SHA256SUMS.txt`) |
-| **Linux (`aarch64`)** | `LUCID_0.2.0_arm64.deb` | `scripts/install-lucid.sh` (`aarch64` tarball) | CPU / Vulkan | SHA-256 (`SHA256SUMS.txt`) |
+| **Linux (`x86_64`)** | `LUCID_0.3.0_amd64.deb` | `scripts/install-lucid.sh` (baseline `x86-64` tarball) | CUDA 12.8 / Vulkan / CPU | SHA-256 (`SHA256SUMS.txt`) |
+| **Linux (`aarch64`)** | `LUCID_0.3.0_arm64.deb` | `scripts/install-lucid.sh` (`aarch64` tarball) | CPU / Vulkan | SHA-256 (`SHA256SUMS.txt`) |
 
 ## macOS (Apple Silicon, macOS 14+)
 
 ### Desktop app (recommended)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.2.0) and download `LUCID_0.2.0_aarch64.dmg` from **`v0.2.0`**.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.3.0) and download `LUCID_0.3.0_aarch64.dmg` from **`v0.3.0`**.
 2. Open the disk image and drag **LUCID** into **Applications**.
 3. Open **LUCID** from Applications. Release builds are signed with Apple Developer ID and Apple-notarized, so they open cleanly with Gatekeeper.
 
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 ### Desktop app (recommended — zero UAC prompt, CUDA & Vulkan ready)
 
-1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.2.0) and download the signed `LUCID-0.2.0-x86_64-pc-windows-msvc-setup.exe` from **`v0.2.0`**.
+1. Open [GitHub Releases](https://github.com/msitarzewski/phase/releases/tag/v0.3.0) and download the signed `LUCID-0.3.0-x86_64-pc-windows-msvc-setup.exe` from **`v0.3.0`**.
 2. Run the setup wizard—it installs per user with **no administrator / UAC prompt**, downloads the Microsoft WebView2 bootstrapper only if needed, and registers `lucid://` links and `.lucidinvite` files automatically.
 3. Open **LUCID** from the Start menu. The bundled `lucidd.exe` runs silently in the background with no console window and supports pinned `llama.cpp b12977` **CUDA** (NVIDIA) and **Vulkan** (AMD / Intel / cross-vendor) GPU acceleration.
 4. Optional: inside **Tools & Skills Hub**, click **Install Node.js LTS** to fetch a private, SHA-256-verified portable **Node.js `v24.23.0` LTS** runtime so `npx`-based MCP tools (including the **Web Browser auto-launcher**, which auto-detects Microsoft Edge when Chrome is not installed) work immediately with no system Node.js install.
@@ -62,7 +62,7 @@ Useful `install-lucid.ps1` flags:
 
 - `-Desktop` (alias `-App`) — downloads, verifies, and launches the signed Desktop NSIS setup `.exe`. Omit `-Desktop` to install only the standalone `lucidd.exe` CLI into `%LOCALAPPDATA%\LUCID\bin` and add it to your user `PATH` (open a new terminal afterward).
 - `-Silent` — runs the Desktop NSIS setup unattended.
-- `-Tag <release-tag>` — installs a specific release tag (e.g. `v0.2.0`) instead of the latest published tag.
+- `-Tag <release-tag>` — installs a specific release tag (e.g. `v0.3.0`) instead of the latest published tag.
 - `-FromDir <folder>` — installs offline from a local folder containing the release asset and `SHA256SUMS.txt`.
 - `-ExpectedPublisher '<exact certificate subject>'` — pins a specific trusted certificate subject in place of the default Microsoft Azure Artifact Signing chain check.
 - `-AllowUnsigned` — only for intentionally unsigned local developer test builds (never needed for releases).
@@ -74,10 +74,10 @@ Useful `install-lucid.ps1` flags:
 Download the `.deb` package for your architecture (`amd64` or `arm64`) from [GitHub Releases](https://github.com/msitarzewski/phase/releases) and install it with `apt` so WebKitGTK and GTK 3 dependencies (`libwebkit2gtk-4.1-0`, `libgtk-3-0`) are resolved automatically:
 
 ```bash
-sudo apt install ./LUCID_0.2.0_amd64.deb
+sudo apt install ./LUCID_0.3.0_amd64.deb
 ```
 
-On `aarch64` / ARM64 systems, install `LUCID_0.2.0_arm64.deb`.
+On `aarch64` / ARM64 systems, install `LUCID_0.3.0_arm64.deb`.
 
 ### Linux CLI installer (`x86_64` & `aarch64`)
 
@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/ins
 
 Useful installer flags in `scripts/install-lucid.sh`:
 
-- `--tag vX.Y.Z` — pin an exact GitHub release tag (e.g. `v0.2.0`) instead of `latest`
+- `--tag vX.Y.Z` — pin an exact GitHub release tag (e.g. `v0.3.0`) instead of `latest`
 - `--from-dir /path/to/dir` — install offline from a local directory containing the archive and `SHA256SUMS.txt`
 - `--prefix ~/.local` — choose the install root (default `~/.local`, binary in `~/.local/bin/lucidd`)
 - `--install-systemd` — install the user-level `lucidd-relay.service` unit
@@ -117,7 +117,7 @@ Install the latest verified release (or pin a specific tag with `--tag`):
 
 ```bash
 lucidd update --yes
-lucidd update --tag v0.2.0 --yes
+lucidd update --tag v0.3.0 --yes
 lucidd update --check --json
 ```
 
@@ -148,8 +148,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 On Windows PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\LUCID-0.2.0-x86_64-pc-windows-msvc-setup.exe
-Get-AuthenticodeSignature -LiteralPath .\LUCID-0.2.0-x86_64-pc-windows-msvc-setup.exe
+Get-FileHash -Algorithm SHA256 .\LUCID-0.3.0-x86_64-pc-windows-msvc-setup.exe
+Get-AuthenticodeSignature -LiteralPath .\LUCID-0.3.0-x86_64-pc-windows-msvc-setup.exe
 ```
 
 ## Build from source

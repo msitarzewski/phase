@@ -2,7 +2,7 @@
 
 The **LUCID inference daemon** — the open GPU-inference flagship built on the Phase substrate. `lucidd` presents the Ollama API on `:11434`, runs inference and embeddings through pluggable workers, routes each request locally or across the Phase DHT, and returns cryptographically verifiable signed receipts.
 
-**Current checkout: LUCID v0.2 active physical qualification (`v0.2.0-rc8+`, reviewed 2026-11-27).** Phase Core and LUCID v0.1/v0.1.1 are shipped history. Physical 5-node fleet tests (`Runs #1–#12`: `120/120` verified Ed25519 receipts, `10.18 GB` P2P pull/resume, `71.3 tok/s` cellular+ProtonVPN MLX, `98.0 tok/s` 2-Mac burst, and `5.7 → 16.4 → 21.3 tok/s` real sliced 2-Mac `gemma-4-12B`) are recorded in [fleet-progress-report.md](../../memory-bank/releases/lucid-v0.2/fleet-progress-report.md). See the [authoritative tracker](../../memory-bank/releases/lucid-v0.2/README.md#progress-tracker) and [multi-agent sprint plan](../../memory-bank/releases/lucid-v0.2/multi-agent-sprint-plan.md).
+**Current release: LUCID `v0.3.0` stable** (Apple-notarized macOS, Azure-signed Windows, verified Linux, dual-region US/EU relays & stateless Web Chat Gateways). Includes Tier-1 Trusted-Circle GPU pooling (`slice-cache-v2` wire deduplication, Discrete Slice Quorum, proven live up to 81 GB across 3 heterogeneous Metal+CUDA GPUs), embedded LUMEN image generation & PLASM Trusted Circle WASM, Capability Mesh & bridged local studios, Virtual Cluster Public Provider (`public_donate_cluster_models`), Phase B4 isolated outbound-only ephemeral Public Pool transport (`POST /api/lucid/public-identity/rotate`), and dual-region stateless Web Chat Gateways (`https://chat.phasebased.net/` & `https://eu.chat.phasebased.net/`). See the full documentation at **[phasebased.net/help](https://phasebased.net/help/index.html)** ([HTTP API](../../site/help/http-api.md), [CLI & Env](../../site/help/cli-and-env.md), [SECURITY.md](../../SECURITY.md)).
 
 License: **AGPL-3.0-or-later** (the flagship is copyleft so no one can fork it closed). Depends on `phase-net`, `phase-identity`, `phase-manifest`, `phase-receipt`, and `phase-protocol`.
 
@@ -37,6 +37,11 @@ Point an Ollama-compatible client at `http://localhost:11434`. The supported end
 | `GET /api/lucid/cluster` | JSON | Tier-1 Trusted-Circle cluster status, `cluster_enabled`, loopback bridge status, & inspectable GGUF layer counts |
 | `POST /api/lucid/cluster/plan` | JSON | Generate & sign a Tier-1 `SignedShardPartitionPlan` (`UntrustedSpotChecked` fails closed with `403`) |
 | `POST /api/lucid/cluster/execute` | JSON | Opt-in (`cluster_enabled = true`) cross-machine `/phase/shard-stage/1.0.0` execution returning chained Ed25519 stage receipts |
+| `GET /api/lucid/capabilities` | JSON | Capability Mesh catalog (local native workers, loopback bridged studios, Trusted Circle, and Public Pool capabilities) |
+| `POST /api/lucid/capabilities/invoke` | JSON | Receipt-verified multimodal capability dispatch (`image.generate`, `audio.speak`, `audio.transcribe`, `document.ocr`, `mesh3d.generate`, `video.generate`) with `428` consent gate |
+| `POST /api/lucid/public-identity/rotate` | JSON | Rotate the Phase B4 dedicated outbound-only ephemeral Public Pool `libp2p` transport swarm (`5s` rate limit) |
+| `GET /api/lucid/public-pool-stats` | JSON | PII-free Sybil-capped pooled GPU capacity & optional RTT/throughput summary (`>= 3` provider privacy floor) |
+| `GET /`, `/api/gateway/{health,models,events,chat}` | HTML / SSE | Optional stateless Public Web Chat Gateway (`--web-gateway-listen`, requires `--mode consume-only --ephemeral-identity`) |
 
 **Response headers:**
 - `X-Lucid-Routed-Via` — `local` or `peer:<short-id>` (where the job actually ran)

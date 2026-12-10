@@ -7,12 +7,12 @@
         {
           "slug": "install",
           "title": "Install LUCID",
-          "summary": "Download, verify, and auto-update LUCID v0.2.0 (latest stable release) on macOS Apple Silicon (Apple-notarized .dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user Azure-signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
+          "summary": "Download, verify, and auto-update LUCID v0.3.0 (latest stable release) on macOS Apple Silicon (Apple-notarized .dmg or CLI with Team ID 7JQGQ7CRH8 pinning), Windows x86_64 (per-user Azure-signed CUDA/Vulkan Desktop setup + managed portable Node.js LTS, or PowerShell CLI), Linux x86_64 & aarch64 (.deb or baseline tarball), or build from source."
         },
         {
           "slug": "first-chat",
           "title": "Your first chat and joining a circle",
-          "summary": "Use the Chat-first Consumer UI with one-click verified starter Text/Vision models, honest Route vs. Verification provenance badges, default-OFF Public Community Pool opt-in, live Context Gauge, /compact summarization, configurable 1K–16K local reply limits, Multimodal Vision, Tools & Skills Hub, and compact Pin-able Activity Monitor."
+          "summary": "Use the Chat-first Consumer UI with one-click verified starter Text/Vision models, Capability Mesh (WAV/PDF chat attachments, inline artifact cards, live Mesh Capabilities popover), Phase B4 ephemeral Public Pool transport, live Web Chat (chat.phasebased.net & eu.chat.phasebased.net), honest Route vs. Verification badges, Context Gauge, /compact, 1K–16K local reply limits, Tools & Skills Hub, and compact Activity Monitor."
         },
         {
           "slug": "apps-and-agents",
@@ -32,7 +32,7 @@
         {
           "slug": "lumen",
           "title": "LUMEN: decentralized image generation and editing",
-          "summary": "Live-verified on main (staging for v0.2.0): one-click SHA-256-verified downloads for SD 1.5, FLUX.3 Klein (txt2img + img2img editing), and Qwen-Image 2.1 Turbo inside the unified Models modal, compile-time pinned sd-cli runtimes (70 digests), SlotQueue preemption/arbitration, and Tor & Windows fail-closed gates."
+          "summary": "Shipping opt-in in LUCID v0.3.0: one-click SHA-256-verified downloads for SD 1.5, FLUX.3 Klein (txt2img + img2img editing), and Qwen-Image 2.1 Turbo inside the unified Models modal, compile-time pinned sd-cli runtimes (70 digests), SlotQueue preemption/arbitration, and Tor & Windows fail-closed gates."
         },
         {
           "slug": "plasm",
@@ -72,12 +72,12 @@
         {
           "slug": "http-api",
           "title": "HTTP API reference",
-          "summary": "Every Ollama /api/* and OpenAI /v1/* endpoint (including X-Lucid-Public-Only, X-Lucid-No-Public-Fallback, native tool calling, quorum 503 + Retry-After, and queue heartbeats), Bearer-authenticated /api/lucid/* control & /api/lucid/public-pool-stats, stateless /api/gateway/* web chat endpoints, and trust/route headers."
+          "summary": "Every Ollama /api/* and OpenAI /v1/* endpoint (including X-Lucid-Public-Only, X-Lucid-No-Public-Fallback, native tool calling, quorum 503 + Retry-After, and queue heartbeats), Bearer-authenticated /api/lucid/* control (capabilities, public-identity rotation, public-pool-stats), stateless /api/gateway/* web chat & SSE endpoints, and trust/route headers."
         },
         {
           "slug": "cli-and-env",
           "title": "CLI, subcommands and environment variables",
-          "summary": "Every lucidd subcommand (probe, models, peers, invite, join, update, bench, cluster), daemon flags including --web-gateway-listen, --web-gateway-trusted-proxy, --ephemeral-identity, --llama-kv-cache-q8, node.toml Public Pool & Slice Quorum keys, and runtime/signing env vars."
+          "summary": "Every lucidd subcommand (probe, models, peers, invite, join, update, bench, cluster), daemon flags including --web-gateway-listen, --web-gateway-trusted-proxy, --ephemeral-identity, --bridge-token-file, --llama-kv-cache-q8, node.toml Public Pool / Virtual Cluster / Slice Quorum keys, and runtime/signing env vars."
         }
       ]
     },
@@ -97,7 +97,7 @@
         {
           "slug": "architecture-and-crates",
           "title": "Workspace architecture, crates and Plasm",
-          "summary": "The Apache-2.0 Phase substrate powering three flagships (LUCID AGPL-3.0-or-later, LUMEN merged on main in active qualification, PLASM Apache-2.0) and Phase Boot renewal, all nine Rust crates (including lumend), #![deny(unsafe_code)], Wasmtime 36 LTS, Desktop security boundaries, and release signing."
+          "summary": "The Apache-2.0 Phase substrate powering three flagships (LUCID v0.3.0 AGPL-3.0-or-later, LUMEN shipping opt-in inside LUCID, PLASM Apache-2.0) and Phase Boot renewal, all nine Rust crates (including lumend), #![deny(unsafe_code)], Wasmtime 36 LTS, Desktop security boundaries, and release signing."
         }
       ]
     }

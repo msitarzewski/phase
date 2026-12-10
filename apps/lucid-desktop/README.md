@@ -4,10 +4,11 @@ Cross-platform desktop application for LUCID targeting **macOS Apple Silicon** (
 
 ## What's built in
 
-- **Streaming Chat & Prompt Queue:** Built-in memory-only chat (up to `4096` output tokens, Stop, Copy, **Local Only** toggle, verified trust badges) showing `"Waiting for an open slot (position N of M)"` when sharing a GPU fairly across friends or coding agents.
-- **Floating Activity Monitor (`Metrics | Flow`):** Click **Monitor** in the top bar for live throughput, queue depth, resident models, and an animated **Flow** topology map (`Local Client → LUCID Coordinator → This Device + Helpers`) with strictly metadata-only privacy (zero prompts, replies, PeerIds, or IPs).
+- **Streaming Multimodal Chat, Context Management & Capability Mesh (`v0.3.0`):** Built-in Chat with configurable `1K–16K` local reply limits (`8192` remote cap), live SVG Context Gauge (`75%`/`90%`), non-destructive `/compact`, Multimodal Vision, **magic-byte-validated WAV audio & PDF attachments** (`25 MiB` per file / `64 MiB` thread budget, strict Public Pool privacy lock), inline verified **`CapabilityArtifactCard`** previews (images, WAV audio, video, sandboxed SVG, 3D `.glb`, transcripts/OCR), live **`Mesh · N capabilities`** header pill & popover, Stop, Copy, **Local Only** toggle, fair Prompt Queue, and honest Route vs. Verification badges.
+- **One-Click Verified Models & Phase B4 Public Pool Isolation:** Download SHA-256-verified Starter Text/Vision GGUF packs and LUMEN image models (`SD 1.5`, `FLUX.3 Klein`, `Qwen-Image 2.1 Turbo`) inside the unified **Models (`Text | Images`)** modal. Opt-in Public Pool chats (`public_consume_enabled`, default-OFF) automatically run on `lucidd`'s Phase B4 isolated outbound-only ephemeral `libp2p` transport (`Ephemeral transport active · PeerId isolated`).
+- **Floating Activity Monitor (`Metrics | Flow`):** Click **Monitor** in the top bar for live throughput, queue depth, resident models, slice wire-dedup stats, and an animated **Flow** topology map (`Local Client → LUCID Coordinator → This Device + Helpers`) with strictly metadata-only privacy (zero prompts, replies, PeerIds, or IPs).
 - **Context Window Selector (`8K`–`256K`):** Choose `8K (Default)`, `16K`, `32K (Coding)`, `64K`, `128K (High VRAM)`, or `256K (Max VRAM)` in **Settings & Safety (⚙)** with automatic sidecar restart and VRAM headroom warnings.
-- **Cluster GPU Helper Picker:** Open **Cluster** to pick enrolled helpers, set RPC-first split weights, and click **Save Helpers & Restart Service**.
+- **Cluster GPU Helper Picker & Virtual Cluster Sharing:** Open **Cluster** to manage Discrete Slice Quorum across enrolled helpers, trigger live **Rebalance**, or optionally share a warm pooled cluster model via `public_donate_cluster_models`.
 - **Verified Software Updates:** Top-bar **Update** pill and **Settings & Safety → Software Updates** verify SHA-256 plus OS signatures (Apple Developer ID + Gatekeeper on macOS; Authenticode + RFC 3161 + build-time publisher pinning on Windows; `.deb` download on Linux).
 
 ## Windows installation and updates
@@ -16,7 +17,7 @@ Download `LUCID-<version>-x86_64-pc-windows-msvc-setup.exe` from [GitHub Release
 
 In **Settings & Safety → Software Updates**, choose **Check Now**. A signed release build checks SHA-256, Windows Authenticode, the Code Signing EKU and an RFC 3161 timestamp before launching the installer. The publisher must match both the running executable and the subject embedded by release CI from the Azure-signed sidecar. Complete setup and reopen LUCID. An unsigned development build cannot launch updates. Use `-Desktop -FromDir <folder> -AllowUnsigned` on an explicitly chosen local test build.
 
-## LUMEN image workspace (development prototype)
+## LUMEN image workspace (shipping opt-in in `v0.3.0`)
 
 Desktop is a thin client of `lucidd`: authenticated loopback
 `/api/lucid/images` controls configure models and runtime, and

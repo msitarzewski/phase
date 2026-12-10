@@ -158,7 +158,7 @@ Keep two fail-closed tool-calling bounds in mind:
 
 ## 6. Built-in MCP 2026-07-28 engine and Web Browser MCP
 
-LUCID Desktop (`v0.2.0`) embeds a native **MCP `2026-07-28` dual-era client** inside **Tools & Skills Hub** with zero manual JSON editing:
+LUCID Desktop (`v0.3.0`) embeds a native **MCP `2026-07-28` dual-era client** inside **Tools & Skills Hub** with zero manual JSON editing:
 
 - **Dual-era protocol negotiation:** Every server probe first attempts stateless single-round-trip **`server/discover`** using `Mcp-Protocol-Version: 2026-07-28` (including `Mcp-Name` header mirroring, self-describing `_meta` envelopes, and MRTR `input_required` result formatting). If the server does not implement `server/discover`, LUCID automatically falls back to legacy MCP (`2025-11-25` through `2024-11-05` `initialize` → `notifications/initialized` → `tools/list`).
 - **Transports:** Supports both **persistent stdio** subprocess sessions (pooled across turns so servers stay warm and cleanly drained on exit or runtime updates) and **Streamable HTTP** endpoints.

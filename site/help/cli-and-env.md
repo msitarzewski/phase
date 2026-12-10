@@ -72,6 +72,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `--tor-socks5 <HOST:PORT>` | — | Fail-closed Tor SOCKS5h Join-Only mode (v3 `.onion` relays, remote DNS, separate `tor-identity.key`, locks off clearnet downloads/providing/MCP). |
 | `--web-gateway-listen <HOST:PORT>` | — | Start the stateless public-pool browser chat gateway (requires `--mode consume-only --ephemeral-identity`). |
 | `--web-gateway-trusted-proxy <IP>` | — | Optional immediate reverse-proxy IP trusted for rightmost `X-Forwarded-For` extraction on `--web-gateway-listen`. |
+| `--bridge-token-file <PATH>` | — | Optional mode-`0600` loopback bearer token file authenticating local Capability Mesh studios (e.g. Racksworth; incompatible with `--ephemeral-identity`). |
 | `--bootstrap-peer <MULTIADDR>` | — | Explicit PeerID-pinned bootstrap peer (repeatable). |
 | `--relay-peer <MULTIADDR>` | — | Explicit PeerID-pinned Circuit Relay v2 candidate (repeatable, max 8). |
 | `--no-bootstrap-relays` | `false` | Do not treat bootstrap peers as relay candidates. |
@@ -92,7 +93,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 | `--shard-stage-bridge-port <U16>` | Loopback port for `/phase/shard-stage/1.0.0` pipeline stage runner. |
 
 > [!NOTE]
-> **Slice Quorum & Public Pool settings in `node.toml`:** Automatic Discrete Slice Quorum uses `cluster_auto_split` (bool, default `true`), `cluster_helper_budget_bytes` (optional `u64` in `1 GiB..=1 TiB`), and `cluster_slice_overrides` (CID → `2..=16` slices, max 64 entries). On `main`, the Open Public Community Pool uses two independent default-OFF booleans: `public_consume_enabled = false` and `public_donate_enabled = false`. See [Operator policy and safety controls](operator-policy.md#nodetoml-reference) and [Pool GPUs across machines](trusted-circle-sharding.md).
+> **Slice Quorum, Public Pool & Virtual Cluster settings in `node.toml`:** Automatic Discrete Slice Quorum uses `cluster_auto_split` (bool, default `true`), `cluster_helper_budget_bytes` (optional `u64` in `1 GiB..=1 TiB`), and `cluster_slice_overrides` (CID → `2..=16` slices, max 64 entries). In `v0.3.0`, the Open Public Community Pool uses independent default-OFF booleans: `public_consume_enabled = false` (automatically isolated on a Phase B4 ephemeral `libp2p` transport swarm on persistent nodes), `public_donate_enabled = false`, `public_donate_cluster_models = false` (Virtual Cluster Public Provider requiring dual helper consent and warm-instance admission), and `public_donate_bridged_capabilities = false` (bridged local studio capability sharing). See [Operator policy and safety controls](operator-policy.md#nodetoml-reference) and [Pool GPUs across machines](trusted-circle-sharding.md).
 
 ## Environment variables
 
@@ -100,6 +101,7 @@ Control-API subcommands enforce an `http://` loopback-only `--api` URL (default 
 
 - `LUCIDD_HOST` — HTTP bind address (default `127.0.0.1`; non-loopback values are rejected).
 - `LUCIDD_PORT` — HTTP bind port (default `11434`).
+- `LUCID_BRIDGE_TOKEN_FILE` — optional path to the mode-`0600` local Capability Mesh studio bridge bearer token.
 - `RUST_LOG` — tracing filter (default `info,lucidd=debug`).
 
 ### LUCID Desktop (`apps/lucid-desktop`)

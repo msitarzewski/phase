@@ -31,7 +31,7 @@ What the script sets up (fail-closed):
 - Prints the node's exact PeerID-pinned multiaddr and DNS TXT record value.
 
 > [!NOTE]
-> Running without `sudo` installs a user systemd unit with `loginctl enable-linger` on port `4001` (port `443` requires root for `CAP_NET_BIND_SERVICE`). In `v0.2.0`, infrastructure relays enforce namespace-isolated rendezvous quotas (`phase-lucid-public-v1` cannot starve Trusted Circle discovery) alongside bounded Circuit Relay v2 caps.
+> Running without `sudo` installs a user systemd unit with `loginctl enable-linger` on port `4001` (port `443` requires root for `CAP_NET_BIND_SERVICE`). Infrastructure relays enforce namespace-isolated rendezvous quotas (`phase-lucid-public-v1` cannot starve Trusted Circle discovery) alongside bounded Circuit Relay v2 caps.
 
 ### Hardened relay limits in `phase-net`
 
@@ -90,7 +90,7 @@ What `--tor-socks5` enforces automatically (fail-closed):
 
 ## Hosting a Stateless Public Web Chat Gateway (with Caddy HTTPS)
 
-In `v0.2.0`, `lucidd` can serve a zero-login, zero-prompt-logging browser chat page backed by live **Public Community Pool** providers. Bind `--web-gateway-listen` strictly to loopback (`127.0.0.1`) and put an automatic-TLS reverse proxy like **Caddy** in front of it:
+In `v0.3.0`, `lucidd` can serve a zero-login, zero-prompt-logging browser chat page backed by live **Public Community Pool** providers (live today at [chat.phasebased.net](https://chat.phasebased.net/) US East and [eu.chat.phasebased.net](https://eu.chat.phasebased.net/) EU Frankfurt). Bind `--web-gateway-listen` strictly to loopback (`127.0.0.1`) and put an automatic-TLS reverse proxy like **Caddy** in front of it (without `encode zstd` so Safari and SSE streaming work cleanly):
 
 ```bash
 # 1. Start lucidd in fail-closed stateless Web Chat Gateway mode

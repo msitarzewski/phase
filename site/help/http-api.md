@@ -177,6 +177,22 @@ All routes below require `Authorization: Bearer <token>`, enforce strict loopbac
 - **Request:** `{job_id?, signed_plan, input_base64, per_stage_timeout_ms? (default 30000, clamped 500..=60000)}`
 - **Response:** `{verified: true, trust_label, job_id, output_base64, verification, receipts}` + `X-Lucid-Trust-Label: trusted-circle-sharded`.
 
+### Capability Mesh, Bridged Studios & Phase B4 Ephemeral Public Identity (`v0.3.0`)
+
+#### `GET /api/lucid/capabilities`
+- **Auth:** Bearer token (`control-*.token`, loopback-only; disabled in Tor mode).
+- **Response:** `{capabilities: [{capability_id, model_id, display_name, route ("local"|"trusted-circle"|"public-pool"), source ("native"|"bridge"|"peer"), share_scope, provider_name, input_mimes, output_mime, max_input_bytes, ...}], bridged_providers: [{provider_id, name, capability_count, last_heartbeat_ms}]}` listing local native workers, loopback bridged local studios, and discovered Trusted Circle / Public Pool capabilities.
+
+#### `POST /api/lucid/capabilities/invoke`
+- **Auth:** Bearer token (`control-*.token`, loopback-only).
+- **Headers:** Honors `X-Lucid-Local-Only: true` and `X-Lucid-No-Public-Fallback: true`. Returns `428 Precondition Required` (with structured `{capability_id, provider_count}`) when only Public Pool providers offer the capability and `allow_public_pool` was not explicitly granted for that call.
+- **Request:** `{capability_id, model_id?, params, input_mime?, input_base64?, allow_public_pool?, local_only?}` (verified magic bytes on `image/png`, `image/jpeg`, `audio/wav`, `audio/x-wav`, `application/pdf` up to `25 MiB`).
+- **Response:** Verified artifact payload (`output_mime`, `artifact_sha256`, `byte_len`, `output_text` or `output_base64`, `route`, `verification`, `latency_ms`) with matching `X-Lucid-Route` and `X-Lucid-Verification` headers.
+
+#### `POST /api/lucid/public-identity/rotate`
+- **Auth:** Bearer token (`control-*.token`, loopback-only; rate-limited with `5s` minimum interval returning `429 Too Many Requests`).
+- **Response:** Rotates a persistent node's dedicated Phase B4 outbound-only ephemeral Public Pool `libp2p` transport swarm to a brand-new in-memory `NodeIdentity::generate()` (starting the replacement swarm and seeding verified provider routes before stopping the previous swarm). Returns `{public_ephemeral_active: bool}` (never exposes raw ephemeral `PeerId`s); returns `409 Conflict` in unsupported modes (Tor / Infrastructure / disabled) and `503 Service Unavailable` if replacement swarm startup fails. `GET /api/lucid/status` also surfaces boolean `public_ephemeral_active`.
+
 ## Stateless Public Web Chat Gateway
 
 Enabled only when `lucidd` runs with `--mode consume-only --ephemeral-identity --web-gateway-listen <HOST:PORT>` (behind HTTPS in production). Zero login, zero prompt logging, strict SHA-256 hash-locked CSP, global (`256`) and per-IP (`8`) connection caps, `10s` header/body read timeouts, IPv6 `/64` rate limiting with idle LRU eviction, and a `5s` health/catalog cache:

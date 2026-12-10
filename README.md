@@ -44,7 +44,7 @@ Personal, private, powerful AI on your own machines and across friends or teams 
 - **Default-deny circles, operator guardrails & native Tor/TailsOS mode:** Serving is off by default (`providing_enabled = false`); hot-reloadable `policy.toml` enforces battery, thermal, schedule, and concurrency limits; native zero-`unsafe` `--tor-socks5` and v3 `.onion` routing support TailsOS join-only workflows.
 - Also surfaces **LUMEN** image generation right inside LUCID Desktop's clean interface.
 
-### LUMEN — Decentralized image generation & editing (Shipping in `v0.2.0` · Opt-in)
+### LUMEN — Decentralized image generation & editing (Shipping in `v0.3.0` · Opt-in)
 
 Decentralized, verifiable diffusion and image editing built on the Phase substrate (`crates/lumend`, integrated into `lucidd` with compile-time SHA-256-pinned managed `sd-cli` runtime distribution and one-click verified downloads in LUCID Desktop's unified **Models (Text | Images)** modal; default `share_images = false`, Tor & Windows ACL fail-closed).
 
@@ -92,14 +92,14 @@ See the [authoritative v0.2 tracker](memory-bank/releases/lucid-v0.2/README.md) 
 
 ## Security boundaries, adversarial review, and honest limits
 
-See **[SECURITY.md](SECURITY.md)** for the full threat model, multi-round cross-model adversarial review record (3 independent frontier model families + 962+ automated tests, framed honestly as automated review that complements—never replaces—human audits), self-verification commands, and **Private Vulnerability Reporting** ([report privately](https://github.com/msitarzewski/phase/security/advisories/new) — no cash bug bounty; open source with credit and PRs warmly welcomed).
+See **[SECURITY.md](SECURITY.md)** for the full threat model, multi-round cross-model adversarial review record (3 independent frontier model families + **1,160+ automated tests**, framed honestly as automated review that complements—never replaces—human audits), self-verification commands, and **Private Vulnerability Reporting** ([report privately](https://github.com/msitarzewski/phase/security/advisories/new) — no cash bug bounty; open source with credit and PRs warmly welcomed).
 
 - **What signed receipts prove (and do not prove):** Ed25519 `SignedReceipt` envelopes and replayed `CommitmentAccumulator` chains prove **attributable transcript integrity** — that a specific `PeerId` signed the exact streamed bytes for a `SignedManifest`. They do **not** prove absence of hidden weight quantization, model substitution, or hardware enclave isolation.
 - **Prompt visibility:** Serving peers process plaintext prompts. For sensitive prompts that must never leave your machine, keep serving local (`X-Lucid-Local-Only: true` or local-only mode).
 - **GPU pooling trust model:** Tier-1 Trusted-Circle GPU pooling carries **SSH-equivalent trust** among explicitly invited peers. Tier-2 `UntrustedSpotChecked` sharding remains **fail-closed**.
-- **Open Public Pool & Stateless Web Gateway (`v0.2.0`, default-OFF):** Both `public_consume_enabled` and `public_donate_enabled` default strictly to `false`, enforce `Local > Trusted Circle > Public Pool` GPU preemption, reject tools/images/sharding/WASM on public routes, and guard private Desktop chats with `X-Lucid-No-Public-Fallback: true`. Dedicated per-session ephemeral Desktop libp2p transport swarms are scoped to **Phase B4** before considering default-on public participation.
+- **Open Public Pool, Phase B4 Ephemeral Desktop Transport & Dual-Region Web Gateways (`v0.3.0`, default-OFF):** Both `public_consume_enabled` and `public_donate_enabled` default strictly to `false`, enforce `Local > Trusted Circle > Public Pool` GPU preemption, reject tools/images/sharding/WASM on public text routes, guard private Desktop chats with `X-Lucid-No-Public-Fallback: true`, and lock WAV/PDF attachment threads strictly private. In `v0.3.0`, **Phase B4** isolates persistent Desktop Public Pool consumption onto a dedicated outbound-only in-memory `libp2p` swarm (`NodeIdentity::generate()`, 30-min idle + rate-limited manual rotation, zero persistent `PeerId` leakage).
 - **Managed runtime isolation:** Optional portable Node.js `v24.23.0` LTS, `llama.cpp b12977`, LUMEN `sd-cli`, and curated Starter Text/Vision/Image downloads are pinned by compile-time SHA-256 over strict HTTPS origin allowlists with held advisory `.tmp` locks through atomic rename, and remain disabled in Tor/TailsOS mode. See [docs/managed-runtimes.md](docs/managed-runtimes.md).
-- **Active post-`v0.2.0` roadmap tracks:** Phase B4 (per-session ephemeral Desktop transport swarm + hostile-testnet soak), native Windows & Linux LUMEN ACL qualification, Phase Boot Step 2 Linux VM image rebuild, independent correctness-evidence validator seam, and Linux ARM64 VM qualification.
+- **Active post-`v0.3.0` roadmap tracks:** Hostile-testnet soak & abuse qualification, independent correctness-evidence validator seam, native Windows & Linux LUMEN ACL qualification, Phase Boot Step 2 Linux VM image rebuild, and Linux ARM64 VM qualification.
 
 ---
 
