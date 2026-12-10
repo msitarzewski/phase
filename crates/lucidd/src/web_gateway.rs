@@ -41,7 +41,7 @@ const ICON_32_PNG: &[u8] = include_bytes!("../assets/icon-32.png");
 const MAX_BODY: usize = 64 * 1024;
 const MAX_MESSAGES: usize = 20;
 const MAX_CHARS: usize = 16_384;
-const MAX_TOKENS: u32 = 1024;
+const MAX_TOKENS: u32 = 2048;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_MODELS: usize = 256;
 const MAX_CATALOG_REQUESTS: usize = 32;
@@ -193,6 +193,11 @@ pub enum Verification {
 }
 
 pub enum GatewayEvent {
+    Status {
+        phase: &'static str,
+        position: Option<u32>,
+        depth: Option<u32>,
+    },
     Token(String),
     /// Only report evidence finalized by the trusted public-only backend.
     Finished(Verification),
@@ -943,6 +948,20 @@ async fn chat(
                 break (Verification::Unverified, Some("Request timed out."));
             }
             match timeout_at(deadline, upstream.next()).await {
+                Ok(Some(Ok(GatewayEvent::Status {
+                    phase,
+                    position,
+                    depth,
+                }))) => {
+                    let mut evt = json!({"status": phase});
+                    if let Some(pos) = position {
+                        evt["position"] = json!(pos);
+                    }
+                    if let Some(d) = depth {
+                        evt["depth"] = json!(d);
+                    }
+                    yield Ok::<_, Infallible>(Event::default().data(evt.to_string()));
+                }
                 Ok(Some(Ok(GatewayEvent::Token(text)))) => {
                     bytes = bytes.saturating_add(text.len());
                     if bytes > MAX_OUTPUT_BYTES {
@@ -1126,6 +1145,7 @@ impl GatewayBackend for LoopbackGatewayBackend {
             let mut stream = response.bytes_stream();
             let mut line = Vec::new();
             let mut data = Vec::new();
+            let mut seen_token = false;
             let mut final_verification = None;
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|_| GatewayError)?;
@@ -1157,6 +1177,7 @@ impl GatewayBackend for LoopbackGatewayBackend {
                             if let Some(content) = delta.get("content") {
                                 let text = content.as_str().ok_or(GatewayError)?;
                                 if !text.is_empty() {
+                                    seen_token = true;
                                     yield GatewayEvent::Token(text.to_owned());
                                 }
                             }
@@ -1190,6 +1211,12 @@ impl GatewayBackend for LoopbackGatewayBackend {
                             }
                             data.clear();
                         }
+                    } else if let Some(comment) = raw.strip_prefix(b":") {
+                        if !seen_token && final_verification.is_none() {
+                            if let Some(status_event) = parse_lucid_status_comment(comment) {
+                                yield status_event;
+                            }
+                        }
                     } else if let Some(value) = raw.strip_prefix(b"data:") {
                         let value = value.strip_prefix(b" ").unwrap_or(value);
                         if data.len().saturating_add(value.len()).saturating_add(1) > MAX_UPSTREAM_FRAME {
@@ -1204,6 +1231,57 @@ impl GatewayBackend for LoopbackGatewayBackend {
             Err(GatewayError)?;
         }))
     }
+}
+
+/// Strictly parse allowlisted `: lucid-status ...` SSE comments emitted by
+/// `ollama/openai.rs` while a request waits in the provider's GPU queue or
+/// loads a model. Unknown phases, malformed fields, or out-of-range integers
+/// are silently ignored so raw upstream text can never reach browser clients.
+fn parse_lucid_status_comment(comment: &[u8]) -> Option<GatewayEvent> {
+    const MAX_QUEUE_BOUND: u32 = 10_000;
+    let text = std::str::from_utf8(comment).ok()?.trim();
+    let rest = text.strip_prefix("lucid-status ")?;
+    let mut parts = rest.split_whitespace();
+    let phase = match parts.next()? {
+        "queued" => "queued",
+        "loading" => "loading",
+        _ => return None,
+    };
+    let mut position = None;
+    let mut depth = None;
+    for token in parts {
+        if let Some(raw) = token.strip_prefix("position=") {
+            let v: u32 = raw.parse().ok()?;
+            if (1..=MAX_QUEUE_BOUND).contains(&v) {
+                position = Some(v);
+            } else {
+                return None;
+            }
+        } else {
+            let raw = token.strip_prefix("depth=")?;
+            let v: u32 = raw.parse().ok()?;
+            if (1..=MAX_QUEUE_BOUND).contains(&v) {
+                depth = Some(v);
+            } else {
+                return None;
+            }
+        }
+    }
+    if phase == "loading" && (position.is_some() || depth.is_some()) {
+        return None;
+    }
+    if let (Some(p), Some(d)) = (position, depth) {
+        if p > d {
+            return None;
+        }
+    } else if position.is_some() ^ depth.is_some() {
+        return None;
+    }
+    Some(GatewayEvent::Status {
+        phase,
+        position,
+        depth,
+    })
 }
 
 struct TokioHyperIo(tokio::net::TcpStream);

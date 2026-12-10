@@ -314,7 +314,7 @@ async fn web_gateway_clamps_tokens_and_checks_public_catalog() {
     let mut payload = input();
     payload["max_tokens"] = json!(99999);
     assert_eq!(post(&router, IP, payload).await.status(), StatusCode::OK);
-    assert_eq!(mock.requests.lock().unwrap()[0].max_tokens, 1024);
+    assert_eq!(mock.requests.lock().unwrap()[0].max_tokens, 2048);
     let mut payload = input();
     payload["model"] = json!("private-model");
     assert_eq!(
@@ -548,7 +548,7 @@ async fn loopback_fixture(
         .route("/v1/chat/completions", post(move |headers: axum::http::HeaderMap, Json(payload): Json<Value>| async move {
             assert_eq!(headers["x-lucid-public-only"], "true");
             assert_eq!(payload["store"], false);
-            assert_eq!(payload["max_tokens"], 1024);
+            assert_eq!(payload["max_tokens"], 2048);
             if fail {
                 return Response::builder().status(StatusCode::BAD_GATEWAY)
                     .body(Body::from("upstream secret /private/path peer_id raw error")).unwrap();
@@ -917,6 +917,9 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("Intl.PluralRules"));
     assert!(html.contains("parseModelInfo"));
     assert!(html.contains("AUTO_MODEL"));
+    assert!(html.contains("id=\"export-chat\""));
+    assert!(html.contains("exportChatMarkdown"));
+    assert!(html.contains("queuedStatus"));
     assert!(html.contains("100dvh"));
     assert!(html.contains("createShieldIcon"));
     assert!(!html.contains("innerHTML"));
@@ -1010,4 +1013,83 @@ async fn web_gateway_byok_search_key_reaches_grounder_never_peers_or_sse() {
         .unwrap();
     let bad_resp = router.oneshot(bad_req).await.unwrap();
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn web_gateway_forwards_sanitized_queue_status_comments_and_drops_unknowns() {
+    use axum::routing::{get as axum_get, post as axum_post};
+    use lucidd::web_gateway::LoopbackGatewayBackend;
+
+    let sse_body = concat!(
+        ": lucid-status queued position=2 depth=3\n\n",
+        ": lucid-status loading\n\n",
+        ": lucid-status evil-phase position=1 depth=2\n\n",
+        ": lucid-status queued position=5 depth=2\n\n",
+        ": random upstream comment with raw secret\n\n",
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        ": lucid-status queued position=1 depth=1\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"x_lucid_verification\":\"receipt-verified\"}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let upstream_app = Router::new()
+        .route(
+            "/v1/models",
+            axum_get(|| async {
+                axum::Json(serde_json::json!({
+                    "object": "list",
+                    "data": [{"id": "qwen3.8", "vision": false, "x_lucid_access": "public-pool"}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum_post(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/event-stream"),
+                        (
+                            header::HeaderName::from_static("x-lucid-routed-via"),
+                            "public-pool",
+                        ),
+                        (
+                            header::HeaderName::from_static("x-lucid-route"),
+                            "public-pool",
+                        ),
+                    ],
+                    sse_body,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+
+    let backend = Arc::new(LoopbackGatewayBackend::new(addr.port()).unwrap());
+    let router = build_web_gateway_router(
+        WebGatewayState::new(backend, WebGatewayConfig::default()).unwrap(),
+    );
+    let payload = serde_json::json!({
+        "model": "qwen3.8",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = router
+        .oneshot(request("/api/gateway/chat", IP, Some(payload), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body(response).await;
+    assert!(text.contains("\"status\":\"queued\""));
+    assert!(text.contains("\"position\":2"));
+    assert!(text.contains("\"depth\":3"));
+    assert!(text.contains("\"status\":\"loading\""));
+    assert!(text.contains("\"token\":\"Hi\""));
+    assert!(text.contains("\"verification\":\"receipt_verified\""));
+    assert!(!text.contains("evil-phase"));
+    assert!(!text.contains("raw secret"));
+    // Status comments after tokens must never be forwarded.
+    assert!(!text.contains("\"position\":1"));
+    server.abort();
 }

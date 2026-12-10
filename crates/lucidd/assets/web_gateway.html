@@ -548,6 +548,9 @@ footer a:hover { text-decoration:underline; }
       <button id="new-chat" class="icon-btn" type="button" aria-label="New chat" title="New chat" data-i18n-aria="newChat" data-i18n-title="newChat">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-6"/><path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/></svg>
       </button>
+      <button id="export-chat" class="icon-btn" type="button" aria-label="Export chat (.md)" title="Export chat (.md)" data-i18n-aria="exportChat" data-i18n-title="exportChat" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+      </button>
       <a class="brand" href="https://phasebased.net/" target="_blank" rel="noopener noreferrer">
         <img class="only-dark" src="/assets/icon-dark.png" alt="" width="26" height="26">
         <img class="only-light" src="/assets/icon-light.png" alt="" width="26" height="26">
@@ -646,7 +649,7 @@ footer a:hover { text-decoration:underline; }
 const byId = id => document.getElementById(id);
 const model = byId("model"), modelBtn = byId("model-btn"), modelBtnLabel = byId("model-btn-label"), modelMenu = byId("model-menu");
 const prompt = byId("prompt"), transcript = byId("transcript");
-const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), status = byId("status"), webToggle = byId("web-toggle");
+const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), exportChatBtn = byId("export-chat"), status = byId("status"), webToggle = byId("web-toggle");
 const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
@@ -742,6 +745,8 @@ const I18N = {
     autoLabel: "Auto", autoDesc: "Best available model automatically",
     recommended: "Recommended", specificModel: "Choose a specific model",
     communityLab: "Community", answeredBy: "Model: {m}",
+    queuedStatus: "In queue · #{pos} of {depth}", queuedWait: "Waiting in queue…",
+    preparingModel: "Preparing model…", exportChat: "Export chat (.md)", exported: "Chat exported",
   },
   es: {
     pageTitle: "LUCID — Chat del Pool Público",
@@ -806,6 +811,8 @@ const I18N = {
     autoLabel: "Auto", autoDesc: "El mejor modelo disponible automáticamente",
     recommended: "Recomendado", specificModel: "Elegir un modelo específico",
     communityLab: "Comunidad", answeredBy: "Modelo: {m}",
+    queuedStatus: "En cola · #{pos} de {depth}", queuedWait: "Esperando en la cola…",
+    preparingModel: "Preparando modelo…", exportChat: "Exportar chat (.md)", exported: "Chat exportado",
   },
   fr: {
     pageTitle: "LUCID — Chat du Pool Public",
@@ -870,6 +877,8 @@ const I18N = {
     autoLabel: "Auto", autoDesc: "Meilleur modèle disponible automatiquement",
     recommended: "Recommandé", specificModel: "Choisir un modèle précis",
     communityLab: "Communauté", answeredBy: "Modèle : {m}",
+    queuedStatus: "En file · #{pos} sur {depth}", queuedWait: "En attente dans la file…",
+    preparingModel: "Préparation du modèle…", exportChat: "Exporter le chat (.md)", exported: "Chat exporté",
   },
   de: {
     pageTitle: "LUCID — Public-Pool-Chat",
@@ -934,6 +943,8 @@ const I18N = {
     autoLabel: "Auto", autoDesc: "Automatisch das beste verfügbare Modell",
     recommended: "Empfohlen", specificModel: "Bestimmtes Modell wählen",
     communityLab: "Community", answeredBy: "Modell: {m}",
+    queuedStatus: "Warteschlange · #{pos} von {depth}", queuedWait: "Wartet in der Warteschlange…",
+    preparingModel: "Modell wird vorbereitet…", exportChat: "Chat exportieren (.md)", exported: "Chat exportiert",
   },
   pt: {
     pageTitle: "LUCID — Chat do Pool Público",
@@ -998,6 +1009,8 @@ const I18N = {
     autoLabel: "Auto", autoDesc: "Melhor modelo disponível automaticamente",
     recommended: "Recomendado", specificModel: "Escolher um modelo específico",
     communityLab: "Comunidade", answeredBy: "Modelo: {m}",
+    queuedStatus: "Na fila · #{pos} de {depth}", queuedWait: "Aguardando na fila…",
+    preparingModel: "Preparando modelo…", exportChat: "Exportar chat (.md)", exported: "Chat exportado",
   },
   it: {
     pageTitle: "LUCID — Chat del Pool Pubblico",
@@ -1062,6 +1075,8 @@ const I18N = {
     autoLabel: "Auto", autoDesc: "Miglior modello disponibile automaticamente",
     recommended: "Consigliato", specificModel: "Scegli un modello specifico",
     communityLab: "Community", answeredBy: "Modello: {m}",
+    queuedStatus: "In coda · #{pos} di {depth}", queuedWait: "In attesa nella coda…",
+    preparingModel: "Preparazione del modello…", exportChat: "Esporta chat (.md)", exported: "Chat esportata",
   },
   ja: {
     pageTitle: "LUCID — パブリックプール・チャット",
@@ -1126,6 +1141,8 @@ const I18N = {
     autoLabel: "自動", autoDesc: "利用可能な最適モデルを自動選択",
     recommended: "おすすめ", specificModel: "モデルを指定する",
     communityLab: "コミュニティ", answeredBy: "モデル: {m}",
+    queuedStatus: "待機中 · {pos}/{depth}番目", queuedWait: "順番を待っています…",
+    preparingModel: "モデルを準備中…", exportChat: "チャットを書き出す (.md)", exported: "書き出しました",
   },
   ko: {
     pageTitle: "LUCID — 퍼블릭 풀 채팅",
@@ -1190,6 +1207,8 @@ const I18N = {
     autoLabel: "자동", autoDesc: "사용 가능한 최적 모델 자동 선택",
     recommended: "추천", specificModel: "특정 모델 선택",
     communityLab: "커뮤니티", answeredBy: "모델: {m}",
+    queuedStatus: "대기열 · {pos}/{depth}번째", queuedWait: "대기열에서 기다리는 중…",
+    preparingModel: "모델 준비 중…", exportChat: "채팅 내보내기 (.md)", exported: "채팅을 내보냈습니다",
   },
   zh: {
     pageTitle: "LUCID — 公共算力池对话",
@@ -1254,6 +1273,8 @@ const I18N = {
     autoLabel: "自动", autoDesc: "自动选择当前最佳可用模型",
     recommended: "推荐", specificModel: "选择指定模型",
     communityLab: "社区", answeredBy: "模型：{m}",
+    queuedStatus: "排队中 · 第 {pos}/{depth} 位", queuedWait: "正在排队等待…",
+    preparingModel: "正在准备模型…", exportChat: "导出对话 (.md)", exported: "对话已导出",
   },
   ar: {
     pageTitle: "LUCID — دردشة المجمع العام",
@@ -1318,6 +1339,8 @@ const I18N = {
     autoLabel: "تلقائي", autoDesc: "أفضل نموذج متاح تلقائيًا",
     recommended: "موصى به", specificModel: "اختر نموذجًا محددًا",
     communityLab: "المجتمع", answeredBy: "النموذج: {m}",
+    queuedStatus: "في قائمة الانتظار · {pos} من {depth}", queuedWait: "بانتظار دور في القائمة…",
+    preparingModel: "جارٍ تجهيز النموذج…", exportChat: "تصدير المحادثة (.md)", exported: "تم تصدير المحادثة",
   },
   hi: {
     pageTitle: "LUCID — पब्लिक पूल चैट",
@@ -1382,6 +1405,8 @@ const I18N = {
     autoLabel: "ऑटो", autoDesc: "सबसे बेहतर उपलब्ध मॉडल अपने-आप चुनें",
     recommended: "अनुशंसित", specificModel: "कोई विशिष्ट मॉडल चुनें",
     communityLab: "कम्युनिटी", answeredBy: "मॉडल: {m}",
+    queuedStatus: "कतार में · {pos}/{depth}", queuedWait: "कतार में प्रतीक्षारत…",
+    preparingModel: "मॉडल तैयार हो रहा है…", exportChat: "चैट निर्यात करें (.md)", exported: "चैट निर्यात हुई",
   },
   mr: {
     pageTitle: "LUCID — पब्लिक पूल चॅट",
@@ -1446,6 +1471,8 @@ const I18N = {
     autoLabel: "ऑटो", autoDesc: "सर्वोत्तम उपलब्ध मॉडेल आपोआप निवडा",
     recommended: "शिफारस केलेले", specificModel: "विशिष्ट मॉडेल निवडा",
     communityLab: "कम्युनिटी", answeredBy: "मॉडेल: {m}",
+    queuedStatus: "रांगेत · {pos}/{depth}", queuedWait: "रांगेत प्रतीक्षा करत आहे…",
+    preparingModel: "मॉडेल तयार होत आहे…", exportChat: "चॅट एक्सपोर्ट करा (.md)", exported: "चॅट एक्सपोर्ट झाली",
   },
 };
 function resolveLang(rawList) {
@@ -1830,6 +1857,7 @@ function updateControls() {
   model.disabled = !loaded || busy;
   if (modelBtn) modelBtn.disabled = !loaded || busy;
   if (newChat) newChat.disabled = busy;
+  if (exportChatBtn) exportChatBtn.disabled = busy || richTurns.length === 0;
   if (webToggle) webToggle.disabled = busy;
   if (webKeyBtn) webKeyBtn.disabled = busy;
 }
@@ -2444,7 +2472,22 @@ async function chat() {
       reply.box.insertBefore(note, reply.text);
       chip.textContent = t("streamingPendingChip");
     }
+    if (typeof event.status === "string" && !rawReply) {
+      let statusLabel = "";
+      if (event.status === "queued") {
+        statusLabel = (typeof event.position === "number" && typeof event.depth === "number")
+          ? t("queuedStatus", {pos: event.position, depth: event.depth})
+          : t("queuedWait");
+      } else if (event.status === "loading") {
+        statusLabel = t("preparingModel");
+      }
+      if (statusLabel) {
+        status.textContent = statusLabel;
+        chip.textContent = t("publicPool") + " · " + statusLabel;
+      }
+    }
     if (typeof event.token === "string") {
+      if (!rawReply) chip.textContent = t("streamingPendingChip");
       rawReply += event.token;
       scheduleRender();
       status.textContent = t("streaming");
@@ -2623,6 +2666,44 @@ if (clearKeyBtn) {
   });
 }
 if (newChat) newChat.addEventListener("click", reset);
+function exportChatMarkdown() {
+  if (!richTurns.length) return;
+  const now = new Date();
+  const dateTag = now.toISOString().slice(0, 10);
+  const lines = ["# LUCID Chat Export", "", "_Exported " + now.toISOString() + "_", ""];
+  for (const turnItem of richTurns) {
+    const speaker = turnItem.role === "user" ? t("you") : (turnItem.label || "LUCID");
+    lines.push("## " + speaker, "");
+    if (Array.isArray(turnItem.sources) && turnItem.sources.length) {
+      for (const s of turnItem.sources) {
+        if (s && typeof s.url === "string" && s.url) {
+          const title = (typeof s.title === "string" && s.title) ? s.title : (s.host || s.url);
+          lines.push("- [" + title.replace(/[\[\]]/g, "") + "](" + s.url + ")");
+        }
+      }
+      lines.push("");
+    }
+    lines.push(String(turnItem.content || "").trim(), "");
+    if (turnItem.chipText) {
+      lines.push("_" + turnItem.chipText + "_", "");
+    }
+    lines.push("---", "");
+  }
+  const blob = new Blob([lines.join("\n")], {type: "text/markdown;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "lucid-chat-" + dateTag + ".md";
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  if (!controller) {
+    status.textContent = t("exported");
+    setTimeout(() => { if (!controller && status.textContent === t("exported")) status.textContent = ""; }, 2000);
+  }
+}
+if (exportChatBtn) exportChatBtn.addEventListener("click", exportChatMarkdown);
 stop.addEventListener("click", () => controller?.abort());
 send.addEventListener("click", chat);
 prompt.addEventListener("input", () => { resizePrompt(); updateControls(); });
