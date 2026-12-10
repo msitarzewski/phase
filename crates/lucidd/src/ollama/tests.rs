@@ -4625,6 +4625,263 @@ async fn settings_validation_or_persistence_failure_discards_prepared_public_tra
     assert!(transport.active().await);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_pool_flag() {
+    use crate::registry::{DhtTransport, ModelCapabilities, ModelCid, ModelRegistry};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct CatalogMemoryDht {
+        records: Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
+        providers: Mutex<HashMap<Vec<u8>, Vec<phase_net::PeerId>>>,
+        publisher_peer: phase_net::PeerId,
+    }
+
+    #[async_trait::async_trait]
+    impl DhtTransport for CatalogMemoryDht {
+        async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> anyhow::Result<()> {
+            self.records
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .push(value);
+            Ok(())
+        }
+
+        async fn get_record(&self, key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+            Ok(self
+                .records
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn start_providing_key(&self, key: Vec<u8>) -> anyhow::Result<()> {
+            let mut map = self.providers.lock().unwrap();
+            let list = map.entry(key).or_default();
+            if !list.contains(&self.publisher_peer) {
+                list.push(self.publisher_peer);
+            }
+            Ok(())
+        }
+
+        async fn get_provider_peers(&self, key: Vec<u8>) -> anyhow::Result<Vec<phase_net::PeerId>> {
+            Ok(self
+                .providers
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let policy = Arc::new(
+        crate::PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let provider_id = NodeIdentity::generate();
+    let provider_peer =
+        crate::registry::peer_id_from_ed25519_pubkey(&provider_id.verifying_key().to_bytes())
+            .unwrap();
+    let dht = Arc::new(CatalogMemoryDht {
+        records: Mutex::new(HashMap::new()),
+        providers: Mutex::new(HashMap::new()),
+        publisher_peer: provider_peer,
+    });
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), dht.clone()));
+    let discovery = Arc::new(
+        phase_net::Discovery::new_with_reachability(
+            phase_net::DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..phase_net::DiscoveryConfig::default()
+            },
+            phase_net::ReachabilityConfig {
+                outbound_only: true,
+                ..phase_net::ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let enrollment_path = temp.path().join("enrollments.json");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        dht.clone(),
+        policy.clone(),
+        enrollment_path,
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let public_transport = Arc::new(crate::public_guard::EphemeralPublicTransport::dedicated(
+        *discovery.local_peer_id(),
+    ));
+    let lucid_router = Arc::new(
+        LucidRouter::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )
+        .with_public_config(node_config.clone())
+        .with_public_transport(public_transport.clone()),
+    );
+
+    // Seed a remote Public Pool provider (NOT in Trusted Circle) that advertises
+    // TWO models in the persistent Kademlia DHT (`private-dht-only` and `public-shared`),
+    // but ONLY approves `public-shared` for the Public Pool catalog.
+    let provider_registry = ModelRegistry::new(provider_id.clone(), dht.clone());
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let sample_caps = |name: &str, seed: u8| ModelCapabilities {
+        model_id: name.to_string(),
+        model_cid: ModelCid([seed; 32]),
+        backend: "llama.cpp".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        context_length: 8192,
+        max_concurrent: 1,
+        advertised_at: now_ms,
+        valid_until: now_ms + 300_000,
+    };
+    let private_caps = sample_caps("private-dht-only:latest", 71);
+    let public_caps = sample_caps("public-shared:latest", 72);
+    provider_registry
+        .advertise_loaded(private_caps.clone())
+        .await
+        .unwrap();
+    provider_registry
+        .advertise_loaded(public_caps.clone())
+        .await
+        .unwrap();
+    assert!(provider_registry
+        .publish_public_catalog(&crate::node_config::NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec![public_caps.model_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+    // Ensure the persistent DHT catalog record is present and cached on the consumer.
+    let discovered = registry.discover_network_models().await.unwrap();
+    assert!(
+        discovered
+            .iter()
+            .any(|m| m.caps.model_id == private_caps.model_id),
+        "test setup must include the provider's private DHT model"
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|m| m.caps.model_id == public_caps.model_id),
+        "test setup must include the provider's public model in DHT too"
+    );
+    // And seed the same provider via public-pool rendezvous.
+    registry
+        .refresh_public_pool_peers(
+            phase_net::PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: provider_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+
+    let state = AppState {
+        router: lucid_router,
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let app = router_with_wasm(state, true, None);
+
+    // Enable Public Pool consumption (just like a brand-new Desktop user).
+    let enabled = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"public_consume_enabled": true})),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+
+    // 1. /api/lucid/models must NOT expose `private-dht-only:latest` as requestable,
+    //    and MUST expose `public-shared:latest` with source="public_pool" and public_pool=true
+    //    (never shadowed as source="network" with public_pool=null).
+    let models_resp =
+        send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(models_resp.status, StatusCode::OK);
+    let models = models_resp.json()["models"].as_array().unwrap().clone();
+
+    assert!(
+        !models.iter().any(|m| {
+            m["name"].as_str() == Some("private-dht-only:latest")
+                && (m["can_request"].as_bool() == Some(true)
+                    || m["available_locally"].as_bool() == Some(true))
+        }),
+        "private DHT model from a public-pool peer must never be marked requestable: {models:?}"
+    );
+    let public_entry = models
+        .iter()
+        .find(|m| m["name"].as_str() == Some("public-shared:latest"))
+        .expect("public-shared:latest must be listed in /api/lucid/models");
+    assert_eq!(
+        public_entry["source"],
+        serde_json::json!("public_pool"),
+        "public model must not be shadowed by DHT loop as source=network: {public_entry:?}"
+    );
+    assert_eq!(public_entry["public_pool"], serde_json::json!(true));
+    assert_eq!(public_entry["can_request"], serde_json::json!(true));
+
+    // 2. /api/tags must classify `public-shared:latest` as "public-pool", never
+    //    shadowing it as "access_not_confirmed".
+    let tags_resp = send_with_bearer(&app, Method::GET, "/api/tags", None, None).await;
+    assert_eq!(tags_resp.status, StatusCode::OK);
+    let tags = tags_resp.json()["models"].as_array().unwrap().clone();
+    let public_tag = tags
+        .iter()
+        .find(|m| m["name"].as_str() == Some("public-shared:latest"))
+        .expect("public-shared:latest must appear in /api/tags");
+    assert_eq!(
+        public_tag["x_lucid_access"],
+        serde_json::json!("public-pool"),
+        "public model in /api/tags must carry x_lucid_access=public-pool: {public_tag:?}"
+    );
+    assert!(
+        !tags
+            .iter()
+            .any(|m| m["name"].as_str() == Some("private-dht-only:latest")),
+        "private DHT model from a public-pool peer must not leak into /api/tags: {tags:?}"
+    );
+}
+
 #[tokio::test]
 async fn capability_preflight_transport_loss_returns_503_not_invalid_input() {
     use crate::router::CapabilityPreflightError;

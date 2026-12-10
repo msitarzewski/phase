@@ -342,6 +342,37 @@
       .filter((m) => Boolean(m.public_pool) || m.source === "public_pool")
       .map((m) => m.name),
   );
+  let publicPoolConnecting = $derived(
+    Boolean(
+      overview?.status.public_consume_enabled &&
+        !overview?.status.tor_socks5_active &&
+        publicPoolModels.length === 0 &&
+        chatModels.length === 0 &&
+        !imageWorkspace,
+    ),
+  );
+  let publicPoolWaitTimedOut = $state(false);
+  let publicPoolPollNonce = $state(0);
+  let refreshingPublicPool = $state(false);
+
+  $effect(() => {
+    void publicPoolPollNonce;
+    if (!publicPoolConnecting) {
+      publicPoolWaitTimedOut = false;
+      return;
+    }
+    let ticks = 0;
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      ticks += 1;
+      void refresh(true);
+      if (ticks >= 10) {
+        publicPoolWaitTimedOut = true;
+        clearInterval(timer);
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  });
 
   $effect(() => {
     if (consumerView) {
@@ -1220,7 +1251,9 @@
     device_name: string | null;
     open_pairing?: boolean;
     install_image_runtime?: boolean;
+    public_consume_enabled?: boolean;
   }) {
+    if (busy) return;
     try {
       busy = true;
       errorBanner = null;
@@ -1229,6 +1262,7 @@
         memory_budget_bytes: args.memory_budget_bytes,
         disk_budget_bytes: args.disk_budget_bytes,
         device_name: args.device_name,
+        public_consume_enabled: args.public_consume_enabled,
       });
       overview = status;
       showAdjustOnboarding = false;
@@ -1251,13 +1285,15 @@
           ? args.sharing_enabled
             ? "Saved memory & disk limits"
             : "Saved — switched to Client Mode"
-          : imageRuntimeInstalled
-            ? "LUCID is ready with local image generation"
-            : imageRuntimeFailed
-              ? "LUCID is ready — retry Image Runtime in Settings → Images"
-              : args.sharing_enabled
-                ? "LUCID is ready — running quietly in your menubar"
-                : "LUCID is ready in Client Mode"
+          : args.public_consume_enabled
+            ? "Connecting to the Public Community Pool…"
+            : imageRuntimeInstalled
+              ? "LUCID is ready with local image generation"
+              : imageRuntimeFailed
+                ? "LUCID is ready — retry Image Runtime in Settings → Images"
+                : args.sharing_enabled
+                  ? "LUCID is ready — running quietly in your menubar"
+                  : "LUCID is ready in Client Mode"
       );
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
@@ -1473,7 +1509,7 @@
 
   async function handleOpenChat(model: ModelEntry) {
     try {
-      await lucidApi.openChat(model.id);
+      await lucidApi.openChat(model.name);
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
     }
@@ -2606,6 +2642,57 @@
             <div class="welcome-logo-tile" aria-hidden="true">
               <img src={lucidLogo} alt="" width="48" height="48" />
             </div>
+            {#if publicPoolConnecting}
+              <div class="public-pool-connecting" role="status" aria-live="polite">
+                <div class="public-pool-connecting-head">
+                  <span class="pool-pulse-dot" class:idle={publicPoolWaitTimedOut} aria-hidden="true"></span>
+                  <strong>
+                    {publicPoolWaitTimedOut
+                      ? "No Public Pool models found yet"
+                      : "Connecting to the Public Community Pool…"}
+                  </strong>
+                </div>
+                <p class="public-pool-connecting-sub">
+                  {publicPoolWaitTimedOut
+                    ? consumerView
+                      ? "No volunteer models have responded yet. Check again in a moment, or paste a Trusted Circle invite below."
+                      : "No volunteer models have responded yet. Check again in a moment, or download a private starter model below."
+                    : "Finding verified volunteer models over an isolated ephemeral identity. Chat opens automatically as soon as models appear."}
+                </p>
+                <div class="public-pool-connecting-actions">
+                  <button
+                    type="button"
+                    class="ghost"
+                    disabled={busy || refreshingPublicPool}
+                    onclick={async () => {
+                      if (refreshingPublicPool) return;
+                      refreshingPublicPool = true;
+                      publicPoolWaitTimedOut = false;
+                      publicPoolPollNonce += 1;
+                      try {
+                        await refresh(false);
+                      } finally {
+                        refreshingPublicPool = false;
+                      }
+                    }}
+                  >
+                    {refreshingPublicPool ? "Checking…" : "Refresh Now"}
+                  </button>
+                  <button
+                    type="button"
+                    class="ghost"
+                    disabled={busy}
+                    onclick={() =>
+                      handleTogglePolicy(
+                        { public_consume_enabled: false },
+                        "Public Community Pool turned off"
+                      )}
+                  >
+                    Turn Off Public Pool
+                  </button>
+                </div>
+              </div>
+            {/if}
             {#if !consumerView}
               <h1>Welcome to LUCID</h1>
               <p class="subtitle">
@@ -3603,6 +3690,7 @@
     hardware={overview.probe.hardware}
     status={overview.status}
     {busy}
+    error={errorBanner}
     adjustMode={showAdjustOnboarding && overview.status.onboarding_completed}
     canInstallImageRuntime={Boolean(
       !overview.status.tor_socks5_active &&
@@ -6024,6 +6112,60 @@
     border: 1px solid var(--border);
     border-radius: 12px;
     background: var(--bg-subtle);
+  }
+
+  .public-pool-connecting {
+    width: 100%;
+    box-sizing: border-box;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 13px 15px;
+    border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+    border-radius: 12px;
+    background: var(--bg-subtle);
+  }
+
+  .public-pool-connecting-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    color: var(--text);
+  }
+
+  .pool-pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: pool-pulse 1.3s ease-in-out infinite;
+  }
+
+  .pool-pulse-dot.idle {
+    background: var(--amber);
+    animation: none;
+  }
+
+  @keyframes pool-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.85); }
+  }
+
+  .public-pool-connecting-sub {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .public-pool-connecting-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
   }
 
   .starter-hero-eyebrow {

@@ -4,16 +4,16 @@
 
 Phase is a workload-neutral, Apache-2.0 peer-to-peer substrate (`libp2p 0.57`, persistent Ed25519 identities, signed job manifests, streaming execution receipts, and content-addressed blob transfer) built with `#![deny(unsafe_code)]`, zero accounts, zero billing, and zero vendor lock-in.
 
-- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.0` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.0)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
+- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.1` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.1)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
 - **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)**
 
 ---
 
 ## Start with LUCID in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.3.0`** — zero accounts, zero billing, zero lock-in.
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.3.1`** — zero accounts, zero billing, zero lock-in.
 
-- **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.3.0_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
+- **macOS Apple Silicon (Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.3.1_aarch64.dmg` from [Releases](https://github.com/msitarzewski/phase/releases), or run:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app
   ```

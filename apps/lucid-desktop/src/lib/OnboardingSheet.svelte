@@ -6,6 +6,7 @@
     hardware: HardwareCapability;
     status: DaemonStatus;
     busy: boolean;
+    error?: string | null;
     adjustMode?: boolean;
     embedded?: boolean;
     canInstallImageRuntime?: boolean;
@@ -25,6 +26,7 @@
       device_name: string | null;
       open_pairing?: boolean;
       install_image_runtime?: boolean;
+      public_consume_enabled?: boolean;
     }) => Promise<void> | void;
     onCancel?: () => void;
   }
@@ -36,6 +38,7 @@
     hardware,
     status,
     busy,
+    error = null,
     adjustMode = false,
     embedded = false,
     canInstallImageRuntime = false,
@@ -123,7 +126,7 @@
   let memoryGb = $state(0);
   let diskGb = $state(0);
   let deviceNameDraft = $state("");
-  let onboardingStep = $state<"limits" | "images">("limits");
+  let onboardingStep = $state<"choose" | "limits" | "images">("choose");
   let initialized = $state(false);
   let lastStorageDir = $state<string | null>(null);
   let autoSaveState = $state<"idle" | "saving" | "saved" | "error">("idle");
@@ -223,8 +226,12 @@
   const shouldOfferImageRuntime = $derived(
     !embedded && !adjustMode && !torActive && canContribute && canInstallImageRuntime
   );
+  const showChooseStep = $derived(
+    !embedded && !adjustMode && !torActive && onboardingStep === "choose"
+  );
 
   async function finishShare(installImageRuntime: boolean) {
+    if (busy || storageBusy) return;
     const sharing = memoryGb > 0;
     await onComplete({
       sharing_enabled: sharing,
@@ -235,7 +242,33 @@
     });
   }
 
+  async function submitRecommendedPrivate() {
+    if (busy || storageBusy) return;
+    const mem = canContribute ? recommendedMemGb : 0;
+    const disk = canContribute ? recommendedDiskGb : 0;
+    const sharing = mem > 0;
+    await onComplete({
+      sharing_enabled: sharing,
+      memory_budget_bytes: sharing ? mem * GIB : null,
+      disk_budget_bytes: disk * GIB,
+      device_name: embedded || torActive ? null : deviceLabel,
+      install_image_runtime: false,
+    });
+  }
+
+  async function submitPublicPool() {
+    if (busy || storageBusy) return;
+    await onComplete({
+      sharing_enabled: false,
+      memory_budget_bytes: null,
+      disk_budget_bytes: 0,
+      device_name: embedded || torActive ? null : deviceLabel,
+      public_consume_enabled: true,
+    });
+  }
+
   async function submitShare() {
+    if (busy || storageBusy) return;
     if (shouldOfferImageRuntime && memoryGb > 0 && onboardingStep === "limits") {
       onboardingStep = "images";
       return;
@@ -244,6 +277,7 @@
   }
 
   async function submitClientOnly(openPairing: boolean) {
+    if (busy || storageBusy) return;
     await onComplete({
       sharing_enabled: false,
       memory_budget_bytes: null,
@@ -262,7 +296,85 @@
       </div>
     {/if}
 
-    {#if canContribute && onboardingStep === "images" && !embedded && !adjustMode}
+    {#if !embedded && error}
+      <div class="onboard-error" role="alert">{error}</div>
+    {/if}
+
+    {#if showChooseStep}
+      <div class="eyebrow">LUCID</div>
+      <h1>Welcome to LUCID.</h1>
+      <p class="client-sub">
+        Private AI on your own hardware, or instant chat on the community pool — you stay in control.
+      </p>
+      <div class="hw-pill">{hardwarePill}</div>
+
+      <div class="choice-stack" role="group" aria-label="Choose how to start with LUCID">
+        <button
+          type="button"
+          class="choice-card choice-featured"
+          onclick={() => void submitPublicPool()}
+          disabled={busy || storageBusy}
+        >
+          <div class="choice-top">
+            <span class="choice-title">Start Chatting Now</span>
+            <span class="choice-badge public">Public Pool · Instant</span>
+          </div>
+          <p class="choice-desc">
+            Chat right away on volunteer GPUs with an isolated ephemeral identity. Zero download, text-only — switch to private local AI anytime.
+          </p>
+        </button>
+
+        {#if canContribute}
+          <div class="choice-card choice-local">
+            <button
+              type="button"
+              class="choice-card-hit"
+              onclick={() => void submitRecommendedPrivate()}
+              disabled={busy || storageBusy}
+            >
+              <div class="choice-top">
+                <span class="choice-title">Run Privately on This Device</span>
+                <span class="choice-badge private">Private · Local</span>
+              </div>
+              <p class="choice-desc">
+                Keep every prompt on your own hardware using safe defaults ({formatGb(recommendedMemGb)} memory · {formatGb(recommendedDiskGb)} disk). Auto-pauses on battery.
+              </p>
+            </button>
+            <div class="choice-subaction">
+              <button
+                type="button"
+                class="choice-link"
+                onclick={() => (onboardingStep = "limits")}
+                disabled={busy || storageBusy}
+              >
+                Customize memory, disk &amp; device name…
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <button
+          type="button"
+          class="choice-card"
+          onclick={() => void submitClientOnly(true)}
+          disabled={busy || storageBusy}
+        >
+          <div class="choice-top">
+            <span class="choice-title">Join a Trusted Circle</span>
+            <span class="choice-badge">Your Devices</span>
+          </div>
+          <p class="choice-desc">
+            Have a <span class="mono">lucid://join/…</span> invite from another Mac, PC, or friend? Connect directly with end-to-end encryption.
+          </p>
+        </button>
+      </div>
+
+      <div class="choose-footer">
+        <span class="choose-footnote">
+          {busy ? "Setting up LUCID…" : "Private by default. Nothing leaves your device unless you pick a network route."}
+        </span>
+      </div>
+    {:else if canContribute && onboardingStep === "images" && !embedded && !adjustMode}
       <div class="eyebrow">STEP 2 OF 2 · OPTIONAL</div>
       <h1>Enable local image generation?</h1>
       <p class="client-sub">
@@ -526,9 +638,19 @@
           {:else if adjustMode && onCancel}
             <button class="ghost-btn" onclick={onCancel} disabled={busy || storageBusy}>Cancel</button>
           {:else}
-            <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy || storageBusy}>
-              Just use Chat (don’t share)
-            </button>
+            <div class="step-left-actions">
+              <button
+                type="button"
+                class="ghost-btn"
+                onclick={() => (onboardingStep = "choose")}
+                disabled={busy || storageBusy}
+              >
+                Back
+              </button>
+              <button class="ghost-btn" onclick={() => submitClientOnly(false)} disabled={busy || storageBusy}>
+                Just use Chat (don’t share)
+              </button>
+            </div>
           {/if}
           <button class="apple-primary" onclick={submitShare} disabled={busy || storageBusy}>
             {busy ? "Saving…" : adjustMode || embedded ? "Save Changes" : "Continue"}
@@ -1084,5 +1206,168 @@
   .ghost-btn:disabled {
     opacity: 0.55;
     cursor: default;
+  }
+
+  .choice-stack {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .choice-card {
+    width: 100%;
+    text-align: left;
+    background: var(--onboard-card-bg);
+    border: 1px solid var(--onboard-card-border);
+    border-radius: 14px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+    color: var(--onboard-text);
+  }
+
+  button.choice-card:hover:not(:disabled) {
+    border-color: var(--accent);
+    transform: translateY(-1px);
+  }
+
+  .choice-card:focus-visible,
+  .choice-card-hit:focus-visible,
+  .choice-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .choice-card:disabled {
+    opacity: 0.55;
+    cursor: default;
+    transform: none;
+  }
+
+  .choice-featured {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--onboard-card-border));
+  }
+
+  .choice-local {
+    padding: 0;
+    gap: 0;
+    cursor: default;
+  }
+
+  .choice-local:has(.choice-card-hit:hover:not(:disabled)) {
+    border-color: var(--accent);
+  }
+
+  .onboard-error {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--danger, #e5484d);
+    background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 36%, transparent);
+    text-align: left;
+  }
+
+  .choice-card-hit {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    padding: 14px 16px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    cursor: pointer;
+    color: inherit;
+    border-radius: 14px 14px 0 0;
+  }
+
+  .choice-card-hit:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .choice-subaction {
+    border-top: 1px solid var(--onboard-divider);
+    padding: 8px 16px 10px;
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  .choice-link {
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  .choice-link:hover:not(:disabled) {
+    text-decoration: underline;
+  }
+
+  .choice-top {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .choice-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--onboard-text-strong);
+  }
+
+  .choice-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    color: var(--onboard-text-secondary);
+    background: var(--onboard-pill-bg);
+    border: 1px solid var(--onboard-pill-border);
+    white-space: nowrap;
+  }
+
+  .choice-badge.public {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--onboard-pill-border));
+  }
+
+  .choice-badge.private {
+    color: var(--onboard-client-badge-text);
+    background: var(--onboard-client-badge-bg);
+    border-color: var(--onboard-client-badge-border);
+  }
+
+  .choice-desc {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--onboard-text-secondary);
+  }
+
+  .choose-footer {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+    padding-top: 4px;
+  }
+
+  .choose-footnote {
+    font-size: 12px;
+    color: var(--onboard-text-muted);
+    text-align: center;
   }
 </style>

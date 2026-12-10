@@ -709,6 +709,44 @@ async fn chat_refusal(mut response: Response, local_only: bool) -> &'static str 
         ROUTER_BUSY
     } else if status == StatusCode::SERVICE_UNAVAILABLE && body.contains("cluster quorum not met") {
         "Not enough cluster GPU memory is online for this model yet. Check Cluster or raise your memory allocation."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && body.contains("no public-pool providers serving model")
+    {
+        "No Public Pool volunteer is serving this model right now. Pick another Public Pool model or try again in a moment."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && body.contains("public community pool consumption is disabled")
+    {
+        "Public Community Pool is turned off. Enable it in Settings to chat with community models."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && (body.contains("public pool ephemeral transport is unavailable")
+            || body.contains("public ephemeral transport is unavailable"))
+    {
+        "Connecting to the Public Community Pool… Try again in a few seconds."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && body.contains("Public pool fallback is disabled for private chats")
+    {
+        "This chat stays private and won’t fall back to the Public Pool. Pick a Public Pool model explicitly or start a new chat."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && body.contains("public provider offer is no longer eligible")
+    {
+        "This Public Pool volunteer just went offline or changed models. Pick another model or try again."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && body.contains("canary qualifier is not configured")
+    {
+        "Public Pool verification isn’t ready yet. Restart LUCID or try again."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && (body.contains("canary qualification") || body.contains("canary check failed"))
+    {
+        "LUCID is verifying this Public Pool volunteer before sending your prompt. Try again in a moment or pick another model."
+    } else if status == StatusCode::SERVICE_UNAVAILABLE
+        && body.contains("quarantined or in backoff")
+    {
+        "This Public Pool volunteer is temporarily paused after a health check. Pick another model or try again shortly."
+    } else if (status == StatusCode::BAD_REQUEST || status == StatusCode::SERVICE_UNAVAILABLE)
+        && (body.contains("public-pool requests accept whole-model text-only")
+            || body.contains("public pool accepts whole-model text-only"))
+    {
+        "Public Pool chats are text-only. Remove images or tools, or switch to a local or Trusted Circle model."
     } else if local_only
         && status == StatusCode::SERVICE_UNAVAILABLE
         && (body.starts_with("router refused: local-only requested")
@@ -1266,6 +1304,90 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err, expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_refusal_surfaces_actionable_public_pool_messages() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "503 Service Unavailable",
+                "router refused: no public-pool providers serving model 'qwen3.8'",
+                "No Public Pool volunteer is serving this model right now. Pick another Public Pool model or try again in a moment.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public community pool consumption is disabled",
+                "Public Community Pool is turned off. Enable it in Settings to chat with community models.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public pool ephemeral transport is unavailable",
+                "Connecting to the Public Community Pool… Try again in a few seconds.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: Public pool fallback is disabled for private chats. Select a Public Pool model explicitly to use community inference.",
+                "This chat stays private and won’t fall back to the Public Pool. Pick a Public Pool model explicitly or start a new chat.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public provider offer is no longer eligible",
+                "This Public Pool volunteer just went offline or changed models. Pick another model or try again.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public provider canary qualifier is not configured",
+                "Public Pool verification isn’t ready yet. Restart LUCID or try again.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public provider is awaiting canary qualification",
+                "LUCID is verifying this Public Pool volunteer before sending your prompt. Try again in a moment or pick another model.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public provider is quarantined or in backoff",
+                "This Public Pool volunteer is temporarily paused after a health check. Pick another model or try again shortly.",
+            ),
+            (
+                "400 Bad Request",
+                "public-pool requests accept whole-model text-only prompts",
+                "Public Pool chats are text-only. Remove images or tools, or switch to a local or Trusted Circle model.",
+            ),
+            (
+                "503 Service Unavailable",
+                "router refused: public pool accepts whole-model text-only jobs",
+                "Public Pool chats are text-only. Remove images or tools, or switch to a local or Trusted Circle model.",
+            ),
+        ];
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (status_line, body, expected) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let body_bytes = body.as_bytes().to_vec();
+            let head = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n",
+                body_bytes.len()
+            );
+            let server = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut socket = reply_to(listener, head.as_bytes(), false).await;
+                socket.write_all(&body_bytes).await.unwrap();
+            });
+            let err = stream_chat(
+                &client,
+                port,
+                "qwen3.8".into(),
+                Vec::new(),
+                false,
+                |_, _, _| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, *expected, "mismatch for body: {body}");
             server.await.unwrap();
         }
     }

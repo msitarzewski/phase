@@ -2,7 +2,7 @@
 
 [package]
 name = "lucid-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "LUCID cross-platform desktop app (Tauri v2 + sandboxed lucidd sidecar)"
 authors = ["Phase Contributors"]
 license = "AGPL-3.0-or-later"

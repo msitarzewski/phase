@@ -1581,32 +1581,26 @@ struct CompleteOnboardingArgs {
     memory_budget_bytes: Option<u64>,
     disk_budget_bytes: Option<u64>,
     device_name: Option<String>,
+    #[serde(default)]
+    public_consume_enabled: Option<bool>,
 }
 
-#[tauri::command]
-async fn complete_onboarding(
-    window: tauri::WebviewWindow,
-    app: AppHandle,
-    ctrl: State<'_, Arc<AppController>>,
-    args: CompleteOnboardingArgs,
+fn onboarding_settings_payload(
+    args: &CompleteOnboardingArgs,
+    tor_active: bool,
 ) -> Result<serde_json::Value, String> {
-    require_main_window(&window)?;
-    if args.sharing_enabled
-        && configured_tor_socks5_proxy()
-            .map_err(|e| e.to_string())?
-            .is_some()
-    {
+    if args.sharing_enabled && tor_active {
         return Err(
             "Compute sharing is disabled while LUCID_TOR_SOCKS5 Join-Only mode is active."
                 .to_string(),
         );
     }
-    if let Some(mem) = args.memory_budget_bytes {
-        if mem > 0 {
-            validate_helper_budget_bytes(mem).map_err(|e| e.to_string())?;
-        }
+    if args.public_consume_enabled == Some(true) && tor_active {
+        return Err(
+            "Public Community Pool is disabled while LUCID_TOR_SOCKS5 Join-Only mode is active."
+                .to_string(),
+        );
     }
-    let _update = ctrl.settings_update.lock().await;
     let mem_budget = if args.sharing_enabled {
         args.memory_budget_bytes.filter(|b| *b > 0)
     } else {
@@ -1617,20 +1611,45 @@ async fn complete_onboarding(
     } else {
         Some(0)
     };
+    let mut payload = serde_json::json!({
+        "onboarding_completed": true,
+        "providing_enabled": args.sharing_enabled,
+        "cluster_enabled": args.sharing_enabled && mem_budget.is_some(),
+        "cluster_auto_split": true,
+        "cluster_helper_budget_bytes": mem_budget,
+        "disk_budget_bytes": disk_budget,
+        "device_name": args.device_name,
+        "auto_pause_on_battery": true,
+    });
+    if let Some(public_consume) = args.public_consume_enabled {
+        payload["public_consume_enabled"] = serde_json::json!(public_consume);
+    }
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn complete_onboarding(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    args: CompleteOnboardingArgs,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let tor_active = configured_tor_socks5_proxy()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if let Some(mem) = args.memory_budget_bytes {
+        if mem > 0 {
+            validate_helper_budget_bytes(mem).map_err(|e| e.to_string())?;
+        }
+    }
+    let settings_payload = onboarding_settings_payload(&args, tor_active)?;
+    let _update = ctrl.settings_update.lock().await;
     let response = ctrl
         .api_post(
             &app,
             "/api/lucid/settings",
-            serde_json::json!({
-                "onboarding_completed": true,
-                "providing_enabled": args.sharing_enabled,
-                "cluster_enabled": args.sharing_enabled && mem_budget.is_some(),
-                "cluster_auto_split": true,
-                "cluster_helper_budget_bytes": mem_budget,
-                "disk_budget_bytes": disk_budget,
-                "device_name": args.device_name,
-                "auto_pause_on_battery": true,
-            }),
+            settings_payload,
             Duration::from_secs(10),
         )
         .await
@@ -5238,5 +5257,37 @@ mod tests {
             stdout.contains("7JQGQ7CRH8"),
             "parsed requirement missing Team ID: {stdout}"
         );
+    }
+
+    #[test]
+    fn onboarding_payload_supports_public_pool_opt_in_and_fails_closed_on_tor() {
+        let public_args = CompleteOnboardingArgs {
+            sharing_enabled: false,
+            memory_budget_bytes: None,
+            disk_budget_bytes: Some(0),
+            device_name: Some("Test Mac".into()),
+            public_consume_enabled: Some(true),
+        };
+        let payload = onboarding_settings_payload(&public_args, false).unwrap();
+        assert_eq!(payload["onboarding_completed"], true);
+        assert_eq!(payload["providing_enabled"], false);
+        assert_eq!(payload["cluster_enabled"], false);
+        assert_eq!(payload["public_consume_enabled"], true);
+
+        // Tor mode refuses both sharing and Public Community Pool opt-in.
+        assert!(onboarding_settings_payload(&public_args, true).is_err());
+
+        // Standard private default omits public_consume_enabled (leaves default off).
+        let private_args = CompleteOnboardingArgs {
+            sharing_enabled: true,
+            memory_budget_bytes: Some(8 * 1024 * 1024 * 1024),
+            disk_budget_bytes: Some(50 * 1024 * 1024 * 1024),
+            device_name: Some("My Mac".into()),
+            public_consume_enabled: None,
+        };
+        let private_payload = onboarding_settings_payload(&private_args, false).unwrap();
+        assert_eq!(private_payload["providing_enabled"], true);
+        assert_eq!(private_payload["cluster_enabled"], true);
+        assert!(private_payload.get("public_consume_enabled").is_none());
     }
 }

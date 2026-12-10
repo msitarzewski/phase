@@ -564,6 +564,7 @@ export const lucidApi = {
     memory_budget_bytes: number | null;
     disk_budget_bytes: number | null;
     device_name: string | null;
+    public_consume_enabled?: boolean;
   }) => invoke<OverviewPayload>("complete_onboarding", { args }),
   popoverAction: (
     action:

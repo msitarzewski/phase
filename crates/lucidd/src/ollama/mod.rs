@@ -3447,6 +3447,9 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
 
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
+    let is_trusted_circle = |p: &phase_net::PeerId| {
+        state.router.classify_remote_provider(p) == Some(crate::router::PeerTier::TrustedCircle)
+    };
 
     for m in &installed {
         let cid_hex = m.model_cid.to_hex();
@@ -3458,17 +3461,10 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         let peer_count = remote
             .iter()
             .find(|r| r.caps.model_cid == m.model_cid)
-            .map(|r| r.providers.len())
+            .map(|r| r.providers.iter().filter(|p| is_trusted_circle(p)).count())
             .unwrap_or(0);
         let is_loaded_locally = loaded.iter().any(|c| c.model_cid == m.model_cid);
-        let has_remote_provider = remote
-            .iter()
-            .find(|r| r.caps.model_cid == m.model_cid)
-            .is_some_and(|r| {
-                r.providers
-                    .iter()
-                    .any(|p| state.router.can_request_remote_provider(p))
-            });
+        let has_remote_provider = peer_count > 0;
         let can_request = is_loaded_locally || has_remote_provider;
         let fallback_fits_local = probe.hardware.recommended_max_model_bytes == 0
             || m.size_bytes <= probe.hardware.recommended_max_model_bytes;
@@ -3572,6 +3568,65 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         }));
     }
 
+    // Trusted Circle models precede unimported on-disk discoveries and Public Pool
+    // so an unimported local file never shadows a live Trusted Circle model and
+    // a Public Pool stranger never shadows or hijacks local or Trusted Circle models.
+    for net in &remote {
+        let trusted_providers = net
+            .providers
+            .iter()
+            .filter(|p| is_trusted_circle(p))
+            .count();
+        if trusted_providers == 0 {
+            continue;
+        }
+        let name = net.caps.model_id.clone();
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let cid_hex = net.caps.model_cid.to_hex();
+        let can_request = true;
+        let fit = evaluate_model_pool_fit(
+            0,
+            false,
+            true,
+            quorum_views_map.get(&cid_hex.to_ascii_lowercase()),
+            pool_summary.local_usable_bytes,
+            pool_summary.total_pool_bytes,
+            pool_summary.spread_mode,
+            has_counted_helpers,
+        );
+        let supports_vision = net.caps.supports_vision();
+        let modalities: Vec<&'static str> = if supports_vision {
+            vec!["text", "image"]
+        } else {
+            vec!["text"]
+        };
+        entries.push(serde_json::json!({
+            "id": name,
+            "name": net.caps.model_id,
+            "cid": cid_hex,
+            "source": "network",
+            "size_bytes": 0,
+            "quantization": net.caps.quantization,
+            "peer_count": trusted_providers,
+            "on_device": false,
+            "available_locally": can_request,
+            "providing": false,
+            "can_request": can_request,
+            "supports_vision": supports_vision,
+            "modalities": modalities,
+            "fits_local": fit.fits_local,
+            "fits_pool": fit.fits_pool,
+            "fits_hardware": fit.fits_hardware,
+            "pool_mode": fit.pool_mode,
+            "required_slices": fit.required_slices,
+            "online_slices": fit.online_slices,
+            "shortfall_bytes": fit.shortfall_bytes,
+            "local_path": serde_json::Value::Null,
+        }));
+    }
+
     for disc in &probe.discovered_models {
         if !seen_names.insert(disc.name.to_ascii_lowercase()) {
             continue;
@@ -3623,57 +3678,6 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "online_slices": fit.online_slices,
             "shortfall_bytes": fit.shortfall_bytes,
             "local_path": disc.path,
-        }));
-    }
-
-    for net in &remote {
-        let name = net.caps.model_id.clone();
-        if !seen_names.insert(name.to_ascii_lowercase()) {
-            continue;
-        }
-        let cid_hex = net.caps.model_cid.to_hex();
-        let can_request = net
-            .providers
-            .iter()
-            .any(|p| state.router.can_request_remote_provider(p));
-        let fit = evaluate_model_pool_fit(
-            0,
-            false,
-            true,
-            quorum_views_map.get(&cid_hex.to_ascii_lowercase()),
-            pool_summary.local_usable_bytes,
-            pool_summary.total_pool_bytes,
-            pool_summary.spread_mode,
-            has_counted_helpers,
-        );
-        let supports_vision = net.caps.supports_vision();
-        let modalities: Vec<&'static str> = if supports_vision {
-            vec!["text", "image"]
-        } else {
-            vec!["text"]
-        };
-        entries.push(serde_json::json!({
-            "id": name,
-            "name": net.caps.model_id,
-            "cid": cid_hex,
-            "source": "network",
-            "size_bytes": 0,
-            "quantization": net.caps.quantization,
-            "peer_count": net.providers.len(),
-            "on_device": false,
-            "available_locally": can_request,
-            "providing": false,
-            "can_request": can_request,
-            "supports_vision": supports_vision,
-            "modalities": modalities,
-            "fits_local": fit.fits_local,
-            "fits_pool": fit.fits_pool,
-            "fits_hardware": fit.fits_hardware,
-            "pool_mode": fit.pool_mode,
-            "required_slices": fit.required_slices,
-            "online_slices": fit.online_slices,
-            "shortfall_bytes": fit.shortfall_bytes,
-            "local_path": serde_json::Value::Null,
         }));
     }
 
@@ -5588,29 +5592,32 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
             }
         }
     };
+    let public_active = public_ephemeral_active(&state).await;
+    let mut unconfirmed_remote = Vec::new();
     match remote {
         Ok(remote) => {
-            let authorized = state
-                .consumer
-                .authorized_issuers()
-                .iter()
-                .filter_map(|key| crate::registry::peer_id_from_ed25519_pubkey(key).ok())
-                .collect::<std::collections::HashSet<_>>();
             for entry in remote {
-                if !known.insert(entry.caps.model_cid) {
-                    continue;
+                let has_trusted = entry.providers.iter().any(|peer| {
+                    state.router.classify_remote_provider(peer)
+                        == Some(crate::router::PeerTier::TrustedCircle)
+                });
+                if has_trusted {
+                    if known.insert(entry.caps.model_cid) {
+                        models.push(tag_model_from_network(&entry, "authorized"));
+                    }
+                } else if !(public_active
+                    && entry
+                        .providers
+                        .iter()
+                        .all(|peer| state.registry.is_public_pool_peer(peer)))
+                {
+                    unconfirmed_remote.push(entry);
                 }
-                let access = if entry.providers.iter().any(|peer| authorized.contains(peer)) {
-                    "authorized"
-                } else {
-                    "access_not_confirmed"
-                };
-                models.push(tag_model_from_network(&entry, access));
             }
         }
         Err(error) => tracing::debug!(%error, "network model catalog unavailable"),
     }
-    if public_ephemeral_active(&state).await {
+    if public_active {
         let public_offers = state.registry.public_pool_offers().await;
         for (peer, caps) in public_offers {
             if state.router.classify_remote_provider(&peer)
@@ -5625,6 +5632,11 @@ async fn handle_tags(State(state): State<AppState>) -> Json<TagsResponse> {
             tag.model = caps.model_cid.to_hex();
             tag.x_lucid_access = Some("public-pool");
             models.push(tag);
+        }
+    }
+    for entry in unconfirmed_remote {
+        if known.insert(entry.caps.model_cid) {
+            models.push(tag_model_from_network(&entry, "access_not_confirmed"));
         }
     }
     models.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.model.cmp(&b.model)));
