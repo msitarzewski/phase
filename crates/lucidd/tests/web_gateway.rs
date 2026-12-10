@@ -911,6 +911,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("id=\"new-chat\""));
     assert!(html.contains("id=\"lang-btn\""));
     assert!(html.contains("id=\"lang-menu\""));
+    assert!(html.contains("हिन्दी"));
+    assert!(html.contains("मराठी"));
     assert!(html.contains("navigator.languages"));
     assert!(html.contains("Intl.PluralRules"));
     assert!(html.contains("100dvh"));
