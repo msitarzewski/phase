@@ -207,6 +207,9 @@
     outputTokenLimit?: number | null;
     /** Summarize earlier turns automatically near the context limit. */
     autoCompact?: boolean;
+    /** Persisted chat history sidebar visibility preference. */
+    sidebarOpen?: boolean;
+    onSidebarOpenChange?: (open: boolean) => void;
     /** Models served by the Public Pool: no local tools, disclosure banner. */
     publicPoolModels?: string[];
   }
@@ -229,6 +232,8 @@
     contextSize = null,
     outputTokenLimit = null,
     autoCompact = true,
+    sidebarOpen,
+    onSidebarOpenChange,
     publicPoolModels = [],
   }: Props = $props();
 
@@ -561,7 +566,17 @@
   let openSummaryIndex = $state<number | null>(null);
 
   // Opt-in local searchable history & folders state
-  let historyOpen = $state(true);
+  let historyOpen = $state(sidebarOpen ?? true);
+  $effect(() => {
+    if (sidebarOpen !== undefined) {
+      historyOpen = sidebarOpen;
+    }
+  });
+  function setHistoryOpen(open: boolean) {
+    historyOpen = open;
+    if (open) void refreshHistory();
+    onSidebarOpenChange?.(open);
+  }
   let showSidebarMenu = $state(false);
   let sidebarMenuEl: HTMLDivElement | undefined = $state(undefined);
   // The Mesh pill's popover: live capabilities by route.
@@ -1972,13 +1987,11 @@
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key === "\\") {
         event.preventDefault();
-        historyOpen = !historyOpen;
-        if (historyOpen) void refreshHistory();
+        setHistoryOpen(!historyOpen);
       } else if (mod && event.key.toLowerCase() === "k") {
         event.preventDefault();
         if (!historyOpen) {
-          historyOpen = true;
-          void refreshHistory();
+          setHistoryOpen(true);
         }
         requestAnimationFrame(() => searchInputEl?.focus());
       } else if (mod && event.key.toLowerCase() === "n" && !event.shiftKey) {
@@ -3953,7 +3966,7 @@
                   role="menuitem"
                   onclick={() => {
                     showSidebarMenu = false;
-                    historyOpen = false;
+                    setHistoryOpen(false);
                   }}
                 >
                   <span>Hide Sidebar</span>
@@ -4296,8 +4309,7 @@
             class="topbar-icon-btn"
             class:active={historyOpen}
             onclick={() => {
-              historyOpen = !historyOpen;
-              if (historyOpen) void refreshHistory();
+              setHistoryOpen(!historyOpen);
             }}
             title={historyOpen ? "Hide sidebar (Cmd+\\)" : "Show sidebar (Cmd+\\)"}
             aria-label={historyOpen ? "Hide sidebar" : "Show sidebar"}

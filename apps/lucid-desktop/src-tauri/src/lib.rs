@@ -53,6 +53,14 @@ const MAIN_WINDOW_MIN_WIDTH: u32 = 820;
 const MAIN_WINDOW_MIN_HEIGHT: u32 = 540;
 const MAIN_WINDOW_MAX_WIDTH: u32 = 3840;
 const MAIN_WINDOW_MAX_HEIGHT: u32 = 2400;
+const MONITOR_WINDOW_DEFAULT_WIDTH: u32 = 368;
+const MONITOR_WINDOW_DEFAULT_HEIGHT: u32 = 448;
+const MONITOR_WINDOW_MIN_WIDTH: u32 = 280;
+const MONITOR_WINDOW_MIN_HEIGHT: u32 = 320;
+const MONITOR_WINDOW_MAX_WIDTH: u32 = 1600;
+const MONITOR_WINDOW_MAX_HEIGHT: u32 = 1600;
+const WINDOW_POS_MIN: i32 = -16_384;
+const WINDOW_POS_MAX: i32 = 16_384;
 
 fn sanitize_saved_window_size(width: u32, height: u32) -> Option<(u32, u32)> {
     if width < MAIN_WINDOW_MIN_WIDTH || height < MAIN_WINDOW_MIN_HEIGHT {
@@ -75,6 +83,109 @@ fn logical_window_size(
     let w = (f64::from(physical_width) / scale_factor).round() as u32;
     let h = (f64::from(physical_height) / scale_factor).round() as u32;
     sanitize_saved_window_size(w, h)
+}
+
+fn sanitize_saved_monitor_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width < MONITOR_WINDOW_MIN_WIDTH || height < MONITOR_WINDOW_MIN_HEIGHT {
+        return None;
+    }
+    Some((
+        width.min(MONITOR_WINDOW_MAX_WIDTH),
+        height.min(MONITOR_WINDOW_MAX_HEIGHT),
+    ))
+}
+
+fn logical_monitor_size(
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f64,
+) -> Option<(u32, u32)> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return None;
+    }
+    let w = (f64::from(physical_width) / scale_factor).round() as u32;
+    let h = (f64::from(physical_height) / scale_factor).round() as u32;
+    sanitize_saved_monitor_size(w, h)
+}
+
+fn sanitize_saved_window_position(x: i32, y: i32) -> Option<(i32, i32)> {
+    if !(WINDOW_POS_MIN..=WINDOW_POS_MAX).contains(&x)
+        || !(WINDOW_POS_MIN..=WINDOW_POS_MAX).contains(&y)
+    {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn logical_window_position(
+    physical_x: i32,
+    physical_y: i32,
+    scale_factor: f64,
+) -> Option<(i32, i32)> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return None;
+    }
+    let x = (f64::from(physical_x) / scale_factor).round() as i32;
+    let y = (f64::from(physical_y) / scale_factor).round() as i32;
+    sanitize_saved_window_position(x, y)
+}
+
+/// Ensures at least a grab-able titlebar slice (64x40 logical px) of a restored
+/// window overlaps an attached display so unplugging an external monitor never
+/// strands a window off-screen.
+fn position_on_any_monitor(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    let win_right = i64::from(x) + i64::from(width);
+    let win_bottom = i64::from(y) + i64::from(height.min(80));
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        let mon_right = i64::from(mx) + i64::from(mw);
+        let mon_bottom = i64::from(my) + i64::from(mh);
+        let overlap_w = win_right.min(mon_right) - i64::from(x).max(i64::from(mx));
+        let overlap_h = win_bottom.min(mon_bottom) - i64::from(y).max(i64::from(my));
+        overlap_w >= 64 && overlap_h >= 40
+    })
+}
+
+fn window_position_visible(
+    win: &tauri::WebviewWindow,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Ok(monitors) = win.available_monitors() else {
+        return false;
+    };
+    let rects: Vec<(i32, i32, u32, u32)> = monitors
+        .into_iter()
+        .filter_map(|m| {
+            let scale = m.scale_factor();
+            if !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            let pos = m.position();
+            let size = m.size();
+            Some((
+                (f64::from(pos.x) / scale).round() as i32,
+                (f64::from(pos.y) / scale).round() as i32,
+                (f64::from(size.width) / scale).round() as u32,
+                (f64::from(size.height) / scale).round() as u32,
+            ))
+        })
+        .collect();
+    position_on_any_monitor(x, y, width, height, &rects)
+}
+
+fn default_chat_sidebar_open() -> bool {
+    true
 }
 
 fn default_llama_ctx_size() -> u32 {
@@ -224,6 +335,9 @@ struct DesktopPrefs {
     /// Per-call user approval is still enforced on every image generation.
     #[serde(default = "default_chat_image_tool_enabled")]
     chat_image_tool_enabled: bool,
+    /// Whether the Desktop Chat history sidebar is visible.
+    #[serde(default = "default_chat_sidebar_open")]
+    chat_sidebar_open: bool,
     #[serde(default)]
     theme: ThemePreference,
     #[serde(default)]
@@ -233,6 +347,20 @@ struct DesktopPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_y: Option<i32>,
+    #[serde(default)]
+    activity_monitor_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model_storage_dir: Option<PathBuf>,
 }
 
@@ -240,6 +368,27 @@ impl DesktopPrefs {
     fn saved_window_size(&self) -> Option<(u32, u32)> {
         match (self.window_width, self.window_height) {
             (Some(w), Some(h)) => sanitize_saved_window_size(w, h),
+            _ => None,
+        }
+    }
+
+    fn saved_window_position(&self) -> Option<(i32, i32)> {
+        match (self.window_x, self.window_y) {
+            (Some(x), Some(y)) => sanitize_saved_window_position(x, y),
+            _ => None,
+        }
+    }
+
+    fn saved_monitor_size(&self) -> Option<(u32, u32)> {
+        match (self.monitor_width, self.monitor_height) {
+            (Some(w), Some(h)) => sanitize_saved_monitor_size(w, h),
+            _ => None,
+        }
+    }
+
+    fn saved_monitor_position(&self) -> Option<(i32, i32)> {
+        match (self.monitor_x, self.monitor_y) {
+            (Some(x), Some(y)) => sanitize_saved_window_position(x, y),
             _ => None,
         }
     }
@@ -264,10 +413,18 @@ impl Default for DesktopPrefs {
             chat_max_output_tokens: default_chat_output_tokens(),
             chat_auto_compact: default_chat_auto_compact(),
             chat_image_tool_enabled: default_chat_image_tool_enabled(),
+            chat_sidebar_open: default_chat_sidebar_open(),
             theme: ThemePreference::System,
             save_chat_history: false,
             window_width: None,
             window_height: None,
+            window_x: None,
+            window_y: None,
+            activity_monitor_open: false,
+            monitor_width: None,
+            monitor_height: None,
+            monitor_x: None,
+            monitor_y: None,
             model_storage_dir: None,
         }
     }
@@ -285,11 +442,19 @@ struct ManagedDaemon {
     daemon_sha256: String,
 }
 
+struct MonitorGeometryCache {
+    size: Option<(u32, u32)>,
+    position: Option<(i32, i32)>,
+}
+
 struct AppController {
     state_dir: PathBuf,
     daemon: Mutex<Option<ManagedDaemon>>,
     prefs: Mutex<DesktopPrefs>,
     initial_window_size: Option<(u32, u32)>,
+    initial_window_position: Option<(i32, i32)>,
+    initial_activity_monitor_open: bool,
+    monitor_geometry: std::sync::RwLock<MonitorGeometryCache>,
     theme_cache: std::sync::RwLock<ThemePreference>,
     settings_update: Mutex<()>,
     http: reqwest::Client,
@@ -299,6 +464,7 @@ struct AppController {
     capability_cancels: capabilities::EarlyCancels,
     updating: std::sync::atomic::AtomicBool,
     initial_boot_emitted: std::sync::atomic::AtomicBool,
+    exiting: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -556,6 +722,12 @@ impl AppController {
         let prefs = load_prefs(&state_dir);
         let initial_theme = prefs.theme;
         let initial_window_size = prefs.saved_window_size();
+        let initial_window_position = prefs.saved_window_position();
+        let initial_activity_monitor_open = prefs.activity_monitor_open;
+        let initial_monitor_geom = MonitorGeometryCache {
+            size: prefs.saved_monitor_size(),
+            position: prefs.saved_monitor_position(),
+        };
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -568,6 +740,9 @@ impl AppController {
             daemon: Mutex::new(None),
             prefs: Mutex::new(prefs),
             initial_window_size,
+            initial_window_position,
+            initial_activity_monitor_open,
+            monitor_geometry: std::sync::RwLock::new(initial_monitor_geom),
             theme_cache: std::sync::RwLock::new(initial_theme),
             settings_update: Mutex::new(()),
             http,
@@ -577,6 +752,7 @@ impl AppController {
             capability_cancels: capabilities::EarlyCancels::default(),
             updating: std::sync::atomic::AtomicBool::new(false),
             initial_boot_emitted: std::sync::atomic::AtomicBool::new(false),
+            exiting: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -996,6 +1172,8 @@ struct SettingsPatch {
     chat_auto_compact: Option<bool>,
     #[serde(skip_serializing)]
     chat_image_tool_enabled: Option<bool>,
+    #[serde(skip_serializing)]
+    chat_sidebar_open: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -1128,28 +1306,54 @@ fn secure_webview_builder<'a>(
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
 }
 
-fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
-    hide_popover_window(app);
+fn show_or_create_monitor_window(app: &AppHandle, focus: bool) -> Result<()> {
+    if focus {
+        hide_popover_window(app);
+    }
+    let ctrl = app.state::<Arc<AppController>>().inner().clone();
+    {
+        let ctrl_open = ctrl.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut prefs = ctrl_open.prefs.lock().await;
+            if !prefs.activity_monitor_open {
+                prefs.activity_monitor_open = true;
+                let _ = save_prefs(&ctrl_open.state_dir, &prefs);
+            }
+        });
+    }
     let theme = current_app_theme(app);
     if let Some(existing) = app.get_webview_window("monitor") {
         apply_theme_to_window(&existing, theme);
         let _ = existing.show();
         let _ = existing.unminimize();
-        let _ = existing.set_focus();
+        if focus {
+            let _ = existing.set_focus();
+        }
         return Ok(());
     }
+    let (saved_size, saved_pos) = ctrl
+        .monitor_geometry
+        .read()
+        .map(|g| (g.size, g.position))
+        .unwrap_or((None, None));
+    let (init_w, init_h) =
+        saved_size.unwrap_or((MONITOR_WINDOW_DEFAULT_WIDTH, MONITOR_WINDOW_DEFAULT_HEIGHT));
     let mut builder = secure_webview_builder(WebviewWindowBuilder::new(
         app,
         "monitor",
         WebviewUrl::App("index.html#monitor".into()),
     ))
     .title("LUCID Activity Monitor")
-    .inner_size(368.0, 448.0)
-    .min_inner_size(280.0, 320.0)
+    .inner_size(f64::from(init_w), f64::from(init_h))
+    .min_inner_size(
+        f64::from(MONITOR_WINDOW_MIN_WIDTH),
+        f64::from(MONITOR_WINDOW_MIN_HEIGHT),
+    )
     .resizable(true)
     .minimizable(true)
     .maximizable(true)
-    .always_on_top(false);
+    .always_on_top(false)
+    .focused(focus);
     if let Some(native_theme) = theme.to_tauri_theme() {
         builder = builder.theme(Some(native_theme));
     }
@@ -1160,9 +1364,136 @@ fn show_or_create_monitor_window(app: &AppHandle) -> Result<()> {
             .hidden_title(true)
             .accept_first_mouse(true);
     }
-    builder
+    let monitor_win = builder
         .build()
         .context("failed to open LUCID Activity Monitor window")?;
+    if let Some((x, y)) = saved_pos {
+        if window_position_visible(&monitor_win, x, y, init_w, init_h) {
+            let _ =
+                monitor_win.set_position(tauri::LogicalPosition::new(f64::from(x), f64::from(y)));
+        }
+    }
+    let win_for_events = monitor_win.clone();
+    let ctrl_for_events = ctrl.clone();
+    let geom_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    monitor_win.on_window_event(move |event| match event {
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+            if !win_for_events.is_visible().unwrap_or(false)
+                || win_for_events.is_minimized().unwrap_or(false)
+            {
+                return;
+            }
+            let scale = win_for_events.scale_factor().unwrap_or(1.0);
+            let size = win_for_events
+                .inner_size()
+                .ok()
+                .and_then(|p| logical_monitor_size(p.width, p.height, scale));
+            let pos = win_for_events
+                .outer_position()
+                .ok()
+                .and_then(|p| logical_window_position(p.x, p.y, scale));
+            if size.is_none() && pos.is_none() {
+                return;
+            }
+            if let Ok(mut cache) = ctrl_for_events.monitor_geometry.write() {
+                if let Some(s) = size {
+                    cache.size = Some(s);
+                }
+                if let Some(p) = pos {
+                    cache.position = Some(p);
+                }
+            }
+            let seq = geom_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let seq_check = geom_seq.clone();
+            let ctrl = ctrl_for_events.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                if seq_check.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                    return;
+                }
+                let mut prefs = ctrl.prefs.lock().await;
+                let mut changed = false;
+                if let Some((w, h)) = size {
+                    if prefs.monitor_width != Some(w) || prefs.monitor_height != Some(h) {
+                        prefs.monitor_width = Some(w);
+                        prefs.monitor_height = Some(h);
+                        changed = true;
+                    }
+                }
+                if let Some((x, y)) = pos {
+                    if prefs.monitor_x != Some(x) || prefs.monitor_y != Some(y) {
+                        prefs.monitor_x = Some(x);
+                        prefs.monitor_y = Some(y);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = save_prefs(&ctrl.state_dir, &prefs);
+                }
+            });
+        }
+        WindowEvent::CloseRequested { .. } => {
+            let scale = win_for_events.scale_factor().unwrap_or(1.0);
+            let visible = win_for_events.is_visible().unwrap_or(false)
+                && !win_for_events.is_minimized().unwrap_or(false);
+            let size = if visible {
+                win_for_events
+                    .inner_size()
+                    .ok()
+                    .and_then(|p| logical_monitor_size(p.width, p.height, scale))
+            } else {
+                None
+            };
+            let pos = if visible {
+                win_for_events
+                    .outer_position()
+                    .ok()
+                    .and_then(|p| logical_window_position(p.x, p.y, scale))
+            } else {
+                None
+            };
+            if let Ok(mut cache) = ctrl_for_events.monitor_geometry.write() {
+                if let Some(s) = size {
+                    cache.size = Some(s);
+                }
+                if let Some(p) = pos {
+                    cache.position = Some(p);
+                }
+            }
+            let exiting = ctrl_for_events
+                .exiting
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let ctrl = ctrl_for_events.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut prefs = ctrl.prefs.lock().await;
+                let mut changed = false;
+                if !exiting && prefs.activity_monitor_open {
+                    prefs.activity_monitor_open = false;
+                    changed = true;
+                }
+                if let Some((w, h)) = size {
+                    if prefs.monitor_width != Some(w) || prefs.monitor_height != Some(h) {
+                        prefs.monitor_width = Some(w);
+                        prefs.monitor_height = Some(h);
+                        changed = true;
+                    }
+                }
+                if let Some((x, y)) = pos {
+                    if prefs.monitor_x != Some(x) || prefs.monitor_y != Some(y) {
+                        prefs.monitor_x = Some(x);
+                        prefs.monitor_y = Some(y);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = save_prefs(&ctrl.state_dir, &prefs);
+                }
+            });
+        }
+        _ => {}
+    });
     Ok(())
 }
 
@@ -1714,9 +2045,15 @@ async fn popover_action(
         "open_onboarding" => show_main_window(&app, Some("onboarding")),
         "open_settings" => show_main_window(&app, Some("settings")),
         "open_monitor" => {
-            show_or_create_monitor_window(&app).map_err(|e| e.to_string())?;
+            show_or_create_monitor_window(&app, true).map_err(|e| e.to_string())?;
         }
-        "quit" => app.exit(0),
+        "quit" => {
+            if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
+                ctrl.exiting
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            app.exit(0);
+        }
         other => return Err(format!("Unknown popover action: {other}")),
     }
     Ok(())
@@ -1725,7 +2062,7 @@ async fn popover_action(
 #[tauri::command]
 async fn open_monitor_window(window: tauri::WebviewWindow, app: AppHandle) -> Result<(), String> {
     require_main_window(&window)?;
-    show_or_create_monitor_window(&app).map_err(|e| e.to_string())
+    show_or_create_monitor_window(&app, true).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1863,6 +2200,10 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         obj.insert(
             "chat_image_tool_enabled".to_string(),
             serde_json::json!(prefs.chat_image_tool_enabled),
+        );
+        obj.insert(
+            "chat_sidebar_open".to_string(),
+            serde_json::json!(prefs.chat_sidebar_open),
         );
         let (active_storage_dir, storage_is_custom) = prefs.effective_artifact_dir(&ctrl.state_dir);
         obj.insert(
@@ -2419,10 +2760,14 @@ async fn update_settings(
     if let Some(image_tool) = settings.chat_image_tool_enabled {
         next.chat_image_tool_enabled = image_tool;
     }
+    if let Some(sidebar_open) = settings.chat_sidebar_open {
+        next.chat_sidebar_open = sidebar_open;
+    }
     let save_local_prefs = update_chat_url
         || output_changed
         || settings.chat_auto_compact.is_some()
-        || settings.chat_image_tool_enabled.is_some();
+        || settings.chat_image_tool_enabled.is_some()
+        || settings.chat_sidebar_open.is_some();
 
     let ov = if prefs_restart {
         let app = &app;
@@ -4101,9 +4446,13 @@ pub fn run() {
                 "chat" => show_main_window(app, Some("chat")),
                 "onboarding" => show_main_window(app, Some("onboarding")),
                 "monitor" => {
-                    let _ = show_or_create_monitor_window(app);
+                    let _ = show_or_create_monitor_window(app, true);
                 }
                 "quit" => {
+                    if let Some(ctrl) = app.try_state::<Arc<AppController>>() {
+                        ctrl.exiting
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     app.exit(0);
                 }
                 _ => {}
@@ -4124,27 +4473,45 @@ pub fn run() {
             set_macos_dock_regular(app.handle());
 
             if let Some(main_win) = app.get_webview_window("main") {
+                let (init_w, init_h) = ctrl_for_boot.initial_window_size.unwrap_or((1020, 680));
                 if let Some((w, h)) = ctrl_for_boot.initial_window_size {
                     let _ = main_win.set_size(tauri::LogicalSize::new(f64::from(w), f64::from(h)));
+                }
+                if let Some((x, y)) = ctrl_for_boot.initial_window_position {
+                    if window_position_visible(&main_win, x, y, init_w, init_h) {
+                        let _ = main_win
+                            .set_position(tauri::LogicalPosition::new(f64::from(x), f64::from(y)));
+                    }
                 }
                 apply_theme_to_window(&main_win, current_app_theme(app.handle()));
                 let win_for_events = main_win.clone();
                 let ctrl_for_resize = ctrl_for_boot.clone();
-                let resize_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let geom_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 #[cfg(not(target_os = "macos"))]
                 let app_for_close = app.handle().clone();
                 main_win.on_window_event(move |event| match event {
-                    WindowEvent::Resized(physical) => {
-                        let scale = win_for_events.scale_factor().unwrap_or(1.0);
-                        let Some((w, h)) =
-                            logical_window_size(physical.width, physical.height, scale)
-                        else {
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                        if !win_for_events.is_visible().unwrap_or(false)
+                            || win_for_events.is_minimized().unwrap_or(false)
+                        {
                             return;
-                        };
-                        let seq = resize_seq
+                        }
+                        let scale = win_for_events.scale_factor().unwrap_or(1.0);
+                        let size = win_for_events
+                            .inner_size()
+                            .ok()
+                            .and_then(|p| logical_window_size(p.width, p.height, scale));
+                        let pos = win_for_events
+                            .outer_position()
+                            .ok()
+                            .and_then(|p| logical_window_position(p.x, p.y, scale));
+                        if size.is_none() && pos.is_none() {
+                            return;
+                        }
+                        let seq = geom_seq
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                             .wrapping_add(1);
-                        let seq_check = resize_seq.clone();
+                        let seq_check = geom_seq.clone();
                         let ctrl = ctrl_for_resize.clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(350)).await;
@@ -4152,27 +4519,61 @@ pub fn run() {
                                 return;
                             }
                             let mut prefs = ctrl.prefs.lock().await;
-                            if prefs.window_width != Some(w) || prefs.window_height != Some(h) {
-                                prefs.window_width = Some(w);
-                                prefs.window_height = Some(h);
+                            let mut changed = false;
+                            if let Some((w, h)) = size {
+                                if prefs.window_width != Some(w) || prefs.window_height != Some(h) {
+                                    prefs.window_width = Some(w);
+                                    prefs.window_height = Some(h);
+                                    changed = true;
+                                }
+                            }
+                            if let Some((x, y)) = pos {
+                                if prefs.window_x != Some(x) || prefs.window_y != Some(y) {
+                                    prefs.window_x = Some(x);
+                                    prefs.window_y = Some(y);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
                                 let _ = save_prefs(&ctrl.state_dir, &prefs);
                             }
                         });
                     }
                     WindowEvent::CloseRequested { api, .. } => {
-                        if let Ok(physical) = win_for_events.inner_size() {
+                        let visible = win_for_events.is_visible().unwrap_or(false)
+                            && !win_for_events.is_minimized().unwrap_or(false);
+                        if visible {
                             let scale = win_for_events.scale_factor().unwrap_or(1.0);
-                            if let Some((w, h)) =
-                                logical_window_size(physical.width, physical.height, scale)
-                            {
+                            let size = win_for_events
+                                .inner_size()
+                                .ok()
+                                .and_then(|p| logical_window_size(p.width, p.height, scale));
+                            let pos = win_for_events
+                                .outer_position()
+                                .ok()
+                                .and_then(|p| logical_window_position(p.x, p.y, scale));
+                            if size.is_some() || pos.is_some() {
                                 let ctrl = ctrl_for_resize.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let mut prefs = ctrl.prefs.lock().await;
-                                    if prefs.window_width != Some(w)
-                                        || prefs.window_height != Some(h)
-                                    {
-                                        prefs.window_width = Some(w);
-                                        prefs.window_height = Some(h);
+                                    let mut changed = false;
+                                    if let Some((w, h)) = size {
+                                        if prefs.window_width != Some(w)
+                                            || prefs.window_height != Some(h)
+                                        {
+                                            prefs.window_width = Some(w);
+                                            prefs.window_height = Some(h);
+                                            changed = true;
+                                        }
+                                    }
+                                    if let Some((x, y)) = pos {
+                                        if prefs.window_x != Some(x) || prefs.window_y != Some(y) {
+                                            prefs.window_x = Some(x);
+                                            prefs.window_y = Some(y);
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
                                         let _ = save_prefs(&ctrl.state_dir, &prefs);
                                     }
                                 });
@@ -4193,6 +4594,9 @@ pub fn run() {
                 if start_in_menubar {
                     let _ = main_win.hide();
                 } else {
+                    if ctrl_for_boot.initial_activity_monitor_open {
+                        let _ = show_or_create_monitor_window(app.handle(), false);
+                    }
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
                 }
@@ -4317,7 +4721,15 @@ pub fn run() {
         .expect("error while building LUCID desktop app");
 
     app.run(move |handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } => {
+            ctrl_for_exit
+                .exiting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         tauri::RunEvent::Exit => {
+            ctrl_for_exit
+                .exiting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             tauri::async_runtime::block_on(async {
                 lumen::stop_on_exit(&ctrl_for_exit.lumen_job).await;
                 lumen::stop_on_exit(&ctrl_for_exit.capability_job).await;
@@ -4521,11 +4933,13 @@ mod tests {
             "chat_max_output_tokens": 8192,
             "chat_auto_compact": false,
             "chat_image_tool_enabled": false,
+            "chat_sidebar_open": false,
         }))
         .unwrap();
         assert_eq!(patch.chat_max_output_tokens, Some(8192));
         assert_eq!(patch.chat_auto_compact, Some(false));
         assert_eq!(patch.chat_image_tool_enabled, Some(false));
+        assert_eq!(patch.chat_sidebar_open, Some(false));
         assert!(patch.daemon_payload().unwrap().is_none());
     }
 
@@ -5242,13 +5656,33 @@ mod tests {
 
     #[test]
     fn desktop_prefs_window_size_validates_and_roundtrips() {
-        // Legacy prefs without window dimensions default to None.
+        // Legacy prefs without window dimensions default cleanly.
         let legacy = serde_json::json!({
             "api_port": 11435,
             "chat_app_url": "http://127.0.0.1:3000"
         });
         let parsed: DesktopPrefs = serde_json::from_value(legacy).unwrap();
         assert_eq!(parsed.saved_window_size(), None);
+        assert_eq!(parsed.saved_window_position(), None);
+        assert!(parsed.chat_sidebar_open);
+        assert!(!parsed.activity_monitor_open);
+        assert_eq!(parsed.saved_monitor_size(), None);
+        assert_eq!(parsed.saved_monitor_position(), None);
+
+        // Position sanitization accepts negative multi-monitor coordinates and
+        // rejects Windows' -32000 minimized sentinel.
+        assert_eq!(logical_window_position(-1600, 200, 2.0), Some((-800, 100)));
+        assert_eq!(sanitize_saved_window_position(-32000, -32000), None);
+        assert_eq!(logical_monitor_size(800, 1000, 2.0), Some((400, 500)));
+        assert_eq!(sanitize_saved_monitor_size(100, 100), None);
+
+        // Monitor visibility guard catches unplugged external displays.
+        let displays = [(0, 0, 1728, 1117)];
+        assert!(position_on_any_monitor(100, 80, 1020, 680, &displays));
+        assert!(!position_on_any_monitor(2500, 100, 1020, 680, &displays));
+        assert!(!position_on_any_monitor(-2000, 100, 1020, 680, &displays));
+        let dual = [(-1920, 0, 1920, 1080), (0, 0, 1728, 1117)];
+        assert!(position_on_any_monitor(-1400, 100, 1020, 680, &dual));
 
         // Retina 2x physical dimensions convert to logical pixels cleanly.
         assert_eq!(logical_window_size(2400, 1600, 2.0), Some((1200, 800)));

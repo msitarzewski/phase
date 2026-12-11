@@ -62,6 +62,8 @@ export interface DaemonStatus {
   chat_auto_compact?: boolean;
   /** Allow Chat to offer the `generate_image` tool when an image backend is ready. */
   chat_image_tool_enabled?: boolean;
+  /** Whether the Desktop Chat history sidebar is open. */
+  chat_sidebar_open?: boolean;
   cluster_enabled?: boolean;
   cluster_helper_budget_bytes?: number | null;
   disk_budget_bytes?: number | null;
@@ -706,6 +708,7 @@ export const lucidApi = {
     chat_max_output_tokens?: number;
     chat_auto_compact?: boolean;
     chat_image_tool_enabled?: boolean;
+    chat_sidebar_open?: boolean;
   }) => invoke<DaemonStatus>("update_settings", { settings }),
   getPopoverState: () => invoke<PopoverStatePayload>("get_popover_state"),
   toggleSharing: (enabled: boolean) => invoke<DaemonStatus>("toggle_sharing", { enabled }),

@@ -81,6 +81,10 @@
   let lumenRefreshKey = $state(0);
 
   let overview = $state<OverviewPayload | null>(null);
+  let pendingSidebarOpen = $state<boolean | null>(null);
+  let chatSidebarOpen = $derived(
+    pendingSidebarOpen ?? overview?.status.chat_sidebar_open ?? true,
+  );
   let lumenToolsEnabled = $derived(
     pendingImageToolEnabled ?? overview?.status.chat_image_tool_enabled ?? true,
   );
@@ -1899,6 +1903,18 @@
     }
   }
 
+  async function handleSidebarOpenChange(open: boolean) {
+    pendingSidebarOpen = open;
+    try {
+      const status = await lucidApi.updateSettings({ chat_sidebar_open: open });
+      if (overview) overview = { ...overview, status };
+    } catch {
+      await refresh(true);
+    } finally {
+      pendingSidebarOpen = null;
+    }
+  }
+
   function formatSliceCount(slices: number): string {
     return slices === 1 ? "1 slice" : `${slices} slices`;
   }
@@ -2980,6 +2996,8 @@
         onOpenImageSettings={() => handleOpenSettings("images")}
         {lumenToolsEnabled}
         {lumenRefreshKey}
+        sidebarOpen={chatSidebarOpen}
+        onSidebarOpenChange={handleSidebarOpenChange}
         headerRight={appMenuDropdown}
         {historyVersion}
         bare
