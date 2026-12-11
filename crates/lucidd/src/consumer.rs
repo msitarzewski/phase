@@ -437,6 +437,8 @@ impl EnrollmentStatus {
 
 #[derive(Serialize)]
 pub struct InvitationResponse {
+    /// Non-secret 32-char hex invitation identifier used to correlate join confirmations.
+    pub invitation_id: String,
     /// Sensitive bearer invitation: only return to an authenticated local operator.
     pub invitation: String,
     /// The same bearer token as a web link. It travels in the URL fragment,
@@ -462,6 +464,7 @@ pub struct InviteInspection {
 /// A device that enrolled through one of this node's invitations.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RecentJoinEvent {
+    pub invitation_id: String,
     pub peer_id: String,
     pub mutual: bool,
     pub joined_at: u64,
@@ -745,6 +748,7 @@ impl ConsumerControl {
         self.store.register_invitation(descriptor)?;
         let token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invitation)?);
         Ok(InvitationResponse {
+            invitation_id: invitation.descriptor.id.clone(),
             expires_at: invitation.descriptor.expires_at,
             grant_expires_at: invitation.descriptor.grant_expires_at,
             invitation: format!("lucid://join/{token}"),
@@ -790,7 +794,7 @@ impl ConsumerControl {
             .unwrap_or_default()
     }
 
-    fn record_join(&self, requester: &str, mutual: bool, joined_at: u64) {
+    fn record_join(&self, invitation_id: &str, requester: &str, mutual: bool, joined_at: u64) {
         let Some(peer) = decode_key(requester)
             .ok()
             .and_then(|raw| peer_id_from_ed25519_pubkey(&raw).ok())
@@ -802,6 +806,7 @@ impl ConsumerControl {
                 joins.pop_front();
             }
             joins.push_back(RecentJoinEvent {
+                invitation_id: invitation_id.to_string(),
                 peer_id: peer.to_string(),
                 mutual,
                 joined_at,
@@ -947,7 +952,12 @@ impl ConsumerControl {
                         continue;
                     };
                     if claim.newly_granted {
-                        self.record_join(&request.body.requester, claim.mutual, now);
+                        self.record_join(
+                            &request.body.invitation_id,
+                            &request.body.requester,
+                            claim.mutual,
+                            now,
+                        );
                         // The joiner's reciprocal grant is now this device's own
                         // enrollment; leave an in-flight enrollment's status alone.
                         if claim.mutual {
@@ -2219,6 +2229,7 @@ mod tests {
         assert_eq!(server.enrollment_status().state, "authorized");
         let joins = server.recent_joins();
         assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0].invitation_id, response.invitation_id);
         assert_eq!(joins[0].peer_id, peer(&client).to_string());
         assert!(joins[0].mutual);
         assert!(joins[0].joined_at > 0);
@@ -2521,13 +2532,24 @@ mod tests {
             .map(|_| NodeIdentity::generate())
             .collect();
         for (i, joiner) in joiners.iter().enumerate() {
-            control.record_join(&hex(&joiner.peer_id_bytes()), i % 2 == 0, i as u64);
+            let invite_id = format!("{i:032x}");
+            control.record_join(
+                &invite_id,
+                &hex(&joiner.peer_id_bytes()),
+                i % 2 == 0,
+                i as u64,
+            );
         }
-        control.record_join("not-a-key", true, 99);
+        control.record_join("bad-invite", "not-a-key", true, 99);
         let joins = control.recent_joins();
         assert_eq!(joins.len(), RECENT_JOINS_CAP);
+        assert_eq!(
+            joins[0].invitation_id,
+            format!("{:032x}", RECENT_JOINS_CAP + 2)
+        );
         assert_eq!(joins[0].peer_id, peer(joiners.last().unwrap()).to_string());
         assert_eq!(joins[0].joined_at, (RECENT_JOINS_CAP + 2) as u64);
+        assert_eq!(joins.last().unwrap().invitation_id, format!("{:032x}", 3));
         assert_eq!(joins.last().unwrap().peer_id, peer(&joiners[3]).to_string());
     }
 }

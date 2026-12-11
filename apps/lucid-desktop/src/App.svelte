@@ -8,6 +8,7 @@
     inviteExpiryLabel,
     inviteShareLink,
     lucidApi,
+    matchInviteJoin,
     newRecentJoins,
     normalizeInviteInput,
     recentJoinKey,
@@ -132,9 +133,8 @@
   /** recent_joins keys present when the current link was minted. */
   let inviteBaselineKeys = $state<string[] | null>(null);
   let inviteJoined = $derived.by<RecentJoinEvent | null>(() => {
-    if (!showInviteModal || !inviteBaselineKeys) return null;
-    const fresh = newRecentJoins(new Set(inviteBaselineKeys), overview?.recent_joins);
-    return fresh.at(-1) ?? null;
+    if (!showInviteModal || !activeInvite) return null;
+    return matchInviteJoin(activeInvite, inviteBaselineKeys, overview?.recent_joins);
   });
   /** Ticks while an invite modal is open so expiry labels stay current. */
   let nowMs = $state(Date.now());
@@ -676,8 +676,17 @@
       const fresh = newRecentJoins(seenJoinKeys, joins);
       if (fresh.length === 0) return;
       for (const join of fresh) seenJoinKeys.add(recentJoinKey(join));
-      // The open Share modal shows the join itself; our own join has its stepper.
-      if (showInviteModal || joinBusy || joinPhase === "connected") return;
+      // Our own join has its stepper.
+      if (joinBusy || joinPhase === "connected") return;
+      if (showInviteModal) {
+        const modalInviteId = activeInvite?.invitation_id?.trim();
+        // Pre-fix daemon without invitation_id: let the modal claim the join.
+        if (!modalInviteId) return;
+        // Toast any background join for a *different* invite while this modal waits.
+        const background = fresh.filter((join) => join.invitation_id !== modalInviteId);
+        if (background.length > 0) showJoinToast(background);
+        return;
+      }
       showJoinToast(fresh);
     });
   });

@@ -202,6 +202,8 @@ export interface PeerEntry {
 
 /** A device that completed enrollment through one of this device's invites. */
 export interface RecentJoinEvent {
+  /** Non-secret hex invitation ID; absent on pre-v0.3.3 daemons. */
+  invitation_id?: string;
   peer_id: string;
   mutual: boolean;
   joined_at: number;
@@ -279,6 +281,8 @@ export interface StarterModelsStatus {
 }
 
 export interface InviteResponse {
+  /** Non-secret hex invitation ID for correlating join confirmations. */
+  invitation_id?: string;
   /** Raw `lucid://join/…` deep link. */
   invitation: string;
   /**
@@ -492,7 +496,30 @@ export function inviteShareLink(invite: Pick<InviteResponse, "invitation" | "uni
 }
 
 export function recentJoinKey(join: RecentJoinEvent): string {
-  return `${join.peer_id}@${join.joined_at}`;
+  return join.invitation_id ? `${join.invitation_id}:${join.peer_id}` : `${join.peer_id}@${join.joined_at}`;
+}
+
+/**
+ * Find the join confirmation for `activeInvite`.
+ *
+ * When the daemon provides `invitation_id`, matches strictly by `invitation_id`
+ * so an unrelated earlier invite redeemed in the background never flips this
+ * modal to "Connected". Falls back to the baseline recency diff only for older
+ * daemons that omit `invitation_id`.
+ */
+export function matchInviteJoin(
+  activeInvite: Pick<InviteResponse, "invitation_id"> | null | undefined,
+  baselineKeys: readonly string[] | null | undefined,
+  joins: readonly RecentJoinEvent[] | null | undefined,
+): RecentJoinEvent | null {
+  if (!activeInvite || !joins || joins.length === 0) return null;
+  const targetId = activeInvite.invitation_id?.trim();
+  if (targetId) {
+    return joins.find((join) => join.invitation_id === targetId) ?? null;
+  }
+  if (!baselineKeys) return null;
+  const fresh = newRecentJoins(new Set(baselineKeys), joins);
+  return fresh.at(-1) ?? null;
 }
 
 /** Joins whose key is not in `seen`, oldest first. */

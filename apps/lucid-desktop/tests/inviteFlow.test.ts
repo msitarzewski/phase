@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import {
   inviteExpiryLabel,
   inviteShareLink,
+  matchInviteJoin,
   newRecentJoins,
   normalizeInviteInput,
   recentJoinKey,
@@ -71,6 +72,43 @@ describe("newRecentJoins", () => {
   test("a daemon without join tracking reports nothing", () => {
     assert.deepEqual(newRecentJoins(new Set(), undefined), []);
     assert.deepEqual(newRecentJoins(new Set(), null), []);
+  });
+});
+
+describe("matchInviteJoin", () => {
+  const aliceJoin: RecentJoinEvent = {
+    invitation_id: "00000000000000000000000000000001",
+    peer_id: "peer-alice",
+    mutual: true,
+    joined_at: 200,
+  };
+  const bobJoin: RecentJoinEvent = {
+    invitation_id: "00000000000000000000000000000002",
+    peer_id: "peer-bob",
+    mutual: true,
+    joined_at: 201,
+  };
+
+  test("matches strictly by invitation_id and ignores unrelated invites redeemed while waiting", () => {
+    const bobInvite = { invitation_id: bobJoin.invitation_id };
+    assert.equal(matchInviteJoin(bobInvite, [], [aliceJoin]), null);
+    assert.deepEqual(matchInviteJoin(bobInvite, [], [bobJoin, aliceJoin]), bobJoin);
+  });
+
+  test("recentJoinKey uses invitation_id when present so same-second joins never collide", () => {
+    const first: RecentJoinEvent = { invitation_id: "inv-1", peer_id: "peer-a", mutual: true, joined_at: 500 };
+    const second: RecentJoinEvent = { invitation_id: "inv-2", peer_id: "peer-a", mutual: true, joined_at: 500 };
+    assert.notEqual(recentJoinKey(first), recentJoinKey(second));
+  });
+
+  test("falls back to baseline recency diff only for older daemons without invitation_id", () => {
+    const legacyOld: RecentJoinEvent = { peer_id: "peer-old", mutual: false, joined_at: 100 };
+    const legacyNew: RecentJoinEvent = { peer_id: "peer-new", mutual: true, joined_at: 200 };
+    assert.deepEqual(
+      matchInviteJoin({}, [recentJoinKey(legacyOld)], [legacyNew, legacyOld]),
+      legacyNew,
+    );
+    assert.equal(matchInviteJoin({}, [recentJoinKey(legacyOld)], [legacyOld]), null);
   });
 });
 
