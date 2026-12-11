@@ -652,7 +652,7 @@
     <!-- Live Status Topology Flowchart (Metadata Only) -->
     <section class="panel flow-panel">
       <div class="panel-head">
-        <span class="panel-label">Status Topology Flowchart</span>
+        <span class="panel-label">Topology</span>
         <div class="panel-head-actions" data-tauri-drag-region="false">
           {#if hasCancellableLoad}
             <button
@@ -662,7 +662,7 @@
               disabled={cancellingLoad}
               title="Abort in-flight model load or slice hydration"
             >
-              {cancellingLoad ? "Cancelling…" : "Cancel load"}
+              {cancellingLoad ? "Stopping…" : "Cancel"}
             </button>
           {/if}
           <button
@@ -672,9 +672,21 @@
             onclick={() => (flowScaleToFit = !flowScaleToFit)}
             title={flowScaleToFit
               ? "Return flowchart to native 100% scale"
-              : "Scale flowchart up to fill window width"}
+              : "Scale flowchart to fill window width"}
+            aria-label={flowScaleToFit
+              ? "Return flowchart to native scale"
+              : "Scale flowchart to fill window"}
+            aria-pressed={flowScaleToFit}
           >
-            {flowScaleToFit ? "Fit" : "100%"}
+            {#if flowScaleToFit}
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5" />
+              </svg>
+            {:else}
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10" />
+              </svg>
+            {/if}
           </button>
           {#if latestReq}
             <span class="pill" class:sharded={latestReq.route === "trusted-circle-sharded"}>
@@ -902,12 +914,10 @@
         {#each flowNodes as node, idx (node.key)}
           {@const left = node.x - node.width / 2}
           {@const showRightBadge =
-            node.width >= 106 &&
-            ((node.isLocal && node.slices !== null) ||
-              (node.slices === null && node.slicePct !== null))}
+            node.width >= 106 && node.slices === null && node.slicePct !== null}
           {@const titleMaxChars = Math.max(
             6,
-            Math.floor((node.width - (showRightBadge ? 64 : 26)) / 6.2),
+            Math.floor((node.width - (showRightBadge ? 74 : 26)) / 6.2),
           )}
           {@const subMaxChars = Math.max(8, Math.floor((node.width - 18) / 5.2))}
           {@const idleHelper = node.isLocal
@@ -947,8 +957,8 @@
             />
             <text x={left + 21} y="256" class="flow-node-title">
               {truncateLabel(
-                !node.isLocal && node.slices !== null && node.width >= 115
-                  ? `${node.label} · ${formatSliceCount(node.slices)}`
+                node.slices !== null && node.width >= 115
+                  ? `${node.isLocal && node.width < 150 ? (localExcluded ? "Coord" : "Local") : node.label} · ${formatSliceCount(node.slices)}`
                   : node.isLocal && node.width < 120
                     ? localExcluded
                       ? "Coord"
@@ -957,11 +967,7 @@
                 titleMaxChars,
               )}
             </text>
-            {#if showRightBadge && node.isLocal && node.slices !== null}
-              <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
-                {formatSliceCount(node.slices)}
-              </text>
-            {:else if showRightBadge && node.slices === null && node.slicePct !== null}
+            {#if showRightBadge && node.slicePct !== null}
               <text x={left + node.width - 8} y="256" text-anchor="end" class="flow-node-pct">
                 {node.slicePct}%
               </text>
@@ -1499,15 +1505,18 @@
   }
 
   .flow-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    padding: 0;
     border: 1px solid var(--hud-pill-border);
     background: var(--hud-pill-bg);
     color: var(--hud-dim);
     border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 10px;
-    font-weight: 600;
     cursor: pointer;
-    line-height: 1.4;
+    flex-shrink: 0;
   }
 
   .flow-zoom-btn:hover,
@@ -1882,15 +1891,25 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--hud-text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .pill {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
     font-size: 10px;
-    padding: 2px 7px;
+    font-weight: 500;
+    padding: 0 8px;
     border-radius: 999px;
     background: var(--hud-pill-bg);
     color: var(--hud-pill-text);
     border: 1px solid var(--hud-pill-border);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .pill.sharded,
@@ -2160,17 +2179,24 @@
   .panel-head-actions {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
   }
 
   .cancel-load-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
     border: 1px solid rgba(239, 68, 68, 0.45);
     background: rgba(239, 68, 68, 0.12);
     color: var(--hud-accent-text);
     border-radius: 999px;
-    padding: 2px 8px;
+    padding: 0 8px;
     font-size: 10px;
     font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
     transition: background 0.14s ease, border-color 0.14s ease;
   }
