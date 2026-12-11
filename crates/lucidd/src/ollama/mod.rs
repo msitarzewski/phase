@@ -1462,13 +1462,27 @@ fn build_router(
             "/api/lucid/runtime/setup",
             post(handle_control_runtime_setup).layer(DefaultBodyLimit::max(4 * 1024)),
         )
+        // `/join` and `/invite` are the desktop app's names; `/enroll` and
+        // `/invitations` stay for the CLI and earlier clients. Same handlers.
         .route(
             "/api/lucid/enroll",
             post(handle_consumer_enroll).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/lucid/join",
+            post(handle_consumer_enroll).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/api/lucid/invitations",
             post(handle_create_invitation).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/lucid/invite",
+            post(handle_create_invitation).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/lucid/invite/inspect",
+            post(handle_inspect_invitation).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/lucid/peers/revoke",
@@ -3010,6 +3024,7 @@ async fn handle_control_peers(State(state): State<AppState>, headers: HeaderMap)
             "nat": nat,
             "peers": peers,
             "enrolled_peers": enrolled_peers,
+            "recent_joins": state.consumer.recent_joins(),
         }),
     )
 }
@@ -5391,6 +5406,9 @@ async fn handle_control_runtime_setup(
 #[serde(deny_unknown_fields)]
 struct EnrollRequest {
     invitation: String,
+    /// Explicit consent to grant the issuer access back. Off unless sent.
+    #[serde(default)]
+    accept_mutual: bool,
 }
 
 async fn handle_consumer_enroll(
@@ -5401,7 +5419,11 @@ async fn handle_consumer_enroll(
     if let Some(response) = authorize_control(&state, &headers) {
         return response;
     }
-    match state.consumer.enroll(&request.invitation).await {
+    match state
+        .consumer
+        .enroll_with(&request.invitation, request.accept_mutual)
+        .await
+    {
         Ok(status) => control_response(StatusCode::ACCEPTED, serde_json::json!(status)),
         Err(_) => control_response(
             StatusCode::BAD_REQUEST,
@@ -5415,10 +5437,33 @@ async fn handle_consumer_enroll(
 struct CreateInvitationRequest {
     #[serde(default = "default_invitation_ttl")]
     ttl_seconds: u64,
+    #[serde(default)]
+    mutual: bool,
 }
 
 fn default_invitation_ttl() -> u64 {
     15 * 60
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectInvitationRequest {
+    invitation: String,
+}
+
+/// Read-only: validates locally and never publishes, enrolls, or stores.
+async fn handle_inspect_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<InspectInvitationRequest>,
+) -> Response {
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    control_response(
+        StatusCode::OK,
+        serde_json::json!(state.consumer.inspect_invitation(&request.invitation)),
+    )
 }
 
 #[derive(Deserialize)]
@@ -5525,7 +5570,11 @@ async fn handle_create_invitation(
             serde_json::json!({"error": "This node is not serving models or Trusted Circle GPU capacity."}),
         );
     }
-    match state.consumer.create_invitation(request.ttl_seconds).await {
+    match state
+        .consumer
+        .create_invitation_with(request.ttl_seconds, request.mutual)
+        .await
+    {
         Ok(invitation) => control_response(StatusCode::CREATED, serde_json::json!(invitation)),
         Err(_) => control_response(
             StatusCode::BAD_REQUEST,

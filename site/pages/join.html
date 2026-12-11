@@ -1,0 +1,413 @@
+<!--
+title: Join a Trusted Circle · LUCID
+description: Open a LUCID Trusted Circle invite. The invite stays in your browser's # fragment, is never sent to phasebased.net, and is handed straight to LUCID on your computer.
+-->
+<style>
+.join [hidden] { display: none !important; }
+.join .button { font: inherit; font-weight: 600; cursor: pointer; }
+.join .button[disabled] { opacity: 0.45; cursor: not-allowed; filter: none; }
+.join-panel { padding: 26px 28px; }
+.join-panel h2 { margin: 0 0 8px; }
+.join-badge {
+  display: inline-block;
+  margin: 0 0 14px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 700;
+}
+.join-badge.is-mutual { border-color: transparent; background: var(--brand-tint); color: var(--link); }
+.join-summary { margin: 0; font-size: 17px; }
+.join-status { margin: 14px 0 0; font-weight: 600; color: var(--tip); }
+.join-status.is-expired { color: var(--warning); }
+.join-meta { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 16px 0 0; font-size: 14.5px; }
+.join-meta dt { color: var(--text-dim); }
+.join-meta dd { margin: 0; color: var(--text-muted); }
+.join-meta code { font-family: var(--mono); color: var(--text); word-break: break-all; }
+.join-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 22px 0 0; }
+.join-note { margin: 12px 0 0; font-size: 14px; color: var(--text-dim); }
+.join-callout {
+  margin: 22px 0 0;
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--brand);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 15.5px;
+}
+.join-callout p { margin: 0; }
+.join-callout p + p { margin-top: 6px; color: var(--text-muted); font-size: 14.5px; }
+.join-os { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.join-os .card.is-you { border-color: var(--brand); box-shadow: inset 0 0 0 1px var(--brand); }
+.join-steps { margin: 20px 0 0; padding-left: 1.3em; }
+.join-steps li { margin: 6px 0; }
+.join-offscreen { position: fixed; top: 0; left: -9999px; opacity: 0; }
+</style>
+<main class="page join" id="content">
+
+<header class="hero">
+  <p class="hero-eyebrow">LUCID · Trusted Circle</p>
+  <h1>Join a Trusted Circle</h1>
+  <p class="tagline">Private AI, shared with people you trust.</p>
+</header>
+
+<section class="band narrow">
+  <div class="card join-panel" id="join-invite" hidden>
+    <p class="join-badge" id="join-badge"></p>
+    <p class="join-summary" id="join-summary"></p>
+    <p class="join-status" id="join-status"></p>
+    <dl class="join-meta">
+      <dt>Invited by device</dt>
+      <dd><code id="join-issuer"></code></dd>
+    </dl>
+    <p class="join-note">LUCID checks this device's signature on the invite when it opens it.</p>
+    <div class="join-actions">
+      <button class="button primary" id="join-open" type="button">Open in LUCID</button>
+      <button class="button" id="join-copy" type="button">Copy Invite Link</button>
+    </div>
+    <p class="join-note" id="join-feedback" role="status"></p>
+    <p class="join-note">For your privacy, this page already removed the invite from the address bar. If you reload, open the original link again.</p>
+  </div>
+
+  <div class="card join-panel" id="join-problem" role="alert" hidden>
+    <h2 id="join-problem-title"></h2>
+    <p id="join-problem-text"></p>
+  </div>
+
+  <div id="join-empty">
+    <h2>How Trusted Circle invites work</h2>
+    <p>LUCID lets you use AI models running on the computers of people you trust. Nobody can join your circle without an invite.</p>
+    <ol class="steps">
+      <li><h3>They create an invite</h3><p>The person sharing clicks <strong>Share Invite</strong> in LUCID. Each invite works once and expires within an hour.</p></li>
+      <li><h3>They send you the link</h3><p>It looks like <code>phasebased.net/join#…</code>. The part after the <code>#</code> is the invite itself.</p></li>
+      <li><h3>You open it here</h3><p>This page hands the invite to LUCID on your computer, which checks it and connects you directly.</p></li>
+    </ol>
+    <noscript><p class="join-note">Turn on JavaScript to preview an invite on this page, or paste the <code>lucid://join/…</code> invite into LUCID.</p></noscript>
+    <div class="join-actions">
+      <a class="button primary" href="{{root}}releases.html#downloads">Download LUCID</a>
+      <a class="button" href="{{root}}help/first-chat.html#joining-a-trusted-circle">Read the invite guide</a>
+    </div>
+  </div>
+
+  <div class="join-callout" id="privacy">
+    <p><strong>Zero-knowledge handoff</strong> — your invite token stays in your browser's <code>#</code> fragment and is never sent to phasebased.net.</p>
+    <p>Browsers never send the part of a link after <code>#</code> to the website. This page reads it on your device, removes it from the address bar, and passes it only to LUCID.</p>
+  </div>
+</section>
+
+<section class="band narrow" id="get-lucid">
+  <h2>Don't have LUCID yet?</h2>
+  <p>LUCID is free and needs no account. Pick your computer to download it:</p>
+  <div class="grid join-os">
+    <a class="card" data-os="mac" href="{{root}}releases.html#downloads"><h3>Mac <span class="pill ok join-you" hidden>Your computer</span></h3><p>Apple Silicon (M1 or newer), macOS 14+</p></a>
+    <a class="card" data-os="windows" href="{{root}}releases.html#downloads"><h3>Windows <span class="pill ok join-you" hidden>Your computer</span></h3><p>Signed installer, no administrator password needed</p></a>
+    <a class="card" data-os="linux" href="{{root}}releases.html#downloads"><h3>Linux <span class="pill ok join-you" hidden>Your computer</span></h3><p>Desktop <code>.deb</code> package or command-line install</p></a>
+  </div>
+  <p class="join-note" id="join-mobile" hidden>LUCID runs on Mac, Windows, and Linux computers. Open this invite on the computer where you use LUCID.</p>
+  <ol class="join-steps">
+    <li>Download &amp; open LUCID.</li>
+    <li id="join-step-invite" hidden>Click <strong>Open in LUCID</strong> above (or paste the link in <strong>Join a Circle</strong>).</li>
+    <li id="join-step-empty">Open your invite link and click <strong>Open in LUCID</strong> (or paste the link in <strong>Join a Circle</strong>).</li>
+  </ol>
+</section>
+
+</main>
+<script>
+(() => {
+  "use strict";
+
+  // Token rules for phasebased.net/join#<token>, where <token> is the URL-safe, unpadded
+  // base64 of the invitation JSON minted by crates/lucidd/src/consumer.rs (create_invitation).
+  const TOKEN_RE = /^[A-Za-z0-9_-]{32,2048}$/;
+  const MAX_TOKEN_LEN = 2048;
+  const ISSUER_RE = /^[0-9a-f]{64}$/;
+  const MAX_TTL_SECS = 3600; // consumer.rs MAX_INVITE_TTL_SECS
+  const CLOCK_SKEW_SECS = 300;
+  const PRIVATE_FIELDS = ["delegation_seed", "issuer_signature"];
+  const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  const COPY_LABEL = "Copy Invite Link";
+
+  const byId = (id) => document.getElementById(id);
+  const ui = {
+    empty: byId("join-empty"),
+    invite: byId("join-invite"),
+    problem: byId("join-problem"),
+    problemTitle: byId("join-problem-title"),
+    problemText: byId("join-problem-text"),
+    badge: byId("join-badge"),
+    summary: byId("join-summary"),
+    status: byId("join-status"),
+    issuer: byId("join-issuer"),
+    open: byId("join-open"),
+    copy: byId("join-copy"),
+    feedback: byId("join-feedback"),
+    stepInvite: byId("join-step-invite"),
+    stepEmpty: byId("join-step-empty"),
+    mobile: byId("join-mobile"),
+  };
+
+  // The only copy of the token lives in this closure; it is never written to the page.
+  let invite = null;
+  let timer = 0;
+  let copyReset = 0;
+
+  function decodeBase64Url(token) {
+    if (token.length % 4 === 1) return null;
+    const b64 = token.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (token.length % 4)) % 4);
+    let binary;
+    try {
+      binary = window.atob(b64);
+    } catch (_) {
+      return null;
+    }
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+  // Returns only the public descriptor fields this page shows, or null if malformed.
+  function readDescriptor(token) {
+    const text = decodeBase64Url(token);
+    if (text === null) return null;
+    let doc;
+    try {
+      // Private fields are dropped while parsing, so no parsed object ever holds them.
+      doc = JSON.parse(text, (key, value) => (PRIVATE_FIELDS.includes(key) ? undefined : value));
+    } catch (_) {
+      return null;
+    }
+    if (!isObject(doc) || !isObject(doc.descriptor)) return null;
+    const d = doc.descriptor;
+    if (typeof d.issuer !== "string" || !ISSUER_RE.test(d.issuer)) return null;
+    if (!Number.isSafeInteger(d.expires_at) || d.expires_at <= 0) return null;
+    if (d.mutual !== undefined && typeof d.mutual !== "boolean") return null;
+    return { mutual: d.mutual === true, expiresAt: d.expires_at, issuer: d.issuer };
+  }
+
+  function base58(bytes) {
+    const digits = [];
+    for (const byte of bytes) {
+      let carry = byte;
+      for (let i = 0; i < digits.length; i += 1) {
+        carry += digits[i] * 256;
+        digits[i] = carry % 58;
+        carry = Math.floor(carry / 58);
+      }
+      while (carry > 0) {
+        digits.push(carry % 58);
+        carry = Math.floor(carry / 58);
+      }
+    }
+    let out = "";
+    for (let i = 0; i < bytes.length && bytes[i] === 0; i += 1) out += "1";
+    for (let i = digits.length - 1; i >= 0; i -= 1) out += B58[digits[i]];
+    return out;
+  }
+
+  // libp2p PeerId of an Ed25519 public key: identity multihash of the protobuf-encoded key,
+  // the same ID LUCID shows for devices.
+  function peerIdFromKey(hex) {
+    const bytes = new Uint8Array(38);
+    bytes.set([0x00, 0x24, 0x08, 0x01, 0x12, 0x20]);
+    for (let i = 0; i < 32; i += 1) bytes[6 + i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return base58(bytes);
+  }
+
+  // Same shortening as apps/lucid-desktop/src/lib/format.ts shortPeerId.
+  const shortPeerId = (id) => (id.length > 25 ? `${id.slice(0, 18)}…${id.slice(-6)}` : id);
+
+  function formatLeft(secs) {
+    if (secs < 60) return `${secs} sec`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins} min`;
+    const hours = Math.floor(mins / 60);
+    const rest = mins % 60;
+    return rest ? `${hours} hr ${rest} min` : `${hours} hr`;
+  }
+
+  const nowSecs = () => Math.floor(Date.now() / 1000);
+
+  function show(panel) {
+    for (const p of [ui.empty, ui.invite, ui.problem]) p.hidden = p !== panel;
+    ui.stepInvite.hidden = panel !== ui.invite;
+    ui.stepEmpty.hidden = panel === ui.invite;
+  }
+
+  function showProblem(title, text) {
+    ui.problemTitle.textContent = title;
+    ui.problemText.textContent = text;
+    show(ui.problem);
+  }
+
+  function showInvalid() {
+    showProblem(
+      "Invalid or incomplete invite link",
+      "Part of this invite is missing or was changed after it was shared. Ask the person who invited you to send the link again, and copy all of it, including everything after the #."
+    );
+  }
+
+  function tick() {
+    if (!invite) return;
+    const left = invite.expiresAt - nowSecs();
+    if (left <= 0) {
+      window.clearInterval(timer);
+      invite.token = "";
+      ui.status.textContent = "This invite has expired — ask for a fresh link.";
+      ui.status.className = "join-status is-expired";
+      ui.open.disabled = true;
+      ui.copy.disabled = true;
+      ui.copy.textContent = COPY_LABEL;
+      ui.feedback.textContent = "";
+      return;
+    }
+    const at = new Date(invite.expiresAt * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    ui.status.textContent = `Valid · Expires in ${formatLeft(left)} (at ${at})`;
+    ui.status.className = "join-status";
+  }
+
+  // Reads the #fragment once, then removes it from the address bar and this tab's history entry.
+  function takeFragment() {
+    const raw = window.location.hash.slice(1);
+    if (!raw || document.getElementById(raw)) return "";
+    try {
+      window.history.replaceState(null, "", window.location.pathname);
+    } catch (_) {
+      // Best effort: the token is still never sent to the server.
+    }
+    return raw;
+  }
+
+  function init() {
+    window.clearInterval(timer);
+    window.clearTimeout(copyReset);
+    invite = null;
+    ui.open.disabled = false;
+    ui.copy.disabled = false;
+    ui.copy.textContent = COPY_LABEL;
+    ui.feedback.textContent = "";
+
+    const token = takeFragment();
+    if (!token) {
+      show(ui.empty);
+      return;
+    }
+    if (window.top !== window.self) {
+      showProblem("Open this invite in its own tab", "For your safety, invites only open when this page is not embedded in another site.");
+      return;
+    }
+    if (token.length > MAX_TOKEN_LEN || !TOKEN_RE.test(token)) {
+      showInvalid();
+      return;
+    }
+    const info = readDescriptor(token);
+    if (!info) {
+      showInvalid();
+      return;
+    }
+    if (info.expiresAt - nowSecs() > MAX_TTL_SECS + CLOCK_SKEW_SECS) {
+      showProblem(
+        "This invite's expiry doesn't look right",
+        "LUCID invites last at most one hour, but this one claims to last longer. Check that your computer's clock is correct, or ask for a fresh link."
+      );
+      return;
+    }
+
+    invite = { token, mutual: info.mutual, expiresAt: info.expiresAt };
+    ui.badge.textContent = info.mutual ? "Mutual Circle Invite (share both ways)" : "Trusted Circle Guest Invite (one-way)";
+    ui.badge.className = info.mutual ? "join-badge is-mutual" : "join-badge";
+    ui.summary.textContent = info.mutual
+      ? "You and the person who invited you will be able to use each other's shared AI models. Each of you still decides what to share."
+      : "You'll be able to use the AI models the person who invited you shares. This invite doesn't give them access to your computer.";
+    const peerId = peerIdFromKey(info.issuer);
+    ui.issuer.textContent = shortPeerId(peerId);
+    ui.issuer.title = peerId;
+    show(ui.invite);
+    tick();
+    timer = window.setInterval(tick, 1000);
+  }
+
+  function legacyCopy(text) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.className = "join-offscreen";
+    document.body.appendChild(area);
+    area.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch (_) {
+      copied = false;
+    }
+    area.remove();
+    return copied;
+  }
+
+  ui.open.addEventListener("click", () => {
+    tick();
+    if (!invite || !invite.token) return;
+    ui.feedback.textContent = "Opening LUCID… If nothing happens, install LUCID below, then click Open in LUCID again.";
+    window.location.href = `lucid://join/${invite.token}`;
+  });
+
+  ui.copy.addEventListener("click", async () => {
+    tick();
+    if (!invite || !invite.token) return;
+    const link = `lucid://join/${invite.token}`;
+    let copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(link);
+        copied = true;
+      }
+    } catch (_) {
+      copied = false;
+    }
+    if (!copied) copied = legacyCopy(link);
+    ui.copy.textContent = copied ? "Copied!" : "Copy failed";
+    ui.feedback.textContent = copied
+      ? "Copied. In LUCID, choose Join a Circle and paste it. Keep it private: anyone with this link can use the invite."
+      : "Your browser blocked copying. Use Open in LUCID instead.";
+    window.clearTimeout(copyReset);
+    copyReset = window.setTimeout(() => {
+      ui.copy.textContent = COPY_LABEL;
+    }, 2000);
+  });
+
+  function detectOs() {
+    const uaData = navigator.userAgentData;
+    const ua = navigator.userAgent || "";
+    const platform = (uaData && typeof uaData.platform === "string" && uaData.platform) || navigator.platform || "";
+    const touchMac = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+    if ((uaData && uaData.mobile) || /Android|iPhone|iPad|iPod/i.test(ua) || touchMac) return "mobile";
+    if (/Win/i.test(platform) || /Windows/i.test(ua)) return "windows";
+    if (/Mac/i.test(platform) || /Macintosh|Mac OS X/i.test(ua)) return "mac";
+    if (/Linux|X11/i.test(platform) || /Linux|X11/i.test(ua)) return "linux";
+    return "";
+  }
+
+  const os = detectOs();
+  for (const card of document.querySelectorAll("[data-os]")) {
+    const mine = card.getAttribute("data-os") === os;
+    card.classList.toggle("is-you", mine);
+    const pill = card.querySelector(".join-you");
+    if (pill) pill.hidden = !mine;
+  }
+  ui.mobile.hidden = os !== "mobile";
+
+  window.addEventListener("hashchange", () => {
+    const raw = window.location.hash.slice(1);
+    if (raw && !document.getElementById(raw)) init();
+  });
+  init();
+})();
+</script>

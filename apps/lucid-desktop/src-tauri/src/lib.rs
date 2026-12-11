@@ -1873,6 +1873,10 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
         "enrolled_peers": peers_json
             .get("enrolled_peers")
             .and_then(serde_json::Value::as_array),
+        "recent_joins": peers_json
+            .get("recent_joins")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
     }))
 }
 
@@ -2425,18 +2429,36 @@ async fn update_settings(
         .unwrap_or_else(|| serde_json::json!({})))
 }
 
+/// Omitted `ttl_seconds` takes the daemon's default; omitted `mutual` is one-way.
+fn invite_payload(ttl_seconds: Option<u64>, mutual: Option<bool>) -> serde_json::Value {
+    let mut payload = serde_json::json!({ "mutual": mutual.unwrap_or(false) });
+    if let Some(ttl_seconds) = ttl_seconds {
+        payload["ttl_seconds"] = serde_json::json!(ttl_seconds);
+    }
+    payload
+}
+
+/// Granting the issuer access back needs this device's explicit consent.
+fn join_payload(invitation: &str, accept_mutual: Option<bool>) -> serde_json::Value {
+    serde_json::json!({
+        "invitation": invitation,
+        "accept_mutual": accept_mutual.unwrap_or(false),
+    })
+}
+
 #[tauri::command]
 async fn create_invite(
     window: tauri::WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
-    ttl_seconds: u64,
+    ttl_seconds: Option<u64>,
+    mutual: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     ctrl.api_post(
         &app,
-        "/api/lucid/invitations",
-        serde_json::json!({ "ttl_seconds": ttl_seconds }),
+        "/api/lucid/invite",
+        invite_payload(ttl_seconds, mutual),
         Duration::from_secs(10),
     )
     .await
@@ -2449,17 +2471,53 @@ async fn join_invite(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     invitation: String,
+    accept_mutual: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     let clean = validate_invitation(&invitation).map_err(|e| e.to_string())?;
     ctrl.api_post(
         &app,
-        "/api/lucid/enroll",
-        serde_json::json!({ "invitation": clean }),
+        "/api/lucid/join",
+        join_payload(&clean, accept_mutual),
         Duration::from_secs(15),
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Check an invitation before joining. Read-only on the daemon; a link that
+/// fails local validation gets the same `{ valid: false, error }` shape.
+#[tauri::command]
+async fn inspect_invite(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    invitation: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let clean = match validate_invitation(&invitation) {
+        Ok(clean) => clean,
+        Err(error) => return Ok(invalid_inspection(&error.to_string())),
+    };
+    ctrl.api_post(
+        &app,
+        "/api/lucid/invite/inspect",
+        serde_json::json!({ "invitation": clean }),
+        Duration::from_secs(5),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn invalid_inspection(error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "valid": false,
+        "error": error,
+        "mutual": false,
+        "expires_at": null,
+        "issuer_fingerprint": null,
+        "issuer_peer_id": null,
+    })
 }
 
 const ABOUT_GITHUB_URL: &str = "https://github.com/msitarzewski/phase";
@@ -3707,15 +3765,37 @@ fn choose_available_loopback_port(preferred: u16) -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+/// Link forms that carry an invitation token; must match `lucidd`'s parser.
+/// The web forms keep the token in the fragment, which is never sent to the
+/// server, and nothing here fetches the link.
+const INVITATION_LINK_PREFIXES: [&str; 4] = [
+    "lucid://join/",
+    "https://phasebased.net/join#",
+    "https://phasebased.net/join/#",
+    "https://phasebased.net/join.html#",
+];
+
+/// Accept any supported link form and return the canonical `lucid://join/`
+/// link. The daemon still verifies the token's signature and expiry.
 fn validate_invitation(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INVITATION_LEN {
         bail!("Invitation is empty or exceeds maximum length.");
     }
-    if !trimmed.starts_with("lucid://join/") {
-        bail!("Invitation must start with lucid://join/");
+    let Some(token) = INVITATION_LINK_PREFIXES
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+    else {
+        bail!("Invitation must be a lucid://join/ or https://phasebased.net/join link.");
+    };
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("Invitation link is incomplete or contains invalid characters.");
     }
-    Ok(trimmed.to_string())
+    Ok(format!("lucid://join/{token}"))
 }
 
 fn validate_chat_app_url(raw: &str) -> Result<String> {
@@ -4114,10 +4194,9 @@ pub fn run() {
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    let s = url.to_string();
-                    if s.starts_with("lucid://join/") {
+                    if let Ok(invitation) = validate_invitation(url.as_str()) {
                         show_main_window(&handle, None);
-                        let _ = handle.emit_to("main", "lucid-invitation", s);
+                        let _ = handle.emit_to("main", "lucid-invitation", invitation);
                     }
                 }
             });
@@ -4155,6 +4234,7 @@ pub fn run() {
             update_settings,
             create_invite,
             join_invite,
+            inspect_invite,
             open_about_link,
             open_chat,
             lumen::lumen_status,
@@ -4922,6 +5002,70 @@ mod tests {
         assert!(validate_invitation("").is_err());
         let oversized = format!("lucid://join/{}", "a".repeat(MAX_INVITATION_LEN));
         assert!(validate_invitation(&oversized).is_err());
+    }
+
+    #[test]
+    fn universal_invitation_links_normalize_to_the_canonical_link() {
+        let token = "eyJkZXNjcmlwdG9yIjp7fX0-_09";
+        for link in [
+            format!("lucid://join/{token}"),
+            format!("https://phasebased.net/join#{token}"),
+            format!("https://phasebased.net/join/#{token}"),
+            format!("https://phasebased.net/join.html#{token}"),
+            format!("  https://phasebased.net/join#{token}\n"),
+        ] {
+            assert_eq!(
+                validate_invitation(&link).unwrap(),
+                format!("lucid://join/{token}"),
+                "{link}"
+            );
+        }
+        for bad in [
+            format!("https://evil.example/join#{token}"),
+            format!("http://phasebased.net/join#{token}"),
+            format!("https://phasebased.net.evil.example/join#{token}"),
+            format!("https://phasebased.net/join?x=1#{token}"),
+            format!("https://phasebased.net/join#{token}&x=1"),
+            format!("https://phasebased.net/join#{token}="),
+            format!("https://phasebased.net/join#{token}+"),
+            format!("https://phasebased.net/join#{token}/"),
+            format!("https://phasebased.net/join#%20{token}"),
+            format!("lucid://join/{token} {token}"),
+            "https://phasebased.net/join#".to_string(),
+            "lucid://join/".to_string(),
+            format!(
+                "https://phasebased.net/join#{}",
+                "a".repeat(MAX_INVITATION_LEN)
+            ),
+        ] {
+            assert!(validate_invitation(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invite_and_join_payloads_default_to_one_way() {
+        assert_eq!(
+            invite_payload(None, None),
+            serde_json::json!({"mutual": false})
+        );
+        assert_eq!(
+            invite_payload(Some(600), Some(true)),
+            serde_json::json!({"ttl_seconds": 600, "mutual": true})
+        );
+        assert_eq!(
+            join_payload("lucid://join/abc", None),
+            serde_json::json!({"invitation": "lucid://join/abc", "accept_mutual": false})
+        );
+        assert_eq!(
+            join_payload("lucid://join/abc", Some(true))["accept_mutual"],
+            true
+        );
+        let invalid = invalid_inspection("Invitation link is incomplete.");
+        assert_eq!(invalid["valid"], false);
+        assert_eq!(invalid["error"], "Invitation link is incomplete.");
+        assert_eq!(invalid["mutual"], false);
+        assert!(invalid["expires_at"].is_null());
+        assert!(invalid["issuer_fingerprint"].is_null());
     }
 
     #[test]

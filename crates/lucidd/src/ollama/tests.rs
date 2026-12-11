@@ -5088,6 +5088,147 @@ async fn capability_http_routes_local_bridge_and_validates_output() {
 }
 
 #[tokio::test]
+async fn invite_join_and_inspect_routes_are_private_and_round_trip_mutual_links() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let control = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let secret = "lucid://join/private-seed-must-not-leak";
+    for (path, body) in [
+        ("/api/lucid/invite", serde_json::json!({"mutual": true})),
+        (
+            "/api/lucid/invite/inspect",
+            serde_json::json!({"invitation": secret}),
+        ),
+        (
+            "/api/lucid/join",
+            serde_json::json!({"invitation": secret, "accept_mutual": true}),
+        ),
+    ] {
+        for token in [None, Some("0".repeat(64))] {
+            let response = send_with_bearer(
+                &app,
+                Method::POST,
+                path,
+                token.as_deref(),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(response.headers["cache-control"], "no-store", "{path}");
+            assert!(!String::from_utf8_lossy(&response.body).contains("private-seed"));
+        }
+    }
+
+    let created = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/invite",
+        Some(&control),
+        Some(serde_json::json!({"ttl_seconds": 300, "mutual": true})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.headers["cache-control"], "no-store");
+    let invite = created.json();
+    assert_eq!(invite["mutual"], true);
+    let link = invite["invitation"].as_str().unwrap();
+    let token = link.strip_prefix("lucid://join/").unwrap();
+    assert_eq!(
+        invite["universal_url"],
+        format!("https://phasebased.net/join#{token}")
+    );
+    assert!(invite["grant_expires_at"].as_u64() > invite["expires_at"].as_u64());
+
+    // Omitted `mutual` stays one-way on both route names.
+    for path in ["/api/lucid/invite", "/api/lucid/invitations"] {
+        let one_way = send_with_bearer(
+            &app,
+            Method::POST,
+            path,
+            Some(&control),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(one_way.status, StatusCode::CREATED, "{path}");
+        assert_eq!(one_way.json()["mutual"], false, "{path}");
+    }
+
+    for form in [
+        link.to_string(),
+        invite["universal_url"].as_str().unwrap().to_string(),
+        format!("https://phasebased.net/join/#{token}"),
+        format!("https://phasebased.net/join.html#{token}"),
+    ] {
+        let inspected = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/invite/inspect",
+            Some(&control),
+            Some(serde_json::json!({"invitation": form})),
+        )
+        .await;
+        assert_eq!(inspected.status, StatusCode::OK, "{form}");
+        assert_eq!(inspected.headers["cache-control"], "no-store");
+        let value = inspected.json();
+        assert_eq!(value["valid"], true, "{value}");
+        assert_eq!(value["error"], serde_json::Value::Null);
+        assert_eq!(value["mutual"], true);
+        assert_eq!(value["expires_at"], invite["expires_at"]);
+        let fingerprint = value["issuer_fingerprint"].as_str().unwrap();
+        assert_eq!(fingerprint.len(), 8);
+        assert!(fingerprint
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(!String::from_utf8_lossy(&inspected.body).contains(token));
+    }
+
+    let invalid = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/invite/inspect",
+        Some(&control),
+        Some(serde_json::json!({"invitation": secret})),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::OK);
+    let value = invalid.json();
+    assert_eq!(value["valid"], false);
+    assert!(value["error"].is_string());
+    assert_eq!(value["issuer_fingerprint"], serde_json::Value::Null);
+    assert!(!String::from_utf8_lossy(&invalid.body).contains("private-seed"));
+
+    let rejected = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/join",
+        Some(&control),
+        Some(serde_json::json!({"invitation": secret, "accept_mutual": true})),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.headers["cache-control"], "no-store");
+    assert!(!String::from_utf8_lossy(&rejected.body).contains("private-seed"));
+    for body in [
+        serde_json::json!({"invitation": link, "accept_mutual": "yes"}),
+        serde_json::json!({"invitation": link, "unexpected": true}),
+    ] {
+        let response = send_with_bearer(
+            &app,
+            Method::POST,
+            "/api/lucid/join",
+            Some(&control),
+            Some(body),
+        )
+        .await;
+        assert!(response.status.is_client_error(), "{}", response.status);
+        assert_ne!(response.status, StatusCode::ACCEPTED);
+    }
+
+    let peers = send_with_bearer(&app, Method::GET, "/api/lucid/peers", Some(&control), None).await;
+    assert_eq!(peers.status, StatusCode::OK);
+    assert_eq!(peers.json()["recent_joins"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn scoped_bridge_tokens_are_rejected_outside_bridge_and_require_loopback() {
     let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
     let bridge = std::fs::read_to_string(temp.path().join("bridge.token")).unwrap();
@@ -5110,6 +5251,9 @@ async fn scoped_bridge_tokens_are_rejected_outside_bridge_and_require_loopback()
     for (method, path) in [
         (Method::POST, "/api/lucid/invites"),
         (Method::POST, "/api/lucid/invitations"),
+        (Method::POST, "/api/lucid/invite"),
+        (Method::POST, "/api/lucid/invite/inspect"),
+        (Method::POST, "/api/lucid/join"),
         (Method::POST, "/api/lucid/policy"),
         (Method::POST, "/api/lucid/config"),
         (Method::POST, "/api/lucid/settings"),

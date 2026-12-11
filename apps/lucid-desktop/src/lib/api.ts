@@ -198,6 +198,13 @@ export interface PeerEntry {
   enrollment_direction?: "mutual" | "outbound_only" | "inbound_only" | "none" | string;
 }
 
+/** A device that completed enrollment through one of this device's invites. */
+export interface RecentJoinEvent {
+  peer_id: string;
+  mutual: boolean;
+  joined_at: number;
+}
+
 export interface OverviewPayload {
   status: DaemonStatus;
   probe: SystemProbe | null;
@@ -206,6 +213,8 @@ export interface OverviewPayload {
   pool?: ClusterPoolSummary | null;
   peers: PeerEntry[] | null;
   enrolled_peers?: string[] | null;
+  /** Absent when the daemon predates join tracking. */
+  recent_joins?: RecentJoinEvent[];
 }
 
 export interface ProvideResponse {
@@ -268,9 +277,29 @@ export interface StarterModelsStatus {
 }
 
 export interface InviteResponse {
+  /** Raw `lucid://join/…` deep link. */
   invitation: string;
+  /**
+   * `https://phasebased.net/join#…`: opens from iMessage, Slack or WhatsApp.
+   * The invite stays in the `#` fragment, which browsers never send to the site.
+   */
+  universal_url?: string;
+  mutual?: boolean;
+  /** Unix seconds. */
   expires_at: number;
   grant_expires_at: number;
+}
+
+/** A read-only preview of a pasted invite; joining is a separate step. */
+export interface InviteInspection {
+  valid: boolean;
+  error?: string | null;
+  /** The inviter asks the joiner to share back (Mutual Circle). */
+  mutual: boolean;
+  /** Unix seconds. */
+  expires_at?: number | null;
+  issuer_fingerprint?: string | null;
+  issuer_peer_id?: string | null;
 }
 
 export interface ClusterNodeInfo {
@@ -449,6 +478,97 @@ export function applyDocumentTheme(theme: ThemePreference): void {
   }
 }
 
+/** Chat apps wrap or pad long links when pasted; an invite never contains whitespace. */
+export function normalizeInviteInput(raw: string): string {
+  return raw.replace(/\s+/g, "");
+}
+
+/** The link to send: the https universal link when the daemon minted one. */
+export function inviteShareLink(invite: Pick<InviteResponse, "invitation" | "universal_url">): string {
+  const universal = invite.universal_url?.trim();
+  return universal ? universal : invite.invitation;
+}
+
+export function recentJoinKey(join: RecentJoinEvent): string {
+  return `${join.peer_id}@${join.joined_at}`;
+}
+
+/** Joins whose key is not in `seen`, oldest first. */
+export function newRecentJoins(
+  seen: ReadonlySet<string>,
+  joins: readonly RecentJoinEvent[] | null | undefined,
+): RecentJoinEvent[] {
+  if (!joins) return [];
+  return joins
+    .filter((join) => !seen.has(recentJoinKey(join)))
+    .sort((a, b) => a.joined_at - b.joined_at);
+}
+
+/** "Expires in 28 min" for a unix-seconds deadline; rounds down so it never overstates. */
+export function inviteExpiryLabel(
+  expiresAtSeconds: number | null | undefined,
+  nowMs: number,
+): string | null {
+  if (typeof expiresAtSeconds !== "number" || !Number.isFinite(expiresAtSeconds)) return null;
+  const remaining = Math.floor(expiresAtSeconds - nowMs / 1000);
+  if (remaining <= 0) return "Expired";
+  if (remaining < 60) return `Expires in ${remaining} s`;
+  if (remaining < 2 * 3600) return `Expires in ${Math.floor(remaining / 60)} min`;
+  return `Expires in ${Math.floor(remaining / 3600)} h`;
+}
+
+export interface SharingSnapshot {
+  providing: boolean;
+  paused: boolean;
+  publicDonate: boolean;
+  gpuPooling: boolean;
+  sharedModelCount: number;
+  /** Preformatted total size of the shared models, e.g. "14 GB"; null when unknown. */
+  sharedModelSize: string | null;
+  circleDeviceCount: number;
+}
+
+/**
+ * Who can run jobs on this computer. `public_only` is a legacy state (Public
+ * Pool donation on, Trusted Circle sharing off) that no audience card selects.
+ */
+export type SharingAudience = "private" | "circle" | "public_only";
+
+export function sharingAudience(s: Pick<SharingSnapshot, "providing" | "publicDonate">): SharingAudience {
+  if (s.providing) return "circle";
+  return s.publicDonate ? "public_only" : "private";
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** One plain-English line describing what this computer shares right now. */
+export function sharingSummary(s: SharingSnapshot): string {
+  if (s.paused && (s.providing || s.publicDonate)) {
+    return "Right now: paused — nobody else can run jobs here until you resume";
+  }
+  const publicPart = s.publicDonate ? "Public Pool on" : "Public Pool off";
+  const audience = sharingAudience(s);
+  if (audience === "private") return "Right now: private — only you use this computer";
+  if (audience === "public_only") return `Right now: not sharing with your Circle · ${publicPart}`;
+  const parts: string[] = [];
+  if (s.sharedModelCount === 0) {
+    parts.push("Circle sharing on, no models chosen yet");
+  } else {
+    const size = s.sharedModelSize ? ` (${s.sharedModelSize})` : "";
+    const devices =
+      s.circleDeviceCount === 0
+        ? "your Circle"
+        : plural(s.circleDeviceCount, "Circle device", "Circle devices");
+    parts.push(`sharing ${plural(s.sharedModelCount, "model", "models")}${size} with ${devices}`);
+  }
+  if (s.circleDeviceCount === 0) parts.push("no devices paired yet");
+  if (s.gpuPooling) parts.push("GPU pooling on");
+  parts.push(publicPart);
+  return `Right now: ${parts.join(" · ")}`;
+}
+
 export interface DesktopUpdateCheck {
   current_version: string;
   latest_tag: string;
@@ -578,8 +698,12 @@ export const lucidApi = {
   ) => invoke<void>("popover_action", { action }),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
-  createInvite: (ttlSeconds = 1800) => invoke<InviteResponse>("create_invite", { ttlSeconds }),
-  joinInvite: (invitation: string) => invoke<EnrollmentStatus>("join_invite", { invitation }),
+  createInvite: (ttlSeconds = 1800, mutual = false) =>
+    invoke<InviteResponse>("create_invite", { ttlSeconds, mutual }),
+  inspectInvite: (invitation: string) =>
+    invoke<InviteInspection>("inspect_invite", { invitation }),
+  joinInvite: (invitation: string, acceptMutual = false) =>
+    invoke<EnrollmentStatus>("join_invite", { invitation, acceptMutual }),
   revokePeer: (peerId: string) => invoke<Record<string, unknown>>("revoke_peer", { peerId }),
   openChat: (modelId: string) => invoke<void>("open_chat", { modelId }),
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),

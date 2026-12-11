@@ -5,10 +5,21 @@
   import lucidLogo from "../src-tauri/icons/128x128@2x.png";
   import {
     applyDocumentTheme,
+    inviteExpiryLabel,
+    inviteShareLink,
     lucidApi,
+    newRecentJoins,
+    normalizeInviteInput,
+    recentJoinKey,
+    sharingAudience,
+    sharingSummary,
+    type EnrollmentStatus,
+    type InviteInspection,
     type OverviewPayload,
     type ModelEntry,
     type InviteResponse,
+    type RecentJoinEvent,
+    type SharingSnapshot,
     type ClusterPoolSummary,
     type ClusterQuorumModel,
     type ClusterSpreadMode,
@@ -39,7 +50,8 @@
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
 
   let imageWorkspace = $state(false);
-  let settingsTab = $state<"general" | "resources" | "chat" | "images" | "about">("general");
+  type SettingsTab = "general" | "sharing" | "resources" | "chat" | "images" | "about";
+  let settingsTab = $state<SettingsTab>("general");
   let settingsBodyEl = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
@@ -88,8 +100,45 @@
   let showJoinModal = $state(false);
   let joinInput = $state("");
   let joinError = $state<string | null>(null);
+  // Join flow: inspect (preview) → join → poll enrollment until authorized/failed.
+  type JoinPhase = "idle" | "verifying" | "connecting" | "connected" | "failed";
+  let joinPhase = $state<JoinPhase>("idle");
+  /** The stepper step that failed: 0 = invite, 1 = connecting. */
+  let joinFailedStep = $state(0);
+  let joinAcceptedMutual = $state(false);
+  let joinRun = 0;
+  let joinInspection = $state<InviteInspection | null>(null);
+  /** The normalized invite `joinInspection` / `joinInspectError` describe. */
+  let joinInspectionFor = $state("");
+  let joinInspectError = $state<string | null>(null);
+  let joinShareBack = $state(false);
+  let inspectSeq = 0;
+  let normalizedJoinInput = $derived(normalizeInviteInput(joinInput));
+  let joinBusy = $derived(joinPhase === "verifying" || joinPhase === "connecting");
+  const JOIN_POLL_MS = 1500;
+  // lucidd fails a pending enrollment itself after 120 s.
+  const JOIN_UI_DEADLINE_MS = 150_000;
+
   let showInviteModal = $state(false);
   let activeInvite = $state<InviteResponse | null>(null);
+  /** The role the current link was minted for. */
+  let inviteMutual = $state(true);
+  let inviteMinting = $state(false);
+  let inviteError = $state<string | null>(null);
+  let inviteMintSeq = 0;
+  /** recent_joins keys present when the current link was minted. */
+  let inviteBaselineKeys = $state<string[] | null>(null);
+  let inviteJoined = $derived.by<RecentJoinEvent | null>(() => {
+    if (!showInviteModal || !inviteBaselineKeys) return null;
+    const fresh = newRecentJoins(new Set(inviteBaselineKeys), overview?.recent_joins);
+    return fresh.at(-1) ?? null;
+  });
+  /** Ticks while an invite modal is open so expiry labels stay current. */
+  let nowMs = $state(Date.now());
+  let joinToast = $state<{ title: string; detail: string; mutual: boolean } | null>(null);
+  let joinToastTimer: ReturnType<typeof setTimeout> | null = null;
+  /** recent_joins already seen; null until the first overview that reports them. */
+  let seenJoinKeys: Set<string> | null = null;
   let showPeersModal = $state(false);
   let showClusterModal = $state(false);
   let clusterResponse = $state<ClusterStatusResponse | null>(null);
@@ -234,6 +283,22 @@
       if (a.online !== b.online) return a.online ? -1 : 1;
       return a.peer_id.localeCompare(b.peer_id);
     });
+  });
+  /** What this computer shares right now, for Settings → Sharing. */
+  let sharingSnapshot = $derived.by<SharingSnapshot | null>(() => {
+    if (!overview) return null;
+    const status = overview.status;
+    const shared = overview.models.filter((m) => m.providing);
+    const sharedBytes = shared.reduce((sum, m) => sum + Math.max(0, m.size_bytes || 0), 0);
+    return {
+      providing: status.providing_enabled,
+      paused: status.policy.manual_pause,
+      publicDonate: Boolean(status.public_donate_enabled),
+      gpuPooling: Boolean(status.cluster_enabled),
+      sharedModelCount: shared.length > 0 ? shared.length : status.providing_models.length,
+      sharedModelSize: shared.length > 0 && sharedBytes > 0 ? formatBytes(sharedBytes) : null,
+      circleDeviceCount: trustedCircleDevices.length,
+    };
   });
   let savingPeerLabels = $state(false);
   let peerLabelsError = $state<string | null>(null);
@@ -534,7 +599,8 @@
     }, 3200);
   }
 
-  async function refresh(silent = false) {
+  /** Returns this call's payload so callers can read state fetched after their own action. */
+  async function refresh(silent = false): Promise<OverviewPayload | null> {
     try {
       const data = await lucidApi.getOverview();
       overview = data;
@@ -544,6 +610,7 @@
         selectedId = data.models[0]?.id ?? null;
       }
       if (!silent) errorBanner = null;
+      return data;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!overview) {
@@ -551,8 +618,124 @@
       } else if (!silent) {
         errorBanner = msg;
       }
+      return null;
     } finally {
       loading = false;
+    }
+  }
+
+  function peerFriendlyName(peerId: string): string {
+    return (
+      overview?.status.peer_labels?.[peerId]?.trim() ||
+      peerMetadataFor(peerId)?.device_name?.trim() ||
+      shortPeerId(peerId)
+    );
+  }
+
+  function showJoinToast(joins: RecentJoinEvent[]) {
+    const latest = joins[joins.length - 1];
+    if (!latest) return;
+    const mutual = latest.mutual;
+    const title =
+      joins.length > 1
+        ? `${joins.length} new devices joined your Circle`
+        : mutual
+          ? "New device joined your Circle (Mutual)"
+          : "New guest joined your Circle";
+    const detail = mutual
+      ? `${peerFriendlyName(latest.peer_id)} · you both share models and can pool GPUs`
+      : `${peerFriendlyName(latest.peer_id)} · they can use your models`;
+    joinToast = { title, detail, mutual };
+    if (joinToastTimer) clearTimeout(joinToastTimer);
+    joinToastTimer = setTimeout(() => {
+      joinToast = null;
+      joinToastTimer = null;
+    }, 10_000);
+  }
+
+  function dismissJoinToast() {
+    joinToast = null;
+    if (joinToastTimer) clearTimeout(joinToastTimer);
+    joinToastTimer = null;
+  }
+
+  // Toast each device that newly completes enrollment through our invites. The
+  // first overview that reports joins only primes the seen set, so joins from
+  // before launch never fire.
+  $effect(() => {
+    const joins = overview?.recent_joins;
+    if (!joins) return;
+    untrack(() => {
+      if (seenJoinKeys === null) {
+        seenJoinKeys = new Set(joins.map(recentJoinKey));
+        return;
+      }
+      const fresh = newRecentJoins(seenJoinKeys, joins);
+      if (fresh.length === 0) return;
+      for (const join of fresh) seenJoinKeys.add(recentJoinKey(join));
+      // The open Share modal shows the join itself; our own join has its stepper.
+      if (showInviteModal || joinBusy || joinPhase === "connected") return;
+      showJoinToast(fresh);
+    });
+  });
+
+  // Watch for the invited device while the Share modal waits on it.
+  $effect(() => {
+    if (!showInviteModal || !activeInvite || inviteJoined) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void refresh(true);
+    }, JOIN_POLL_MS);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (!showInviteModal && !showJoinModal) return;
+    untrack(() => (nowMs = Date.now()));
+    const timer = setInterval(() => (nowMs = Date.now()), 15_000);
+    return () => clearInterval(timer);
+  });
+
+  // Debounced, read-only preview of the pasted invite.
+  $effect(() => {
+    if (!showJoinModal) return;
+    const invitation = normalizedJoinInput;
+    return untrack(() => scheduleInviteInspection(invitation));
+  });
+
+  function scheduleInviteInspection(invitation: string): (() => void) | undefined {
+    // A running join inspects for itself and locks the input.
+    if (joinBusy) return;
+    const seq = ++inspectSeq;
+    if (!invitation || invitation === joinInspectionFor) {
+      if (!invitation) {
+        joinInspection = null;
+        joinInspectionFor = "";
+        joinInspectError = null;
+      }
+      return;
+    }
+    const timer = setTimeout(() => void runInviteInspection(invitation, seq), 350);
+    return () => clearTimeout(timer);
+  }
+
+  async function runInviteInspection(invitation: string, seq: number): Promise<InviteInspection | null> {
+    try {
+      const result = await lucidApi.inspectInvite(invitation);
+      if (seq !== inspectSeq) return result;
+      joinInspection = result;
+      joinInspectError = null;
+      // Default-deny: explicit opt-in consent required on every newly inspected invite.
+      joinShareBack = false;
+      return result;
+    } catch (err) {
+      if (seq !== inspectSeq) return null;
+      joinInspection = null;
+      joinInspectError = err instanceof Error ? err.message : String(err);
+      return null;
+    } finally {
+      if (seq === inspectSeq) {
+        joinInspectionFor = invitation;
+      }
     }
   }
 
@@ -656,8 +839,7 @@
 
     unlistenDeepLink = await listen<string>("lucid-invitation", (event) => {
       if (typeof event.payload === "string" && event.payload.trim().length > 0) {
-        joinInput = event.payload.trim();
-        showJoinModal = true;
+        openJoinModal(event.payload.trim());
       }
     });
 
@@ -679,7 +861,7 @@
         showAboutModal = false;
         showPeersModal = false;
         showClusterModal = false;
-        showJoinModal = true;
+        openJoinModal();
       } else if (action === "onboarding") {
         showModelsModal = false;
         showTourModal = false;
@@ -704,6 +886,8 @@
     if (pollTimer) clearInterval(pollTimer);
     if (bootPollTimer) clearInterval(bootPollTimer);
     if (bootGraceTimer) clearTimeout(bootGraceTimer);
+    if (joinToastTimer) clearTimeout(joinToastTimer);
+    joinRun += 1;
     if (unlistenBootStage) unlistenBootStage();
     if (unlistenDeepLink) unlistenDeepLink();
     if (unlistenPopoverAction) unlistenPopoverAction();
@@ -727,6 +911,13 @@
     } else if (pendingStarterSetup && starterBusy === null) {
       event.preventDefault();
       pendingStarterSetup = null;
+    } else if (showInviteModal) {
+      // The invite modals stack above every other sheet, so they close first.
+      event.preventDefault();
+      closeInviteModal();
+    } else if (showJoinModal) {
+      event.preventDefault();
+      closeJoinModal();
     } else if (showTourModal) {
       event.preventDefault();
       showTourModal = false;
@@ -742,13 +933,6 @@
     } else if (showPeersModal) {
       event.preventDefault();
       showPeersModal = false;
-    } else if (showInviteModal) {
-      event.preventDefault();
-      showInviteModal = false;
-    } else if (showJoinModal) {
-      event.preventDefault();
-      showJoinModal = false;
-      joinError = null;
     } else if (showModelsModal) {
       event.preventDefault();
       showModelsModal = false;
@@ -1278,7 +1462,7 @@
         }
       }
       if (args.open_pairing) {
-        showJoinModal = true;
+        openJoinModal();
       }
       showToast(
         showSettingsModal
@@ -1332,11 +1516,30 @@
     }
   }
 
-  async function handleCreateInvite() {
+  /** Mint a link for `mutual` and remember which joins already existed. */
+  async function mintInvite(mutual: boolean): Promise<InviteResponse> {
+    const seq = ++inviteMintSeq;
+    inviteMinting = true;
+    try {
+      const invite = await lucidApi.createInvite(1800, mutual);
+      if (seq === inviteMintSeq) {
+        activeInvite = invite;
+        inviteMutual = mutual;
+        inviteError = null;
+        inviteBaselineKeys = (overview?.recent_joins ?? []).map(recentJoinKey);
+      }
+      return invite;
+    } finally {
+      if (seq === inviteMintSeq) inviteMinting = false;
+    }
+  }
+
+  async function handleCreateInvite(mutual = true) {
     try {
       busy = true;
       errorBanner = null;
-      activeInvite = await lucidApi.createInvite(1800);
+      inviteError = null;
+      await mintInvite(mutual);
       showInviteModal = true;
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
@@ -1345,32 +1548,241 @@
     }
   }
 
-  async function handleJoinInvite() {
-    if (!joinInput.trim()) return;
+  async function handleInviteRoleChange(mutual: boolean) {
+    if (inviteMinting || (mutual === inviteMutual && activeInvite)) return;
     try {
-      busy = true;
-      joinError = null;
-      await lucidApi.joinInvite(joinInput.trim());
-      joinInput = "";
-      joinError = null;
-      showJoinModal = false;
-      await refresh();
-      const enrolled = overview?.status.enrollment?.state === "authorized";
-      showToast(
-        enrolled
-          ? "Joined Trusted Circle — ready to chat"
-          : "Join request sent — waiting for approval",
-      );
-      if (enrolled && !(overview?.models ?? []).some((m) => !m.on_device && m.can_request)) {
-        setTimeout(() => {
-          void refresh(true);
-        }, 1200);
-      }
+      await mintInvite(mutual);
     } catch (err) {
-      joinError = err instanceof Error ? err.message : String(err);
-    } finally {
-      busy = false;
+      inviteError = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  /** A fresh link of the same role: after one is used up, or once it expires. */
+  async function handleRefreshInvite() {
+    if (inviteMinting) return;
+    try {
+      await mintInvite(inviteMutual);
+    } catch (err) {
+      inviteError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function joinStepState(step: number): "done" | "active" | "pending" | "failed" {
+    if (joinPhase === "failed") {
+      if (step < joinFailedStep) return "done";
+      return step === joinFailedStep ? "failed" : "pending";
+    }
+    const current =
+      joinPhase === "verifying" ? 0 : joinPhase === "connecting" ? 1 : joinPhase === "connected" ? 3 : -1;
+    if (step < current) return "done";
+    return step === current ? "active" : "pending";
+  }
+
+  /** One-way peer: share a Mutual Circle invite back, on top of whatever is open. */
+  function handleSendReturnInvite() {
+    void handleCreateInvite(true);
+  }
+
+  function closeInviteModal() {
+    showInviteModal = false;
+    inviteError = null;
+    inviteBaselineKeys = null;
+  }
+
+  function resetJoinFlow() {
+    joinRun += 1;
+    joinPhase = "idle";
+    joinError = null;
+    joinFailedStep = 0;
+  }
+
+  function openJoinModal(prefill?: string) {
+    if (!joinBusy) {
+      if (typeof prefill === "string") joinInput = prefill;
+      if (joinPhase !== "connected") {
+        joinPhase = "idle";
+        joinError = null;
+      }
+    }
+    showJoinModal = true;
+  }
+
+  /** Closing never cancels a join in progress: it finishes in the background and toasts. */
+  function closeJoinModal() {
+    if (joinPhase === "connected") {
+      completeJoin(joinRun);
+      return;
+    }
+    showJoinModal = false;
+    if (!joinBusy) {
+      joinPhase = "idle";
+      joinError = null;
+    }
+  }
+
+  function failJoin(step: number, message: string) {
+    joinFailedStep = step;
+    joinPhase = "failed";
+    joinError = message;
+    if (!showJoinModal) errorBanner = `Could not join the Circle: ${message}`;
+  }
+
+  async function handleJoinInvite() {
+    const invitation = normalizedJoinInput;
+    if (!invitation || joinBusy) return;
+    const run = ++joinRun;
+    const sawPreview = joinInspectionFor === invitation && joinInspection !== null;
+    showJoinModal = true;
+    joinError = null;
+    joinFailedStep = 0;
+    joinPhase = "verifying";
+    try {
+      let inspection = joinInspectionFor === invitation ? joinInspection : null;
+      if (!inspection && !(joinInspectionFor === invitation && joinInspectError)) {
+        inspection = await runInviteInspection(invitation, ++inspectSeq);
+        if (run !== joinRun) return;
+      }
+      if (inspection && !inspection.valid) {
+        failJoin(0, inspection.error?.trim() || "This invite isn't valid. Ask for a new one.");
+        return;
+      }
+      const canShareBack = Boolean(inspection?.mutual) && !clientOnlyMode;
+      if (canShareBack && !sawPreview) {
+        // The joiner must see the share-back choice before a mutual join.
+        joinPhase = "idle";
+        return;
+      }
+      const acceptMutual = canShareBack && joinShareBack;
+      joinAcceptedMutual = acceptMutual;
+      joinFailedStep = 1;
+      joinPhase = "connecting";
+      const status = await lucidApi.joinInvite(invitation, acceptMutual);
+      if (run !== joinRun) return;
+      await settleEnrollment(run, status);
+    } catch (err) {
+      if (run !== joinRun) return;
+      failJoin(joinFailedStep, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Poll overview (fetched after the join) until enrollment is authorized or failed. */
+  async function settleEnrollment(run: number, initial: EnrollmentStatus) {
+    let status: EnrollmentStatus | null = initial;
+    const started = Date.now();
+    while (run === joinRun) {
+      if (status?.state === "authorized") {
+        joinPhase = "connected";
+        if (showJoinModal) {
+          setTimeout(() => completeJoin(run), 1800);
+        } else {
+          completeJoin(run);
+        }
+        return;
+      }
+      if (status?.state === "failed") {
+        failJoin(1, status.message?.trim() || "The Circle did not approve this device.");
+        return;
+      }
+      if (Date.now() - started > JOIN_UI_DEADLINE_MS) {
+        failJoin(1, "Still not connected. The invite may have expired: ask for a new one and retry.");
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS));
+      if (run !== joinRun) return;
+      const data = await refresh(true);
+      if (data) status = data.status.enrollment;
+    }
+  }
+
+  /** Dismiss the stepper and reveal Chat. */
+  function completeJoin(run: number) {
+    if (run !== joinRun || joinPhase !== "connected") return;
+    const revealChat = showJoinModal;
+    const mutual = joinAcceptedMutual;
+    resetJoinFlow();
+    joinInput = "";
+    showJoinModal = false;
+    if (revealChat) {
+      showSettingsModal = false;
+      showModelsModal = false;
+      showPeersModal = false;
+      showTourModal = false;
+      showAboutModal = false;
+      if (showClusterModal) handleCloseCluster();
+    }
+    showToast(mutual ? "Joined — Mutual Circle active" : "Joined Trusted Circle — ready to chat");
+    if (!(overview?.models ?? []).some((m) => !m.on_device && m.can_request)) {
+      setTimeout(() => {
+        void refresh(true);
+      }, 1200);
+    }
+  }
+
+  function publicDonateOffPatch(status: OverviewPayload["status"]) {
+    return {
+      ...(status.public_donate_enabled ? { public_donate_enabled: false } : {}),
+      // Re-enabling donation later never silently resumes cluster sharing,
+      ...(status.public_donate_cluster_models ? { public_donate_cluster_models: false } : {}),
+      // nor bridged studio sharing.
+      ...(status.public_donate_bridged_capabilities
+        ? { public_donate_bridged_capabilities: false }
+        : {}),
+    };
+  }
+
+  /** Private: nobody else runs jobs here (Circle and Public Pool both off). */
+  async function handleChoosePrivate() {
+    if (!overview?.status) return;
+    await handleTogglePolicy(
+      {
+        providing_enabled: false,
+        cluster_enabled: false,
+        public_donate_enabled: false,
+        public_donate_cluster_models: false,
+        public_donate_bridged_capabilities: false,
+      },
+      "Private — only you use this computer",
+    );
+  }
+
+  /**
+   * Trusted Circle: one switch turns providing on. Unset memory/disk budgets stay
+   * unset so lucidd applies its safe Auto defaults; the Public Pool is never touched.
+   */
+  async function handleChooseCircle() {
+    const status = overview?.status;
+    if (!status || status.providing_enabled) return;
+    await handleTogglePolicy(
+      {
+        providing_enabled: true,
+        // Explicitly turning sharing on resumes a manual pause (as the menubar switch does).
+        ...(status.policy.manual_pause ? { manual_pause: false } : {}),
+      },
+      "Trusted Circle sharing on",
+    );
+  }
+
+  async function handleTogglePublicDonate() {
+    const status = overview?.status;
+    if (!status) return;
+    if (status.public_donate_enabled) {
+      await handleTogglePolicy(publicDonateOffPatch(status), "Public pool donation disabled");
+    } else {
+      await handleTogglePolicy(
+        { public_donate_enabled: true },
+        "Public pool donation enabled (local & Trusted Circle always take priority)",
+      );
+    }
+  }
+
+  function handleOpenModelsFromSettings() {
+    showSettingsModal = false;
+    handleOpenModels("text");
+  }
+
+  function handleOpenClusterFromSettings() {
+    showSettingsModal = false;
+    handleOpenCluster();
   }
 
   async function handleTogglePolicy(
@@ -1379,6 +1791,8 @@
       auto_pause_on_battery?: boolean;
       thermal_limit_c?: number | null;
       chat_app_url?: string;
+      providing_enabled?: boolean;
+      cluster_enabled?: boolean;
       public_consume_enabled?: boolean;
       public_donate_enabled?: boolean;
       public_donate_cluster_models?: boolean;
@@ -1832,7 +2246,7 @@
   }
 
   function handleOpenSettings(
-    tab: "general" | "resources" | "chat" | "images" | "about" = "general"
+    tab: SettingsTab = "general"
   ) {
     chatUrlDraft = overview?.status.chat_app_url ?? chatUrlDraft;
     deviceNameDraft = (
@@ -2430,7 +2844,7 @@
           disabled={!overview}
           onclick={() => {
             showAppMenu = false;
-            showJoinModal = true;
+            openJoinModal();
           }}
         >
           <span>Join Invite</span>
@@ -2493,6 +2907,37 @@
 
   {#if toast}
     <div class="toast">{toast}</div>
+  {/if}
+
+  {#if joinToast}
+    <div class="join-toast" class:mutual={joinToast.mutual} role="status" aria-live="polite">
+      <span class="join-toast-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M19 8v6M22 11h-6" />
+        </svg>
+      </span>
+      <span class="join-toast-text">
+        <strong>{joinToast.title}</strong>
+        <span>{joinToast.detail}</span>
+      </span>
+      <button
+        type="button"
+        class="join-toast-action"
+        onclick={() => {
+          dismissJoinToast();
+          handleOpenPeers();
+        }}
+      >
+        View
+      </button>
+      <button type="button" class="ghost join-toast-close" aria-label="Dismiss" onclick={dismissJoinToast}>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 5l10 10M15 5 5 15" />
+        </svg>
+      </button>
+    </div>
   {/if}
 
   <!-- Pure full-window Chat workspace (primary experience) -->
@@ -2728,7 +3173,7 @@
                 >
                   Browse Models
                 </button>
-                <button type="button" onclick={() => (showJoinModal = true)} disabled={busy || !overview}>
+                <button type="button" onclick={() => openJoinModal()} disabled={busy || !overview}>
                   Join Invite
                 </button>
                 {#if overview && !overview.status.public_consume_enabled}
@@ -2760,22 +3205,21 @@
               </p>
               <textarea
                 rows="3"
-                placeholder="lucid://join/…"
+                placeholder="https://phasebased.net/join#… or lucid://join/…"
                 bind:value={joinInput}
-                disabled={busy}
+                disabled={joinBusy}
+                spellcheck="false"
+                autocomplete="off"
                 aria-label="Invite link"
               ></textarea>
-              {#if joinError}
-                <div class="modal-error" role="alert">{joinError}</div>
-              {/if}
               <div class="consumer-actions">
                 <button
                   type="button"
                   class="primary"
                   onclick={handleJoinInvite}
-                  disabled={busy || !joinInput.trim()}
+                  disabled={joinBusy || !normalizedJoinInput}
                 >
-                  {busy ? "Joining…" : "Join Circle"}
+                  {joinBusy ? "Joining…" : "Join Circle"}
                 </button>
                 {#if overview && !overview.status.public_consume_enabled}
                   <button
@@ -2803,7 +3247,7 @@
                 <button type="button" class="primary" onclick={() => refresh(false)} disabled={busy}>
                   Refresh Models
                 </button>
-                <button type="button" onclick={() => (showJoinModal = true)} disabled={busy}>
+                <button type="button" onclick={() => openJoinModal()} disabled={busy}>
                   Join Another Device
                 </button>
                 <button type="button" class="ghost" onclick={handleOpenTour}>
@@ -3617,7 +4061,7 @@
                 Restart Service to Load
               </button>
             {:else if !selectedModel.on_device}
-              <button class="primary" onclick={() => (showJoinModal = true)}>
+              <button class="primary" onclick={() => openJoinModal()}>
                 Join Network to Use
               </button>
             {/if}
@@ -3666,7 +4110,7 @@
             Connect an invite link to use models from your network, or add a local model folder to choose what this machine helps provide.
           </p>
           <div class="cta-row">
-            <button class="primary" onclick={() => (showJoinModal = true)}>Join with Invite</button>
+            <button class="primary" onclick={() => openJoinModal()}>Join with Invite</button>
             <button onclick={handleAddFolder}>+ Add Model Folder</button>
           </div>
           {#if overview?.probe}
@@ -3942,67 +4386,271 @@
   </div>
 {/if}
 
-<!-- Join Invite Modal -->
+<!-- Join Invite Modal (stacks above other sheets) -->
 {#if showJoinModal}
-  <div class="backdrop">
+  {@const inspection = joinInspectionFor === normalizedJoinInput ? joinInspection : null}
+  {@const previewError = joinInspectionFor === normalizedJoinInput ? joinInspectError : null}
+  {@const joinExpiry = inviteExpiryLabel(inspection?.expires_at, nowMs)}
+  {@const inputLocked = joinBusy || joinPhase === "connected"}
+  {@const canJoin = Boolean(normalizedJoinInput) && !inputLocked && inspection?.valid !== false}
+  <div class="backdrop invite-layer">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="join-modal-title">
       <div class="modal-head">
-        <h2 id="join-modal-title">Join a Network</h2>
-        {@render modalCloseBtn(() => {
-          showJoinModal = false;
-          joinError = null;
-        })}
+        <h2 id="join-modal-title">Join a Circle</h2>
+        {@render modalCloseBtn(closeJoinModal)}
       </div>
-      <div class="modal-body">
+      <div class="modal-body join-body">
         <p class="subtitle">
-          Paste a <span class="mono">lucid://join/…</span> invitation link from someone you trust. Your private key never leaves this device.
+          Paste the invite link you were sent — <span class="mono">https://phasebased.net/join#…</span>
+          or <span class="mono">lucid://join/…</span>. Your private key never leaves this device.
         </p>
-        <input
-          type="password"
-          placeholder="Paste lucid://join/… invitation"
+        <textarea
+          class="invite-input mono"
+          rows="2"
+          placeholder="https://phasebased.net/join#… or lucid://join/…"
           bind:value={joinInput}
-          oninput={() => (joinError = null)}
-          onkeydown={(e) => e.key === "Enter" && handleJoinInvite()}
-        />
+          disabled={inputLocked}
+          spellcheck="false"
+          autocomplete="off"
+          aria-label="Invite link"
+          oninput={() => {
+            joinError = null;
+            if (joinPhase === "failed") joinPhase = "idle";
+          }}
+          onkeydown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              if (canJoin) void handleJoinInvite();
+            }
+          }}
+        ></textarea>
+
+        {#if normalizedJoinInput && joinPhase !== "connected"}
+          <div
+            class="invite-check"
+            class:ok={inspection?.valid === true}
+            class:bad={inspection?.valid === false}
+            role="status"
+            aria-live="polite"
+          >
+            {#if inspection?.valid}
+              <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m5 10.5 3.2 3.2L15 7" />
+              </svg>
+              <span>
+                Valid invite{#if joinExpiry}{" · "}{joinExpiry}{/if}{#if inspection.issuer_peer_id}{" · "}From
+                  <span class="mono">{shortPeerId(inspection.issuer_peer_id)}</span>{:else if inspection.issuer_fingerprint}{" · "}ID
+                  <span class="mono">{inspection.issuer_fingerprint}</span>{/if}{" · "}<strong>{inspection.mutual ? "Requests Mutual Circle (share both ways)" : "One-Way Guest invite"}</strong>
+              </span>
+            {:else if inspection}
+              <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                <path d="M6 6l8 8M14 6l-8 8" />
+              </svg>
+              <span>{inspection.error?.trim() || "This invite isn't valid. Ask for a new one."}</span>
+            {:else if previewError}
+              <span>Couldn't preview this invite ({previewError}). Joining still verifies it.</span>
+            {:else}
+              <span class="invite-spinner" aria-hidden="true"></span>
+              <span>Checking invite…</span>
+            {/if}
+          </div>
+        {/if}
+
+        {#if inspection?.valid && inspection.mutual && joinPhase !== "connected"}
+          {#if clientOnlyMode}
+            <p class="row-help join-consent-note">
+              This device is in client mode, so it joins as a One-Way Guest: it uses the Circle's
+              models but can't share back.
+            </p>
+          {:else}
+            <label class="join-consent">
+              <input type="checkbox" bind:checked={joinShareBack} disabled={inputLocked} />
+              <span>
+                <span class="join-consent-title">Also share my models &amp; GPU back with this Circle</span>
+                <span class="row-help">
+                  Leave unchecked to join as a One-Way Guest: you use their models, and they don't run jobs
+                  on this device.
+                </span>
+              </span>
+            </label>
+          {/if}
+        {/if}
+
+        {#if joinPhase !== "idle"}
+          <ol class="join-stepper" aria-label="Join progress">
+            {#each ["Invite verified", "Connecting to Circle…", "Connected!"] as label, step (step)}
+              {@const stepState = joinStepState(step)}
+              <li class="join-step {stepState}" aria-current={stepState === "active" ? "step" : undefined}>
+                <span class="join-step-mark" aria-hidden="true">
+                  {#if stepState === "done"}
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="m5 10.5 3.2 3.2L15 7" />
+                    </svg>
+                  {:else if stepState === "failed"}
+                    !
+                  {:else if stepState === "active"}
+                    <span class="invite-spinner"></span>
+                  {:else}
+                    {step + 1}
+                  {/if}
+                </span>
+                <span class="join-step-label">{label}</span>
+              </li>
+            {/each}
+          </ol>
+          {#if joinPhase === "connected"}
+            <div class="invite-live connected" role="status">
+              <span>
+                <strong>{joinAcceptedMutual ? "Mutual Circle active" : "You're in the Circle"}</strong>
+                <span class="invite-live-sub">
+                  {joinAcceptedMutual
+                    ? "You both share models and can pool GPUs. Opening Chat…"
+                    : "You can chat with this Circle's models. Opening Chat…"}
+                </span>
+              </span>
+            </div>
+          {/if}
+        {/if}
         {#if joinError}
           <div class="modal-error" role="alert">{joinError}</div>
         {/if}
       </div>
       <div class="modal-actions">
-        <button
-          onclick={() => {
-            showJoinModal = false;
-            joinError = null;
-          }}
-        >Cancel</button>
-        <button class="primary" onclick={handleJoinInvite} disabled={busy || !joinInput.trim()}>
-          Join Network
-        </button>
+        {#if joinPhase === "connected"}
+          <button class="primary" onclick={() => completeJoin(joinRun)}>Open Chat</button>
+        {:else if joinBusy}
+          <button onclick={closeJoinModal} title="Joining continues in the background">Hide</button>
+          <button class="primary" disabled>Joining…</button>
+        {:else}
+          <button onclick={closeJoinModal}>Cancel</button>
+          <button class="primary" onclick={handleJoinInvite} disabled={!canJoin}>
+            {joinPhase === "failed" && joinFailedStep === 1 ? "Retry" : "Join Circle"}
+          </button>
+        {/if}
       </div>
     </div>
   </div>
 {/if}
 
-<!-- Share Invite Modal -->
+<!-- Share Invite Modal (stacks above other sheets) -->
 {#if showInviteModal && activeInvite}
-  <div class="backdrop">
+  {@const shareLink = inviteShareLink(activeInvite)}
+  {@const hasUniversalLink = shareLink !== activeInvite.invitation}
+  {@const inviteExpiry = inviteExpiryLabel(activeInvite.expires_at, nowMs)}
+  {@const inviteExpired = inviteExpiry === "Expired"}
+  <div class="backdrop invite-layer">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
       <div class="modal-head">
-        <h2 id="invite-modal-title">Share Network Invite</h2>
-        {@render modalCloseBtn(() => (showInviteModal = false))}
+        <h2 id="invite-modal-title">Share Invite</h2>
+        {@render modalCloseBtn(closeInviteModal)}
       </div>
-      <p class="subtitle">
-        Send this one-time link to a device you trust. Clicking it opens LUCID directly. Valid for 30 minutes.
+
+      <div class="invite-roles" role="radiogroup" aria-label="Invite type">
+        {#each [true, false] as mutual (mutual)}
+          <button
+            type="button"
+            role="radio"
+            class="invite-role"
+            class:selected={inviteMutual === mutual}
+            aria-checked={inviteMutual === mutual}
+            disabled={inviteMinting}
+            onclick={() => handleInviteRoleChange(mutual)}
+          >
+            <span class="invite-role-radio" aria-hidden="true"></span>
+            <span class="invite-role-text">
+              {#if mutual}
+                <span class="invite-role-title">
+                  Mutual Circle <span class="invite-role-badge">Recommended</span>
+                </span>
+                <span class="invite-role-for">For your devices &amp; close friends</span>
+                <span class="invite-role-desc">Both devices share models and can pool GPUs in one step.</span>
+              {:else}
+                <span class="invite-role-title">One-Way Guest</span>
+                <span class="invite-role-desc">They can use your models; you don't run jobs on their device.</span>
+              {/if}
+            </span>
+          </button>
+        {/each}
+      </div>
+
+      <div class="invite-link-block" class:minting={inviteMinting}>
+        <div class="invite-box mono selectable" aria-label="Invite link">{shareLink}</div>
+        <div class="invite-meta">
+          {#if inviteMinting}
+            Creating a {inviteMutual ? "Mutual Circle" : "One-Way Guest"} link…
+          {:else}
+            One-time link · {inviteExpiry ?? "valid for 30 minutes"}
+          {/if}
+        </div>
+      </div>
+      <p class="row-help invite-hint">
+        {#if hasUniversalLink}
+          Works in iMessage, Slack, WhatsApp or email. The invite rides after the
+          <span class="mono">#</span>, which browsers never send to phasebased.net.
+        {:else}
+          Clicking the link opens LUCID directly.
+        {/if}
       </p>
-      <div class="invite-box mono selectable">{activeInvite.invitation}</div>
+      {#if inviteError}
+        <div class="modal-error" role="alert">{inviteError}</div>
+      {/if}
+      {#if overview && !overview.status.providing_enabled}
+        <p class="invite-note">
+          Sharing is off on this computer: they'll join your Circle, but can't run jobs here until
+          you choose Trusted Circle in Settings → Sharing.
+        </p>
+      {/if}
+
+      {#if inviteJoined}
+        <div class="invite-live connected" role="status">
+          <svg class="invite-live-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m5 10.5 3.2 3.2L15 7" />
+          </svg>
+          <span>
+            <strong>{inviteJoined.mutual ? "Connected! Mutual Circle active" : "Guest connected!"}</strong>
+            <span class="invite-live-sub">
+              {peerFriendlyName(inviteJoined.peer_id)}
+              {inviteJoined.mutual
+                ? "joined — you both share models and can pool GPUs."
+                : "joined — they can use your models."}
+            </span>
+          </span>
+        </div>
+      {:else if inviteExpired}
+        <div class="invite-live expired" role="status">This link expired before anyone joined.</div>
+      {:else}
+        <div class="invite-live waiting" role="status" aria-live="polite">
+          <span class="invite-live-dot" aria-hidden="true"></span>
+          Waiting for device to join…
+        </div>
+      {/if}
+
       <div class="modal-actions">
-        <button onclick={() => (showInviteModal = false)}>Done</button>
-        <button
-          class="primary"
-          onclick={() => activeInvite && copyText(activeInvite.invitation, "invite link")}
-        >
-          Copy Invite Link
-        </button>
+        {#if hasUniversalLink && !inviteJoined}
+          <button
+            type="button"
+            class="ghost invite-raw-btn"
+            disabled={inviteMinting || inviteExpired}
+            onclick={() => activeInvite && copyText(activeInvite.invitation, "raw lucid:// link")}
+          >
+            Copy raw <span class="mono">lucid://</span> link
+          </button>
+        {/if}
+        {#if inviteJoined || inviteExpired}
+          <button disabled={inviteMinting} onclick={handleRefreshInvite}>
+            {inviteJoined ? "Invite Another" : "Create New Link"}
+          </button>
+          <button class="primary" onclick={closeInviteModal}>Done</button>
+        {:else}
+          <button onclick={closeInviteModal}>Done</button>
+          <button
+            class="primary"
+            disabled={inviteMinting}
+            onclick={() => copyText(shareLink, "invite link")}
+          >
+            Copy Invite Link
+          </button>
+        {/if}
       </div>
     </div>
   </div>
@@ -4084,6 +4732,17 @@
                 {/if}
                 {#if peer.enrollment_direction === "outbound_only"}
                   <span class="chip warn" title="You hold an invite from this device, but it does not have yours yet.">One-way · Share return invite</span>
+                  {#if !clientOnlyMode}
+                    <button
+                      type="button"
+                      class="chip return-invite-btn"
+                      disabled={busy}
+                      onclick={handleSendReturnInvite}
+                      title="Create a Mutual Circle invite to send to this device"
+                    >
+                      Send Return Invite
+                    </button>
+                  {/if}
                 {:else if peer.enrollment_direction === "inbound_only"}
                   <span class="chip warn" title="This device can call yours; ask its owner to share an invite back.">One-way · Needs their invite</span>
                 {:else}
@@ -4591,6 +5250,17 @@
                     {/if}
                     {#if hint}
                       <span class="chip" class:warn={hint.tone === "warn"} class:danger={hint.tone === "danger"}>{hint.text}</span>
+                      {#if hint.text === "Needs reciprocal invite"}
+                        <button
+                          type="button"
+                          class="chip return-invite-btn"
+                          disabled={busy}
+                          onclick={handleSendReturnInvite}
+                          title="Create a Mutual Circle invite to send to this device"
+                        >
+                          Send Return Invite
+                        </button>
+                      {/if}
                     {/if}
                     <span class="chip sharing">Circle authorized</span>
                     {#if peer.path}
@@ -4710,6 +5380,27 @@
             {/if}
           </button>
 
+          {#if !clientOnlyMode}
+            <button
+              type="button"
+              role="tab"
+              class="settings-nav-item"
+              class:active={settingsTab === "sharing"}
+              aria-selected={settingsTab === "sharing"}
+              onclick={() => (settingsTab = "sharing")}
+            >
+              <span class="settings-nav-icon sharing" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                </svg>
+              </span>
+              <span class="settings-nav-label">Sharing</span>
+            </button>
+          {/if}
+
           <button
             type="button"
             role="tab"
@@ -4801,6 +5492,8 @@
           <h3>
             {settingsTab === "general"
               ? "General"
+              : settingsTab === "sharing"
+                ? "Sharing"
               : settingsTab === "resources"
                 ? "Memory & Disk"
                 : settingsTab === "chat"
@@ -4854,36 +5547,12 @@
               <div class="card compact">
                 <div class="toggle-row">
                   <div>
-                    <div class="row-label">Pause all providing</div>
-                    <div class="row-help">Immediately refuse remote requests while keeping local chat working</div>
+                    <div class="row-label">Sharing</div>
+                    <div class="row-help">
+                      {sharingSnapshot ? sharingSummary(sharingSnapshot) : "Choose who can use this computer."}
+                    </div>
                   </div>
-                  <button
-                    onclick={() =>
-                      handleTogglePolicy(
-                        { manual_pause: !overview?.status.policy.manual_pause },
-                        overview?.status.policy.manual_pause ? "Providing resumed" : "Providing paused"
-                      )}
-                  >
-                    {overview.status.policy.manual_pause ? "Resume" : "Pause"}
-                  </button>
-                </div>
-
-                <div class="divider"></div>
-
-                <div class="toggle-row">
-                  <div>
-                    <div class="row-label">Auto-pause on battery</div>
-                    <div class="row-help">Protects laptop battery life automatically</div>
-                  </div>
-                  <button
-                    onclick={() =>
-                      handleTogglePolicy(
-                        { auto_pause_on_battery: !overview?.status.policy.auto_pause_on_battery },
-                        "Updated battery protection"
-                      )}
-                  >
-                    {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
-                  </button>
+                  <button type="button" onclick={() => (settingsTab = "sharing")}>Sharing…</button>
                 </div>
               </div>
             {/if}
@@ -4986,114 +5655,10 @@
                   {overview.status.public_consume_enabled ? "On" : "Off"}
                 </button>
               </div>
-
-              {#if !clientOnlyMode && !overview.status.tor_socks5_active}
-                <!-- Only a daemon that reports this setting accepts it. -->
-                {@const bridgedDonationSupported = typeof overview.status.public_donate_bridged_capabilities === "boolean"}
-                <div class="divider"></div>
-
-                <div class="toggle-row">
-                  <div>
-                    <div class="row-label">Contribute idle GPU to Public Pool</div>
-                    <div class="row-help">
-                      Opt in to share approved whole-model text capacity with the public pool when idle. Your own chats and Trusted Circle always preempt public requests.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onclick={() =>
-                      handleTogglePolicy(
-                        overview?.status.public_donate_enabled
-                          ? {
-                              public_donate_enabled: false,
-                              // Re-enabling donation later never silently resumes cluster sharing.
-                              ...(overview?.status.public_donate_cluster_models
-                                ? { public_donate_cluster_models: false }
-                                : {}),
-                              // Nor bridged studio sharing.
-                              ...(overview?.status.public_donate_bridged_capabilities
-                                ? { public_donate_bridged_capabilities: false }
-                                : {}),
-                            }
-                          : { public_donate_enabled: true },
-                        overview?.status.public_donate_enabled
-                          ? "Public pool donation disabled"
-                          : "Public pool donation enabled (local & Trusted Circle always take priority)"
-                      )}
-                  >
-                    {overview.status.public_donate_enabled ? "On" : "Off"}
-                  </button>
-                </div>
-
-                <div class="divider"></div>
-
-                <div class="toggle-row" class:disabled-row={!overview.status.public_donate_enabled}>
-                  <div>
-                    <div class="row-label" id="cluster-donate-label">Share Pooled Cluster Models to Public Pool</div>
-                    <div class="row-help" id="cluster-donate-help">
-                      {#if !overview.status.public_donate_enabled}
-                        Turn on Contribute idle GPU first.
-                      {/if}
-                      When this device coordinates a Trusted Circle cluster, offer its pooled model to the Public Pool as one whole-model provider. Your coordinator is the single front door: strangers never reach <span class="mono">ggml-rpc</span> or your helper devices, and every reply carries one receipt signed by this device. Off by default.
-                      {#if overview.status.public_donate_cluster_models && !overview.status.cluster_enabled}
-                        Takes effect while Cluster is on.
-                      {/if}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(overview.status.public_donate_cluster_models)}
-                    aria-labelledby="cluster-donate-label"
-                    aria-describedby="cluster-donate-help"
-                    disabled={busy || !overview.status.public_donate_enabled}
-                    onclick={() =>
-                      handleTogglePolicy(
-                        { public_donate_cluster_models: !overview?.status.public_donate_cluster_models },
-                        overview?.status.public_donate_cluster_models
-                          ? "Pooled cluster models no longer shared to the Public Pool"
-                          : "Pooled cluster models shared to the Public Pool through this coordinator"
-                      )}
-                  >
-                    {overview.status.public_donate_cluster_models ? "On" : "Off"}
-                  </button>
-                </div>
-
-                <div class="divider"></div>
-
-                <div
-                  class="toggle-row"
-                  class:disabled-row={!overview.status.public_donate_enabled || !bridgedDonationSupported}
-                >
-                  <div>
-                    <div class="row-label" id="bridged-donate-label">Share Bridged Studio Capabilities to Public Pool</div>
-                    <div class="row-help" id="bridged-donate-help">
-                      {#if !bridgedDonationSupported}
-                        Needs a newer LUCID service.
-                      {:else if !overview.status.public_donate_enabled}
-                        Turn on Contribute idle GPU first.
-                      {/if}
-                      Let capabilities from Bridged Local Studios reach the Public Pool when the studio marks the model's licence as shareable. A studio can't publish anything on its own: this switch is your approval. Off by default.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(overview.status.public_donate_bridged_capabilities)}
-                    aria-labelledby="bridged-donate-label"
-                    aria-describedby="bridged-donate-help"
-                    disabled={busy || !overview.status.public_donate_enabled || !bridgedDonationSupported}
-                    onclick={() =>
-                      handleTogglePolicy(
-                        { public_donate_bridged_capabilities: !overview?.status.public_donate_bridged_capabilities },
-                        overview?.status.public_donate_bridged_capabilities
-                          ? "Bridged studio capabilities no longer shared to the Public Pool"
-                          : "Shareable bridged studio capabilities offered to the Public Pool"
-                      )}
-                  >
-                    {overview.status.public_donate_bridged_capabilities ? "On" : "Off"}
-                  </button>
+              {#if !clientOnlyMode}
+                <div class="row-help">
+                  Contributing this computer to the Public Pool is in
+                  <button type="button" class="link-btn" onclick={() => (settingsTab = "sharing")}>Settings → Sharing</button>.
                 </div>
               {/if}
             </div>
@@ -5206,6 +5771,322 @@
                   </button>
                 </div>
               </div>
+            {/if}
+          {:else if settingsTab === "sharing"}
+            {#if clientOnlyMode || !sharingSnapshot}
+              <div class="card compact">
+                <div class="row-label">This device runs in client mode</div>
+                <div class="row-help">It uses your Circle's models but can't share its own.</div>
+              </div>
+            {:else}
+              {@const audience = sharingAudience(sharingSnapshot)}
+              {@const publicOn = Boolean(overview.status.public_donate_enabled)}
+              {@const sharingPaused = sharingSnapshot.paused && audience !== "private"}
+              <section class="card compact share-audience" aria-labelledby="share-audience-title">
+                <h4 class="share-audience-title" id="share-audience-title">Who can use this computer?</h4>
+                <div class="share-truth-row">
+                  <span
+                    class="share-truth-pill"
+                    class:live={audience !== "private" && !sharingPaused}
+                    class:paused={sharingPaused}
+                    role="status"
+                  >
+                    {sharingSummary(sharingSnapshot)}
+                  </span>
+                  {#if sharingPaused}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onclick={() => handleTogglePolicy({ manual_pause: false }, "Providing resumed")}
+                    >
+                      Resume
+                    </button>
+                  {/if}
+                </div>
+
+                <div class="audience-list" role="radiogroup" aria-labelledby="share-audience-title">
+                  <div class="audience-option" class:selected={audience === "private"}>
+                    <button
+                      type="button"
+                      role="radio"
+                      class="audience-select"
+                      aria-checked={audience === "private"}
+                      disabled={busy}
+                      onclick={handleChoosePrivate}
+                    >
+                      <span class="audience-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="4" y="10" width="16" height="11" rx="2" />
+                          <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+                        </svg>
+                      </span>
+                      <span class="audience-text">
+                        <span class="audience-name">Private <span class="audience-meta">Just this device</span></span>
+                        <span class="audience-desc">
+                          Nobody else runs jobs here: Circle sharing and Public Pool donation turn off.
+                          You can still chat with your Circle's models.
+                        </span>
+                      </span>
+                      <span class="audience-radio" aria-hidden="true"></span>
+                    </button>
+                  </div>
+
+                  <div class="audience-option" class:selected={audience === "circle"}>
+                    <button
+                      type="button"
+                      role="radio"
+                      class="audience-select"
+                      aria-checked={audience === "circle"}
+                      disabled={busy}
+                      onclick={handleChooseCircle}
+                    >
+                      <span class="audience-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                          <circle cx="9" cy="7" r="4" />
+                          <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                        </svg>
+                      </span>
+                      <span class="audience-text">
+                        <span class="audience-name">
+                          Trusted Circle <span class="audience-meta">Your devices &amp; people you invite</span>
+                        </span>
+                        <span class="audience-desc">
+                          One switch shares this computer's chosen models and spare GPU with your Circle,
+                          within your Memory &amp; Disk limits (Auto unless you set them). Never turns on the
+                          Public Pool.
+                        </span>
+                      </span>
+                      <span class="audience-radio" aria-hidden="true"></span>
+                    </button>
+                    {#if audience === "circle"}
+                      <div class="audience-actions">
+                        <button type="button" class="ghost" onclick={handleOpenModelsFromSettings}>
+                          {sharingSnapshot.sharedModelCount > 0 ? "Change shared models…" : "Choose models to share…"}
+                        </button>
+                        <button type="button" class="ghost" disabled={busy} onclick={() => handleCreateInvite(true)}>
+                          Invite a device…
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="audience-option public" class:selected={publicOn}>
+                  <div class="audience-select static">
+                    <span class="audience-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+                      </svg>
+                    </span>
+                    <span class="audience-text">
+                      <span class="audience-name" id="public-donate-label">
+                        Public Community Pool <span class="audience-optin">Opt-in · off by default</span>
+                      </span>
+                      <span class="audience-desc" id="public-donate-help">
+                        Share approved whole-model text capacity with the public pool when idle. Your own
+                        chats and Trusted Circle always preempt public requests.
+                        {#if !publicOn && audience !== "circle"}
+                          Choose Trusted Circle first.
+                        {/if}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      class="audience-switch"
+                      class:on={publicOn}
+                      aria-checked={publicOn}
+                      aria-labelledby="public-donate-label"
+                      aria-describedby="public-donate-help"
+                      disabled={busy || (!publicOn && audience !== "circle")}
+                      onclick={handleTogglePublicDonate}
+                    >
+                      {publicOn ? "On" : "Off"}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <details class="card compact fine-tune">
+                <summary class="fine-tune-summary">
+                  <svg class="mesh-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m7.5 5 5 5-5 5" />
+                  </svg>
+                  <span class="fine-tune-title">Fine-tune Circle sharing</span>
+                  <span class="fine-tune-meta">Models · memory · GPU pooling · images · battery</span>
+                </summary>
+                <div class="fine-tune-body">
+                  <div class="toggle-row">
+                    <div>
+                      <div class="row-label">Shared models</div>
+                      <div class="row-help">
+                        {#if sharingSnapshot.sharedModelCount === 0}
+                          None chosen yet. Pick which models your Circle can use.
+                        {:else}
+                          {sharingSnapshot.sharedModelCount}
+                          {sharingSnapshot.sharedModelCount === 1 ? "model" : "models"} shared{#if sharingSnapshot.sharedModelSize} ({sharingSnapshot.sharedModelSize}){/if}.
+                        {/if}
+                      </div>
+                    </div>
+                    <button type="button" onclick={handleOpenModelsFromSettings}>Models…</button>
+                  </div>
+
+                  <div class="divider"></div>
+
+                  <div class="toggle-row">
+                    <div>
+                      <div class="row-label">Memory &amp; disk limits</div>
+                      <div class="row-help">
+                        Memory {overview.status.cluster_helper_budget_bytes
+                          ? formatBytes(overview.status.cluster_helper_budget_bytes)
+                          : "Auto"} · Disk {overview.status.disk_budget_bytes
+                          ? formatBytes(overview.status.disk_budget_bytes)
+                          : "Auto"}
+                      </div>
+                    </div>
+                    <button type="button" onclick={() => (settingsTab = "resources")}>Memory &amp; Disk…</button>
+                  </div>
+
+                  <div class="divider"></div>
+
+                  <div class="toggle-row">
+                    <div>
+                      <div class="row-label">GPU pooling (Cluster)</div>
+                      <div class="row-help">
+                        {overview.status.cluster_enabled ? "On" : "Off"} · split large models across your Circle's GPUs.
+                      </div>
+                    </div>
+                    <button type="button" onclick={handleOpenClusterFromSettings}>Cluster…</button>
+                  </div>
+
+                  {#if !overview.status.tor_socks5_active}
+                    <div class="divider"></div>
+
+                    <div class="toggle-row">
+                      <div>
+                        <div class="row-label">Image generation</div>
+                        <div class="row-help">
+                          Image GPU sharing is {lumenStatus.share_images ? "on" : "off"} · set separately from text.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onclick={() => {
+                          settingsTab = "images";
+                          void refreshLumenStatus();
+                        }}
+                      >
+                        Images…
+                      </button>
+                    </div>
+                  {/if}
+
+                  <div class="divider"></div>
+
+                  <div class="toggle-row">
+                    <div>
+                      <div class="row-label">Pause all providing</div>
+                      <div class="row-help">Immediately refuse remote requests while keeping local chat working</div>
+                    </div>
+                    <button
+                      onclick={() =>
+                        handleTogglePolicy(
+                          { manual_pause: !overview?.status.policy.manual_pause },
+                          overview?.status.policy.manual_pause ? "Providing resumed" : "Providing paused"
+                        )}
+                    >
+                      {overview.status.policy.manual_pause ? "Resume" : "Pause"}
+                    </button>
+                  </div>
+
+                  <div class="divider"></div>
+
+                  <div class="toggle-row">
+                    <div>
+                      <div class="row-label">Auto-pause on battery</div>
+                      <div class="row-help">Protects laptop battery life automatically</div>
+                    </div>
+                    <button
+                      onclick={() =>
+                        handleTogglePolicy(
+                          { auto_pause_on_battery: !overview?.status.policy.auto_pause_on_battery },
+                          "Updated battery protection"
+                        )}
+                    >
+                      {overview.status.policy.auto_pause_on_battery ? "On" : "Off"}
+                    </button>
+                  </div>
+                </div>
+              </details>
+
+              {#if publicOn && !overview.status.tor_socks5_active}
+                <!-- Only a daemon that reports this setting accepts it. -->
+                {@const bridgedDonationSupported = typeof overview.status.public_donate_bridged_capabilities === "boolean"}
+                <div class="card compact" aria-label="Public Pool options">
+                  <div class="toggle-row">
+                    <div>
+                      <div class="row-label" id="cluster-donate-label">Share Pooled Cluster Models to Public Pool</div>
+                      <div class="row-help" id="cluster-donate-help">
+                        When this device coordinates a Trusted Circle cluster, offer its pooled model to the Public Pool as one whole-model provider. Your coordinator is the single front door: strangers never reach <span class="mono">ggml-rpc</span> or your helper devices, and every reply carries one receipt signed by this device. Off by default.
+                        {#if overview.status.public_donate_cluster_models && !overview.status.cluster_enabled}
+                          Takes effect while Cluster is on.
+                        {/if}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(overview.status.public_donate_cluster_models)}
+                      aria-labelledby="cluster-donate-label"
+                      aria-describedby="cluster-donate-help"
+                      disabled={busy}
+                      onclick={() =>
+                        handleTogglePolicy(
+                          { public_donate_cluster_models: !overview?.status.public_donate_cluster_models },
+                          overview?.status.public_donate_cluster_models
+                            ? "Pooled cluster models no longer shared to the Public Pool"
+                            : "Pooled cluster models shared to the Public Pool through this coordinator"
+                        )}
+                    >
+                      {overview.status.public_donate_cluster_models ? "On" : "Off"}
+                    </button>
+                  </div>
+
+                  <div class="divider"></div>
+
+                  <div class="toggle-row" class:disabled-row={!bridgedDonationSupported}>
+                    <div>
+                      <div class="row-label" id="bridged-donate-label">Share Bridged Studio Capabilities to Public Pool</div>
+                      <div class="row-help" id="bridged-donate-help">
+                        {#if !bridgedDonationSupported}
+                          Needs a newer LUCID service.
+                        {/if}
+                        Let capabilities from Bridged Local Studios reach the Public Pool when the studio marks the model's licence as shareable. A studio can't publish anything on its own: this switch is your approval. Off by default.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(overview.status.public_donate_bridged_capabilities)}
+                      aria-labelledby="bridged-donate-label"
+                      aria-describedby="bridged-donate-help"
+                      disabled={busy || !bridgedDonationSupported}
+                      onclick={() =>
+                        handleTogglePolicy(
+                          { public_donate_bridged_capabilities: !overview?.status.public_donate_bridged_capabilities },
+                          overview?.status.public_donate_bridged_capabilities
+                            ? "Bridged studio capabilities no longer shared to the Public Pool"
+                            : "Shareable bridged studio capabilities offered to the Public Pool"
+                        )}
+                    >
+                      {overview.status.public_donate_bridged_capabilities ? "On" : "Off"}
+                    </button>
+                  </div>
+                </div>
+              {/if}
             {/if}
           {:else if settingsTab === "resources"}
             {#if modelStorageError}
@@ -7283,6 +8164,10 @@
     background: #5856d6;
   }
 
+  .settings-nav-icon.sharing {
+    background: #ff9500;
+  }
+
   .settings-device-name-field {
     display: inline-flex;
     align-items: center;
@@ -8342,5 +9227,702 @@
   .mesh-note {
     margin: 6px 0 8px !important;
     font-size: 12px;
+  }
+
+  /* ── Invite & join flow ─────────────────────────────────────────── */
+
+  /* Share / Join stack above every other sheet (e.g. Send Return Invite from Cluster). */
+  .backdrop.invite-layer {
+    z-index: 45;
+  }
+
+  .join-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .invite-input {
+    width: 100%;
+    box-sizing: border-box;
+    resize: none;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text);
+    font-size: 12.5px;
+    line-height: 1.4;
+    outline: none;
+    user-select: text;
+  }
+
+  .invite-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.18);
+  }
+
+  .invite-input:disabled {
+    opacity: 0.7;
+  }
+
+  .invite-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 11px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .invite-check.ok {
+    background: rgba(40, 167, 69, 0.12);
+    color: var(--text);
+  }
+
+  .invite-check.bad {
+    background: rgba(220, 38, 38, 0.1);
+    color: var(--red);
+  }
+
+  .invite-check-icon {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .invite-check.ok .invite-check-icon {
+    color: var(--green);
+  }
+
+  .invite-spinner {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    margin-top: 2px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+    border-top-color: currentColor;
+    animation: invite-spin 0.8s linear infinite;
+  }
+
+  @keyframes invite-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .join-consent {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+
+  .join-consent input {
+    margin-top: 3px;
+    accent-color: var(--accent);
+  }
+
+  .join-consent-title {
+    display: block;
+    font-weight: 600;
+  }
+
+  .join-consent-note {
+    margin: 0;
+  }
+
+  .join-stepper {
+    list-style: none;
+    margin: 2px 0 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .join-step {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    padding: 7px 8px;
+    border-radius: 9px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .join-step-mark {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, currentColor 45%, transparent);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .join-step-mark svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .join-step-mark .invite-spinner {
+    margin: 0;
+    width: 10px;
+    height: 10px;
+  }
+
+  .join-step-label {
+    min-width: 0;
+    line-height: 1.25;
+  }
+
+  .join-step.active {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+
+  .join-step.done {
+    color: var(--green);
+    background: rgba(40, 167, 69, 0.12);
+  }
+
+  .join-step.done .join-step-mark {
+    border-color: transparent;
+    background: var(--green);
+    color: #ffffff;
+  }
+
+  .join-step.failed {
+    color: var(--red);
+    background: rgba(220, 38, 38, 0.1);
+  }
+
+  .join-step.failed .join-step-mark {
+    border-color: transparent;
+    background: var(--red);
+    color: #ffffff;
+  }
+
+  .invite-roles {
+    display: grid;
+    gap: 8px;
+  }
+
+  .invite-role {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    text-align: left;
+    border-radius: 11px;
+    border: 1.5px solid var(--border);
+    background: var(--bg-elevated);
+  }
+
+  .invite-role.selected {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-elevated));
+  }
+
+  .invite-role-radio,
+  .audience-radio {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    margin-top: 2px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--text-secondary) 60%, transparent);
+    background: var(--bg-elevated);
+  }
+
+  .invite-role.selected .invite-role-radio,
+  .audience-option.selected .audience-radio {
+    border: 5px solid var(--accent);
+  }
+
+  .invite-role-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .invite-role-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    font-size: 13.5px;
+  }
+
+  .invite-role-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(40, 167, 69, 0.16);
+    color: var(--green);
+  }
+
+  .invite-role-for {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .invite-role-desc {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .invite-link-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    transition: opacity 120ms ease;
+  }
+
+  .invite-link-block.minting {
+    opacity: 0.45;
+  }
+
+  .invite-meta {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .invite-hint {
+    margin: -4px 0 0;
+  }
+
+  .invite-note {
+    margin: 0;
+    padding: 8px 11px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    background: rgba(217, 119, 6, 0.12);
+    color: var(--amber);
+  }
+
+  .invite-live {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 13px;
+  }
+
+  .invite-live.waiting {
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .invite-live.connected {
+    background: rgba(40, 167, 69, 0.14);
+    border: 1px solid rgba(40, 167, 69, 0.32);
+    color: var(--text);
+  }
+
+  .invite-live.connected strong {
+    display: block;
+    color: var(--green);
+  }
+
+  .invite-live.expired {
+    background: rgba(217, 119, 6, 0.12);
+    color: var(--amber);
+  }
+
+  .invite-live-icon {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    color: var(--green);
+  }
+
+  .invite-live-sub {
+    display: block;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .invite-live-dot {
+    width: 8px;
+    height: 8px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: invite-pulse 1.4s ease-in-out infinite;
+  }
+
+  @keyframes invite-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+    }
+    50% {
+      opacity: 0.55;
+      box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 0%, transparent);
+    }
+  }
+
+  .invite-raw-btn {
+    margin-right: auto;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  button.chip.return-invite-btn {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  button.chip.return-invite-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .join-toast {
+    position: fixed;
+    top: 58px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 61;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    width: min(520px, calc(100vw - 32px));
+    padding: 11px 12px 11px 14px;
+    border-radius: 14px;
+    background: var(--bg-elevated);
+    border: 1px solid rgba(40, 167, 69, 0.45);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+    animation: join-toast-in 220ms ease-out;
+  }
+
+  @keyframes join-toast-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, -8px);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+  }
+
+  .join-toast-icon {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--green);
+    color: #ffffff;
+  }
+
+  .join-toast-icon svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .join-toast-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .join-toast-text strong {
+    font-size: 13.5px;
+    color: var(--text);
+  }
+
+  .join-toast-action {
+    flex-shrink: 0;
+    padding: 5px 11px;
+    font-size: 12.5px;
+  }
+
+  .join-toast-close {
+    flex-shrink: 0;
+    padding: 4px;
+    display: inline-flex;
+  }
+
+  .join-toast-close svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  /* ── Settings → Sharing ─────────────────────────────────────────── */
+
+  .share-audience {
+    gap: 10px;
+  }
+
+  .share-audience-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 650;
+  }
+
+  .share-truth-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .share-truth-pill {
+    display: inline-block;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .share-truth-pill.live {
+    background: rgba(40, 167, 69, 0.14);
+    color: var(--green);
+  }
+
+  .share-truth-pill.paused {
+    background: rgba(217, 119, 6, 0.14);
+    color: var(--amber);
+  }
+
+  .audience-list {
+    display: grid;
+    gap: 8px;
+  }
+
+  .audience-option {
+    border: 1.5px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    overflow: hidden;
+  }
+
+  .audience-option.selected {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 6%, var(--bg-elevated));
+  }
+
+  .audience-option.public.selected {
+    border-color: var(--green);
+    background: color-mix(in srgb, var(--green) 7%, var(--bg-elevated));
+  }
+
+  .audience-select {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    width: 100%;
+    padding: 11px 12px;
+    text-align: left;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  button.audience-select:hover:not(:disabled) {
+    background: var(--bg-subtle);
+  }
+
+  .audience-icon {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .audience-option.selected .audience-icon {
+    background: var(--accent);
+    color: #ffffff;
+  }
+
+  .audience-option.public.selected .audience-icon {
+    background: var(--green);
+  }
+
+  .audience-icon svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .audience-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .audience-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .audience-meta {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .audience-optin {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(217, 119, 6, 0.14);
+    color: var(--amber);
+  }
+
+  .audience-desc {
+    font-size: 12.5px;
+    font-weight: 400;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .audience-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 0 12px 10px 53px;
+  }
+
+  .audience-actions button {
+    padding: 5px 10px;
+    font-size: 12.5px;
+    color: var(--accent);
+  }
+
+  .audience-switch {
+    flex-shrink: 0;
+    min-width: 52px;
+  }
+
+  .audience-switch.on {
+    background: var(--green);
+    border-color: transparent;
+    color: #ffffff;
+  }
+
+  .audience-switch.on:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--green) 88%, #000000);
+  }
+
+  .card.compact.fine-tune {
+    padding: 0;
+    gap: 0;
+  }
+
+  .fine-tune-summary {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 11px 14px;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+  }
+
+  .fine-tune-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .fine-tune[open] .mesh-chevron {
+    transform: rotate(90deg);
+  }
+
+  .fine-tune-title {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .fine-tune-meta {
+    margin-left: auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .fine-tune-body {
+    padding: 2px 14px 14px;
+    border-top: 1px solid var(--border);
+  }
+
+  .fine-tune-body .divider {
+    margin: 10px 0;
+  }
+
+  .fine-tune-body > .toggle-row:first-child {
+    margin-top: 12px;
+  }
+
+  .link-btn {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .link-btn:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .invite-spinner,
+    .invite-live-dot,
+    .join-toast {
+      animation: none;
+    }
   }
 </style>

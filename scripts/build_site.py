@@ -17,7 +17,10 @@ The build fails closed and writes nothing if:
 - any internal href or #anchor fails to resolve
 - any IPv4 address outside RFC 5737 / loopback documentation ranges appears in built HTML, raw Markdown mirrors, llms.txt, or llms-full.txt
 - any private local path or private fleet identifier appears in built artifacts
+- a zero-knowledge handoff page (HANDOFF_PAGES) has inline script using an HTML/eval sink or loads an off-site script
 """
+import base64
+import hashlib
 import html
 import json
 import os
@@ -107,6 +110,14 @@ OPSEC_PATTERNS = [
     (r"100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+", "CGNAT/Tailscale IP"),
     (r"192\.168\.\d+\.\d+", "RFC 1918 LAN IP"),
 ]
+# Zero-knowledge handoff pages carry a secret in the URL #fragment, which browsers never send
+# to the server. Each is built at /<name>.html and /<name>/index.html so both /join#… and
+# /join.html#… resolve on GitHub Pages, is left out of the sitemap and llms files, and ships
+# no-referrer, noindex, and a Content-Security-Policy that pins its inline code by hash.
+HANDOFF_PAGES = {"join.html"}
+HANDOFF_FORBIDDEN_JS = re.compile(
+    r"\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\s*\(|new\s+Function)"
+)
 
 errors = []
 
@@ -189,10 +200,57 @@ def footer_html(root: str) -> str:
     return "\n".join(cols)
 
 
-def render(layout: str, output: str, *, title: str, description: str, body: str, og_type: str = "website", jsonld=None) -> str:
+def csp_hashes(page: str, tag: str) -> str:
+    """CSP source list pinning every attribute-less inline <script> or <style> block by SHA-256."""
+    blocks = re.findall(rf"<{tag}>(.*?)</{tag}>", page, re.S)
+    return " ".join(
+        "'sha256-" + base64.b64encode(hashlib.sha256(block.encode()).digest()).decode() + "'"
+        for block in blocks
+    )
+
+
+def harden_handoff(page: str, output: str) -> str:
+    """Add no-referrer, noindex, and a hash-pinned CSP to a zero-knowledge handoff page."""
+    for script in re.findall(r"<script>(.*?)</script>", page, re.S):
+        sink = HANDOFF_FORBIDDEN_JS.search(script)
+        if sink:
+            fail(f"{output}: handoff page inline script uses forbidden sink '{sink.group(1)}'")
+    for src in re.findall(r'<script\b[^>]*\bsrc="([^"]+)"', page):
+        if re.match(r"[a-z]+:|//", src):
+            fail(f"{output}: handoff page loads off-site script {src}")
+    csp = (
+        "default-src 'none'; "
+        f"script-src 'self' {csp_hashes(page, 'script')}; "
+        f"style-src 'self' {csp_hashes(page, 'style')}; "
+        "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+    )
+    head = (
+        f'<meta http-equiv="Content-Security-Policy" content="{csp}">\n'
+        '<meta name="referrer" content="no-referrer">\n'
+        '<meta name="robots" content="noindex">'
+    )
+    marker = '<meta charset="utf-8">'
+    if marker not in page:
+        fail(f"{output}: layout has no {marker} to anchor handoff security headers")
+        return page
+    return page.replace(marker, f"{marker}\n{head}", 1)
+
+
+def render(
+    layout: str,
+    output: str,
+    *,
+    title: str,
+    description: str,
+    body: str,
+    og_type: str = "website",
+    jsonld=None,
+    canonical: str | None = None,
+    handoff: bool = False,
+) -> str:
     depth = output.count("/")
     root = "../" * depth
-    canonical = BASE_URL + ("" if output == "index.html" else output)
+    canonical = canonical or BASE_URL + ("" if output == "index.html" else output)
     graph = jsonld or {
         "@context": "https://schema.org",
         "@type": "WebPage",
@@ -213,6 +271,8 @@ def render(layout: str, output: str, *, title: str, description: str, body: str,
         .replace("{{body}}", body)
         .replace("{{root}}", root)
     )
+    if handoff:
+        page = harden_handoff(page, output)
     path = OUT / output
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(page)
@@ -558,6 +618,19 @@ def main() -> None:
         output = fragment.name
         title = meta.get("title", "Phase")
         description = meta.get("description", "")
+        if output in HANDOFF_PAGES:
+            stem = output.removesuffix(".html")
+            for target in (output, f"{stem}/index.html"):
+                render(
+                    layout,
+                    target,
+                    title=title,
+                    description=description,
+                    body=body,
+                    canonical=BASE_URL + stem,
+                    handoff=True,
+                )
+            continue
         jsonld = None
         if output == "index.html":
             jsonld = {

@@ -7,7 +7,7 @@
 //! cross the existing DHT. Enrollment never enables anonymous execution and
 //! never bypasses the router's signer/transport, model, or resource checks.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,21 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const INVITE_DOMAIN: &str = "phase/lucid-enrollment/invitation/v1";
 const REQUEST_DOMAIN: &str = "phase/lucid-enrollment/request/v1";
 const APPROVAL_DOMAIN: &str = "phase/lucid-enrollment/approval/v1";
+const RECENT_JOINS_CAP: usize = 10;
+const UNIVERSAL_JOIN_URL: &str = "https://phasebased.net/join";
+/// Every accepted link form carries the same base64url token. A web link keeps
+/// it in the fragment, which browsers never send to the server; parsing here is
+/// purely local and never fetches anything.
+const INVITATION_LINK_PREFIXES: [&str; 4] = [
+    "lucid://join/",
+    "https://phasebased.net/join#",
+    "https://phasebased.net/join/#",
+    "https://phasebased.net/join.html#",
+];
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +72,11 @@ struct InvitationDescriptor {
     delegation_key: String,
     expires_at: u64,
     grant_expires_at: u64,
+    /// The issuer's signed offer to also join the recipient's circle. Omitted
+    /// when false, so v0.3.1 descriptors and their signatures are unchanged and
+    /// a relay cannot turn a one-way invitation into a mutual one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    mutual: bool,
 }
 
 // No Debug implementation: this value contains the private delegation seed.
@@ -76,6 +96,11 @@ struct RequestBody {
     invitation_id: String,
     requester: String,
     expires_at: u64,
+    /// The joiner's consent to a mutual circle, signed by both request keys.
+    /// It fixes whether `reciprocal_approval` must be present, so a relay can
+    /// neither strip the joiner's grant nor graft one onto a one-way request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    mutual: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,6 +109,10 @@ struct EnrollmentRequest {
     body: RequestBody,
     delegation_signature: String,
     requester_signature: String,
+    /// The joiner's own grant back to the issuer, bound to this invitation and
+    /// to the request above. Present only on an accepted mutual invitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reciprocal_approval: Option<Approval>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +157,27 @@ impl Ledger {
             .iter()
             .filter(move |grant| grant.issuer == self.owner && grant.expires_at > now)
     }
+}
+
+/// Keep one approval per issuer: a newer approval replaces the older one.
+fn push_received(ledger: &mut Ledger, approval: Approval, now: u64) -> Result<()> {
+    ledger.received.retain(|x| x.body.expires_at > now);
+    ledger
+        .received
+        .retain(|x| x.body.issuer != approval.body.issuer);
+    if ledger.received.len() >= MAX_GRANTS {
+        bail!("enrollment grant limit reached")
+    }
+    ledger.received.push(approval);
+    Ok(())
+}
+
+/// The outcome of [`EnrollmentStore::claim`]. `newly_granted` is false when a
+/// re-polled request matches a grant that was already issued.
+struct Claim {
+    grant: ApprovalBody,
+    newly_granted: bool,
+    mutual: bool,
 }
 
 /// One atomic ledger holds invitation consumption and its resulting grant.
@@ -263,18 +313,23 @@ impl EnrollmentStore {
             .collect()
     }
 
-    fn claim(&self, request: &EnrollmentRequest, now: u64) -> Result<ApprovalBody> {
+    /// Consume an invitation for one requester. A mutual request's reciprocal
+    /// grant is validated first and stored in the same atomic write as the
+    /// issued grant, so either both directions persist or neither does.
+    fn claim(&self, request: &EnrollmentRequest, now: u64) -> Result<Claim> {
         let mut ledger = self
             .ledger
             .lock()
             .map_err(|_| anyhow!("enrollment ledger unavailable"))?;
         let mut next = ledger.clone();
+        let owner = next.owner.clone();
         let invitation = next
             .issued
             .iter_mut()
             .find(|x| x.descriptor.id == request.body.invitation_id)
             .ok_or_else(|| anyhow!("invitation is not recognized"))?;
         validate_request(request, &invitation.descriptor, now)?;
+        let reciprocal = validate_reciprocal(request, &invitation.descriptor, &owner, now)?;
         if invitation
             .claimed_requester
             .as_ref()
@@ -284,7 +339,11 @@ impl EnrollmentStore {
         }
         let request_hash = request_hash(request)?;
         if let Some(grant) = next.grants.iter().find(|g| g.request_hash == request_hash) {
-            return Ok(grant.clone());
+            return Ok(Claim {
+                grant: grant.clone(),
+                newly_granted: false,
+                mutual: reciprocal.is_some(),
+            });
         }
         next.grants.retain(|x| x.expires_at > now);
         if next.grants.len() >= MAX_GRANTS {
@@ -300,24 +359,43 @@ impl EnrollmentStore {
             expires_at: invitation.descriptor.grant_expires_at,
         };
         next.grants.push(grant.clone());
+        if let Some(reciprocal) = reciprocal {
+            push_received(&mut next, reciprocal.clone(), now)?;
+        }
         self.persist(&next)?;
         *ledger = next;
-        Ok(grant)
+        Ok(Claim {
+            grant,
+            newly_granted: true,
+            mutual: reciprocal.is_some(),
+        })
     }
 
-    fn accept_approval(&self, approval: Approval) -> Result<()> {
+    /// Store the issuer's approval. On a mutual enrollment, this device's own
+    /// grant back to the issuer is recorded here, in the same atomic write and
+    /// only once the issuer has approved: a failed or timed-out mutual
+    /// enrollment never leaves a dangling grant.
+    fn accept_approval(&self, approval: Approval, reciprocal: Option<ApprovalBody>) -> Result<()> {
         let mut ledger = self
             .ledger
             .lock()
             .map_err(|_| anyhow!("enrollment ledger unavailable"))?;
         let mut next = ledger.clone();
-        next.received.retain(|x| x.body.expires_at > unix_seconds());
-        next.received
-            .retain(|x| x.body.issuer != approval.body.issuer);
-        if next.received.len() >= MAX_GRANTS {
-            bail!("enrollment grant limit reached")
+        let now = unix_seconds();
+        push_received(&mut next, approval, now)?;
+        if let Some(grant) = reciprocal {
+            next.grants.retain(|x| x.expires_at > now);
+            if !next
+                .grants
+                .iter()
+                .any(|g| g.request_hash == grant.request_hash)
+            {
+                if next.grants.len() >= MAX_GRANTS {
+                    bail!("enrollment grant limit reached")
+                }
+                next.grants.push(grant);
+            }
         }
-        next.received.push(approval);
         self.persist(&next)?;
         *ledger = next;
         Ok(())
@@ -361,8 +439,32 @@ impl EnrollmentStatus {
 pub struct InvitationResponse {
     /// Sensitive bearer invitation: only return to an authenticated local operator.
     pub invitation: String,
+    /// The same bearer token as a web link. It travels in the URL fragment,
+    /// which browsers never send to phasebased.net.
+    pub universal_url: String,
     pub expires_at: u64,
     pub grant_expires_at: u64,
+    pub mutual: bool,
+}
+
+/// Read-only result of checking an invitation before joining. Carries no
+/// secret material: only a short fingerprint of the issuer's public key.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct InviteInspection {
+    pub valid: bool,
+    pub error: Option<String>,
+    pub mutual: bool,
+    pub expires_at: Option<u64>,
+    pub issuer_fingerprint: Option<String>,
+    pub issuer_peer_id: Option<String>,
+}
+
+/// A device that enrolled through one of this node's invitations.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RecentJoinEvent {
+    pub peer_id: String,
+    pub mutual: bool,
+    pub joined_at: u64,
 }
 
 /// Local app-control state. Tokens and invitation seeds have no Debug output.
@@ -375,6 +477,8 @@ pub struct ConsumerControl {
     bridge_registry: Arc<crate::capability_bridge::BridgeRegistry>,
     enrollment: RwLock<EnrollmentStatus>,
     enrolling: std::sync::atomic::AtomicBool,
+    /// In memory only, oldest first, at most `RECENT_JOINS_CAP` entries.
+    recent_joins: Mutex<VecDeque<RecentJoinEvent>>,
 }
 
 /// One permit owns the in-flight flag, including across cancelled futures.
@@ -450,6 +554,7 @@ impl ConsumerControl {
             bridge_registry,
             enrollment: RwLock::new(initial),
             enrolling: std::sync::atomic::AtomicBool::new(false),
+            recent_joins: Mutex::new(VecDeque::with_capacity(RECENT_JOINS_CAP)),
         }))
     }
 
@@ -605,9 +710,19 @@ impl ConsumerControl {
         }
     }
 
-    /// Create an invitation only on an authenticated local operator action.
-    /// No delegation seed is retained in the ledger.
+    /// Create a one-way invitation. See [`Self::create_invitation_with`].
     pub async fn create_invitation(&self, ttl_seconds: u64) -> Result<InvitationResponse> {
+        self.create_invitation_with(ttl_seconds, false).await
+    }
+
+    /// Create an invitation only on an authenticated local operator action.
+    /// No delegation seed is retained in the ledger. `mutual` is signed into
+    /// the descriptor: an offer that the recipient must still accept.
+    pub async fn create_invitation_with(
+        &self,
+        ttl_seconds: u64,
+        mutual: bool,
+    ) -> Result<InvitationResponse> {
         if !(1..=MAX_INVITE_TTL_SECS).contains(&ttl_seconds) {
             bail!("invitation lifetime must be within 1..=3600 seconds");
         }
@@ -620,6 +735,7 @@ impl ConsumerControl {
             delegation_key: hex(&delegation.peer_id_bytes()),
             expires_at: now + ttl_seconds,
             grant_expires_at: now + GRANT_TTL_SECS,
+            mutual,
         };
         let invitation = Invitation {
             issuer_signature: sign(&self.identity, INVITE_DOMAIN, &descriptor)?,
@@ -627,31 +743,95 @@ impl ConsumerControl {
             delegation_seed: hex(&delegation.signing_key().to_bytes()),
         };
         self.store.register_invitation(descriptor)?;
-        let bytes = serde_json::to_vec(&invitation)?;
+        let token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invitation)?);
         Ok(InvitationResponse {
             expires_at: invitation.descriptor.expires_at,
             grant_expires_at: invitation.descriptor.grant_expires_at,
-            invitation: format!("lucid://join/{}", URL_SAFE_NO_PAD.encode(bytes)),
+            invitation: format!("lucid://join/{token}"),
+            universal_url: universal_join_url(&token),
+            mutual,
         })
+    }
+
+    /// Check an invitation locally: signature, delegation key, and expiry.
+    /// Never publishes, enrolls, or touches the ledger.
+    pub fn inspect_invitation(&self, encoded: &str) -> InviteInspection {
+        match parse_invitation(encoded, unix_seconds()) {
+            Ok((invitation, _)) => {
+                let issuer_peer_id = decode_key(&invitation.descriptor.issuer)
+                    .ok()
+                    .and_then(|raw| peer_id_from_ed25519_pubkey(&raw).ok())
+                    .map(|peer| peer.to_string());
+                InviteInspection {
+                    valid: true,
+                    error: None,
+                    mutual: invitation.descriptor.mutual,
+                    expires_at: Some(invitation.descriptor.expires_at),
+                    issuer_fingerprint: issuer_fingerprint(&invitation.descriptor.issuer).ok(),
+                    issuer_peer_id,
+                }
+            }
+            Err(error) => InviteInspection {
+                valid: false,
+                error: Some(error.to_string()),
+                mutual: false,
+                expires_at: None,
+                issuer_fingerprint: None,
+                issuer_peer_id: None,
+            },
+        }
+    }
+
+    /// Devices that joined through this node's invitations, newest first.
+    pub fn recent_joins(&self) -> Vec<RecentJoinEvent> {
+        self.recent_joins
+            .lock()
+            .map(|joins| joins.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn record_join(&self, requester: &str, mutual: bool, joined_at: u64) {
+        let Some(peer) = decode_key(requester)
+            .ok()
+            .and_then(|raw| peer_id_from_ed25519_pubkey(&raw).ok())
+        else {
+            return;
+        };
+        if let Ok(mut joins) = self.recent_joins.lock() {
+            if joins.len() >= RECENT_JOINS_CAP {
+                joins.pop_front();
+            }
+            joins.push_back(RecentJoinEvent {
+                peer_id: peer.to_string(),
+                mutual,
+                joined_at,
+            });
+        }
+    }
+
+    /// Enroll one-way. See [`Self::enroll_with`].
+    pub async fn enroll(self: &Arc<Self>, encoded: &str) -> Result<EnrollmentStatus> {
+        self.enroll_with(encoded, false).await
     }
 
     /// Publish a doubly signed request, return pending promptly, and wait for
     /// the pinned issuer's exact-request approval in a bounded background task.
-    pub async fn enroll(self: &Arc<Self>, encoded: &str) -> Result<EnrollmentStatus> {
+    ///
+    /// Only when the issuer offered a mutual circle and this operator accepted
+    /// it does the request carry this device's signed grant back to the issuer.
+    /// That grant is persisted locally only when the issuer's approval arrives.
+    pub async fn enroll_with(
+        self: &Arc<Self>,
+        encoded: &str,
+        accept_mutual: bool,
+    ) -> Result<EnrollmentStatus> {
         let (invitation, delegation) = parse_invitation(encoded, unix_seconds())?;
-        let body = RequestBody {
-            schema: SCHEMA,
-            issuer: invitation.descriptor.issuer.clone(),
-            invitation_id: invitation.descriptor.id.clone(),
-            requester: hex(&self.identity.peer_id_bytes()),
-            expires_at: invitation.descriptor.expires_at,
-        };
-        let bytes = domain_bytes(REQUEST_DOMAIN, &body)?;
-        let request = EnrollmentRequest {
-            body,
-            delegation_signature: hex(&delegation.sign(&bytes).to_bytes()),
-            requester_signature: hex(&self.identity.sign(&bytes).to_bytes()),
-        };
+        let (request, reciprocal) = build_request(
+            &self.identity,
+            &invitation,
+            &delegation,
+            invitation.descriptor.mutual && accept_mutual,
+        )?;
         use std::sync::atomic::Ordering;
         if self
             .enrolling
@@ -711,7 +891,11 @@ impl ConsumerControl {
                         {
                             continue;
                         }
-                        if control.store.accept_approval(approval).is_ok() {
+                        if control
+                            .store
+                            .accept_approval(approval, reciprocal.clone())
+                            .is_ok()
+                        {
                             control.set_status("authorized", "Enrollment approved. Available models can now accept your requests.");
                         } else {
                             control.set_status(
@@ -758,9 +942,26 @@ impl ConsumerControl {
                     let Ok(request) = serde_json::from_slice::<EnrollmentRequest>(&bytes) else {
                         continue;
                     };
-                    let Ok(body) = self.store.claim(&request, unix_seconds()) else {
+                    let now = unix_seconds();
+                    let Ok(claim) = self.store.claim(&request, now) else {
                         continue;
                     };
+                    if claim.newly_granted {
+                        self.record_join(&request.body.requester, claim.mutual, now);
+                        // The joiner's reciprocal grant is now this device's own
+                        // enrollment; leave an in-flight enrollment's status alone.
+                        if claim.mutual {
+                            if let Ok(mut status) = self.enrollment.write() {
+                                if status.state != "pending" {
+                                    *status = EnrollmentStatus::new(
+                                        "authorized",
+                                        "Mutual circle active. Available models can now accept your requests.",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let body = claim.grant;
                     let Ok(approval) = (|| -> Result<Approval> {
                         Ok(Approval {
                             issuer_signature: sign(&self.identity, APPROVAL_DOMAIN, &body)?,
@@ -808,17 +1009,33 @@ fn validate_descriptor(descriptor: &InvitationDescriptor, now: u64) -> Result<()
     Ok(())
 }
 
+/// The web form of an invitation token (`lucid://join/<token>`'s payload).
+pub fn universal_join_url(token: &str) -> String {
+    format!("{UNIVERSAL_JOIN_URL}#{token}")
+}
+
+/// A short, non-secret label for an issuer: SHA-256 of its public key,
+/// first four bytes as lowercase hex.
+fn issuer_fingerprint(issuer: &str) -> Result<String> {
+    Ok(hex(&Sha256::digest(decode_key(issuer)?)[..4]))
+}
+
 fn parse_invitation(encoded: &str, now: u64) -> Result<(Invitation, SigningKey)> {
     if encoded.len() > MAX_INVITATION_BYTES {
         bail!("invitation exceeds size limit")
     }
     let text = encoded.trim();
-    let bytes = if let Some(value) = text.strip_prefix("lucid://join/") {
+    let token = INVITATION_LINK_PREFIXES
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix));
+    let bytes = if let Some(token) = token {
         URL_SAFE_NO_PAD
-            .decode(value)
+            .decode(token)
             .map_err(|_| anyhow!("invalid invitation encoding"))?
-    } else {
+    } else if text.starts_with('{') {
         text.as_bytes().to_vec()
+    } else {
+        bail!("unrecognized invitation link")
     };
     let invitation: Invitation =
         serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid invitation document"))?;
@@ -836,6 +1053,49 @@ fn parse_invitation(encoded: &str, now: u64) -> Result<(Invitation, SigningKey)>
     Ok((invitation, delegation))
 }
 
+/// A request signed by the invitation's delegation key and the requester's
+/// identity. With `mutual`, it also carries the requester's signed grant back
+/// to the issuer, bound to this invitation and to the request; that grant is
+/// returned so the caller can persist it once the issuer approves.
+fn build_request(
+    identity: &NodeIdentity,
+    invitation: &Invitation,
+    delegation: &SigningKey,
+    mutual: bool,
+) -> Result<(EnrollmentRequest, Option<ApprovalBody>)> {
+    let body = RequestBody {
+        schema: SCHEMA,
+        issuer: invitation.descriptor.issuer.clone(),
+        invitation_id: invitation.descriptor.id.clone(),
+        requester: hex(&identity.peer_id_bytes()),
+        expires_at: invitation.descriptor.expires_at,
+        mutual,
+    };
+    let bytes = domain_bytes(REQUEST_DOMAIN, &body)?;
+    let mut request = EnrollmentRequest {
+        body,
+        delegation_signature: hex(&delegation.sign(&bytes).to_bytes()),
+        requester_signature: hex(&identity.sign(&bytes).to_bytes()),
+        reciprocal_approval: None,
+    };
+    if !mutual {
+        return Ok((request, None));
+    }
+    let grant = ApprovalBody {
+        schema: SCHEMA,
+        issuer: request.body.requester.clone(),
+        invitation_id: invitation.descriptor.id.clone(),
+        requester: invitation.descriptor.issuer.clone(),
+        request_hash: request_hash(&request)?,
+        expires_at: invitation.descriptor.grant_expires_at,
+    };
+    request.reciprocal_approval = Some(Approval {
+        issuer_signature: sign(identity, APPROVAL_DOMAIN, &grant)?,
+        body: grant.clone(),
+    });
+    Ok((request, Some(grant)))
+}
+
 fn validate_request(
     request: &EnrollmentRequest,
     descriptor: &InvitationDescriptor,
@@ -846,6 +1106,7 @@ fn validate_request(
         || request.body.issuer != descriptor.issuer
         || request.body.invitation_id != descriptor.id
         || request.body.expires_at != descriptor.expires_at
+        || (request.body.mutual && !descriptor.mutual)
     {
         bail!("enrollment request does not match invitation");
     }
@@ -863,6 +1124,46 @@ fn validate_request(
         &request.requester_signature,
     )?;
     Ok(())
+}
+
+/// Fail closed on the joiner's grant back to this issuer (`owner`). It is
+/// honoured only when the request's signed `mutual` consent asks for it, the
+/// invitation offered a mutual circle, it is signed by the requester for this
+/// node, it is bound to this one-time invitation and this exact request, and
+/// its lifetime matches the invitation's grant. Any mismatch rejects the whole
+/// request; an absent grant on a one-way request is ordinary enrollment.
+fn validate_reciprocal<'a>(
+    request: &'a EnrollmentRequest,
+    descriptor: &InvitationDescriptor,
+    owner: &str,
+    now: u64,
+) -> Result<Option<&'a Approval>> {
+    let reciprocal = match (&request.reciprocal_approval, request.body.mutual) {
+        (None, false) => return Ok(None),
+        (Some(reciprocal), true) => reciprocal,
+        _ => bail!("reciprocal approval does not match the enrollment request"),
+    };
+    let body = &reciprocal.body;
+    if !descriptor.mutual
+        || body.schema != SCHEMA
+        || body.issuer != request.body.requester
+        || body.requester != owner
+        || body.requester != descriptor.issuer
+        || body.invitation_id != descriptor.id
+        || body.request_hash != base_request_hash(request)?
+        || body.expires_at != descriptor.grant_expires_at
+        || body.expires_at <= now
+        || body.expires_at > now.saturating_add(GRANT_TTL_SECS)
+    {
+        bail!("reciprocal approval does not match the invitation");
+    }
+    verify(
+        &body.issuer,
+        APPROVAL_DOMAIN,
+        body,
+        &reciprocal.issuer_signature,
+    )?;
+    Ok(Some(reciprocal))
 }
 
 fn validate_approval(
@@ -942,6 +1243,13 @@ fn approval_key(issuer: &str, id: &str, requester: &str) -> Vec<u8> {
 }
 fn request_hash(request: &EnrollmentRequest) -> Result<String> {
     Ok(hex(&Sha256::digest(domain_bytes(REQUEST_DOMAIN, request)?)))
+}
+/// The hash a reciprocal grant binds to: the signed request without the grant
+/// itself (identical to `request_hash` for a request that carries none).
+fn base_request_hash(request: &EnrollmentRequest) -> Result<String> {
+    let mut base = request.clone();
+    base.reciprocal_approval = None;
+    request_hash(&base)
 }
 fn domain_bytes<T: Serialize>(domain: &str, value: &T) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(domain, value))?)
@@ -1178,23 +1486,18 @@ mod tests {
         invitation: &str,
         identity: &NodeIdentity,
     ) -> (EnrollmentRequest, InvitationDescriptor) {
+        signed_request(invitation, identity, false)
+    }
+    /// The production builder; `mutual` is not gated on the descriptor here,
+    /// so tests can also forge a mutual request against a one-way invitation.
+    fn signed_request(
+        invitation: &str,
+        identity: &NodeIdentity,
+        mutual: bool,
+    ) -> (EnrollmentRequest, InvitationDescriptor) {
         let (invitation, delegation) = parse_invitation(invitation, unix_seconds()).unwrap();
-        let body = RequestBody {
-            schema: SCHEMA,
-            issuer: invitation.descriptor.issuer.clone(),
-            invitation_id: invitation.descriptor.id.clone(),
-            requester: hex(&identity.peer_id_bytes()),
-            expires_at: invitation.descriptor.expires_at,
-        };
-        let bytes = domain_bytes(REQUEST_DOMAIN, &body).unwrap();
-        (
-            EnrollmentRequest {
-                body,
-                delegation_signature: hex(&delegation.sign(&bytes).to_bytes()),
-                requester_signature: hex(&identity.sign(&bytes).to_bytes()),
-            },
-            invitation.descriptor,
-        )
+        let (request, _) = build_request(identity, &invitation, &delegation, mutual).unwrap();
+        (request, invitation.descriptor)
     }
 
     #[tokio::test]
@@ -1208,7 +1511,7 @@ mod tests {
         let (request, descriptor) = request_from(&invitation.invitation, &client);
         assert!(descriptor.grant_expires_at > descriptor.expires_at);
         assert!(!policy.is_authorized_submitter(&request.body.requester));
-        let grant = control.store.claim(&request, unix_seconds()).unwrap();
+        let grant = control.store.claim(&request, unix_seconds()).unwrap().grant;
         assert!(policy.is_authorized_submitter(&request.body.requester));
         let client_peer = peer_id_from_ed25519_pubkey(&client.peer_id_bytes()).unwrap();
         assert_eq!(
@@ -1220,6 +1523,7 @@ mod tests {
                 .store
                 .claim(&request, unix_seconds())
                 .unwrap()
+                .grant
                 .request_hash,
             grant.request_hash
         );
@@ -1482,7 +1786,7 @@ mod tests {
         let invitation = control.create_invitation(60).await.unwrap();
         let client = NodeIdentity::generate();
         let (request, descriptor) = request_from(&invitation.invitation, &client);
-        let body = control.store.claim(&request, unix_seconds()).unwrap();
+        let body = control.store.claim(&request, unix_seconds()).unwrap().grant;
         let approval = Approval {
             issuer_signature: sign(&issuer, APPROVAL_DOMAIN, &body).unwrap(),
             body,
@@ -1637,5 +1941,593 @@ mod tests {
             server.peer_enrollment_direction(&client_peer, &empty_policy),
             "none"
         );
+    }
+
+    fn peer(identity: &NodeIdentity) -> PeerId {
+        peer_id_from_ed25519_pubkey(&identity.peer_id_bytes()).unwrap()
+    }
+
+    fn token_of(invitation: &str) -> &str {
+        invitation.strip_prefix("lucid://join/").unwrap()
+    }
+
+    /// Drive the joiner's background approval task on a paused clock.
+    async fn wait_for_state(control: &ConsumerControl, state: &str, steps: usize) {
+        for _ in 0..steps {
+            if control.enrollment_status().state == state {
+                return;
+            }
+            tokio::time::advance(POLL_INTERVAL).await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn universal_links_parse_locally_and_reject_bad_input() {
+        let tmp = TempDir::new().unwrap();
+        let dht = Arc::new(MemoryDht::default());
+        let (control, _) = setup(NodeIdentity::generate(), Arc::clone(&dht), tmp.path());
+        let response = control.create_invitation(900).await.unwrap();
+        let token = token_of(&response.invitation);
+        assert_eq!(response.universal_url, universal_join_url(token));
+        assert_eq!(
+            response.universal_url,
+            format!("https://phasebased.net/join#{token}")
+        );
+        assert!(!response.mutual);
+        let (expected, _) = parse_invitation(&response.invitation, unix_seconds()).unwrap();
+        for link in [
+            format!("lucid://join/{token}"),
+            format!("https://phasebased.net/join#{token}"),
+            format!("https://phasebased.net/join/#{token}"),
+            format!("https://phasebased.net/join.html#{token}"),
+            format!("  https://phasebased.net/join#{token}\n"),
+        ] {
+            let (parsed, _) =
+                parse_invitation(&link, unix_seconds()).unwrap_or_else(|e| panic!("{link}: {e}"));
+            assert_eq!(parsed.descriptor.id, expected.descriptor.id);
+        }
+        let oversized = format!(
+            "https://phasebased.net/join#{}",
+            "A".repeat(MAX_INVITATION_BYTES)
+        );
+        for bad in [
+            format!("https://evil.example/join#{token}"),
+            format!("http://phasebased.net/join#{token}"),
+            format!("https://phasebased.net.evil.example/join#{token}"),
+            format!("https://phasebased.net/join?x=1#{token}"),
+            format!("https://phasebased.net/joinx#{token}"),
+            format!("https://phasebased.net/join#{token}&x"),
+            format!("https://phasebased.net/join#{token}="),
+            format!("https://phasebased.net/join#%20{token}"),
+            format!(
+                "https://phasebased.net/join#{}",
+                token.replacen('A', "+", 1)
+            ),
+            format!(
+                "https://phasebased.net/join#{}",
+                token.replacen('A', "/", 1)
+            ),
+            format!("https://phasebased.net/join#{} ", &token[..token.len() / 2]),
+            "https://phasebased.net/join#".to_string(),
+            "lucid://join/".to_string(),
+            "not an invitation".to_string(),
+            oversized,
+        ] {
+            assert!(parse_invitation(&bad, unix_seconds()).is_err(), "{bad}");
+        }
+        let error = parse_invitation(
+            &format!(
+                "https://phasebased.net/join#{}",
+                "A".repeat(MAX_INVITATION_BYTES)
+            ),
+            unix_seconds(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "invitation exceeds size limit");
+        // Parsing is local: nothing was published while checking any link.
+        assert!(dht.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_descriptor_without_mutual_deserializes_as_one_way() {
+        #[derive(Serialize)]
+        struct LegacyDescriptor<'a> {
+            schema: u32,
+            issuer: &'a str,
+            id: &'a str,
+            delegation_key: &'a str,
+            expires_at: u64,
+            grant_expires_at: u64,
+        }
+        let issuer = NodeIdentity::generate();
+        let delegation = NodeIdentity::generate();
+        let now = unix_seconds();
+        let issuer_hex = hex(&issuer.peer_id_bytes());
+        let delegation_hex = hex(&delegation.peer_id_bytes());
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let legacy = LegacyDescriptor {
+            schema: SCHEMA,
+            issuer: &issuer_hex,
+            id: &id,
+            delegation_key: &delegation_hex,
+            expires_at: now + 600,
+            grant_expires_at: now + GRANT_TTL_SECS,
+        };
+        // A v0.3.1 issuer signed exactly these bytes.
+        let signature = sign(&issuer, INVITE_DOMAIN, &legacy).unwrap();
+        let document = serde_json::json!({
+            "descriptor": legacy,
+            "issuer_signature": signature,
+            "delegation_seed": hex(&delegation.signing_key().to_bytes()),
+        });
+        assert!(!document.to_string().contains("mutual"));
+        let link = format!(
+            "lucid://join/{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&document).unwrap())
+        );
+        let (invitation, _) = parse_invitation(&link, now).unwrap();
+        assert!(!invitation.descriptor.mutual);
+        // A one-way descriptor still serializes byte-for-byte as v0.3.1 did.
+        assert_eq!(
+            domain_bytes(INVITE_DOMAIN, &invitation.descriptor).unwrap(),
+            domain_bytes(INVITE_DOMAIN, &legacy).unwrap()
+        );
+        let tmp = TempDir::new().unwrap();
+        let (control, _) = setup(
+            NodeIdentity::generate(),
+            Arc::new(MemoryDht::default()),
+            tmp.path(),
+        );
+        let inspection = control.inspect_invitation(&link);
+        assert!(inspection.valid, "{:?}", inspection.error);
+        assert!(!inspection.mutual);
+    }
+
+    #[tokio::test]
+    async fn mutual_flag_is_signed_and_cannot_be_flipped_in_transit() {
+        let tmp = TempDir::new().unwrap();
+        let (control, _) = setup(
+            NodeIdentity::generate(),
+            Arc::new(MemoryDht::default()),
+            tmp.path(),
+        );
+        for mutual in [false, true] {
+            let response = control.create_invitation_with(900, mutual).await.unwrap();
+            assert_eq!(response.mutual, mutual);
+            let (invitation, _) = parse_invitation(&response.invitation, unix_seconds()).unwrap();
+            assert_eq!(invitation.descriptor.mutual, mutual);
+            let mut document: serde_json::Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(token_of(&response.invitation))
+                    .unwrap(),
+            )
+            .unwrap();
+            document["descriptor"]["mutual"] = serde_json::json!(!mutual);
+            let flipped = format!(
+                "lucid://join/{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&document).unwrap())
+            );
+            assert!(parse_invitation(&flipped, unix_seconds()).is_err());
+            assert!(!control.inspect_invitation(&flipped).valid);
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_invitation_is_read_only_and_reveals_no_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let dht = Arc::new(MemoryDht::default());
+        let issuer = NodeIdentity::generate();
+        let (server, _) = setup(issuer.clone(), Arc::clone(&dht), &tmp.path().join("server"));
+        let (joiner, _) = setup(
+            NodeIdentity::generate(),
+            Arc::clone(&dht),
+            &tmp.path().join("joiner"),
+        );
+        let response = server.create_invitation_with(600, true).await.unwrap();
+        let (private_invitation, _) =
+            parse_invitation(&response.invitation, unix_seconds()).unwrap();
+        let ledger_before = fs::read(tmp.path().join("server/enrollment.json")).unwrap();
+        for link in [&response.invitation, &response.universal_url] {
+            let inspection = joiner.inspect_invitation(link);
+            let expected_fingerprint = hex(&Sha256::digest(issuer.peer_id_bytes())[..4]);
+            let expected_peer_id = peer_id_from_ed25519_pubkey(&issuer.peer_id_bytes())
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                inspection,
+                InviteInspection {
+                    valid: true,
+                    error: None,
+                    mutual: true,
+                    expires_at: Some(response.expires_at),
+                    issuer_fingerprint: Some(expected_fingerprint.clone()),
+                    issuer_peer_id: Some(expected_peer_id),
+                }
+            );
+            assert_eq!(expected_fingerprint.len(), 8);
+            assert!(expected_fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            let json = serde_json::to_string(&inspection).unwrap();
+            assert!(!json.contains(&private_invitation.delegation_seed));
+            assert!(!json.contains(&private_invitation.issuer_signature));
+            assert!(!json.contains(&private_invitation.descriptor.issuer));
+        }
+        // No DHT record, no ledger write, no enrollment state change.
+        assert!(dht.0.lock().unwrap().is_empty());
+        assert!(!tmp.path().join("joiner/enrollment.json").exists());
+        assert_eq!(
+            fs::read(tmp.path().join("server/enrollment.json")).unwrap(),
+            ledger_before
+        );
+        assert_eq!(joiner.enrollment_status().state, "idle");
+        assert!(!joiner.enrolling.load(std::sync::atomic::Ordering::Acquire));
+        let invalid = joiner.inspect_invitation("https://phasebased.net/join#not-a-token");
+        assert!(!invalid.valid);
+        assert!(invalid.error.is_some());
+        assert_eq!(
+            (
+                invalid.mutual,
+                invalid.expires_at,
+                invalid.issuer_fingerprint,
+                invalid.issuer_peer_id,
+            ),
+            (false, None, None, None)
+        );
+        let expired = joiner.inspect_invitation(&{
+            let (mut invitation, _) =
+                parse_invitation(&response.invitation, unix_seconds()).unwrap();
+            invitation.descriptor.expires_at = unix_seconds() - 1;
+            format!(
+                "lucid://join/{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invitation).unwrap())
+            )
+        });
+        assert!(!expired.valid);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mutual_enrollment_grants_both_directions_in_one_step() {
+        let tmp = TempDir::new().unwrap();
+        let dht = Arc::new(MemoryDht::default());
+        let issuer = NodeIdentity::generate();
+        let client = NodeIdentity::generate();
+        let (server, server_policy) =
+            setup(issuer.clone(), Arc::clone(&dht), &tmp.path().join("server"));
+        let (consumer, consumer_policy) =
+            setup(client.clone(), Arc::clone(&dht), &tmp.path().join("client"));
+        let response = server.create_invitation_with(900, true).await.unwrap();
+        assert!(response.mutual);
+        let status = consumer
+            .enroll_with(&response.universal_url, true)
+            .await
+            .unwrap();
+        assert_eq!(status.state, "pending");
+        // The joiner's grant back is not persisted before the issuer approves.
+        assert!(consumer.store.ledger.lock().unwrap().grants.is_empty());
+        assert!(!consumer_policy.is_authorized_submitter(&hex(&issuer.peer_id_bytes())));
+
+        server.poll_issued_invitations().await;
+        // The issuer records both directions atomically as soon as it claims.
+        assert_eq!(
+            server.peer_enrollment_direction(&peer(&client), &server_policy),
+            "mutual"
+        );
+        assert!(server.is_enrolled_with(&client.peer_id_bytes()));
+        assert_eq!(server.enrollment_status().state, "authorized");
+        let joins = server.recent_joins();
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0].peer_id, peer(&client).to_string());
+        assert!(joins[0].mutual);
+        assert!(joins[0].joined_at > 0);
+
+        wait_for_state(&consumer, "authorized", 10).await;
+        assert_eq!(consumer.enrollment_status().state, "authorized");
+        assert_eq!(
+            consumer.peer_enrollment_direction(&peer(&issuer), &consumer_policy),
+            "mutual"
+        );
+        assert!(consumer_policy.is_authorized_submitter(&hex(&issuer.peer_id_bytes())));
+        assert!(server_policy.is_authorized_submitter(&hex(&client.peer_id_bytes())));
+
+        // Re-polling the same request is idempotent and records no second join.
+        server.poll_issued_invitations().await;
+        assert_eq!(server.recent_joins().len(), 1);
+        assert_eq!(server.store.ledger.lock().unwrap().grants.len(), 1);
+
+        // Both directions survive a restart on both devices.
+        drop(server);
+        drop(consumer);
+        let (server, server_policy) =
+            setup(issuer.clone(), Arc::clone(&dht), &tmp.path().join("server"));
+        let (consumer, consumer_policy) =
+            setup(client.clone(), Arc::clone(&dht), &tmp.path().join("client"));
+        assert_eq!(
+            server.peer_enrollment_direction(&peer(&client), &server_policy),
+            "mutual"
+        );
+        assert_eq!(
+            consumer.peer_enrollment_direction(&peer(&issuer), &consumer_policy),
+            "mutual"
+        );
+        assert_eq!(server.enrollment_status().state, "authorized");
+        // Revocation on the joiner removes both directions for that peer.
+        let summary = consumer.revoke_peer(&peer(&issuer)).unwrap();
+        assert_eq!(summary.removed_issued_grants, 1);
+        assert_eq!(summary.removed_received_grants, 1);
+        assert_eq!(
+            consumer.peer_enrollment_direction(&peer(&issuer), &consumer_policy),
+            "none"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn declining_mutual_or_one_way_invitation_enrolls_one_way() {
+        for (offer_mutual, accept_mutual) in [(true, false), (false, true), (false, false)] {
+            let tmp = TempDir::new().unwrap();
+            let dht = Arc::new(MemoryDht::default());
+            let issuer = NodeIdentity::generate();
+            let client = NodeIdentity::generate();
+            let (server, server_policy) =
+                setup(issuer.clone(), Arc::clone(&dht), &tmp.path().join("server"));
+            let (consumer, consumer_policy) =
+                setup(client.clone(), Arc::clone(&dht), &tmp.path().join("client"));
+            let response = server
+                .create_invitation_with(900, offer_mutual)
+                .await
+                .unwrap();
+            consumer
+                .enroll_with(&response.invitation, accept_mutual)
+                .await
+                .unwrap();
+            server.poll_issued_invitations().await;
+            wait_for_state(&consumer, "authorized", 10).await;
+            let case = format!("offer={offer_mutual} accept={accept_mutual}");
+            assert_eq!(consumer.enrollment_status().state, "authorized", "{case}");
+            assert_eq!(
+                server.peer_enrollment_direction(&peer(&client), &server_policy),
+                "inbound_only",
+                "{case}"
+            );
+            assert_eq!(
+                consumer.peer_enrollment_direction(&peer(&issuer), &consumer_policy),
+                "outbound_only",
+                "{case}"
+            );
+            assert!(
+                consumer.store.ledger.lock().unwrap().grants.is_empty(),
+                "{case}"
+            );
+            assert!(
+                server.store.ledger.lock().unwrap().received.is_empty(),
+                "{case}"
+            );
+            assert_eq!(server.enrollment_status().state, "idle", "{case}");
+            let joins = server.recent_joins();
+            assert_eq!(joins.len(), 1, "{case}");
+            assert!(!joins[0].mutual, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn forged_reciprocal_approvals_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+        let issuer = NodeIdentity::generate();
+        let (control, policy) = setup(issuer.clone(), Arc::new(MemoryDht::default()), tmp.path());
+        let mutual = control.create_invitation_with(900, true).await.unwrap();
+        let other_mutual = control.create_invitation_with(900, true).await.unwrap();
+        let one_way = control.create_invitation(900).await.unwrap();
+        let client = NodeIdentity::generate();
+        let stranger = NodeIdentity::generate();
+        let now = unix_seconds();
+        let (valid, _) = signed_request(&mutual.invitation, &client, true);
+        let (other_descriptor_request, other_descriptor) =
+            signed_request(&other_mutual.invitation, &client, true);
+        let reciprocal = valid.reciprocal_approval.clone().unwrap();
+        let forge = |mutate: &dyn Fn(&mut ApprovalBody), signer: &NodeIdentity| {
+            let mut request = valid.clone();
+            let approval = request.reciprocal_approval.as_mut().unwrap();
+            mutate(&mut approval.body);
+            approval.issuer_signature = sign(signer, APPROVAL_DOMAIN, &approval.body).unwrap();
+            request
+        };
+        let mut cases: Vec<(&str, EnrollmentRequest)> = Vec::new();
+        // 1. The invitation did not offer a mutual circle.
+        cases.push(("one-way invitation, mutual request", {
+            signed_request(&one_way.invitation, &client, true).0
+        }));
+        cases.push(("one-way invitation, grafted grant", {
+            let mut request = signed_request(&one_way.invitation, &client, false).0;
+            request.reciprocal_approval = Some(reciprocal.clone());
+            request
+        }));
+        // 2. Wrong issuer, requester, or schema.
+        cases.push((
+            "issuer is not the requester",
+            forge(&|b| b.issuer = hex(&stranger.peer_id_bytes()), &stranger),
+        ));
+        cases.push((
+            "grant is not for this node",
+            forge(&|b| b.requester = hex(&stranger.peer_id_bytes()), &client),
+        ));
+        cases.push(("wrong schema", forge(&|b| b.schema = SCHEMA + 1, &client)));
+        // 3. Bound to another invitation or request (replay).
+        cases.push((
+            "other invitation id",
+            forge(&|b| b.invitation_id = other_descriptor.id.clone(), &client),
+        ));
+        cases.push(("replayed grant from another invitation", {
+            let mut request = valid.clone();
+            request.reciprocal_approval = other_descriptor_request.reciprocal_approval.clone();
+            request
+        }));
+        cases.push((
+            "other request hash",
+            forge(&|b| b.request_hash = "00".repeat(32), &client),
+        ));
+        // 4. Lifetime outside the invitation's grant window.
+        cases.push((
+            "excessive lifetime",
+            forge(&|b| b.expires_at = now + GRANT_TTL_SECS + 3600, &client),
+        ));
+        cases.push((
+            "longer than the invitation's grant",
+            forge(&|b| b.expires_at += 1, &client),
+        ));
+        cases.push((
+            "already expired",
+            forge(&|b| b.expires_at = now - 1, &client),
+        ));
+        // 5. Signature does not verify under the requester's key.
+        cases.push(("zero signature", {
+            let mut request = valid.clone();
+            request
+                .reciprocal_approval
+                .as_mut()
+                .unwrap()
+                .issuer_signature = "00".repeat(64);
+            request
+        }));
+        cases.push(("signed by another key", forge(&|_| {}, &stranger)));
+        cases.push(("signed under another domain", {
+            let mut request = valid.clone();
+            let approval = request.reciprocal_approval.as_mut().unwrap();
+            approval.issuer_signature = sign(&client, INVITE_DOMAIN, &approval.body).unwrap();
+            request
+        }));
+        // The signed request consent and the grant must agree.
+        cases.push(("stripped grant", {
+            let mut request = valid.clone();
+            request.reciprocal_approval = None;
+            request
+        }));
+        cases.push(("grant grafted onto a one-way request", {
+            let mut request = signed_request(&mutual.invitation, &client, false).0;
+            request.reciprocal_approval = Some(reciprocal.clone());
+            request
+        }));
+        for (label, request) in &cases {
+            assert!(control.store.claim(request, now).is_err(), "{label}");
+        }
+        let client_hex = hex(&client.peer_id_bytes());
+        assert!(!policy.is_authorized_submitter(&client_hex));
+        {
+            let ledger = control.store.ledger.lock().unwrap();
+            assert!(ledger.grants.is_empty());
+            assert!(ledger.received.is_empty());
+            assert!(ledger.issued.iter().all(|x| x.claimed_requester.is_none()));
+        }
+        // The untampered request still succeeds afterwards: none was consumed.
+        let claim = control.store.claim(&valid, now).unwrap();
+        assert!(claim.newly_granted && claim.mutual);
+        assert!(policy.is_authorized_submitter(&client_hex));
+        assert!(control.is_enrolled_with(&client.peer_id_bytes()));
+        assert_eq!(
+            control.peer_enrollment_direction(&peer(&client), &policy),
+            "mutual"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_mutual_enrollment_leaves_no_dangling_grant() {
+        let tmp = TempDir::new().unwrap();
+        let dht = Arc::new(MemoryDht::default());
+        let issuer = NodeIdentity::generate();
+        let client = NodeIdentity::generate();
+        let (server, _) = setup(issuer.clone(), Arc::clone(&dht), &tmp.path().join("server"));
+        let (consumer, consumer_policy) =
+            setup(client.clone(), Arc::clone(&dht), &tmp.path().join("client"));
+        let response = server.create_invitation_with(900, true).await.unwrap();
+        // The issuer never comes online to approve.
+        consumer
+            .enroll_with(&response.invitation, true)
+            .await
+            .unwrap();
+        let steps = (ENROLLMENT_DEADLINE.as_secs() / POLL_INTERVAL.as_secs()) as usize + 5;
+        wait_for_state(&consumer, "failed", steps).await;
+        assert_eq!(consumer.enrollment_status().state, "failed");
+        assert!(!consumer
+            .enrolling
+            .load(std::sync::atomic::Ordering::Acquire));
+        let issuer_hex = hex(&issuer.peer_id_bytes());
+        assert!(!consumer_policy.is_authorized_submitter(&issuer_hex));
+        assert_eq!(
+            consumer.peer_enrollment_direction(&peer(&issuer), &consumer_policy),
+            "none"
+        );
+        let ledger = consumer.store.ledger.lock().unwrap();
+        assert!(ledger.grants.is_empty());
+        assert!(ledger.received.is_empty());
+        drop(ledger);
+        assert!(!tmp.path().join("client/enrollment.json").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_of_approval_stores_neither_direction() {
+        let tmp = TempDir::new().unwrap();
+        let issuer = NodeIdentity::generate();
+        let client = NodeIdentity::generate();
+        let (server, _) = setup(
+            issuer.clone(),
+            Arc::new(MemoryDht::default()),
+            &tmp.path().join("server"),
+        );
+        let (consumer, consumer_policy) = setup(
+            client.clone(),
+            Arc::new(MemoryDht::default()),
+            &tmp.path().join("client"),
+        );
+        let response = server.create_invitation_with(900, true).await.unwrap();
+        let (invitation, delegation) =
+            parse_invitation(&response.invitation, unix_seconds()).unwrap();
+        let (request, reciprocal) = build_request(&client, &invitation, &delegation, true).unwrap();
+        let body = server.store.claim(&request, unix_seconds()).unwrap().grant;
+        let approval = Approval {
+            issuer_signature: sign(&issuer, APPROVAL_DOMAIN, &body).unwrap(),
+            body,
+        };
+        validate_approval(&approval, &request, &invitation.descriptor, unix_seconds()).unwrap();
+        // Make the joiner's atomic write fail: the ledger path is a directory.
+        fs::create_dir_all(&consumer.store.path).unwrap();
+        assert!(consumer
+            .store
+            .accept_approval(approval.clone(), reciprocal.clone())
+            .is_err());
+        assert!(!consumer.store.has_received_grant());
+        assert!(!consumer_policy.is_authorized_submitter(&hex(&issuer.peer_id_bytes())));
+        assert!(consumer.store.ledger.lock().unwrap().grants.is_empty());
+        fs::remove_dir(&consumer.store.path).unwrap();
+        consumer
+            .store
+            .accept_approval(approval, reciprocal)
+            .unwrap();
+        assert_eq!(
+            consumer.peer_enrollment_direction(&peer(&issuer), &consumer_policy),
+            "mutual"
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_joins_are_bounded_and_newest_first() {
+        let tmp = TempDir::new().unwrap();
+        let (control, _) = setup(
+            NodeIdentity::generate(),
+            Arc::new(MemoryDht::default()),
+            tmp.path(),
+        );
+        let joiners: Vec<_> = (0..RECENT_JOINS_CAP + 3)
+            .map(|_| NodeIdentity::generate())
+            .collect();
+        for (i, joiner) in joiners.iter().enumerate() {
+            control.record_join(&hex(&joiner.peer_id_bytes()), i % 2 == 0, i as u64);
+        }
+        control.record_join("not-a-key", true, 99);
+        let joins = control.recent_joins();
+        assert_eq!(joins.len(), RECENT_JOINS_CAP);
+        assert_eq!(joins[0].peer_id, peer(joiners.last().unwrap()).to_string());
+        assert_eq!(joins[0].joined_at, (RECENT_JOINS_CAP + 2) as u64);
+        assert_eq!(joins.last().unwrap().peer_id, peer(&joiners[3]).to_string());
     }
 }
