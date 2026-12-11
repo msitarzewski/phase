@@ -10,23 +10,23 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
   <p class="tagline">Simple, signed installers for Mac, Windows, and Linux.</p>
   <p class="lede">Pick your computer below, download the installer, and open LUCID. No account to create, no subscription, and every download is automatically checked to make sure it has not been tampered with.</p>
   <div class="cta">
-    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.1">Download LUCID v0.3.1</a>
+    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.2">Download LUCID v0.3.2</a>
     <a class="button" href="https://chat.phasebased.net/">Try Web Chat</a>
     <a class="button" href="help/install.html">Step-by-step install guide</a>
     <a class="button" href="help/first-chat.html">Your first chat</a>
   </div>
-  <p class="facts">Latest stable release: v0.3.1 · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux · Multi-region relays &amp; localized web gateways (US + EU)</p>
+  <p class="facts">Latest stable release: v0.3.2 · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux · Multi-region relays &amp; localized web gateways (US + EU)</p>
 </header>
 
 <section class="band" id="downloads">
   <h2>Choose your computer</h2>
-  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.1</code></strong> (<a href="#v031">read what's new in <code>v0.3.1</code></a>).</p>
+  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.2</code></strong> (<a href="#v032">read what's new in <code>v0.3.2</code></a>).</p>
 
   <div class="grid">
     <div class="card">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg></span>
       <h3>Mac (Apple Silicon) <span class="pill ok">Desktop + CLI</span></h3>
-      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.1_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
+      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.2_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app</code></div>
     </div>
 
@@ -65,10 +65,22 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.1</code></strong> (Latest Stable Release) and earlier <code>v0.3.0</code> / <code>v0.2.0</code> milestones.</p>
+  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.2</code></strong> (Latest Stable Release) and earlier <code>v0.3.1</code> / <code>v0.3.0</code> / <code>v0.2.0</code> milestones.</p>
+
+  <article class="release-entry" id="v032">
+    <h3>LUCID <code>v0.3.2</code> <span class="pill ok">Latest Stable Release · v0.3.2</span></h3>
+    <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Verified Linux) · December 2026</p>
+    <p>One-step Trusted Circle pairing, universal zero-knowledge join links, unified Sharing controls, Public Pool auto load balancing, and Desktop multimodal polish:</p>
+    <ul class="list">
+      <li><strong>Zero-Knowledge Universal Join Links &amp; 1-Step Mutual Circle Pairing:</strong> Share clickable <code>https://phasebased.net/join#…</code> links where the invite token stays strictly in the browser fragment (never sent to the server, stripped via <code>history.replaceState</code>, SHA-256 CSP). Pair two devices bidirectionally in a single fail-closed handshake with canonical <code>12D3KooW…</code> PeerId preview, explicit default-deny opt-in consent, live inviter join toasts, a 3-step joiner progress stepper, and 1-click <strong>Send Return Invite</strong>.</li>
+      <li><strong>Unified 1-Switch <code>Settings → Sharing</code> Card:</strong> Clear live sharing truth summary with 1-switch <strong>Private</strong>, <strong>Trusted Circle</strong>, and <strong>Public Pool</strong> audience cards plus a collapsible Fine-tune drawer and unconditional Private mode off-patch.</li>
+      <li><strong>Public Pool Auto Load Balancing &amp; Verifiable Receipt Provenance:</strong> Server-side <code>"model": "auto"</code> cross-model load balancer with soft KV-cache stickiness and passive backpressure, clickable 12-locale Receipt Provenance drawer with sanitized JSON export, formal <a href="https://github.com/msitarzewski/phase/blob/main/docs/RECEIPT-SPEC.md"><code>RECEIPT-SPEC.md</code></a>, verified deterministic math/UTC helpers, Hindi &amp; Marathi localization, hover-toggle Brave/Tavily search pill, and opt-in <code>--enable-web-gateway</code> for community relays.</li>
+      <li><strong>Desktop Chat, Image Mesh &amp; Sharded Provenance Fixes:</strong> Persisted <code>chat_image_tool_enabled</code> preference (keeps LUMEN and bridged Racksworth image generators visible in the Mesh pill across restarts while preserving per-call consent), honest <code>Trusted Circle · Sharded · Local</code> provenance for local-coordinator RPC sharding, and Gemma 4 tool-response name pairing with a strict allowlisted ReAct JSON echo guard.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v031">
-    <h3>LUCID <code>v0.3.1</code> <span class="pill ok">Latest Stable Release · v0.3.1</span></h3>
+    <h3>LUCID <code>v0.3.1</code> <span class="pill">Previous stable · v0.3.1</span></h3>
     <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Verified Linux) · December 2026</p>
     <p>Day-0 first-run onboarding polish, Desktop Public Pool catalog fix, and 10-language localized Web Chat Gateways:</p>
     <ul class="list">
