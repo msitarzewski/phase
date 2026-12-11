@@ -105,6 +105,10 @@ pub struct ChatMessage {
     tool_calls: Option<Vec<ChatToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+    /// Function name for `role: "tool"` results (required by Gemma 4 and other
+    /// Jinja chat templates to pair tool responses with their calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -418,6 +422,7 @@ fn earned_verification(
 ) -> &'static str {
     let earned = match (route, claimed) {
         (_, "unknown") | ("local", "local") => true,
+        ("trusted-circle-sharded", "local") => receipt_verified != Some(false),
         ("trusted-circle", "receipt-verified" | "spot-checked")
         | ("trusted-circle-sharded", "receipt-verified")
         | ("public-pool", "receipt-verified" | "spot-checked") => receipt_verified == Some(true),
@@ -444,6 +449,7 @@ fn strip_tool_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .map(|mut message| {
             message.tool_calls = None;
             message.tool_call_id = None;
+            message.name = None;
             message
         })
         .filter(|message| {
@@ -1905,6 +1911,8 @@ mod tests {
             ("trusted-circle", "canary-qualified", Some(true), "unknown"),
             ("trusted-circle", "spot-checked", Some(true), "spot-checked"),
             ("trusted-circle", "receipt-verified", Some(false), "unknown"),
+            ("trusted-circle-sharded", "local", None, "local"),
+            ("trusted-circle-sharded", "local", Some(false), "unknown"),
             (
                 "trusted-circle-sharded",
                 "spot-checked",
@@ -2031,6 +2039,7 @@ mod tests {
             images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
+            name: None,
         }
     }
 

@@ -6,6 +6,7 @@ import { describe, test } from "node:test";
 import {
   PUBLIC_POOL_DISCLOSURE,
   earnedVerification,
+  extractLeakedReActToolCall,
   isPublicPoolChat,
   mergeTurnEvidence,
   normalizeEvidence,
@@ -92,6 +93,8 @@ describe("verification must be earned", () => {
       ["trusted-circle", "canary-qualified", true, "unknown"],
       ["trusted-circle", "spot-checked", true, "spot-checked"],
       ["trusted-circle", "receipt-verified", false, "unknown"],
+      ["trusted-circle-sharded", "local", null, "local"],
+      ["trusted-circle-sharded", "local", false, "unknown"],
       ["trusted-circle-sharded", "receipt-verified", true, "receipt-verified"],
       ["trusted-circle-sharded", "spot-checked", true, "unknown"],
       ["unknown", "receipt-verified", true, "unknown"],
@@ -253,5 +256,63 @@ describe("turn evidence merge", () => {
     assert.equal(mergeTurnEvidence(null, local), local);
     assert.equal(mergeTurnEvidence(local, null), local);
     assert.equal(mergeTurnEvidence(undefined, undefined), null);
+  });
+});
+
+describe("extractLeakedReActToolCall", () => {
+  const allowed = new Set(["generate_image", "mesh_generate_video"]);
+
+  test("parses Gemma 4 ReAct JSON with stringified action_input", () => {
+    const leaked = `{
+  "action": "generate_image",
+  "action_input": "{ \\"prompt\\": \\"A mosquito on a sewing needle\\" }"
+}`;
+    const call = extractLeakedReActToolCall(leaked, allowed);
+    assert.deepEqual(call, {
+      id: "react-generate_image",
+      function: {
+        name: "generate_image",
+        arguments: { prompt: "A mosquito on a sewing needle" },
+      },
+    });
+  });
+
+  test("parses fenced JSON and object action_input or name/arguments", () => {
+    const fenced = "```json\n{\"action\":\"mesh_generate_video\",\"action_input\":{\"prompt\":\"waves\",\"duration_seconds\":5}}\n```";
+    assert.deepEqual(extractLeakedReActToolCall(fenced, allowed), {
+      id: "react-mesh_generate_video",
+      function: {
+        name: "mesh_generate_video",
+        arguments: { prompt: "waves", duration_seconds: 5 },
+      },
+    });
+    const named = "{\"name\":\"generate_image\",\"arguments\":{\"prompt\":\"cat\"}}";
+    assert.deepEqual(extractLeakedReActToolCall(named, allowed)?.function, {
+      name: "generate_image",
+      arguments: { prompt: "cat" },
+    });
+  });
+
+  test("rejects unoffered tools, extra keys, prose, and malformed inner JSON", () => {
+    assert.equal(
+      extractLeakedReActToolCall('{"action":"run_shell","action_input":"{}"}', allowed),
+      null,
+    );
+    assert.equal(
+      extractLeakedReActToolCall('Here is an example: {"action":"generate_image","action_input":"{}"}', allowed),
+      null,
+    );
+    assert.equal(
+      extractLeakedReActToolCall('{"action":"generate_image","action_input":"not-json"}', allowed),
+      null,
+    );
+    assert.equal(
+      extractLeakedReActToolCall('{"action":"generate_image","action_input":"[1,2,3]"}', allowed),
+      null,
+    );
+    assert.equal(
+      extractLeakedReActToolCall('{"action":"generate_image","action_input":{},"extra":1}', allowed),
+      null,
+    );
   });
 });

@@ -130,6 +130,10 @@ fn default_chat_auto_compact() -> bool {
     true
 }
 
+fn default_chat_image_tool_enabled() -> bool {
+    true
+}
+
 /// A missing, corrupt or unknown stored reply length loads as the default;
 /// the context-window ceiling is applied where the limit is used.
 fn deserialize_chat_output_tokens<'de, D: serde::Deserializer<'de>>(
@@ -216,6 +220,10 @@ struct DesktopPrefs {
     /// Summarize earlier turns automatically when a chat nears its context window.
     #[serde(default = "default_chat_auto_compact")]
     chat_auto_compact: bool,
+    /// Allow Chat to offer the `generate_image` tool when LUMEN or a mesh image provider is ready.
+    /// Per-call user approval is still enforced on every image generation.
+    #[serde(default = "default_chat_image_tool_enabled")]
+    chat_image_tool_enabled: bool,
     #[serde(default)]
     theme: ThemePreference,
     #[serde(default)]
@@ -255,6 +263,7 @@ impl Default for DesktopPrefs {
             llama_kv_cache_q8: false,
             chat_max_output_tokens: default_chat_output_tokens(),
             chat_auto_compact: default_chat_auto_compact(),
+            chat_image_tool_enabled: default_chat_image_tool_enabled(),
             theme: ThemePreference::System,
             save_chat_history: false,
             window_width: None,
@@ -985,6 +994,8 @@ struct SettingsPatch {
     chat_max_output_tokens: Option<u32>,
     #[serde(skip_serializing)]
     chat_auto_compact: Option<bool>,
+    #[serde(skip_serializing)]
+    chat_image_tool_enabled: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -1849,6 +1860,10 @@ async fn build_overview(app: &AppHandle, ctrl: &AppController) -> Result<serde_j
             "chat_auto_compact".to_string(),
             serde_json::json!(prefs.chat_auto_compact),
         );
+        obj.insert(
+            "chat_image_tool_enabled".to_string(),
+            serde_json::json!(prefs.chat_image_tool_enabled),
+        );
         let (active_storage_dir, storage_is_custom) = prefs.effective_artifact_dir(&ctrl.state_dir);
         obj.insert(
             "model_storage_dir".to_string(),
@@ -2401,8 +2416,13 @@ async fn update_settings(
     if let Some(auto_compact) = settings.chat_auto_compact {
         next.chat_auto_compact = auto_compact;
     }
-    let save_local_prefs =
-        update_chat_url || output_changed || settings.chat_auto_compact.is_some();
+    if let Some(image_tool) = settings.chat_image_tool_enabled {
+        next.chat_image_tool_enabled = image_tool;
+    }
+    let save_local_prefs = update_chat_url
+        || output_changed
+        || settings.chat_auto_compact.is_some()
+        || settings.chat_image_tool_enabled.is_some();
 
     let ov = if prefs_restart {
         let app = &app;
@@ -4466,6 +4486,7 @@ mod tests {
         let prefs: DesktopPrefs = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(prefs.chat_max_output_tokens, 4096);
         assert!(prefs.chat_auto_compact);
+        assert!(prefs.chat_image_tool_enabled);
         for value in [
             serde_json::json!(0),
             serde_json::json!(3000),
@@ -4482,13 +4503,16 @@ mod tests {
         let mut saved = legacy;
         saved["chat_max_output_tokens"] = serde_json::json!(16384);
         saved["chat_auto_compact"] = serde_json::json!(false);
+        saved["chat_image_tool_enabled"] = serde_json::json!(false);
         let prefs: DesktopPrefs = serde_json::from_value(saved).unwrap();
         assert_eq!(prefs.chat_max_output_tokens, 16384);
         assert!(!prefs.chat_auto_compact);
+        assert!(!prefs.chat_image_tool_enabled);
         let round_trip: DesktopPrefs =
             serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
         assert_eq!(round_trip.chat_max_output_tokens, 16384);
         assert!(!round_trip.chat_auto_compact);
+        assert!(!round_trip.chat_image_tool_enabled);
     }
 
     #[test]
@@ -4496,10 +4520,12 @@ mod tests {
         let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
             "chat_max_output_tokens": 8192,
             "chat_auto_compact": false,
+            "chat_image_tool_enabled": false,
         }))
         .unwrap();
         assert_eq!(patch.chat_max_output_tokens, Some(8192));
         assert_eq!(patch.chat_auto_compact, Some(false));
+        assert_eq!(patch.chat_image_tool_enabled, Some(false));
         assert!(patch.daemon_payload().unwrap().is_none());
     }
 

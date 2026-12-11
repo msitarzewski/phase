@@ -76,10 +76,13 @@
   });
   let lumenLoading = $state(false);
   let lumenError = $state<string | null>(null);
-  let lumenToolsEnabled = $state(false);
+  let pendingImageToolEnabled = $state<boolean | null>(null);
   let lumenRefreshKey = $state(0);
 
   let overview = $state<OverviewPayload | null>(null);
+  let lumenToolsEnabled = $derived(
+    pendingImageToolEnabled ?? overview?.status.chat_image_tool_enabled ?? true,
+  );
   let loading = $state(true);
   let bootError = $state<string | null>(null);
   let replacingEngine = $state(false);
@@ -1869,6 +1872,21 @@
       await refresh(true);
     } finally {
       pendingAutoCompact = null;
+    }
+  }
+
+  async function handleChatImageToolChange(enabled: boolean) {
+    pendingImageToolEnabled = enabled;
+    lumenError = null;
+    try {
+      const status = await lucidApi.updateSettings({ chat_image_tool_enabled: enabled });
+      if (overview) overview = { ...overview, status };
+      showToast(enabled ? "Chat image generation enabled" : "Chat image generation disabled");
+    } catch (err) {
+      lumenError = err instanceof Error ? err.message : String(err);
+      await refresh(true);
+    } finally {
+      pendingImageToolEnabled = null;
     }
   }
 
@@ -6245,7 +6263,7 @@
                 onStatus={handleLumenStatusUpdate}
                 disabled={lumenLoading}
                 chatImageToolEnabled={lumenToolsEnabled}
-                onToggleChatImageTool={(enabled) => (lumenToolsEnabled = enabled)}
+                onToggleChatImageTool={(enabled) => void handleChatImageToolChange(enabled)}
                 onManageModels={() => {
                   showSettingsModal = false;
                   handleOpenModels("images");

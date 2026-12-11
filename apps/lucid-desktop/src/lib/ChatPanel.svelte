@@ -26,6 +26,7 @@
     chooseImageBackend,
     collectCapabilityInputs,
     displayProviderName,
+    extractLeakedReActToolCall,
     heldChatFileBytes,
     imageCommandAttachmentProblem,
     isPublicPoolChat,
@@ -2827,6 +2828,7 @@
       const effectiveLocalOnly = consumerMode ? false : localOnly;
       let cancelled = false;
       let doneReason: string | null = null;
+      const executedToolNames = new Set<string>();
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         // Checked every round: a first reply from the pool makes the chat public.
@@ -2858,6 +2860,12 @@
           null;
 
         let roundText = "";
+        const contentBeforeRound = assistant.content;
+        const offeredToolNames = new Set<string>();
+        for (const entry of roundTools) {
+          const fnName = (entry as { function?: { name?: unknown } })?.function?.name;
+          if (typeof fnName === "string" && fnName) offeredToolNames.add(fnName);
+        }
         // Earlier rounds and the reply being continued; this round's chunks
         // are replaced by its terminal evidence.
         const priorEvidence = assistant.evidence ?? null;
@@ -2924,18 +2932,45 @@
           }
         }
 
+        const replyRoute = reply.evidence?.route ?? "unknown";
+        const leakedCall =
+          offeredToolNames.size > 0
+            ? extractLeakedReActToolCall(roundText, offeredToolNames)
+            : null;
+        let effectiveToolCalls = reply.tool_calls ?? [];
+
+        if (effectiveToolCalls.length > 0 && leakedCall) {
+          // Model emitted both native tool_calls and a raw ReAct JSON echo;
+          // hide the redundant JSON block from the chat bubble.
+          assistant.content = contentBeforeRound;
+          roundText = "";
+        } else if (effectiveToolCalls.length === 0 && leakedCall) {
+          if (executedToolNames.has(leakedCall.function.name)) {
+            // Post-tool duplicate echo (e.g. Gemma 4 echoing its own
+            // `generate_image` ReAct JSON after the artifact already rendered).
+            assistant.content = contentBeforeRound;
+            break;
+          }
+          if (!publicRequest && !publicPoolChat && routePermitsLocalTools(replyRoute)) {
+            // Promote allowlisted ReAct JSON slip into the standard tool-call
+            // pipeline (still gated by approval modal & argument validation).
+            assistant.content = contentBeforeRound;
+            roundText = "";
+            effectiveToolCalls = [{ ...leakedCall, id: `${leakedCall.id}-${round}` }];
+          }
+        }
+
         // If no verified tool calls were requested, we're done!
-        if (!reply.tool_calls || reply.tool_calls.length === 0) {
+        if (effectiveToolCalls.length === 0) {
           break;
         }
 
         // Nothing runs on this device for a Public Pool or unverified reply:
         // no approval prompt, no auto-approval, and no result goes back.
-        const replyRoute = reply.evidence?.route ?? "unknown";
         if (publicRequest || publicPoolChat || !routePermitsLocalTools(replyRoute)) {
           assistant.toolActivities = [
             ...(assistant.toolActivities ?? []),
-            ...reply.tool_calls.map((call, i) => ({
+            ...effectiveToolCalls.map((call, i) => ({
               id: call.id || `${round}-refused-${i}`,
               name: call.function.name,
               arguments: call.function.arguments,
@@ -2951,10 +2986,10 @@
         wireMessages.push({
           role: "assistant",
           content: roundText,
-          tool_calls: reply.tool_calls,
+          tool_calls: effectiveToolCalls,
         });
 
-        for (const call of reply.tool_calls) {
+        for (const call of effectiveToolCalls) {
           if (destroyed || request.signal.aborted) {
             cancelled = true;
             break;
@@ -3095,9 +3130,11 @@
             }
           }
 
+          executedToolNames.add(call.function.name);
           wireMessages.push({
             role: "tool",
             tool_call_id: call.id,
+            name: call.function.name,
             content: toolResultText,
           });
         }

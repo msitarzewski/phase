@@ -23,6 +23,8 @@ export interface ChatRequestMessage {
   images?: string[];
   tool_calls?: ChatToolCall[];
   tool_call_id?: string;
+  /** Function name for `role: "tool"` messages (needed by Gemma 4 and similar Jinja templates). */
+  name?: string;
 }
 
 /** `X-Lucid-Route`: who ran a reply. */
@@ -145,7 +147,9 @@ export function earnedVerification(
   let earned: boolean;
   switch (claimed) {
     case "local":
-      earned = route === "local";
+      earned =
+        route === "local" ||
+        (route === "trusted-circle-sharded" && receiptVerified !== false);
       break;
     case "receipt-verified":
       earned = (remote || route === "trusted-circle-sharded") && receiptVerified === true;
@@ -2009,6 +2013,82 @@ export async function runCapabilityWithConsent(
 }
 
 const MAX_TOOL_TEXT = 12_000;
+
+/**
+ * Recognizes a standalone leaked ReAct / JSON tool-call envelope that some
+ * local models (e.g. Gemma 4 QAT under large tool lists) emit as plain text
+ * instead of native structured `tool_calls`:
+ *   `{ "action": "<tool>", "action_input": { ... } | "{ ... }" }`
+ *   `{ "name": "<tool>", "arguments": { ... } | "{ ... }" }`
+ *
+ * Strictly allowlisted: triggers ONLY when the entire trimmed round text
+ * (optionally wrapped in a single markdown code fence) is one JSON object with
+ * those exact keys and a tool name present in `allowedToolNames`.
+ */
+export function extractLeakedReActToolCall(
+  rawText: string,
+  allowedToolNames: ReadonlySet<string>,
+): ChatToolCall | null {
+  if (allowedToolNames.size === 0) return null;
+  let trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const fence = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
+  if (fence) trimmed = fence[1].trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+
+  const keys = Object.keys(parsed);
+  let nameVal: unknown;
+  let inputVal: unknown;
+  if (keys.length === 2 && keys.includes("action") && keys.includes("action_input")) {
+    nameVal = parsed.action;
+    inputVal = parsed.action_input;
+  } else if (keys.length === 2 && keys.includes("name") && keys.includes("arguments")) {
+    nameVal = parsed.name;
+    inputVal = parsed.arguments;
+  } else {
+    return null;
+  }
+
+  if (typeof nameVal !== "string" || !allowedToolNames.has(nameVal)) return null;
+
+  let argsObj: Record<string, unknown>;
+  if (typeof inputVal === "string") {
+    const inner = inputVal.trim();
+    if (!inner) {
+      argsObj = {};
+    } else {
+      try {
+        const innerParsed = JSON.parse(inner);
+        if (!isRecord(innerParsed)) return null;
+        argsObj = innerParsed;
+      } catch {
+        return null;
+      }
+    }
+  } else if (isRecord(inputVal)) {
+    argsObj = inputVal;
+  } else if (inputVal === null || inputVal === undefined) {
+    argsObj = {};
+  } else {
+    return null;
+  }
+
+  return {
+    id: `react-${nameVal}`,
+    function: {
+      name: nameVal,
+      arguments: argsObj,
+    },
+  };
+}
 
 /** What the chat model learns from a finished capability call. */
 export function capabilityToolResult(artifact: CapabilityArtifact, ref: string | null): string {
