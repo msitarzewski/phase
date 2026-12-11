@@ -427,6 +427,18 @@ main {
 .key-warn[hidden] { display:none; }
 .key-warn-text { margin:0; color:var(--text); line-height:1.45; }
 .key-ack { display:flex; align-items:center; gap:7px; font-weight:650; color:var(--text); cursor:pointer; user-select:none; }
+.key-chat-bar {
+  display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;
+  padding:8px 10px; border-radius:11px; border:1px solid var(--border-strong); background:var(--void);
+}
+.key-chat-bar[hidden] { display:none; }
+.key-chat-toggle { display:flex; align-items:center; gap:7px; font-weight:600; color:var(--text); cursor:pointer; user-select:none; }
+.key-chat-toggle input { accent-color:var(--brand); width:14px; height:14px; margin:0; flex:0 0 auto; cursor:pointer; }
+.key-chat-btn {
+  border:1px solid var(--border-strong); background:var(--surface); color:var(--text);
+  padding:5px 10px; border-radius:9px; font-size:12px; font-weight:600;
+}
+.key-chat-btn:hover { background:var(--surface-2); border-color:var(--text-dim); }
 .key-note { margin:0; color:var(--text-dim); line-height:1.45; }
 
 .composer {
@@ -622,6 +634,13 @@ footer a:hover { text-decoration:underline; }
     </section>
     <div class="dock">
       <div id="web-key-panel" class="key-panel" hidden>
+        <div id="key-chat-bar" class="key-chat-bar" hidden>
+          <label class="key-chat-toggle">
+            <input id="use-key-chat" type="checkbox" checked>
+            <span id="use-key-chat-label" data-i18n="useKeyForChat">Use saved key for this chat</span>
+          </label>
+          <button id="toggle-key-chat" class="key-chat-btn" type="button" data-i18n="disableKeyForChat">Disable for this chat</button>
+        </div>
         <div class="key-row">
           <label for="search-provider" hidden data-i18n="searchProvider">Search provider</label>
           <select id="search-provider" aria-label="Search API provider" data-i18n-aria="searchProvider">
@@ -694,6 +713,7 @@ const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), expo
 const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
 const persistKeyEl = byId("persist-key"), persistKeyWarn = byId("persist-key-warn"), persistKeyAckEl = byId("persist-key-ack");
+const keyChatBar = byId("key-chat-bar"), useKeyChatEl = byId("use-key-chat"), useKeyChatLabel = byId("use-key-chat-label"), toggleKeyChatBtn = byId("toggle-key-chat");
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
 const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
@@ -707,7 +727,7 @@ let provSeq = 0;
 let currentChatId = null;
 let lastHealth = null;
 let controller = null, loaded = false, webEnabled = false;
-let searchKey = "", searchProvider = "brave", searchKeyPersisted = false;
+let searchKey = "", searchProvider = "brave", searchKeyPersisted = false, searchKeyEnabled = true;
 let saveChatsEnabled = false;
 let dbPromise = null;
 const textLimit = 16384;
@@ -786,6 +806,9 @@ const I18N = {
     rememberKeyBrowser: "Remember in this browser (localStorage)",
     rememberKeyWarn: "Your search key will stay saved in this browser across restarts until you clear it. Only enable this on a personal device you control — never on a shared or public computer.",
     rememberKeyAck: "I understand — this is my personal device", saveInBrowser: "Save in browser",
+    useKeyForChat: "Use {provider} for this chat", disableKeyForChat: "Disable for this chat", enableKeyForChat: "Enable for this chat",
+    keyDisabledForChat: "{provider} disabled for this chat", keyEnabledForChat: "{provider} enabled for this chat",
+    keyOffSuffix: "Off", webOff: "Web off",
     clusterVerified: "Cluster Verified",
     clusterVerifiedTitle: "Cryptographically verified LUCID Public Pool cluster",
     pooledGpuTb: "{v} TB pooled GPU", pooledGpuGb: "{v} GB pooled GPU",
@@ -866,6 +889,9 @@ const I18N = {
     rememberKeyBrowser: "Recordar en este navegador (localStorage)",
     rememberKeyWarn: "Tu clave de búsqueda permanecerá guardada en este navegador tras reiniciar hasta que la borres. Actívalo solo en un dispositivo personal bajo tu control, nunca en un equipo compartido o público.",
     rememberKeyAck: "Entiendo — este es mi dispositivo personal", saveInBrowser: "Guardar en navegador",
+    useKeyForChat: "Usar {provider} en este chat", disableKeyForChat: "Desactivar en este chat", enableKeyForChat: "Activar en este chat",
+    keyDisabledForChat: "{provider} desactivado en este chat", keyEnabledForChat: "{provider} activado en este chat",
+    keyOffSuffix: "No", webOff: "Web desactivada",
     clusterVerified: "Clúster verificado",
     clusterVerifiedTitle: "Clúster del Pool Público de LUCID verificado criptográficamente",
     pooledGpuTb: "{v} TB de GPU compartida", pooledGpuGb: "{v} GB de GPU compartida",
@@ -946,6 +972,9 @@ const I18N = {
     rememberKeyBrowser: "Mémoriser dans ce navigateur (localStorage)",
     rememberKeyWarn: "Votre clé de recherche restera enregistrée dans ce navigateur après redémarrage jusqu'à son effacement. Activez cette option uniquement sur un appareil personnel, jamais sur un ordinateur partagé ou public.",
     rememberKeyAck: "Je comprends — c'est mon appareil personnel", saveInBrowser: "Enregistrer",
+    useKeyForChat: "Utiliser {provider} pour ce chat", disableKeyForChat: "Désactiver pour ce chat", enableKeyForChat: "Activer pour ce chat",
+    keyDisabledForChat: "{provider} désactivé pour ce chat", keyEnabledForChat: "{provider} activé pour ce chat",
+    keyOffSuffix: "Off", webOff: "Web désactivé",
     clusterVerified: "Cluster vérifié",
     clusterVerifiedTitle: "Cluster du Pool Public LUCID vérifié cryptographiquement",
     pooledGpuTb: "{v} To de GPU mutualisé", pooledGpuGb: "{v} Go de GPU mutualisé",
@@ -1026,6 +1055,9 @@ const I18N = {
     rememberKeyBrowser: "In diesem Browser merken (localStorage)",
     rememberKeyWarn: "Dein Suchschlüssel bleibt über Neustarts hinweg in diesem Browser gespeichert, bis du ihn löschst. Nur auf einem eigenen persönlichen Gerät aktivieren — niemals auf einem geteilten oder öffentlichen Computer.",
     rememberKeyAck: "Verstanden — dies ist mein persönliches Gerät", saveInBrowser: "Im Browser speichern",
+    useKeyForChat: "{provider} in diesem Chat nutzen", disableKeyForChat: "Für diesen Chat aus", enableKeyForChat: "Für diesen Chat an",
+    keyDisabledForChat: "{provider} für diesen Chat deaktiviert", keyEnabledForChat: "{provider} für diesen Chat aktiviert",
+    keyOffSuffix: "Aus", webOff: "Web aus",
     clusterVerified: "Cluster verifiziert",
     clusterVerifiedTitle: "Kryptografisch verifizierter LUCID-Public-Pool-Cluster",
     pooledGpuTb: "{v} TB gepoolte GPU", pooledGpuGb: "{v} GB gepoolte GPU",
@@ -1106,6 +1138,9 @@ const I18N = {
     rememberKeyBrowser: "Lembrar neste navegador (localStorage)",
     rememberKeyWarn: "Sua chave de busca permanecerá salva neste navegador entre reinicializações até você removê-la. Ative apenas em um dispositivo pessoal sob seu controle — nunca em um computador compartilhado ou público.",
     rememberKeyAck: "Entendi — este é meu dispositivo pessoal", saveInBrowser: "Salvar no navegador",
+    useKeyForChat: "Usar {provider} neste chat", disableKeyForChat: "Desativar neste chat", enableKeyForChat: "Ativar neste chat",
+    keyDisabledForChat: "{provider} desativado neste chat", keyEnabledForChat: "{provider} ativado neste chat",
+    keyOffSuffix: "Off", webOff: "Web desativada",
     clusterVerified: "Cluster verificado",
     clusterVerifiedTitle: "Cluster do Pool Público LUCID verificado criptograficamente",
     pooledGpuTb: "{v} TB de GPU combinada", pooledGpuGb: "{v} GB de GPU combinada",
@@ -1186,6 +1221,9 @@ const I18N = {
     rememberKeyBrowser: "Ricorda in questo browser (localStorage)",
     rememberKeyWarn: "La tua chiave di ricerca resterà salvata in questo browser tra i riavvii finché non la cancelli. Attiva questa opzione solo su un dispositivo personale sotto il tuo controllo, mai su un computer condiviso o pubblico.",
     rememberKeyAck: "Ho capito — è il mio dispositivo personale", saveInBrowser: "Salva nel browser",
+    useKeyForChat: "Usa {provider} in questa chat", disableKeyForChat: "Disattiva per questa chat", enableKeyForChat: "Attiva per questa chat",
+    keyDisabledForChat: "{provider} disattivato per questa chat", keyEnabledForChat: "{provider} attivato per questa chat",
+    keyOffSuffix: "Off", webOff: "Web disattivato",
     clusterVerified: "Cluster verificato",
     clusterVerifiedTitle: "Cluster del Pool Pubblico LUCID verificato crittograficamente",
     pooledGpuTb: "{v} TB di GPU condivisa", pooledGpuGb: "{v} GB di GPU condivisa",
@@ -1266,6 +1304,9 @@ const I18N = {
     rememberKeyBrowser: "このブラウザに記憶する（localStorage）",
     rememberKeyWarn: "検索キーは消去するまでブラウザ再起動後も保存されます。共有・公共の端末では使わず、ご自身の個人端末でのみ有効にしてください。",
     rememberKeyAck: "理解しました — 自分の個人端末です", saveInBrowser: "ブラウザに保存",
+    useKeyForChat: "このチャットで {provider} を使う", disableKeyForChat: "このチャットで無効化", enableKeyForChat: "このチャットで有効化",
+    keyDisabledForChat: "このチャットで {provider} を無効にしました", keyEnabledForChat: "このチャットで {provider} を有効にしました",
+    keyOffSuffix: "オフ", webOff: "Webオフ",
     clusterVerified: "クラスター検証済み",
     clusterVerifiedTitle: "暗号検証済みLUCIDパブリックプール・クラスター",
     pooledGpuTb: "共有GPU {v} TB", pooledGpuGb: "共有GPU {v} GB",
@@ -1346,6 +1387,9 @@ const I18N = {
     rememberKeyBrowser: "이 브라우저에 기억하기 (localStorage)",
     rememberKeyWarn: "검색 키는 지울 때까지 브라우저를 재시작해도 계속 저장됩니다. 공용 컴퓨터가 아닌 본인의 개인 기기에서만 사용하세요.",
     rememberKeyAck: "이해했습니다 — 내 개인 기기입니다", saveInBrowser: "브라우저에 저장",
+    useKeyForChat: "이 채팅에서 {provider} 사용", disableKeyForChat: "이 채팅에서 끄기", enableKeyForChat: "이 채팅에서 켜기",
+    keyDisabledForChat: "이 채팅에서 {provider} 꺼짐", keyEnabledForChat: "이 채팅에서 {provider} 켜짐",
+    keyOffSuffix: "꺼짐", webOff: "웹 꺼짐",
     clusterVerified: "클러스터 검증됨",
     clusterVerifiedTitle: "암호화 검증된 LUCID 퍼블릭 풀 클러스터",
     pooledGpuTb: "공유 GPU {v} TB", pooledGpuGb: "공유 GPU {v} GB",
@@ -1426,6 +1470,9 @@ const I18N = {
     rememberKeyBrowser: "在此浏览器中记住（localStorage）",
     rememberKeyWarn: "在您手动清除前，搜索密钥将在浏览器重启后继续保留。请仅在您个人掌控的设备上启用，切勿在共享或公共电脑上开启。",
     rememberKeyAck: "我已了解 — 这是我的个人设备", saveInBrowser: "保存到浏览器",
+    useKeyForChat: "在当前对话中使用 {provider}", disableKeyForChat: "在当前对话中禁用", enableKeyForChat: "在当前对话中启用",
+    keyDisabledForChat: "已在当前对话中禁用 {provider}", keyEnabledForChat: "已在当前对话中启用 {provider}",
+    keyOffSuffix: "停用", webOff: "已关闭联网",
     clusterVerified: "集群已验证",
     clusterVerifiedTitle: "经加密验证的 LUCID 公共算力池集群",
     pooledGpuTb: "{v} TB 共享 GPU", pooledGpuGb: "{v} GB 共享 GPU",
@@ -1506,6 +1553,9 @@ const I18N = {
     rememberKeyBrowser: "تذكّر المفتاح في هذا المتصفح (localStorage)",
     rememberKeyWarn: "سيبقى مفتاح البحث محفوظًا في هذا المتصفح بعد إعادة التشغيل حتى تمسحه. فعّل هذا الخيار فقط على جهازك الشخصي، وليس على جهاز مشترك أو عام.",
     rememberKeyAck: "أفهم — هذا جهازي الشخصي", saveInBrowser: "حفظ في المتصفح",
+    useKeyForChat: "استخدام {provider} في هذه المحادثة", disableKeyForChat: "تعطيل لهذه المحادثة", enableKeyForChat: "تفعيل لهذه المحادثة",
+    keyDisabledForChat: "تم تعطيل {provider} لهذه المحادثة", keyEnabledForChat: "تم تفعيل {provider} لهذه المحادثة",
+    keyOffSuffix: "متوقف", webOff: "الويب متوقف",
     clusterVerified: "المجموعة موثّقة",
     clusterVerifiedTitle: "مجمع LUCID العام الموثّق بالتشفير",
     pooledGpuTb: "{v} تيرابايت GPU مشتركة", pooledGpuGb: "{v} جيجابايت GPU مشتركة",
@@ -1586,6 +1636,9 @@ const I18N = {
     rememberKeyBrowser: "इस ब्राउज़र में याद रखें (localStorage)",
     rememberKeyWarn: "जब तक आप इसे हटाते नहीं, आपकी सर्च कुंजी ब्राउज़र रीस्टार्ट के बाद भी सहेजी रहेगी। इसे केवल अपने निजी डिवाइस पर चालू करें — साझा या सार्वजनिक कंप्यूटर पर कभी नहीं।",
     rememberKeyAck: "मैं समझता हूँ — यह मेरा निजी डिवाइस है", saveInBrowser: "ब्राउज़र में सहेजें",
+    useKeyForChat: "इस चैट में {provider} उपयोग करें", disableKeyForChat: "इस चैट के लिए बंद करें", enableKeyForChat: "इस चैट के लिए चालू करें",
+    keyDisabledForChat: "इस चैट के लिए {provider} बंद किया गया", keyEnabledForChat: "इस चैट के लिए {provider} चालू किया गया",
+    keyOffSuffix: "बंद", webOff: "वेब बंद",
     clusterVerified: "क्लस्टर सत्यापित",
     clusterVerifiedTitle: "क्रिप्टोग्राफ़िक रूप से सत्यापित LUCID पब्लिक पूल क्लस्टर",
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
@@ -1666,6 +1719,9 @@ const I18N = {
     rememberKeyBrowser: "या ब्राउझरमध्ये लक्षात ठेवा (localStorage)",
     rememberKeyWarn: "तुम्ही ती साफ करेपर्यंत तुमची शोध की ब्राउझर रीस्टार्टनंतरही जतन राहील. हे फक्त तुमच्या वैयक्तिक डिव्हाइसवरच सुरू करा — सामायिक किंवा सार्वजनिक संगणकावर कधीही नाही.",
     rememberKeyAck: "मला समजले — हे माझे वैयक्तिक डिव्हाइस आहे", saveInBrowser: "ब्राउझरमध्ये जतन करा",
+    useKeyForChat: "या चॅटसाठी {provider} वापरा", disableKeyForChat: "या चॅटसाठी बंद करा", enableKeyForChat: "या चॅटसाठी सुरू करा",
+    keyDisabledForChat: "या चॅटसाठी {provider} बंद केले", keyEnabledForChat: "या चॅटसाठी {provider} सुरू केले",
+    keyOffSuffix: "बंद", webOff: "वेब बंद",
     clusterVerified: "क्लस्टर सत्यापित",
     clusterVerifiedTitle: "क्रिप्टोग्राफिकरीत्या सत्यापित LUCID पब्लिक पूल क्लस्टर",
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
@@ -1844,10 +1900,14 @@ try {
 } catch (_) {}
 if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
 if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
+function searchProviderName() {
+  return searchProvider === "tavily" ? "Tavily" : "Brave";
+}
 function syncPersistUi() {
   const wantPersist = Boolean(persistKeyEl && persistKeyEl.checked);
-  if (persistKeyWarn) persistKeyWarn.hidden = !wantPersist;
-  const acked = Boolean(persistKeyAckEl && persistKeyAckEl.checked);
+  const needsFreshAck = wantPersist && !searchKeyPersisted;
+  if (persistKeyWarn) persistKeyWarn.hidden = !needsFreshAck;
+  const acked = searchKeyPersisted || Boolean(persistKeyAckEl && persistKeyAckEl.checked);
   if (saveKeyBtn) {
     saveKeyBtn.textContent = wantPersist ? t("saveInBrowser") : t("saveForTab");
     saveKeyBtn.disabled = wantPersist && !acked;
@@ -1856,8 +1916,20 @@ function syncPersistUi() {
 function syncKeyUi() {
   if (searchProviderEl && (!webKeyPanel || webKeyPanel.hidden)) searchProviderEl.value = searchProvider;
   if (searchKeyInput && document.activeElement !== searchKeyInput && (!webKeyPanel || webKeyPanel.hidden)) searchKeyInput.value = searchKey;
-  if (webKeyBtn) webKeyBtn.classList.toggle("active", Boolean(searchKey));
-  if (webKeyLabel) webKeyLabel.textContent = searchKey ? (searchProvider === "tavily" ? "Tavily" : "Brave") : t("key");
+  const provName = searchProviderName();
+  const keyActiveNow = Boolean(searchKey) && searchKeyEnabled && webEnabled;
+  if (webKeyBtn) webKeyBtn.classList.toggle("active", keyActiveNow);
+  if (webKeyLabel) {
+    webKeyLabel.textContent = !searchKey
+      ? t("key")
+      : (searchKeyEnabled ? provName : `${provName} · ${t("keyOffSuffix")}`);
+  }
+  if (keyChatBar) keyChatBar.hidden = !searchKey;
+  if (useKeyChatEl) useKeyChatEl.checked = searchKeyEnabled;
+  if (useKeyChatLabel) useKeyChatLabel.textContent = t("useKeyForChat", {provider: provName});
+  if (toggleKeyChatBtn) {
+    toggleKeyChatBtn.textContent = searchKeyEnabled ? t("disableKeyForChat") : t("enableKeyForChat");
+  }
   syncPersistUi();
 }
 syncKeyUi();
@@ -2483,6 +2555,8 @@ function reset() {
   richTurns = [];
   lastResolvedModel = "";
   currentChatId = null;
+  searchKeyEnabled = true;
+  syncKeyUi();
   transcript.replaceChildren();
   renderEmptyHero();
   status.textContent = loaded ? "" : t("waitingModels");
@@ -2965,7 +3039,7 @@ async function chat() {
   };
   try {
     const reqHeaders = {"Content-Type":"application/json"};
-    if (useWeb && searchKey) {
+    if (useWeb && searchKey && searchKeyEnabled) {
       reqHeaders["X-Lucid-Search-Provider"] = searchProvider;
       reqHeaders["X-Lucid-Search-Key"] = searchKey;
     }
@@ -3057,8 +3131,34 @@ if (webToggle) {
   webToggle.addEventListener("click", () => {
     webEnabled = !webEnabled;
     webToggle.setAttribute("aria-pressed", webEnabled ? "true" : "false");
-    if (!controller) status.textContent = webEnabled ? (searchKey ? t("webOnTabKey") : t("webOn")) : "";
+    syncKeyUi();
+    if (!controller) {
+      status.textContent = webEnabled
+        ? (searchKey && searchKeyEnabled ? t("webOnTabKey") : t("webOn"))
+        : t("webOff");
+    }
   });
+}
+function setKeyEnabledForChat(enabled, closePanel) {
+  searchKeyEnabled = Boolean(enabled);
+  if (searchKeyEnabled && !webEnabled && webToggle) {
+    webEnabled = true;
+    webToggle.setAttribute("aria-pressed", "true");
+  }
+  syncKeyUi();
+  if (closePanel && webKeyPanel) {
+    webKeyPanel.hidden = true;
+    webKeyBtn?.setAttribute("aria-expanded", "false");
+  }
+  if (!controller) {
+    status.textContent = t(searchKeyEnabled ? "keyEnabledForChat" : "keyDisabledForChat", {provider: searchProviderName()});
+  }
+}
+if (useKeyChatEl) {
+  useKeyChatEl.addEventListener("change", () => setKeyEnabledForChat(useKeyChatEl.checked, false));
+}
+if (toggleKeyChatBtn) {
+  toggleKeyChatBtn.addEventListener("click", () => setKeyEnabledForChat(!searchKeyEnabled, true));
 }
 if (webKeyBtn && webKeyPanel) {
   webKeyBtn.addEventListener("click", () => {
@@ -3070,8 +3170,8 @@ if (webKeyBtn && webKeyPanel) {
       if (searchKeyInput) searchKeyInput.value = searchKey;
       if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
       if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
-      syncPersistUi();
-      if (searchKeyInput) searchKeyInput.focus();
+      syncKeyUi();
+      if (!searchKey && searchKeyInput) searchKeyInput.focus();
     }
   });
 }
@@ -3089,13 +3189,14 @@ if (saveKeyBtn) {
     const val = (searchKeyInput ? searchKeyInput.value : "").trim();
     const prov = searchProviderEl && searchProviderEl.value === "tavily" ? "tavily" : "brave";
     const wantPersist = Boolean(persistKeyEl && persistKeyEl.checked);
-    const acked = Boolean(persistKeyAckEl && persistKeyAckEl.checked);
+    const acked = searchKeyPersisted || Boolean(persistKeyAckEl && persistKeyAckEl.checked);
     if (val && wantPersist && !acked) {
       syncKeyUi();
       return;
     }
     searchKey = val;
     searchProvider = prov;
+    searchKeyEnabled = Boolean(val);
     try {
       if (val && wantPersist) {
         window.localStorage.setItem("lucid_search_key", val);
@@ -3131,6 +3232,7 @@ if (clearKeyBtn) {
   clearKeyBtn.addEventListener("click", () => {
     searchKey = "";
     searchKeyPersisted = false;
+    searchKeyEnabled = true;
     if (searchKeyInput) searchKeyInput.value = "";
     if (persistKeyEl) persistKeyEl.checked = false;
     if (persistKeyAckEl) persistKeyAckEl.checked = false;
