@@ -1,12 +1,34 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-10
-**Sprint**: **`v0.3.1` Stable Release & `public-pool-hardening-v0.3.2` — Day-0 Onboarding Fix, 12-Locale Web Gateways, Verified Helpers, Clickable Receipt Provenance & Server-Side `Auto` Cross-Model Load Balancing**
-**Status**: **Signed & Apple-notarized `LUCID v0.3.1` (`417a171`) is published, and `public-pool-hardening-v0.3.2` (`c7e70e8`) is merged on `main` and live on both US East ([`https://chat.phasebased.net/`](https://chat.phasebased.net/)) and EU Frankfurt ([`https://eu.chat.phasebased.net/`](https://eu.chat.phasebased.net/)) Web Chat Gateways (both relay `identity.key`s preserved).** Live `scripts/bench-gateway.py --model auto` verified `4/4 (100% receipt_verified)` with real cross-model fan-out and `0 ms` queue wait. Desktop provenance drawer updates (`ChatPanel.svelte`) are verified on `main` for the next Desktop tag (`v0.3.2`).
+**Last Updated**: 2026-12-11
+**Sprint**: **`LUCID v0.3.2` Stable Release + Phase 1 Brain-Dead Joining & Sharing + Repeatable 4-Tier Real-Inference E2E Eval Suite + Post-`v0.3.2` Polish**
+**Status**: **Signed & Apple-notarized `LUCID v0.3.2` (`5709ffe`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`.** Phase 1 Brain-Dead Joining & Sharing (`https://phasebased.net/join#<token>` zero-knowledge universal links, 1-step mutual Circle pairing, live invite stepper/banner, unified 1-switch Sharing card), 4-tier real-inference E2E eval suite (`scripts/lucid-eval.py`, 20/20 PASS across local/sharded cluster/Parallels Windows 11/live US+EU gateways), and post-`v0.3.2` fixes (`invitation_id` confirmation matching `a850637`, Desktop layout/window/Activity Monitor persistence `1e2e176`, Activity Monitor header & SVG polish `8e16169`, warm-only pooled cluster sharing docs `69f2b6c`) are merged on `main`. Both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways are live.
 
 ---
 
 ## Current Focus
+
+### `v0.3.2` Release, Phase 1 Brain-Dead Joining & Sharing, 4-Tier E2E Eval & Post-`v0.3.2` Polish (`299c2bd` → `69f2b6c`, 2026-12-11)
+
+- **Brain-Dead Joining & Sharing Phase 1 (`299c2bd`):** Zero-knowledge `https://phasebased.net/join#<token>` universal links (`site/pages/join.html`, `#fragment`-only, `no-referrer`, zero `innerHTML`), backward-compatible signed `mutual: bool` 1-step Circle pairing with explicit joiner consent (`POST /api/lucid/invite/inspect`, `accept_mutual`), live inviter join confirmation (`recent_joins` + `invitation_id` strict matching in `a850637`), live 3-step joiner stepper, and unified 1-switch Sharing card (Private / Trusted Circle / Public Pool default-OFF).
+- **Repeatable 4-Tier Real-Inference E2E Eval Suite (`41eba1f`):** Added executable `scripts/lucid-eval.py` covering `local` (14 checks), `cluster` (real 7.0 GB Gemma 4 30/70 Noise `/phase/shard-rpc/1.0.0` sharded inference), `windows` (Parallels Windows 11 cross-OS invite + Metal inference), and `web` (live US East & EU Frankfurt gateways) — **20/20 checks PASS**. Also persisted `chat_image_tool_enabled` (default `true`), fixed `Trusted Circle · Sharded · Local` provenance label, forwarded Gemma 4 `role: "tool"` `name`, and stripped/routed allowlisted ReAct tool echoes.
+- **Signed & Apple-Notarized `LUCID v0.3.2` (`5709ffe`):** Release Bundles CI passed all platforms (Linux x86_64/ARM64, Apple Silicon macOS notarized + stapled, Microsoft Azure Artifact Signed Windows x86_64 CLI + Desktop), published 10/10 assets + unified `SHA256SUMS.txt`.
+- **Post-`v0.3.2` Polish (`a850637` → `69f2b6c`):**
+  - Strict `invitation_id` matching for open Share modal confirmations (`consumer.rs`, `api.ts`, `App.svelte`, `inviteFlow.test.ts`).
+  - Persisted Desktop sidebar visibility, main window position (multi-monitor safe, Windows `-32000` filtered), and Activity Monitor visibility & geometry across `Cmd+Q` (`lib.rs`, `App.svelte`, `ChatPanel.svelte`).
+  - Activity Monitor single-line header (`Topology`, `Cancel`, compact expand icon) & fixed local GPU SVG slice label (`MonitorWindow.svelte`).
+  - Documented warm-only pooled cluster Public Pool sharing behavior (`is_warm_cluster_instance` in `worker_llama/mod.rs:1100-1121`) in Desktop `#cluster-donate-help`, `site/help/trusted-circle-sharding.md`, and `site/help/models-and-sharing.md`.
+- **Next Active Roadmap Tracks:**
+  1. **Brain-Dead Joining & Sharing — Phase 2 ("Magic Dust"):**
+     - **QR Code** in the Share modal (100% local inline SVG encoding `https://phasebased.net/join#<token>`, zero network calls).
+     - **Nearby on Wi-Fi (mDNS) + 6-Digit SAS Pairing** (reuse existing `phase-net` `mdns` discovery + Noise-authenticated session SAS confirmation → 1-step mutual Circle grants, disabled fail-closed in Tor mode).
+     - **Short Spoken Remote Pairing Codes (PAKE)** (short single-use spoken code over phone/call with SPAKE2/CPace key exchange + inviter-enforced single-attempt throttling & 5-min TTL so offline brute force is impossible).
+  2. **Pinned Keep-Warm (`pinned_cluster_models`) for Dedicated Mini-Farms & Always-Warm Public Pool Serving:**
+     - Keep warm-only (`is_warm_cluster_instance`) as the safe default for daily drivers so strangers can never cold-load or evict active work.
+     - Add explicit operator-configured `pinned_cluster_models` (CLI/config + Desktop pin toggle in Models / Cluster): auto-hydrates pinned sharded models across the Trusted Circle on boot / quorum-ready, exempts them from `idle_unload_timeout` (with automatic re-warm on helper rejoin), and keeps them continuously advertised to the Public Pool (when `public_donate_cluster_models` + helper consent are enabled) with zero cold-start TTFT and zero thrashing attack surface.
+     - *Optional follow-on:* Dedicated Farm On-Demand (`allow_public_cluster_cold_load`, default-OFF) with minimum residency cooldown (e.g. 15–30 min) and single-flight admission so unattended multi-GPU mini-farms can serve multiple large models safely.
+  3. **Cross-Gateway Load & Hardening:** Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination; cut `v0.3.3` signed Desktop release bundling post-`v0.3.2` polish + Phase 2 / Pinned Keep-Warm.
+  4. **Cross-Platform & Verification Tracks:** Native Windows/Linux LUMEN ACL qualification; Phase Boot Step 2 Linux VM image rebuild; independent correctness-evidence validator seam; Linux ARM64 VM qualification; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user).
 
 ### `v0.3.1` Day-0 Onboarding, Web Gateway Hardening & Server-Side `Auto` Load Balancing (`417a171` → `c7e70e8`, 2026-12-10)
 
