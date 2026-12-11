@@ -50,7 +50,7 @@ Sharing is off by default (`providing_enabled = false` in `node.toml`).
     --llama-server-binary /absolute/path/to/llama-server
   ```
 
-Even when Trusted Circle sharing is enabled, only peers you explicitly invite (or list in `policy.toml`'s `authorized_submitters`) can run jobs on your machine. On `main`, contributing idle GPU capacity to the **Public Community Pool** (`public_donate_enabled = false` by default) is a separate opt-in toggle that accepts strictly whole-model text-only requests and is immediately preempted whenever your own local chats or Trusted Circle peers need the GPU. See [Operator policy and safety controls](operator-policy.md).
+Even when Trusted Circle sharing is enabled, only peers you explicitly invite (or list in `policy.toml`'s `authorized_submitters`) can run jobs on your machine. Contributing idle GPU capacity to the **Public Community Pool** (`public_donate_enabled = false` by default) is a separate opt-in toggle that accepts strictly whole-model text-only requests and is immediately preempted whenever your own local chats or Trusted Circle peers need the GPU. Whole models that fit on a single GPU stay advertised to the Public Pool even when unloaded; multi-GPU pooled cluster models (`public_donate_cluster_models = true`) are advertised only while already loaded and warm across your cluster so public users cannot trigger cold multi-GPU swaps or LAN hydration storms (see [Trusted Circle sharding](trusted-circle-sharding.md#sharing-a-pooled-cluster-model-with-the-public-pool-warm-only-rule) and [Operator policy and safety controls](operator-policy.md)).
 
 ## Peer-to-peer model pull and resume
 

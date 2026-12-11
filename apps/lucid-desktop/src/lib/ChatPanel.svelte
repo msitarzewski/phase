@@ -566,7 +566,7 @@
   let openSummaryIndex = $state<number | null>(null);
 
   // Opt-in local searchable history & folders state
-  let historyOpen = $state(sidebarOpen ?? true);
+  let historyOpen = $state(true);
   $effect(() => {
     if (sidebarOpen !== undefined) {
       historyOpen = sidebarOpen;

@@ -6075,7 +6075,7 @@
                     <div>
                       <div class="row-label" id="cluster-donate-label">Share Pooled Cluster Models to Public Pool</div>
                       <div class="row-help" id="cluster-donate-help">
-                        When this device coordinates a Trusted Circle cluster, offer its pooled model to the Public Pool as one whole-model provider. Your coordinator is the single front door: strangers never reach <span class="mono">ggml-rpc</span> or your helper devices, and every reply carries one receipt signed by this device. Off by default.
+                        When this device coordinates a Trusted Circle cluster, offer its pooled model to the Public Pool as one whole-model provider while that model is warm and loaded in your cluster (so public users cannot trigger cold multi-GPU loads or evict your active model). Your coordinator is the single front door: strangers never reach <span class="mono">ggml-rpc</span> or your helper devices, and every reply carries one receipt signed by this device. Off by default.
                         {#if overview.status.public_donate_cluster_models && !overview.status.cluster_enabled}
                           Takes effect while Cluster is on.
                         {/if}

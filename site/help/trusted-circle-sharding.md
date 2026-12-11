@@ -109,6 +109,15 @@ Upstream `llama-server b12651` will silently drop an unreachable `--rpc` device 
 
 If you prefer to manage `ggml-rpc-server` yourself on the helper, pass `--shard-rpc-bridge-port <PORT>` on the helper (disabling auto-management) or `--llama-rpc-servers 127.0.0.1:<PORT>` on the coordinator for local loopback bridges.
 
+## Sharing a pooled cluster model with the Public Pool (warm-only rule)
+
+With **Share Pooled Cluster Models to Public Pool** (`public_donate_cluster_models = true` alongside `public_donate_enabled = true` and `cluster_enabled = true`), your coordinator can advertise a multi-GPU Trusted Circle model to the Public Pool (including `chat.phasebased.net`) as a single whole-model provider:
+
+- **Single front door:** Anonymous public users never connect to helper devices or `/phase/shard-rpc/*`. They submit an ordinary whole-model text request to the coordinator, which executes the sharded model inside your Trusted Circle and returns one receipt signed by the coordinator.
+- **Dual consent:** Both the coordinator (`public_donate_cluster_models = true`) and every participating helper (`public_donate_enabled = true`) must explicitly opt in.
+- **Warm-only advertisement (anti-thrashing guardrail):** Unlike whole local models that fit on a single GPU (which stay advertised to the Public Pool even when unloaded), a sharded cluster model is advertised to the Public Pool **only while it is already loaded and healthy across your cluster** (`is_warm_cluster_instance`). Selecting a sharded model in your own private chat warms it across the cluster and makes it visible on public chat; when it unloads on idle or you switch models, it cleanly drops back off public chat. This prevents strangers from triggering 30–60 s multi-GPU cold loads, gigabytes of LAN slice hydration, or evicting your active model.
+- **Preemption:** Local chats and Trusted Circle requests still preempt public work immediately.
+
 ## Inspecting GGUF layers and planning splits
 
 Use the `lucidd cluster` subcommands to inspect any local GGUF file's layer count and generate a coordinator-signed `SignedShardPartitionPlan`:
