@@ -1974,11 +1974,9 @@ function syncKeyUi() {
     webKeyMenuBtn?.setAttribute("aria-expanded", "false");
   }
   if (webKeyLabel) {
-    webKeyLabel.textContent = !hasKey
-      ? t("key")
-      : (searchKeyEnabled ? provName : `${provName} · ${t("keyOffSuffix")}`);
+    webKeyLabel.textContent = hasKey ? provName : t("key");
   }
-  if (useKeyChatEl) useKeyChatEl.checked = searchKeyEnabled;
+  if (useKeyChatEl) useKeyChatEl.checked = keyActiveNow;
   if (useKeyChatLabel) useKeyChatLabel.textContent = t("useKeyForChat", {provider: provName});
   syncPersistUi();
 }
@@ -3256,7 +3254,8 @@ if (webKeyBtn && webKeyPanel) {
         webKeyBtn.setAttribute("aria-expanded", "false");
         return;
       }
-      setKeyEnabledForChat(!searchKeyEnabled, true);
+      const keyActiveNow = Boolean(searchKey) && searchKeyEnabled && webEnabled;
+      setKeyEnabledForChat(!keyActiveNow, true);
       return;
     }
     const open = webKeyPanel.hidden;
