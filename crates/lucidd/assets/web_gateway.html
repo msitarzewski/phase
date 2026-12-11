@@ -250,6 +250,8 @@ main {
   padding:8px 12px; border-radius:12px; font-size:12px; color:var(--text-muted);
 }
 .notice p { margin:0; flex:1; line-height:1.45; }
+.notice a { color:var(--link); text-decoration:none; font-weight:600; white-space:nowrap; }
+.notice a:hover { text-decoration:underline; }
 .notice button {
   border:1px solid var(--border); background:transparent; color:var(--text-dim);
   padding:3px 9px; border-radius:7px; font-size:11.5px; font-weight:600;
@@ -571,7 +573,8 @@ textarea::placeholder { color:var(--text-dim); }
 .stop-btn:hover { border-color:var(--brand); color:var(--link); }
 .send-btn svg,.stop-btn svg { width:16px; height:16px; }
 
-footer { text-align:center; margin:8px 0 0; font-size:11.5px; color:var(--text-dim); }
+footer { text-align:center; margin:8px 0 0; font-size:11.5px; color:var(--text-dim); display:flex; flex-direction:column; gap:3px; }
+.chat-disclaimer { color:var(--text-dim); font-size:11.5px; }
 footer a { color:var(--link); text-decoration:none; }
 footer a:hover { text-decoration:underline; }
 
@@ -650,7 +653,7 @@ footer a:hover { text-decoration:underline; }
 
   <main>
     <aside id="notice" class="notice" aria-label="Privacy notice" data-i18n-aria="privacyNoticeAria">
-      <p data-i18n="privacyNotice">Zero login, zero prompt logging. Prompts run on volunteer LUCID community nodes with cryptographic receipts — volunteer providers can see your prompt; do not share sensitive data.</p>
+      <p><span data-i18n="privacyNotice">Zero login, zero prompt logging by LUCID. Chats run on volunteer community hardware with cryptographic receipts — as with any public AI service, avoid sharing private or sensitive data.</span> <a href="https://phasebased.net/security.html#public-pool" target="_blank" rel="noopener noreferrer" data-i18n="benefitsAndRisks">Benefits &amp; risks →</a></p>
       <button id="dismiss" type="button" aria-label="Dismiss privacy notice" data-i18n="close" data-i18n-aria="dismissNotice">Close</button>
     </aside>
     <div id="pool-pulse" class="pulse" hidden></div>
@@ -737,7 +740,10 @@ footer a:hover { text-decoration:underline; }
           </div>
         </div>
       </div>
-      <footer><span data-i18n="footerLead">Want private local &amp; Circle AI?</span> <a href="https://phasebased.net/releases.html" data-i18n="downloadLucid">Download LUCID</a> · <span data-i18n="gateways">Gateways:</span> <a href="https://chat.phasebased.net/" data-i18n="gwUs">US East</a> · <a href="https://eu.chat.phasebased.net/" data-i18n="gwEu">EU Frankfurt</a></footer>
+      <footer>
+        <div class="chat-disclaimer" data-i18n="chatDisclaimer">Chat will make mistakes. Fact check results.</div>
+        <div><span data-i18n="footerLead">Want private local &amp; Circle AI?</span> <a href="https://phasebased.net/releases.html" data-i18n="downloadLucid">Download LUCID</a> · <span data-i18n="gateways">Gateways:</span> <a href="https://chat.phasebased.net/" data-i18n="gwUs">US East</a> · <a href="https://eu.chat.phasebased.net/" data-i18n="gwEu">EU Frankfurt</a></div>
+      </footer>
     </div>
   </main>
 </div>
@@ -803,7 +809,9 @@ const I18N = {
     language: "Language", switchThemeAria: "Toggle light or dark theme", switchTheme: "Switch theme",
     getLucid: "Get LUCID",
     privacyNoticeAria: "Privacy notice",
-    privacyNotice: "Zero login, zero prompt logging. Prompts run on volunteer LUCID community nodes with cryptographic receipts — volunteer providers can see your prompt; do not share sensitive data.",
+    privacyNotice: "Zero login, zero prompt logging by LUCID. Chats run on volunteer community hardware with cryptographic receipts — as with any public AI service, avoid sharing private or sensitive data.",
+    benefitsAndRisks: "Benefits & risks →",
+    chatDisclaimer: "Chat will make mistakes. Fact check results.",
     close: "Close", dismissNotice: "Dismiss privacy notice", transcriptAria: "Chat transcript",
     heroTitle: "Ask the community.",
     heroSub: "Live, cryptographically verified AI on the LUCID Public Pool. No account required.",
@@ -886,7 +894,9 @@ const I18N = {
     language: "Idioma", switchThemeAria: "Cambiar tema claro u oscuro", switchTheme: "Cambiar tema",
     getLucid: "Obtener LUCID",
     privacyNoticeAria: "Aviso de privacidad",
-    privacyNotice: "Sin registro ni guardado de mensajes. Tus consultas se ejecutan en nodos voluntarios de la comunidad LUCID con recibos criptográficos — los nodos pueden ver tu mensaje; no compartas datos sensibles.",
+    privacyNotice: "Sin registro ni guardado de mensajes por parte de LUCID. Los chats se ejecutan en hardware comunitario voluntario con recibos criptográficos — como en cualquier servicio de IA público, evita compartir datos privados o sensibles.",
+    benefitsAndRisks: "Beneficios y riesgos →",
+    chatDisclaimer: "El chat puede cometer errores. Verifica los resultados.",
     close: "Cerrar", dismissNotice: "Cerrar aviso de privacidad", transcriptAria: "Conversación",
     heroTitle: "Pregunta a la comunidad.",
     heroSub: "IA en vivo verificada criptográficamente en el Pool Público de LUCID. Sin cuenta.",
@@ -969,7 +979,9 @@ const I18N = {
     language: "Langue", switchThemeAria: "Changer de thème clair ou sombre", switchTheme: "Changer de thème",
     getLucid: "Télécharger LUCID",
     privacyNoticeAria: "Avis de confidentialité",
-    privacyNotice: "Sans compte, sans journalisation. Les requêtes tournent sur des nœuds volontaires LUCID avec reçus cryptographiques — les fournisseurs voient votre message ; ne partagez aucune donnée sensible.",
+    privacyNotice: "Sans compte, sans journalisation par LUCID. Les échanges tournent sur du matériel communautaire volontaire avec reçus cryptographiques — comme tout service d'IA public, évitez de partager des données privées ou sensibles.",
+    benefitsAndRisks: "Avantages et risques →",
+    chatDisclaimer: "Le chat peut faire des erreurs. Vérifiez les résultats.",
     close: "Fermer", dismissNotice: "Fermer l'avis", transcriptAria: "Transcription",
     heroTitle: "Demandez à la communauté.",
     heroSub: "IA en direct, vérifiée cryptographiquement sur le Pool Public LUCID. Sans inscription.",
@@ -1052,7 +1064,9 @@ const I18N = {
     language: "Sprache", switchThemeAria: "Helles oder dunkles Design umschalten", switchTheme: "Design wechseln",
     getLucid: "LUCID holen",
     privacyNoticeAria: "Datenschutzhinweis",
-    privacyNotice: "Kein Login, kein Prompt-Logging. Anfragen laufen auf freiwilligen LUCID-Community-Knoten mit kryptografischen Quittungen — Anbieter können deinen Prompt sehen; keine sensiblen Daten teilen.",
+    privacyNotice: "Kein Login, kein Prompt-Logging durch LUCID. Chats laufen auf freiwilliger Community-Hardware mit kryptografischen Quittungen — vermeide wie bei jedem öffentlichen KI-Dienst private oder sensible Daten.",
+    benefitsAndRisks: "Vorteile & Risiken →",
+    chatDisclaimer: "Der Chat macht Fehler. Prüfe Ergebnisse auf Fakten.",
     close: "Schließen", dismissNotice: "Hinweis schließen", transcriptAria: "Chatverlauf",
     heroTitle: "Frag die Community.",
     heroSub: "Kryptografisch verifizierte KI live im LUCID Public Pool. Ohne Konto.",
@@ -1135,7 +1149,9 @@ const I18N = {
     language: "Idioma", switchThemeAria: "Alternar tema claro ou escuro", switchTheme: "Alternar tema",
     getLucid: "Baixar LUCID",
     privacyNoticeAria: "Aviso de privacidade",
-    privacyNotice: "Sem login, sem registro de mensagens. Seus prompts rodam em nós voluntários da comunidade LUCID com recibos criptográficos — os provedores podem ver seu prompt; não envie dados sensíveis.",
+    privacyNotice: "Sem login, sem registro de mensagens pelo LUCID. Os chats rodam em hardware voluntário da comunidade com recibos criptográficos — como em qualquer serviço público de IA, evite compartilhar dados privados ou sensíveis.",
+    benefitsAndRisks: "Benefícios e riscos →",
+    chatDisclaimer: "O chat pode cometer erros. Confira os resultados.",
     close: "Fechar", dismissNotice: "Fechar aviso", transcriptAria: "Transcrição do chat",
     heroTitle: "Pergunte à comunidade.",
     heroSub: "IA ao vivo verificada criptograficamente no Pool Público LUCID. Sem conta.",
@@ -1218,7 +1234,9 @@ const I18N = {
     language: "Lingua", switchThemeAria: "Cambia tema chiaro o scuro", switchTheme: "Cambia tema",
     getLucid: "Scarica LUCID",
     privacyNoticeAria: "Avviso sulla privacy",
-    privacyNotice: "Nessun accesso, nessun log dei prompt. I prompt girano su nodi volontari LUCID con ricevute crittografiche — i nodi possono leggere il tuo prompt; non condividere dati sensibili.",
+    privacyNotice: "Nessun accesso, nessun log dei prompt da parte di LUCID. Le chat girano su hardware volontario della community con ricevute crittografiche — come su qualsiasi servizio IA pubblico, evita di condividere dati privati o sensibili.",
+    benefitsAndRisks: "Vantaggi e rischi →",
+    chatDisclaimer: "La chat può commettere errori. Verifica i risultati.",
     close: "Chiudi", dismissNotice: "Chiudi avviso", transcriptAria: "Trascrizione chat",
     heroTitle: "Chiedi alla community.",
     heroSub: "IA dal vivo verificata crittograficamente sul Pool Pubblico LUCID. Senza account.",
@@ -1301,7 +1319,9 @@ const I18N = {
     language: "言語", switchThemeAria: "ライト・ダークテーマを切り替え", switchTheme: "テーマ切替",
     getLucid: "LUCID を入手",
     privacyNoticeAria: "プライバシー通知",
-    privacyNotice: "ログイン不要・プロンプト記録なし。プロンプトは暗号レシート付きのボランティアLUCIDノードで処理されます。ノード提供者はプロンプトを閲覧できるため、機密情報は入力しないでください。",
+    privacyNotice: "ログイン不要・LUCIDによる記録なし。チャットは暗号レシート付きのコミュニティ提供ハードウェア上で動作します。他の公開AIサービスと同様、個人情報や機密情報の入力はお控えください。",
+    benefitsAndRisks: "利点とリスク →",
+    chatDisclaimer: "チャットは誤りを犯すことがあります。結果は事実確認してください。",
     close: "閉じる", dismissNotice: "通知を閉じる", transcriptAria: "チャット内容",
     heroTitle: "コミュニティに聞く。",
     heroSub: "LUCIDパブリックプールの暗号検証済みAI。アカウント不要。",
@@ -1384,7 +1404,9 @@ const I18N = {
     language: "언어", switchThemeAria: "라이트/다크 테마 전환", switchTheme: "테마 전환",
     getLucid: "LUCID 받기",
     privacyNoticeAria: "개인정보 안내",
-    privacyNotice: "로그인 없음, 프롬프트 기록 없음. 메시지는 암호화 영수증이 포함된 자원봉사 LUCID 노드에서 실행됩니다. 제공자가 프롬프트를 볼 수 있으므로 민감한 정보는 입력하지 마세요.",
+    privacyNotice: "로그인 없음, LUCID의 프롬프트 기록 없음. 채팅은 암호화 영수증이 포함된 커뮤니티 자원봉사 하드웨어에서 실행됩니다. 모든 공개 AI 서비스와 마찬가지로 개인정보나 민감한 정보는 입력하지 마세요.",
+    benefitsAndRisks: "장점 및 위험 →",
+    chatDisclaimer: "채팅은 실수할 수 있습니다. 결과를 사실 확인하세요.",
     close: "닫기", dismissNotice: "안내 닫기", transcriptAria: "대화 내용",
     heroTitle: "커뮤니티에 물어보세요.",
     heroSub: "LUCID 퍼블릭 풀의 암호화 검증 실시간 AI. 계정 불필요.",
@@ -1467,7 +1489,9 @@ const I18N = {
     language: "语言", switchThemeAria: "切换浅色或深色主题", switchTheme: "切换主题",
     getLucid: "获取 LUCID",
     privacyNoticeAria: "隐私提示",
-    privacyNotice: "无需登录，不记录提示词。消息在带加密回执的 LUCID 社区志愿节点上运行——志愿节点可见你的提示词，请勿输入敏感信息。",
+    privacyNotice: "无需登录，LUCID 不记录提示词。对话在带加密回执的社区志愿硬件上运行——与所有公共 AI 服务一样，请勿分享隐私或敏感信息。",
+    benefitsAndRisks: "优势与风险 →",
+    chatDisclaimer: "对话可能会出错，请核实结果。",
     close: "关闭", dismissNotice: "关闭隐私提示", transcriptAria: "对话内容",
     heroTitle: "向社区提问。",
     heroSub: "由 LUCID 公共算力池驱动的实时加密验证 AI，无需账号。",
@@ -1550,7 +1574,9 @@ const I18N = {
     language: "اللغة", switchThemeAria: "تبديل المظهر الفاتح أو الداكن", switchTheme: "تبديل المظهر",
     getLucid: "احصل على LUCID",
     privacyNoticeAria: "إشعار الخصوصية",
-    privacyNotice: "دون تسجيل دخول ودون حفظ للرسائل. تعمل رسائلك على عقد LUCID تطوعية بإيصالات مشفرة — يمكن للمتطوع رؤية رسالتك؛ لا تشارك بيانات حساسة.",
+    privacyNotice: "دون تسجيل دخول ودون تسجيل للرسائل من قِبل LUCID. تعمل المحادثات على أجهزة مجتمعية تطوعية بإيصالات مشفرة — وكأي خدمة ذكاء اصطناعي عامة، تجنب مشاركة البيانات الخاصة أو الحساسة.",
+    benefitsAndRisks: "المزايا والمخاطر ←",
+    chatDisclaimer: "قد ترتكب المحادثة أخطاء. تحقّق من صحة النتائج.",
     close: "إغلاق", dismissNotice: "إغلاق إشعار الخصوصية", transcriptAria: "نص المحادثة",
     heroTitle: "اسأل المجتمع.",
     heroSub: "ذكاء اصطناعي مباشر وموثّق بالتشفير على مجمع LUCID العام. دون حساب.",
@@ -1633,7 +1659,9 @@ const I18N = {
     language: "भाषा", switchThemeAria: "लाइट या डार्क थीम बदलें", switchTheme: "थीम बदलें",
     getLucid: "LUCID पाएँ",
     privacyNoticeAria: "गोपनीयता सूचना",
-    privacyNotice: "कोई लॉगिन नहीं, कोई प्रॉम्प्ट लॉगिंग नहीं। प्रॉम्प्ट स्वयंसेवी LUCID कम्युनिटी नोड्स पर क्रिप्टोग्राफ़िक रसीदों के साथ चलते हैं — स्वयंसेवी प्रदाता आपका प्रॉम्प्ट देख सकते हैं; संवेदनशील जानकारी साझा न करें।",
+    privacyNotice: "कोई लॉगिन नहीं, LUCID द्वारा कोई प्रॉम्प्ट लॉगिंग नहीं। चैट क्रिप्टोग्राफ़िक रसीदों के साथ सामुदायिक स्वयंसेवी हार्डवेयर पर चलती है — किसी भी सार्वजनिक AI सेवा की तरह, निजी या संवेदनशील जानकारी साझा न करें।",
+    benefitsAndRisks: "फ़ायदे और जोखिम →",
+    chatDisclaimer: "चैट गलतियाँ कर सकती है। परिणामों की तथ्य-जाँच करें।",
     close: "बंद करें", dismissNotice: "गोपनीयता सूचना बंद करें", transcriptAria: "चैट ट्रांसक्रिप्ट",
     heroTitle: "कम्युनिटी से पूछें।",
     heroSub: "LUCID पब्लिक पूल पर लाइव, क्रिप्टोग्राफ़िक रूप से सत्यापित AI। बिना किसी खाते के।",
@@ -1716,7 +1744,9 @@ const I18N = {
     language: "भाषा", switchThemeAria: "लाइट किंवा डार्क थीम बदला", switchTheme: "थीम बदला",
     getLucid: "LUCID मिळवा",
     privacyNoticeAria: "गोपनीयता सूचना",
-    privacyNotice: "लॉगिन नाही, प्रॉम्प्ट लॉगिंग नाही. प्रॉम्प्ट स्वयंसेवी LUCID कम्युनिटी नोड्सवर क्रिप्टोग्राफिक पावत्यांसह चालतात — स्वयंसेवी प्रदाते तुमचा प्रॉम्प्ट पाहू शकतात; संवेदनशील माहिती शेअर करू नका.",
+    privacyNotice: "लॉगिन नाही, LUCID कडून कोणतेही प्रॉम्प्ट लॉगिंग नाही. चॅट क्रिप्टोग्राफिक पावत्यांसह सामुदायिक स्वयंसेवी हार्डवेअरवर चालते — कोणत्याही सार्वजनिक AI सेवेप्रमाणेच, खाजगी किंवा संवेदनशील माहिती शेअर करू नका.",
+    benefitsAndRisks: "फायदे आणि जोखीम →",
+    chatDisclaimer: "चॅट चुका करू शकते. परिणामांची तथ्य-तपासणी करा.",
     close: "बंद करा", dismissNotice: "गोपनीयता सूचना बंद करा", transcriptAria: "चॅट ट्रान्सक्रिप्ट",
     heroTitle: "कम्युनिटीला विचारा.",
     heroSub: "LUCID पब्लिक पूलवर थेट, क्रिप्टोग्राफिकरीत्या सत्यापित AI. कोणत्याही खात्याशिवाय.",
