@@ -427,18 +427,6 @@ main {
 .key-warn[hidden] { display:none; }
 .key-warn-text { margin:0; color:var(--text); line-height:1.45; }
 .key-ack { display:flex; align-items:center; gap:7px; font-weight:650; color:var(--text); cursor:pointer; user-select:none; }
-.key-chat-bar {
-  display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;
-  padding:8px 10px; border-radius:11px; border:1px solid var(--border-strong); background:var(--void);
-}
-.key-chat-bar[hidden] { display:none; }
-.key-chat-toggle { display:flex; align-items:center; gap:7px; font-weight:600; color:var(--text); cursor:pointer; user-select:none; }
-.key-chat-toggle input { accent-color:var(--brand); width:14px; height:14px; margin:0; flex:0 0 auto; cursor:pointer; }
-.key-chat-btn {
-  border:1px solid var(--border-strong); background:var(--surface); color:var(--text);
-  padding:5px 10px; border-radius:9px; font-size:12px; font-weight:600;
-}
-.key-chat-btn:hover { background:var(--surface-2); border-color:var(--text-dim); }
 .key-note { margin:0; color:var(--text-dim); line-height:1.45; }
 
 .composer {
@@ -530,6 +518,48 @@ textarea::placeholder { color:var(--text-dim); }
 .chip-btn.active {
   color:var(--tip); background:var(--tip-bg); border-color:var(--tip-border);
 }
+.key-wrap { position:relative; display:inline-flex; align-items:center; }
+.key-wrap.has-key .chip-btn {
+  border-start-end-radius:0; border-end-end-radius:0; padding-inline-end:8px;
+}
+.key-caret-btn {
+  display:inline-flex; align-items:center; justify-content:center;
+  border:1px solid var(--border); border-inline-start:0; background:transparent; color:var(--text-muted);
+  padding:6px 7px 6px 5px;
+  border-start-start-radius:0; border-end-start-radius:0;
+  border-start-end-radius:999px; border-end-end-radius:999px;
+  align-self:stretch;
+}
+.key-caret-btn[hidden] { display:none; }
+.key-caret-btn svg { width:12px; height:12px; flex:0 0 auto; }
+.key-caret-btn:hover { background:var(--surface-raised); color:var(--text); }
+.key-caret-btn.active {
+  color:var(--tip); background:var(--tip-bg); border-color:var(--tip-border);
+}
+.key-pop {
+  position:absolute; inset-inline-start:0; bottom:calc(100% + 8px); z-index:26;
+  min-width:215px; max-width:min(280px, 86vw);
+  background:var(--surface); border:1px solid var(--border-strong);
+  border-radius:14px; padding:6px; box-shadow:var(--shadow);
+  display:flex; flex-direction:column; gap:2px;
+}
+.key-pop[hidden] { display:none; }
+.key-pop::after {
+  content:""; position:absolute; left:0; right:0; top:100%; height:10px;
+}
+.key-pop-check {
+  display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:9px;
+  font-size:12.5px; font-weight:600; color:var(--text); cursor:pointer; user-select:none;
+}
+.key-pop-check:hover { background:var(--surface-raised); }
+.key-pop-check input { accent-color:var(--brand); width:14px; height:14px; margin:0; flex:0 0 auto; cursor:pointer; }
+.key-pop-item {
+  width:100%; border:0; background:transparent; text-align:start;
+  padding:8px 10px; border-radius:9px; font-size:12.5px; font-weight:550; color:var(--text-muted);
+  display:flex; align-items:center; gap:8px;
+}
+.key-pop-item:hover { background:var(--surface-raised); color:var(--text); }
+.key-pop-item svg { width:14px; height:14px; flex:0 0 auto; }
 #status { color:var(--text-dim); font-size:12px; white-space:nowrap; }
 .send-btn,.stop-btn {
   width:34px; height:34px; padding:0; border-radius:50%; border:0;
@@ -634,13 +664,6 @@ footer a:hover { text-decoration:underline; }
     </section>
     <div class="dock">
       <div id="web-key-panel" class="key-panel" hidden>
-        <div id="key-chat-bar" class="key-chat-bar" hidden>
-          <label class="key-chat-toggle">
-            <input id="use-key-chat" type="checkbox" checked>
-            <span id="use-key-chat-label" data-i18n="useKeyForChat">Use saved key for this chat</span>
-          </label>
-          <button id="toggle-key-chat" class="key-chat-btn" type="button" data-i18n="disableKeyForChat">Disable for this chat</button>
-        </div>
         <div class="key-row">
           <label for="search-provider" hidden data-i18n="searchProvider">Search provider</label>
           <select id="search-provider" aria-label="Search API provider" data-i18n-aria="searchProvider">
@@ -682,10 +705,26 @@ footer a:hover { text-decoration:underline; }
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
               <span data-i18n="web">Web</span>
             </button>
-            <button id="web-key-btn" class="chip-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)" data-i18n-title="keyBtnTitle">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
-              <span id="web-key-label" data-i18n="key">Key</span>
-            </button>
+            <div class="key-wrap" id="web-key-wrap">
+              <button id="web-key-btn" class="chip-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)" data-i18n-title="keyBtnTitle">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+                <span id="web-key-label" data-i18n="key">Key</span>
+              </button>
+              <button id="web-key-menu-btn" class="key-caret-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Key settings" data-i18n-aria="keySettings" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div id="web-key-pop" class="key-pop" role="menu" hidden>
+                <label class="key-pop-check">
+                  <input id="use-key-chat" type="checkbox" checked>
+                  <span id="use-key-chat-label" data-i18n="useKeyForChat">Use saved key for this chat</span>
+                </label>
+                <div class="model-menu-div"></div>
+                <button id="open-key-settings" class="key-pop-item" type="button" role="menuitem">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                  <span data-i18n="keySettings">Key settings…</span>
+                </button>
+              </div>
+            </div>
           </div>
           <div class="ctrl-right">
             <span id="status" role="status" aria-live="polite">Connecting…</span>
@@ -713,7 +752,8 @@ const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), expo
 const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
 const persistKeyEl = byId("persist-key"), persistKeyWarn = byId("persist-key-warn"), persistKeyAckEl = byId("persist-key-ack");
-const keyChatBar = byId("key-chat-bar"), useKeyChatEl = byId("use-key-chat"), useKeyChatLabel = byId("use-key-chat-label"), toggleKeyChatBtn = byId("toggle-key-chat");
+const webKeyWrap = byId("web-key-wrap"), webKeyMenuBtn = byId("web-key-menu-btn"), webKeyPop = byId("web-key-pop");
+const useKeyChatEl = byId("use-key-chat"), useKeyChatLabel = byId("use-key-chat-label"), openKeySettingsBtn = byId("open-key-settings");
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
 const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
@@ -808,7 +848,7 @@ const I18N = {
     rememberKeyAck: "I understand — this is my personal device", saveInBrowser: "Save in browser",
     useKeyForChat: "Use {provider} for this chat", disableKeyForChat: "Disable for this chat", enableKeyForChat: "Enable for this chat",
     keyDisabledForChat: "{provider} disabled for this chat", keyEnabledForChat: "{provider} enabled for this chat",
-    keyOffSuffix: "Off", webOff: "Web off",
+    keyOffSuffix: "Off", webOff: "Web off", keySettings: "Key settings…",
     clusterVerified: "Cluster Verified",
     clusterVerifiedTitle: "Cryptographically verified LUCID Public Pool cluster",
     pooledGpuTb: "{v} TB pooled GPU", pooledGpuGb: "{v} GB pooled GPU",
@@ -891,7 +931,7 @@ const I18N = {
     rememberKeyAck: "Entiendo — este es mi dispositivo personal", saveInBrowser: "Guardar en navegador",
     useKeyForChat: "Usar {provider} en este chat", disableKeyForChat: "Desactivar en este chat", enableKeyForChat: "Activar en este chat",
     keyDisabledForChat: "{provider} desactivado en este chat", keyEnabledForChat: "{provider} activado en este chat",
-    keyOffSuffix: "No", webOff: "Web desactivada",
+    keyOffSuffix: "No", webOff: "Web desactivada", keySettings: "Ajustes de clave…",
     clusterVerified: "Clúster verificado",
     clusterVerifiedTitle: "Clúster del Pool Público de LUCID verificado criptográficamente",
     pooledGpuTb: "{v} TB de GPU compartida", pooledGpuGb: "{v} GB de GPU compartida",
@@ -974,7 +1014,7 @@ const I18N = {
     rememberKeyAck: "Je comprends — c'est mon appareil personnel", saveInBrowser: "Enregistrer",
     useKeyForChat: "Utiliser {provider} pour ce chat", disableKeyForChat: "Désactiver pour ce chat", enableKeyForChat: "Activer pour ce chat",
     keyDisabledForChat: "{provider} désactivé pour ce chat", keyEnabledForChat: "{provider} activé pour ce chat",
-    keyOffSuffix: "Off", webOff: "Web désactivé",
+    keyOffSuffix: "Off", webOff: "Web désactivé", keySettings: "Paramètres de la clé…",
     clusterVerified: "Cluster vérifié",
     clusterVerifiedTitle: "Cluster du Pool Public LUCID vérifié cryptographiquement",
     pooledGpuTb: "{v} To de GPU mutualisé", pooledGpuGb: "{v} Go de GPU mutualisé",
@@ -1057,7 +1097,7 @@ const I18N = {
     rememberKeyAck: "Verstanden — dies ist mein persönliches Gerät", saveInBrowser: "Im Browser speichern",
     useKeyForChat: "{provider} in diesem Chat nutzen", disableKeyForChat: "Für diesen Chat aus", enableKeyForChat: "Für diesen Chat an",
     keyDisabledForChat: "{provider} für diesen Chat deaktiviert", keyEnabledForChat: "{provider} für diesen Chat aktiviert",
-    keyOffSuffix: "Aus", webOff: "Web aus",
+    keyOffSuffix: "Aus", webOff: "Web aus", keySettings: "Schlüssel-Einstellungen…",
     clusterVerified: "Cluster verifiziert",
     clusterVerifiedTitle: "Kryptografisch verifizierter LUCID-Public-Pool-Cluster",
     pooledGpuTb: "{v} TB gepoolte GPU", pooledGpuGb: "{v} GB gepoolte GPU",
@@ -1140,7 +1180,7 @@ const I18N = {
     rememberKeyAck: "Entendi — este é meu dispositivo pessoal", saveInBrowser: "Salvar no navegador",
     useKeyForChat: "Usar {provider} neste chat", disableKeyForChat: "Desativar neste chat", enableKeyForChat: "Ativar neste chat",
     keyDisabledForChat: "{provider} desativado neste chat", keyEnabledForChat: "{provider} ativado neste chat",
-    keyOffSuffix: "Off", webOff: "Web desativada",
+    keyOffSuffix: "Off", webOff: "Web desativada", keySettings: "Configurações da chave…",
     clusterVerified: "Cluster verificado",
     clusterVerifiedTitle: "Cluster do Pool Público LUCID verificado criptograficamente",
     pooledGpuTb: "{v} TB de GPU combinada", pooledGpuGb: "{v} GB de GPU combinada",
@@ -1223,7 +1263,7 @@ const I18N = {
     rememberKeyAck: "Ho capito — è il mio dispositivo personale", saveInBrowser: "Salva nel browser",
     useKeyForChat: "Usa {provider} in questa chat", disableKeyForChat: "Disattiva per questa chat", enableKeyForChat: "Attiva per questa chat",
     keyDisabledForChat: "{provider} disattivato per questa chat", keyEnabledForChat: "{provider} attivato per questa chat",
-    keyOffSuffix: "Off", webOff: "Web disattivato",
+    keyOffSuffix: "Off", webOff: "Web disattivato", keySettings: "Impostazioni chiave…",
     clusterVerified: "Cluster verificato",
     clusterVerifiedTitle: "Cluster del Pool Pubblico LUCID verificato crittograficamente",
     pooledGpuTb: "{v} TB di GPU condivisa", pooledGpuGb: "{v} GB di GPU condivisa",
@@ -1306,7 +1346,7 @@ const I18N = {
     rememberKeyAck: "理解しました — 自分の個人端末です", saveInBrowser: "ブラウザに保存",
     useKeyForChat: "このチャットで {provider} を使う", disableKeyForChat: "このチャットで無効化", enableKeyForChat: "このチャットで有効化",
     keyDisabledForChat: "このチャットで {provider} を無効にしました", keyEnabledForChat: "このチャットで {provider} を有効にしました",
-    keyOffSuffix: "オフ", webOff: "Webオフ",
+    keyOffSuffix: "オフ", webOff: "Webオフ", keySettings: "キー設定…",
     clusterVerified: "クラスター検証済み",
     clusterVerifiedTitle: "暗号検証済みLUCIDパブリックプール・クラスター",
     pooledGpuTb: "共有GPU {v} TB", pooledGpuGb: "共有GPU {v} GB",
@@ -1389,7 +1429,7 @@ const I18N = {
     rememberKeyAck: "이해했습니다 — 내 개인 기기입니다", saveInBrowser: "브라우저에 저장",
     useKeyForChat: "이 채팅에서 {provider} 사용", disableKeyForChat: "이 채팅에서 끄기", enableKeyForChat: "이 채팅에서 켜기",
     keyDisabledForChat: "이 채팅에서 {provider} 꺼짐", keyEnabledForChat: "이 채팅에서 {provider} 켜짐",
-    keyOffSuffix: "꺼짐", webOff: "웹 꺼짐",
+    keyOffSuffix: "꺼짐", webOff: "웹 꺼짐", keySettings: "키 설정…",
     clusterVerified: "클러스터 검증됨",
     clusterVerifiedTitle: "암호화 검증된 LUCID 퍼블릭 풀 클러스터",
     pooledGpuTb: "공유 GPU {v} TB", pooledGpuGb: "공유 GPU {v} GB",
@@ -1472,7 +1512,7 @@ const I18N = {
     rememberKeyAck: "我已了解 — 这是我的个人设备", saveInBrowser: "保存到浏览器",
     useKeyForChat: "在当前对话中使用 {provider}", disableKeyForChat: "在当前对话中禁用", enableKeyForChat: "在当前对话中启用",
     keyDisabledForChat: "已在当前对话中禁用 {provider}", keyEnabledForChat: "已在当前对话中启用 {provider}",
-    keyOffSuffix: "停用", webOff: "已关闭联网",
+    keyOffSuffix: "停用", webOff: "已关闭联网", keySettings: "密钥设置…",
     clusterVerified: "集群已验证",
     clusterVerifiedTitle: "经加密验证的 LUCID 公共算力池集群",
     pooledGpuTb: "{v} TB 共享 GPU", pooledGpuGb: "{v} GB 共享 GPU",
@@ -1555,7 +1595,7 @@ const I18N = {
     rememberKeyAck: "أفهم — هذا جهازي الشخصي", saveInBrowser: "حفظ في المتصفح",
     useKeyForChat: "استخدام {provider} في هذه المحادثة", disableKeyForChat: "تعطيل لهذه المحادثة", enableKeyForChat: "تفعيل لهذه المحادثة",
     keyDisabledForChat: "تم تعطيل {provider} لهذه المحادثة", keyEnabledForChat: "تم تفعيل {provider} لهذه المحادثة",
-    keyOffSuffix: "متوقف", webOff: "الويب متوقف",
+    keyOffSuffix: "متوقف", webOff: "الويب متوقف", keySettings: "إعدادات المفتاح…",
     clusterVerified: "المجموعة موثّقة",
     clusterVerifiedTitle: "مجمع LUCID العام الموثّق بالتشفير",
     pooledGpuTb: "{v} تيرابايت GPU مشتركة", pooledGpuGb: "{v} جيجابايت GPU مشتركة",
@@ -1638,7 +1678,7 @@ const I18N = {
     rememberKeyAck: "मैं समझता हूँ — यह मेरा निजी डिवाइस है", saveInBrowser: "ब्राउज़र में सहेजें",
     useKeyForChat: "इस चैट में {provider} उपयोग करें", disableKeyForChat: "इस चैट के लिए बंद करें", enableKeyForChat: "इस चैट के लिए चालू करें",
     keyDisabledForChat: "इस चैट के लिए {provider} बंद किया गया", keyEnabledForChat: "इस चैट के लिए {provider} चालू किया गया",
-    keyOffSuffix: "बंद", webOff: "वेब बंद",
+    keyOffSuffix: "बंद", webOff: "वेब बंद", keySettings: "कुंजी सेटिंग्स…",
     clusterVerified: "क्लस्टर सत्यापित",
     clusterVerifiedTitle: "क्रिप्टोग्राफ़िक रूप से सत्यापित LUCID पब्लिक पूल क्लस्टर",
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
@@ -1721,7 +1761,7 @@ const I18N = {
     rememberKeyAck: "मला समजले — हे माझे वैयक्तिक डिव्हाइस आहे", saveInBrowser: "ब्राउझरमध्ये जतन करा",
     useKeyForChat: "या चॅटसाठी {provider} वापरा", disableKeyForChat: "या चॅटसाठी बंद करा", enableKeyForChat: "या चॅटसाठी सुरू करा",
     keyDisabledForChat: "या चॅटसाठी {provider} बंद केले", keyEnabledForChat: "या चॅटसाठी {provider} सुरू केले",
-    keyOffSuffix: "बंद", webOff: "वेब बंद",
+    keyOffSuffix: "बंद", webOff: "वेब बंद", keySettings: "की सेटिंग्ज…",
     clusterVerified: "क्लस्टर सत्यापित",
     clusterVerifiedTitle: "क्रिप्टोग्राफिकरीत्या सत्यापित LUCID पब्लिक पूल क्लस्टर",
     pooledGpuTb: "{v} TB पूल्ड GPU", pooledGpuGb: "{v} GB पूल्ड GPU",
@@ -1917,19 +1957,29 @@ function syncKeyUi() {
   if (searchProviderEl && (!webKeyPanel || webKeyPanel.hidden)) searchProviderEl.value = searchProvider;
   if (searchKeyInput && document.activeElement !== searchKeyInput && (!webKeyPanel || webKeyPanel.hidden)) searchKeyInput.value = searchKey;
   const provName = searchProviderName();
-  const keyActiveNow = Boolean(searchKey) && searchKeyEnabled && webEnabled;
-  if (webKeyBtn) webKeyBtn.classList.toggle("active", keyActiveNow);
+  const hasKey = Boolean(searchKey);
+  const keyActiveNow = hasKey && searchKeyEnabled && webEnabled;
+  if (webKeyWrap) webKeyWrap.classList.toggle("has-key", hasKey);
+  if (webKeyBtn) {
+    webKeyBtn.classList.toggle("active", keyActiveNow);
+    if (hasKey) webKeyBtn.setAttribute("aria-pressed", keyActiveNow ? "true" : "false");
+    else webKeyBtn.removeAttribute("aria-pressed");
+  }
+  if (webKeyMenuBtn) {
+    webKeyMenuBtn.hidden = !hasKey;
+    webKeyMenuBtn.classList.toggle("active", keyActiveNow);
+  }
+  if (!hasKey && webKeyPop) {
+    webKeyPop.hidden = true;
+    webKeyMenuBtn?.setAttribute("aria-expanded", "false");
+  }
   if (webKeyLabel) {
-    webKeyLabel.textContent = !searchKey
+    webKeyLabel.textContent = !hasKey
       ? t("key")
       : (searchKeyEnabled ? provName : `${provName} · ${t("keyOffSuffix")}`);
   }
-  if (keyChatBar) keyChatBar.hidden = !searchKey;
   if (useKeyChatEl) useKeyChatEl.checked = searchKeyEnabled;
   if (useKeyChatLabel) useKeyChatLabel.textContent = t("useKeyForChat", {provider: provName});
-  if (toggleKeyChatBtn) {
-    toggleKeyChatBtn.textContent = searchKeyEnabled ? t("disableKeyForChat") : t("enableKeyForChat");
-  }
   syncPersistUi();
 }
 syncKeyUi();
@@ -2330,6 +2380,7 @@ function updateControls() {
   if (exportChatBtn) exportChatBtn.disabled = busy || richTurns.length === 0;
   if (webToggle) webToggle.disabled = busy;
   if (webKeyBtn) webKeyBtn.disabled = busy;
+  if (webKeyMenuBtn) webKeyMenuBtn.disabled = busy;
 }
 function detectLocalClockHelper(promptText) {
   const txt = String(promptText || "");
@@ -2905,6 +2956,7 @@ async function chat() {
   if (send.disabled) return;
   closeModelMenu();
   if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
+  closeKeyPop();
   const content = prompt.value.trim();
   const messages = [...history, {role:"user", content}];
   if (messages.length > 20 || messages.reduce((n, m) => n + Array.from(m.content).length, 0) > textLimit) {
@@ -3139,17 +3191,39 @@ if (webToggle) {
     }
   });
 }
-function setKeyEnabledForChat(enabled, closePanel) {
+let keyPopHideTimer = null;
+function openKeyPop() {
+  if (!webKeyPop || !searchKey || (webKeyPanel && !webKeyPanel.hidden) || controller) return;
+  if (keyPopHideTimer) { clearTimeout(keyPopHideTimer); keyPopHideTimer = null; }
+  closeModelMenu();
+  webKeyPop.hidden = false;
+  webKeyMenuBtn?.setAttribute("aria-expanded", "true");
+}
+function closeKeyPop() {
+  if (keyPopHideTimer) { clearTimeout(keyPopHideTimer); keyPopHideTimer = null; }
+  if (webKeyPop) webKeyPop.hidden = true;
+  webKeyMenuBtn?.setAttribute("aria-expanded", "false");
+}
+function openKeySettingsPanel() {
+  closeKeyPop();
+  if (!webKeyPanel) return;
+  webKeyPanel.hidden = false;
+  webKeyBtn?.setAttribute("aria-expanded", "true");
+  if (searchProviderEl) searchProviderEl.value = searchProvider;
+  if (searchKeyInput) searchKeyInput.value = searchKey;
+  if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
+  if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
+  syncKeyUi();
+  if (searchKeyInput) searchKeyInput.focus();
+}
+function setKeyEnabledForChat(enabled, closePop) {
   searchKeyEnabled = Boolean(enabled);
   if (searchKeyEnabled && !webEnabled && webToggle) {
     webEnabled = true;
     webToggle.setAttribute("aria-pressed", "true");
   }
   syncKeyUi();
-  if (closePanel && webKeyPanel) {
-    webKeyPanel.hidden = true;
-    webKeyBtn?.setAttribute("aria-expanded", "false");
-  }
+  if (closePop) closeKeyPop();
   if (!controller) {
     status.textContent = t(searchKeyEnabled ? "keyEnabledForChat" : "keyDisabledForChat", {provider: searchProviderName()});
   }
@@ -3157,24 +3231,48 @@ function setKeyEnabledForChat(enabled, closePanel) {
 if (useKeyChatEl) {
   useKeyChatEl.addEventListener("change", () => setKeyEnabledForChat(useKeyChatEl.checked, false));
 }
-if (toggleKeyChatBtn) {
-  toggleKeyChatBtn.addEventListener("click", () => setKeyEnabledForChat(!searchKeyEnabled, true));
+if (openKeySettingsBtn) {
+  openKeySettingsBtn.addEventListener("click", openKeySettingsPanel);
+}
+if (webKeyWrap) {
+  webKeyWrap.addEventListener("mouseenter", openKeyPop);
+  webKeyWrap.addEventListener("mouseleave", () => {
+    if (keyPopHideTimer) clearTimeout(keyPopHideTimer);
+    keyPopHideTimer = setTimeout(closeKeyPop, 180);
+  });
+}
+if (webKeyMenuBtn) {
+  webKeyMenuBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (webKeyPop && webKeyPop.hidden) openKeyPop();
+    else closeKeyPop();
+  });
 }
 if (webKeyBtn && webKeyPanel) {
   webKeyBtn.addEventListener("click", () => {
+    if (searchKey) {
+      if (!webKeyPanel.hidden) {
+        webKeyPanel.hidden = true;
+        webKeyBtn.setAttribute("aria-expanded", "false");
+        return;
+      }
+      setKeyEnabledForChat(!searchKeyEnabled, true);
+      return;
+    }
     const open = webKeyPanel.hidden;
-    webKeyPanel.hidden = !open;
-    webKeyBtn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) {
-      if (searchProviderEl) searchProviderEl.value = searchProvider;
-      if (searchKeyInput) searchKeyInput.value = searchKey;
-      if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
-      if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
-      syncKeyUi();
-      if (!searchKey && searchKeyInput) searchKeyInput.focus();
+    if (open) openKeySettingsPanel();
+    else {
+      webKeyPanel.hidden = true;
+      webKeyBtn.setAttribute("aria-expanded", "false");
     }
   });
 }
+document.addEventListener("click", (e) => {
+  if (webKeyPop && !webKeyPop.hidden && webKeyWrap && !webKeyWrap.contains(e.target)) closeKeyPop();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeKeyPop();
+});
 if (persistKeyEl) {
   persistKeyEl.addEventListener("change", () => {
     if (!persistKeyEl.checked && persistKeyAckEl) persistKeyAckEl.checked = false;
