@@ -2850,6 +2850,160 @@ async fn join_invite(
     .map_err(|e| e.to_string())
 }
 
+fn nearby_pair_path(discoverable: Option<bool>) -> &'static str {
+    match discoverable {
+        None => "/api/lucid/pair/nearby",
+        Some(false) => "/api/lucid/pair/nearby?discoverable=0",
+        Some(true) => "/api/lucid/pair/nearby?discoverable=1",
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PairPost {
+    Start {
+        peer_id: String,
+        mutual: bool,
+    },
+    Confirm {
+        session_id: String,
+        approve: bool,
+        accept_mutual: bool,
+    },
+    CreateCode {
+        mutual: bool,
+    },
+    JoinCode {
+        code: String,
+        accept_mutual: bool,
+    },
+    Cancel {
+        session_id: String,
+    },
+}
+
+impl PairPost {
+    fn path(&self) -> &'static str {
+        match self {
+            Self::Start { .. } => "/api/lucid/pair/nearby/start",
+            Self::Confirm { .. } => "/api/lucid/pair/confirm",
+            Self::CreateCode { .. } => "/api/lucid/pair/code/create",
+            Self::JoinCode { .. } => "/api/lucid/pair/code/join",
+            Self::Cancel { .. } => "/api/lucid/pair/cancel",
+        }
+    }
+
+    async fn send(
+        self,
+        window: &tauri::WebviewWindow,
+        app: &AppHandle,
+        ctrl: &AppController,
+    ) -> Result<serde_json::Value, String> {
+        require_main_window(window)?;
+        let path = self.path();
+        let payload = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        ctrl.api_post(app, path, payload, Duration::from_secs(25))
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn list_nearby_peers(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    discoverable: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    ctrl.api_get(&app, nearby_pair_path(discoverable))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn start_nearby_pair(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    peer_id: String,
+    mutual: bool,
+) -> Result<serde_json::Value, String> {
+    PairPost::Start { peer_id, mutual }
+        .send(&window, &app, &ctrl)
+        .await
+}
+
+#[tauri::command]
+async fn get_pending_pairs(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    ctrl.api_get(&app, "/api/lucid/pair/pending")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn confirm_pair(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    session_id: String,
+    approve: bool,
+    accept_mutual: bool,
+) -> Result<serde_json::Value, String> {
+    PairPost::Confirm {
+        session_id,
+        approve,
+        accept_mutual,
+    }
+    .send(&window, &app, &ctrl)
+    .await
+}
+
+#[tauri::command]
+async fn create_pair_code(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    mutual: bool,
+) -> Result<serde_json::Value, String> {
+    PairPost::CreateCode { mutual }
+        .send(&window, &app, &ctrl)
+        .await
+}
+
+#[tauri::command]
+async fn join_pair_code(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    code: String,
+    accept_mutual: bool,
+) -> Result<serde_json::Value, String> {
+    PairPost::JoinCode {
+        code,
+        accept_mutual,
+    }
+    .send(&window, &app, &ctrl)
+    .await
+}
+
+#[tauri::command]
+async fn cancel_pair(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    PairPost::Cancel { session_id }
+        .send(&window, &app, &ctrl)
+        .await
+}
+
 /// Check an invitation before joining. Read-only on the daemon; a link that
 /// fails local validation gets the same `{ valid: false, error }` shape.
 #[tauri::command]
@@ -4659,6 +4813,13 @@ pub fn run() {
             create_invite,
             join_invite,
             inspect_invite,
+            list_nearby_peers,
+            start_nearby_pair,
+            get_pending_pairs,
+            confirm_pair,
+            create_pair_code,
+            join_pair_code,
+            cancel_pair,
             open_about_link,
             open_chat,
             lumen::lumen_status,
@@ -5479,6 +5640,67 @@ mod tests {
             ),
         ] {
             assert!(validate_invitation(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pairing_discoverability_uses_explicit_query_values() {
+        assert_eq!(nearby_pair_path(None), "/api/lucid/pair/nearby");
+        assert_eq!(
+            nearby_pair_path(Some(true)),
+            "/api/lucid/pair/nearby?discoverable=1"
+        );
+        assert_eq!(
+            nearby_pair_path(Some(false)),
+            "/api/lucid/pair/nearby?discoverable=0"
+        );
+    }
+
+    #[test]
+    fn pairing_posts_map_to_the_loopback_contract() {
+        use serde_json::json;
+
+        for (request, path, body) in [
+            (
+                PairPost::Start {
+                    peer_id: "peer".into(),
+                    mutual: true,
+                },
+                "/api/lucid/pair/nearby/start",
+                json!({"peer_id": "peer", "mutual": true}),
+            ),
+            (
+                PairPost::Confirm {
+                    session_id: "id".into(),
+                    approve: true,
+                    accept_mutual: false,
+                },
+                "/api/lucid/pair/confirm",
+                json!({"session_id": "id", "approve": true, "accept_mutual": false}),
+            ),
+            (
+                PairPost::CreateCode { mutual: true },
+                "/api/lucid/pair/code/create",
+                json!({"mutual": true}),
+            ),
+            (
+                PairPost::JoinCode {
+                    code: "742-coral-pine".into(),
+                    accept_mutual: true,
+                },
+                "/api/lucid/pair/code/join",
+                json!({"code": "742-coral-pine", "accept_mutual": true}),
+            ),
+            (
+                PairPost::Cancel {
+                    session_id: "id".into(),
+                },
+                "/api/lucid/pair/cancel",
+                json!({"session_id": "id"}),
+            ),
+        ] {
+            assert_eq!(request.path(), path);
+            assert_eq!(serde_json::to_value(request).unwrap(), body);
         }
     }
 

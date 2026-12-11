@@ -5,17 +5,33 @@
   import lucidLogo from "../src-tauri/icons/128x128@2x.png";
   import {
     applyDocumentTheme,
+    detectJoinInputKind,
+    findPairSession,
+    formatSasCode,
     inviteExpiryLabel,
+    inviteLinkForDaemon,
     inviteShareLink,
+    isPairSessionTerminal,
     lucidApi,
     matchInviteJoin,
+    nearbyDeviceName,
+    nearbyUnavailableMessage,
     newRecentJoins,
-    normalizeInviteInput,
+    normalizeSpokenCode,
+    pairAttemptsLabel,
+    pairCountdownLabel,
+    pairFailureMessage,
+    pickSasSession,
     recentJoinKey,
     sharingAudience,
     sharingSummary,
+    visibleNearbyPeers,
     type EnrollmentStatus,
     type InviteInspection,
+    type JoinInputKind,
+    type NearbyPeer,
+    type NearbyPeersResponse,
+    type PairSessionInfo,
     type OverviewPayload,
     type ModelEntry,
     type InviteResponse,
@@ -121,16 +137,36 @@
   let joinInspectError = $state<string | null>(null);
   let joinShareBack = $state(false);
   let inspectSeq = 0;
-  let normalizedJoinInput = $derived(normalizeInviteInput(joinInput));
+  /** The Join box takes an invite link or a spoken pairing code. */
+  let joinInputKind = $derived<JoinInputKind>(detectJoinInputKind(joinInput));
+  /** The invite link to preview and join; empty unless the box holds one. */
+  let joinInviteLink = $derived(joinInputKind === "invite_link" ? inviteLinkForDaemon(joinInput) : "");
+  /** The spoken code to pair with; empty unless the box holds one. */
+  let joinSpokenCode = $derived(joinInputKind === "spoken_code" ? normalizeSpokenCode(joinInput) : "");
+  /**
+   * Share back after a spoken-code pairing (applies when the inviter asked for
+   * a Mutual Circle). On by default: the code was read out live, by someone the
+   * joiner is talking to. Untick to join as a One-Way Guest.
+   */
+  let joinCodeShareBack = $state(true);
+  /** What the current join used, so its stepper keeps its labels. */
+  let joinRunKind = $state<"invite_link" | "spoken_code">("invite_link");
   let joinBusy = $derived(joinPhase === "verifying" || joinPhase === "connecting");
   const JOIN_POLL_MS = 1500;
   // lucidd fails a pending enrollment itself after 120 s.
   const JOIN_UI_DEADLINE_MS = 150_000;
+  const LINK_JOIN_STEPS = ["Invite verified", "Connecting to Circle…", "Connected!"];
+  const CODE_JOIN_STEPS = ["Inviter reached", "Checking code securely…", "Connected!"];
 
   let showInviteModal = $state(false);
   let activeInvite = $state<InviteResponse | null>(null);
-  /** The role the current link was minted for. */
+  /** How the Share modal hands out an invite. */
+  type ShareMode = "code" | "link" | "nearby";
+  let shareMode = $state<ShareMode>("link");
+  /** The role selected in the Share modal; every mode follows it. */
   let inviteMutual = $state(true);
+  /** The role the current link was minted for. */
+  let inviteLinkMutual = $state(true);
   let inviteMinting = $state(false);
   let inviteError = $state<string | null>(null);
   let inviteMintSeq = 0;
@@ -146,6 +182,53 @@
   let joinToastTimer: ReturnType<typeof setTimeout> | null = null;
   /** recent_joins already seen; null until the first overview that reports them. */
   let seenJoinKeys: Set<string> | null = null;
+
+  // Phase 2 pairing. Spoken Code (inviter side): this device's live PAKE code.
+  let pairCode = $state<PairSessionInfo | null>(null);
+  let pairCodeBusy = $state(false);
+  let pairCodeError = $state<string | null>(null);
+  /** get_pending_pairs, polled after the code was made, no longer lists it. */
+  let pairCodeGone = $state(false);
+  /** Poll issue number when `pairCode` was made; only later polls can report it gone. */
+  let pairCodeSince = 0;
+  let pairCodeSeq = 0;
+
+  // Nearby on Wi-Fi (mDNS): listed, and this device kept discoverable, only
+  // while Share → Nearby or Join a Circle is open.
+  const NEARBY_POLL_MS = 2000;
+  let nearby = $state<NearbyPeersResponse | null>(null);
+  let nearbyError = $state<string | null>(null);
+  let nearbyPairingPeerId = $state<string | null>(null);
+  let nearbyGen = 0;
+  let visibleNearby = $derived(visibleNearbyPeers(nearby?.peers));
+  let nearbyWanted = $derived((showInviteModal && shareMode === "nearby") || showJoinModal);
+  /** lucidd reports this device discoverable (discoverable_until still ahead). */
+  let discoverableUntilMs = $state(0);
+  let discoverableActive = $state(false);
+
+  // get_pending_pairs, polled while anything here may be pairing.
+  const PAIR_POLL_MS = 1200;
+  let pendingPairs = $state<PairSessionInfo[]>([]);
+  /** Issue number of the poll whose answer `pendingPairs` holds. */
+  let pendingPairsSeq = $state(0);
+  let pairPollIssued = 0;
+  let pairPollError = $state<string | null>(null);
+
+  // 6-digit SAS confirmation sheet for Nearby pairing (initiator and responder).
+  let sasSession = $state<PairSessionInfo | null>(null);
+  let sasOpen = $derived(sasSession !== null);
+  /** Poll issue number when the sheet took its session; only later polls can report it gone. */
+  let sasSince = 0;
+  let sasGone = $state(false);
+  let sasAcceptMutual = $state(true);
+  let sasBusy = $state(false);
+  let sasError = $state<string | null>(null);
+  /** SAS sessions finished, cancelled or dismissed here: never shown again. */
+  const sasHandled = new Set<string>();
+  /** Peers this window already announced as paired, so a recent_joins toast doesn't repeat it. */
+  const pairAnnouncedPeers = new Set<string>();
+  let pairPollWanted = $derived(showInviteModal || showJoinModal || sasOpen || discoverableActive);
+
   let showPeersModal = $state(false);
   let showClusterModal = $state(false);
   let clusterResponse = $state<ClusterStatusResponse | null>(null);
@@ -677,9 +760,12 @@
         seenJoinKeys = new Set(joins.map(recentJoinKey));
         return;
       }
-      const fresh = newRecentJoins(seenJoinKeys, joins);
+      const unseen = newRecentJoins(seenJoinKeys, joins);
+      if (unseen.length === 0) return;
+      for (const join of unseen) seenJoinKeys.add(recentJoinKey(join));
+      // A spoken-code or Nearby pairing already announced itself here.
+      const fresh = unseen.filter((join) => !pairAnnouncedPeers.delete(join.peer_id));
       if (fresh.length === 0) return;
-      for (const join of fresh) seenJoinKeys.add(recentJoinKey(join));
       // Our own join has its stepper.
       if (joinBusy || joinPhase === "connected") return;
       if (showInviteModal) {
@@ -697,7 +783,7 @@
 
   // Watch for the invited device while the Share modal waits on it.
   $effect(() => {
-    if (!showInviteModal || !activeInvite || inviteJoined) return;
+    if (!showInviteModal || shareMode !== "link" || !activeInvite || inviteJoined) return;
     const timer = setInterval(() => {
       if (!document.hidden) void refresh(true);
     }, JOIN_POLL_MS);
@@ -706,15 +792,157 @@
 
   $effect(() => {
     if (!showInviteModal && !showJoinModal) return;
+    // The spoken code's 5-minute countdown shows seconds.
+    const intervalMs = showInviteModal && shareMode === "code" ? 1000 : 15_000;
     untrack(() => (nowMs = Date.now()));
-    const timer = setInterval(() => (nowMs = Date.now()), 15_000);
+    const timer = setInterval(() => (nowMs = Date.now()), intervalMs);
     return () => clearInterval(timer);
   });
+
+  // Nearby on Wi-Fi: list nearby devices and stay discoverable while wanted;
+  // stop advertising as soon as nothing here wants it.
+  $effect(() => {
+    if (!nearbyWanted) return;
+    return untrack(() => startNearbyPolling());
+  });
+
+  function noteDiscoverable(res: NearbyPeersResponse) {
+    discoverableUntilMs = typeof res.discoverable_until === "number" ? res.discoverable_until * 1000 : 0;
+  }
+
+  function startNearbyPolling(): () => void {
+    const gen = ++nearbyGen;
+    let inFlight: Promise<void> | null = null;
+    const tick = () => {
+      if (inFlight || document.hidden) return;
+      inFlight = lucidApi
+        .listNearbyPeers(true)
+        .then(
+          (res) => {
+            if (gen !== nearbyGen) return;
+            nearby = res;
+            nearbyError = null;
+            noteDiscoverable(res);
+          },
+          (err) => {
+            if (gen === nearbyGen) nearbyError = err instanceof Error ? err.message : String(err);
+          },
+        )
+        .finally(() => {
+          inFlight = null;
+        });
+    };
+    tick();
+    const timer = setInterval(tick, NEARBY_POLL_MS);
+    return () => {
+      clearInterval(timer);
+      nearbyGen += 1;
+      // Disarm only after an arm still in flight lands — and skip if reopened meanwhile.
+      void (inFlight ?? Promise.resolve())
+        .then(() => {
+          if (nearbyGen !== gen + 1) return null;
+          return lucidApi.listNearbyPeers(false);
+        })
+        .then(
+          (res) => {
+            if (res && nearbyGen === gen + 1) {
+              nearby = res;
+              noteDiscoverable(res);
+            }
+          },
+          // Best effort: lucidd ends discoverability by itself 120 s after the last arm.
+          () => {},
+        );
+    };
+  }
+
+  // While lucidd reports this device discoverable, a nearby device may ask to pair.
+  $effect(() => {
+    const remaining = discoverableUntilMs - Date.now();
+    if (remaining <= 0) {
+      discoverableActive = false;
+      return;
+    }
+    discoverableActive = true;
+    const timer = setTimeout(() => (discoverableActive = false), remaining);
+    return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
+    if (!pairPollWanted) return;
+    return untrack(() => startPairPolling());
+  });
+
+  function startPairPolling(): () => void {
+    let stopped = false;
+    let inFlight = false;
+    const tick = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      const seq = ++pairPollIssued;
+      try {
+        const res = await lucidApi.getPendingPairs();
+        if (stopped) return;
+        pendingPairs = res.sessions;
+        pendingPairsSeq = seq;
+        pairPollError = null;
+      } catch (err) {
+        if (!stopped) pairPollError = err instanceof Error ? err.message : String(err);
+      } finally {
+        inFlight = false;
+      }
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), PAIR_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }
+
+  $effect(() => {
+    const sessions = pendingPairs;
+    const seq = pendingPairsSeq;
+    untrack(() => reconcilePairSessions(sessions, seq));
+  });
+
+  /** Fold one get_pending_pairs answer into the spoken code and the SAS sheet. */
+  function reconcilePairSessions(sessions: PairSessionInfo[], seq: number) {
+    if (pairCode && !pairCodeGone && !isPairSessionTerminal(pairCode.state)) {
+      const fresh = findPairSession(sessions, pairCode.session_id);
+      if (fresh) {
+        pairCode = fresh;
+        if (fresh.state === "completed") {
+          announcePairedPeer(fresh.peer_id);
+          void refresh(true);
+        }
+      } else if (seq > pairCodeSince) {
+        pairCodeGone = true;
+      }
+    }
+    if (sasSession) {
+      if (sasGone || isPairSessionTerminal(sasSession.state)) return;
+      const fresh = findPairSession(sessions, sasSession.session_id);
+      if (fresh) {
+        sasSession = fresh;
+        if (fresh.state === "completed") finishSasPairing(fresh);
+      } else if (seq > sasSince) {
+        sasGone = true;
+      }
+      return;
+    }
+    const next = pickSasSession(sessions, sasHandled);
+    if (next) showSasSheet(next);
+  }
+
+  function announcePairedPeer(peerId: string | null | undefined) {
+    if (peerId) pairAnnouncedPeers.add(peerId);
+  }
 
   // Debounced, read-only preview of the pasted invite.
   $effect(() => {
     if (!showJoinModal) return;
-    const invitation = normalizedJoinInput;
+    const invitation = joinInviteLink;
     return untrack(() => scheduleInviteInspection(invitation));
   });
 
@@ -921,6 +1149,10 @@
     if (showAppMenu) {
       event.preventDefault();
       showAppMenu = false;
+    } else if (sasSession) {
+      // The pairing sheet stacks above the Share / Join modals.
+      event.preventDefault();
+      if (!sasBusy) void handleSasCancel();
     } else if (pendingProvideModel && !busy) {
       event.preventDefault();
       pendingProvideModel = null;
@@ -1541,6 +1773,7 @@
       if (seq === inviteMintSeq) {
         activeInvite = invite;
         inviteMutual = mutual;
+        inviteLinkMutual = mutual;
         inviteError = null;
         inviteBaselineKeys = (overview?.recent_joins ?? []).map(recentJoinKey);
       }
@@ -1556,6 +1789,7 @@
       errorBanner = null;
       inviteError = null;
       await mintInvite(mutual);
+      shareMode = "link";
       showInviteModal = true;
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
@@ -1565,11 +1799,194 @@
   }
 
   async function handleInviteRoleChange(mutual: boolean) {
-    if (inviteMinting || (mutual === inviteMutual && activeInvite)) return;
+    if (shareMode === "code") {
+      if (pairCodeBusy || (mutual === inviteMutual && pairCode)) return;
+      await mintPairCode(mutual);
+      return;
+    }
+    if (shareMode === "nearby") {
+      // Used by the next Pair.
+      inviteMutual = mutual;
+      return;
+    }
+    if (inviteMinting) return;
+    if (mutual === inviteLinkMutual && activeInvite) {
+      inviteMutual = mutual;
+      return;
+    }
     try {
       await mintInvite(mutual);
     } catch (err) {
       inviteError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** Switch the Share modal's mode; each mode then shows an invite for the selected role. */
+  function selectShareMode(mode: ShareMode) {
+    if (mode === shareMode) return;
+    shareMode = mode;
+    if (mode === "code") {
+      const live = pairCode !== null && !pairCodeGone && !isPairSessionTerminal(pairCode.state);
+      // A code still live keeps running across tab switches; a finished one stays on screen.
+      if (!pairCode || (live && pairCode.mutual_requested !== inviteMutual)) void mintPairCode(inviteMutual);
+    } else if (mode === "link" && (!activeInvite || inviteLinkMutual !== inviteMutual)) {
+      void syncInviteLink();
+    }
+  }
+
+  /** Mint a link for the selected role; if that fails, show the role the current link has. */
+  async function syncInviteLink() {
+    if (inviteMinting) return;
+    try {
+      await mintInvite(inviteMutual);
+    } catch (err) {
+      inviteError = err instanceof Error ? err.message : String(err);
+      if (activeInvite) inviteMutual = inviteLinkMutual;
+    }
+  }
+
+  /** Make a spoken code for `mutual`, retiring the one still live. */
+  async function mintPairCode(mutual: boolean) {
+    const seq = ++pairCodeSeq;
+    const previous = pairCode;
+    pairCodeBusy = true;
+    pairCodeError = null;
+    try {
+      if (previous && !pairCodeGone && !isPairSessionTerminal(previous.state)) {
+        // Fails only when lucidd no longer holds that code (used up or unreachable),
+        // so a new code is safe to request either way.
+        await lucidApi.cancelPair(previous.session_id).catch(() => undefined);
+      }
+      if (seq === pairCodeSeq) {
+        pairCode = null;
+        pairCodeGone = false;
+      }
+      const session = await lucidApi.createPairCode(mutual);
+      if (seq !== pairCodeSeq) {
+        // The modal closed or another code was requested meanwhile: retire this one.
+        void lucidApi.cancelPair(session.session_id).catch(() => undefined);
+        return;
+      }
+      pairCode = session;
+      pairCodeSince = pairPollIssued;
+      pairCodeGone = false;
+      inviteMutual = mutual;
+    } catch (err) {
+      if (seq === pairCodeSeq) pairCodeError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (seq === pairCodeSeq) pairCodeBusy = false;
+    }
+  }
+
+  /** Cancel a code nobody used yet; a finished one needs nothing. */
+  function retirePairCode() {
+    pairCodeSeq += 1;
+    const code = pairCode;
+    pairCode = null;
+    pairCodeGone = false;
+    pairCodeError = null;
+    pairCodeBusy = false;
+    if (code && !isPairSessionTerminal(code.state)) {
+      lucidApi.cancelPair(code.session_id).catch((err) => {
+        errorBanner = `Could not cancel the spoken code (${err instanceof Error ? err.message : String(err)}). It stops working by itself within 5 minutes.`;
+      });
+    }
+  }
+
+  async function handleNearbyPair(peer: NearbyPeer, mutual: boolean) {
+    if (nearbyPairingPeerId || sasSession) return;
+    nearbyPairingPeerId = peer.peer_id;
+    nearbyError = null;
+    try {
+      const session = await lucidApi.startNearbyPair(peer.peer_id, mutual);
+      showSasSheet(session);
+    } catch (err) {
+      nearbyError = err instanceof Error ? err.message : String(err);
+    } finally {
+      nearbyPairingPeerId = null;
+    }
+  }
+
+  function showSasSheet(session: PairSessionInfo) {
+    sasSession = session;
+    sasSince = pairPollIssued;
+    sasGone = false;
+    // Default to sharing back; the responder can opt down to One-Way Guest.
+    sasAcceptMutual = true;
+    sasBusy = false;
+    sasError = null;
+  }
+
+  function closeSasSheet() {
+    if (sasSession) sasHandled.add(sasSession.session_id);
+    sasSession = null;
+    sasGone = false;
+    sasBusy = false;
+    sasError = null;
+  }
+
+  function finishSasPairing(session: PairSessionInfo) {
+    announcePairedPeer(session.peer_id);
+    closeSasSheet();
+    void refresh(true);
+    showToast(
+      session.mutual_granted ? "Paired via Wi-Fi — Mutual Circle active" : "Paired via Wi-Fi — One-Way Guest",
+    );
+    // Pairing from Join a Circle is the join itself.
+    if (showJoinModal && !joinBusy && joinPhase !== "connected") closeJoinModal();
+  }
+
+  /** Approve (codes match) or reject the 6-digit code on screen. */
+  async function handleSasDecision(approve: boolean) {
+    const session = sasSession;
+    if (!session || sasBusy) return;
+    // The initiator chose the role when it pressed Pair; the responder may opt down.
+    const acceptMutual =
+      approve &&
+      session.mutual_requested &&
+      (session.role === "initiator" || (sasAcceptMutual && !clientOnlyMode));
+    sasBusy = true;
+    sasError = null;
+    try {
+      const next = await lucidApi.confirmPair(session.session_id, approve, acceptMutual);
+      if (sasSession?.session_id !== session.session_id) return;
+      if (!approve) {
+        closeSasSheet();
+        return;
+      }
+      sasSession = next;
+      if (next.state === "completed") finishSasPairing(next);
+    } catch (err) {
+      if (sasSession?.session_id === session.session_id) {
+        sasError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (sasSession?.session_id === session.session_id) sasBusy = false;
+    }
+  }
+
+  /** Cancel the pairing on screen; the sheet stays until lucidd confirms, so a cancel can't silently lose. */
+  async function handleSasCancel() {
+    const session = sasSession;
+    if (!session || sasBusy) return;
+    if (sasGone || isPairSessionTerminal(session.state)) {
+      closeSasSheet();
+      return;
+    }
+    if (session.state === "awaiting_confirm") {
+      await handleSasDecision(false);
+      return;
+    }
+    sasBusy = true;
+    sasError = null;
+    try {
+      await lucidApi.cancelPair(session.session_id);
+      if (sasSession?.session_id === session.session_id) closeSasSheet();
+    } catch (err) {
+      if (sasSession?.session_id === session.session_id) {
+        sasError = err instanceof Error ? err.message : String(err);
+        sasBusy = false;
+      }
     }
   }
 
@@ -1599,10 +2016,13 @@
     void handleCreateInvite(true);
   }
 
+  /** Closing retires an unused spoken code; Nearby stops advertising once nothing wants it. */
   function closeInviteModal() {
     showInviteModal = false;
     inviteError = null;
     inviteBaselineKeys = null;
+    retirePairCode();
+    nearbyError = null;
   }
 
   function resetJoinFlow() {
@@ -1644,9 +2064,14 @@
   }
 
   async function handleJoinInvite() {
-    const invitation = normalizedJoinInput;
+    if (joinInputKind === "spoken_code") {
+      await handleJoinPairCode();
+      return;
+    }
+    const invitation = joinInviteLink;
     if (!invitation || joinBusy) return;
     const run = ++joinRun;
+    joinRunKind = "invite_link";
     const sawPreview = joinInspectionFor === invitation && joinInspection !== null;
     showJoinModal = true;
     joinError = null;
@@ -1707,6 +2132,70 @@
       if (run !== joinRun) return;
       const data = await refresh(true);
       if (data) status = data.status.enrollment;
+    }
+  }
+
+  /** Pair with a spoken code; lucidd runs the PAKE (CPace) handshake with the inviter. */
+  async function handleJoinPairCode() {
+    const code = joinSpokenCode;
+    if (!code || joinBusy) return;
+    if (!showJoinModal) {
+      // The joiner sees the share-back choice before pairing.
+      openJoinModal();
+      return;
+    }
+    const run = ++joinRun;
+    joinRunKind = "spoken_code";
+    const acceptMutual = joinCodeShareBack && !clientOnlyMode;
+    joinAcceptedMutual = false;
+    joinError = null;
+    joinFailedStep = 0;
+    joinPhase = "verifying";
+    try {
+      const session = await lucidApi.joinPairCode(code, acceptMutual);
+      if (run !== joinRun) return;
+      joinFailedStep = 1;
+      joinPhase = "connecting";
+      await settlePairJoin(run, session);
+    } catch (err) {
+      if (run !== joinRun) return;
+      failJoin(joinFailedStep, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Poll get_pending_pairs until the spoken-code pairing completes, fails or runs out of time. */
+  async function settlePairJoin(run: number, initial: PairSessionInfo) {
+    let session = initial;
+    const deadlineMs = Math.min(Date.now() + JOIN_UI_DEADLINE_MS, (session.expires_at + 10) * 1000);
+    while (run === joinRun) {
+      if (session.state === "completed") {
+        joinAcceptedMutual = session.mutual_granted === true;
+        joinPhase = "connected";
+        void refresh(true);
+        if (showJoinModal) {
+          setTimeout(() => completeJoin(run), 1800);
+        } else {
+          completeJoin(run);
+        }
+        return;
+      }
+      if (isPairSessionTerminal(session.state)) {
+        failJoin(1, pairFailureMessage(session, "joiner"));
+        return;
+      }
+      if (Date.now() > deadlineMs) {
+        failJoin(1, "Still not connected. Check the code with the inviter and try again.");
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS));
+      if (run !== joinRun) return;
+      try {
+        const latest = findPairSession((await lucidApi.getPendingPairs()).sessions, session.session_id);
+        if (run !== joinRun) return;
+        if (latest) session = latest;
+      } catch {
+        // A missed poll is retried next tick; the deadline bounds the wait.
+      }
     }
   }
 
@@ -3250,19 +3739,19 @@
               </p>
               <textarea
                 rows="3"
-                placeholder="https://phasebased.net/join#… or lucid://join/…"
+                placeholder="Paste an invite link or type a spoken code like 742-coral-pine"
                 bind:value={joinInput}
                 disabled={joinBusy}
                 spellcheck="false"
                 autocomplete="off"
-                aria-label="Invite link"
+                aria-label="Invite link or spoken code"
               ></textarea>
               <div class="consumer-actions">
                 <button
                   type="button"
                   class="primary"
                   onclick={handleJoinInvite}
-                  disabled={joinBusy || !normalizedJoinInput}
+                  disabled={joinBusy || !(joinInviteLink || joinSpokenCode)}
                 >
                   {joinBusy ? "Joining…" : "Join Circle"}
                 </button>
@@ -4433,11 +4922,13 @@
 
 <!-- Join Invite Modal (stacks above other sheets) -->
 {#if showJoinModal}
-  {@const inspection = joinInspectionFor === normalizedJoinInput ? joinInspection : null}
-  {@const previewError = joinInspectionFor === normalizedJoinInput ? joinInspectError : null}
+  {@const inspection = joinInspectionFor === joinInviteLink ? joinInspection : null}
+  {@const previewError = joinInspectionFor === joinInviteLink ? joinInspectError : null}
   {@const joinExpiry = inviteExpiryLabel(inspection?.expires_at, nowMs)}
   {@const inputLocked = joinBusy || joinPhase === "connected"}
-  {@const canJoin = Boolean(normalizedJoinInput) && !inputLocked && inspection?.valid !== false}
+  {@const canJoin =
+    !inputLocked &&
+    (Boolean(joinSpokenCode) || (Boolean(joinInviteLink) && inspection?.valid !== false))}
   <div class="backdrop invite-layer">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="join-modal-title">
       <div class="modal-head">
@@ -4445,19 +4936,46 @@
         {@render modalCloseBtn(closeJoinModal)}
       </div>
       <div class="modal-body join-body">
+        {#if nearby?.available && visibleNearby.length > 0 && !inputLocked}
+          <section class="nearby-section" aria-labelledby="join-nearby-title">
+            <div class="nearby-head" id="join-nearby-title">
+              {@render wifiIcon()}
+              Nearby on Wi-Fi
+            </div>
+            {@render nearbyPeerList(
+              true,
+              clientOnlyMode
+                ? "This device can't share back, so it can't start a Mutual Circle. On the other device, open Share Invite → Nearby and choose One-Way Guest."
+                : null,
+            )}
+            <p class="row-help nearby-note">
+              {#if clientOnlyMode}
+                This device joins as a One-Way Guest: on the other device, open Share Invite → Nearby
+                and choose One-Way Guest.
+              {:else}
+                Pair makes a Mutual Circle: both devices share models &amp; GPU. You'll both confirm a
+                6-digit code first.
+              {/if}
+            </p>
+            {#if nearbyError}
+              <div class="modal-error" role="alert">{nearbyError}</div>
+            {/if}
+          </section>
+        {/if}
         <p class="subtitle">
           Paste the invite link you were sent — <span class="mono">https://phasebased.net/join#…</span>
-          or <span class="mono">lucid://join/…</span>. Your private key never leaves this device.
+          or <span class="mono">lucid://join/…</span> — or type the spoken code you were read. Your
+          private key never leaves this device.
         </p>
         <textarea
           class="invite-input mono"
           rows="2"
-          placeholder="https://phasebased.net/join#… or lucid://join/…"
+          placeholder="Paste an invite link or type a spoken code like 742-coral-pine"
           bind:value={joinInput}
           disabled={inputLocked}
           spellcheck="false"
           autocomplete="off"
-          aria-label="Invite link"
+          aria-label="Invite link or spoken code"
           oninput={() => {
             joinError = null;
             if (joinPhase === "failed") joinPhase = "idle";
@@ -4470,35 +4988,60 @@
           }}
         ></textarea>
 
-        {#if normalizedJoinInput && joinPhase !== "connected"}
-          <div
-            class="invite-check"
-            class:ok={inspection?.valid === true}
-            class:bad={inspection?.valid === false}
-            role="status"
-            aria-live="polite"
-          >
-            {#if inspection?.valid}
-              <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m5 10.5 3.2 3.2L15 7" />
+        {#if joinPhase !== "connected"}
+          {#if joinInviteLink}
+            <div
+              class="invite-check"
+              class:ok={inspection?.valid === true}
+              class:bad={inspection?.valid === false}
+              role="status"
+              aria-live="polite"
+            >
+              {#if inspection?.valid}
+                <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m5 10.5 3.2 3.2L15 7" />
+                </svg>
+                <span>
+                  Valid invite{#if joinExpiry}{" · "}{joinExpiry}{/if}{#if inspection.issuer_peer_id}{" · "}From
+                    <span class="mono">{shortPeerId(inspection.issuer_peer_id)}</span>{:else if inspection.issuer_fingerprint}{" · "}ID
+                    <span class="mono">{inspection.issuer_fingerprint}</span>{/if}{" · "}<strong>{inspection.mutual ? "Requests Mutual Circle (share both ways)" : "One-Way Guest invite"}</strong>
+                </span>
+              {:else if inspection}
+                <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M6 6l8 8M14 6l-8 8" />
+                </svg>
+                <span>{inspection.error?.trim() || "This invite isn't valid. Ask for a new one."}</span>
+              {:else if previewError}
+                <span>Couldn't preview this invite ({previewError}). Joining still verifies it.</span>
+              {:else}
+                <span class="invite-spinner" aria-hidden="true"></span>
+                <span>Checking invite…</span>
+              {/if}
+            </div>
+          {:else if joinSpokenCode}
+            <div class="invite-check ok" role="status" aria-live="polite">
+              <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="9" width="12" height="8" rx="1.8" />
+                <path d="M7 9V6.5a3 3 0 0 1 6 0V9" />
               </svg>
               <span>
-                Valid invite{#if joinExpiry}{" · "}{joinExpiry}{/if}{#if inspection.issuer_peer_id}{" · "}From
-                  <span class="mono">{shortPeerId(inspection.issuer_peer_id)}</span>{:else if inspection.issuer_fingerprint}{" · "}ID
-                  <span class="mono">{inspection.issuer_fingerprint}</span>{/if}{" · "}<strong>{inspection.mutual ? "Requests Mutual Circle (share both ways)" : "One-Way Guest invite"}</strong>
+                <strong>Spoken pairing code detected</strong> · Encrypted CPace handshake ·
+                <span class="mono">{joinSpokenCode}</span>
               </span>
-            {:else if inspection}
-              <svg class="invite-check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-                <path d="M6 6l8 8M14 6l-8 8" />
-              </svg>
-              <span>{inspection.error?.trim() || "This invite isn't valid. Ask for a new one."}</span>
-            {:else if previewError}
-              <span>Couldn't preview this invite ({previewError}). Joining still verifies it.</span>
-            {:else}
-              <span class="invite-spinner" aria-hidden="true"></span>
-              <span>Checking invite…</span>
-            {/if}
-          </div>
+            </div>
+          {:else if joinInput.trim()}
+            <div class="invite-check" role="status" aria-live="polite">
+              <span>
+                {#if /^\s*\d/.test(joinInput)}
+                  Keep typing: a spoken code is 3 digits and 2 words, like
+                  <span class="mono">742-coral-pine</span>.
+                {:else}
+                  Not an invite link or spoken code yet. Paste the whole link, or type a code like
+                  <span class="mono">742-coral-pine</span>.
+                {/if}
+              </span>
+            </div>
+          {/if}
         {/if}
 
         {#if inspection?.valid && inspection.mutual && joinPhase !== "connected"}
@@ -4519,11 +5062,29 @@
               </span>
             </label>
           {/if}
+        {:else if joinSpokenCode && joinPhase !== "connected"}
+          {#if clientOnlyMode}
+            <p class="row-help join-consent-note">
+              This device is in client mode, so it joins as a One-Way Guest: it uses the Circle's
+              models but can't share back.
+            </p>
+          {:else}
+            <label class="join-consent">
+              <input type="checkbox" bind:checked={joinCodeShareBack} disabled={inputLocked} />
+              <span>
+                <span class="join-consent-title">Also share my models &amp; GPU back with this Circle</span>
+                <span class="row-help">
+                  Applies if they invited you to a Mutual Circle. Untick to join as a One-Way Guest: you
+                  use their models, and they don't run jobs on this device.
+                </span>
+              </span>
+            </label>
+          {/if}
         {/if}
 
         {#if joinPhase !== "idle"}
           <ol class="join-stepper" aria-label="Join progress">
-            {#each ["Invite verified", "Connecting to Circle…", "Connected!"] as label, step (step)}
+            {#each joinRunKind === "spoken_code" ? CODE_JOIN_STEPS : LINK_JOIN_STEPS as label, step (step)}
               {@const stepState = joinStepState(step)}
               <li class="join-step {stepState}" aria-current={stepState === "active" ? "step" : undefined}>
                 <span class="join-step-mark" aria-hidden="true">
@@ -4583,11 +5144,55 @@
   {@const hasUniversalLink = shareLink !== activeInvite.invitation}
   {@const inviteExpiry = inviteExpiryLabel(activeInvite.expires_at, nowMs)}
   {@const inviteExpired = inviteExpiry === "Expired"}
+  {@const codeCompleted = pairCode?.state === "completed"}
+  {@const codeExpiredHere =
+    pairCode !== null && !isPairSessionTerminal(pairCode.state) && nowMs / 1000 >= pairCode.expires_at}
+  {@const codeEnded =
+    pairCode !== null && !codeCompleted && (pairCodeGone || codeExpiredHere || isPairSessionTerminal(pairCode.state))}
   <div class="backdrop invite-layer">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
       <div class="modal-head">
         <h2 id="invite-modal-title">Share Invite</h2>
         {@render modalCloseBtn(closeInviteModal)}
+      </div>
+
+      <div class="segmented share-modes" role="tablist" aria-label="How to share">
+        <button
+          type="button"
+          role="tab"
+          class:active={shareMode === "code"}
+          aria-selected={shareMode === "code"}
+          onclick={() => selectShareMode("code")}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11.5a8 8 0 0 1-11.6 7.1L4 20l1.4-4.2A8 8 0 1 1 20 11.5z" />
+            <path d="M8.5 11.5h.01M12 11.5h.01M15.5 11.5h.01" />
+          </svg>
+          Spoken Code
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class:active={shareMode === "link"}
+          aria-selected={shareMode === "link"}
+          onclick={() => selectShareMode("link")}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13.5a4.5 4.5 0 0 0 6.4.4l2.8-2.8a4.5 4.5 0 0 0-6.4-6.4l-1.3 1.3" />
+            <path d="M14 10.5a4.5 4.5 0 0 0-6.4-.4l-2.8 2.8a4.5 4.5 0 0 0 6.4 6.4l1.3-1.3" />
+          </svg>
+          Share Link
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class:active={shareMode === "nearby"}
+          aria-selected={shareMode === "nearby"}
+          onclick={() => selectShareMode("nearby")}
+        >
+          {@render wifiIcon()}
+          Nearby
+        </button>
       </div>
 
       <div class="invite-roles" role="radiogroup" aria-label="Invite type">
@@ -4598,7 +5203,7 @@
             class="invite-role"
             class:selected={inviteMutual === mutual}
             aria-checked={inviteMutual === mutual}
-            disabled={inviteMinting}
+            disabled={inviteMinting || pairCodeBusy}
             onclick={() => handleInviteRoleChange(mutual)}
           >
             <span class="invite-role-radio" aria-hidden="true"></span>
@@ -4618,27 +5223,122 @@
         {/each}
       </div>
 
-      <div class="invite-link-block" class:minting={inviteMinting}>
-        <div class="invite-box mono selectable" aria-label="Invite link">{shareLink}</div>
-        <div class="invite-meta">
-          {#if inviteMinting}
-            Creating a {inviteMutual ? "Mutual Circle" : "One-Way Guest"} link…
-          {:else}
-            One-time link · {inviteExpiry ?? "valid for 30 minutes"}
-          {/if}
+      {#if shareMode === "code"}
+        {@const countdown = pairCode ? pairCountdownLabel(pairCode.expires_at, nowMs) : null}
+        {@const attempts = pairAttemptsLabel(pairCode?.attempts_remaining)}
+        <div class="invite-link-block" class:minting={pairCodeBusy}>
+          <div class="pair-code mono selectable" aria-label="Spoken pairing code">
+            {pairCode?.code ?? "··· ····· ·····"}
+          </div>
+          <div class="invite-meta">
+            {#if pairCodeBusy}
+              Creating a {inviteMutual ? "Mutual Circle" : "One-Way Guest"} code…
+            {:else if pairCode && !codeCompleted && !codeEnded}
+              One-time code{#if countdown}{" · "}{countdown} left{/if}{#if attempts}{" · "}{attempts}{/if}
+            {/if}
+          </div>
         </div>
-      </div>
-      <p class="row-help invite-hint">
-        {#if hasUniversalLink}
-          Works in iMessage, Slack, WhatsApp or email. The invite rides after the
-          <span class="mono">#</span>, which browsers never send to phasebased.net.
-        {:else}
-          Clicking the link opens LUCID directly.
+        <p class="row-help invite-hint">
+          Read it to them, on a call is fine. They type it into Join a Circle. It works once, for 5
+          minutes, and only someone with the code can finish the encrypted handshake.
+        </p>
+        {#if pairCodeError}
+          <div class="modal-error" role="alert">{pairCodeError}</div>
         {/if}
-      </p>
-      {#if inviteError}
-        <div class="modal-error" role="alert">{inviteError}</div>
+        {#if pairCode && !pairCodeBusy}
+          {#if codeCompleted}
+            <div class="invite-live connected" role="status">
+              <svg class="invite-live-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m5 10.5 3.2 3.2L15 7" />
+              </svg>
+              <span>
+                <strong>{pairCode.mutual_granted ? "Connected! Mutual Circle active" : "Guest connected!"}</strong>
+                <span class="invite-live-sub">
+                  {pairCode.peer_label?.trim()
+                    ? nearbyDeviceName(pairCode.peer_label, pairCode.peer_fingerprint)
+                    : pairCode.peer_id
+                      ? peerFriendlyName(pairCode.peer_id)
+                      : "Their device"}
+                  {pairCode.mutual_granted
+                    ? "joined — you both share models and can pool GPUs."
+                    : "joined — they can use your models."}
+                </span>
+              </span>
+            </div>
+          {:else if codeEnded}
+            <div class="invite-live expired" role="status">
+              {pairCodeGone
+                ? "This code is no longer active."
+                : pairFailureMessage(codeExpiredHere ? { state: "expired" } : pairCode, "inviter")}
+            </div>
+          {:else}
+            <div class="invite-live waiting" role="status" aria-live="polite">
+              <span class="invite-live-dot" aria-hidden="true"></span>
+              Waiting for them to enter the code…
+            </div>
+            {#if pairPollError}
+              <p class="row-help invite-hint">Can't check the code's status right now ({pairPollError}).</p>
+            {/if}
+          {/if}
+        {/if}
+      {:else if shareMode === "link"}
+        <div class="invite-link-block" class:minting={inviteMinting}>
+          <div class="invite-box mono selectable" aria-label="Invite link">{shareLink}</div>
+          <div class="invite-meta">
+            {#if inviteMinting}
+              Creating a {inviteMutual ? "Mutual Circle" : "One-Way Guest"} link…
+            {:else}
+              One-time link · {inviteExpiry ?? "valid for 30 minutes"}
+            {/if}
+          </div>
+        </div>
+        <p class="row-help invite-hint">
+          {#if hasUniversalLink}
+            Works in iMessage, Slack, WhatsApp or email. The invite rides after the
+            <span class="mono">#</span>, which browsers never send to phasebased.net.
+          {:else}
+            Clicking the link opens LUCID directly.
+          {/if}
+        </p>
+        {#if inviteError}
+          <div class="modal-error" role="alert">{inviteError}</div>
+        {/if}
+      {:else}
+        {#if nearby && !nearby.available}
+          <div class="invite-live expired" role="status">
+            <span>
+              <strong>{nearbyUnavailableMessage(nearby.reason)}</strong>
+              <span class="invite-live-sub">Use a Spoken Code or Share Link instead.</span>
+            </span>
+          </div>
+        {:else if visibleNearby.length > 0}
+          {@render nearbyPeerList(inviteMutual, null)}
+          <p class="row-help invite-hint">
+            You'll both see a 6-digit code to compare before anything is shared.
+          </p>
+        {:else}
+          <div class="invite-live waiting" role="status" aria-live="polite">
+            <span class="invite-live-dot" aria-hidden="true"></span>
+            {#if nearby}
+              <span>
+                No nearby LUCID devices found on this Wi-Fi yet — open LUCID on your other device
+                <span class="invite-live-sub">Then choose Join a Circle there, or Share Invite → Nearby.</span>
+              </span>
+            {:else}
+              Looking for LUCID devices on this Wi-Fi…
+            {/if}
+          </div>
+        {/if}
+        {#if nearby?.available}
+          <p class="row-help invite-hint">
+            Nearby LUCID devices can see this one while this tab is open.
+          </p>
+        {/if}
+        {#if nearbyError}
+          <div class="modal-error" role="alert">{nearbyError}</div>
+        {/if}
       {/if}
+
       {#if overview && !overview.status.providing_enabled}
         <p class="invite-note">
           Sharing is off on this computer: they'll join your Circle, but can't run jobs here until
@@ -4646,60 +5346,246 @@
         </p>
       {/if}
 
-      {#if inviteJoined}
-        <div class="invite-live connected" role="status">
-          <svg class="invite-live-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="m5 10.5 3.2 3.2L15 7" />
-          </svg>
-          <span>
-            <strong>{inviteJoined.mutual ? "Connected! Mutual Circle active" : "Guest connected!"}</strong>
-            <span class="invite-live-sub">
-              {peerFriendlyName(inviteJoined.peer_id)}
-              {inviteJoined.mutual
-                ? "joined — you both share models and can pool GPUs."
-                : "joined — they can use your models."}
+      {#if shareMode === "link"}
+        {#if inviteJoined}
+          <div class="invite-live connected" role="status">
+            <svg class="invite-live-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m5 10.5 3.2 3.2L15 7" />
+            </svg>
+            <span>
+              <strong>{inviteJoined.mutual ? "Connected! Mutual Circle active" : "Guest connected!"}</strong>
+              <span class="invite-live-sub">
+                {peerFriendlyName(inviteJoined.peer_id)}
+                {inviteJoined.mutual
+                  ? "joined — you both share models and can pool GPUs."
+                  : "joined — they can use your models."}
+              </span>
             </span>
-          </span>
-        </div>
-      {:else if inviteExpired}
-        <div class="invite-live expired" role="status">This link expired before anyone joined.</div>
-      {:else}
-        <div class="invite-live waiting" role="status" aria-live="polite">
-          <span class="invite-live-dot" aria-hidden="true"></span>
-          Waiting for device to join…
-        </div>
+          </div>
+        {:else if inviteExpired}
+          <div class="invite-live expired" role="status">This link expired before anyone joined.</div>
+        {:else}
+          <div class="invite-live waiting" role="status" aria-live="polite">
+            <span class="invite-live-dot" aria-hidden="true"></span>
+            Waiting for device to join…
+          </div>
+        {/if}
       {/if}
 
       <div class="modal-actions">
-        {#if hasUniversalLink && !inviteJoined}
-          <button
-            type="button"
-            class="ghost invite-raw-btn"
-            disabled={inviteMinting || inviteExpired}
-            onclick={() => activeInvite && copyText(activeInvite.invitation, "raw lucid:// link")}
-          >
-            Copy raw <span class="mono">lucid://</span> link
-          </button>
-        {/if}
-        {#if inviteJoined || inviteExpired}
-          <button disabled={inviteMinting} onclick={handleRefreshInvite}>
-            {inviteJoined ? "Invite Another" : "Create New Link"}
-          </button>
-          <button class="primary" onclick={closeInviteModal}>Done</button>
+        {#if shareMode === "code"}
+          {#if codeCompleted || codeEnded || (!pairCode && pairCodeError)}
+            <button disabled={pairCodeBusy} onclick={() => mintPairCode(inviteMutual)}>
+              {codeCompleted ? "Pair Another" : "Generate New Code"}
+            </button>
+            <button class="primary" onclick={closeInviteModal}>Done</button>
+          {:else}
+            <button onclick={closeInviteModal}>Done</button>
+            <button
+              class="primary"
+              disabled={pairCodeBusy || !pairCode?.code}
+              onclick={() => pairCode?.code && copyText(pairCode.code, "spoken code")}
+            >
+              Copy Code
+            </button>
+          {/if}
+        {:else if shareMode === "link"}
+          {#if hasUniversalLink && !inviteJoined}
+            <button
+              type="button"
+              class="ghost invite-raw-btn"
+              disabled={inviteMinting || inviteExpired}
+              onclick={() => activeInvite && copyText(activeInvite.invitation, "raw lucid:// link")}
+            >
+              Copy raw <span class="mono">lucid://</span> link
+            </button>
+          {/if}
+          {#if inviteJoined || inviteExpired}
+            <button disabled={inviteMinting} onclick={handleRefreshInvite}>
+              {inviteJoined ? "Invite Another" : "Create New Link"}
+            </button>
+            <button class="primary" onclick={closeInviteModal}>Done</button>
+          {:else}
+            <button onclick={closeInviteModal}>Done</button>
+            <button
+              class="primary"
+              disabled={inviteMinting}
+              onclick={() => copyText(shareLink, "invite link")}
+            >
+              Copy Invite Link
+            </button>
+          {/if}
         {:else}
-          <button onclick={closeInviteModal}>Done</button>
-          <button
-            class="primary"
-            disabled={inviteMinting}
-            onclick={() => copyText(shareLink, "invite link")}
-          >
-            Copy Invite Link
+          <button class="primary" onclick={closeInviteModal}>Done</button>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Nearby pairing: compare 6-digit codes on both screens (stacks above Share / Join) -->
+{#if sasSession}
+  {@const session = sasSession}
+  {@const deviceName =
+    nearbyDeviceName(session.peer_label, session.peer_fingerprint) ||
+    (session.peer_id ? peerFriendlyName(session.peer_id) : "Nearby device")}
+  {@const ended = sasGone || (isPairSessionTerminal(session.state) && session.state !== "completed")}
+  {@const sasDigits = formatSasCode(session.sas_code)}
+  {@const responderChoice =
+    session.role === "responder" && session.mutual_requested && session.state === "awaiting_confirm" && !ended}
+  <div class="backdrop sas-layer">
+    <div
+      class="modal sas-sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="sas-sheet-title"
+      aria-describedby="sas-sheet-desc"
+    >
+      <div class="modal-head">
+        <h2 id="sas-sheet-title">Confirm Nearby Pairing</h2>
+        {@render modalCloseBtn(() => void handleSasCancel(), sasBusy)}
+      </div>
+
+      <div class="sas-device">
+        <span class="nearby-icon" aria-hidden="true">{@render laptopIcon()}</span>
+        <span class="nearby-text">
+          <span class="nearby-label">{deviceName}</span>
+          <span class="nearby-sub">
+            {#if session.peer_fingerprint}<span class="mono">{session.peer_fingerprint}</span>{" · "}{/if}{session.role === "initiator"
+              ? "You asked to pair"
+              : "Wants to pair with this device"}
+          </span>
+        </span>
+      </div>
+
+      {#if ended}
+        <div class="invite-live expired" role="alert" id="sas-sheet-desc">
+          {sasGone ? "This pairing request is no longer active." : pairFailureMessage(session, "nearby")}
+        </div>
+      {:else if session.state === "waiting_peer"}
+        <div class="invite-live waiting" role="status" aria-live="polite" id="sas-sheet-desc">
+          <span class="invite-spinner" aria-hidden="true"></span>
+          Waiting for {deviceName} to respond…
+        </div>
+      {:else}
+        <div
+          class="sas-code mono"
+          class:dim={session.state === "waiting_remote_confirm"}
+          role="img"
+          aria-label={`Pairing code ${sasDigits.replace(/\s/g, "").split("").join(" ")}`}
+        >
+          {sasDigits}
+        </div>
+        <p class="sas-sub" id="sas-sheet-desc">
+          Check that the exact same 6 digits appear on the other device.
+        </p>
+        <div class="sas-role">
+          <span class="sas-role-badge" class:mutual={session.mutual_requested}>
+            {session.mutual_requested ? "Mutual Circle — share both ways" : "One-Way Guest"}
+          </span>
+          {#if !responderChoice}
+            <span class="row-help">
+              {#if session.mutual_requested}
+                Both devices share models and can pool GPUs.
+              {:else if session.role === "initiator"}
+                They can use your models; you don't run jobs on their device.
+              {:else}
+                You can use their models; they don't run jobs on this device.
+              {/if}
+            </span>
+          {/if}
+        </div>
+        {#if responderChoice}
+          {#if clientOnlyMode}
+            <p class="row-help join-consent-note">
+              This device is in client mode, so it pairs as a One-Way Guest: it uses their models but
+              can't share back.
+            </p>
+          {:else}
+            <label class="join-consent">
+              <input type="checkbox" bind:checked={sasAcceptMutual} disabled={sasBusy} />
+              <span>
+                <span class="join-consent-title">Also share my models &amp; GPU back</span>
+                <span class="row-help">
+                  Untick to pair as a One-Way Guest: you use their models, and they don't run jobs on
+                  this device.
+                </span>
+              </span>
+            </label>
+          {/if}
+        {/if}
+        {#if session.state === "waiting_remote_confirm"}
+          <div class="invite-live waiting" role="status" aria-live="polite">
+            <span class="invite-live-dot" aria-hidden="true"></span>
+            Waiting for the other device to confirm…
+          </div>
+        {/if}
+      {/if}
+
+      {#if sasError}
+        <div class="modal-error" role="alert">{sasError}</div>
+      {/if}
+
+      <div class="modal-actions">
+        {#if ended}
+          <button class="primary" onclick={closeSasSheet}>Close</button>
+        {:else if session.state === "awaiting_confirm"}
+          <button onclick={() => void handleSasCancel()} disabled={sasBusy}>Cancel</button>
+          <button class="primary" onclick={() => void handleSasDecision(true)} disabled={sasBusy}>
+            {sasBusy ? "Approving…" : "Codes Match — Approve"}
+          </button>
+        {:else}
+          <button onclick={() => void handleSasCancel()} disabled={sasBusy}>
+            {sasBusy ? "Cancelling…" : "Cancel"}
           </button>
         {/if}
       </div>
     </div>
   </div>
 {/if}
+
+{#snippet wifiIcon()}
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M5 12.5a10 10 0 0 1 14 0" />
+    <path d="M2 9a15 15 0 0 1 20 0" />
+    <path d="M8.5 16a5 5 0 0 1 7 0" />
+    <path d="M12 19.5h.01" />
+  </svg>
+{/snippet}
+
+{#snippet laptopIcon()}
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="4" y="5" width="16" height="11" rx="1.8" />
+    <path d="M2.5 19h19" />
+  </svg>
+{/snippet}
+
+<!-- Nearby LUCID devices with a Pair button; `mutual` is the role Pair requests. -->
+{#snippet nearbyPeerList(mutual: boolean, pairBlockedReason: string | null)}
+  <ul class="nearby-list">
+    {#each visibleNearby as peer (peer.peer_id)}
+      <li class="nearby-row">
+        <span class="nearby-icon" aria-hidden="true">{@render laptopIcon()}</span>
+        <span class="nearby-text">
+          <span class="nearby-label">{nearbyDeviceName(peer.label, peer.fingerprint) || "LUCID"}</span>
+          <span class="nearby-sub">
+            <span class="mono">{peer.fingerprint}</span>{#if peer.enrollment_direction === "outbound"}{" · "}One-way today · you use theirs{:else if peer.enrollment_direction === "inbound"}{" · "}One-way today · they use yours{/if}
+          </span>
+        </span>
+        <button
+          type="button"
+          class="primary nearby-pair-btn"
+          disabled={nearbyPairingPeerId !== null || sasSession !== null || pairBlockedReason !== null}
+          title={pairBlockedReason ?? (mutual ? "Pair as a Mutual Circle" : "Pair as a One-Way Guest")}
+          aria-label={`Pair with ${peer.label}`}
+          onclick={() => handleNearbyPair(peer, mutual)}
+        >
+          {nearbyPairingPeerId === peer.peer_id ? "Pairing…" : "Pair"}
+        </button>
+      </li>
+    {/each}
+  </ul>
+{/snippet}
 
 {#snippet connectionList(
   peers: PeerEntry[] | null | undefined,
@@ -9635,6 +10521,193 @@
     margin-right: auto;
     font-size: 12.5px;
     color: var(--text-secondary);
+  }
+
+  /* ── Phase 2 pairing: Spoken Code, Nearby on Wi-Fi, 6-digit SAS ── */
+
+  .share-modes button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .share-modes button.active {
+    color: var(--text);
+  }
+
+  .share-modes svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  .pair-code {
+    padding: 14px 12px;
+    border-radius: 12px;
+    background: var(--bg-subtle);
+    font-size: 26px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  .nearby-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .nearby-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .nearby-head svg {
+    width: 15px;
+    height: 15px;
+    color: var(--accent);
+  }
+
+  .nearby-note {
+    margin: 0;
+  }
+
+  .nearby-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .nearby-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+
+  .nearby-icon {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+  }
+
+  .nearby-icon svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .nearby-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .nearby-label {
+    font-size: 13px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nearby-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .nearby-pair-btn {
+    flex-shrink: 0;
+    padding: 5px 14px;
+    font-size: 12.5px;
+  }
+
+  /* The SAS sheet stacks above Share / Join, below toasts. */
+  .backdrop.sas-layer {
+    z-index: 50;
+  }
+
+  .modal.sas-sheet {
+    max-width: 420px;
+  }
+
+  .sas-device {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .sas-code {
+    padding: 10px 0 2px;
+    font-size: 44px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    line-height: 1.1;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    transition: opacity 160ms ease;
+  }
+
+  .sas-code.dim {
+    opacity: 0.5;
+  }
+
+  .sas-sub {
+    margin: -6px 0 0;
+    font-size: 13px;
+    text-align: center;
+    color: var(--text-secondary);
+  }
+
+  .sas-role {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    text-align: center;
+  }
+
+  .sas-role .row-help {
+    margin: 0;
+  }
+
+  .sas-role-badge {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .sas-role-badge.mutual {
+    background: rgba(40, 167, 69, 0.16);
+    color: var(--green);
   }
 
   button.chip.return-invite-btn {

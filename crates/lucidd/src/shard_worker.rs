@@ -1835,7 +1835,7 @@ pub(crate) fn is_enrolled_shard_rpc_peer(policy: &PolicyEngine, caller: &PeerId)
 /// Lowercase-hex Ed25519 key that `peer` was derived from, or `None` for any
 /// non-Ed25519 or non-inline PeerId (fail closed). The key is re-derived and
 /// compared, so the result always binds to exactly this PeerId.
-fn ed25519_pubkey_hex_for_peer(peer: &PeerId) -> Option<String> {
+pub(crate) fn ed25519_pubkey_hex_for_peer(peer: &PeerId) -> Option<String> {
     use phase_net::libp2p_identity::PublicKey;
     const IDENTITY_MULTIHASH_CODE: u64 = 0x00;
     let multihash = peer.as_ref();

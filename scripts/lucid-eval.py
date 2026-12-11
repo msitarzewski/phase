@@ -835,6 +835,178 @@ def tier_local(
 
         run_check(results, "local", "security-revoke-blocks-inference", check_revoke_peer)
 
+        # 1.12 Phase 2 Spoken Code (CPace over Ristretto255): 3-wrong-tries burn + valid mutual pair
+        def check_phase2_spoken_pake():
+            node_p = ManagedLucidNode(
+                "node-p-pake-joiner",
+                work_dir,
+                lucidd_bin,
+                mode="consume-only",
+                bootstrap_peers=[node_a.p2p_multiaddr],
+            )
+            nodes.append(node_p)
+            node_p.start(wait_timeout=30.0)
+            if not node_p.wait_for_peer(node_a.peer_id, timeout=15.0):
+                raise TimeoutError("Node P did not connect to Node A over loopback libp2p")
+            # Brief settle so Kademlia Identify routes populate
+            time.sleep(1.5)
+
+            st_c, _, created = node_a.api(
+                "/api/lucid/pair/code/create", method="POST", body={"mutual": True}
+            )
+            if st_c not in (200, 201):
+                raise AssertionError(f"create_pair_code failed HTTP {st_c}: {created}")
+            code = str(created.get("code") or "")
+            if not re.fullmatch(r"[1-9]\d{2}-[a-z]+-[a-z]+", code):
+                raise AssertionError(f"Unexpected spoken code format: {code!r}")
+            slot, w1, w2 = code.split("-")
+            wrong_word = "acorn" if w1 != "acorn" else "amber"
+            wrong_code = f"{slot}-{wrong_word}-{w2}"
+            for attempt in range(1, 4):
+                st_j, _, jres = node_p.api(
+                    "/api/lucid/pair/code/join",
+                    method="POST",
+                    body={"code": wrong_code, "accept_mutual": True},
+                )
+                if st_j not in (200, 202):
+                    raise AssertionError(f"Wrong-code join attempt {attempt} failed HTTP {st_j}: {jres}")
+                sid = jres.get("session_id")
+                deadline = time.monotonic() + 10.0
+                final_state = None
+                while time.monotonic() < deadline:
+                    _, _, pend = node_p.api("/api/lucid/pair/pending")
+                    for s in pend.get("sessions", []):
+                        if s.get("session_id") == sid and s.get("state") in ("failed", "burned", "completed", "expired"):
+                            final_state = s.get("state")
+                            break
+                    if final_state:
+                        break
+                    time.sleep(0.15)
+                expected = "burned" if attempt == 3 else "failed"
+                if final_state != expected:
+                    raise AssertionError(f"Attempt {attempt} expected {expected}, got {final_state}")
+
+            # Verify inviter shows burned and zero grants created
+            _, _, pa_peers = node_a.api("/api/lucid/peers")
+            if node_p.peer_id in pa_peers.get("enrolled_peers", []):
+                raise AssertionError("Burned spoken code still enrolled Node P!")
+
+            # Now mint a fresh spoken code and complete real mutual CPace pairing
+            st_c2, _, created2 = node_a.api(
+                "/api/lucid/pair/code/create", method="POST", body={"mutual": True}
+            )
+            if st_c2 not in (200, 201):
+                raise AssertionError(f"Fresh create_pair_code failed HTTP {st_c2}: {created2}")
+            code2 = str(created2.get("code") or "")
+            st_j2, _, jres2 = node_p.api(
+                "/api/lucid/pair/code/join",
+                method="POST",
+                body={"code": code2, "accept_mutual": True},
+            )
+            if st_j2 not in (200, 202):
+                raise AssertionError(f"Valid spoken join failed HTTP {st_j2}: {jres2}")
+            sid2 = jres2.get("session_id")
+            deadline = time.monotonic() + 15.0
+            a_done = p_done = False
+            while time.monotonic() < deadline:
+                _, _, pa_p = node_a.api("/api/lucid/pair/pending")
+                _, _, pp_p = node_p.api("/api/lucid/pair/pending")
+                a_done = any(s.get("session_id") == sid2 and s.get("state") == "completed" for s in pa_p.get("sessions", []))
+                p_done = any(s.get("session_id") == sid2 and s.get("state") == "completed" for s in pp_p.get("sessions", []))
+                if a_done and p_done:
+                    break
+                time.sleep(0.2)
+            if not (a_done and p_done):
+                raise AssertionError(f"Spoken CPace pairing did not complete (a={a_done}, p={p_done})")
+            _, _, pa_peers2 = node_a.api("/api/lucid/peers")
+            _, _, pp_peers2 = node_p.api("/api/lucid/peers")
+            if node_p.peer_id not in pa_peers2.get("enrolled_peers", []) or node_a.peer_id not in pp_peers2.get("enrolled_peers", []):
+                raise AssertionError("Spoken CPace completed without bidirectional enrollment!")
+            return "3 wrong tries burned slot; fresh CPace spoken code established mutual Circle bidirectionally", True
+
+        run_check(results, "local", "phase2-spoken-pake-burn-and-mutual", check_phase2_spoken_pake)
+
+        # 1.13 Phase 2 Nearby Wi-Fi (mDNS) + 6-Digit Commit-Then-Reveal SAS Mutual Pairing
+        def check_phase2_nearby_sas():
+            node_s1 = ManagedLucidNode(
+                "node-s1-sas",
+                work_dir,
+                lucidd_bin,
+                mode="consume-only",
+                listen_addr="/ip4/0.0.0.0/tcp",
+            )
+            node_s2 = ManagedLucidNode(
+                "node-s2-sas",
+                work_dir,
+                lucidd_bin,
+                mode="consume-only",
+                listen_addr="/ip4/0.0.0.0/tcp",
+                # Keep a reachable loopback TCP path when a host VPN (e.g. utun 10.2.0.2)
+                # blackholes same-host hairpin dials; M2 still requires real LAN mDNS discovery.
+                bootstrap_peers=[f"/ip4/127.0.0.1/tcp/{node_s1.libp2p_port}/p2p/{node_s1.peer_id}"],
+            )
+            nodes.extend([node_s1, node_s2])
+            node_s1.start(wait_timeout=30.0)
+            node_s2.start(wait_timeout=30.0)
+            # Arm both discoverable and wait for real LAN mDNS discovery
+            deadline = time.monotonic() + 12.0
+            found_s2 = False
+            found_s1 = False
+            while time.monotonic() < deadline:
+                _, _, n1 = node_s1.api("/api/lucid/pair/nearby?discoverable=1")
+                _, _, n2 = node_s2.api("/api/lucid/pair/nearby?discoverable=1")
+                found_s2 = any(p.get("peer_id") == node_s2.peer_id for p in n1.get("peers", []))
+                found_s1 = any(p.get("peer_id") == node_s1.peer_id for p in n2.get("peers", []))
+                if found_s1 and found_s2:
+                    break
+                time.sleep(0.4)
+            if not (found_s1 and found_s2):
+                raise AssertionError(f"mDNS did not discover both LAN peers (s1_sees_s2={found_s2}, s2_sees_s1={found_s1})")
+            st_s, _, started = node_s1.api(
+                "/api/lucid/pair/nearby/start",
+                method="POST",
+                body={"peer_id": node_s2.peer_id, "mutual": True},
+            )
+            if st_s not in (200, 201):
+                raise AssertionError(f"start_nearby_pair failed HTTP {st_s}: {started}")
+            s1_id = started.get("session_id")
+            deadline = time.monotonic() + 10.0
+            s1_sas = s2_sas = s2_id = None
+            while time.monotonic() < deadline:
+                _, _, p1 = node_s1.api("/api/lucid/pair/pending")
+                _, _, p2 = node_s2.api("/api/lucid/pair/pending")
+                for s in p1.get("sessions", []):
+                    if s.get("session_id") == s1_id and s.get("state") == "awaiting_confirm":
+                        s1_sas = s.get("sas_code")
+                for s in p2.get("sessions", []):
+                    if s.get("mode") == "sas" and s.get("role") == "responder" and s.get("state") == "awaiting_confirm":
+                        s2_sas = s.get("sas_code")
+                        s2_id = s.get("session_id")
+                if s1_sas and s2_sas:
+                    break
+                time.sleep(0.15)
+            if not (s1_sas and s2_sas) or s1_sas != s2_sas or len(s1_sas) != 6:
+                raise AssertionError(f"SAS mismatch or missing (s1={s1_sas!r}, s2={s2_sas!r})")
+            if s1_id == s2_id:
+                raise AssertionError("Responder reused initiator session_id instead of local id!")
+            node_s1.api("/api/lucid/pair/confirm", method="POST", body={"session_id": s1_id, "approve": True, "accept_mutual": True})
+            node_s2.api("/api/lucid/pair/confirm", method="POST", body={"session_id": s2_id, "approve": True, "accept_mutual": True})
+            deadline = time.monotonic() + 10.0
+            s1_done = s2_done = False
+            while time.monotonic() < deadline:
+                _, _, p1 = node_s1.api("/api/lucid/pair/pending")
+                _, _, p2 = node_s2.api("/api/lucid/pair/pending")
+                s1_done = any(s.get("session_id") == s1_id and s.get("state") == "completed" and s.get("mutual_granted") is True for s in p1.get("sessions", []))
+                s2_done = any(s.get("session_id") == s2_id and s.get("state") == "completed" and s.get("mutual_granted") is True for s in p2.get("sessions", []))
+                if s1_done and s2_done:
+                    break
+                time.sleep(0.15)
+            if not (s1_done and s2_done):
+                raise AssertionError(f"Nearby SAS did not complete mutually (s1={s1_done}, s2={s2_done})")
+            return f"Real mDNS + commit-reveal 6-digit SAS matched ({s1_sas[:3]} {s1_sas[3:]}) and enrolled both sides mutually", True
+
+        run_check(results, "local", "phase2-nearby-sas-mdns-mutual", check_phase2_nearby_sas)
+
     finally:
         for n in reversed(nodes):
             n.stop()

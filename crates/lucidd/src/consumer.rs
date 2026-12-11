@@ -128,7 +128,7 @@ struct ApprovalBody {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Approval {
+pub(crate) struct Approval {
     body: ApprovalBody,
     issuer_signature: String,
 }
@@ -376,14 +376,24 @@ impl EnrollmentStore {
     /// only once the issuer has approved: a failed or timed-out mutual
     /// enrollment never leaves a dangling grant.
     fn accept_approval(&self, approval: Approval, reciprocal: Option<ApprovalBody>) -> Result<()> {
+        self.store_approvals(Some(approval), reciprocal)
+    }
+
+    fn store_approvals(
+        &self,
+        received: Option<Approval>,
+        issued: Option<ApprovalBody>,
+    ) -> Result<()> {
         let mut ledger = self
             .ledger
             .lock()
             .map_err(|_| anyhow!("enrollment ledger unavailable"))?;
         let mut next = ledger.clone();
         let now = unix_seconds();
-        push_received(&mut next, approval, now)?;
-        if let Some(grant) = reciprocal {
+        if let Some(approval) = received {
+            push_received(&mut next, approval, now)?;
+        }
+        if let Some(grant) = issued {
             next.grants.retain(|x| x.expires_at > now);
             if !next
                 .grants
@@ -786,6 +796,84 @@ impl ConsumerControl {
         }
     }
 
+    pub(crate) fn sign_pair_pointer<T: Serialize>(&self, domain: &str, body: &T) -> Result<String> {
+        sign(&self.identity, domain, body)
+    }
+
+    /// Construct an approval without changing enrollment or notifying policy.
+    pub(crate) fn sign_pair_grant(
+        &self,
+        peer: &PeerId,
+        session_id: &str,
+        transcript: &[u8; 32],
+    ) -> Result<Approval> {
+        let body = ApprovalBody {
+            schema: SCHEMA,
+            issuer: hex(&self.identity.peer_id_bytes()),
+            invitation_id: session_id.to_owned(),
+            requester: pair_peer_key(peer)?,
+            request_hash: hex(transcript),
+            expires_at: unix_seconds() + GRANT_TTL_SECS,
+        };
+        Ok(Approval {
+            issuer_signature: sign(&self.identity, APPROVAL_DOMAIN, &body)?,
+            body,
+        })
+    }
+
+    pub(crate) fn verify_pair_grant(
+        &self,
+        peer: &PeerId,
+        session_id: &str,
+        transcript: &[u8; 32],
+        approval: &Approval,
+    ) -> Result<()> {
+        validate_pair_grant(
+            approval,
+            &pair_peer_key(peer)?,
+            &hex(&self.identity.peer_id_bytes()),
+            session_id,
+            transcript,
+        )
+    }
+
+    /// Commit both directions in one ledger write once the pairing handshake
+    /// has agreed to proceed. Verify again at the boundary that changes policy.
+    pub(crate) fn complete_pair_grants(
+        &self,
+        peer: &PeerId,
+        session_id: &str,
+        transcript: &[u8; 32],
+        issued: Option<Approval>,
+        received: Option<Approval>,
+    ) -> Result<()> {
+        if issued.is_none() && received.is_none() {
+            bail!("pairing has no approval to persist");
+        }
+        let peer_key = pair_peer_key(peer)?;
+        if let Some(approval) = &issued {
+            validate_pair_grant(
+                approval,
+                &hex(&self.identity.peer_id_bytes()),
+                &peer_key,
+                session_id,
+                transcript,
+            )?;
+        }
+        if let Some(approval) = &received {
+            self.verify_pair_grant(peer, session_id, transcript, approval)?;
+        }
+        let mutual = issued.is_some() && received.is_some();
+        let has_received_grant = received.is_some();
+        self.store
+            .store_approvals(received, issued.map(|approval| approval.body))?;
+        if has_received_grant {
+            self.set_status("authorized", "Pairing approved. Enrollment is active.");
+        }
+        self.record_join(session_id, &peer_key, mutual, unix_seconds());
+        Ok(())
+    }
+
     /// Devices that joined through this node's invitations, newest first.
     pub fn recent_joins(&self) -> Vec<RecentJoinEvent> {
         self.recent_joins
@@ -1026,7 +1114,7 @@ pub fn universal_join_url(token: &str) -> String {
 
 /// A short, non-secret label for an issuer: SHA-256 of its public key,
 /// first four bytes as lowercase hex.
-fn issuer_fingerprint(issuer: &str) -> Result<String> {
+pub(crate) fn issuer_fingerprint(issuer: &str) -> Result<String> {
     Ok(hex(&Sha256::digest(decode_key(issuer)?)[..4]))
 }
 
@@ -1201,6 +1289,33 @@ fn validate_approval(
     )
 }
 
+fn pair_peer_key(peer: &PeerId) -> Result<String> {
+    crate::shard_worker::ed25519_pubkey_hex_for_peer(peer)
+        .ok_or_else(|| anyhow!("pairing peer does not have an Ed25519 identity"))
+}
+
+fn validate_pair_grant(
+    approval: &Approval,
+    issuer: &str,
+    requester: &str,
+    session_id: &str,
+    transcript: &[u8; 32],
+) -> Result<()> {
+    let body = &approval.body;
+    let now = unix_seconds();
+    if body.schema != SCHEMA
+        || body.issuer != issuer
+        || body.requester != requester
+        || body.invitation_id != session_id
+        || body.request_hash != hex(transcript)
+        || body.expires_at <= now
+        || body.expires_at > now.saturating_add(GRANT_TTL_SECS)
+    {
+        bail!("approval does not match pairing session");
+    }
+    verify(issuer, APPROVAL_DOMAIN, body, &approval.issuer_signature)
+}
+
 fn validate_ledger(ledger: &Ledger) -> Result<()> {
     if ledger.issued.len() > MAX_PENDING_INVITES
         || ledger.grants.len() > MAX_GRANTS
@@ -1264,12 +1379,21 @@ fn base_request_hash(request: &EnrollmentRequest) -> Result<String> {
 fn domain_bytes<T: Serialize>(domain: &str, value: &T) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(domain, value))?)
 }
-fn sign<T: Serialize>(identity: &NodeIdentity, domain: &str, value: &T) -> Result<String> {
+pub(crate) fn sign<T: Serialize>(
+    identity: &NodeIdentity,
+    domain: &str,
+    value: &T,
+) -> Result<String> {
     Ok(hex(&identity
         .sign(&domain_bytes(domain, value)?)
         .to_bytes()))
 }
-fn verify<T: Serialize>(public_key: &str, domain: &str, value: &T, signature: &str) -> Result<()> {
+pub(crate) fn verify<T: Serialize>(
+    public_key: &str,
+    domain: &str,
+    value: &T,
+    signature: &str,
+) -> Result<()> {
     let key = VerifyingKey::from_bytes(&decode_key(public_key)?)
         .map_err(|_| anyhow!("invalid enrollment public key"))?;
     let signature = Signature::from_slice(&decode_hex(signature, 64)?)
@@ -1300,7 +1424,7 @@ fn decode_hex(value: &str, bytes: usize) -> Result<Vec<u8>> {
 fn hex(value: &[u8]) -> String {
     value.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn unix_seconds() -> u64 {
+pub(crate) fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1492,6 +1616,70 @@ mod tests {
         .unwrap();
         (control, policy)
     }
+    #[test]
+    fn direct_pair_grants_fail_closed_on_peer_session_signature_and_ttl() {
+        let dht = Arc::new(MemoryDht::default());
+        let directory = tempfile::tempdir().unwrap();
+        let issuer_identity = NodeIdentity::generate();
+        let requester_identity = NodeIdentity::generate();
+        let issuer_peer = peer_id_from_ed25519_pubkey(&issuer_identity.peer_id_bytes()).unwrap();
+        let requester_peer =
+            peer_id_from_ed25519_pubkey(&requester_identity.peer_id_bytes()).unwrap();
+        let other_peer =
+            peer_id_from_ed25519_pubkey(&NodeIdentity::generate().peer_id_bytes()).unwrap();
+        let (issuer, _) = setup(
+            issuer_identity.clone(),
+            dht.clone(),
+            &directory.path().join("issuer"),
+        );
+        let (joiner, _) = setup(requester_identity, dht, &directory.path().join("joiner"));
+        let transcript = [41; 32];
+        let session = "a1b2";
+        let valid = issuer
+            .sign_pair_grant(&requester_peer, session, &transcript)
+            .unwrap();
+        assert!(joiner
+            .verify_pair_grant(&issuer_peer, session, &transcript, &valid)
+            .is_ok());
+        assert!(joiner
+            .verify_pair_grant(&other_peer, session, &transcript, &valid)
+            .is_err());
+        assert!(joiner
+            .verify_pair_grant(&issuer_peer, "different", &transcript, &valid)
+            .is_err());
+        assert!(joiner
+            .verify_pair_grant(&issuer_peer, session, &[42; 32], &valid)
+            .is_err());
+        let for_other = issuer
+            .sign_pair_grant(&other_peer, session, &transcript)
+            .unwrap();
+        assert!(joiner
+            .verify_pair_grant(&issuer_peer, session, &transcript, &for_other)
+            .is_err());
+        for expires_at in [unix_seconds(), unix_seconds() + GRANT_TTL_SECS + 60] {
+            let mut invalid = valid.clone();
+            invalid.body.expires_at = expires_at;
+            invalid.issuer_signature =
+                sign(&issuer_identity, APPROVAL_DOMAIN, &invalid.body).unwrap();
+            assert!(joiner
+                .verify_pair_grant(&issuer_peer, session, &transcript, &invalid)
+                .is_err());
+        }
+        let mut bad_signature = valid;
+        bad_signature.issuer_signature = "00".repeat(64);
+        assert!(joiner
+            .complete_pair_grants(
+                &issuer_peer,
+                session,
+                &transcript,
+                None,
+                Some(bad_signature)
+            )
+            .is_err());
+        assert!(!directory.path().join("joiner/enrollment.json").exists());
+        assert!(joiner.recent_joins().is_empty());
+    }
+
     fn request_from(
         invitation: &str,
         identity: &NodeIdentity,

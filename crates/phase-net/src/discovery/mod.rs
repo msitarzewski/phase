@@ -47,7 +47,7 @@ use libp2p::{
 };
 use phase_identity::NodeIdentity;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
@@ -70,12 +70,17 @@ use crate::protocol::{
     CAPACITY_OFFER_MAX_PAYLOAD_BYTES, CAPACITY_OFFER_MAX_REQUEST_BYTES, CAPACITY_OFFER_PROTOCOL,
     JOB_RELAY_STREAM_DEFAULT_IDLE_TIMEOUT_MS, JOB_RELAY_STREAM_MAX_EVENT_BYTES,
     JOB_RELAY_STREAM_MAX_OPEN_BYTES, JOB_RELAY_STREAM_PROTOCOL, JOB_RELAY_STREAM_SCHEMA_VERSION,
-    SHARD_HYDRATE_MAX_PAYLOAD_BYTES, SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES,
-    SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES, SHARD_HYDRATE_PROTOCOL, SHARD_RPC_DEDUP_PROTOCOL,
-    SHARD_RPC_LEASED_PROTOCOL, SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL,
-    SHARD_STAGE_MAX_PAYLOAD_BYTES, SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES,
-    SHARD_STAGE_PROTOCOL, SHARD_STAGE_SCHEMA_VERSION,
+    PAIR_PROTOCOL, PAIR_STREAM_TIMEOUT_SECS, SHARD_HYDRATE_MAX_PAYLOAD_BYTES,
+    SHARD_HYDRATE_MAX_REQUEST_FRAME_BYTES, SHARD_HYDRATE_MAX_RESPONSE_FRAME_BYTES,
+    SHARD_HYDRATE_PROTOCOL, SHARD_RPC_DEDUP_PROTOCOL, SHARD_RPC_LEASED_PROTOCOL,
+    SHARD_RPC_MAX_REASON_BYTES, SHARD_RPC_PROTOCOL, SHARD_STAGE_MAX_PAYLOAD_BYTES,
+    SHARD_STAGE_MAX_PLAN_BYTES, SHARD_STAGE_MAX_RECEIPT_BYTES, SHARD_STAGE_PROTOCOL,
+    SHARD_STAGE_SCHEMA_VERSION,
 };
+
+/// Concurrent inbound pairing streams across all peers and per peer on this swarm.
+const MAX_INBOUND_PAIR_STREAMS: usize = 8;
+const MAX_INBOUND_PAIR_PER_PEER: usize = 2;
 
 /// Concurrent inbound shard-hydrate control exchanges, across all peers and per peer.
 const MAX_INBOUND_SHARD_HYDRATE: usize = 16;
@@ -245,6 +250,14 @@ type ShardRpcAdmit = Arc<
 >;
 
 type ShardRpcPeerFilter = Arc<dyn Fn(&PeerId) -> bool + Send + Sync + 'static>;
+
+/// Opt-in inbound pairing callback, given the authenticated peer and substream.
+pub type PairHandler = Arc<
+    dyn Fn(PeerId, libp2p::Stream) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Workload-neutral tunnel admission service for [`SHARD_RPC_PROTOCOL`].
 ///
@@ -1517,6 +1530,13 @@ pub struct ReachabilitySnapshot {
     pub connections: Vec<ReachabilityConnection>,
 }
 
+/// A peer's currently known direct LAN routes from mDNS discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearbyMdnsPeer {
+    pub peer_id: PeerId,
+    pub addresses: Vec<Multiaddr>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RendezvousPeer {
     pub namespace: String,
@@ -1676,6 +1696,9 @@ enum Command {
     ReachabilitySnapshot {
         reply: oneshot::Sender<ReachabilitySnapshot>,
     },
+    NearbyMdnsPeers {
+        reply: oneshot::Sender<Vec<NearbyMdnsPeer>>,
+    },
     #[cfg(test)]
     InspectDriver(Box<dyn FnOnce(&mut Driver) + Send>),
     AddExternalAddress {
@@ -1704,6 +1727,11 @@ enum Command {
     },
     Dial {
         addr: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SeedPairPeerAddresses {
+        peer: PeerId,
+        addresses: Vec<Multiaddr>,
         reply: oneshot::Sender<Result<()>>,
     },
     SeedPublicPeerAddresses {
@@ -1782,6 +1810,7 @@ pub struct Discovery {
     capabilities: PeerCapabilities,
     cmd_tx: mpsc::Sender<Command>,
     public_consumer_only: bool,
+    mdns_enabled: bool,
     /// Prototype for outbound substream negotiation. `Control` is `Clone`;
     /// every outbound open takes its own clone so negotiation with one slow
     /// or dead peer never serializes opens to other peers. Each clone gets a
@@ -1792,6 +1821,7 @@ pub struct Discovery {
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
+    pair_handler: Arc<RwLock<Option<PairHandler>>>,
     shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
     shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
     shard_rpc_leased_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
@@ -2065,7 +2095,9 @@ impl Discovery {
         // Register inbound protocols on serving-capable swarms only.
         // The handler itself is replaceable at runtime through the shared
         // slot; accepting substreams never blocks swarm polling.
+        let mdns_enabled = swarm.behaviour().mdns.is_enabled();
         let mut job_relay_stream_control = swarm.behaviour().job_relay_stream.new_control();
+        let pair_handler = Arc::new(RwLock::new(None));
         let capacity_offer_handler: Arc<RwLock<Option<CapacityOfferHandler>>> =
             Arc::new(RwLock::new(None));
         let shard_hydrate_handler: Arc<RwLock<Option<ShardHydrateHandler>>> =
@@ -2104,6 +2136,9 @@ impl Discovery {
             let incoming_shard_rpc_streams = job_relay_stream_control
                 .accept(StreamProtocol::new(SHARD_RPC_PROTOCOL))
                 .context("register shard rpc protocol")?;
+            let incoming_pair_streams = job_relay_stream_control
+                .accept(StreamProtocol::new(PAIR_PROTOCOL))
+                .context("register pairing stream protocol")?;
             let incoming_shard_rpc_dedup_streams = job_relay_stream_control
                 .accept(StreamProtocol::new(SHARD_RPC_DEDUP_PROTOCOL))
                 .context("register shard rpc dedup protocol")?;
@@ -2116,6 +2151,10 @@ impl Discovery {
             let incoming_shard_hydrate_streams = job_relay_stream_control
                 .accept(StreamProtocol::new(SHARD_HYDRATE_PROTOCOL))
                 .context("register shard hydrate protocol")?;
+            incoming_tasks.spawn(run_incoming_pair_streams(
+                incoming_pair_streams,
+                pair_handler.clone(),
+            ));
             incoming_tasks.spawn(run_incoming_capacity_offer_streams(
                 incoming_capacity_offer_streams,
                 capacity_offer_handler.clone(),
@@ -2291,10 +2330,12 @@ impl Discovery {
             capabilities: config.capabilities,
             cmd_tx,
             public_consumer_only: reachability.public_consumer_only,
+            mdns_enabled,
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
             shard_stage_handler,
+            pair_handler,
             shard_rpc_handler,
             shard_rpc_dedup_handler,
             shard_rpc_leased_handler,
@@ -2405,6 +2446,25 @@ impl Discovery {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::ReachabilitySnapshot { reply: tx })
+            .await
+            .map_err(|_| anyhow!("Discovery driver shut down"))?;
+        rx.await
+            .map_err(|_| anyhow!("Discovery driver dropped reply"))
+    }
+
+    /// Whether the swarm has LAN multicast discovery enabled.
+    pub fn mdns_enabled(&self) -> bool {
+        self.mdns_enabled
+    }
+
+    /// Snapshot the current direct LAN routes learned through mDNS.
+    pub async fn nearby_mdns_peers(&self) -> Result<Vec<NearbyMdnsPeer>> {
+        if !self.mdns_enabled() {
+            return Ok(Vec::new());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::NearbyMdnsPeers { reply: tx })
             .await
             .map_err(|_| anyhow!("Discovery driver shut down"))?;
         rx.await
@@ -3138,6 +3198,49 @@ impl Discovery {
             .capacity_offer_handler
             .write()
             .map_err(|_| anyhow!("capacity offer handler lock poisoned"))?;
+        *slot = handler;
+        Ok(())
+    }
+
+    /// Open an authenticated pairing stream, optionally seeding dial routes.
+    /// The deadline covers address registration, connection and negotiation.
+    pub async fn open_pair_stream(
+        &self,
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+    ) -> Result<libp2p::Stream> {
+        tokio::time::timeout(OUTBOUND_STREAM_NEGOTIATION_TIMEOUT, async {
+            if !addrs.is_empty() {
+                let (tx, rx) = oneshot::channel();
+                self.cmd_tx
+                    .send(Command::SeedPairPeerAddresses {
+                        peer,
+                        addresses: addrs,
+                        reply: tx,
+                    })
+                    .await
+                    .map_err(|_| anyhow!("Discovery driver shut down"))?;
+                rx.await.context("Discovery driver dropped reply")??;
+            }
+            self.job_relay_stream_control
+                .clone()
+                .open_stream(peer, StreamProtocol::new(PAIR_PROTOCOL))
+                .await
+                .with_context(|| format!("open pairing stream to {peer}"))
+        })
+        .await
+        .context("pairing stream negotiation timed out")?
+    }
+
+    /// Install or clear the callback for new inbound pairing streams.
+    pub fn set_pair_handler(&self, handler: Option<PairHandler>) -> Result<()> {
+        if self.public_consumer_only && handler.is_some() {
+            return Err(anyhow!("dedicated public consumer cannot serve pairing"));
+        }
+        let mut slot = self
+            .pair_handler
+            .write()
+            .map_err(|_| anyhow!("pairing handler lock poisoned"))?;
         *slot = handler;
         Ok(())
     }
@@ -3904,6 +4007,42 @@ async fn serve_incoming_shard_stage_stream(
     write_postcard_frame(&mut stream, &response, SHARD_STAGE_RESPONSE_WIRE_MAX_BYTES).await?;
     stream.close().await.context("close shard stage stream")?;
     Ok(())
+}
+
+async fn run_incoming_pair_streams(
+    mut incoming: libp2p_stream::IncomingStreams,
+    handler_slot: Arc<RwLock<Option<PairHandler>>>,
+) {
+    let admission =
+        InboundStreamAdmission::new(MAX_INBOUND_PAIR_STREAMS, MAX_INBOUND_PAIR_PER_PEER);
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        let (peer, stream) = tokio::select! {
+            biased;
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            stream = incoming.next() => match stream {
+                Some(stream) => stream,
+                None => break,
+            },
+        };
+        // Drop unhandled streams before reading or reserving a slot.
+        let Some(handler) = handler_slot.read().ok().and_then(|slot| slot.clone()) else {
+            continue;
+        };
+        let Some(permit) = admission.try_acquire(peer) else {
+            continue;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(PAIR_STREAM_TIMEOUT_SECS);
+        tasks.spawn(async move {
+            let _permit = permit;
+            if tokio::time::timeout_at(deadline, async move { handler(peer, stream).await })
+                .await
+                .is_err()
+            {
+                debug!(%peer, "inbound pairing stream timed out");
+            }
+        });
+    }
 }
 
 /// Inbound shard-rpc admission pools: short-lived handshake slots, and
@@ -5106,6 +5245,9 @@ impl Driver {
             Command::ReachabilitySnapshot { reply } => {
                 let _ = reply.send(self.build_reachability_snapshot());
             }
+            Command::NearbyMdnsPeers { reply } => {
+                let _ = reply.send(self.nearby_mdns_peers());
+            }
             #[cfg(test)]
             Command::InspectDriver(inspect) => inspect(self),
             Command::AddExternalAddress { address, reply } => {
@@ -5300,6 +5442,13 @@ impl Driver {
                     }
                 })();
                 let _ = reply.send(res);
+            }
+            Command::SeedPairPeerAddresses {
+                peer,
+                addresses,
+                reply,
+            } => {
+                let _ = reply.send(self.seed_pair_peer_addresses(peer, addresses));
             }
             Command::SeedPublicPeerAddresses { addresses, reply } => {
                 if !self.reachability.public_consumer_only {
@@ -6077,6 +6226,54 @@ impl Driver {
             external_addresses,
             connections,
         }
+    }
+
+    fn seed_pair_peer_addresses(
+        &mut self,
+        peer: PeerId,
+        mut addresses: Vec<Multiaddr>,
+    ) -> Result<()> {
+        let excluded = self.reachability.public_consumer_excluded_peer;
+        if peer == self.local_peer_id || Some(peer) == excluded {
+            return Err(anyhow!("pairing peer is excluded"));
+        }
+        for address in &mut addresses {
+            if !self.permits_peer_address(address)
+                || excluded.is_some_and(|id| address.iter().any(|part| part == Protocol::P2p(id)))
+            {
+                return Err(anyhow!("pairing peer address is not permitted"));
+            }
+            match address.iter().last() {
+                Some(Protocol::P2p(id)) if id != peer => {
+                    return Err(anyhow!("pairing peer address has a conflicting peer ID"));
+                }
+                Some(Protocol::P2p(_)) => {}
+                _ => address.push(Protocol::P2p(peer)),
+            }
+        }
+        for address in addresses {
+            self.swarm.add_peer_address(peer, address);
+        }
+        Ok(())
+    }
+
+    fn nearby_mdns_peers(&self) -> Vec<NearbyMdnsPeer> {
+        if !self.swarm.behaviour().mdns.is_enabled() {
+            return Vec::new();
+        }
+        let mut peers = BTreeMap::<PeerId, Vec<Multiaddr>>::new();
+        for (peer, address) in &self.local_kademlia_addresses.mdns {
+            if *peer != self.local_peer_id {
+                peers.entry(*peer).or_default().push(address.clone());
+            }
+        }
+        peers
+            .into_iter()
+            .map(|(peer_id, mut addresses)| {
+                addresses.sort_unstable();
+                NearbyMdnsPeer { peer_id, addresses }
+            })
+            .collect()
     }
 
     fn handle_mdns_event(&mut self, event: mdns::Event) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::protocol::{read_pair_frame, write_pair_frame};
 
 #[test]
 fn inbound_stream_admission_is_combined_global_and_per_peer_bounded() {
@@ -1742,6 +1743,147 @@ async fn connected_shard_rpc_pair() -> (Arc<Discovery>, Arc<Discovery>) {
     (requester, server)
 }
 
+#[tokio::test]
+async fn pair_stream_closes_without_a_handler() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let mut stream = requester
+        .open_pair_stream(*server.local_peer_id(), Vec::new())
+        .await
+        .unwrap();
+    let mut byte = [0_u8];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte))
+        .await
+        .expect("unhandled stream should close promptly");
+    assert_eq!(read.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn pair_stream_dials_seeded_address_and_exchanges_frames() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let requester = Discovery::new_with_reachability(
+        DiscoveryConfig::default(),
+        ReachabilityConfig {
+            outbound_only: true,
+            ..ReachabilityConfig::default()
+        },
+    )
+    .unwrap();
+    let server = Discovery::new(DiscoveryConfig::default()).unwrap();
+    let requester_peer = *requester.local_peer_id();
+    server
+        .set_pair_handler(Some(Arc::new(move |peer, mut stream| {
+            Box::pin(async move {
+                assert_eq!(peer, requester_peer);
+                let request = read_pair_frame(&mut stream).await.unwrap();
+                assert_eq!(request, b"pairing request");
+                write_pair_frame(&mut stream, b"pairing response")
+                    .await
+                    .unwrap();
+                stream.close().await.unwrap();
+            })
+        })))
+        .unwrap();
+    server.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    let address = loopback_dial_addr(&server).await;
+
+    let mut stream = requester
+        .open_pair_stream(*server.local_peer_id(), vec![address])
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        write_pair_frame(&mut stream, b"pairing request")
+            .await
+            .unwrap();
+        read_pair_frame(&mut stream).await.unwrap()
+    })
+    .await
+    .expect("framed exchange should complete promptly");
+    assert_eq!(response, b"pairing response");
+}
+
+#[tokio::test]
+async fn pair_stream_limit_drops_excess_and_timeout_releases_slots() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let (requester, server) = connected_shard_rpc_pair().await;
+    let server_peer = *server.local_peer_id();
+    let server_addrs = server.listen_addrs().await.unwrap();
+    let other_peer = Discovery::new(DiscoveryConfig::default()).unwrap();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    server
+        .set_pair_handler(Some(Arc::new(move |peer, mut stream| {
+            let started_tx = started_tx.clone();
+            Box::pin(async move {
+                started_tx.send(peer).unwrap();
+                let _ = read_pair_frame(&mut stream).await;
+            })
+        })))
+        .unwrap();
+
+    // One peer may hold at most MAX_INBOUND_PAIR_PER_PEER concurrent streams.
+    let mut held = Vec::new();
+    for _ in 0..MAX_INBOUND_PAIR_PER_PEER {
+        held.push(
+            requester
+                .open_pair_stream(server_peer, Vec::new())
+                .await
+                .unwrap(),
+        );
+        let admitted = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted, *requester.local_peer_id());
+    }
+    let mut excess = requester
+        .open_pair_stream(server_peer, Vec::new())
+        .await
+        .unwrap();
+    let mut byte = [0_u8];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), excess.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(started_rx.try_recv().is_err());
+
+    // A second distinct peer is NOT starved while peer 1 holds its per-peer cap.
+    let other_stream = other_peer
+        .open_pair_stream(server_peer, server_addrs)
+        .await
+        .unwrap();
+    let admitted_other = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted_other, *other_peer.local_peer_id());
+    held.push(other_stream);
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(PAIR_STREAM_TIMEOUT_SECS)).await;
+    tokio::time::resume();
+    for mut stream in held {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+    let _stream = requester
+        .open_pair_stream(server_peer, Vec::new())
+        .await
+        .unwrap();
+    let recovered = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered, *requester.local_peer_id());
+}
+
 fn shard_rpc_open(session: u8, idle_timeout_ms: u64, max_session_ms: u64) -> ShardRpcOpen {
     ShardRpcOpen {
         schema_version: crate::protocol::SHARD_RPC_SCHEMA_VERSION,
@@ -2617,6 +2759,89 @@ async fn wildcard_node_keeps_only_first_hand_lan_routes_in_wan_kademlia() {
         assert_eq!(kademlia_peer_addresses(driver, peer), [public_route]);
     })
     .await;
+}
+
+#[tokio::test]
+async fn nearby_mdns_peers_groups_routes_and_tracks_expiry() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).unwrap();
+    assert!(discovery.mdns_enabled());
+    let peer_a = PeerId::random();
+    let peer_b = PeerId::random();
+    let self_peer = *discovery.local_peer_id();
+    let first: Multiaddr = "/ip4/192.168.8.2/tcp/443".parse().unwrap();
+    let second: Multiaddr = "/ip4/192.168.8.3/tcp/443".parse().unwrap();
+    let (first, second) = inspect_kademlia(&discovery, move |driver| {
+        driver.handle_mdns_event(mdns::Event::Discovered(vec![
+            (peer_a, second.clone()),
+            (peer_b, first.clone()),
+            (peer_a, first.clone()),
+            (peer_a, first.clone()),
+            (self_peer, second.clone()),
+        ]));
+        (first, second)
+    })
+    .await;
+
+    let snapshot = discovery.nearby_mdns_peers().await.unwrap();
+    assert!(!snapshot.iter().any(|peer| peer.peer_id == self_peer));
+    let first_route = first.clone().with_p2p(peer_a).unwrap();
+    let second_route = second.clone().with_p2p(peer_a).unwrap();
+    assert_eq!(
+        snapshot
+            .iter()
+            .find(|peer| peer.peer_id == peer_a)
+            .unwrap()
+            .addresses,
+        [first_route, second_route.clone()]
+    );
+    assert_eq!(
+        snapshot
+            .iter()
+            .find(|peer| peer.peer_id == peer_b)
+            .unwrap()
+            .addresses,
+        [first.clone().with_p2p(peer_b).unwrap()]
+    );
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.handle_mdns_event(mdns::Event::Expired(vec![(peer_a, first)]));
+    })
+    .await;
+    let snapshot = discovery.nearby_mdns_peers().await.unwrap();
+    assert_eq!(
+        snapshot
+            .iter()
+            .find(|peer| peer.peer_id == peer_a)
+            .unwrap()
+            .addresses,
+        [second_route]
+    );
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.handle_mdns_event(mdns::Event::Expired(vec![(peer_a, second)]));
+    })
+    .await;
+    let snapshot = discovery.nearby_mdns_peers().await.unwrap();
+    assert!(!snapshot.iter().any(|peer| peer.peer_id == peer_a));
+    assert!(snapshot.iter().any(|peer| peer.peer_id == peer_b));
+}
+
+#[tokio::test]
+async fn nearby_mdns_peers_is_disabled_for_outbound_only_and_tor() {
+    let tor = TorSocks5Config::new("127.0.0.1:9050".parse().unwrap());
+    for tor_socks5 in [None, Some(tor)] {
+        let discovery = Discovery::new_with_reachability(
+            DiscoveryConfig::default(),
+            ReachabilityConfig {
+                outbound_only: true,
+                tor_socks5,
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!discovery.mdns_enabled());
+        assert!(discovery.nearby_mdns_peers().await.unwrap().is_empty());
+    }
 }
 
 // --- Point-to-point capacity offers ---------------------------------------

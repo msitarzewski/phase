@@ -310,6 +310,70 @@ export interface InviteInspection {
   issuer_peer_id?: string | null;
 }
 
+/**
+ * Phase 2 pairing: a LUCID device seen on this Wi-Fi (mDNS). Peers paired
+ * both ways report `enrollment_direction: "mutual"`.
+ */
+export interface NearbyPeer {
+  peer_id: string;
+  /** Short, non-secret device ID, e.g. "A1B2-C3D4". */
+  fingerprint: string;
+  /** e.g. "Michael's MacBook · A1B2-C3D4" or "LUCID · A1B2-C3D4". */
+  label: string;
+  addresses: string[];
+  already_enrolled: boolean;
+  /** `outbound`: this device uses theirs. `inbound`: they use this device. */
+  enrollment_direction: "none" | "outbound" | "inbound" | "mutual";
+}
+
+export interface NearbyPeersResponse {
+  available: boolean;
+  /** Why nearby pairing is off: "tor_mode" | "outbound_only" | null. */
+  reason?: string | null;
+  /** Unix seconds this device stays discoverable until; null when it isn't. */
+  discoverable_until?: number | null;
+  peers: NearbyPeer[];
+}
+
+export type PairSessionState =
+  | "waiting_peer"
+  | "awaiting_confirm"
+  | "waiting_remote_confirm"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "burned"
+  | "expired";
+
+/**
+ * One Phase 2 pairing attempt. `sas`: Nearby on Wi-Fi, confirmed by matching
+ * 6-digit codes on both screens. `pake`: a short spoken code (CPace).
+ */
+export interface PairSessionInfo {
+  session_id: string;
+  mode: "sas" | "pake";
+  role: "initiator" | "responder";
+  state: PairSessionState;
+  peer_id?: string | null;
+  peer_fingerprint?: string | null;
+  peer_label?: string | null;
+  /** 6 digits, e.g. "482917". */
+  sas_code?: string | null;
+  /** Spoken code, e.g. "742-coral-pine". */
+  code?: string | null;
+  mutual_requested: boolean;
+  mutual_granted?: boolean | null;
+  /** Wrong-code tries left on the inviter's spoken code; starts at 3. */
+  attempts_remaining?: number | null;
+  /** Unix seconds. */
+  expires_at: number;
+  message?: string | null;
+}
+
+export interface PendingPairsResponse {
+  sessions: PairSessionInfo[];
+}
+
 export interface ClusterNodeInfo {
   device_name?: string | null;
   available_memory_bytes?: number | null;
@@ -548,6 +612,197 @@ export function inviteExpiryLabel(
   return `Expires in ${Math.floor(remaining / 3600)} h`;
 }
 
+export type JoinInputKind = "spoken_code" | "invite_link" | "unknown";
+
+/** "742-coral-pine", "742 coral pine", " 742_CORAL_PINE ": 3 digits and 2 words. */
+const SPOKEN_CODE_PATTERN = /^(\d{3})[\s_-]+([a-z]+)[\s_-]+([a-z]+)$/i;
+/** Link forms lucidd's parser accepts; matched case-insensitively so lucidd reports any casing problem. */
+const INVITE_LINK_PREFIXES = [
+  "lucid://join/",
+  "https://phasebased.net/join#",
+  "https://phasebased.net/join/#",
+  "https://phasebased.net/join.html#",
+] as const;
+/** A bare invite token is a base64url signed document: hundreds of characters, far longer than any spoken code. */
+const BARE_INVITE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{64,}$/;
+
+/** What the Join box holds: a spoken pairing code, an invite link, or neither yet. */
+export function detectJoinInputKind(raw: string): JoinInputKind {
+  if (SPOKEN_CODE_PATTERN.test(raw.trim())) return "spoken_code";
+  const compact = normalizeInviteInput(raw);
+  if (!compact) return "unknown";
+  const lower = compact.toLowerCase();
+  if (INVITE_LINK_PREFIXES.some((prefix) => lower.startsWith(prefix) && lower.length > prefix.length)) {
+    return "invite_link";
+  }
+  // lucidd also accepts the raw signed JSON document.
+  if (compact.startsWith("{")) return "invite_link";
+  if (BARE_INVITE_TOKEN_PATTERN.test(compact)) return "invite_link";
+  return "unknown";
+}
+
+/**
+ * The invite exactly as lucidd parses it: whitespace removed, and a bare token
+ * wrapped as `lucid://join/<token>` (lucidd accepts only the link forms).
+ */
+export function inviteLinkForDaemon(raw: string): string {
+  const compact = normalizeInviteInput(raw);
+  return BARE_INVITE_TOKEN_PATTERN.test(compact) ? `lucid://join/${compact}` : compact;
+}
+
+/** Lowercase `NNN-word-word`, whatever separators or casing were typed. */
+export function normalizeSpokenCode(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .split(/[\s_-]+/)
+    .filter(Boolean)
+    .join("-");
+}
+
+/** "482917" → "482 917": two groups of three read faster than six digits. */
+export function formatSasCode(raw: string | null | undefined): string {
+  const digits = (raw ?? "").replace(/\D/g, "");
+  if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
+  return (raw ?? "").trim();
+}
+
+/** "4:59" until a unix-seconds deadline; "0:00" once passed; null when unknown. */
+export function pairCountdownLabel(expiresAtSeconds: number | null | undefined, nowMs: number): string | null {
+  if (typeof expiresAtSeconds !== "number" || !Number.isFinite(expiresAtSeconds)) return null;
+  const remaining = Math.max(0, Math.floor(expiresAtSeconds - nowMs / 1000));
+  const minutes = Math.floor(remaining / 60);
+  const seconds = remaining % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+/** "3 tries left"; null when the daemon doesn't count tries. */
+export function pairAttemptsLabel(attempts: number | null | undefined): string | null {
+  if (typeof attempts !== "number" || !Number.isFinite(attempts)) return null;
+  if (attempts <= 0) return "No tries left";
+  return attempts === 1 ? "1 try left" : `${attempts} tries left`;
+}
+
+const NEARBY_DIRECTION_RANK: Record<NearbyPeer["enrollment_direction"], number> = {
+  none: 0,
+  inbound: 1,
+  outbound: 1,
+  mutual: 2,
+};
+
+/**
+ * Nearby devices worth a Pair button: everything not already paired both
+ * ways, unpaired devices first, then one-way ones, each by label.
+ */
+export function visibleNearbyPeers(peers: readonly NearbyPeer[] | null | undefined): NearbyPeer[] {
+  return (peers ?? [])
+    .filter((peer) => peer.enrollment_direction !== "mutual")
+    .sort(
+      (a, b) =>
+        (NEARBY_DIRECTION_RANK[a.enrollment_direction] ?? 1) - (NEARBY_DIRECTION_RANK[b.enrollment_direction] ?? 1) ||
+        a.label.localeCompare(b.label) ||
+        a.peer_id.localeCompare(b.peer_id),
+    );
+}
+
+/**
+ * The device name in a nearby label: "Michael's MacBook · A1B2-C3D4" →
+ * "Michael's MacBook", since the fingerprint is shown on its own.
+ */
+export function nearbyDeviceName(label: string | null | undefined, fingerprint: string | null | undefined): string {
+  const text = (label ?? "").trim();
+  const fp = (fingerprint ?? "").trim();
+  if (fp) {
+    const suffix = ` · ${fp}`;
+    if (text.length > suffix.length && text.endsWith(suffix)) return text.slice(0, -suffix.length).trim();
+  }
+  return text;
+}
+
+/** Calm, honest copy for why Nearby on Wi-Fi is unavailable. */
+export function nearbyUnavailableMessage(reason: string | null | undefined): string {
+  if (reason === "tor_mode") return "Nearby Wi-Fi pairing is disabled in Tor mode";
+  if (reason === "outbound_only") {
+    return "Nearby Wi-Fi pairing needs this device to accept local connections, and it's set to outbound-only";
+  }
+  return "Nearby Wi-Fi pairing isn't available right now";
+}
+
+export function isPairSessionTerminal(state: PairSessionState): boolean {
+  return (
+    state === "completed" ||
+    state === "failed" ||
+    state === "cancelled" ||
+    state === "burned" ||
+    state === "expired"
+  );
+}
+
+/** SAS sessions with something to show: a code to compare, or the other device to wait on. */
+const SAS_SHEET_STATES: readonly PairSessionState[] = ["awaiting_confirm", "waiting_remote_confirm"];
+
+/**
+ * The Nearby pairing that needs this device's attention, skipping sessions
+ * already dismissed or finished here. One that still needs this device's
+ * approval wins over one waiting on the other device; then the soonest to expire.
+ */
+export function pickSasSession(
+  sessions: readonly PairSessionInfo[] | null | undefined,
+  handled: ReadonlySet<string> = new Set(),
+): PairSessionInfo | null {
+  const candidates = (sessions ?? []).filter(
+    (session) =>
+      session.mode === "sas" && SAS_SHEET_STATES.includes(session.state) && !handled.has(session.session_id),
+  );
+  candidates.sort(
+    (a, b) =>
+      SAS_SHEET_STATES.indexOf(a.state) - SAS_SHEET_STATES.indexOf(b.state) || a.expires_at - b.expires_at,
+  );
+  return candidates[0] ?? null;
+}
+
+export function findPairSession(
+  sessions: readonly PairSessionInfo[] | null | undefined,
+  sessionId: string | null | undefined,
+): PairSessionInfo | null {
+  if (!sessionId) return null;
+  return (sessions ?? []).find((session) => session.session_id === sessionId) ?? null;
+}
+
+/**
+ * Why a pairing ended without connecting, from this side's point of view:
+ * the `inviter` showed a spoken code, the `joiner` typed one, `nearby` is SAS.
+ */
+export function pairFailureMessage(
+  session: Pick<PairSessionInfo, "state" | "message">,
+  side: "inviter" | "joiner" | "nearby",
+): string {
+  const detail = session.message?.trim();
+  switch (session.state) {
+    case "burned":
+      return side === "inviter"
+        ? "This code was locked after too many wrong tries."
+        : "This code was locked after too many wrong tries. Ask for a new one.";
+    case "expired":
+      return side === "inviter"
+        ? "This code expired before anyone used it."
+        : side === "joiner"
+          ? "This code expired. Ask for a new one."
+          : "This pairing request expired.";
+    case "cancelled":
+      return side === "joiner"
+        ? "The inviter cancelled this code. Ask for a new one."
+        : "Pairing was cancelled.";
+    case "failed":
+      if (detail) return detail;
+      return side === "joiner"
+        ? "That code didn't work. Check it with the inviter and try again."
+        : "Pairing failed.";
+    default:
+      return detail || "Pairing didn't finish.";
+  }
+}
+
 export interface SharingSnapshot {
   providing: boolean;
   paused: boolean;
@@ -737,6 +992,21 @@ export const lucidApi = {
     invoke<InviteInspection>("inspect_invite", { invitation }),
   joinInvite: (invitation: string, acceptMutual = false) =>
     invoke<EnrollmentStatus>("join_invite", { invitation, acceptMutual }),
+  /**
+   * Nearby LUCID devices on this Wi-Fi. `true` makes this device discoverable
+   * for 120 s (repeat to extend), `false` stops it, omitted leaves it as is.
+   */
+  listNearbyPeers: (discoverable?: boolean) =>
+    invoke<NearbyPeersResponse>("list_nearby_peers", { discoverable: discoverable ?? null }),
+  startNearbyPair: (peerId: string, mutual: boolean) =>
+    invoke<PairSessionInfo>("start_nearby_pair", { peerId, mutual }),
+  getPendingPairs: () => invoke<PendingPairsResponse>("get_pending_pairs"),
+  confirmPair: (sessionId: string, approve: boolean, acceptMutual: boolean) =>
+    invoke<PairSessionInfo>("confirm_pair", { sessionId, approve, acceptMutual }),
+  createPairCode: (mutual: boolean) => invoke<PairSessionInfo>("create_pair_code", { mutual }),
+  joinPairCode: (code: string, acceptMutual: boolean) =>
+    invoke<PairSessionInfo>("join_pair_code", { code, acceptMutual }),
+  cancelPair: (sessionId: string) => invoke<{ ok: boolean }>("cancel_pair", { sessionId }),
   revokePeer: (peerId: string) => invoke<Record<string, unknown>>("revoke_peer", { peerId }),
   openChat: (modelId: string) => invoke<void>("open_chat", { modelId }),
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),

@@ -5530,3 +5530,178 @@ async fn capability_http_disconnect_cancels_bridge_job_and_recycles_slot() {
     daemon_task.abort();
     worker_task.abort();
 }
+
+#[tokio::test]
+async fn pairing_http_routes_require_the_native_loopback_bearer() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let bridge = std::fs::read_to_string(temp.path().join("bridge.token")).unwrap();
+    let (nonlocal, nonlocal_temp) =
+        test_app_with_bind(|_| None, "llama.cpp", None, |router| router, false).await;
+    let nonlocal_token =
+        std::fs::read_to_string(nonlocal_temp.path().join("control.token")).unwrap();
+
+    for (method, path, body) in [
+        (Method::GET, "/api/lucid/pair/nearby?discoverable=1", None),
+        (Method::GET, "/api/lucid/pair/pending", None),
+        (
+            Method::POST,
+            "/api/lucid/pair/nearby/start",
+            Some(serde_json::json!({"peer_id": "bad", "mutual": true})),
+        ),
+        (
+            Method::POST,
+            "/api/lucid/pair/confirm",
+            Some(serde_json::json!({"session_id": "id", "approve": true, "accept_mutual": true})),
+        ),
+        (
+            Method::POST,
+            "/api/lucid/pair/code/create",
+            Some(serde_json::json!({"mutual": true})),
+        ),
+        (
+            Method::POST,
+            "/api/lucid/pair/code/join",
+            Some(serde_json::json!({"code": "742-coral-pine", "accept_mutual": true})),
+        ),
+        (
+            Method::POST,
+            "/api/lucid/pair/cancel",
+            Some(serde_json::json!({"session_id": "id"})),
+        ),
+    ] {
+        for (router, token, expected) in [
+            (&app, None, StatusCode::UNAUTHORIZED),
+            (&app, Some("bad"), StatusCode::UNAUTHORIZED),
+            (&app, Some(bridge.as_str()), StatusCode::FORBIDDEN),
+            (
+                &nonlocal,
+                Some(nonlocal_token.as_str()),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let response =
+                send_with_bearer(router, method.clone(), path, token, body.clone()).await;
+            assert_eq!(response.status, expected, "{path}");
+            assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+            assert!(!String::from_utf8_lossy(&response.body).contains("coral"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pairing_http_shapes_and_discoverability_round_trip() {
+    use serde_json::json;
+
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let pending_path = "/api/lucid/pair/pending";
+    let request = |method, path, body| send_with_bearer(&app, method, path, Some(&token), body);
+    let response = request(Method::GET, pending_path, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"sessions": []}));
+
+    let nearby_path = "/api/lucid/pair/nearby";
+    let response = request(Method::GET, nearby_path, None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let nearby = response.json();
+    assert_eq!(nearby.as_object().unwrap().len(), 4);
+    assert_eq!(nearby["available"], true);
+    assert!(nearby["reason"].is_null());
+    assert!(nearby["discoverable_until"].is_null());
+    assert!(nearby["peers"].is_array());
+    let response = request(Method::GET, "/api/lucid/pair/nearby?discoverable=1", None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(
+        response.json()["discoverable_until"].as_u64().unwrap() > crate::consumer::unix_seconds()
+    );
+    assert_eq!(
+        request(Method::GET, "/api/lucid/pair/nearby?discoverable=2", None)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let response = request(Method::GET, "/api/lucid/pair/nearby?discoverable=0", None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(response.json()["discoverable_until"].is_null());
+
+    let response = request(
+        Method::POST,
+        "/api/lucid/pair/code/create",
+        Some(json!({"mutual": true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.json());
+    assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    let created = response.json();
+    let keys: std::collections::BTreeSet<_> = created
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "session_id",
+            "mode",
+            "role",
+            "state",
+            "peer_id",
+            "peer_fingerprint",
+            "peer_label",
+            "sas_code",
+            "code",
+            "mutual_requested",
+            "mutual_granted",
+            "attempts_remaining",
+            "expires_at",
+            "message",
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(created["state"], "waiting_peer");
+    assert_eq!(created["mode"], "pake");
+    assert_eq!(created["mutual_requested"], true);
+    assert_eq!(created["attempts_remaining"], 3);
+    let code = created["code"].as_str().unwrap();
+    assert!(crate::pairing::normalize_spoken_code(code).is_ok());
+    let snapshot = request(Method::GET, pending_path, None).await;
+    assert_eq!(snapshot.json(), json!({"sessions": [created.clone()]}));
+
+    let session = &created["session_id"];
+    let response = request(
+        Method::POST,
+        "/api/lucid/pair/confirm",
+        Some(json!({"session_id": session, "approve": true, "accept_mutual": true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let response = request(
+        Method::POST,
+        "/api/lucid/pair/code/join",
+        Some(json!({"code": "not-a-spoken-code", "accept_mutual": true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert!(!String::from_utf8_lossy(&response.body).contains("not-a-spoken-code"));
+    let response = request(
+        Method::POST,
+        "/api/lucid/pair/nearby/start",
+        Some(json!({"peer_id": "invalid", "mutual": true})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+
+    let response = request(
+        Method::POST,
+        "/api/lucid/pair/cancel",
+        Some(json!({"session_id": session})),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.json(), json!({"ok": true}));
+    let snapshot = request(Method::GET, pending_path, None).await.json();
+    assert_eq!(snapshot["sessions"][0]["state"], "cancelled");
+    assert!(snapshot["sessions"][0]["code"].is_null());
+}

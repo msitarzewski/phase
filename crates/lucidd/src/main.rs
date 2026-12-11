@@ -105,21 +105,28 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:11435")]
         api: String,
     },
-    /// Mint a one-time `lucid://join/...` invitation link from the running
-    /// local LUCID daemon.
+    /// Create a one-time invitation through the running local LUCID daemon.
     Invite {
         /// Local LUCID daemon URL (must be loopback).
         #[arg(long, default_value = "http://127.0.0.1:11435")]
         api: String,
-        /// Invitation lifetime in seconds (1..=3600).
-        #[arg(long, default_value_t = 1800)]
+        /// Invitation link lifetime in seconds (1..=3600).
+        #[arg(long, default_value_t = 1800, conflicts_with = "code")]
         ttl_seconds: u64,
+        /// Create a five-minute spoken code and wait for the other device.
+        #[arg(long)]
+        code: bool,
+        /// Offer to exchange access in both directions.
+        #[arg(long)]
+        mutual: bool,
     },
-    /// Join a private LUCID network using an operator-issued `lucid://join/...`
-    /// invitation link.
+    /// Join a private LUCID network using a link or spoken code.
     Join {
-        /// Invitation string (`lucid://join/...`).
+        /// Invitation link or spoken code, for example 742-coral-pine.
         invitation: String,
+        /// Decline a reciprocal grant when joining with a spoken code.
+        #[arg(long)]
+        one_way: bool,
         /// Local LUCID daemon URL (must be loopback).
         #[arg(long, default_value = "http://127.0.0.1:11435")]
         api: String,
@@ -3804,13 +3811,40 @@ async fn run_cli_subcommand(
             }
             Ok(())
         }
-        Command::Invite { api, ttl_seconds } => {
+        Command::Invite {
+            api,
+            ttl_seconds,
+            code,
+            mutual,
+        } => {
             let token = load_local_control_token(identity_path, control_token_file)?;
+            if code {
+                let body = local_control_post(
+                    &api,
+                    "/api/lucid/pair/code/create",
+                    &token,
+                    serde_json::json!({ "mutual": mutual }),
+                )
+                .await?;
+                let session: lucidd::pairing::PairSessionInfo = serde_json::from_value(body)?;
+                let code = session
+                    .code
+                    .as_deref()
+                    .ok_or("Spoken code is unavailable.")?;
+                println!("{code}");
+                let expiry = chrono::DateTime::from_timestamp(session.expires_at as i64, 0)
+                    .ok_or("Invalid spoken code expiry.")?;
+                eprintln!(
+                    "Expires at {} UTC. Waiting for the other device…",
+                    expiry.format("%Y-%m-%d %H:%M:%S")
+                );
+                return wait_for_pair(&api, &token, session).await;
+            }
             let body: serde_json::Value = local_control_post(
                 &api,
                 "/api/lucid/invitations",
                 &token,
-                serde_json::json!({ "ttl_seconds": ttl_seconds }),
+                serde_json::json!({ "ttl_seconds": ttl_seconds, "mutual": mutual }),
             )
             .await?;
             if let Some(invite) = body.get("invitation").and_then(|v| v.as_str()) {
@@ -3820,8 +3854,22 @@ async fn run_cli_subcommand(
                 Err(format!("unexpected response: {body}").into())
             }
         }
-        Command::Join { invitation, api } => {
+        Command::Join {
+            invitation,
+            api,
+            one_way,
+        } => {
             let token = load_local_control_token(identity_path, control_token_file)?;
+            if let Ok(code) = lucidd::pairing::normalize_spoken_code(&invitation) {
+                let body = local_control_post(
+                    &api,
+                    "/api/lucid/pair/code/join",
+                    &token,
+                    serde_json::json!({ "code": code, "accept_mutual": !one_way }),
+                )
+                .await?;
+                return wait_for_pair(&api, &token, serde_json::from_value(body)?).await;
+            }
             let body: serde_json::Value = local_control_post(
                 &api,
                 "/api/lucid/enroll",
@@ -4100,6 +4148,47 @@ fn load_local_control_token(
         return Err("local control token file is empty".into());
     }
     Ok(token)
+}
+
+async fn wait_for_pair(
+    api: &str,
+    token: &str,
+    mut session: lucidd::pairing::PairSessionInfo,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use lucidd::pairing::{PairSessionInfo, PairState};
+
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    while !session.state.is_terminal() {
+        tokio::select! {
+            result = &mut stop => {
+                result?;
+                local_control_post(api, "/api/lucid/pair/cancel", token,
+                    serde_json::json!({ "session_id": session.session_id })).await?;
+                return Err("Pairing cancelled.".into());
+            }
+            result = async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                local_control_get(api, "/api/lucid/pair/pending", token).await
+            } => {
+                let mut body = result?;
+                let sessions: Vec<PairSessionInfo> = serde_json::from_value(body["sessions"].take())?;
+                session = sessions.into_iter()
+                    .find(|candidate| candidate.session_id == session.session_id)
+                    .ok_or("The pairing session is no longer available.")?;
+            }
+        }
+    }
+    if session.state != PairState::Completed {
+        return Err(session.message.into());
+    }
+    let direction = if session.mutual_granted == Some(true) {
+        "mutual access"
+    } else {
+        "one-way access"
+    };
+    println!("Pairing complete ({direction}).");
+    Ok(())
 }
 
 async fn local_control_get(
@@ -4640,6 +4729,27 @@ mod tests {
         assert!(validate_loopback_api_base("http://localhost:11435/").is_ok());
         assert!(validate_loopback_api_base("http://example.com:11435").is_err());
         assert!(validate_loopback_api_base("https://127.0.0.1:11435").is_err());
+    }
+
+    #[test]
+    fn pairing_cli_parses_spoken_and_mutual_flags() {
+        let invite = Cli::try_parse_from(["lucidd", "invite", "--code", "--mutual"]).unwrap();
+        assert!(matches!(
+            invite.command,
+            Some(Command::Invite {
+                code: true,
+                mutual: true,
+                ..
+            })
+        ));
+        let join = Cli::try_parse_from(["lucidd", "join", "742-coral-pine", "--one-way"]).unwrap();
+        assert!(matches!(
+            join.command,
+            Some(Command::Join { one_way: true, .. })
+        ));
+        assert!(
+            Cli::try_parse_from(["lucidd", "invite", "--code", "--ttl-seconds", "30"]).is_err()
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod echo;
 pub mod image_engine;
 pub mod node_config;
 pub mod ollama;
+pub mod pairing;
 pub mod policy;
 pub mod public_guard;
 pub mod registry;

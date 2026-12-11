@@ -10,7 +10,9 @@
 //! remain in the coarse-grained "is this peer willing to take this job"
 //! shape that the November 2025 MVP shipped.
 
+use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
+use std::io;
 use thiserror::Error;
 
 // ---------------------------------------------------------------------------
@@ -926,6 +928,51 @@ fn validate_shard_stage_schema(schema_version: u16) -> Result<(), ShardStageErro
 }
 
 // ---------------------------------------------------------------------------
+// Pairing — bounded messages over an authenticated substream.
+// ---------------------------------------------------------------------------
+
+/// Protocol identifier for framed pairing messages over an authenticated stream.
+pub const PAIR_PROTOCOL: &str = "/phase/pair/1.0.0";
+/// Maximum pairing message size in bytes, excluding the length prefix.
+pub const PAIR_MAX_FRAME_BYTES: usize = 16 * 1024;
+/// Lifetime limit in seconds for an inbound pairing handler.
+pub const PAIR_STREAM_TIMEOUT_SECS: u64 = 65;
+
+/// Write and flush one pairing message with a big-endian 32-bit length prefix.
+pub async fn write_pair_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
+    if !(1..=PAIR_MAX_FRAME_BYTES).contains(&payload.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pairing frame payload length is out of range",
+        ));
+    }
+    writer
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await?;
+    writer.write_all(payload).await?;
+    writer.flush().await
+}
+
+/// Read one pairing message, validating the length before allocating its body.
+pub async fn read_pair_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut prefix = [0; 4];
+    reader.read_exact(&mut prefix).await?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if !(1..=PAIR_MAX_FRAME_BYTES).contains(&length) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pairing frame wire length is out of range",
+        ));
+    }
+    let mut payload = vec![0; length];
+    reader.read_exact(&mut payload).await?;
+    Ok(payload)
+}
+
+// ---------------------------------------------------------------------------
 // ShardRpc — workload-neutral authorized opaque byte tunnel.
 // ---------------------------------------------------------------------------
 
@@ -1550,6 +1597,33 @@ mod tests {
 
     const STREAM_JOB: [u8; 32] = [7; 32];
     const STREAM_CONTENT: [u8; 32] = [11; 32];
+
+    #[tokio::test]
+    async fn pair_frame_round_trip() {
+        let mut stream = futures::io::Cursor::new(Vec::new());
+        let payload = vec![42; PAIR_MAX_FRAME_BYTES];
+        write_pair_frame(&mut stream, &payload).await.unwrap();
+        assert_eq!(&stream.get_ref()[..4], &[0, 0, 64, 0]);
+        stream.set_position(0);
+        assert_eq!(read_pair_frame(&mut stream).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn pair_frame_rejects_zero_and_oversized_lengths() {
+        for length in [0, PAIR_MAX_FRAME_BYTES + 1] {
+            let mut output = futures::io::Cursor::new(Vec::new());
+            let error = write_pair_frame(&mut output, &vec![0; length])
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(output.into_inner().is_empty());
+
+            let prefix = (length as u32).to_be_bytes();
+            let mut input = prefix.as_slice();
+            let error = read_pair_frame(&mut input).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     fn stream_frame(sequence: u64, kind: JobRelayStreamFrameKind) -> JobRelayStreamFrame {
         JobRelayStreamFrame {

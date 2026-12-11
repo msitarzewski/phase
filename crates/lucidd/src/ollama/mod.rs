@@ -1300,6 +1300,56 @@ async fn bridge_scope_guard(
     next.run(request).await
 }
 
+/// Require the native control token before parsing pairing inputs or returning
+/// any local session data. Pairing is unavailable on a non-loopback router.
+async fn authorize_pairing(
+    State((consumer, loopback_bind)): State<(Arc<crate::consumer::ConsumerControl>, bool)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !loopback_bind {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "Loopback pairing is required."}),
+        );
+    }
+    let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
+    if headers
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| !consumer.authorize_bearer(value))
+        || headers.next().is_some()
+    {
+        return control_response(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "Local control authorization required."}),
+        );
+    }
+    next.run(request).await
+}
+
+type Pairing = Arc<crate::pairing::PairingControl>;
+
+fn pairing_routes(state: &AppState, loopback_bind: bool) -> Router<AppState> {
+    Router::new()
+        .route("/api/lucid/pair/nearby", get(handle_pair_nearby))
+        .route("/api/lucid/pair/nearby/start", post(handle_pair_start))
+        .route("/api/lucid/pair/pending", get(handle_pair_pending))
+        .route("/api/lucid/pair/confirm", post(handle_pair_confirm))
+        .route("/api/lucid/pair/code/create", post(handle_pair_create_code))
+        .route("/api/lucid/pair/code/join", post(handle_pair_join_code))
+        .route("/api/lucid/pair/cancel", post(handle_pair_cancel))
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(Extension(crate::pairing::PairingControl::new(
+            state.discovery.clone(),
+            state.consumer.clone(),
+        )))
+        .route_layer(middleware::from_fn_with_state(
+            (state.consumer.clone(), loopback_bind),
+            authorize_pairing,
+        ))
+}
+
 pub fn router(state: AppState, loopback_bind: bool) -> Router {
     build_router(state, loopback_bind, None, None, None, None, None, None)
 }
@@ -1360,6 +1410,7 @@ fn build_router(
         in_flight_activation: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let app = Router::new()
+        .merge(pairing_routes(&state, loopback_bind))
         .route("/api/chat", post(handle_chat))
         .route("/api/generate", post(handle_generate))
         .route("/api/version", get(handle_version))
@@ -5409,6 +5460,126 @@ struct EnrollRequest {
     /// Explicit consent to grant the issuer access back. Off unless sent.
     #[serde(default)]
     accept_mutual: bool,
+}
+
+fn pair_response<T: Serialize>(result: anyhow::Result<T>) -> Response {
+    match result.and_then(|value| Ok(serde_json::to_value(value)?)) {
+        Ok(value) => control_response(StatusCode::OK, value),
+        Err(error) => control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": error.to_string()}),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairNearbyQuery {
+    discoverable: Option<u8>,
+}
+
+async fn handle_pair_nearby(
+    State(state): State<AppState>,
+    Extension(pairing): Extension<Pairing>,
+    Query(query): Query<PairNearbyQuery>,
+) -> Response {
+    let discoverable = match query.discoverable {
+        None => None,
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => return pair_response::<()>(Err(anyhow::anyhow!("discoverable must be 0 or 1"))),
+    };
+    pair_response(
+        pairing
+            .list_nearby(
+                discoverable,
+                &state.policy,
+                state.tor_socks5_proxy.is_some(),
+            )
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct PairStartRequest {
+    peer_id: String,
+    mutual: bool,
+}
+
+async fn handle_pair_start(
+    Extension(pairing): Extension<Pairing>,
+    Json(request): Json<PairStartRequest>,
+) -> Response {
+    match request.peer_id.parse() {
+        Ok(peer) => pair_response(pairing.start_nearby(peer, request.mutual).await),
+        Err(_) => pair_response::<()>(Err(anyhow::anyhow!("invalid pairing peer ID"))),
+    }
+}
+
+async fn handle_pair_pending(Extension(pairing): Extension<Pairing>) -> Response {
+    pair_response(
+        pairing
+            .pending()
+            .map(|sessions| serde_json::json!({ "sessions": sessions })),
+    )
+}
+
+#[derive(Deserialize)]
+struct PairConfirmRequest {
+    session_id: String,
+    approve: bool,
+    accept_mutual: bool,
+}
+
+async fn handle_pair_confirm(
+    Extension(pairing): Extension<Pairing>,
+    Json(request): Json<PairConfirmRequest>,
+) -> Response {
+    pair_response(pairing.confirm(&request.session_id, request.approve, request.accept_mutual))
+}
+
+#[derive(Deserialize)]
+struct PairCreateCodeRequest {
+    mutual: bool,
+}
+
+async fn handle_pair_create_code(
+    Extension(pairing): Extension<Pairing>,
+    Json(request): Json<PairCreateCodeRequest>,
+) -> Response {
+    pair_response(pairing.create_pair_code(request.mutual).await)
+}
+
+#[derive(Deserialize)]
+struct PairJoinCodeRequest {
+    code: String,
+    accept_mutual: bool,
+}
+
+async fn handle_pair_join_code(
+    Extension(pairing): Extension<Pairing>,
+    Json(request): Json<PairJoinCodeRequest>,
+) -> Response {
+    pair_response(
+        pairing
+            .join_pair_code(&request.code, request.accept_mutual)
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct PairCancelRequest {
+    session_id: String,
+}
+
+async fn handle_pair_cancel(
+    Extension(pairing): Extension<Pairing>,
+    Json(request): Json<PairCancelRequest>,
+) -> Response {
+    pair_response(
+        pairing
+            .cancel(&request.session_id)
+            .map(|()| serde_json::json!({ "ok": true })),
+    )
 }
 
 async fn handle_consumer_enroll(
