@@ -1,12 +1,19 @@
 # Active Context: Current Sprint
 
 **Last Updated**: 2026-12-12
-**Sprint**: **`LUCID v0.3.4` Stable Release — Pinned Agency Agents `$typeahead` (Desktop + Web Chat) & Web Chat Auto-Compaction**
-**Status**: **Signed & Apple-notarized `LUCID v0.3.4` (`0bd8372`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and official SHA-256-verified `v0.3.4` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships deterministic Agency Agents snapshot & `$agent` specialist typeahead across Desktop Chat and Web Chat (`66d9903`, pinned `msitarzewski/agency-agents@dca2ec4dfad6`, 283 agents / 18 divisions, 0 new crates) plus server-controlled Web Chat auto-compaction + sliding-window fallback (`36` messages / `32,768` chars, both cloud relays' `identity.key` preserved unchanged).
+**Sprint**: **`LUCID v0.3.5` Stable Release — Smart Web Search Triage, Mobile Keyboard-Safe `$agent` Popover & Desktop `Stop Providing` / Verified Cache Cleanup**
+**Status**: **Signed & Apple-notarized `LUCID v0.3.5` (`8785497`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and official SHA-256-verified `v0.3.5` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Fixes smart web search triage (skips redundant searches on pure rewrite/transform follow-ups, carries forward prior topic on retry searches, hybrid URL fetch + web search on research prompts), mobile/iPhone Duo keyboard-safe `$agent` popover + footer clearance, case-insensitive Desktop `Stop Providing`, symlink-safe `Remove from Cache` (`ArtifactStore::remove_blob` + `purge_cached_model_artifacts`), and 24h stale `control-*.token` pruning (both cloud relays' `identity.key` preserved unchanged).
 
 ---
 
 ## Current Focus
+
+### `v0.3.5` Smart Search Triage, Mobile `$agent` Polish & Desktop Storage Hygiene (`68b60a9` → `8785497`, 2026-12-12)
+
+- **Smart Web Gateway Search Triage & Hybrid URL + Search (`crates/lucidd/src/web_gateway.rs`, `tests/web_gateway.rs`):** Added `resolve_web_grounding_prompt` (skips web lookups and preserves rate-limit tokens on pure in-thread rewrite/transform follow-ups; carries forward the prior substantive user turn on `"search again / try again"` retries; always grounds explicit URLs) and `should_also_search_with_urls` (runs hybrid web search alongside direct URL fetch when a prompt combines an explicit `https://` URL with a multi-keyword research question, while keeping simple URL summaries fetch-only).
+- **Mobile / iPhone Duo Keyboard-Safe `$agent` Popover (`crates/lucidd/assets/web_gateway.html`):** Added `visualViewport`-aware `fitAgentPopoverHeight()` + CSS `dvh` height caps and `body.kbd-open` static footer hiding + `env(safe-area-inset-bottom)` padding so the specialist list stays inside compact/fold viewports above the iOS keyboard and never collides behind Safari's floating URL pill.
+- **Desktop `Stop Providing` Fix, Safe Verified-Cache Purge & Token Hygiene (`artifacts.rs`, `ollama/mod.rs`, `lib.rs`, `api.ts`, `App.svelte`):** Fixed case-insensitive removal of MixedCase LM Studio models in `handle_control_provide`, added symlink-safe `ArtifactStore::remove_blob` + `purge_cached_model_artifacts` + Desktop **Remove from Cache** button (frees `artifacts/` without touching original LM Studio/Ollama files), and added 24h stale `control-*.token` pruning on Desktop launch (**35/35** `web_gateway`, **150/150** `src-tauri`, **204/204** Desktop frontend, `svelte-check` 0/0, strict `clippy -D warnings` clean).
+- **Signed & Apple-Notarized `LUCID v0.3.5` (`8785497`) & Live US/EU Rollout:** `Release Bundles` (`48990337594`), `CI` (`48990337309`), and `Website` (`48990337421`) all green; macOS artifacts notarized + stapled (`10/10` assets + unified `SHA256SUMS.txt`); rolled out SHA-256-verified `lucidd 0.3.5` to US East & EU Frankfurt with both relays' `identity.key` preserved unchanged.
 
 ### `v0.3.4` Agency Agents `$typeahead` & Web Chat Auto-Compaction (`66d9903` → `0bd8372`, 2026-12-12)
 
@@ -30,9 +37,9 @@
   - `Release Bundles` (`48928968786`), `CI` (`48928968440`), and `Website` (`48928968466`) all green; macOS artifacts Developer ID signed, Apple-notarized, and stapled via `scripts/sign-macos-release.sh`, unified `SHA256SUMS.txt` regenerated across all 9 bundles (10/10 assets published live).
   - Upgraded both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) `lucidd-web-gateway.service` binaries to SHA-256-verified `lucidd 0.3.3` with both cloud relays' `identity.key` verified byte-for-byte unchanged; verified live `COOP`/`CORP`/`Permissions-Policy`, `415`/`403` CSRF, linear parsers, multilingual UTF-8 + `-5 + 3 = -2` helper, and `bench-gateway.py --model auto` `100%` `receipt_verified` across both regions.
 - **Next Active Roadmap Tracks:**
-  1. **Model Storage Hygiene & `Stop Providing` Fix (High-Priority Polish):**
-     - Fix case-sensitive `approved_provide_models` / `approved_model_sources` removal in `handle_control_provide` (`crates/lucidd/src/ollama/mod.rs:4247-4252`, where MixedCase LM Studio entries silently survived lowercase `model_id` stop requests) and deduplicate `approved_local_models` case-insensitively.
-     - Add explicit `"Remove from LUCID storage"` / unreferenced `artifacts/blobs/` + `verified-models/` + `slice-manifests/` + `model-sources/` cleanup (never touching original `~/.lmstudio` or `~/.ollama` files), plus macOS APFS `clonefile` copy-on-write on local GGUF imports so verified copies cost `0` extra SSD bytes, and stale `control-*.token` pruning on Desktop launch.
+  1. **Opt-in `"Enhanced Web Chat (Local WebGPU)"` Co-Pilot & APFS `clonefile` Storage Polish:**
+     - Isolated opt-in local WebGPU pre-triage (~0.5B Q4 pinned model, desktop WebGPU only, default OFF, separate CSP boundary) for multi-turn local search query rewriting, local-only compaction, and pre-send PII checks before hitting Public Pool.
+     - macOS APFS `clonefile` copy-on-write on local LM Studio / Ollama GGUF imports so verified copies cost `0` extra SSD bytes.
   2. **Intel Mac (`x86_64-apple-darwin`) Consumer-First Build:**
      - Cross-compile `x86_64-apple-darwin` `lucidd` + `LUCID.app` right on the existing Apple Silicon CI runner (no deprecated Intel runner needed) and sign/notarize via `scripts/sign-macos-release.sh`.
      - Follow the Windows/Consumer precedent: default onboarding on Intel Macs to **Consumer / Join a Circle / Public Pool** (full Desktop Chat, `$agent` specialists, MCP tools, Capability Mesh consumption, and PLASM WASM CPU work) without maintaining deprecated upstream `macos-x64` Metal `llama-server` binaries; bare-metal compute on older Intel Macs stays served by **Phase Boot** on Linux.

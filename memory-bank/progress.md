@@ -1,12 +1,19 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
 **Last Updated**: 2026-12-12
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + **LUCID `v0.3.4` Stable (`0bd8372`)**
-**Phase**: **Signed & Apple-notarized `LUCID v0.3.4` (`0bd8372`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and SHA-256-verified `v0.3.4` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships pinned `msitarzewski/agency-agents@dca2ec4dfad6` `$agent` specialist typeahead & persistent composer chips across Desktop and Web Chat (`66d9903`, 283 agents / 18 divisions) plus server-controlled Web Chat auto-compaction + sliding-window fallback (`36` messages / `32,768` chars). Next roadmap tracks: **Model Storage Hygiene & `Stop Providing` Fix (case-insensitive removal + cache cleanup + APFS `clonefile`)**, **Intel Mac (`x86_64`) Consumer-First Build**, **Phase Boot Step 2**, and **Pinned Keep-Warm (`pinned_cluster_models`)**. Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + LUCID `v0.3.4` + **LUCID `v0.3.5` Stable (`8785497`)**
+**Phase**: **Signed & Apple-notarized `LUCID v0.3.5` (`8785497`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and SHA-256-verified `v0.3.5` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships smart web search triage + hybrid URL+search (`68b60a9`), mobile/iPhone Duo keyboard-safe `$agent` popover + footer clearance, case-insensitive Desktop `Stop Providing`, symlink-safe verified `artifacts/` **Remove from Cache**, and 24h stale `control-*.token` pruning. Next roadmap tracks: **Opt-in `"Enhanced Web Chat (Local WebGPU)"` + APFS `clonefile` imports**, **Intel Mac (`x86_64`) Consumer-First Build**, **Phase Boot Step 2**, and **Pinned Keep-Warm (`pinned_cluster_models`)**. Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---
 
 ## Major Deliverables
+
+### `v0.3.5` Smart Web Search Triage, Mobile `$agent` Polish & Desktop Storage Hygiene (`68b60a9` → `8785497`, 2026-12-12)
+
+- **Smart Web Gateway Search Triage & Hybrid URL + Search (`web_gateway.rs`, `tests/web_gateway.rs`):** Skips redundant web searches on pure in-thread rewrite/transform follow-ups (preserving rate-limit tokens), carries forward the previous substantive user prompt on retry follow-ups, and runs hybrid web search alongside explicit URL fetch on multi-keyword research prompts (**35/35** `web_gateway` integration tests + `web_search_triage` unit test).
+- **Mobile / Compact-Screen `$agent` Popover (`web_gateway.html`):** Added `visualViewport`-aware `fitAgentPopoverHeight()` + CSS `dvh` height clamping and `body.kbd-open` static footer hiding + safe-area insets for iOS Safari / fold front screens (`0 innerHTML`).
+- **Desktop `Stop Providing` Fix & Safe Verified-Cache Cleanup (`artifacts.rs`, `ollama/mod.rs`, `lib.rs`, `api.ts`, `App.svelte`):** Fixed case-insensitive `handle_control_provide` removal for MixedCase LM Studio models, added symlink-safe `ArtifactStore::remove_blob` + `purge_cached_model_artifacts` + Desktop **Remove from Cache** button (never touches original LM Studio/Ollama files), and added 24h stale `control-*.token` pruning on Desktop launch (**150/150** `src-tauri`, **204/204** Desktop frontend, `svelte-check` 0/0, strict `clippy -D warnings` clean).
+- **Signed & Apple-Notarized `v0.3.5` (`8785497`) & Live US/EU Rollout:** `Release Bundles` (`48990337594`), `CI`, and `Website` green; macOS notarized + stapled (`10/10` assets + unified `SHA256SUMS.txt`); rolled out SHA-256-verified `lucidd 0.3.5` to US East & EU Frankfurt (both relays' `identity.key` unchanged) and live-verified rewrite-search skip + mobile popover fix + `receipt_verified` across both regions.
 
 ### `v0.3.4` Agency Agents `$typeahead` (Desktop + Web Chat) & Web Chat Auto-Compaction (`66d9903` → `0bd8372`, 2026-12-12)
 
