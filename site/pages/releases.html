@@ -10,23 +10,23 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
   <p class="tagline">Simple, signed installers for Mac, Windows, and Linux.</p>
   <p class="lede">Pick your computer below, download the installer, and open LUCID. No account to create, no subscription, and every download is automatically checked to make sure it has not been tampered with.</p>
   <div class="cta">
-    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.2">Download LUCID v0.3.2</a>
+    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.3">Download LUCID v0.3.3</a>
     <a class="button" href="https://chat.phasebased.net/">Try Web Chat</a>
     <a class="button" href="help/install.html">Step-by-step install guide</a>
     <a class="button" href="help/first-chat.html">Your first chat</a>
   </div>
-  <p class="facts">Latest stable release: v0.3.2 · Apple-notarized Mac · Microsoft-signed Windows · Verified Linux · Multi-region relays &amp; localized web gateways (US + EU)</p>
+  <p class="facts">Latest stable release: v0.3.3 · Apple-notarized Mac · Microsoft-signed Windows · Linux · Multi-region relays &amp; localized web gateways (US + EU)</p>
 </header>
 
 <section class="band" id="downloads">
   <h2>Choose your computer</h2>
-  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.2</code></strong> (<a href="#v032">read what's new in <code>v0.3.2</code></a>).</p>
+  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.3</code></strong> (<a href="#v033">read what's new in <code>v0.3.3</code></a>).</p>
 
   <div class="grid">
     <div class="card">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg></span>
       <h3>Mac (Apple Silicon) <span class="pill ok">Desktop + CLI</span></h3>
-      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.2_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
+      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.3_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app</code></div>
     </div>
 
@@ -65,10 +65,22 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.2</code></strong> (Latest Stable Release) and earlier <code>v0.3.1</code> / <code>v0.3.0</code> / <code>v0.2.0</code> milestones.</p>
+  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.3</code></strong> (Latest Stable Release) and earlier <code>v0.3.2</code> / <code>v0.3.1</code> / <code>v0.3.0</code> / <code>v0.2.0</code> milestones.</p>
+
+  <article class="release-entry" id="v033">
+    <h3>LUCID <code>v0.3.3</code> <span class="pill ok">Latest Stable Release · v0.3.3</span></h3>
+    <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Linux) · December 2026</p>
+    <p>Nearby Wi-Fi 6-digit SAS pairing, short spoken remote pairing codes (CPace over Ristretto255), and a comprehensive dual-model trust &amp; reliability hardening pass:</p>
+    <ul class="list">
+      <li><strong>Nearby on Wi-Fi (mDNS) + Commit-Reveal 6-Digit SAS Pairing:</strong> Pair machines on your local network without links or typing — open <strong>Share → Nearby</strong> or <strong>Join</strong>, click <strong>Pair</strong>, and verify the matching 6-digit code derived from Noise-authenticated Ed25519 keys after a commit-then-reveal nonce exchange (opt-in 120s discoverable window, strictly gated to LAN mDNS peers, fail-closed in Tor mode).</li>
+      <li><strong>Short Spoken Remote Pairing Codes (CPace over Ristretto255):</strong> Read a 5-minute single-use code like <code>742-coral-pine</code> over a call or pass it to <code>lucidd join 742-coral-pine</code> on headless Linux/Windows boxes — zero password material ever touches the DHT (offline brute force is impossible) and an atomic 3-attempt burn locks out guessing.</li>
+      <li><strong>Desktop Trust &amp; Tools Hub Hardening:</strong> Authenticated loopback HMAC readiness challenge before Desktop sends bearer tokens or prompts, Rust-side single-use tool-call authority &amp; full canonical JSON approval cards with visible bidi/hidden-character escapes, redacted MCP secrets, dangerous loader env-var blocklist, mutex-serialized settings saves, browser MCP public-HTTP(S) URL guard, and macOS/Windows version downgrade protection.</li>
+      <li><strong>Core P2P, Gateway &amp; Layout Polish:</strong> Cancellation-safe live-relay frame reads in <code>phase-net</code>, multilingual UTF-8 &amp; unary-minus fixes in Web Gateway math helpers, strict <code>application/json</code> &amp; cross-site CSRF rejection plus linear-time Markdown rendering on Web Gateways, persisted Desktop sidebar/window/Activity Monitor layout, and clean single-line Activity Monitor topology header.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v032">
-    <h3>LUCID <code>v0.3.2</code> <span class="pill ok">Latest Stable Release · v0.3.2</span></h3>
+    <h3>LUCID <code>v0.3.2</code> <span class="pill">Previous stable · v0.3.2</span></h3>
     <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Verified Linux) · December 2026</p>
     <p>One-step Trusted Circle pairing, universal zero-knowledge join links, unified Sharing controls, Public Pool auto load balancing, and Desktop multimodal polish:</p>
     <ul class="list">
