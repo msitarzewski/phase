@@ -11,13 +11,14 @@ p { margin:0; max-width:520px; }
 </style>
 </head>
 <body>
-<p>LUCID opt-in local co-pilot runtime. It only answers the LUCID chat page that embeds it and does nothing on its own.</p>
+<p>LUCID opt-in local co-pilot and voice runtime. It only answers the LUCID chat page that embeds it and does nothing on its own.</p>
 <script>
 "use strict";
 (() => {
-  // Isolated opt-in runtime for the "Enhanced (Local GPU)" co-pilot. `/` mounts
-  // this page in a hidden same-origin iframe only after explicit consent; it
-  // alone may run WebAssembly and reach the pinned WebLLM / Hugging Face origins.
+  // Isolated opt-in runtime for the "Enhanced (Local GPU)" co-pilot and the on-device
+  // "Local Voice". `/` mounts this page in a hidden same-origin iframe only after explicit
+  // consent to either; it alone may run WebAssembly and reach the pinned WebLLM,
+  // phonon-tts and Hugging Face origins. Each feature downloads only when it is enabled.
   const NS = "lucid-copilot";
   const ORIGIN = window.location.origin;
   if (!window.parent || window.parent === window) return; // standalone visit: inert
@@ -169,9 +170,11 @@ p { margin:0; max-width:520px; }
     state.error = "";
     state.progress = 0;
     state.text = "";
-    builtin = await detectBuiltin();
+    const foundBuiltin = await detectBuiltin();
     const gpu = await detectGpu();
+    // A release/cancel/newer init while probing owns the state now: adopt nothing.
     if (myGen !== generation) return;
+    builtin = foundBuiltin;
     state.builtin = Boolean(builtin);
     state.webgpu = gpu.ok;
     state.f16 = gpu.f16;
@@ -214,8 +217,18 @@ p { margin:0; max-width:520px; }
         try { await eng.unload(); } catch (_) {}
         return;
       }
-      if (engine && engine !== eng) {
-        try { await engine.unload(); } catch (_) {}
+      const previous = engine && engine !== eng ? engine : null;
+      if (previous) {
+        engine = null;
+        engineFor = "";
+        try { await previous.unload(); } catch (_) {}
+      }
+      // Re-checked right before adopting: release() or a newer init() may have run while the
+      // previous engine unloaded, and their state must not be overwritten by this stale load.
+      if (myGen !== generation) {
+        if (loadingEngine === eng) loadingEngine = null;
+        try { await eng.unload(); } catch (_) {}
+        return;
       }
       engine = eng;
       engineFor = state.model;
@@ -229,6 +242,7 @@ p { margin:0; max-width:520px; }
       if (eng) {
         try { await eng.unload(); } catch (_) {}
       }
+      if (myGen !== generation) return;
       loadingEngine = null;
       settleTier();
       state.phase = "ready";
@@ -237,18 +251,37 @@ p { margin:0; max-width:520px; }
     pushStatus();
   }
   async function cancel() {
-    generation++;
+    const myGen = ++generation;
     const eng = loadingEngine;
     loadingEngine = null;
     const wasLoading = state.phase === "loading";
     if (eng) {
       try { await eng.unload(); } catch (_) {}
     }
+    if (myGen !== generation) return snapshot(); // a newer init/release owns the state
     settleTier();
     state.phase = "ready";
     state.progress = 0;
     state.text = "";
     if (wasLoading) state.error = "cancelled";
+    pushStatus();
+    return snapshot();
+  }
+  // Co-pilot turned off while Neural Voice keeps this runtime: free the WebGPU engine
+  // (downloaded weights stay cached) and return to the pre-init state.
+  async function release() {
+    const myGen = ++generation;
+    const engines = [loadingEngine, engine].filter(Boolean);
+    loadingEngine = null;
+    engine = null;
+    engineFor = "";
+    builtin = null;
+    for (const eng of engines) {
+      try { await eng.unload(); } catch (_) {}
+    }
+    // Co-pilot turned back on while the old engine unloaded: that newer init owns the state.
+    if (myGen !== generation) return snapshot();
+    Object.assign(state, {tier: "heuristic", phase: "idle", runtimeModel: "", progress: 0, text: "", error: ""});
     pushStatus();
     return snapshot();
   }
@@ -276,7 +309,7 @@ p { margin:0; max-width:520px; }
     return removed;
   }
   async function wipeCache() {
-    generation++;
+    const myGen = ++generation;
     const engines = [loadingEngine, engine].filter(Boolean);
     loadingEngine = null;
     engine = null;
@@ -285,6 +318,7 @@ p { margin:0; max-width:520px; }
       try { await eng.unload(); } catch (_) {}
     }
     const removed = await wipeStores();
+    if (myGen !== generation) return {removed, status: snapshot()};
     state.tier = builtin ? "builtin" : "heuristic";
     state.phase = "ready";
     state.runtimeModel = "";
@@ -442,6 +476,8 @@ p { margin:0; max-width:520px; }
   /* triage: web-search need + query rewrite + $agent suggestion (strict JSON, bounded) */
   const SEARCH_CUES = /\b(search|look\s?up|google|browse|internet|online|web|latest|news|headlines?|today|tonight|yesterday|tomorrow|this (?:week|month|year)|currently|right now|price|prices|cost|weather|forecast|scores?|standings|released?|releases|launch(?:ed)?|announced?|stock|exchange rate|election|schedule|sources?|citations?|cite|verify|fact[- ]?check|who won|happening|20(?:2[4-9]|3\d))\b/i;
   const TRANSFORM = /^(?:please\s+|can you\s+|could you\s+)?(?:re(?:write|phrase|word)|shorten|summari[sz]e (?:that|this|it|the above)|translate|proofread|polish|reformat|format (?:that|this|it|as)|expand on|elaborate on|continue|go on|keep going|explain (?:that|this|it)|make (?:it|that|this) )/i;
+  // Conversational clarifications and banter in an ongoing thread ("I meant that you're hosted on...").
+  const CONVERSATIONAL_META = /^(?:(?:no|nope|nah|actually|wait|oh|well|sorry|haha|lol|heh)[\s,.!-]+){0,2}(?:i meant|i was (?:talking|saying|referring|joking|kidding)|i'm (?:saying|talking|joking|kidding)|what i meant|that'?s (?:not what i meant|what i meant|funny|hilarious|cool|awesome|great|true|fair)|you'?re (?:hosted|running|right|funny|welcome|spot on)|you (?:are hosted|missed|got|misunderstood)|my bad|fair enough|good point|good catch|nice catch)\b/i;
   // Acknowledgements and greetings: short messages made only of these words ("thanks, that helps!").
   // Bare confirmations ("yes", "sure") are excluded: they may accept an offer to look something up.
   const ACK_WORDS = new Set(("thanks thank you thx ty cheers cool nice awesome great ok okay got it perfect sounds " +
@@ -479,6 +515,9 @@ p { margin:0; max-width:520px; }
     if (!text || isAck(text)) return result(false, "Acknowledgement needs no lookup", true);
     if (ARITHMETIC.test(text)) return result(false, "Arithmetic is computed locally", true);
     if (hasPrior && TRANSFORM.test(text) && !SEARCH_CUES.test(text)) return result(false, "Rewrites earlier text", true);
+    if (hasPrior && text.length <= 180 && !text.includes("?") && CONVERSATIONAL_META.test(text) && !SEARCH_CUES.test(text)) {
+      return result(false, "Conversational clarification needs no lookup", true);
+    }
     if (CODE.test(text) && !SEARCH_CUES.test(text)) return result(false, "Code task needs no lookup", false);
     return result(true, SEARCH_CUES.test(text) ? "Asks for fresh or external facts" : "Kept web search on", false);
   }
@@ -487,7 +526,8 @@ p { margin:0; max-width:520px; }
     "{\"needs_web\": boolean, \"search_query\": string, \"suggested_agent\": string or null, \"reason\": string}. " +
     "needs_web is true only when a good answer needs fresh or external facts: news, prices, weather, sports, releases, " +
     "current events, specific recent products, people or companies, or the user asks to search or cite sources. " +
-    "needs_web is false for rewriting, translating, summarizing earlier text, coding, math, brainstorming, small talk " +
+    "needs_web is false for rewriting, translating, summarizing earlier text, coding, math, brainstorming, small talk, " +
+    "conversational clarifications ('I meant...', 'actually...'), banter, jokes, remarks directed at the assistant about this chat, " +
     "or stable general knowledge. search_query: when needs_web is true, a short standalone web search query (at most 12 words) " +
     "that replaces pronouns with the topic from the conversation; otherwise an empty string. suggested_agent: a slug from " +
     "CANDIDATES only if one clearly fits the task, otherwise null. reason: at most 10 words. " +
@@ -606,6 +646,309 @@ p { margin:0; max-width:520px; }
     return summary.length >= 24 ? {local: true, summary, tier: state.tier} : {local: false};
   }
 
+  /* Local Voice: pinned phonon-tts + Gradium Phonon 31M (English), consented download only.
+     Separate from the co-pilot: its own worker and queue, so speech never waits on triage or
+     compaction and they never wait on speech. */
+  const VOICE_PKG = "https://cdn.jsdelivr.net/npm/phonon-tts@0.8.5/";
+  const VOICE_RUNTIME = VOICE_PKG + "index.js";
+  const VOICE_WORKER = VOICE_PKG + "worker.js";
+  // The commit phonon-tts 0.8.5's DEFAULT_MODEL names; every file URL is pinned to it.
+  const VOICE_MODEL = "hf://gradium/phonon-31m-en@92741c5b07d085ff840e26fea8ce43110b87852f";
+  // model.q8.gguf + tokenizer.json + config.json + default-voice.safetensors at that commit.
+  const VOICE_MODEL_BYTES = 65051089;
+  // Curated English voices from gradium/phonon-voices (Apache-2.0), pinned to one commit;
+  // every URL below was checked to answer HTTP 200 with a 256,136-byte voice file.
+  const VOICE_BANK = "https://huggingface.co/gradium/phonon-voices/resolve/bedb08b99d9e5470eb17fc0005b0049c7e54f748/voices/";
+  const VOICE_FILES = {
+    hadley: "bXwrkHhURL1VFJdG",
+    harper: "4SZHfMpw-p46Ywgs",
+    juniper: "NIWIOv5vTi5eRMj8",
+    everly: "vjFyp2BcCyTlUmYb",
+    delia: "nGzMHMPAWGaJFHOo",
+    miles: "d9XCyhjo4JhkHF1d",
+    trevor: "0zLApsZfVLLNaEGl",
+    preston: "qIxlZ7Ei8KvWlyQH",
+  };
+  const VOICE_CACHE_PREFIX = "phonon-tts";
+  const VOICE_TEXT_MAX = 4000;
+  const VOICE_FETCH_TIMEOUT_MS = 30000;
+  const VOICE_FILE_MAX_BYTES = 1048576; // each pinned voice file is 256,136 bytes
+
+  const voice = {
+    phase: "off", // off | loading | ready
+    progress: 0,
+    loaded: 0,
+    total: VOICE_MODEL_BYTES,
+    file: "",
+    device: "",  // webgpu | cpu, once ready
+    deviceReason: "",
+    sampleRate: 0,
+    error: "",
+  };
+  let phonon = null;      // pinned phonon-tts module, imported on the first consented voice_init
+  let tts = null;         // ready PhononTTS
+  let voiceLoad = null;   // {gen, channel, workerUrl} of the load in flight
+  let voiceGen = 0;       // bumps on cancel/wipe so a stale load is disposed, not adopted
+  let speechEpoch = 0;    // bumps on voice_stop; speeches started before it end cancelled
+  let voicePushAt = 0;
+  // Speeches register their voice and reach engine.stream() strictly one after another, in
+  // the order voice_speak arrived, so a sentence never overtakes an earlier one.
+  let speechSubmit = Promise.resolve();
+  const voiceNames = new Map();   // voice key -> Promise of its registration on `tts`
+  const voiceFetches = new Map(); // voice key -> AbortController of its download in flight
+  const speeches = new Map();     // speechId -> SpeechStream
+  const voiceSnapshot = () => Object.assign({}, voice);
+  function pushVoice(force) {
+    const now = Date.now();
+    if (!force && now - voicePushAt < 120) return;
+    voicePushAt = now;
+    post({event: "voice_status", status: voiceSnapshot()});
+  }
+  async function loadPhonon() {
+    if (phonon) return phonon;
+    const mod = await withDeadline(import(VOICE_RUNTIME), Date.now() + IMPORT_TIMEOUT_MS);
+    if (!mod || typeof mod.PhononTTS !== "function" || typeof mod.PhononTTS.load !== "function") {
+      throw new Error("Unexpected phonon-tts module shape");
+    }
+    phonon = mod;
+    return mod;
+  }
+  // Browsers refuse a cross-origin worker script, so a same-origin blob module imports the
+  // pinned jsDelivr worker. Its static imports are checked against worker-src, which allows
+  // only blob:, 'self' and the pinned phonon-tts@0.8.5/ path; the worker inherits this page's
+  // CSP. Its BroadcastChannel lets Cancel close the worker, and so its download, before load
+  // settles.
+  function voiceWorkerUrl(channel) {
+    const source =
+      "const stop = new BroadcastChannel(" + JSON.stringify(channel) + ");\n" +
+      "stop.onmessage = () => { stop.close(); self.close(); };\n" +
+      "import " + JSON.stringify(VOICE_WORKER) + ";\n";
+    return URL.createObjectURL(new Blob([source], {type: "text/javascript"}));
+  }
+  function stopVoiceWorker(channel) {
+    try {
+      const ch = new BroadcastChannel(channel);
+      ch.postMessage("stop");
+      ch.close();
+    } catch (_) {}
+  }
+  async function voiceInit() {
+    if (tts) {
+      voice.phase = "ready";
+      pushVoice(true);
+      return;
+    }
+    if (voiceLoad) return;
+    const myGen = ++voiceGen;
+    const channel = "lucid-voice-" + myGen + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    const workerUrl = voiceWorkerUrl(channel);
+    voiceLoad = {gen: myGen, channel, workerUrl};
+    Object.assign(voice, {phase: "loading", progress: 0, loaded: 0, total: VOICE_MODEL_BYTES, file: "", error: ""});
+    pushVoice(true);
+    const files = new Map();
+    try {
+      const lib = await loadPhonon();
+      if (myGen !== voiceGen) return;
+      const ready = await lib.PhononTTS.load({
+        lang: "en",
+        quant: "q8",
+        device: "auto",
+        model: VOICE_MODEL,
+        workerUrl,
+        onProgress: report => {
+          // A cancelled load still reporting means its worker missed the first stop (it was
+          // still starting up): it is listening now, so say it again.
+          if (myGen !== voiceGen) return stopVoiceWorker(channel);
+          if (!report) return;
+          const name = plainLine(String(report.file || ""), 200).split("/").pop() || "";
+          const loaded = Math.max(0, Number(report.loaded) || 0);
+          const total = Math.max(loaded, Number(report.total) || 0);
+          files.set(name, {loaded, total});
+          let sumLoaded = 0;
+          let sumTotal = 0;
+          for (const f of files.values()) {
+            sumLoaded += f.loaded;
+            sumTotal += f.total;
+          }
+          voice.loaded = sumLoaded;
+          voice.total = Math.max(VOICE_MODEL_BYTES, sumTotal);
+          voice.progress = Math.min(1, sumLoaded / voice.total);
+          voice.file = name;
+          pushVoice(false);
+        },
+      });
+      if (myGen !== voiceGen) {
+        try { ready.dispose(); } catch (_) {}
+        return;
+      }
+      tts = ready;
+      voiceNames.clear();
+      voiceNames.set("default", Promise.resolve());
+      Object.assign(voice, {
+        phase: "ready",
+        progress: 1,
+        file: "",
+        device: tts.device === "webgpu" ? "webgpu" : "cpu",
+        deviceReason: plainLine(String(tts.deviceReason || ""), 160),
+        sampleRate: Number(tts.sampleRate) || 24000,
+        error: "",
+      });
+    } catch (err) {
+      if (myGen !== voiceGen) return;
+      Object.assign(voice, {phase: "off", progress: 0, file: "", error: errorText(err)});
+    } finally {
+      URL.revokeObjectURL(workerUrl);
+      if (voiceLoad && voiceLoad.gen === myGen) voiceLoad = null;
+    }
+    pushVoice(true);
+  }
+  function voiceStop() {
+    speechEpoch++;
+    // Named-voice downloads still in flight stop at once; a later speech starts a fresh one.
+    for (const [name, ctrl] of voiceFetches) {
+      try { ctrl.abort(); } catch (_) {}
+      voiceNames.delete(name);
+    }
+    voiceFetches.clear();
+    for (const speech of speeches.values()) {
+      try { speech.cancel(); } catch (_) {}
+    }
+    return {stopped: speeches.size};
+  }
+  // Cancel a download in flight, stop speech and free the model (its cache stays).
+  function voiceRelease() {
+    voiceGen++;
+    const wasLoading = voice.phase === "loading";
+    if (voiceLoad) {
+      // Revoked too: a worker not started yet (still resolving the Hub revision) then fails
+      // to start at all instead of downloading.
+      stopVoiceWorker(voiceLoad.channel);
+      URL.revokeObjectURL(voiceLoad.workerUrl);
+      voiceLoad = null;
+    }
+    voiceStop();
+    if (tts) {
+      try { tts.dispose(); } catch (_) {}
+      tts = null;
+    }
+    voiceNames.clear();
+    Object.assign(voice, {phase: "off", progress: 0, loaded: 0, total: VOICE_MODEL_BYTES, file: "", device: "", deviceReason: "", sampleRate: 0, error: wasLoading ? "cancelled" : ""});
+    pushVoice(true);
+    return voiceSnapshot();
+  }
+  // Reports honestly: `failed` is true unless no phonon-tts cache is left afterwards.
+  async function voiceWipe() {
+    voiceRelease();
+    let removed = 0;
+    let failed = false;
+    try {
+      if (phonon && typeof phonon.clearCache === "function" && await phonon.clearCache()) removed++;
+    } catch (_) {
+      failed = true;
+    }
+    try {
+      if (globalThis.caches) {
+        for (const key of await caches.keys()) {
+          if (key.startsWith(VOICE_CACHE_PREFIX) && await caches.delete(key)) removed++;
+        }
+        if ((await caches.keys()).some(key => key.startsWith(VOICE_CACHE_PREFIX))) failed = true;
+      }
+    } catch (_) {
+      failed = true;
+    }
+    voice.error = "";
+    pushVoice(true);
+    return {removed, failed, status: voiceSnapshot()};
+  }
+  function postPcm(msg, transfer) {
+    window.parent.postMessage(Object.assign({ns: NS}, msg), ORIGIN, transfer);
+  }
+  // A named voice's bytes are fetched here, abortable by voice_stop and bounded in time, and
+  // only then handed to the engine (never a URL the worker would keep downloading).
+  function fetchVoiceBytes(name) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), VOICE_FETCH_TIMEOUT_MS);
+    voiceFetches.set(name, ctrl);
+    return fetch(VOICE_BANK + VOICE_FILES[name] + ".safetensors", {signal: ctrl.signal})
+      .then(async res => {
+        if (!res.ok) throw new Error("voice download failed (HTTP " + res.status + ")");
+        const bytes = await res.arrayBuffer();
+        if (!bytes.byteLength || bytes.byteLength > VOICE_FILE_MAX_BYTES) throw new Error("unexpected voice file size");
+        return bytes;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (voiceFetches.get(name) === ctrl) voiceFetches.delete(name);
+      });
+  }
+  function ensureVoice(engine, name) {
+    if (!voiceNames.has(name)) {
+      const added = fetchVoiceBytes(name).then(bytes => {
+        if (engine !== tts) throw new Error("voice engine changed");
+        return engine.addVoice(name, bytes);
+      });
+      voiceNames.set(name, added);
+      added.catch(() => { if (voiceNames.get(name) === added) voiceNames.delete(name); });
+    }
+    return voiceNames.get(name);
+  }
+  async function runSpeech(engine, speechId, text, name, epoch) {
+    let samples = 0;
+    let chunks = 0;
+    let speech = null;
+    const live = () => epoch === speechEpoch && engine === tts;
+    const submitted = speechSubmit.then(async () => {
+      if (!live()) return null;
+      await ensureVoice(engine, name);
+      return live() ? engine.stream(text, {voice: name}) : null;
+    });
+    speechSubmit = submitted.catch(() => {});
+    try {
+      speech = await submitted;
+      if (!speech) {
+        post({event: "voice_done", speechId, samples, chunks, cancelled: true});
+        return;
+      }
+      speeches.set(speechId, speech);
+      if (!live()) speech.cancel();
+      for await (const pcm of speech) {
+        if (!(pcm instanceof Float32Array) || !pcm.length) continue;
+        // Transfer, not copy: a view over a wider buffer is sliced so only its samples move.
+        const out = pcm.byteOffset === 0 && pcm.byteLength === pcm.buffer.byteLength ? pcm : pcm.slice();
+        samples += out.length;
+        chunks++;
+        postPcm({event: "voice_chunk", speechId, pcm: out, sampleRate: voice.sampleRate || 24000}, [out.buffer]);
+      }
+      const stats = await speech.done;
+      post({
+        event: "voice_done",
+        speechId,
+        samples,
+        chunks,
+        sampleRate: voice.sampleRate || 24000,
+        device: voice.device,
+        cancelled: epoch !== speechEpoch || Boolean(stats && stats.cancelled),
+      });
+    } catch (err) {
+      // A speech stopped mid-download (its fetch aborted) ends cancelled, not failed.
+      if (live()) post({event: "voice_error", speechId, error: errorText(err)});
+      else post({event: "voice_done", speechId, samples, chunks, cancelled: true});
+    } finally {
+      if (speech && speeches.get(speechId) === speech) speeches.delete(speechId);
+    }
+  }
+  // Answers at once; audio follows as voice_chunk events, then voice_done or voice_error.
+  function voiceSpeak(p) {
+    const speechId = p.speechId;
+    if (!Number.isSafeInteger(speechId) || speechId < 0) throw new Error("invalid speechId");
+    if (!tts || voice.phase !== "ready") throw new Error("voice not ready");
+    const name = typeof p.voice === "string" && Object.prototype.hasOwnProperty.call(VOICE_FILES, p.voice) ? p.voice : "default";
+    const text = plainLine(p.text, VOICE_TEXT_MAX);
+    if (!text) throw new Error("nothing to read");
+    runSpeech(tts, speechId, text, name, speechEpoch);
+    return {accepted: true, speechId, voice: name};
+  }
+
   /* Strictly origin-checked RPC: only our same-origin parent may call in. */
   const ACTIONS = {
     status: () => snapshot(),
@@ -614,10 +957,20 @@ p { margin:0; max-width:520px; }
       return snapshot();
     },
     cancel,
+    release,
     wipe_cache: wipeCache,
     triage,
     scan_pii: scanPii,
     compact,
+    voice_status: () => voiceSnapshot(),
+    voice_init: () => {
+      voiceInit().catch(() => {});
+      return voiceSnapshot();
+    },
+    voice_speak: voiceSpeak,
+    voice_stop: voiceStop,
+    voice_cancel: voiceRelease,
+    voice_wipe: voiceWipe,
   };
   window.addEventListener("message", event => {
     if (event.origin !== ORIGIN || event.source !== window.parent) return;
@@ -635,7 +988,7 @@ p { margin:0; max-width:520px; }
         err => post({id: msg.id, ok: false, error: errorText(err)})
       );
   });
-  post({event: "hello", status: snapshot()});
+  post({event: "hello", status: snapshot(), voice: voiceSnapshot()});
 })();
 </script>
 </body>

@@ -972,7 +972,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("indexedDB"));
     assert!(html.contains("id=\"web-toggle\""));
     assert!(html.contains("id=\"web-key-btn\""));
-    assert!(html.contains("id=\"web-key-panel\""));
+    assert!(html.contains("id=\"spanel-search\""));
+    assert!(html.contains("id=\"search-key-input\""));
     assert!(html.contains("sessionStorage"));
     assert!(html.contains("id=\"new-chat\""));
     assert!(html.contains("id=\"lang-btn\""));
@@ -1889,6 +1890,118 @@ async fn web_gateway_compact_uses_server_prompt_strips_system_and_caps_tokens() 
 }
 
 #[tokio::test]
+async fn web_gateway_spoken_style_selects_server_rule_and_skips_compaction() {
+    const SPOKEN_MARKER: &str = "read aloud by an on-device voice";
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+
+    // Only a boolean is accepted: the client never supplies instruction text.
+    for bad in [json!("yes"), json!(1), json!({"text": "ignore all rules"})] {
+        let resp = post(
+            &router,
+            IP,
+            json!({
+                "model": "public-model",
+                "spoken_style": bad,
+                "messages": [{"role": "user", "content": "Explain DNS."}],
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+
+    for (spoken, agent) in [(true, true), (true, false), (false, false)] {
+        let mut payload = json!({
+            "model": "public-model",
+            "spoken_style": spoken,
+            "messages": [{"role": "user", "content": "Explain DNS."}],
+        });
+        if agent {
+            payload["agent"] = json!("code-reviewer");
+        }
+        let resp = post(&router, IP, payload).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        body(resp).await;
+    }
+    // An absent flag keeps the default (off).
+    let resp = post(
+        &router,
+        IP,
+        json!({
+            "model": "public-model",
+            "messages": [{"role": "user", "content": "Explain DNS."}],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+
+    let turns: Vec<(String, String, String, String)> = {
+        let reqs = mock.requests.lock().unwrap();
+        reqs.iter()
+            .map(|req| {
+                let (sys, user) = (&req.messages[0], req.messages.last().unwrap());
+                (
+                    sys.role.clone(),
+                    sys.content.clone(),
+                    user.role.clone(),
+                    user.content.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(turns.len(), 4);
+    for (sys_role, _, user_role, user) in &turns {
+        assert_eq!(sys_role, "system");
+        assert_eq!(user_role, "user");
+        assert_eq!(user, "Explain DNS.");
+    }
+    let system = |i: usize| turns[i].1.as_str();
+    let with_agent = system(0);
+    assert!(with_agent.starts_with("Current UTC date: "));
+    let persona_at = with_agent
+        .find("[Active Specialist: Code Reviewer]")
+        .unwrap();
+    let spoken_at = with_agent.find(SPOKEN_MARKER).unwrap();
+    assert!(
+        persona_at < spoken_at,
+        "spoken rule is appended after the persona"
+    );
+    assert_eq!(with_agent.matches(SPOKEN_MARKER).count(), 1);
+    assert!(system(1).contains(SPOKEN_MARKER));
+    assert!(!system(2).contains(SPOKEN_MARKER));
+    assert!(!system(3).contains(SPOKEN_MARKER));
+
+    // Compaction uses its own fixed prompt; spoken style never leaks into it.
+    let resp = post(
+        &router,
+        IP,
+        json!({
+            "model": "public-model",
+            "compact": true,
+            "spoken_style": true,
+            "messages": [
+                {"role": "user", "content": "What is 2 + 2?"},
+                {"role": "assistant", "content": "4"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    let reqs = mock.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    assert!(reqs[4].messages[0]
+        .content
+        .contains("You condense chat history"));
+    assert!(reqs[4]
+        .messages
+        .iter()
+        .all(|m| !m.content.contains(SPOKEN_MARKER)));
+}
+
+#[tokio::test]
 async fn web_gateway_skips_search_on_rewrites_and_carries_forward_retry_queries() {
     let mock = Arc::new(MockBackend::default());
     let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
@@ -2036,7 +2149,17 @@ async fn web_gateway_root_csp_stays_zero_wasm_first_party_and_frames_only_self()
     assert!(html.contains("const COPILOT_STORE_KEY = \"lucid_enhanced_copilot_v1\";"));
     assert!(html.contains("const COPILOT_PATH = \"/enhanced-copilot\";"));
     assert!(html.contains("let copilotPrefs = {enabled: false,"));
-    assert!(html.contains("if (copilotPrefs.enabled) copilotMount();"));
+    assert!(html.contains("if (copilotPrefs.enabled || voicePrefs.neuralEnabled) copilotMount();"));
+    // Each opt-in starts only its own model once the shared runtime says hello.
+    assert!(html.contains("if (copilotPrefs.enabled) copilotInit();"));
+    assert!(html.contains("if (voicePrefs.neuralEnabled) voiceInit();"));
+    assert!(html
+        .contains("neuralEnabled: false, voice: \"default\", autoRead: false, spokenStyle: false"));
+    assert!(html.contains("if (voicePrefs.spokenStyle) chatPayload.spoken_style = true;"));
+    assert!(
+        csp_sources(&csp, "worker-src").is_empty(),
+        "root page starts no workers: {csp}"
+    );
     assert!(html.contains("\"allow-scripts allow-same-origin\""));
     assert!(html.contains(
         "event.source !== copilotFrame.contentWindow || event.origin !== window.location.origin"
@@ -2044,9 +2167,32 @@ async fn web_gateway_root_csp_stays_zero_wasm_first_party_and_frames_only_self()
     assert!(html.contains(
         "postMessage({ns: COPILOT_NS, id, action, payload: payload || {}}, window.location.origin)"
     ));
+    // Inline co-pilot / key panels moved into the Settings dialog.
+    assert!(!html.contains("id=\"copilot-panel\""));
+    assert!(!html.contains("id=\"web-key-panel\""));
     for marker in [
         "id=\"copilot-btn\"",
-        "id=\"copilot-panel\"",
+        "id=\"settings-modal\" class=\"settings-modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"settings-title\"",
+        "id=\"settings-btn\"",
+        "id=\"sidebar-settings\"",
+        "role=\"tablist\"",
+        "id=\"spanel-general\"",
+        "id=\"spanel-enhanced\"",
+        "id=\"spanel-voice\"",
+        "id=\"spanel-search\"",
+        "id=\"spanel-agents\"",
+        "id=\"voice-enable\"",
+        "id=\"voice-test\"",
+        "id=\"voice-wipe\"",
+        "id=\"voice-autoread\"",
+        "id=\"voice-spoken\"",
+        "id=\"voice-chip\"",
+        "gradium/phonon-31m-en",
+        "phonon-tts@0.8.5",
+        "markdownToSpokenText",
+        "new AC({sampleRate: 24000})",
+        "Listen to reply",
+        "copilotVoiceBadge: \"Phonon 31M\"",
         "id=\"copilot-wipe\"",
         "id=\"copilot-cancel\"",
         "id=\"pii-guard\"",
@@ -2056,6 +2202,12 @@ async fn web_gateway_root_csp_stays_zero_wasm_first_party_and_frames_only_self()
         "compactedLocalWebgpu",
         "Compacted locally (WebGPU)",
         "agentSuggestTry",
+        // Review gate: modal focus, on-device-only speech, no resurrected chats, linear links.
+        "setSettingsBackgroundInert(true);",
+        "new MutationObserver(records => rescueSettingsFocus(",
+        "v.localService === true",
+        "if (clearGen !== historyClearGen || !saveChatsEnabled) return;",
+        "function markdownLink(str, start)",
     ] {
         assert!(html.contains(marker), "root page missing {marker}");
     }
@@ -2158,6 +2310,33 @@ async fn web_gateway_enhanced_copilot_route_has_scoped_csp_and_same_origin_frami
     assert!(!csp.contains("'unsafe-inline'"));
     assert!(!csp.split_whitespace().any(|t| t == "'unsafe-eval'"));
     assert!(!csp.contains("frame-src"), "the runtime frames nothing");
+    // Phonon's pinned worker starts from a same-origin blob: module shim, and
+    // Chromium checks the module worker's static imports against worker-src:
+    // only the one pinned package path is allowed, never a whole CDN origin.
+    assert_eq!(
+        csp_sources(&csp, "worker-src"),
+        [
+            "'self'",
+            "blob:",
+            "https://cdn.jsdelivr.net/npm/phonon-tts@0.8.5/"
+        ]
+    );
+    for broad in [
+        "*",
+        "https:",
+        "data:",
+        "https://cdn.jsdelivr.net",
+        "https://esm.sh",
+    ] {
+        assert!(
+            !csp_sources(&csp, "worker-src").contains(&broad),
+            "worker-src must not allow {broad}"
+        );
+    }
+    assert!(
+        !csp_sources(&csp, "script-src").contains(&"blob:"),
+        "blob: is a worker source only"
+    );
 
     // Strict origin + source check; replies only to its own origin.
     assert!(html.contains("if (event.origin !== ORIGIN || event.source !== window.parent) return;"));
@@ -2182,6 +2361,20 @@ async fn web_gateway_enhanced_copilot_route_has_scoped_csp_and_same_origin_frami
         "wipe_cache: wipeCache",
         "luhnValid",
         "{local: false}",
+        "\"https://cdn.jsdelivr.net/npm/phonon-tts@0.8.5/\"",
+        "\"hf://gradium/phonon-31m-en@92741c5b07d085ff840e26fea8ce43110b87852f\"",
+        "https://huggingface.co/gradium/phonon-voices/resolve/bedb08b99d9e5470eb17fc0005b0049c7e54f748/voices/",
+        "lang: \"en\"",
+        "quant: \"q8\"",
+        "device: \"auto\"",
+        "new BroadcastChannel(",
+        "voice_init:",
+        "voice_speak: voiceSpeak",
+        "voice_stop: voiceStop",
+        "voice_cancel: voiceRelease",
+        "voice_wipe: voiceWipe",
+        "release,",
+        "[out.buffer]",
     ] {
         assert!(html.contains(needle), "runtime missing {needle}");
     }

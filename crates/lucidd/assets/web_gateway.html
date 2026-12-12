@@ -123,9 +123,12 @@ body:not(.sidebar-open) .sidebar { margin-inline-start:-272px; }
 }
 .sb-title { font-size:13px; font-weight:700; letter-spacing:.02em; color:var(--text-muted); text-transform:uppercase; }
 .sb-storage {
-  padding:12px 14px; border-bottom:1px solid var(--border); flex:0 0 auto;
-  display:flex; flex-direction:column; gap:8px; background:var(--void);
+  padding:10px 14px; border-bottom:1px solid var(--border); flex:0 0 auto;
+  display:flex; align-items:center; justify-content:space-between; gap:6px 10px; flex-wrap:wrap; background:var(--void);
 }
+.sb-save-state { display:inline-flex; align-items:center; gap:7px; min-width:0; font-size:12px; font-weight:600; color:var(--text-muted); }
+.sb-save-dot { width:7px; height:7px; border-radius:50%; flex:0 0 auto; background:var(--text-dim); opacity:.6; }
+.sb-save-dot.on { background:var(--tip); opacity:1; box-shadow:0 0 0 3px var(--tip-bg); }
 .sb-toggle-row { display:flex; align-items:center; justify-content:space-between; gap:10px; }
 .sb-toggle-label { font-size:13px; font-weight:600; color:var(--text); }
 .sb-sub { margin:0; font-size:11.5px; line-height:1.45; color:var(--text-dim); }
@@ -169,15 +172,17 @@ body:not(.sidebar-open) .sidebar { margin-inline-start:-272px; }
 .sb-item:hover .sb-del,.sb-del:focus-visible { opacity:1; }
 .sb-del:hover { background:var(--brand-soft); color:var(--brand-hi); }
 .sb-foot {
-  padding:10px 12px max(10px, env(safe-area-inset-bottom));
+  padding:8px 8px max(8px, env(safe-area-inset-bottom));
   border-top:1px solid var(--border); flex:0 0 auto;
   display:flex; justify-content:space-between; align-items:center; gap:8px;
 }
-.sb-clear-all {
-  border:1px solid var(--border); background:transparent; color:var(--text-dim);
-  font-size:12px; font-weight:600; padding:5px 10px; border-radius:8px; width:100%;
+.sb-settings {
+  width:100%; display:flex; align-items:center; gap:9px;
+  border:0; background:transparent; color:var(--text-muted); text-align:start;
+  padding:8px 10px; border-radius:10px; font-size:13px; font-weight:600;
 }
-.sb-clear-all:hover { border-color:var(--brand); color:var(--link); background:var(--brand-tint); }
+.sb-settings:hover { background:var(--surface-raised); color:var(--text); }
+.sb-settings svg { width:17px; height:17px; flex:0 0 auto; }
 
 /* Main Shell */
 .shell { flex:1 1 auto; min-width:0; min-height:0; display:flex; flex-direction:column; }
@@ -712,6 +717,7 @@ textarea::placeholder { color:var(--text-dim); }
   text-decoration:underline; text-underline-offset:2px;
 }
 .copilot-link:hover,.copilot-inline-btn:hover { color:var(--brand-hi); }
+.copilot-link { min-height:28px; padding:4px 2px; }
 .pii-guard { border-color:rgba(220,38,38,.45); }
 .pii-guard strong { font-size:12.5px; color:var(--text); }
 .pii-list { margin:0; padding-inline-start:18px; display:flex; flex-direction:column; gap:2px; color:var(--text); }
@@ -726,6 +732,90 @@ textarea::placeholder { color:var(--text-dim); }
 @media (max-width: 480px) {
   .copilot-label { display:none; }
   .copilot-progress span { max-width:45%; }
+}
+
+/* Per-reply actions (receipt chip + Listen/Stop) */
+.turn-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.listen-btn { cursor:pointer; }
+.listen-btn:hover { border-color:var(--border-strong); color:var(--text-muted); }
+.listen-btn svg { width:12px; height:12px; flex:0 0 auto; }
+.listen-btn[aria-pressed="true"] { color:var(--link); border-color:var(--brand); background:var(--brand-tint); }
+
+/* Settings dialog: left tab rail on desktop, horizontal tab strip on narrow screens */
+.settings-modal {
+  position:fixed; inset:0; z-index:60;
+  display:flex; align-items:center; justify-content:center;
+  padding:max(14px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
+  background:rgba(0,0,0,.5); backdrop-filter:blur(3px);
+}
+.settings-card {
+  width:min(780px, 100%); height:min(620px, calc(var(--vvh, 100dvh) - 28px));
+  display:flex; flex-direction:column; min-height:0; overflow:hidden; outline:none;
+  background:var(--surface); border:1px solid var(--border-strong); border-radius:18px; box-shadow:var(--shadow);
+}
+.settings-head {
+  flex:0 0 auto; display:flex; align-items:center; justify-content:space-between; gap:10px;
+  padding:12px 12px 12px 18px; border-bottom:1px solid var(--border);
+}
+.settings-head h2 { margin:0; font-size:16px; font-weight:700; letter-spacing:-.01em; color:var(--text); }
+.settings-head .panel-close { width:32px; height:32px; font-size:20px; }
+.settings-body { flex:1 1 auto; min-height:0; display:flex; }
+.settings-tabs {
+  flex:0 0 188px; display:flex; flex-direction:column; gap:2px; padding:10px 8px;
+  border-inline-end:1px solid var(--border); background:var(--void); overflow-y:auto;
+}
+.settings-tab {
+  width:100%; display:flex; align-items:center; gap:9px; border:0; background:transparent; text-align:start;
+  padding:8px 10px; border-radius:9px; font-size:13px; font-weight:600; color:var(--text-muted); white-space:nowrap;
+}
+.settings-tab svg { width:16px; height:16px; flex:0 0 auto; }
+.settings-tab:hover { background:var(--surface-raised); color:var(--text); }
+.settings-tab[aria-selected="true"] { background:var(--brand-tint); color:var(--link); }
+.settings-panels { flex:1 1 auto; min-width:0; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; padding:16px 20px 22px; }
+.settings-panel { display:flex; flex-direction:column; gap:14px; font-size:12.5px; color:var(--text-muted); }
+.settings-panel:focus { outline:none; }
+.set-section { display:flex; flex-direction:column; gap:9px; padding-bottom:14px; border-bottom:1px solid var(--border); }
+.set-section:last-child { border-bottom:0; padding-bottom:0; }
+.set-section h3 { margin:0; font-size:13.5px; font-weight:700; color:var(--text); }
+.set-row { display:flex; align-items:center; justify-content:space-between; gap:8px 12px; flex-wrap:wrap; }
+.set-label { font-size:13px; font-weight:600; color:var(--text); }
+.set-select {
+  border:1px solid var(--border-strong); background:var(--void); padding:6px 10px; border-radius:9px;
+  font-size:12.5px; max-width:100%;
+}
+.seg { display:inline-flex; gap:2px; padding:2px; border:1px solid var(--border-strong); border-radius:10px; background:var(--void); }
+.seg button { border:0; background:transparent; padding:5px 12px; border-radius:8px; font-size:12px; font-weight:600; color:var(--text-muted); }
+.seg button:hover { color:var(--text); }
+.seg button[aria-checked="true"] { background:var(--surface-raised); color:var(--text); box-shadow:0 1px 2px rgba(0,0,0,.18); }
+.set-danger { border:1px solid var(--border-strong); background:transparent; color:var(--text-muted); padding:6px 12px; border-radius:9px; font-size:12px; font-weight:600; width:fit-content; }
+.set-danger:hover:not(:disabled) { border-color:var(--brand); color:var(--link); background:var(--brand-tint); }
+.set-card {
+  border:1px solid var(--border); border-radius:12px; padding:11px 12px; background:var(--void);
+  display:flex; flex-direction:column; gap:8px;
+}
+.set-card-head { display:flex; align-items:center; justify-content:space-between; gap:4px 10px; flex-wrap:wrap; }
+.set-card-title { font-size:13px; font-weight:700; color:var(--text); }
+.set-meta { font-size:11.5px; color:var(--text-dim); line-height:1.45; }
+.set-badge {
+  font-size:10.5px; font-weight:700; padding:2px 8px; border-radius:999px; white-space:nowrap;
+  border:1px solid var(--border); background:var(--surface-raised); color:var(--text-muted);
+}
+.set-badge.ok { color:var(--tip); background:var(--tip-bg); border-color:var(--tip-border); }
+.set-agent { display:flex; align-items:center; gap:8px; flex-wrap:wrap; color:var(--text); }
+.set-panel-status { color:var(--text-muted); line-height:1.45; }
+.voice-chip-dot { width:6px; height:6px; border-radius:50%; background:var(--tip); flex:0 0 auto; }
+@media (max-width: 640px) {
+  .settings-modal { padding:0; align-items:stretch; }
+  .settings-card { width:100%; height:var(--vvh, 100dvh); border:0; border-radius:0; }
+  .settings-head { padding-top:max(10px, env(safe-area-inset-top)); }
+  .settings-body { flex-direction:column; }
+  .settings-tabs {
+    flex:0 0 auto; flex-direction:row; gap:4px; padding:8px 10px; overflow-x:auto; overflow-y:hidden;
+    scrollbar-width:none; border-inline-end:0; border-bottom:1px solid var(--border);
+  }
+  .settings-tabs::-webkit-scrollbar { display:none; }
+  .settings-tab { width:auto; flex:0 0 auto; padding:7px 11px; }
+  .settings-panels { padding:14px 14px max(18px, env(safe-area-inset-bottom)); }
 }
 
 footer { text-align:center; margin:8px 0 0; padding-bottom:env(safe-area-inset-bottom, 0px); font-size:11.5px; color:var(--text-dim); display:flex; flex-direction:column; gap:3px; }
@@ -776,8 +866,10 @@ body.kbd-open .agent-pop-foot { display:none; }
   .model-btn { max-width:155px; }
 }
 @media (max-width: 430px) {
-  /* Phone widths: logo-only brand (name kept for screen readers), globe-only language button. */
+  /* Phone widths: logo-only brand (name kept for screen readers). Theme and language live in
+     Settings (header gear), so their header shortcuts give way and nothing clips at 320px. */
   header,.hdr-left,.hdr-right { gap:4px; }
+  .lang-wrap,#theme-toggle { display:none; }
   .brand span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   #lang-code { display:none; }
   .lang-btn { padding:0 8px; }
@@ -795,15 +887,15 @@ body.kbd-open .agent-pop-foot { display:none; }
     </button>
   </div>
   <div class="sb-storage">
-    <div class="sb-toggle-row">
-      <span class="sb-toggle-label" data-i18n="saveChatsLabel">Save chats in browser</span>
-      <button id="save-chats-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="Save chats in browser IndexedDB" data-i18n-aria="saveChatsAria"></button>
-    </div>
-    <p id="save-chats-sub" class="sb-sub">Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.</p>
+    <span class="sb-save-state"><span id="save-chats-dot" class="sb-save-dot" aria-hidden="true"></span><span id="save-chats-state">Chat saving is off</span></span>
+    <button id="save-chats-manage" class="copilot-link" type="button">Enable in Settings</button>
   </div>
   <div id="chat-list" class="sb-list" role="list"></div>
   <div class="sb-foot">
-    <button id="clear-history" class="sb-clear-all" type="button" data-i18n="clearHistory" hidden>Clear local history</button>
+    <button id="sidebar-settings" class="sb-settings" type="button" aria-haspopup="dialog" aria-controls="settings-modal">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span data-i18n="settings">Settings</span>
+    </button>
   </div>
 </aside>
 
@@ -840,6 +932,9 @@ body.kbd-open .agent-pop-foot { display:none; }
       <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle light or dark theme" title="Switch theme" data-i18n-aria="switchThemeAria" data-i18n-title="switchTheme">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/></svg>
       </button>
+      <button id="settings-btn" class="icon-btn" type="button" aria-haspopup="dialog" aria-controls="settings-modal" aria-label="Settings" title="Settings" data-i18n-aria="settings" data-i18n-title="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
       <a class="cta" href="https://phasebased.net/releases.html" data-i18n="getLucid">Get LUCID</a>
     </div>
   </header>
@@ -859,58 +954,6 @@ body.kbd-open .agent-pop-foot { display:none; }
       </div>
     </section>
     <div class="dock">
-      <div id="web-key-panel" class="key-panel" hidden>
-        <div class="key-row">
-          <label for="search-provider" hidden data-i18n="searchProvider">Search provider</label>
-          <select id="search-provider" aria-label="Search API provider" data-i18n-aria="searchProvider">
-            <option value="brave">Brave Search</option>
-            <option value="tavily">Tavily</option>
-          </select>
-          <label for="search-key-input" hidden data-i18n="apiKey">API key</label>
-          <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" data-i18n-placeholder="keyPlaceholder" autocomplete="off" spellcheck="false" maxlength="256">
-          <button id="save-key" class="btn-save" type="button" data-i18n="saveForTab">Save for tab</button>
-          <button id="clear-key" type="button" data-i18n="clear">Clear</button>
-          <button id="web-key-close" class="panel-close" type="button" aria-label="Close" title="Close" data-i18n-aria="close">×</button>
-        </div>
-        <label class="key-opt">
-          <input id="persist-key" type="checkbox">
-          <span data-i18n="rememberKeyBrowser">Remember in this browser (localStorage)</span>
-        </label>
-        <div id="persist-key-warn" class="key-warn" hidden>
-          <p class="key-warn-text" data-i18n="rememberKeyWarn">Your search key will stay saved in this browser across restarts until you clear it. Only enable this on a personal device you control — never on a shared or public computer.</p>
-          <label class="key-ack">
-            <input id="persist-key-ack" type="checkbox">
-            <span data-i18n="rememberKeyAck">I understand — this is my personal device</span>
-          </label>
-        </div>
-        <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
-      </div>
-      <div id="copilot-panel" class="key-panel" role="region" aria-labelledby="copilot-title" hidden>
-        <div class="copilot-head">
-          <strong id="copilot-title" data-i18n="copilotTitle">Enhanced (Local GPU)</strong>
-          <div class="copilot-head-right">
-            <span id="copilot-cap" class="copilot-cap">Checking this device…</span>
-            <button id="copilot-close" class="panel-close" type="button" aria-label="Close" title="Close" data-i18n-aria="close">×</button>
-          </div>
-        </div>
-        <p class="key-note" data-i18n="copilotDisclosure">Optional and off by default. When enabled, a small AI model runs 100% inside this browser to catch pasted secrets before they reach the Public Pool, skip unnecessary web searches, suggest $agents and compact long chats. Prompts never leave this device for triage, redaction or compaction.</p>
-        <p id="copilot-note" class="key-note"></p>
-        <div class="key-row">
-          <label for="copilot-model" hidden data-i18n="copilotModel">Local model</label>
-          <select id="copilot-model" aria-label="Local model" data-i18n-aria="copilotModel" hidden></select>
-          <button id="copilot-enable" class="btn-save" type="button">Enable</button>
-          <button id="copilot-cancel" type="button" data-i18n="copilotCancel" hidden>Cancel download</button>
-          <button id="copilot-disable" type="button" data-i18n="copilotDisable" hidden>Turn off</button>
-        </div>
-        <div id="copilot-progress-row" class="copilot-progress" hidden>
-          <progress id="copilot-progress" max="100" value="0" aria-labelledby="copilot-title"></progress>
-          <span id="copilot-progress-text"></span>
-        </div>
-        <div class="copilot-foot">
-          <span id="copilot-state" class="copilot-state" role="status" aria-live="polite"></span>
-          <button id="copilot-wipe" class="copilot-link" type="button" data-i18n="copilotWipe">Wipe local model cache</button>
-        </div>
-      </div>
       <div id="pii-guard" class="key-panel pii-guard" role="alertdialog" aria-labelledby="pii-guard-title" aria-describedby="pii-guard-desc" hidden>
         <strong id="pii-guard-title" data-i18n="piiTitle">Possible secrets or personal data</strong>
         <p id="pii-guard-desc" class="key-note" data-i18n="piiDesc">Found on this device before sending. Volunteer Public Pool providers can read what you send.</p>
@@ -945,7 +988,7 @@ body.kbd-open .agent-pop-foot { display:none; }
               <span data-i18n="web">Web</span>
             </button>
             <div class="key-wrap" id="web-key-wrap">
-              <button id="web-key-btn" class="chip-btn" type="button" aria-expanded="false" title="Optional bring-your-own Brave or Tavily search key (this tab only)" data-i18n-title="keyBtnTitle">
+              <button id="web-key-btn" class="chip-btn" type="button" aria-haspopup="dialog" aria-controls="settings-modal" title="Optional bring-your-own Brave or Tavily search key (this tab only)" data-i18n-title="keyBtnTitle">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
                 <span id="web-key-label" data-i18n="key">Key</span>
               </button>
@@ -964,9 +1007,13 @@ body.kbd-open .agent-pop-foot { display:none; }
                 </button>
               </div>
             </div>
-            <button id="copilot-btn" class="chip-btn" type="button" aria-pressed="false" aria-expanded="false" aria-controls="copilot-panel" aria-label="Enhanced (Local GPU)" title="Enhanced (Local GPU): optional on-device co-pilot — off by default">
+            <button id="copilot-btn" class="chip-btn" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="settings-modal" aria-label="Enhanced (Local GPU)" title="Enhanced (Local GPU): optional on-device co-pilot — off by default">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/></svg>
               <span id="copilot-btn-label" class="copilot-label">Enhanced</span>
+            </button>
+            <button id="voice-chip" class="chip-btn" type="button" aria-haspopup="dialog" aria-controls="settings-modal" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              <span id="voice-chip-label" class="copilot-label" data-i18n="voiceChip">Voice</span>
             </button>
           </div>
           <div class="ctrl-right">
@@ -988,6 +1035,192 @@ body.kbd-open .agent-pop-foot { display:none; }
   </main>
 </div>
 
+<div id="settings-modal" class="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
+  <div id="settings-card" class="settings-card" tabindex="-1">
+    <div class="settings-head">
+      <h2 id="settings-title" data-i18n="settings">Settings</h2>
+      <button id="settings-close" class="panel-close" type="button" aria-label="Close" title="Close" data-i18n-aria="close" data-i18n-title="close">×</button>
+    </div>
+    <div class="settings-body">
+      <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="Settings sections" data-i18n-aria="settingsSections">
+        <button id="stab-general" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="spanel-general" data-tab="general">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+          <span data-i18n="tabGeneral">General</span>
+        </button>
+        <button id="stab-enhanced" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="spanel-enhanced" data-tab="enhanced" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/></svg>
+          <span data-i18n="tabEnhanced">Enhanced</span>
+        </button>
+        <button id="stab-voice" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="spanel-voice" data-tab="voice" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          <span data-i18n="tabVoice">Voice</span>
+        </button>
+        <button id="stab-search" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="spanel-search" data-tab="search" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <span data-i18n="tabSearch">Search</span>
+        </button>
+        <button id="stab-agents" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="spanel-agents" data-tab="agents" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span data-i18n="tabAgents">Agents</span>
+        </button>
+      </div>
+      <div class="settings-panels">
+        <section id="spanel-general" class="settings-panel" role="tabpanel" aria-labelledby="stab-general" tabindex="0">
+          <div class="set-section">
+            <h3 data-i18n="chatStorageTitle">Chat history</h3>
+            <div class="set-row">
+              <span class="set-label" data-i18n="saveChatsLabel">Save chats in browser</span>
+              <button id="save-chats-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="Save chats in browser IndexedDB" data-i18n-aria="saveChatsAria"></button>
+            </div>
+            <p id="save-chats-sub" class="key-note">Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.</p>
+            <button id="clear-history" class="set-danger" type="button" data-i18n="clearHistory" hidden>Clear all saved chats</button>
+          </div>
+          <div class="set-section">
+            <h3 data-i18n="appearance">Appearance</h3>
+            <div id="theme-seg" class="seg" role="radiogroup" aria-label="Appearance" data-i18n-aria="appearance">
+              <button type="button" role="radio" aria-checked="true" data-theme-choice="system" data-i18n="themeSystem">System</button>
+              <button type="button" role="radio" aria-checked="false" data-theme-choice="light" data-i18n="themeLight" tabindex="-1">Light</button>
+              <button type="button" role="radio" aria-checked="false" data-theme-choice="dark" data-i18n="themeDark" tabindex="-1">Dark</button>
+            </div>
+          </div>
+          <div class="set-section">
+            <h3><label for="settings-lang" data-i18n="language">Language</label></h3>
+            <select id="settings-lang" class="set-select"></select>
+            <p class="key-note" data-i18n="languageNote">Interface language. Replies follow the language you write in.</p>
+          </div>
+        </section>
+        <section id="spanel-enhanced" class="settings-panel" role="tabpanel" aria-labelledby="stab-enhanced" tabindex="0" hidden>
+          <div class="set-section">
+            <div class="copilot-head">
+              <h3 id="copilot-title" data-i18n="copilotTitle">Enhanced (Local GPU)</h3>
+              <span id="copilot-cap" class="copilot-cap">Checking this device…</span>
+            </div>
+            <p class="key-note" data-i18n="copilotDisclosure">Optional and off by default. When enabled, a small AI model runs 100% inside this browser to catch pasted secrets before they reach the Public Pool, skip unnecessary web searches, suggest $agents and compact long chats. Prompts never leave this device for triage, redaction or compaction.</p>
+            <p id="copilot-note" class="key-note"></p>
+            <div class="key-row">
+              <label for="copilot-model" hidden data-i18n="copilotModel">Local model</label>
+              <select id="copilot-model" aria-label="Local model" data-i18n-aria="copilotModel" hidden></select>
+              <button id="copilot-enable" class="btn-save" type="button">Enable</button>
+              <button id="copilot-cancel" type="button" data-i18n="copilotCancel" hidden>Cancel download</button>
+              <button id="copilot-disable" type="button" data-i18n="copilotDisable" hidden>Turn off</button>
+            </div>
+            <div id="copilot-progress-row" class="copilot-progress" hidden>
+              <progress id="copilot-progress" max="100" value="0" aria-labelledby="copilot-title"></progress>
+              <span id="copilot-progress-text"></span>
+            </div>
+            <div class="copilot-foot">
+              <span id="copilot-state" class="copilot-state" role="status" aria-live="polite"></span>
+              <button id="copilot-wipe" class="copilot-link" type="button" data-i18n="copilotWipe">Wipe local model cache</button>
+            </div>
+          </div>
+        </section>
+        <section id="spanel-voice" class="settings-panel" role="tabpanel" aria-labelledby="stab-voice" tabindex="0" hidden>
+          <div class="set-section">
+            <h3 data-i18n="voiceTitle">Local Voice</h3>
+            <p class="key-note" data-i18n="voiceIntro">Optional and off by default. Read replies aloud on this device. Nothing downloads until you enable Neural Voice.</p>
+            <div class="set-card">
+              <div class="set-card-head">
+                <span id="voice-neural-title" class="set-card-title" data-i18n="voiceNeuralTitle">Neural On-Device · Gradium Phonon 31M</span>
+                <span id="voice-neural-badge" class="set-badge">Off</span>
+              </div>
+              <span class="set-meta" data-i18n="voiceNeuralMeta">≈65 MB one-time download · Apache-2.0 · WebGPU with WASM CPU fallback · runs 100% in this browser</span>
+              <p class="key-note" data-i18n="voiceNeuralDisclosure">Downloads the gradium/phonon-31m-en model from Hugging Face and the pinned phonon-tts@0.8.5 runtime from jsDelivr once, then caches them in this browser. Reply text never leaves this device to be spoken.</p>
+              <div class="key-row">
+                <button id="voice-enable" class="btn-save" type="button" data-i18n="voiceEnable">Enable Neural Voice (≈65 MB)</button>
+                <button id="voice-cancel" type="button" data-i18n="voiceCancel" hidden>Cancel download</button>
+                <button id="voice-disable" type="button" data-i18n="voiceDisable" hidden>Turn off</button>
+                <button id="voice-test" type="button" data-i18n="voiceTest">Test voice</button>
+              </div>
+              <div id="voice-progress-row" class="copilot-progress" hidden>
+                <progress id="voice-progress" max="100" value="0" aria-labelledby="voice-neural-title"></progress>
+                <span id="voice-progress-text"></span>
+              </div>
+              <div class="copilot-foot">
+                <span id="voice-state" class="copilot-state" role="status" aria-live="polite"></span>
+                <button id="voice-wipe" class="copilot-link" type="button" data-i18n="voiceWipe">Wipe voice cache</button>
+              </div>
+              <div class="set-row">
+                <label class="set-label" for="voice-select" data-i18n="voicePick">Neural voice</label>
+                <select id="voice-select" class="set-select"></select>
+              </div>
+              <p class="key-note" data-i18n="voiceEnglishOnly">Phonon 31M speaks English only. Other interface languages use your browser's built-in speech.</p>
+            </div>
+            <div class="set-card">
+              <div class="set-card-head">
+                <span class="set-card-title" data-i18n="voiceBrowserTitle">Browser Built-in Speech</span>
+                <span id="voice-browser-badge" class="set-badge">0 MB</span>
+              </div>
+              <span class="set-meta" data-i18n="voiceBrowserMeta">0 MB · your system's voices (speechSynthesis)</span>
+              <p id="voice-browser-note" class="key-note" data-i18n="voiceBrowserNote">The automatic fallback when Neural Voice is off or still loading, or the interface language isn't English. Only on-device system voices are used; online voices, which would send reply text to the browser vendor, are never picked.</p>
+            </div>
+          </div>
+          <div class="set-section">
+            <label class="key-opt">
+              <input id="voice-autoread" type="checkbox">
+              <span data-i18n="voiceAutoRead">Auto-read replies aloud</span>
+            </label>
+            <p class="key-note" data-i18n="voiceAutoReadNote">Starts speaking finished sentences while the reply is still streaming. Stop, New chat or Listen on another reply stops it.</p>
+            <label class="key-opt">
+              <input id="voice-spoken" type="checkbox">
+              <span data-i18n="voiceSpoken">Spoken reply style</span>
+            </label>
+            <p class="key-note" data-i18n="voiceSpokenNote">Asks the model for natural spoken sentences instead of tables, raw URLs or long lists. This gateway adds a fixed instruction; nothing you type becomes system text.</p>
+          </div>
+        </section>
+        <section id="spanel-search" class="settings-panel" role="tabpanel" aria-labelledby="stab-search" tabindex="0" hidden>
+          <div class="set-section">
+            <h3 data-i18n="searchTitle">Web search key</h3>
+            <div class="key-row">
+              <label for="search-provider" hidden data-i18n="searchProvider">Search provider</label>
+              <select id="search-provider" aria-label="Search API provider" data-i18n-aria="searchProvider">
+                <option value="brave">Brave Search</option>
+                <option value="tavily">Tavily</option>
+              </select>
+              <label for="search-key-input" hidden data-i18n="apiKey">API key</label>
+              <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" data-i18n-placeholder="keyPlaceholder" autocomplete="off" spellcheck="false" maxlength="256">
+            </div>
+            <div class="key-row">
+              <button id="save-key" class="btn-save" type="button" data-i18n="saveForTab">Save for tab</button>
+              <button id="clear-key" type="button" data-i18n="clear">Clear</button>
+            </div>
+            <label class="key-opt">
+              <input id="persist-key" type="checkbox">
+              <span data-i18n="rememberKeyBrowser">Remember in this browser (localStorage)</span>
+            </label>
+            <div id="persist-key-warn" class="key-warn" hidden>
+              <p class="key-warn-text" data-i18n="rememberKeyWarn">Your search key will stay saved in this browser across restarts until you clear it. Only enable this on a personal device you control — never on a shared or public computer.</p>
+              <label class="key-ack">
+                <input id="persist-key-ack" type="checkbox">
+                <span data-i18n="rememberKeyAck">I understand — this is my personal device</span>
+              </label>
+            </div>
+            <p id="search-key-state" class="set-panel-status" role="status" aria-live="polite"></p>
+            <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
+          </div>
+        </section>
+        <section id="spanel-agents" class="settings-panel" role="tabpanel" aria-labelledby="stab-agents" tabindex="0" hidden>
+          <div class="set-section">
+            <h3 data-i18n="agentsTitle">Specialist agents</h3>
+            <p id="agents-summary" class="key-note"></p>
+            <div class="set-row">
+              <span id="agents-suggest-label" class="set-label" data-i18n="agentsSuggest">Suggest $agent specialists via Enhanced co-pilot</span>
+              <button id="agents-suggest-toggle" class="switch" type="button" role="switch" aria-checked="true" aria-labelledby="agents-suggest-label"></button>
+            </div>
+            <p id="agents-suggest-note" class="key-note"></p>
+          </div>
+          <div class="set-section">
+            <h3 data-i18n="agentsActive">Active specialist</h3>
+            <div id="agents-active" class="set-agent"></div>
+            <div class="key-row">
+              <button id="agents-browse" class="btn-save" type="button" data-i18n="agentsBrowse">Browse specialists ($)</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 "use strict";
 {
@@ -995,16 +1228,27 @@ const byId = id => document.getElementById(id);
 const model = byId("model"), modelBtn = byId("model-btn"), modelBtnLabel = byId("model-btn-label"), modelMenu = byId("model-menu");
 const prompt = byId("prompt"), transcript = byId("transcript");
 const send = byId("send"), stop = byId("stop"), newChat = byId("new-chat"), exportChatBtn = byId("export-chat"), status = byId("status"), webToggle = byId("web-toggle");
-const webKeyBtn = byId("web-key-btn"), webKeyPanel = byId("web-key-panel"), webKeyLabel = byId("web-key-label");
+const webKeyBtn = byId("web-key-btn"), webKeyLabel = byId("web-key-label");
 const searchProviderEl = byId("search-provider"), searchKeyInput = byId("search-key-input"), saveKeyBtn = byId("save-key"), clearKeyBtn = byId("clear-key");
 const persistKeyEl = byId("persist-key"), persistKeyWarn = byId("persist-key-warn"), persistKeyAckEl = byId("persist-key-ack");
 const webKeyWrap = byId("web-key-wrap"), webKeyMenuBtn = byId("web-key-menu-btn"), webKeyPop = byId("web-key-pop");
 const useKeyChatEl = byId("use-key-chat"), useKeyChatLabel = byId("use-key-chat-label"), openKeySettingsBtn = byId("open-key-settings");
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
+const saveChatsDot = byId("save-chats-dot"), saveChatsState = byId("save-chats-state"), saveChatsManage = byId("save-chats-manage");
+const settingsModal = byId("settings-modal"), settingsCard = byId("settings-card"), settingsTabsEl = byId("settings-tabs");
+const settingsBtn = byId("settings-btn"), sidebarSettingsBtn = byId("sidebar-settings"), settingsCloseBtn = byId("settings-close");
+const themeSeg = byId("theme-seg"), settingsLangEl = byId("settings-lang");
+const voiceChip = byId("voice-chip"), voiceEnableBtn = byId("voice-enable"), voiceCancelBtn = byId("voice-cancel"), voiceDisableBtn = byId("voice-disable");
+const voiceTestBtn = byId("voice-test"), voiceWipeBtn = byId("voice-wipe"), voiceSelectEl = byId("voice-select"), voiceStateEl = byId("voice-state");
+const voiceProgressRow = byId("voice-progress-row"), voiceProgressEl = byId("voice-progress"), voiceProgressText = byId("voice-progress-text");
+const voiceNeuralBadge = byId("voice-neural-badge"), voiceBrowserBadge = byId("voice-browser-badge"), voiceAutoReadEl = byId("voice-autoread"), voiceSpokenEl = byId("voice-spoken");
+const voiceBrowserNoteEl = byId("voice-browser-note");
+const agentsSummaryEl = byId("agents-summary"), agentsSuggestToggle = byId("agents-suggest-toggle"), agentsSuggestNote = byId("agents-suggest-note");
+const agentsActiveEl = byId("agents-active"), agentsBrowseBtn = byId("agents-browse"), searchKeyStateEl = byId("search-key-state");
 const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
 const agentPop = byId("agent-pop"), agentChipBar = byId("agent-chip-bar"), agentBtn = byId("agent-btn"), agentBtnLabel = byId("agent-btn-label");
-const copilotBtn = byId("copilot-btn"), copilotBtnLabel = byId("copilot-btn-label"), copilotPanel = byId("copilot-panel");
+const copilotBtn = byId("copilot-btn"), copilotBtnLabel = byId("copilot-btn-label"), copilotPanel = byId("spanel-enhanced");
 const copilotCapEl = byId("copilot-cap"), copilotNoteEl = byId("copilot-note"), copilotModelEl = byId("copilot-model");
 const copilotEnableBtn = byId("copilot-enable"), copilotCancelBtn = byId("copilot-cancel"), copilotDisableBtn = byId("copilot-disable"), copilotWipeBtn = byId("copilot-wipe");
 const copilotProgressRow = byId("copilot-progress-row"), copilotProgressEl = byId("copilot-progress"), copilotProgressText = byId("copilot-progress-text"), copilotStateEl = byId("copilot-state");
@@ -1012,6 +1256,9 @@ const piiGuard = byId("pii-guard"), piiGuardList = byId("pii-guard-list"), piiRe
 
 const history = [];
 let richTurns = [];
+// "Clear all saved chats" bumps historyClearGen; the conversation on screen then stays detached
+// (chatClearGen behind) so a reply finishing later can't write cleared turns back.
+let historyClearGen = 0, chatClearGen = 0;
 // Model the server picked for this thread's last successful reply; sent back as
 // a soft `preferred_model` hint in Auto mode so a warm KV cache can be reused.
 let lastResolvedModel = "";
@@ -1054,6 +1301,40 @@ const copilotPending = new Map();
 let copilotSuggestion = null, copilotEpoch = 0, copilotApprovedText = "";
 const copilotDismissed = new Set();
 let preflight = false, forceWebNextTurn = false, piiGuardResolve = null;
+// Suggest-$agent hints from the co-pilot: on by default whenever Enhanced is on.
+const AGENT_SUGGEST_STORE_KEY = "lucid_agent_suggest";
+let agentSuggestPref = true;
+// Settings dialog state.
+const SETTINGS_TABS = ["general", "enhanced", "voice", "search", "agents"];
+let settingsTab = "general", settingsOpener = null;
+// Opt-in Local Voice. Off by default: no iframe, download or speech until the user enables
+// Neural Voice (Phonon 31M, English) or presses Listen (browser speechSynthesis, 0 MB).
+// The model and runtime URLs live only in the isolated /enhanced-copilot runtime.
+const VOICE_STORE_KEY = "lucid_voice_v1";
+const VOICE_CHOICES = [
+  {id: "default", name: "", desc: ""},
+  {id: "hadley", name: "Hadley", desc: "settled, kind"},
+  {id: "harper", name: "Harper", desc: "confident, friendly"},
+  {id: "juniper", name: "Juniper", desc: "cheerful"},
+  {id: "everly", name: "Everly", desc: "soft, rounded"},
+  {id: "delia", name: "Delia", desc: "low, grounded"},
+  {id: "miles", name: "Miles", desc: "resonant, decisive"},
+  {id: "trevor", name: "Trevor", desc: "buoyant, warm"},
+  {id: "preston", name: "Preston", desc: "trim, focused"},
+];
+const VOICE_MODEL_MB = 65;
+const VOICE_SPOKEN_MAX = 10000;
+// Read-aloud input bounds: a reply (the server caps output at 256 KiB) and its prose lines.
+const VOICE_SOURCE_MAX = 262144;
+const VOICE_PROSE_MAX = 40000;
+let voicePrefs = {neuralEnabled: false, voice: "default", autoRead: false, spokenStyle: false};
+let voiceStatus = null, voiceLastError = "", voiceTestNote = "";
+let voiceSpeechSeq = 0, speakSession = null, audioCtx = null;
+let autoReadGen = 0;              // bumps when Auto-read is turned off: armed starts are void
+let browserVoicesWait = null;     // pending wait for the browser's first voice list
+let browserLocalVoice = null;     // null: unchecked; true/false: an on-device voice exists for currentLang
+let voiceCacheState = "unknown";  // unknown | cached | empty (phonon-tts Cache Storage)
+const voiceTurns = new WeakMap(); // assistant turn box -> {helpers, render} for its Phonon badge
 
 /* Zero-tracking client-side i18n (navigator.languages + manual override, 12 locales, RTL-ready) */
 const LANGS = [
@@ -1077,9 +1358,9 @@ const I18N = {
     saveChatsLabel: "Save chats in browser", saveChatsAria: "Save chats in browser IndexedDB",
     saveChatsOff: "Off by default. Turn on to store conversations locally in this browser's database (IndexedDB). Nothing is ever saved on the server.",
     saveChatsOn: "On — chats are stored privately in this browser's IndexedDB only. Turning off clears saved chats.",
-    sbEmptyOff: "Local chat saving is off. Enable the switch above to keep conversations in your browser's IndexedDB.",
+    sbEmptyOff: "Local chat saving is off. Turn it on in Settings → General to keep conversations in this browser's IndexedDB.",
     sbEmptyNone: "No saved chats yet. Your conversations will appear here as you chat.",
-    untitledChat: "Untitled chat", deleteChat: "Delete chat", clearHistory: "Clear local history",
+    untitledChat: "Untitled chat", deleteChat: "Delete chat", clearHistory: "Clear all saved chats",
     toggleHistory: "Toggle chat history", chatHistory: "Chat history", newChat: "New chat",
     pillTitle: "Ephemeral session identity · Cryptographic Ed25519 receipts",
     pillText: "Public Pool · Pseudonymous",
@@ -1201,6 +1482,65 @@ const I18N = {
     piiMore: "+{n} more", piiConfirmed: "confirmed by local model",
     agentSuggestTry: "Try ${slug}", agentSuggestDismiss: "Dismiss suggestion",
     agentSuggestTitle: "Suggested by your local co-pilot — click to use this specialist",
+    settings: "Settings", settingsSections: "Settings sections",
+    tabGeneral: "General", tabEnhanced: "Enhanced", tabVoice: "Voice", tabSearch: "Search", tabAgents: "Agents",
+    chatStorageTitle: "Chat history", sbSavingOn: "Saving chats in this browser", sbSavingOff: "Chat saving is off",
+    sbEnableInSettings: "Enable in Settings", sbManage: "Manage", chatsCleared: "Saved chats cleared",
+    appearance: "Appearance", themeSystem: "System", themeLight: "Light", themeDark: "Dark",
+    languageNote: "Interface language. Replies follow the language you write in.",
+    voiceTitle: "Local Voice",
+    voiceIntro: "Optional and off by default. Read replies aloud on this device. Nothing downloads until you enable Neural Voice.",
+    voiceNeuralTitle: "Neural On-Device · Gradium Phonon 31M",
+    voiceNeuralMeta: "≈65 MB one-time download · Apache-2.0 · WebGPU with WASM CPU fallback · runs 100% in this browser",
+    voiceNeuralDisclosure: "Downloads the gradium/phonon-31m-en model from Hugging Face and the pinned phonon-tts@0.8.5 runtime from jsDelivr once, then caches them in this browser. Reply text never leaves this device to be spoken.",
+    voiceEnglishOnly: "Phonon 31M speaks English only. Other interface languages use your browser's built-in speech.",
+    voiceEnable: "Enable Neural Voice (≈65 MB)", voiceCancel: "Cancel download", voiceDisable: "Turn off",
+    voiceTest: "Test voice", voiceWipe: "Wipe voice cache", voiceWiped: "Voice cache wiped",
+    voiceBadgeOff: "Off", voiceBadgeLoading: "{pct}%", voiceBadgeReady: "On · {device}",
+    voiceDeviceWebgpu: "WebGPU", voiceDeviceCpu: "CPU (WASM)",
+    voiceStateOff: "Off — nothing downloaded or running.",
+    voiceStateOffCached: "Off (cached on this device) — nothing running. Wipe the voice cache to remove it.",
+    voiceStateOffPlain: "Off.",
+    voiceWipeFailed: "Couldn't fully wipe the voice cache. Clear this site's data in your browser settings to remove it.",
+    voiceBrowserNoLocal: "No on-device system voice for this language, so browser speech stays off: LUCID never sends reply text to an online voice.",
+    voiceBrowserNoLocalBadge: "No on-device voice",
+    copilotWipeFailed: "Couldn't fully wipe the local model cache. Clear this site's data in your browser settings to remove it.",
+    chatsClearFailed: "Couldn't clear saved chats from this browser's IndexedDB.",
+    keySaveFailed: "Key not saved: this browser blocked storage. The previous key setting is unchanged.",
+    keyClearFailed: "Key removed from this tab, but this browser's storage couldn't be cleared. Clear this site's data to remove it.",
+    keyStaleCopy: "an older copy couldn't be removed from this browser's storage",
+    keyProviderSwitched: "Enter a {provider} key. Keys are never carried across providers.",
+    voiceStateStarting: "Starting on-device voice…",
+    voiceStateLoading: "Downloading Phonon 31M · {done} / {total} MB",
+    voiceStateReady: "Ready · {device} · {rate} kHz · on-device",
+    voiceStateError: "Neural Voice unavailable ({err}). Browser speech is used instead.",
+    voiceStateCancelled: "Download cancelled. Neural Voice is off.",
+    voiceTestText: "Hello! This is Phonon, LUCID's on-device voice. Everything you hear is generated right here in your browser.",
+    voiceTestResult: "Test played {sec} s · {samples} samples at {rate} kHz · peak {peak} · {device}",
+    voiceTestBrowser: "Test played with browser speech",
+    voiceTestFailed: "Test failed: {err}",
+    voiceBrowserTitle: "Browser Built-in Speech", voiceBrowserMeta: "0 MB · your system's voices (speechSynthesis)",
+    voiceBrowserNote: "The automatic fallback when Neural Voice is off or still loading, or the interface language isn't English. Only on-device system voices are used; online voices, which would send reply text to the browser vendor, are never picked.",
+    voiceBrowserMissing: "Not available in this browser", voiceBrowserReady: "0 MB · Ready",
+    voicePick: "Neural voice", voiceDefaultName: "Default (model voice)",
+    voiceAutoRead: "Auto-read replies aloud",
+    voiceAutoReadNote: "Starts speaking finished sentences while the reply is still streaming. Stop, New chat or Listen on another reply stops it.",
+    voiceSpoken: "Spoken reply style",
+    voiceSpokenNote: "Asks the model for natural spoken sentences instead of tables, raw URLs or long lists. This gateway adds a fixed instruction; nothing you type becomes system text.",
+    voiceChip: "Voice", voiceChipTitle: "Voice settings · {state}", voiceChipAuto: "auto-read on", voiceChipSpoken: "spoken style on",
+    listen: "Listen", listenAria: "Listen to reply", stopListening: "Stop", stopListeningAria: "Stop reading aloud",
+    voiceNoEngine: "No speech engine is available in this browser.", voiceSpeakFailed: "Couldn't read aloud ({err})",
+    voiceCodeOmitted: "Code example omitted.",
+    copilotVoiceBadge: "Phonon 31M",
+    searchTitle: "Web search key",
+    agentsTitle: "Specialist agents",
+    agentsSummary: "{n} specialists from the Agency Agents catalog ({repo}, {license}), pinned to commit {commit}. Type $ in the composer to pick one.",
+    agentsLoading: "Loading the specialist catalog…",
+    agentsSuggest: "Suggest $agent specialists via Enhanced co-pilot",
+    agentsSuggestNote: "Your local co-pilot may offer a dismissible “Try $agent” chip. It never activates a specialist on its own.",
+    agentsSuggestNeedsCopilot: "Takes effect when Enhanced (Local GPU) is on.",
+    agentsActive: "Active specialist", agentsNone: "None. Replies use the default assistant.",
+    agentsBrowse: "Browse specialists ($)", agentsRemove: "Remove",
   },
   es: {
     pageTitle: "LUCID — Chat del Pool Público",
@@ -1208,7 +1548,8 @@ const I18N = {
     saveChatsLabel: "Guardar chats en el navegador", saveChatsAria: "Guardar chats en IndexedDB del navegador",
     saveChatsOff: "Desactivado por defecto. Actívalo para guardar conversaciones localmente en la base de datos de este navegador (IndexedDB). Nada se guarda en el servidor.",
     saveChatsOn: "Activado — los chats se guardan en privado solo en IndexedDB de este navegador. Al desactivarlo se borran.",
-    sbEmptyOff: "El guardado local está desactivado. Activa el interruptor de arriba para guardar conversaciones en tu navegador.",
+    sbEmptyOff: "El guardado local está desactivado. Actívalo en Ajustes → General para guardar conversaciones en el IndexedDB de este navegador.",
+    settings: "Ajustes", tabGeneral: "General", tabVoice: "Voz", tabSearch: "Búsqueda", tabAgents: "Agentes", appearance: "Apariencia", themeSystem: "Sistema", themeLight: "Claro", themeDark: "Oscuro", listen: "Escuchar", listenAria: "Escuchar la respuesta", stopListening: "Detener", stopListeningAria: "Dejar de leer en voz alta", sbEnableInSettings: "Activar en Ajustes", sbSavingOn: "Guardando chats en este navegador", sbSavingOff: "Guardado de chats desactivado", sbManage: "Gestionar", voiceChip: "Voz",
     sbEmptyNone: "Aún no hay chats guardados. Tus conversaciones aparecerán aquí.",
     untitledChat: "Chat sin título", deleteChat: "Eliminar chat", clearHistory: "Borrar historial local",
     toggleHistory: "Mostrar u ocultar historial", chatHistory: "Historial de chats", newChat: "Nuevo chat",
@@ -1293,7 +1634,8 @@ const I18N = {
     saveChatsLabel: "Enregistrer dans le navigateur", saveChatsAria: "Enregistrer les discussions dans IndexedDB",
     saveChatsOff: "Désactivé par défaut. Activez pour stocker les conversations localement dans ce navigateur (IndexedDB). Rien n'est jamais enregistré sur le serveur.",
     saveChatsOn: "Activé — les discussions restent en privé dans IndexedDB de ce navigateur. Désactiver efface l'historique.",
-    sbEmptyOff: "La sauvegarde locale est désactivée. Activez l'option ci-dessus pour conserver vos discussions dans ce navigateur.",
+    sbEmptyOff: "La sauvegarde locale est désactivée. Activez-la dans Paramètres → Général pour conserver vos discussions dans l'IndexedDB de ce navigateur.",
+    settings: "Paramètres", tabGeneral: "Général", tabVoice: "Voix", tabSearch: "Recherche", tabAgents: "Agents", appearance: "Apparence", themeSystem: "Système", themeLight: "Clair", themeDark: "Sombre", listen: "Écouter", listenAria: "Écouter la réponse", stopListening: "Arrêter", stopListeningAria: "Arrêter la lecture à voix haute", sbEnableInSettings: "Activer dans Paramètres", sbSavingOn: "Discussions enregistrées dans ce navigateur", sbSavingOff: "Enregistrement des discussions désactivé", sbManage: "Gérer", voiceChip: "Voix",
     sbEmptyNone: "Aucune discussion enregistrée. Vos échanges apparaîtront ici.",
     untitledChat: "Discussion sans titre", deleteChat: "Supprimer la discussion", clearHistory: "Effacer l'historique local",
     toggleHistory: "Afficher ou masquer l'historique", chatHistory: "Historique", newChat: "Nouvelle discussion",
@@ -1378,7 +1720,8 @@ const I18N = {
     saveChatsLabel: "Chats im Browser speichern", saveChatsAria: "Chats in Browser-IndexedDB speichern",
     saveChatsOff: "Standardmäßig aus. Aktivieren, um Chats lokal in der Datenbank dieses Browsers (IndexedDB) zu speichern. Auf dem Server wird nichts gespeichert.",
     saveChatsOn: "An — Chats werden privat nur in IndexedDB dieses Browsers gespeichert. Ausschalten löscht sie.",
-    sbEmptyOff: "Lokales Speichern ist aus. Schalte den Regler oben ein, um Chats in deinem Browser zu behalten.",
+    sbEmptyOff: "Lokales Speichern ist aus. Aktiviere es unter Einstellungen → Allgemein, um Chats in der IndexedDB dieses Browsers zu behalten.",
+    settings: "Einstellungen", tabGeneral: "Allgemein", tabVoice: "Stimme", tabSearch: "Suche", tabAgents: "Agenten", appearance: "Darstellung", themeSystem: "System", themeLight: "Hell", themeDark: "Dunkel", listen: "Anhören", listenAria: "Antwort anhören", stopListening: "Stopp", stopListeningAria: "Vorlesen beenden", sbEnableInSettings: "In Einstellungen aktivieren", sbSavingOn: "Chats werden in diesem Browser gespeichert", sbSavingOff: "Speichern von Chats ist aus", sbManage: "Verwalten", voiceChip: "Stimme",
     sbEmptyNone: "Noch keine gespeicherten Chats. Deine Unterhaltungen erscheinen hier.",
     untitledChat: "Unbenannter Chat", deleteChat: "Chat löschen", clearHistory: "Lokalen Verlauf löschen",
     toggleHistory: "Chatverlauf umschalten", chatHistory: "Chatverlauf", newChat: "Neuer Chat",
@@ -1463,7 +1806,8 @@ const I18N = {
     saveChatsLabel: "Salvar chats no navegador", saveChatsAria: "Salvar chats no IndexedDB do navegador",
     saveChatsOff: "Desativado por padrão. Ative para guardar conversas localmente no banco de dados deste navegador (IndexedDB). Nada é salvo no servidor.",
     saveChatsOn: "Ativado — conversas salvas em privado apenas no IndexedDB deste navegador. Desativar apaga tudo.",
-    sbEmptyOff: "O salvamento local está desativado. Ative a opção acima para manter conversas no seu navegador.",
+    sbEmptyOff: "O salvamento local está desativado. Ative em Configurações → Geral para manter conversas no IndexedDB deste navegador.",
+    settings: "Configurações", tabGeneral: "Geral", tabVoice: "Voz", tabSearch: "Pesquisa", tabAgents: "Agentes", appearance: "Aparência", themeSystem: "Sistema", themeLight: "Claro", themeDark: "Escuro", listen: "Ouvir", listenAria: "Ouvir a resposta", stopListening: "Parar", stopListeningAria: "Parar a leitura em voz alta", sbEnableInSettings: "Ativar em Configurações", sbSavingOn: "Salvando chats neste navegador", sbSavingOff: "Salvamento de chats desativado", sbManage: "Gerenciar", voiceChip: "Voz",
     sbEmptyNone: "Nenhuma conversa salva ainda. Seus chats aparecerão aqui.",
     untitledChat: "Conversa sem título", deleteChat: "Excluir conversa", clearHistory: "Limpar histórico local",
     toggleHistory: "Alternar histórico", chatHistory: "Histórico", newChat: "Nova conversa",
@@ -1548,7 +1892,8 @@ const I18N = {
     saveChatsLabel: "Salva chat nel browser", saveChatsAria: "Salva chat in IndexedDB del browser",
     saveChatsOff: "Disattivato per impostazione predefinita. Attiva per salvare le chat localmente in questo browser (IndexedDB). Nulla viene salvato sul server.",
     saveChatsOn: "Attivo — le chat restano private solo in IndexedDB di questo browser. Disattivare cancella tutto.",
-    sbEmptyOff: "Il salvataggio locale è disattivato. Attiva l'interruttore sopra per conservare le conversazioni.",
+    sbEmptyOff: "Il salvataggio locale è disattivato. Attivalo in Impostazioni → Generale per conservare le conversazioni nell'IndexedDB di questo browser.",
+    settings: "Impostazioni", tabGeneral: "Generale", tabVoice: "Voce", tabSearch: "Ricerca", tabAgents: "Agenti", appearance: "Aspetto", themeSystem: "Sistema", themeLight: "Chiaro", themeDark: "Scuro", listen: "Ascolta", listenAria: "Ascolta la risposta", stopListening: "Ferma", stopListeningAria: "Interrompi la lettura ad alta voce", sbEnableInSettings: "Attiva nelle Impostazioni", sbSavingOn: "Chat salvate in questo browser", sbSavingOff: "Salvataggio chat disattivato", sbManage: "Gestisci", voiceChip: "Voce",
     sbEmptyNone: "Nessuna chat salvata. Le tue conversazioni appariranno qui.",
     untitledChat: "Chat senza titolo", deleteChat: "Elimina chat", clearHistory: "Cancella cronologia locale",
     toggleHistory: "Mostra o nascondi cronologia", chatHistory: "Cronologia", newChat: "Nuova chat",
@@ -1633,7 +1978,8 @@ const I18N = {
     saveChatsLabel: "ブラウザに履歴を保存", saveChatsAria: "ブラウザのIndexedDBにチャットを保存",
     saveChatsOff: "初期状態はオフです。オンにするとこのブラウザ内（IndexedDB）のみに会話が保存されます。サーバーには一切保存されません。",
     saveChatsOn: "オン — 会話はこのブラウザのIndexedDBのみに保存されます。オフにすると消去されます。",
-    sbEmptyOff: "ローカル保存はオフです。上のスイッチをオンにするとこのブラウザに会話を保存できます。",
+    sbEmptyOff: "ローカル保存はオフです。設定 → 一般 でオンにすると、このブラウザの IndexedDB に会話を保存できます。",
+    settings: "設定", tabGeneral: "一般", tabVoice: "音声", tabSearch: "検索", tabAgents: "エージェント", appearance: "外観", themeSystem: "システム", themeLight: "ライト", themeDark: "ダーク", listen: "聞く", listenAria: "返答を読み上げる", stopListening: "停止", stopListeningAria: "読み上げを停止", sbEnableInSettings: "設定で有効にする", sbSavingOn: "このブラウザにチャットを保存中", sbSavingOff: "チャットの保存はオフです", sbManage: "管理", voiceChip: "音声",
     sbEmptyNone: "保存されたチャットはまだありません。",
     untitledChat: "無題のチャット", deleteChat: "チャットを削除", clearHistory: "ローカル履歴を消去",
     toggleHistory: "チャット履歴を切り替え", chatHistory: "チャット履歴", newChat: "新しいチャット",
@@ -1718,7 +2064,8 @@ const I18N = {
     saveChatsLabel: "브라우저에 채팅 저장", saveChatsAria: "브라우저 IndexedDB에 채팅 저장",
     saveChatsOff: "기본값은 꺼짐입니다. 켜면 이 브라우저(IndexedDB)에만 대화가 저장되며 서버에는 저장되지 않습니다.",
     saveChatsOn: "켜짐 — 대화는 이 브라우저의 IndexedDB에만 비공개로 저장됩니다. 끄면 모두 삭제됩니다.",
-    sbEmptyOff: "로컬 저장이 꺼져 있습니다. 위 스위치를 켜면 브라우저에 대화를 보관할 수 있습니다.",
+    sbEmptyOff: "로컬 저장이 꺼져 있습니다. 설정 → 일반에서 켜면 이 브라우저의 IndexedDB에 대화를 보관합니다.",
+    settings: "설정", tabGeneral: "일반", tabVoice: "음성", tabSearch: "검색", tabAgents: "에이전트", appearance: "모양", themeSystem: "시스템", themeLight: "라이트", themeDark: "다크", listen: "듣기", listenAria: "답변 듣기", stopListening: "중지", stopListeningAria: "소리 내어 읽기 중지", sbEnableInSettings: "설정에서 켜기", sbSavingOn: "이 브라우저에 채팅 저장 중", sbSavingOff: "채팅 저장 꺼짐", sbManage: "관리", voiceChip: "음성",
     sbEmptyNone: "저장된 채팅이 아직 없습니다.",
     untitledChat: "제목 없는 채팅", deleteChat: "채팅 삭제", clearHistory: "로컬 기록 지우기",
     toggleHistory: "채팅 기록 열기/닫기", chatHistory: "채팅 기록", newChat: "새 채팅",
@@ -1803,7 +2150,8 @@ const I18N = {
     saveChatsLabel: "在浏览器中保存对话", saveChatsAria: "在浏览器 IndexedDB 中保存对话",
     saveChatsOff: "默认关闭。开启后仅保存在当前浏览器的本地数据库（IndexedDB）中，服务器绝不保存。",
     saveChatsOn: "已开启 — 对话仅私密保存在本浏览器的 IndexedDB 中，关闭后将立即清空。",
-    sbEmptyOff: "本地保存已关闭。开启上方开关即可将对话保存在浏览器中。",
+    sbEmptyOff: "本地保存已关闭。在 设置 → 通用 中开启，即可将对话保存在此浏览器的 IndexedDB 中。",
+    settings: "设置", tabGeneral: "通用", tabVoice: "语音", tabSearch: "搜索", tabAgents: "智能体", appearance: "外观", themeSystem: "跟随系统", themeLight: "浅色", themeDark: "深色", listen: "朗读", listenAria: "朗读回复", stopListening: "停止", stopListeningAria: "停止朗读", sbEnableInSettings: "在设置中开启", sbSavingOn: "正在此浏览器中保存对话", sbSavingOff: "对话保存已关闭", sbManage: "管理", voiceChip: "语音",
     sbEmptyNone: "暂无已保存的对话，你的对话将显示在这里。",
     untitledChat: "未命名对话", deleteChat: "删除对话", clearHistory: "清空本地记录",
     toggleHistory: "切换对话记录", chatHistory: "对话记录", newChat: "新对话",
@@ -1888,7 +2236,8 @@ const I18N = {
     saveChatsLabel: "حفظ المحادثات في المتصفح", saveChatsAria: "حفظ المحادثات في IndexedDB بالمتصفح",
     saveChatsOff: "مغلق افتراضيًا. فعّله لحفظ المحادثات محليًا في قاعدة بيانات هذا المتصفح (IndexedDB). لا يُحفظ شيء على الخادم مطلقًا.",
     saveChatsOn: "مفعّل — تُحفظ المحادثات بخصوصية في IndexedDB بهذا المتصفح فقط. إيقافه يمسحها فورًا.",
-    sbEmptyOff: "الحفظ المحلي متوقف. فعّل المفتاح أعلاه للاحتفاظ بالمحادثات في متصفحك.",
+    sbEmptyOff: "الحفظ المحلي متوقف. فعّله من الإعدادات ← عام للاحتفاظ بالمحادثات في IndexedDB في هذا المتصفح.",
+    settings: "الإعدادات", tabGeneral: "عام", tabVoice: "الصوت", tabSearch: "البحث", tabAgents: "الوكلاء", appearance: "المظهر", themeSystem: "النظام", themeLight: "فاتح", themeDark: "داكن", listen: "استمع", listenAria: "استمع إلى الرد", stopListening: "إيقاف", stopListeningAria: "إيقاف القراءة بصوت عالٍ", sbEnableInSettings: "فعّل في الإعدادات", sbSavingOn: "يتم حفظ المحادثات في هذا المتصفح", sbSavingOff: "حفظ المحادثات متوقف", sbManage: "إدارة", voiceChip: "الصوت",
     sbEmptyNone: "لا توجد محادثات محفوظة بعد. ستظهر محادثاتك هنا.",
     untitledChat: "محادثة بدون عنوان", deleteChat: "حذف المحادثة", clearHistory: "مسح السجل المحلي",
     toggleHistory: "إظهار أو إخفاء السجل", chatHistory: "سجل المحادثات", newChat: "محادثة جديدة",
@@ -1973,7 +2322,8 @@ const I18N = {
     saveChatsLabel: "ब्राउज़र में चैट सहेजें", saveChatsAria: "ब्राउज़र IndexedDB में चैट सहेजें",
     saveChatsOff: "डिफ़ॉल्ट रूप से बंद है। बातचीत को इस ब्राउज़र के डेटाबेस (IndexedDB) में लोकल रूप से सहेजने के लिए चालू करें। सर्वर पर कभी कुछ नहीं सहेजा जाता।",
     saveChatsOn: "चालू — चैट केवल इस ब्राउज़र के IndexedDB में निजी रूप से सहेजी जाती हैं। बंद करने पर सहेजी गई चैट हट जाती हैं।",
-    sbEmptyOff: "लोकल चैट सहेजना बंद है। अपने ब्राउज़र के IndexedDB में बातचीत रखने के लिए ऊपर का स्विच चालू करें।",
+    sbEmptyOff: "लोकल चैट सहेजना बंद है। इस ब्राउज़र के IndexedDB में बातचीत रखने के लिए सेटिंग्स → सामान्य में इसे चालू करें।",
+    settings: "सेटिंग्स", tabGeneral: "सामान्य", tabVoice: "आवाज़", tabSearch: "खोज", tabAgents: "एजेंट", appearance: "रूप-रंग", themeSystem: "सिस्टम", themeLight: "लाइट", themeDark: "डार्क", listen: "सुनें", listenAria: "जवाब सुनें", stopListening: "रोकें", stopListeningAria: "पढ़कर सुनाना बंद करें", sbEnableInSettings: "सेटिंग्स में चालू करें", sbSavingOn: "इस ब्राउज़र में चैट सहेजी जा रही हैं", sbSavingOff: "चैट सहेजना बंद है", sbManage: "प्रबंधित करें", voiceChip: "आवाज़",
     sbEmptyNone: "अभी कोई सहेजी गई चैट नहीं है। चैट करने पर आपकी बातचीत यहाँ दिखाई देगी।",
     untitledChat: "बिना शीर्षक चैट", deleteChat: "चैट हटाएँ", clearHistory: "लोकल इतिहास साफ़ करें",
     toggleHistory: "चैट इतिहास दिखाएँ या छिपाएँ", chatHistory: "चैट इतिहास", newChat: "नई चैट",
@@ -2058,7 +2408,8 @@ const I18N = {
     saveChatsLabel: "ब्राउझरमध्ये चॅट जतन करा", saveChatsAria: "ब्राउझर IndexedDB मध्ये चॅट जतन करा",
     saveChatsOff: "डिफॉल्टनुसार बंद आहे. संभाषणे या ब्राउझरच्या डेटाबेसमध्ये (IndexedDB) लोकलरीत्या जतन करण्यासाठी चालू करा. सर्व्हरवर कधीही काहीही जतन केले जात नाही.",
     saveChatsOn: "चालू — चॅट्स फक्त या ब्राउझरच्या IndexedDB मध्ये खाजगीरीत्या जतन केल्या जातात. बंद केल्यावर जतन केलेल्या चॅट्स पुसल्या जातात.",
-    sbEmptyOff: "लोकल चॅट जतन करणे बंद आहे. तुमच्या ब्राउझरच्या IndexedDB मध्ये संभाषणे ठेवण्यासाठी वरील स्विच चालू करा.",
+    sbEmptyOff: "लोकल चॅट जतन करणे बंद आहे. या ब्राउझरच्या IndexedDB मध्ये संभाषणे ठेवण्यासाठी सेटिंग्ज → सामान्य मध्ये ते चालू करा.",
+    settings: "सेटिंग्ज", tabGeneral: "सामान्य", tabVoice: "आवाज", tabSearch: "शोध", tabAgents: "एजंट", appearance: "स्वरूप", themeSystem: "सिस्टम", themeLight: "लाइट", themeDark: "डार्क", listen: "ऐका", listenAria: "उत्तर ऐका", stopListening: "थांबवा", stopListeningAria: "मोठ्याने वाचन थांबवा", sbEnableInSettings: "सेटिंग्जमध्ये चालू करा", sbSavingOn: "या ब्राउझरमध्ये चॅट जतन होत आहेत", sbSavingOff: "चॅट जतन करणे बंद आहे", sbManage: "व्यवस्थापित करा", voiceChip: "आवाज",
     sbEmptyNone: "अद्याप कोणत्याही जतन केलेल्या चॅट्स नाहीत. तुम्ही चॅट केल्यावर तुमची संभाषणे येथे दिसतील.",
     untitledChat: "शीर्षकहीन चॅट", deleteChat: "चॅट हटवा", clearHistory: "लोकल इतिहास साफ करा",
     toggleHistory: "चॅट इतिहास दाखवा किंवा लपवा", chatHistory: "चॅट इतिहास", newChat: "नवीन चॅट",
@@ -2220,6 +2571,8 @@ function applyI18n() {
   for (const el of document.querySelectorAll("[data-i18n-placeholder]")) el.setAttribute("placeholder", t(el.getAttribute("data-i18n-placeholder")));
   syncKeyUi();
   syncSaveToggleUi();
+  syncThemeUi();
+  syncSettingsLang();
   renderSidebarChats();
   if (loaded) syncModelButtonLabel();
   else if (modelBtnLabel) modelBtnLabel.textContent = t("noPublicModels");
@@ -2234,10 +2587,24 @@ function applyI18n() {
     if (p) p.textContent = t("heroSub");
   }
   syncCopilotUi();
+  syncVoiceUi();
+  syncAgentsUi();
+  for (const btn of transcript.querySelectorAll(".listen-btn")) syncListenButton(btn);
 }
+// Settings → General → Language: the same state as the header selector.
+function syncSettingsLang() {
+  if (!settingsLangEl) return;
+  if (settingsLangEl.options.length !== LANGS.length) {
+    settingsLangEl.replaceChildren();
+    for (const [code, , nativeName] of LANGS) settingsLangEl.append(new Option(nativeName, code));
+  }
+  settingsLangEl.value = currentLang;
+}
+if (settingsLangEl) settingsLangEl.addEventListener("change", () => setLanguage(settingsLangEl.value, true));
 function setLanguage(code, persist) {
   if (!Object.prototype.hasOwnProperty.call(I18N, code)) return;
   currentLang = code;
+  browserLocalVoice = null; // on-device voices are per language: check again on next use
   if (persist) {
     try { window.localStorage.setItem("lucid_lang", code); } catch (_) {}
   }
@@ -2262,15 +2629,59 @@ try {
   const savedTheme = window.localStorage.getItem("lucid_theme");
   if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
 } catch (_) {}
+// One theme state (the <html data-theme> attribute + "lucid_theme"), shared by the header
+// toggle and Settings → Appearance; "system" means no override.
+function themeChoice() {
+  const v = document.documentElement.dataset.theme;
+  return v === "light" || v === "dark" ? v : "system";
+}
+function syncThemeUi() {
+  if (!themeSeg) return;
+  const choice = themeChoice();
+  for (const btn of themeSeg.querySelectorAll("[data-theme-choice]")) {
+    const on = btn.getAttribute("data-theme-choice") === choice;
+    btn.setAttribute("aria-checked", on ? "true" : "false");
+    btn.tabIndex = on ? 0 : -1;
+  }
+}
+function setThemeChoice(choice) {
+  try {
+    if (choice === "light" || choice === "dark") {
+      document.documentElement.dataset.theme = choice;
+      window.localStorage.setItem("lucid_theme", choice);
+    } else {
+      delete document.documentElement.dataset.theme;
+      window.localStorage.removeItem("lucid_theme");
+    }
+  } catch (_) {}
+  syncThemeUi();
+}
 if (themeToggle) {
   themeToggle.addEventListener("click", () => {
     const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
     const current = document.documentElement.dataset.theme || (prefersLight ? "light" : "dark");
-    const next = current === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    try { window.localStorage.setItem("lucid_theme", next); } catch (_) {}
+    setThemeChoice(current === "dark" ? "light" : "dark");
   });
 }
+if (themeSeg) {
+  const choices = () => Array.from(themeSeg.querySelectorAll("[data-theme-choice]"));
+  themeSeg.addEventListener("click", e => {
+    const btn = e.target.closest("[data-theme-choice]");
+    if (btn) setThemeChoice(btn.getAttribute("data-theme-choice"));
+  });
+  themeSeg.addEventListener("keydown", e => {
+    const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"];
+    if (!keys.includes(e.key)) return;
+    e.preventDefault();
+    const list = choices();
+    const idx = list.findIndex(b => b.getAttribute("data-theme-choice") === themeChoice());
+    const back = e.key === "ArrowUp" || e.key === (document.documentElement.dir === "rtl" ? "ArrowRight" : "ArrowLeft");
+    const next = list[(idx + (back ? list.length - 1 : 1)) % list.length];
+    setThemeChoice(next.getAttribute("data-theme-choice"));
+    next.focus();
+  });
+}
+syncThemeUi();
 
 /* BYOK search key storage (tab-only sessionStorage by default; opt-in localStorage with firm ack) */
 try {
@@ -2297,6 +2708,12 @@ if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
 function searchProviderName() {
   return searchProvider === "tavily" ? "Tavily" : "Brave";
 }
+// A key belongs to one provider: after switching provider the field must hold a new key, so
+// an empty Save can't silently drop (or re-file) the saved key; Clear does that explicitly.
+function searchProviderSwitchedWithoutKey() {
+  return Boolean(searchKey && searchProviderEl && searchProviderEl.value !== searchProvider
+    && !(searchKeyInput && searchKeyInput.value.trim()));
+}
 function syncPersistUi() {
   const wantPersist = Boolean(persistKeyEl && persistKeyEl.checked);
   const needsFreshAck = wantPersist && !searchKeyPersisted;
@@ -2304,20 +2721,52 @@ function syncPersistUi() {
   const acked = searchKeyPersisted || Boolean(persistKeyAckEl && persistKeyAckEl.checked);
   if (saveKeyBtn) {
     saveKeyBtn.textContent = wantPersist ? t("saveInBrowser") : t("saveForTab");
-    saveKeyBtn.disabled = wantPersist && !acked;
+    saveKeyBtn.disabled = (wantPersist && !acked) || searchProviderSwitchedWithoutKey();
   }
 }
+// Each Web Storage write and removal is checked on its own, so the UI never claims a key was
+// saved or cleared when the browser refused (private mode, quota, disabled storage).
+function storageSetChecked(area, key, value) {
+  try {
+    window[area].setItem(key, value);
+    return window[area].getItem(key) === value;
+  } catch (_) {
+    return false;
+  }
+}
+function storageRemoveChecked(area, key) {
+  try {
+    window[area].removeItem(key);
+    return window[area].getItem(key) === null;
+  } catch (_) {
+    return false;
+  }
+}
+function removeStoredSearchKey(area) {
+  const keyGone = storageRemoveChecked(area, "lucid_search_key");
+  const provGone = storageRemoveChecked(area, "lucid_search_provider");
+  return keyGone && provGone;
+}
+// While Settings → Search is open its inputs hold the user's unsaved edits: never overwrite them.
+function searchSettingsOpen() {
+  return Boolean(settingsModal && !settingsModal.hidden && settingsTab === "search");
+}
 function syncKeyUi() {
-  if (searchProviderEl && (!webKeyPanel || webKeyPanel.hidden)) searchProviderEl.value = searchProvider;
-  if (searchKeyInput && document.activeElement !== searchKeyInput && (!webKeyPanel || webKeyPanel.hidden)) searchKeyInput.value = searchKey;
+  if (searchProviderEl && !searchSettingsOpen()) searchProviderEl.value = searchProvider;
+  if (searchKeyInput && document.activeElement !== searchKeyInput && !searchSettingsOpen()) searchKeyInput.value = searchKey;
   const provName = searchProviderName();
   const hasKey = Boolean(searchKey);
   const keyActiveNow = hasKey && searchKeyEnabled && webEnabled;
   if (webKeyWrap) webKeyWrap.classList.toggle("has-key", hasKey);
   if (webKeyBtn) {
     webKeyBtn.classList.toggle("active", keyActiveNow);
-    if (hasKey) webKeyBtn.setAttribute("aria-pressed", keyActiveNow ? "true" : "false");
-    else webKeyBtn.removeAttribute("aria-pressed");
+    if (hasKey) {
+      webKeyBtn.setAttribute("aria-pressed", keyActiveNow ? "true" : "false");
+      webKeyBtn.removeAttribute("aria-haspopup");
+    } else {
+      webKeyBtn.removeAttribute("aria-pressed");
+      webKeyBtn.setAttribute("aria-haspopup", "dialog");
+    }
   }
   if (webKeyMenuBtn) {
     webKeyMenuBtn.hidden = !hasKey;
@@ -2371,10 +2820,11 @@ async function idbListChats() {
     });
   } catch (_) { return []; }
 }
-async function idbSaveChat(record) {
+async function idbSaveChat(record, clearGen) {
   if (!saveChatsEnabled) return;
   try {
     const db = await openChatDb();
+    if (clearGen !== historyClearGen || !saveChatsEnabled) return; // cleared while opening
     await new Promise((resolve, reject) => {
       const tx = db.transaction(DB_STORE, "readwrite");
       tx.objectStore(DB_STORE).put(record);
@@ -2394,6 +2844,7 @@ async function idbDeleteChat(id) {
     });
   } catch (_) {}
 }
+// Resolves true only when the store was actually emptied.
 async function idbClearAll() {
   try {
     const db = await openChatDb();
@@ -2402,8 +2853,12 @@ async function idbClearAll() {
       tx.objectStore(DB_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
-  } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 function formatShortTime(ts) {
   if (!Number.isFinite(ts)) return "";
@@ -2477,9 +2932,13 @@ function syncSaveToggleUi() {
   if (saveChatsSub) {
     saveChatsSub.textContent = saveChatsEnabled ? t("saveChatsOn") : t("saveChatsOff");
   }
+  // Sidebar shows only an indicator of the one setting that lives in Settings → General.
+  if (saveChatsDot) saveChatsDot.classList.toggle("on", saveChatsEnabled);
+  if (saveChatsState) saveChatsState.textContent = saveChatsEnabled ? t("sbSavingOn") : t("sbSavingOff");
+  if (saveChatsManage) saveChatsManage.textContent = saveChatsEnabled ? t("sbManage") : t("sbEnableInSettings");
 }
 async function persistCurrentChat() {
-  if (!saveChatsEnabled || richTurns.length === 0) return;
+  if (!saveChatsEnabled || richTurns.length === 0 || chatClearGen !== historyClearGen) return;
   if (!currentChatId) currentChatId = "chat-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   const firstUser = richTurns.find(t => t.role === "user");
   const rawTitle = firstUser ? firstUser.content.trim().replace(/\s+/g, " ") : t("newChat");
@@ -2495,7 +2954,7 @@ async function persistCurrentChat() {
     updatedAt: Date.now(),
     history: history.slice(),
     turns: richTurns.slice(),
-  });
+  }, chatClearGen);
   await renderSidebarChats();
 }
 try {
@@ -2512,10 +2971,15 @@ if (saveChatsToggle) {
       else window.localStorage.removeItem("lucid_save_chats");
     } catch (_) {}
     if (!saveChatsEnabled) {
+      historyClearGen++;
+      if (richTurns.length === 0 && !controller && !preflight) chatClearGen = historyClearGen;
       await idbClearAll();
       currentChatId = null;
     } else if (richTurns.length > 0) {
+      chatClearGen = historyClearGen; // turning saving on is an explicit choice to keep this chat
       await persistCurrentChat();
+    } else {
+      chatClearGen = historyClearGen;
     }
     syncSaveToggleUi();
     await renderSidebarChats();
@@ -2523,9 +2987,14 @@ if (saveChatsToggle) {
 }
 if (clearHistoryBtn) {
   clearHistoryBtn.addEventListener("click", async () => {
-    await idbClearAll();
+    historyClearGen++;
+    // An empty, idle composer starts the next chat fresh (and saved); a conversation on screen
+    // or a reply still streaming stays unsaved until New chat or opening another chat.
+    if (richTurns.length === 0 && !controller && !preflight) chatClearGen = historyClearGen;
+    const cleared = await idbClearAll();
     currentChatId = null;
     await renderSidebarChats();
+    if (!controller) status.textContent = cleared ? t("chatsCleared") : t("chatsClearFailed");
   });
 }
 function toggleSidebar(force) {
@@ -2695,8 +3164,12 @@ function createReceiptChip(box) {
     chip.setAttribute("aria-expanded", open ? "true" : "false");
     if (open) scrollToBottom(false);
   });
-  box.append(chip, drawer);
+  const actions = document.createElement("div");
+  actions.className = "turn-actions";
+  actions.append(chip);
+  box.append(actions, drawer);
   return {
+    actions,
     setStatus(text) {
       prov = null;
       collapse();
@@ -3053,6 +3526,7 @@ function renderCompactDivider(summaryText, localTier) {
 
 /* Agency Agents ($agent) Typeahead & Persistent Specialist Chip */
 function renderActiveAgentChip() {
+  syncAgentsUi();
   if (!agentChipBar) return;
   agentChipBar.replaceChildren();
   if (!activeAgent) {
@@ -3084,7 +3558,7 @@ function renderActiveAgentChip() {
   rm.textContent = "×";
   rm.addEventListener("click", () => {
     setActiveAgent(null);
-    prompt.focus();
+    focusPromptIfIdle();
   });
   chip.append(dot, nameEl, slugEl, rm);
   agentChipBar.append(chip);
@@ -3098,7 +3572,7 @@ function renderActiveAgentChip() {
 // Subtle, dismissible `Try $slug` chip from the opt-in local co-pilot; it never
 // edits the prompt or activates a specialist on its own.
 function renderCopilotSuggestion() {
-  if (!agentChipBar || activeAgent || !copilotSuggestion || !copilotPrefs.enabled) return;
+  if (!agentChipBar || activeAgent || !copilotSuggestion || !copilotPrefs.enabled || !agentSuggestPref) return;
   const sug = copilotSuggestion;
   const chip = document.createElement("span");
   chip.className = "agent-chip agent-suggest";
@@ -3109,7 +3583,7 @@ function renderCopilotSuggestion() {
   tryBtn.textContent = t("agentSuggestTry", {slug: sug.slug});
   tryBtn.addEventListener("click", () => {
     setActiveAgent(sug);
-    prompt.focus();
+    focusPromptIfIdle();
   });
   const rm = document.createElement("button");
   rm.type = "button";
@@ -3121,7 +3595,7 @@ function renderCopilotSuggestion() {
     copilotDismissed.add(sug.slug);
     copilotSuggestion = null;
     renderActiveAgentChip();
-    prompt.focus();
+    focusPromptIfIdle();
   });
   chip.append(tryBtn, rm);
   agentChipBar.append(chip);
@@ -3197,7 +3671,7 @@ function chooseAgentFromMenu(agentObj) {
   }
   setActiveAgent(agentObj);
   closeAgentMenu();
-  prompt.focus();
+  focusPromptIfIdle();
 }
 function renderAgentMenu(query, span) {
   if (!agentPop || !agentCatalog) return;
@@ -3329,6 +3803,8 @@ async function loadAgents() {
 }
 
 function reset() {
+  stopSpeaking();
+  chatClearGen = historyClearGen; // a new conversation may be saved again
   history.length = 0;
   richTurns = [];
   compactedSummary = null;
@@ -3347,9 +3823,11 @@ function reset() {
   status.textContent = loaded ? "" : t("waitingModels");
   updateControls();
   renderSidebarChats();
-  prompt.focus();
+  focusPromptIfIdle();
 }
 function loadSavedChat(record) {
+  stopSpeaking();
+  chatClearGen = historyClearGen;
   history.length = 0;
   richTurns = Array.isArray(record.turns) ? record.turns.slice() : [];
   if (Array.isArray(record.history)) {
@@ -3384,16 +3862,20 @@ function loadSavedChat(record) {
         turn("user", t("you"), item.content || "");
       } else {
         const r = turn("assistant", item.label || record.model || "LUCID", "");
-        if ((Array.isArray(item.sources) && item.sources.length > 0) || (Array.isArray(item.helpers) && item.helpers.length > 0)) {
-          const sb = document.createElement("div");
-          sb.className = "sources";
-          renderSourcesBox(sb, item.sources || [], item.provider || "", item.helpers || []);
-          r.box.insertBefore(sb, r.text);
-        }
+        const sb = document.createElement("div");
+        sb.className = "sources";
+        const savedHelpers = Array.isArray(item.helpers) ? item.helpers.slice() : [];
+        const renderSaved = () => renderSourcesBox(sb, item.sources || [], item.provider || "", savedHelpers);
+        renderSaved();
+        r.box.insertBefore(sb, r.text);
+        voiceTurns.set(r.box, {helpers: savedHelpers, render: renderSaved});
         if (item.copilotWebSkip === true) renderCopilotWebSkipNote(r, null, "");
-        renderAssistant(r.text, item.content || "");
+        const savedText = typeof item.content === "string" ? item.content : "";
+        renderAssistant(r.text, savedText);
         if (item.chipText) {
-          createReceiptChip(r.box).finish(item.chipText, item.verified, provFromTurn(item));
+          const receipt = createReceiptChip(r.box);
+          receipt.finish(item.chipText, item.verified, provFromTurn(item));
+          if (savedText.trim()) createListenButton(r.box, receipt.actions, () => savedText);
         }
       }
     }
@@ -3760,17 +4242,31 @@ function copilotMount() {
   document.body.append(frame);
 }
 function copilotUnmount() {
-  copilotRejectPending("co-pilot off");
-  copilotBusyCount = 0;
-  if (copilotFrame) copilotFrame.remove();
+  const frame = copilotFrame;
+  // Detach first so stopping speech sends nothing to a frame that is going away.
   copilotFrame = null;
   copilotStatus = null;
+  voiceStatus = null;
+  if (speakSession && speakSession.engine === "neural") stopSpeaking();
+  copilotRejectPending("co-pilot off");
+  copilotBusyCount = 0;
+  if (frame) frame.remove();
+  syncCopilotBusy();
+}
+// The isolated runtime hosts two independent opt-ins; it stays mounted while either is on.
+function copilotFrameWanted() {
+  return Boolean(copilotPrefs.enabled || voicePrefs.neuralEnabled);
+}
+function copilotUnmountIfUnused() {
+  if (!copilotFrameWanted()) copilotUnmount();
 }
 let copilotBusyCount = 0;
 function syncCopilotBusy() {
   if (!copilotBtn) return;
   const loading = Boolean(copilotPrefs.enabled && copilotStatus && copilotStatus.phase === "loading");
-  const busy = Boolean(copilotPrefs.enabled && (loading || copilotBusyCount > 0));
+  // Phonon synthesis also runs in the local runtime: pulse while it is generating speech.
+  const voiceBusy = Boolean(speakSession && speakSession.engine === "neural" && speakSession.pending.size > 0);
+  const busy = Boolean((copilotPrefs.enabled && (loading || copilotBusyCount > 0)) || voiceBusy);
   copilotBtn.classList.toggle("copilot-busy", busy);
   copilotBtn.setAttribute("aria-busy", busy ? "true" : "false");
 }
@@ -3812,9 +4308,17 @@ window.addEventListener("message", event => {
   if (!copilotFrame || event.source !== copilotFrame.contentWindow || event.origin !== window.location.origin) return;
   const data = event.data;
   if (!data || typeof data !== "object" || data.ns !== COPILOT_NS) return;
+  if (typeof data.event === "string" && data.event.startsWith("voice_")) {
+    voiceOnEvent(data);
+    return;
+  }
   if (data.event === "hello") {
     copilotStatus = copilotSanitizeStatus(data.status);
-    copilotInit();
+    voiceStatus = voiceSanitizeStatus(data.voice);
+    // Start only what the user opted into: voice alone never loads the co-pilot model.
+    if (copilotPrefs.enabled) copilotInit();
+    if (voicePrefs.neuralEnabled) voiceInit();
+    syncVoiceUi();
   } else if (data.event === "status") {
     copilotStatus = copilotSanitizeStatus(data.status);
     const running = copilotStatus.phase === "ready" && copilotStatus.tier === "webgpu" ? copilotModelInfo(copilotStatus.model) : null;
@@ -3952,10 +4456,6 @@ function syncCopilotUi() {
       : t("copilotStateRules");
   }
 }
-function closeCopilotPanel() {
-  if (copilotPanel) copilotPanel.hidden = true;
-  if (copilotBtn) copilotBtn.setAttribute("aria-expanded", "false");
-}
 async function copilotEnable() {
   const caps = copilotEffectiveCaps() || await copilotDetect();
   copilotPrefs.enabled = true;
@@ -3972,10 +4472,17 @@ async function copilotEnable() {
 function copilotDisable() {
   copilotPrefs = {enabled: false, model: copilotPrefs.model, download: false};
   copilotSavePrefs();
-  copilotUnmount();
+  if (copilotFrameWanted()) {
+    // Neural Voice still needs the runtime: free only the co-pilot model (its cache stays).
+    copilotBusyCount = 0;
+    if (copilotStatus) copilotCall("release", {}, 10000).catch(() => {});
+  } else {
+    copilotUnmount();
+  }
   copilotSuggestion = null;
   renderActiveAgentChip();
   syncCopilotUi();
+  syncAgentsUi();
 }
 async function copilotWipeStores() {
   let removed = 0;
@@ -4010,34 +4517,33 @@ async function copilotWipe() {
   } catch (_) {
     await copilotWipeStores();
   }
+  // Verified from here (same origin): only claim "wiped" when nothing is left.
+  const left = await copilotStoresLeft();
   if (copilotWipeBtn) copilotWipeBtn.disabled = false;
   syncCopilotUi();
-  if (!controller) status.textContent = t("copilotWiped");
+  if (!controller) status.textContent = left ? t("copilotWipeFailed") : t("copilotWiped");
 }
-if (copilotBtn && copilotPanel) {
+// True when WebLLM caches or databases remain (or they can't be listed to check).
+async function copilotStoresLeft() {
+  try {
+    if (window.caches && (await window.caches.keys()).some(key => key.startsWith("webllm/"))) return true;
+    if (window.indexedDB && typeof window.indexedDB.databases === "function") {
+      return (await window.indexedDB.databases()).some(db => db && typeof db.name === "string" && db.name.startsWith("webllm/"));
+    }
+    return false;
+  } catch (_) {
+    return true;
+  }
+}
+if (copilotBtn) {
   copilotBtn.addEventListener("click", e => {
     e.stopPropagation();
-    if (!copilotPanel.hidden) {
-      closeCopilotPanel();
-      return;
-    }
-    closeModelMenu();
-    closeAgentMenu();
-    closeKeyPop();
-    if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
-    copilotPanel.hidden = false;
-    copilotBtn.setAttribute("aria-expanded", "true");
-    syncCopilotUi();
-    copilotDetect(); // device probe only after the user opens the panel
+    openSettings("enhanced"); // its device probe runs only once that tab is shown
   });
 }
 if (copilotEnableBtn) copilotEnableBtn.addEventListener("click", copilotEnable);
 if (copilotDisableBtn) copilotDisableBtn.addEventListener("click", copilotDisable);
 if (copilotWipeBtn) copilotWipeBtn.addEventListener("click", copilotWipe);
-byId("copilot-close")?.addEventListener("click", closeCopilotPanel);
-byId("web-key-close")?.addEventListener("click", () => {
-  if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
-});
 if (copilotCancelBtn) {
   copilotCancelBtn.addEventListener("click", () => {
     copilotPrefs.download = false;
@@ -4051,6 +4557,1091 @@ if (copilotModelEl) {
     copilotPrefs.model = copilotModelEl.value;
     if (copilotPrefs.enabled) copilotSavePrefs();
     syncCopilotUi();
+  });
+}
+
+/* Settings dialog: one place for chats, appearance, language, Enhanced, Voice, Search and Agents.
+   Esc, × and a backdrop click close it; Tab stays inside while it is open. */
+function selectSettingsTab(tab, focusTab) {
+  if (!SETTINGS_TABS.includes(tab)) tab = "general";
+  const leavingSearch = settingsTab === "search" && tab !== "search";
+  settingsTab = tab;
+  for (const name of SETTINGS_TABS) {
+    const on = name === tab;
+    const btn = byId("stab-" + name), panel = byId("spanel-" + name);
+    if (btn) {
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+      btn.tabIndex = on ? 0 : -1;
+    }
+    if (panel) panel.hidden = !on;
+  }
+  if (leavingSearch) syncKeyUi(); // drop unsaved edits
+  if (tab === "general") {
+    syncSaveToggleUi();
+    syncThemeUi();
+    syncSettingsLang();
+    renderSidebarChats();
+  } else if (tab === "enhanced") {
+    syncCopilotUi();
+    copilotDetect(); // device probe only after the user opens this tab
+  } else if (tab === "voice") {
+    syncVoiceUi();
+    refreshVoiceCacheState();
+    if (browserSpeechAvailable()) {
+      browserVoicesLoaded().then(voices => {
+        browserLocalVoice = Boolean(pickBrowserVoice(voices));
+        syncVoiceUi();
+      });
+    }
+  } else if (tab === "search") {
+    resetSearchSettingsFields();
+  } else if (tab === "agents") {
+    syncAgentsUi();
+  }
+  const btn = byId("stab-" + tab);
+  if (btn) {
+    btn.scrollIntoView({block: "nearest", inline: "nearest"});
+    if (focusTab) btn.focus();
+  }
+}
+// While the dialog is open everything behind it is inert: no focus, clicks or screen-reader
+// browsing can reach the chat, header or history drawer.
+function setSettingsBackgroundInert(on) {
+  for (const el of [byId("sidebar"), document.querySelector(".shell"), scrim]) {
+    if (el) el.inert = on;
+  }
+}
+// Async work (a reply finishing, a scan resolving) must never pull focus out of open Settings.
+function focusPromptIfIdle() {
+  if (!settingsModal || settingsModal.hidden) prompt.focus();
+}
+// Focus goes back to the opener only if it is still on screen (not in a closed history drawer).
+function settingsFocusReturnTarget(opener) {
+  const sidebarEl = byId("sidebar");
+  const visible = el => Boolean(el && el.isConnected && el.offsetParent !== null && el.getClientRects().length > 0
+    && !(sidebarEl && sidebarEl.contains(el) && !document.body.classList.contains("sidebar-open")));
+  if (visible(opener)) return opener;
+  if (visible(settingsBtn)) return settingsBtn;
+  return prompt;
+}
+function openSettings(tab) {
+  if (!settingsModal) return;
+  closeModelMenu();
+  closeLangMenu();
+  closeKeyPop();
+  closeAgentMenu();
+  if (settingsModal.hidden) {
+    const active = document.activeElement;
+    settingsOpener = active && active !== document.body && typeof active.focus === "function" ? active : null;
+  }
+  if (window.innerWidth < 860 && document.body.classList.contains("sidebar-open")) toggleSidebar(false);
+  settingsModal.hidden = false;
+  setSettingsBackgroundInert(true);
+  selectSettingsTab(tab || "general", true);
+}
+function closeSettings() {
+  if (!settingsModal || settingsModal.hidden) return;
+  const wasSearch = settingsTab === "search";
+  settingsModal.hidden = true;
+  setSettingsBackgroundInert(false);
+  if (wasSearch) syncKeyUi();
+  const back = settingsFocusReturnTarget(settingsOpener);
+  settingsOpener = null;
+  if (back) back.focus();
+}
+function settingsFocusables() {
+  return Array.from(settingsCard.querySelectorAll("button, select, input, textarea, a[href], [tabindex]"))
+    .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length > 0);
+}
+if (settingsModal && settingsCard) {
+  let downOnBackdrop = false;
+  settingsModal.addEventListener("pointerdown", e => { downOnBackdrop = e.target === settingsModal; });
+  settingsModal.addEventListener("click", e => {
+    // Only a press that started and ended on the scrim closes (not a text drag out of the card).
+    if (e.target === settingsModal && downOnBackdrop) closeSettings();
+    downOnBackdrop = false;
+  });
+  const onSettingsKeydown = e => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSettings();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const list = settingsFocusables();
+    if (!list.length) return;
+    const first = list[0], last = list[list.length - 1];
+    const inside = settingsCard.contains(document.activeElement);
+    if (e.shiftKey && (!inside || document.activeElement === first || document.activeElement === settingsCard)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  settingsModal.addEventListener("keydown", onSettingsKeydown);
+  // Focus that fell to <body> (a control hid itself) must still reach Esc and the Tab trap.
+  document.addEventListener("keydown", e => {
+    if (!settingsModal.hidden && !settingsModal.contains(e.target)) onSettingsKeydown(e);
+  });
+  // Enable → Turn off, Download → Cancel and busy buttons hide or disable the focused control;
+  // hand focus to the nearest visible one so keyboard and screen-reader users keep their place.
+  const rescueSettingsFocus = from => {
+    if (settingsModal.hidden) return;
+    const a = document.activeElement;
+    const lost = !a || a === document.body || (settingsCard.contains(a) && (a.disabled || a.getClientRects().length === 0));
+    if (!lost) return;
+    const list = settingsFocusables();
+    const row = from && from.closest ? from.closest(".key-row, [role=tabpanel]") : null;
+    const near = row ? list.find(el => row.contains(el)) : null;
+    const tab = settingsCard.querySelector('[role="tab"][aria-selected="true"]');
+    (near || tab || list[0] || settingsCard).focus();
+  };
+  new MutationObserver(records => rescueSettingsFocus(records[0] && records[0].target))
+    .observe(settingsCard, {subtree: true, attributes: true, attributeFilter: ["hidden", "disabled"]});
+}
+if (settingsTabsEl) {
+  settingsTabsEl.addEventListener("click", e => {
+    const btn = e.target.closest("[data-tab]");
+    if (btn) selectSettingsTab(btn.getAttribute("data-tab"), false);
+  });
+  settingsTabsEl.addEventListener("keydown", e => {
+    const rtl = document.documentElement.dir === "rtl";
+    const n = SETTINGS_TABS.length;
+    const idx = SETTINGS_TABS.indexOf(settingsTab);
+    let next = -1;
+    if (e.key === "ArrowDown" || e.key === (rtl ? "ArrowLeft" : "ArrowRight")) next = (idx + 1) % n;
+    else if (e.key === "ArrowUp" || e.key === (rtl ? "ArrowRight" : "ArrowLeft")) next = (idx + n - 1) % n;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = n - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    selectSettingsTab(SETTINGS_TABS[next], true);
+  });
+}
+if (settingsBtn) settingsBtn.addEventListener("click", e => { e.stopPropagation(); openSettings("general"); });
+if (sidebarSettingsBtn) sidebarSettingsBtn.addEventListener("click", () => openSettings("general"));
+if (saveChatsManage) saveChatsManage.addEventListener("click", () => openSettings("general"));
+if (settingsCloseBtn) settingsCloseBtn.addEventListener("click", closeSettings);
+if (voiceChip) voiceChip.addEventListener("click", e => { e.stopPropagation(); openSettings("voice"); });
+
+/* Settings → Agents: the pinned Agency Agents catalog and the co-pilot's $agent hints */
+try {
+  agentSuggestPref = window.localStorage.getItem(AGENT_SUGGEST_STORE_KEY) !== "0";
+} catch (_) {}
+function syncAgentsUi() {
+  if (agentsSummaryEl) {
+    if (agentCatalog && Array.isArray(agentCatalog.agents)) {
+      const commit = typeof agentCatalog.source_commit === "string" ? agentCatalog.source_commit.slice(0, 7) : "";
+      agentsSummaryEl.textContent = t("agentsSummary", {
+        n: agentCatalog.agent_count || agentCatalog.agents.length,
+        repo: typeof agentCatalog.source_repo === "string" && agentCatalog.source_repo ? agentCatalog.source_repo : "msitarzewski/agency-agents",
+        license: typeof agentCatalog.license === "string" && agentCatalog.license ? agentCatalog.license : "MIT",
+        commit,
+      });
+    } else {
+      agentsSummaryEl.textContent = t("agentsLoading");
+    }
+  }
+  if (agentsSuggestToggle) agentsSuggestToggle.setAttribute("aria-checked", agentSuggestPref ? "true" : "false");
+  if (agentsSuggestNote) {
+    agentsSuggestNote.textContent = t("agentsSuggestNote") + (copilotPrefs.enabled ? "" : " " + t("agentsSuggestNeedsCopilot"));
+  }
+  if (agentsActiveEl) {
+    agentsActiveEl.replaceChildren();
+    if (activeAgent) {
+      const dot = document.createElement("span");
+      dot.className = "agent-dot";
+      const divInfo = agentDivMap.get(activeAgent.division);
+      if (divInfo && /^#[0-9A-Fa-f]{6}$/.test(divInfo.color)) dot.style.background = divInfo.color;
+      const name = document.createElement("strong");
+      name.textContent = activeAgent.name;
+      const slug = document.createElement("span");
+      slug.className = "agent-chip-slug";
+      slug.textContent = "$" + activeAgent.slug;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "copilot-link";
+      rm.textContent = t("agentsRemove");
+      rm.addEventListener("click", () => setActiveAgent(null));
+      agentsActiveEl.append(dot, name, slug, rm);
+    } else {
+      agentsActiveEl.textContent = t("agentsNone");
+    }
+  }
+  if (agentsBrowseBtn) agentsBrowseBtn.disabled = !agentCatalog;
+}
+if (agentsSuggestToggle) {
+  agentsSuggestToggle.addEventListener("click", () => {
+    agentSuggestPref = !agentSuggestPref;
+    try {
+      if (agentSuggestPref) window.localStorage.removeItem(AGENT_SUGGEST_STORE_KEY);
+      else window.localStorage.setItem(AGENT_SUGGEST_STORE_KEY, "0");
+    } catch (_) {}
+    if (!agentSuggestPref) copilotSuggestion = null;
+    renderActiveAgentChip();
+  });
+}
+if (agentsBrowseBtn) {
+  agentsBrowseBtn.addEventListener("click", e => {
+    e.stopPropagation(); // the document click handler would close the popover it opens
+    if (!agentCatalog) return;
+    closeSettings();
+    closeModelMenu();
+    closeKeyPop();
+    renderAgentMenu("", null);
+    focusPromptIfIdle();
+  });
+}
+
+/* Opt-in Local Voice: Listen / auto-read via Phonon 31M (isolated runtime) or browser speech */
+try {
+  const savedVoice = JSON.parse(window.localStorage.getItem(VOICE_STORE_KEY) || "null");
+  if (savedVoice && typeof savedVoice === "object") {
+    voicePrefs = {
+      neuralEnabled: savedVoice.neuralEnabled === true,
+      voice: VOICE_CHOICES.some(v => v.id === savedVoice.voice) ? savedVoice.voice : "default",
+      autoRead: savedVoice.autoRead === true,
+      spokenStyle: savedVoice.spokenStyle === true,
+    };
+  }
+} catch (_) {}
+function voiceSavePrefs() {
+  try {
+    const isDefault = !voicePrefs.neuralEnabled && voicePrefs.voice === "default" && !voicePrefs.autoRead && !voicePrefs.spokenStyle;
+    if (isDefault) window.localStorage.removeItem(VOICE_STORE_KEY);
+    else window.localStorage.setItem(VOICE_STORE_KEY, JSON.stringify(voicePrefs));
+  } catch (_) {}
+}
+function voiceSanitizeStatus(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const num = (v, max) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(0, n)) : 0;
+  };
+  return {
+    phase: raw.phase === "loading" || raw.phase === "ready" ? raw.phase : "off",
+    progress: num(raw.progress, 1),
+    loaded: num(raw.loaded, 1e10),
+    total: num(raw.total, 1e10),
+    file: typeof raw.file === "string" ? raw.file.slice(0, 80) : "",
+    device: raw.device === "webgpu" || raw.device === "cpu" ? raw.device : "",
+    sampleRate: num(raw.sampleRate, 192000),
+    error: typeof raw.error === "string" ? raw.error.slice(0, 200) : "",
+  };
+}
+function voiceNeuralReady() {
+  return Boolean(voicePrefs.neuralEnabled && copilotFrame && copilotStatus && voiceStatus && voiceStatus.phase === "ready");
+}
+function browserSpeechAvailable() {
+  return Boolean(window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function");
+}
+// Phonon 31M is English-only: any other interface language (or a voice still loading)
+// falls back to the browser's own speech.
+function voiceEngineFor() {
+  if (currentLang === "en" && voiceNeuralReady()) return "neural";
+  return browserSpeechAvailable() ? "browser" : "";
+}
+function voiceInit() {
+  copilotCall("voice_init", {}, 10000).then(st => {
+    voiceStatus = voiceSanitizeStatus(st) || voiceStatus;
+    syncVoiceUi();
+  }).catch(() => {});
+}
+function voiceOnEvent(data) {
+  if (data.event === "voice_status") {
+    voiceStatus = voiceSanitizeStatus(data.status);
+    if (voicePrefs.neuralEnabled && voiceStatus && voiceStatus.phase === "off" && voiceStatus.error && voiceStatus.error !== "cancelled") {
+      // A failed download is never retried silently: Neural Voice turns itself off.
+      voiceLastError = voiceStatus.error;
+      voicePrefs.neuralEnabled = false;
+      voiceSavePrefs();
+      copilotUnmountIfUnused();
+    }
+    syncVoiceUi();
+    return;
+  }
+  const session = speakSession;
+  const id = data.speechId;
+  if (!session || session.finished || !Number.isSafeInteger(id) || !session.ids.has(id)) return;
+  if (data.event === "voice_chunk") {
+    if (data.pcm instanceof Float32Array && data.pcm.length > 0) {
+      const rate = Number(data.sampleRate);
+      playPcm(session, data.pcm, rate >= 8000 && rate <= 96000 ? rate : 24000);
+    }
+  } else if (data.event === "voice_done" || data.event === "voice_error") {
+    session.pending.delete(id);
+    if (data.event === "voice_error") session.error = typeof data.error === "string" && data.error ? data.error.slice(0, 200) : "error";
+    syncCopilotBusy();
+    maybeFinishSession(session);
+  }
+}
+function armAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  try {
+    if (!audioCtx || audioCtx.state === "closed") {
+      try { audioCtx = new AC({sampleRate: 24000}); } catch (_) { audioCtx = new AC(); }
+    }
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  } catch (_) {
+    audioCtx = null;
+  }
+  return audioCtx;
+}
+function playPcm(session, pcm, rate) {
+  const ctx = audioCtx;
+  if (session.finished) return;
+  if (!ctx) {
+    // Reported, never silently dropped: the user hears nothing otherwise.
+    if (!session.error) session.error = "no audio output in this browser";
+    return;
+  }
+  if (ctx.state === "suspended") ctx.resume().catch(() => {});
+  let buffer;
+  try {
+    buffer = ctx.createBuffer(1, pcm.length, rate);
+    buffer.copyToChannel(pcm, 0);
+  } catch (err) {
+    if (!session.error) session.error = "audio playback failed (" + String((err && err.name) || "error").slice(0, 40) + ")";
+    return;
+  }
+  let peak = session.peak;
+  for (let i = 0; i < pcm.length; i++) {
+    const a = Math.abs(pcm[i]);
+    if (a > peak) peak = a;
+  }
+  session.peak = peak;
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(ctx.destination);
+  // Chunks play back to back; after an underrun keep a small lead so playback stays smooth.
+  const start = Math.max(ctx.currentTime + (session.sources.size ? 0.02 : 0.12), session.nextTime);
+  src.onended = () => {
+    session.sources.delete(src);
+    maybeFinishSession(session);
+  };
+  session.sources.add(src);
+  try {
+    src.start(start);
+  } catch (err) {
+    session.sources.delete(src);
+    if (!session.error) session.error = "audio playback failed (" + String((err && err.name) || "error").slice(0, 40) + ")";
+    return;
+  }
+  session.nextTime = start + buffer.duration;
+  session.samples += pcm.length;
+  session.rate = rate;
+}
+// Chrome fills getVoices() asynchronously: wait (bounded) for the first list.
+function readBrowserVoices() {
+  try { return window.speechSynthesis.getVoices() || []; } catch (_) { return []; }
+}
+function browserVoicesLoaded() {
+  const now = readBrowserVoices();
+  if (now.length) return Promise.resolve(now);
+  if (!browserVoicesWait) {
+    browserVoicesWait = new Promise(resolve => {
+      let timer = 0;
+      const done = () => {
+        clearTimeout(timer);
+        try { window.speechSynthesis.removeEventListener("voiceschanged", done); } catch (_) {}
+        browserVoicesWait = null;
+        resolve(readBrowserVoices());
+      };
+      timer = setTimeout(done, 1500);
+      try { window.speechSynthesis.addEventListener("voiceschanged", done); } catch (_) {}
+    });
+  }
+  return browserVoicesWait;
+}
+// Only on-device voices (localService === true). A network voice would send the reply text to
+// the browser vendor, so there is no automatic fallback to one: no local voice, no speech.
+function pickBrowserVoice(voices) {
+  const local = voices.filter(v => v && v.localService === true && typeof v.lang === "string"
+    && v.lang.toLowerCase().split(/[-_]/)[0] === currentLang);
+  return local.find(v => v.default) || local[0] || null;
+}
+function newSpeakSession(engine, opts) {
+  stopSpeaking();
+  const session = {
+    engine, auto: opts.auto === true, test: opts.test === true, button: opts.button || null, box: opts.box || null,
+    // Snapshotted: a voice picked mid-reply applies to the next reply, never mid-sentence.
+    voice: voicePrefs.voice,
+    ids: new Set(), pending: new Set(), sources: new Set(), utterances: 0,
+    nextTime: 0, samples: 0, rate: 24000, peak: 0, spoken: 0,
+    closed: false, finished: false, error: "", errorMessage: "", badged: false, flushGen: 0,
+  };
+  speakSession = session;
+  if (session.button) syncListenButton(session.button);
+  syncVoiceUi();
+  return session;
+}
+function showVoiceBadge(box) {
+  const ref = box ? voiceTurns.get(box) : null;
+  if (!ref || ref.helpers.some(h => h && h.voice)) return;
+  ref.helpers.push({kind: "copilot", text: t("copilotVoiceBadge"), voice: true});
+  ref.render();
+}
+function speakNeural(session, text) {
+  const id = ++voiceSpeechSeq;
+  session.ids.add(id);
+  session.pending.add(id);
+  if (!session.badged && session.box) {
+    session.badged = true;
+    showVoiceBadge(session.box);
+  }
+  syncCopilotBusy();
+  copilotCall("voice_speak", {speechId: id, text, voice: session.voice}, 10000).catch(err => {
+    if (!session.pending.has(id)) return;
+    session.pending.delete(id);
+    session.error = String((err && err.message) || err || "error").slice(0, 200);
+    syncCopilotBusy();
+    maybeFinishSession(session);
+  });
+}
+function speakBrowser(session, text) {
+  if (!browserSpeechAvailable()) {
+    session.error = t("voiceNoEngine");
+    return;
+  }
+  // Counted before the (async) voice lookup so the session can't finish early; promise
+  // callbacks run in call order, so utterances still queue in sentence order.
+  session.utterances++;
+  let settled = false;
+  const settle = (err, message) => {
+    if (settled) return;
+    settled = true;
+    if (err && !session.error) {
+      session.error = err;
+      session.errorMessage = message || "";
+    }
+    session.utterances = Math.max(0, session.utterances - 1);
+    maybeFinishSession(session);
+  };
+  const flushGen = session.flushGen;
+  browserVoicesLoaded().then(voices => {
+    if (session !== speakSession || session.finished || flushGen !== session.flushGen) return settle("");
+    const voice = pickBrowserVoice(voices);
+    browserLocalVoice = Boolean(voice);
+    if (!voice) {
+      settle("no on-device voice", t("voiceBrowserNoLocal"));
+      syncVoiceUi();
+      return;
+    }
+    const utterance = new window.SpeechSynthesisUtterance(text);
+    utterance.voice = voice;
+    utterance.lang = voice.lang || currentLang;
+    utterance.onend = () => settle("");
+    utterance.onerror = e => {
+      const code = e && typeof e.error === "string" ? e.error : "error";
+      // "interrupted"/"canceled" come from our own Stop; anything else is a real failure.
+      settle(code === "interrupted" || code === "canceled" ? "" : "speech " + code.slice(0, 40));
+    };
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch (err) {
+      settle("speech " + String((err && err.name) || "error").slice(0, 40));
+    }
+  });
+}
+// Drops speech already queued (e.g. reasoning that turned out to precede a bare </think>)
+// while the session itself keeps going.
+function flushSessionSpeech(session) {
+  if (session !== speakSession || session.finished) return;
+  for (const src of session.sources) {
+    src.onended = null;
+    try { src.stop(); } catch (_) {}
+  }
+  session.sources.clear();
+  session.nextTime = 0;
+  if (session.engine === "neural") {
+    if (session.pending.size && copilotFrame && copilotStatus) copilotCall("voice_stop", {}, 5000).catch(() => {});
+    for (const id of session.pending) session.ids.delete(id);
+    session.pending.clear();
+    syncCopilotBusy();
+  } else {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+  session.spoken = 0;
+  session.flushGen++;
+}
+function sessionSpeak(session, text) {
+  if (session !== speakSession || session.finished) return;
+  const room = VOICE_SPOKEN_MAX - session.spoken;
+  if (room <= 0 || !text) return;
+  const clipped = text.length > room ? text.slice(0, room) : text;
+  session.spoken += clipped.length;
+  for (const chunk of chunkSpokenText(clipped, session.engine === "neural" ? 600 : 220)) {
+    if (session.engine === "neural") speakNeural(session, chunk);
+    else speakBrowser(session, chunk);
+  }
+}
+function maybeFinishSession(session) {
+  if (session !== speakSession || session.finished || !session.closed) return;
+  if (session.pending.size || session.sources.size || session.utterances > 0) return;
+  finishSession(session, false);
+}
+function finishSession(session, stopped) {
+  if (session.finished) return;
+  session.finished = true;
+  if (speakSession === session) speakSession = null;
+  if (session.button) syncListenButton(session.button);
+  syncCopilotBusy();
+  if (session.test && !stopped) {
+    voiceTestNote = session.error ? (session.errorMessage || t("voiceTestFailed", {err: session.error}))
+      : session.engine === "neural" ? t("voiceTestResult", {
+        sec: formatDecimal(session.samples / session.rate, 1),
+        samples: formatDecimal(session.samples, 0),
+        rate: formatDecimal(session.rate / 1000, 0),
+        peak: formatDecimal(session.peak, 2),
+        device: voiceDeviceLabel(voiceStatus && voiceStatus.device),
+      })
+      : t("voiceTestBrowser");
+  } else if (session.error && !stopped && !controller) {
+    status.textContent = session.errorMessage || t("voiceSpeakFailed", {err: session.error});
+  }
+  syncVoiceUi();
+}
+function stopSpeaking() {
+  const session = speakSession;
+  if (!session) return;
+  session.closed = true;
+  for (const src of session.sources) {
+    src.onended = null;
+    try { src.stop(); } catch (_) {}
+  }
+  session.sources.clear();
+  if (session.engine === "neural" && session.pending.size && copilotFrame && copilotStatus) {
+    copilotCall("voice_stop", {}, 5000).catch(() => {});
+  }
+  session.pending.clear();
+  if (session.engine === "browser") {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+    session.utterances = 0;
+  }
+  finishSession(session, true);
+}
+function voiceIcon(kind) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  if (kind === "stop") {
+    svg.setAttribute("fill", "currentColor");
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", "6");
+    rect.setAttribute("y", "6");
+    rect.setAttribute("width", "12");
+    rect.setAttribute("height", "12");
+    rect.setAttribute("rx", "2");
+    svg.append(rect);
+    return svg;
+  }
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  for (const d of ["M11 5 6 9H2v6h4l5 4V5z", "M15.54 8.46a5 5 0 0 1 0 7.07", "M19.07 4.93a10 10 0 0 1 0 14.14"]) {
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  return svg;
+}
+function syncListenButton(btn) {
+  const on = Boolean(speakSession && speakSession.button === btn);
+  btn.replaceChildren(voiceIcon(on ? "stop" : "speak"), document.createTextNode(on ? t("stopListening") : t("listen")));
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  btn.setAttribute("aria-label", on ? t("stopListeningAria") : t("listenAria"));
+  btn.title = on ? t("stopListeningAria") : t("listenAria");
+}
+function createListenButton(box, actions, getText) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "meta listen-btn";
+  btn.addEventListener("click", () => {
+    if (speakSession && speakSession.button === btn) {
+      stopSpeaking();
+      return;
+    }
+    const engine = voiceEngineFor();
+    if (!engine) {
+      status.textContent = t("voiceNoEngine");
+      return;
+    }
+    if (engine === "neural") armAudio(); // inside the click gesture
+    const text = markdownToSpokenText(getText());
+    if (!text) return;
+    const session = newSpeakSession(engine, {button: btn, box});
+    sessionSpeak(session, text);
+    session.closed = true;
+    maybeFinishSession(session);
+  });
+  actions.append(btn);
+  syncListenButton(btn);
+  return btn;
+}
+// Called synchronously from the Send click / Enter keydown so audio may start later. The
+// generation lets startAutoRead() refuse a start once Auto-read was turned off after Send.
+function voiceArmAutoRead() {
+  if (!voicePrefs.autoRead) return null;
+  const engine = voiceEngineFor();
+  if (!engine) return null;
+  if (engine === "neural") armAudio();
+  return {engine, gen: autoReadGen};
+}
+// Speaks finished sentences while the reply is still streaming.
+function startAutoRead(arm, box, button) {
+  // Re-checked right before starting: the PII scan or triage may have taken seconds.
+  if (!arm || !voicePrefs.autoRead || arm.gen !== autoReadGen) return null;
+  const session = newSpeakSession(arm.engine, {auto: true, box, button});
+  button.hidden = false;
+  const scanner = createSpeakScanner();
+  const speak = out => {
+    if (session.finished || session !== speakSession) return;
+    if (out.flush) flushSessionSpeech(session); // what was spoken turned out to be reasoning
+    const spoken = out.text ? spokenFromProse(out.text) : "";
+    if (spoken) sessionSpeak(session, spoken);
+  };
+  return {
+    push(token) {
+      if (!session.finished) speak(scanner.push(token));
+    },
+    end() {
+      if (session.finished) return;
+      speak(scanner.end());
+      session.closed = true;
+      maybeFinishSession(session);
+    },
+    cancel() {
+      if (speakSession === session) stopSpeaking();
+    },
+  };
+}
+// Drops <think>…</think> reasoning: nested or repeated blocks, an unclosed block (to the end),
+// and for a closing tag with no opener everything before it. `st.depth` carries across calls.
+function stripReasoning(text, st) {
+  const re = /<(\/?)think>/gi;
+  let out = "", orphan = false, from = 0, m;
+  while ((m = re.exec(text))) {
+    if (st.depth === 0) out += text.slice(from, m.index);
+    if (!m[1]) st.depth++;
+    else if (st.depth > 0) st.depth--;
+    else {
+      orphan = true;
+      out = "";
+    }
+    from = m.index + m[0].length;
+  }
+  if (st.depth === 0) out += text.slice(from);
+  return {text: out, orphan, tagged: from > 0};
+}
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const SENTENCE_END_RE = /[.!?…。！？]["'”’)\]]*\s+/g;
+const THINK_TAG_RE = /<\/?think>/gi;
+// Incremental, linear-time reader for a streaming reply. Each complete line is classified
+// once: reasoning (<think> depth) and code fences (the exact opening character and length, so
+// ``` inside a ~~~ fence never closes it). Only the unfinished last line is searched for
+// finished sentences, resuming where the previous search stopped.
+function createSpeakScanner() {
+  const st = {depth: 0};
+  let line = "", lineDone = 0, searchFrom = 0, tagAt = -1, tagScan = 0;
+  let fence = null; // {ch, len} of the open code fence
+  let out = [], flush = false;
+  function completeLine() {
+    const full = line;
+    if (fence) {
+      const close = FENCE_CLOSE_RE.exec(full);
+      if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
+      return;
+    }
+    const r = stripReasoning(lineDone ? full.slice(lineDone) : full, st);
+    if (r.orphan) {
+      flush = true;
+      out = [];
+    }
+    if (!r.tagged && lineDone === 0) {
+      const open = FENCE_OPEN_RE.exec(full);
+      // A backtick fence's info string can't contain a backtick (that is inline code).
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fence = {ch: open[1][0], len: open[1].length};
+        out.push(t("voiceCodeOmitted") + "\n");
+        return;
+      }
+    }
+    if (r.text) out.push(r.text + "\n");
+  }
+  function scanIncomplete() {
+    if (fence || st.depth > 0 || lineDone >= line.length) return;
+    if (lineDone === 0) {
+      // Maybe a fence opener still arriving: decide when its line is complete.
+      const head = line.slice(0, 6).replace(/^ {0,3}/, "");
+      if (/^(?:`{3}|~{3}|`{1,2}$|~{1,2}$)/.test(head)) return;
+    }
+    if (tagAt < 0) {
+      THINK_TAG_RE.lastIndex = tagScan;
+      const tag = THINK_TAG_RE.exec(line);
+      if (tag) tagAt = tag.index;
+      tagScan = Math.max(0, line.length - 8);
+    }
+    let limit = tagAt >= 0 ? tagAt : line.length;
+    // Only the last few characters can hold a tag still arriving: never scan further back.
+    const tailStart = Math.max(lineDone, limit - 8);
+    const tail = line.slice(tailStart, limit);
+    const lt = tail.lastIndexOf("<");
+    if (lt >= 0 && tail.indexOf(">", lt) < 0) limit = tailStart + lt;
+    let cut = lineDone, m;
+    SENTENCE_END_RE.lastIndex = Math.max(lineDone, searchFrom);
+    while ((m = SENTENCE_END_RE.exec(line)) && m.index + m[0].length <= limit) {
+      // "1. " starts a numbered item, not a sentence.
+      if (!(m.index <= 12 && /^\s*\d+$/.test(line.slice(0, m.index)))) cut = m.index + m[0].length;
+    }
+    searchFrom = Math.max(lineDone, limit - 16);
+    if (cut > lineDone) {
+      out.push(line.slice(lineDone, cut));
+      lineDone = cut;
+    }
+  }
+  function take() {
+    const res = {text: out.join(""), flush};
+    out = [];
+    flush = false;
+    return res;
+  }
+  return {
+    push(token) {
+      const s = String(token || "");
+      let i = 0;
+      for (;;) {
+        const nl = s.indexOf("\n", i);
+        if (nl < 0) {
+          line += s.slice(i);
+          break;
+        }
+        line += s.slice(i, nl);
+        completeLine();
+        line = "";
+        lineDone = searchFrom = tagScan = 0;
+        tagAt = -1;
+        i = nl + 1;
+      }
+      scanIncomplete();
+      return take();
+    },
+    end() {
+      if (line) completeLine();
+      line = "";
+      lineDone = searchFrom = tagScan = 0;
+      tagAt = -1;
+      return take();
+    },
+  };
+}
+// Links and images keep only their label. Linear: markdownLink() stops at the next '[' on
+// malformed input, so a run of '[' never rescans the rest of the line.
+function plainLinkTarget(str, start) {
+  // Non-https targets ([label](/path), [label](http://…)) with the same bounded scan.
+  let close = start + 1;
+  while (close < str.length && str[close] !== "[" && str[close] !== "]" && str[close] !== "\n") close++;
+  if (close === start + 1 || str[close] !== "]" || str[close + 1] !== "(") return null;
+  let end = close + 2;
+  while (end < str.length && str[end] !== ")" && str[end] !== "[" && !/\s/.test(str[end])) end++;
+  return str[end] === ")" ? {label: str.slice(start + 1, close), end: end + 1} : null;
+}
+function spokenLinkLabels(line) {
+  let out = "", last = 0, i = line.indexOf("[");
+  while (i >= 0) {
+    const link = markdownLink(line, i) || plainLinkTarget(line, i);
+    if (link) {
+      out += line.slice(last, i > last && line[i - 1] === "!" ? i - 1 : i) + link.label;
+      last = link.end;
+      i = line.indexOf("[", last);
+    } else {
+      i = line.indexOf("[", i + 1);
+    }
+  }
+  return last ? out + line.slice(last) : line;
+}
+// Every pattern here is linear: character classes stop at the next opener ('<', '`', '*', '_').
+function inlineToSpoken(line) {
+  return spokenLinkLabels(line)
+    .replace(/<(?:https?|mailto):[^<>\s]*>/gi, " ")
+    .replace(/\bhttps?:\/\/[^\s<>()\]]+/gi, " ")
+    .replace(/\bwww\.[^\s<>()\]]+/gi, " ")
+    .replace(/<\/?[a-z][^<>]*>/gi, " ")
+    .replace(/!?\[\s*\]/g, "")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(^|[^\w*])\*(?!\s)([^*\n]+?)\*(?!\w)/g, "$1$2")
+    .replace(/(^|[^\w])_(?!\s)([^_\n]+?)_(?!\w)/g, "$1$2")
+    .replace(/~~(.+?)~~/g, "$1")
+    .replace(/[*`]+/g, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+// A whole reply -> prose lines (reasoning dropped, each code block one "omitted" line).
+function replyProse(md) {
+  const scanner = createSpeakScanner();
+  const head = scanner.push(String(md || "").slice(0, VOICE_SOURCE_MAX).replace(/\r\n?/g, "\n"));
+  const tail = scanner.end();
+  return tail.flush ? tail.text : head.text + tail.text;
+}
+// Prose lines -> plain spoken text: no URLs, tables or list markup. Bounded before any regex.
+function spokenFromProse(prose) {
+  let s = String(prose || "");
+  if (s.length > VOICE_PROSE_MAX) s = s.slice(0, VOICE_PROSE_MAX);
+  const out = [];
+  let total = 0;
+  for (const rawLine of s.split("\n")) {
+    if (total > VOICE_SPOKEN_MAX) break;
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (/^([-*_])(?:\s*\1){2,}$/.test(line)) continue; // horizontal rule
+    if (/^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?$/.test(line)) continue; // table separator
+    const tableRow = line.startsWith("|") || (line.match(/\|/g) || []).length >= 2;
+    line = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^(?:>\s*)+/, "")
+      .replace(/^(?:[-*+•]|\d{1,3}[.)])\s+/, "")
+      .replace(/^\[[ xX]\]\s+/, "");
+    if (tableRow) line = line.split("|").map(c => c.trim()).filter(Boolean).join(", ");
+    line = inlineToSpoken(line);
+    if (!line || !/[\p{L}\p{N}]/u.test(line)) continue;
+    // Headings, list items and table rows become sentences so the voice pauses between them.
+    if (!/[.!?:;…。！？]$/.test(line)) line += ".";
+    out.push(line);
+    total += line.length + 1;
+  }
+  let text = out.join(" ").replace(/\s+/g, " ").trim();
+  if (text.length > VOICE_SPOKEN_MAX) {
+    const head = text.slice(0, VOICE_SPOKEN_MAX);
+    const end = Math.max(head.lastIndexOf(". "), head.lastIndexOf("! "), head.lastIndexOf("? "));
+    text = end > VOICE_SPOKEN_MAX / 2 ? head.slice(0, end + 1) : head;
+  }
+  return text;
+}
+// Markdown reply -> plain spoken prose: no reasoning, code, URLs, tables or list markup.
+function markdownToSpokenText(md) {
+  return spokenFromProse(replyProse(md));
+}
+// Sentence-sized pieces (at most maxLen chars) so speech starts early and stops promptly.
+function chunkSpokenText(text, maxLen) {
+  const sentences = text.match(/[^.!?…。！？]+(?:[.!?…。！？]+["'”’)\]]*|$)\s*/g) || [text];
+  const chunks = [];
+  let cur = "";
+  for (let sentence of sentences) {
+    while (sentence.length > maxLen) {
+      let cut = Math.max(sentence.lastIndexOf(", ", maxLen), sentence.lastIndexOf(" ", maxLen));
+      if (cut < maxLen / 3) cut = maxLen;
+      if (cur.trim()) chunks.push(cur.trim());
+      cur = "";
+      chunks.push(sentence.slice(0, cut + 1).trim());
+      sentence = sentence.slice(cut + 1);
+    }
+    if (cur && cur.length + sentence.length > maxLen) {
+      chunks.push(cur.trim());
+      cur = "";
+    }
+    cur += sentence;
+  }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks.filter(Boolean);
+}
+function voiceDeviceLabel(device) {
+  return device === "webgpu" ? t("voiceDeviceWebgpu") : device === "cpu" ? t("voiceDeviceCpu") : "";
+}
+function voiceEnable() {
+  // The click follows the size/source disclosure shown above it: that is the download consent.
+  voicePrefs.neuralEnabled = true;
+  voiceLastError = "";
+  voiceTestNote = "";
+  voiceSavePrefs();
+  if (!copilotFrame) copilotMount(); // its hello starts the voice download
+  else if (copilotStatus) voiceInit();
+  syncVoiceUi();
+}
+function voiceDisable(cancelled) {
+  if (speakSession && speakSession.engine === "neural") stopSpeaking();
+  voicePrefs.neuralEnabled = false;
+  voiceSavePrefs();
+  voiceLastError = cancelled ? "cancelled" : "";
+  voiceTestNote = "";
+  if (copilotFrameWanted()) {
+    // The co-pilot still needs the runtime: cancel the download / free only the voice model.
+    if (copilotStatus) {
+      copilotCall("voice_cancel", {}, 10000).then(st => {
+        voiceStatus = voiceSanitizeStatus(st);
+        syncVoiceUi();
+      }).catch(() => {});
+    }
+  } else {
+    copilotUnmount();
+  }
+  syncVoiceUi();
+  refreshVoiceCacheState(); // "Off" copy says whether the model is still cached here
+}
+// Voice model files live in this origin's Cache Storage ("phonon-tts-v1"), shared with the
+// same-origin runtime frame, so this page can check (and clear) them without mounting it.
+async function refreshVoiceCacheState() {
+  let next = "unknown";
+  try {
+    if (window.caches) next = (await window.caches.keys()).some(key => key.startsWith("phonon-tts")) ? "cached" : "empty";
+  } catch (_) {}
+  voiceCacheState = next;
+  syncVoiceUi();
+  return next;
+}
+async function voiceWipe() {
+  if (speakSession && speakSession.engine === "neural") stopSpeaking();
+  if (voiceWipeBtn) voiceWipeBtn.disabled = true;
+  voicePrefs.neuralEnabled = false;
+  voiceSavePrefs();
+  let wiped = false, failed = false;
+  if (copilotFrame && copilotStatus) {
+    try {
+      const res = await copilotCall("voice_wipe", {}, 15000);
+      voiceStatus = voiceSanitizeStatus(res && res.status);
+      wiped = true;
+      if (res && res.failed === true) failed = true;
+    } catch (_) {}
+  }
+  if (!wiped) {
+    // Runtime not mounted: the cache is this same origin's, so clear it from here.
+    try {
+      if (window.caches) {
+        for (const key of await window.caches.keys()) {
+          if (key.startsWith("phonon-tts")) await window.caches.delete(key);
+        }
+      }
+    } catch (_) {
+      failed = true;
+    }
+  }
+  copilotUnmountIfUnused();
+  // Verified from here: only claim "wiped" when no voice cache is left.
+  if ((await refreshVoiceCacheState()) === "cached") failed = true;
+  if (voiceWipeBtn) voiceWipeBtn.disabled = false;
+  voiceLastError = "";
+  voiceTestNote = failed ? t("voiceWipeFailed") : t("voiceWiped");
+  syncVoiceUi();
+  if (!controller) status.textContent = voiceTestNote;
+}
+function syncVoiceUi() {
+  const enabled = voicePrefs.neuralEnabled;
+  const st = enabled ? voiceStatus : null;
+  const ready = Boolean(st && st.phase === "ready" && copilotFrame);
+  const downloading = Boolean(st && st.phase === "loading");
+  const pct = downloading ? Math.round(st.progress * 100) : 0;
+  const testing = Boolean(speakSession && speakSession.test);
+  if (voiceEnableBtn) voiceEnableBtn.hidden = enabled;
+  if (voiceCancelBtn) voiceCancelBtn.hidden = !enabled || ready;
+  if (voiceDisableBtn) voiceDisableBtn.hidden = !ready;
+  if (voiceTestBtn) voiceTestBtn.disabled = testing || (!ready && !browserSpeechAvailable());
+  if (voiceProgressRow) voiceProgressRow.hidden = !downloading;
+  if (downloading) {
+    if (voiceProgressEl) voiceProgressEl.value = pct;
+    if (voiceProgressText) voiceProgressText.textContent = (st.file ? st.file + " · " : "") + pct + "%";
+  }
+  if (voiceStateEl) {
+    const mb = bytes => formatDecimal(bytes / 1e6, 1);
+    // "Nothing downloaded" only when this page checked that no voice cache exists.
+    const offText = voiceCacheState === "cached" ? t("voiceStateOffCached")
+      : voiceCacheState === "empty" ? t("voiceStateOff") : t("voiceStateOffPlain");
+    let text = !enabled
+      ? (voiceLastError === "cancelled" ? t("voiceStateCancelled") : voiceLastError ? t("voiceStateError", {err: voiceLastError}) : offText)
+      : downloading ? t("voiceStateLoading", {done: mb(st.loaded), total: mb(st.total || VOICE_MODEL_MB * 1e6)})
+      : ready ? t("voiceStateReady", {device: voiceDeviceLabel(st.device), rate: formatDecimal((st.sampleRate || 24000) / 1000, 0)})
+      : t("voiceStateStarting");
+    if (voiceTestNote) text += " " + voiceTestNote;
+    voiceStateEl.textContent = text;
+  }
+  if (voiceNeuralBadge) {
+    voiceNeuralBadge.textContent = ready ? t("voiceBadgeReady", {device: voiceDeviceLabel(st.device)})
+      : downloading ? t("voiceBadgeLoading", {pct})
+      : enabled ? "…" : t("voiceBadgeOff");
+    voiceNeuralBadge.classList.toggle("ok", ready);
+  }
+  if (voiceBrowserBadge) {
+    // Ready only with an on-device voice for this language; network voices are never used.
+    const ok = browserSpeechAvailable() && browserLocalVoice !== false;
+    voiceBrowserBadge.textContent = !browserSpeechAvailable() ? t("voiceBrowserMissing")
+      : browserLocalVoice === false ? t("voiceBrowserNoLocalBadge") : t("voiceBrowserReady");
+    voiceBrowserBadge.classList.toggle("ok", ok);
+  }
+  if (voiceBrowserNoteEl) {
+    voiceBrowserNoteEl.textContent = browserLocalVoice === false ? t("voiceBrowserNoLocal") : t("voiceBrowserNote");
+  }
+  if (voiceSelectEl) {
+    if (voiceSelectEl.options.length !== VOICE_CHOICES.length) {
+      voiceSelectEl.replaceChildren();
+      for (const v of VOICE_CHOICES) voiceSelectEl.append(new Option("", v.id));
+    }
+    VOICE_CHOICES.forEach((v, i) => {
+      voiceSelectEl.options[i].textContent = v.id === "default" ? t("voiceDefaultName") : v.name + " — " + v.desc;
+    });
+    voiceSelectEl.value = voicePrefs.voice;
+  }
+  if (voiceAutoReadEl) voiceAutoReadEl.checked = voicePrefs.autoRead;
+  if (voiceSpokenEl) voiceSpokenEl.checked = voicePrefs.spokenStyle;
+  if (voiceChip) {
+    const states = [];
+    if (voicePrefs.autoRead) states.push(t("voiceChipAuto"));
+    if (voicePrefs.spokenStyle) states.push(t("voiceChipSpoken"));
+    voiceChip.hidden = states.length === 0;
+    const label = t("voiceChipTitle", {state: states.join(" · ")});
+    voiceChip.title = label;
+    voiceChip.setAttribute("aria-label", label);
+    voiceChip.classList.toggle("active", Boolean(speakSession) || ready);
+  }
+}
+if (voiceEnableBtn) voiceEnableBtn.addEventListener("click", voiceEnable);
+if (voiceCancelBtn) voiceCancelBtn.addEventListener("click", () => voiceDisable(true));
+if (voiceDisableBtn) voiceDisableBtn.addEventListener("click", () => voiceDisable(false));
+if (voiceWipeBtn) voiceWipeBtn.addEventListener("click", voiceWipe);
+if (voiceTestBtn) {
+  voiceTestBtn.addEventListener("click", () => {
+    const engine = voiceNeuralReady() ? "neural" : browserSpeechAvailable() ? "browser" : "";
+    if (!engine) return;
+    if (engine === "neural") armAudio(); // inside the click gesture
+    voiceTestNote = "";
+    const session = newSpeakSession(engine, {test: true});
+    // The neural model is English-only; browser speech reads it in the interface language.
+    sessionSpeak(session, engine === "neural" ? I18N.en.voiceTestText : t("voiceTestText"));
+    session.closed = true;
+    maybeFinishSession(session);
+  });
+}
+if (voiceSelectEl) {
+  voiceSelectEl.addEventListener("change", () => {
+    if (!VOICE_CHOICES.some(v => v.id === voiceSelectEl.value)) return;
+    voicePrefs.voice = voiceSelectEl.value;
+    voiceSavePrefs();
+  });
+}
+if (voiceAutoReadEl) {
+  voiceAutoReadEl.addEventListener("change", () => {
+    voicePrefs.autoRead = voiceAutoReadEl.checked;
+    voiceSavePrefs();
+    if (!voicePrefs.autoRead) {
+      // Opting out takes effect at once: a reply being read stops and a pending start is void.
+      autoReadGen++;
+      if (speakSession && speakSession.auto) stopSpeaking();
+    }
+    syncVoiceUi();
+  });
+}
+if (voiceSpokenEl) {
+  voiceSpokenEl.addEventListener("change", () => {
+    voicePrefs.spokenStyle = voiceSpokenEl.checked;
+    voiceSavePrefs();
+    syncVoiceUi();
   });
 }
 
@@ -4084,7 +5675,7 @@ function showPiiGuard(scan) {
       more.textContent = t("piiMore", {n: total - shown.length});
       piiGuardList.append(more);
     }
-    closeCopilotPanel();
+    closeSettings();
     piiGuard.hidden = false;
     piiGuardResolve = choice => {
       piiGuardResolve = null;
@@ -4103,14 +5694,12 @@ document.addEventListener("keydown", e => {
   if (piiGuardResolve) {
     e.preventDefault();
     piiGuardResolve("cancel");
-  } else if (copilotPanel && !copilotPanel.hidden) {
-    closeCopilotPanel();
   }
 });
 
 /* Smart search triage & $agent suggestion (bounded; never blocks a turn > COPILOT_TRIAGE_MS) */
 function copilotAgentCandidates(text) {
-  if (!agentCatalog || !Array.isArray(agentCatalog.agents) || activeAgent) return [];
+  if (!agentSuggestPref || !agentCatalog || !Array.isArray(agentCatalog.agents) || activeAgent) return [];
   const words = Array.from(new Set((String(text).toLowerCase().match(/[a-z][a-z0-9]{2,}/g) || []).slice(0, 200)));
   if (!words.length) return [];
   const hit = part => words.some(w => w === part || (w.length >= 4 && part.startsWith(w)) || (part.length >= 4 && w.startsWith(part)));
@@ -4148,7 +5737,7 @@ async function copilotTriage(content, webOn) {
   }
 }
 function applyCopilotSuggestion(tri, epoch) {
-  if (epoch !== copilotEpoch || !copilotPrefs.enabled) return;
+  if (epoch !== copilotEpoch || !copilotPrefs.enabled || !agentSuggestPref) return;
   const slug = tri && typeof tri.suggested_agent === "string" ? tri.suggested_agent : "";
   copilotSuggestion = slug && !activeAgent && agentCatalog && !copilotDismissed.has(slug)
     ? (agentCatalog.agents.find(a => a.slug === slug) || null)
@@ -4328,9 +5917,8 @@ async function chat(overrideContent = null) {
   forceWebNextTurn = false;
   closeModelMenu();
   closeAgentMenu();
-  if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
   closeKeyPop();
-  closeCopilotPanel();
+  closeSettings();
   let content = (fromOverride ? overrideContent : prompt.value).trim();
   // Support direct leading `$slug ...` invocation even without clicking the popover.
   if (agentCatalog && content.startsWith("$")) {
@@ -4345,7 +5933,7 @@ async function chat(overrideContent = null) {
           prompt.value = "";
           resizePrompt();
           updateControls();
-          prompt.focus();
+          focusPromptIfIdle();
           return;
         }
       }
@@ -4361,6 +5949,8 @@ async function chat(overrideContent = null) {
   const isAutoSelection = model.value === AUTO_MODEL || !model.value;
   const pinnedInfo = isAutoSelection ? null : catalogModels.find(m => m.id === model.value) || null;
   if (!catalogModels.length || (!isAutoSelection && !pinnedInfo)) return;
+  // Auto-read: unlock audio now, inside the Send click / Enter gesture, before any await.
+  const autoReadArm = voiceArmAutoRead();
   // Opt-in pre-send PII & secret guard: scanned inside this browser before anything leaves it.
   const copilotActions = [];
   if (copilotActive() && content !== copilotApprovedText) {
@@ -4376,7 +5966,7 @@ async function chat(overrideContent = null) {
     updateControls();
     if (choice === "cancel") {
       status.textContent = t("piiCancelled");
-      prompt.focus();
+      focusPromptIfIdle();
       return;
     }
     if (choice === "redact" && typeof scan.redacted_text === "string" && scan.redacted_text.trim()) {
@@ -4411,7 +6001,7 @@ async function chat(overrideContent = null) {
   updateControls();
   const hasExplicitHttpsUrl = /https:\/\/[^\s<>"'`]+/i.test(content);
   // Opt-in smart search triage + query rewrite (bounded) and a non-blocking $agent hint.
-  if (copilotActive() && !forceWeb && (useWeb || (!specialist && agentCatalog))) {
+  if (copilotActive() && !forceWeb && (useWeb || (!specialist && agentCatalog && agentSuggestPref))) {
     const epoch = copilotEpoch;
     const triaged = copilotTriage(content, useWeb);
     if (useWeb) {
@@ -4460,6 +6050,8 @@ async function chat(overrideContent = null) {
   } : null;
   const receipt = createReceiptChip(reply.box);
   receipt.setStatus(useWeb ? t("searchingWebChip") : t("streamingPendingChip"));
+  const listenBtn = createListenButton(reply.box, receipt.actions, () => rawReply);
+  listenBtn.hidden = true; // shown once the reply is complete (or while auto-read speaks it)
   scrollToBottom(true);
   status.textContent = useWeb ? t("searchingWeb") : t("connecting");
   let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
@@ -4477,6 +6069,11 @@ async function chat(overrideContent = null) {
     capturedHelpers.push(localClockHelper);
     renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
   }
+  voiceTurns.set(reply.box, {
+    helpers: capturedHelpers,
+    render: () => renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway),
+  });
+  const autoReader = startAutoRead(autoReadArm, reply.box, listenBtn);
   const scheduleRender = () => {
     if (renderScheduled) return;
     renderScheduled = true;
@@ -4532,10 +6129,12 @@ async function chat(overrideContent = null) {
       rawReply += event.token;
       scheduleRender();
       status.textContent = t("streaming");
+      if (autoReader) autoReader.push(event.token);
     }
     if (event.done === true) {
       complete = true;
       renderAssistant(reply.text, rawReply);
+      if (autoReader) autoReader.end();
       // The served model comes from the terminal event; "auto" itself is never a served model.
       const prov = provFromTurn({
         verification: !event.error && typeof event.verification === "string" ? event.verification : "unverified",
@@ -4563,7 +6162,7 @@ async function chat(overrideContent = null) {
           {role:"user", content},
           {
             role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider,
-            helpers:capturedHelpers.map(h => ({kind: h.kind, text: h.text})),
+            helpers:capturedHelpers.filter(h => !h.voice).map(h => ({kind: h.kind, text: h.text})),
             chipText:finalChipText, verified:finalVerified, verification:prov.verification, resolvedModel:prov.resolvedModel,
             queueWaitMs:prov.queueWaitMs, ttftMs:prov.ttftMs, generationMs:prov.generationMs, latencyMs:prov.latencyMs,
           }
@@ -4583,6 +6182,8 @@ async function chat(overrideContent = null) {
     if (useWeb && searchQuery) chatPayload.search_query = searchQuery;
     if (preferredModel) chatPayload.preferred_model = preferredModel;
     if (specialist) chatPayload.agent = specialist.slug;
+    // Opt-in: selects the server's fixed spoken-style instruction (never client-supplied text).
+    if (voicePrefs.spokenStyle) chatPayload.spoken_style = true;
     const res = await fetch("/api/gateway/chat", {
       method:"POST", headers:reqHeaders,
       body:JSON.stringify(chatPayload), signal:controller.signal, cache:"no-store"
@@ -4630,6 +6231,12 @@ async function chat(overrideContent = null) {
     failureDetail = error.name === "AbortError" ? t("errStopped") : t("errNetwork");
     status.textContent = failureDetail;
   } finally {
+    if (autoReader && !complete) {
+      // Stopped by the user: stop speaking too. A dropped stream still reads what arrived.
+      if (controller.signal.aborted || !rawReply) autoReader.cancel();
+      else autoReader.end();
+    }
+    listenBtn.hidden = !rawReply.trim();
     if (!complete) {
       if (rawReply) renderAssistant(reply.text, rawReply);
       receipt.setStatus(t("incompleteChip"));
@@ -4660,7 +6267,7 @@ async function chat(overrideContent = null) {
     }
     controller = null;
     updateControls();
-    prompt.focus();
+    focusPromptIfIdle();
   }
 }
 
@@ -4677,30 +6284,36 @@ if (webToggle) {
     }
   });
 }
-let keyPopHideTimer = null;
-function openKeyPop() {
-  if (!webKeyPop || !searchKey || (webKeyPanel && !webKeyPanel.hidden) || controller) return;
+// The key menu opens two ways: a mouse hover previews it, a caret click/tap pins it open.
+let keyPopHideTimer = null, keyPopPinned = false;
+function openKeyPop(pinned) {
+  if (!webKeyPop || !searchKey || (settingsModal && !settingsModal.hidden) || controller) return;
   if (keyPopHideTimer) { clearTimeout(keyPopHideTimer); keyPopHideTimer = null; }
   closeModelMenu();
+  keyPopPinned = Boolean(pinned) || (!webKeyPop.hidden && keyPopPinned);
   webKeyPop.hidden = false;
   webKeyMenuBtn?.setAttribute("aria-expanded", "true");
 }
 function closeKeyPop() {
   if (keyPopHideTimer) { clearTimeout(keyPopHideTimer); keyPopHideTimer = null; }
+  keyPopPinned = false;
   if (webKeyPop) webKeyPop.hidden = true;
   webKeyMenuBtn?.setAttribute("aria-expanded", "false");
 }
-function openKeySettingsPanel() {
-  closeKeyPop();
-  closeCopilotPanel();
-  if (!webKeyPanel) return;
-  webKeyPanel.hidden = false;
-  webKeyBtn?.setAttribute("aria-expanded", "true");
+// Settings → Search starts from the saved key state each time it is shown.
+function resetSearchSettingsFields() {
   if (searchProviderEl) searchProviderEl.value = searchProvider;
   if (searchKeyInput) searchKeyInput.value = searchKey;
   if (persistKeyEl) persistKeyEl.checked = searchKeyPersisted;
   if (persistKeyAckEl) persistKeyAckEl.checked = searchKeyPersisted;
+  if (searchKeyStateEl) {
+    searchKeyStateEl.textContent = !searchKey ? "" : searchProviderName() + " · " + (searchKeyPersisted ? t("browserKeySaved") : t("tabKeySaved"));
+  }
   syncKeyUi();
+}
+function openKeySettingsPanel() {
+  closeKeyPop();
+  openSettings("search");
   if (searchKeyInput) searchKeyInput.focus();
 }
 function setKeyEnabledForChat(enabled, closePop) {
@@ -4722,37 +6335,34 @@ if (openKeySettingsBtn) {
   openKeySettingsBtn.addEventListener("click", openKeySettingsPanel);
 }
 if (webKeyWrap) {
-  webKeyWrap.addEventListener("mouseenter", openKeyPop);
-  webKeyWrap.addEventListener("mouseleave", () => {
+  // Hover preview for a real mouse only: a touch tap also fires (emulated) enter events, which
+  // used to open the menu just before the caret's click toggled it shut again.
+  webKeyWrap.addEventListener("pointerenter", e => {
+    if (e.pointerType === "mouse") openKeyPop(false);
+  });
+  webKeyWrap.addEventListener("pointerleave", e => {
+    if (e.pointerType !== "mouse" || keyPopPinned) return;
     if (keyPopHideTimer) clearTimeout(keyPopHideTimer);
-    keyPopHideTimer = setTimeout(closeKeyPop, 180);
+    keyPopHideTimer = setTimeout(() => { if (!keyPopPinned) closeKeyPop(); }, 180);
   });
 }
 if (webKeyMenuBtn) {
   webKeyMenuBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (webKeyPop && webKeyPop.hidden) openKeyPop();
-    else closeKeyPop();
+    // A click pins a hover-opened menu instead of closing it under the pointer; a second
+    // click (or tap) on a pinned menu closes it.
+    if (webKeyPop && !webKeyPop.hidden && keyPopPinned) closeKeyPop();
+    else openKeyPop(true);
   });
 }
-if (webKeyBtn && webKeyPanel) {
+if (webKeyBtn) {
   webKeyBtn.addEventListener("click", () => {
     if (searchKey) {
-      if (!webKeyPanel.hidden) {
-        webKeyPanel.hidden = true;
-        webKeyBtn.setAttribute("aria-expanded", "false");
-        return;
-      }
       const keyActiveNow = Boolean(searchKey) && searchKeyEnabled && webEnabled;
       setKeyEnabledForChat(!keyActiveNow, true);
       return;
     }
-    const open = webKeyPanel.hidden;
-    if (open) openKeySettingsPanel();
-    else {
-      webKeyPanel.hidden = true;
-      webKeyBtn.setAttribute("aria-expanded", "false");
-    }
+    openKeySettingsPanel(); // no key yet: Settings → Search
   });
 }
 document.addEventListener("click", (e) => {
@@ -4776,44 +6386,59 @@ if (saveKeyBtn) {
     const prov = searchProviderEl && searchProviderEl.value === "tavily" ? "tavily" : "brave";
     const wantPersist = Boolean(persistKeyEl && persistKeyEl.checked);
     const acked = searchKeyPersisted || Boolean(persistKeyAckEl && persistKeyAckEl.checked);
-    if (val && wantPersist && !acked) {
-      syncKeyUi();
+    if ((val && wantPersist && !acked) || searchProviderSwitchedWithoutKey()) {
+      syncPersistUi();
       return;
+    }
+    let savedText = "";
+    if (val) {
+      const area = wantPersist ? "localStorage" : "sessionStorage";
+      const written = storageSetChecked(area, "lucid_search_key", val) && storageSetChecked(area, "lucid_search_provider", prov);
+      if (!written) {
+        // Never leave a key filed under the wrong provider; keep the previous key in use.
+        storageRemoveChecked(area, "lucid_search_key");
+        storageRemoveChecked(area, "lucid_search_provider");
+        if (searchKeyStateEl) searchKeyStateEl.textContent = t("keySaveFailed");
+        if (!controller) status.textContent = t("keySaveFailed");
+        return;
+      }
+      const staleGone = removeStoredSearchKey(wantPersist ? "sessionStorage" : "localStorage");
+      searchKeyPersisted = wantPersist;
+      savedText = (wantPersist ? t("browserKeySaved") : t("tabKeySaved")) + (staleGone ? "" : " · " + t("keyStaleCopy"));
+    } else {
+      const sessionGone = removeStoredSearchKey("sessionStorage");
+      const localGone = removeStoredSearchKey("localStorage");
+      searchKeyPersisted = !localGone;
+      savedText = sessionGone && localGone ? t("keyCleared") : t("keyClearFailed");
     }
     searchKey = val;
     searchProvider = prov;
     searchKeyEnabled = Boolean(val);
-    try {
-      if (val && wantPersist) {
-        window.localStorage.setItem("lucid_search_key", val);
-        window.localStorage.setItem("lucid_search_provider", prov);
-        window.sessionStorage.removeItem("lucid_search_key");
-        window.sessionStorage.removeItem("lucid_search_provider");
-        searchKeyPersisted = true;
-      } else if (val) {
-        window.sessionStorage.setItem("lucid_search_key", val);
-        window.sessionStorage.setItem("lucid_search_provider", prov);
-        window.localStorage.removeItem("lucid_search_key");
-        window.localStorage.removeItem("lucid_search_provider");
-        searchKeyPersisted = false;
-      } else {
-        window.sessionStorage.removeItem("lucid_search_key");
-        window.sessionStorage.removeItem("lucid_search_provider");
-        window.localStorage.removeItem("lucid_search_key");
-        window.localStorage.removeItem("lucid_search_provider");
-        searchKeyPersisted = false;
-      }
-    } catch (_) {}
     if (val && !webEnabled && webToggle) {
       webEnabled = true;
       webToggle.setAttribute("aria-pressed", "true");
     }
+    if (searchKeyInput) searchKeyInput.value = searchKey;
     syncKeyUi();
-    if (webKeyPanel) webKeyPanel.hidden = true;
-    if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = val ? (wantPersist ? t("browserKeySaved") : t("tabKeySaved")) : t("keyCleared");
+    syncPersistUi();
+    if (searchKeyStateEl) searchKeyStateEl.textContent = val ? searchProviderName() + " · " + savedText : savedText;
+    if (!controller) status.textContent = savedText;
   });
 }
+if (searchProviderEl) {
+  searchProviderEl.addEventListener("change", () => {
+    // Switching provider never carries a typed or saved key across: Brave keys stay Brave keys.
+    const backToSaved = searchProviderEl.value === searchProvider;
+    if (searchKeyInput) searchKeyInput.value = backToSaved ? searchKey : "";
+    if (searchKeyStateEl) {
+      searchKeyStateEl.textContent = backToSaved
+        ? (searchKey ? searchProviderName() + " · " + (searchKeyPersisted ? t("browserKeySaved") : t("tabKeySaved")) : "")
+        : t("keyProviderSwitched", {provider: searchProviderEl.value === "tavily" ? "Tavily" : "Brave"});
+    }
+    syncPersistUi();
+  });
+}
+if (searchKeyInput) searchKeyInput.addEventListener("input", syncPersistUi);
 if (clearKeyBtn) {
   clearKeyBtn.addEventListener("click", () => {
     searchKey = "";
@@ -4822,16 +6447,13 @@ if (clearKeyBtn) {
     if (searchKeyInput) searchKeyInput.value = "";
     if (persistKeyEl) persistKeyEl.checked = false;
     if (persistKeyAckEl) persistKeyAckEl.checked = false;
-    try {
-      window.sessionStorage.removeItem("lucid_search_key");
-      window.sessionStorage.removeItem("lucid_search_provider");
-      window.localStorage.removeItem("lucid_search_key");
-      window.localStorage.removeItem("lucid_search_provider");
-    } catch (_) {}
+    const sessionGone = removeStoredSearchKey("sessionStorage");
+    const localGone = removeStoredSearchKey("localStorage");
     syncKeyUi();
-    if (webKeyPanel) webKeyPanel.hidden = true;
-    if (webKeyBtn) webKeyBtn.setAttribute("aria-expanded", "false");
-    if (!controller) status.textContent = t("keyCleared");
+    syncPersistUi();
+    const clearedText = sessionGone && localGone ? t("keyCleared") : t("keyClearFailed");
+    if (searchKeyStateEl) searchKeyStateEl.textContent = clearedText;
+    if (!controller) status.textContent = clearedText;
   });
 }
 if (newChat) newChat.addEventListener("click", reset);
@@ -4897,7 +6519,7 @@ if (agentBtn) {
       closeModelMenu();
       closeKeyPop();
       renderAgentMenu("", null);
-      prompt.focus();
+      focusPromptIfIdle();
     }
   });
 }
@@ -4906,7 +6528,10 @@ document.addEventListener("click", e => {
     closeAgentMenu();
   }
 });
-stop.addEventListener("click", () => controller?.abort());
+stop.addEventListener("click", () => {
+  controller?.abort();
+  if (speakSession && speakSession.auto) stopSpeaking();
+});
 send.addEventListener("click", chat);
 prompt.addEventListener("input", () => {
   resizePrompt();
@@ -5036,7 +6661,8 @@ function connectCatalogEvents() {
 applyI18n();
 loadAgents();
 connectCatalogEvents();
-if (copilotPrefs.enabled) copilotMount(); // only for users who explicitly opted in earlier
+// Only for users who explicitly opted in earlier, to the co-pilot and/or Neural Voice.
+if (copilotPrefs.enabled || voicePrefs.neuralEnabled) copilotMount();
 }
 </script>
 </body>
