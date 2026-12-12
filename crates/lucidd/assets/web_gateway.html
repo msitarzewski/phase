@@ -665,7 +665,37 @@ textarea::placeholder { color:var(--text-dim); }
 .send-btn svg,.stop-btn svg { width:16px; height:16px; }
 
 /* Opt-in Enhanced (Local GPU) co-pilot (reuses .key-panel / .chip-btn / .agent-chip) */
-.copilot-head { display:flex; align-items:baseline; justify-content:space-between; gap:4px 10px; flex-wrap:wrap; font-size:12.5px; color:var(--text); }
+.copilot-head { display:flex; align-items:center; justify-content:space-between; gap:6px 10px; flex-wrap:wrap; font-size:12.5px; color:var(--text); }
+.copilot-head-right { display:inline-flex; align-items:center; gap:8px; margin-inline-start:auto; }
+.panel-close {
+  width:24px; height:24px; border:0; border-radius:50%; padding:0;
+  background:transparent; color:var(--text-dim); font-size:16px; line-height:1;
+  display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+}
+.panel-close:hover { background:var(--surface-raised); color:var(--text); }
+@keyframes copilotPulse {
+  0%, 100% { box-shadow:0 0 0 0 rgba(16, 185, 129, .38); }
+  50% { box-shadow:0 0 0 5px rgba(16, 185, 129, 0); }
+}
+@keyframes copilotChipBreath {
+  0%, 100% { transform:scale(1); opacity:1; }
+  50% { transform:scale(1.14); opacity:.72; }
+}
+.chip-btn.copilot-busy {
+  color:var(--tip); background:var(--tip-bg); border-color:var(--tip-border);
+  animation:copilotPulse 1.35s ease-in-out infinite;
+}
+.chip-btn.copilot-busy svg {
+  animation:copilotChipBreath 1.15s ease-in-out infinite;
+}
+.source-badge.copilot-badge {
+  display:inline-flex; align-items:center; gap:5px;
+  color:var(--tip); background:var(--tip-bg); border-color:var(--tip-border);
+}
+.source-badge.copilot-badge svg { width:12px; height:12px; flex:0 0 auto; }
+@media (prefers-reduced-motion: reduce) {
+  .chip-btn.copilot-busy, .chip-btn.copilot-busy svg { animation:none; }
+}
 .copilot-cap { font-size:11.5px; font-weight:600; color:var(--text-dim); }
 .copilot-cap.ok { color:var(--tip); }
 .copilot-progress { display:flex; align-items:center; gap:8px; min-width:0; }
@@ -834,6 +864,7 @@ body.kbd-open .agent-pop-foot { display:none; }
           <input id="search-key-input" type="password" placeholder="Optional API key (kept in this tab only)" data-i18n-placeholder="keyPlaceholder" autocomplete="off" spellcheck="false" maxlength="256">
           <button id="save-key" class="btn-save" type="button" data-i18n="saveForTab">Save for tab</button>
           <button id="clear-key" type="button" data-i18n="clear">Clear</button>
+          <button id="web-key-close" class="panel-close" type="button" aria-label="Close" title="Close" data-i18n-aria="close">×</button>
         </div>
         <label class="key-opt">
           <input id="persist-key" type="checkbox">
@@ -851,7 +882,10 @@ body.kbd-open .agent-pop-foot { display:none; }
       <div id="copilot-panel" class="key-panel" role="region" aria-labelledby="copilot-title" hidden>
         <div class="copilot-head">
           <strong id="copilot-title" data-i18n="copilotTitle">Enhanced (Local GPU)</strong>
-          <span id="copilot-cap" class="copilot-cap">Checking this device…</span>
+          <div class="copilot-head-right">
+            <span id="copilot-cap" class="copilot-cap">Checking this device…</span>
+            <button id="copilot-close" class="panel-close" type="button" aria-label="Close" title="Close" data-i18n-aria="close">×</button>
+          </div>
         </div>
         <p class="key-note" data-i18n="copilotDisclosure">Optional and off by default. When enabled, a small AI model runs 100% inside this browser to catch pasted secrets before they reach the Public Pool, skip unnecessary web searches, suggest $agents and compact long chats. Prompts never leave this device for triage, redaction or compaction.</p>
         <p id="copilot-note" class="key-note"></p>
@@ -2712,15 +2746,49 @@ function detectLocalClockHelper(promptText) {
     return {kind: "local_clock", text: new Date().toLocaleString()};
   }
 }
-function renderSourcesBox(sourcesBox, sources, providerLabel, helpers) {
+function createCopilotIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const rect = document.createElementNS(ns, "rect");
+  rect.setAttribute("x", "7");
+  rect.setAttribute("y", "7");
+  rect.setAttribute("width", "10");
+  rect.setAttribute("height", "10");
+  rect.setAttribute("rx", "1.5");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4");
+  svg.append(rect, path);
+  return svg;
+}
+function renderSourcesBox(sourcesBox, sources, providerLabel, helpers, onSearchAnyway) {
   sourcesBox.replaceChildren();
   if (Array.isArray(helpers)) {
     for (const h of helpers) {
       if (!h || typeof h.text !== "string" || !h.text) continue;
       const badge = document.createElement("span");
-      badge.className = "source-badge";
-      const prefix = h.kind === "local_clock" ? t("localClock") : t("verifiedHelper");
-      badge.textContent = prefix + " · " + h.text;
+      if (h.kind === "copilot") {
+        badge.className = "source-badge copilot-badge";
+        badge.append(createCopilotIcon(), document.createTextNode(t("copilotShort") + " · " + h.text));
+        if (h.searchAnyway && typeof onSearchAnyway === "function") {
+          const again = document.createElement("button");
+          again.type = "button";
+          again.className = "copilot-inline-btn";
+          again.textContent = t("copilotSearchAnyway");
+          again.addEventListener("click", onSearchAnyway);
+          badge.append(document.createTextNode(" · "), again);
+        }
+      } else {
+        badge.className = "source-badge";
+        const prefix = h.kind === "local_clock" ? t("localClock") : t("verifiedHelper");
+        badge.textContent = prefix + " · " + h.text;
+      }
       sourcesBox.append(badge);
     }
   }
@@ -3687,9 +3755,18 @@ function copilotMount() {
 }
 function copilotUnmount() {
   copilotRejectPending("co-pilot off");
+  copilotBusyCount = 0;
   if (copilotFrame) copilotFrame.remove();
   copilotFrame = null;
   copilotStatus = null;
+}
+let copilotBusyCount = 0;
+function syncCopilotBusy() {
+  if (!copilotBtn) return;
+  const loading = Boolean(copilotPrefs.enabled && copilotStatus && copilotStatus.phase === "loading");
+  const busy = Boolean(copilotPrefs.enabled && (loading || copilotBusyCount > 0));
+  copilotBtn.classList.toggle("copilot-busy", busy);
+  copilotBtn.setAttribute("aria-busy", busy ? "true" : "false");
 }
 function copilotCall(action, payload, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
@@ -3697,6 +3774,11 @@ function copilotCall(action, payload, timeoutMs, signal) {
     if (!target || !copilotStatus) { reject(new Error("co-pilot unavailable")); return; }
     if (signal && signal.aborted) { reject(new Error("aborted")); return; }
     const id = ++copilotSeq;
+    const trackBusy = action === "scan_pii" || action === "triage" || action === "compact";
+    if (trackBusy) {
+      copilotBusyCount++;
+      syncCopilotBusy();
+    }
     let timer = 0;
     const onAbort = () => settle(reject, new Error("aborted"));
     function settle(fn, value) {
@@ -3704,6 +3786,10 @@ function copilotCall(action, payload, timeoutMs, signal) {
       copilotPending.delete(id);
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
+      if (trackBusy && copilotBusyCount > 0) {
+        copilotBusyCount--;
+        syncCopilotBusy();
+      }
       fn(value);
     }
     copilotPending.set(id, {resolve: v => settle(resolve, v), reject: e => settle(reject, e)});
@@ -3799,6 +3885,7 @@ function syncCopilotUi() {
   copilotBtn.setAttribute("aria-label", loading ? t("copilotTitle") + " · " + pct + "%" : t("copilotTitle"));
   copilotBtn.classList.toggle("active", modelOn);
   copilotBtn.title = t("copilotBtnTitle");
+  syncCopilotBusy();
   if (!copilotPanel) return;
   const caps = copilotEffectiveCaps();
   const info = copilotModelInfo(copilotPrefs.model);
@@ -3875,7 +3962,6 @@ async function copilotEnable() {
     copilotMount();
   }
   syncCopilotUi();
-  if (!controller) status.textContent = t("copilotEnabledStatus");
 }
 function copilotDisable() {
   copilotPrefs = {enabled: false, model: copilotPrefs.model, download: false};
@@ -3884,7 +3970,6 @@ function copilotDisable() {
   copilotSuggestion = null;
   renderActiveAgentChip();
   syncCopilotUi();
-  if (!controller) status.textContent = t("copilotDisabledStatus");
 }
 async function copilotWipeStores() {
   let removed = 0;
@@ -3943,6 +4028,10 @@ if (copilotBtn && copilotPanel) {
 if (copilotEnableBtn) copilotEnableBtn.addEventListener("click", copilotEnable);
 if (copilotDisableBtn) copilotDisableBtn.addEventListener("click", copilotDisable);
 if (copilotWipeBtn) copilotWipeBtn.addEventListener("click", copilotWipe);
+byId("copilot-close")?.addEventListener("click", closeCopilotPanel);
+byId("web-key-close")?.addEventListener("click", () => {
+  if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
+});
 if (copilotCancelBtn) {
   copilotCancelBtn.addEventListener("click", () => {
     copilotPrefs.download = false;
@@ -4156,18 +4245,17 @@ async function maybeAutoCompact(userContent, requestedModel, preferredModel, sig
   }
   // Opt-in co-pilot: summarize 100% locally first; fall back to server `compact: true`.
   if (copilotModelReady()) {
-    status.textContent = t("compactingLocal");
     let local = null;
     try {
       local = await copilotCall("compact", {excerpt, budget_ms: COPILOT_COMPACT_MS}, COPILOT_COMPACT_MS + 3000, signal);
     } catch (_) {}
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     const localText = local && local.local === true && typeof local.summary === "string"
       ? local.summary.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
       : "";
     if (localText.length >= 24) {
       applyCompaction(localText, actualCompactEnd, local.tier === "builtin" ? "builtin" : "webgpu");
-      return;
+      return true;
     }
   }
   status.textContent = t("compacting");
@@ -4268,18 +4356,17 @@ async function chat(overrideContent = null) {
   const pinnedInfo = isAutoSelection ? null : catalogModels.find(m => m.id === model.value) || null;
   if (!catalogModels.length || (!isAutoSelection && !pinnedInfo)) return;
   // Opt-in pre-send PII & secret guard: scanned inside this browser before anything leaves it.
+  const copilotActions = [];
   if (copilotActive() && content !== copilotApprovedText) {
     preflight = true;
     prompt.readOnly = true;
     updateControls();
-    status.textContent = t("copilotScanning");
     let scan = null;
     try { scan = await copilotCall("scan_pii", {text: content}, COPILOT_SCAN_MS); } catch (_) {}
     const flagged = Boolean(scan && Array.isArray(scan.findings) && scan.findings.length > 0);
     const choice = flagged ? await showPiiGuard(scan) : "send";
     preflight = false;
     prompt.readOnly = false;
-    status.textContent = "";
     updateControls();
     if (choice === "cancel") {
       status.textContent = t("piiCancelled");
@@ -4292,8 +4379,12 @@ async function chat(overrideContent = null) {
         status.textContent = t("promptTooLongSingle");
         return;
       }
+      copilotActions.push("Redacted secrets");
     } else if (flagged) {
       copilotApprovedText = content;
+      copilotActions.push("Secret check overridden");
+    } else if (scan) {
+      copilotActions.push("Secrets checked");
     }
   }
   transcript.querySelector(".empty")?.remove();
@@ -4318,20 +4409,22 @@ async function chat(overrideContent = null) {
     const epoch = copilotEpoch;
     const triaged = copilotTriage(content, useWeb);
     if (useWeb) {
-      status.textContent = t("copilotTriaging");
       const tri = await triaged;
       if (tri && tri.needs_web === false && !hasExplicitHttpsUrl) {
         useWeb = false;
         webSkippedByCopilot = true;
+        copilotActions.push("Skipped web search");
       } else if (tri && typeof tri.search_query === "string" && !hasExplicitHttpsUrl) {
         searchQuery = tri.search_query.trim().slice(0, 240);
+        if (searchQuery) copilotActions.push("Rewrote search query");
       }
       applyCopilotSuggestion(tri, epoch);
     } else {
       triaged.then(tri => applyCopilotSuggestion(tri, epoch));
     }
   }
-  await maybeAutoCompact(content, requestedModel, preferredModel, controller.signal);
+  const compactedLocally = await maybeAutoCompact(content, requestedModel, preferredModel, controller.signal);
+  if (compactedLocally) copilotActions.push("Compacted locally");
   if (controller.signal.aborted) {
     controller = null;
     status.textContent = t("errStopped");
@@ -4347,17 +4440,36 @@ async function chat(overrideContent = null) {
   sourcesBox.className = "sources";
   sourcesBox.hidden = true;
   reply.box.insertBefore(sourcesBox, reply.text);
-  if (webSkippedByCopilot) renderCopilotWebSkipNote(reply, userTurn, content);
+  const onSearchAnyway = webSkippedByCopilot ? () => {
+    if (controller || preflight || transcript.lastElementChild !== reply.box) return;
+    const h = history.length;
+    if (h >= 2 && history[h - 2].role === "user" && history[h - 2].content === content) history.splice(h - 2, 2);
+    const r = richTurns.length;
+    if (r >= 2 && richTurns[r - 2].role === "user" && richTurns[r - 2].content === content) richTurns.splice(r - 2, 2);
+    userTurn.box.remove();
+    reply.box.remove();
+    persistCurrentChat();
+    forceWebNextTurn = true;
+    chat(content);
+  } : null;
   const receipt = createReceiptChip(reply.box);
   receipt.setStatus(useWeb ? t("searchingWebChip") : t("streamingPendingChip"));
   scrollToBottom(true);
   status.textContent = useWeb ? t("searchingWeb") : t("connecting");
   let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
   let capturedSources = [], capturedProvider = "", capturedHelpers = [], finalChipText = "", finalVerified = false;
+  if (copilotActions.length > 0) {
+    const tierTag = copilotStatus && copilotStatus.tier === "webgpu"
+      ? copilotModelInfo(copilotStatus.model).name
+      : copilotStatus && copilotStatus.tier === "builtin" ? "Built-in AI" : "";
+    const summaryText = [tierTag, ...copilotActions].filter(Boolean).join(" · ");
+    capturedHelpers.push({kind: "copilot", text: summaryText, ...(webSkippedByCopilot ? {searchAnyway: true} : {})});
+    renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
+  }
   const localClockHelper = detectLocalClockHelper(content);
   if (localClockHelper) {
     capturedHelpers.push(localClockHelper);
-    renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers);
+    renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
   }
   const scheduleRender = () => {
     if (renderScheduled) return;
@@ -4377,13 +4489,13 @@ async function chat(overrideContent = null) {
       for (const h of event.helpers) {
         if (h && typeof h.text === "string" && h.text) capturedHelpers.push({kind: String(h.kind || "calc"), text: h.text});
       }
-      renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers);
+      renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
       scrollToBottom(false);
     }
     if (Array.isArray(event.sources) && event.sources.length > 0) {
       capturedSources = event.sources;
       capturedProvider = typeof event.web_provider === "string" ? event.web_provider : "";
-      renderSourcesBox(sourcesBox, event.sources, capturedProvider, capturedHelpers);
+      renderSourcesBox(sourcesBox, event.sources, capturedProvider, capturedHelpers, onSearchAnyway);
       receipt.setStatus(t("streamingPendingChip"));
       status.textContent = t("streaming");
       scrollToBottom(false);
@@ -4444,10 +4556,10 @@ async function chat(overrideContent = null) {
         richTurns.push(
           {role:"user", content},
           {
-            role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider, helpers:capturedHelpers,
+            role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider,
+            helpers:capturedHelpers.map(h => ({kind: h.kind, text: h.text})),
             chipText:finalChipText, verified:finalVerified, verification:prov.verification, resolvedModel:prov.resolvedModel,
             queueWaitMs:prov.queueWaitMs, ttftMs:prov.ttftMs, generationMs:prov.generationMs, latencyMs:prov.latencyMs,
-            ...(webSkippedByCopilot ? {copilotWebSkip: true} : {}),
           }
         );
         status.textContent = "";
