@@ -1,12 +1,35 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-11
-**Sprint**: **`LUCID v0.3.2` Stable Release + Phase 1 Brain-Dead Joining & Sharing + Repeatable 4-Tier Real-Inference E2E Eval Suite + Post-`v0.3.2` Polish**
-**Status**: **Signed & Apple-notarized `LUCID v0.3.2` (`5709ffe`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`.** Phase 1 Brain-Dead Joining & Sharing (`https://phasebased.net/join#<token>` zero-knowledge universal links, 1-step mutual Circle pairing, live invite stepper/banner, unified 1-switch Sharing card), 4-tier real-inference E2E eval suite (`scripts/lucid-eval.py`, 20/20 PASS across local/sharded cluster/Parallels Windows 11/live US+EU gateways), and post-`v0.3.2` fixes (`invitation_id` confirmation matching `a850637`, Desktop layout/window/Activity Monitor persistence `1e2e176`, Activity Monitor header & SVG polish `8e16169`, warm-only pooled cluster sharing docs `69f2b6c`) are merged on `main`. Both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways are live.
+**Last Updated**: 2026-12-12
+**Sprint**: **`LUCID v0.3.3` Stable Release + Phase 2 Brain-Dead Joining & Sharing + Pre-`v0.3.3` Dual-Model Trust Hardening Wave + US/EU Gateway Rollout**
+**Status**: **Signed & Apple-notarized `LUCID v0.3.3` (`fbd64ce`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and official SHA-256-verified `v0.3.3` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships Phase 2 Brain-Dead Joining & Sharing (`439b1ae`: Nearby on Wi-Fi mDNS 3-round commit-then-reveal 6-digit SAS + short spoken remote CPace codes with atomic 3-attempt burn; 0 new `Cargo.lock` packages), the full dual-model (`GPT-6.3-Astra High` + `Claude Opus 5.5`) Trust Hardening wave (`2abe8a8`: 25 files across `phase-net`, `lucidd`, `web_gateway`, and `lucid-desktop`), and live-verified `v0.3.3` gateway security & `100%` `receipt_verified` `Auto` load balancing (both cloud relays' `identity.key` preserved unchanged).
 
 ---
 
 ## Current Focus
+
+### `v0.3.3` Stable Release, Phase 2 Pairing & Dual-Model Trust Hardening (`439b1ae` → `fbd64ce`, 2026-12-11 → 2026-12-12)
+
+- **Brain-Dead Joining & Sharing Phase 2 (`439b1ae`):**
+  - **Nearby on Wi-Fi (mDNS) + 6-Digit SAS:** Bounded `/phase/pair/1.0.0` Noise stream (`16 KiB` cap, `65s` timeout, `8` global / `2` per-peer cap, drop-before-read when unarmed), 3-round commit-then-reveal nonce exchange preventing responder nonce grinding, strict `nearby_mdns_peers()` membership admission (fail-closed in Tor/`outbound_only`), opt-in 120s discoverability window, cryptographic PeerId fingerprint label (`LUCID · A1B2-C3D4`), and local responder `session_id` reuse over `EnrollmentStore` + `APPROVAL_DOMAIN`.
+  - **Short Spoken Remote Codes (`742-coral-pine`):** Curated 1,024-word list, zero-secret signed DHT pointer, length-prefixed CPace over Ristretto255 (`curve25519-dalek`) with constant-time MAC confirmation, atomic 3-attempt burn, CLI (`lucidd invite --code`, `lucidd join <code>`), and Desktop Share/Join/SAS modal UX (**0 new crates in `Cargo.lock`**). QR code explicitly parked until a mobile client exists.
+  - Extended `scripts/lucid-eval.py` with live multi-daemon `phase2-spoken-pake-burn-and-mutual` and `phase2-nearby-sas-mdns-mutual` checks.
+- **Dual-Model Pre-`v0.3.3` Audit & Trust Hardening Wave (`2abe8a8`):**
+  - Audited by **GPT-6.3-Astra (High)** + **Claude Opus 5.5 (4 subagents)** (0 CRITICAL findings); shipped all Tier 1–3 fixes across 25 files (0 new crates, `cargo audit` 0 vulnerabilities):
+    - `phase-net` cancellation-safe live-relay frame reads; `lucidd` pairing `attempt_gen` retry guard + commit-before-ACK resilience; queue deadline-first select; canary RAII `ProbeGuard`; loopback unauthenticated `GET /api/lucid/challenge?nonce=…` HMAC-SHA256 readiness proof; strict `--mode consume-only` enforcement on `--web-gateway-listen`.
+    - Web Gateway multilingual UTF-8 slice panic fix + unary-minus calculator fix (`-5 + 3 = -2`), `Content-Type: application/json` (`415`) + cross-site `Origin`/`Sec-Fetch-Site` (`403`) CSRF enforcement, `COOP`/`CORP`/`Permissions-Policy` headers, linear-time Markdown link/table parsers + external hostname display, and honest `site/pages/join.html` preview copy.
+    - Desktop constant-time `/api/lucid/challenge` verification before bearer/prompt sends + 16 MiB body cap, honest Linux checksum copy + optional Ed25519 `SHA256SUMS.txt.sig` verifier + macOS/Windows strict downgrade guard, Rust-side single-use `ToolCallAuthority` binding `(request_id, call_id, tool_name, canonical_args_sha256)`, origin-bound `REDACTED_SECRET_SENTINEL`, dangerous loader env-var blocklist, mutex-serialized tool state, public-HTTP(S) browser MCP guard + no-`Always`, HTTPS-only remote HTTP MCP, `O_NOFOLLOW` `read_local_file`, Rust-side attachment Public Pool refusal, canonical JSON approval card with visible `\uXXXX` bidi escaping, pinned `chrome-devtools-mcp@1.16.0`, `sessionApprovedTools` cleared on `openThread`, and responder `sasAcceptMutual = false`.
+- **Signed & Apple-Notarized `LUCID v0.3.3` & Live US/EU Gateway Rollout (`fbd64ce`):**
+  - `Release Bundles` (`48928968786`), `CI` (`48928968440`), and `Website` (`48928968466`) all green; macOS artifacts Developer ID signed, Apple-notarized, and stapled via `scripts/sign-macos-release.sh`, unified `SHA256SUMS.txt` regenerated across all 9 bundles (10/10 assets published live).
+  - Upgraded both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) `lucidd-web-gateway.service` binaries to SHA-256-verified `lucidd 0.3.3` with both cloud relays' `identity.key` verified byte-for-byte unchanged; verified live `COOP`/`CORP`/`Permissions-Policy`, `415`/`403` CSRF, linear parsers, multilingual UTF-8 + `-5 + 3 = -2` helper, and `bench-gateway.py --model auto` `100%` `receipt_verified` across both regions.
+- **Next Active Roadmap Tracks:**
+  1. **Phase Boot Step 2:** Linux VM image rebuild & Phase Boot renewal track (independent of LUCID public distribution).
+  2. **Pinned Keep-Warm (`pinned_cluster_models`) for Dedicated Mini-Farms & Always-Warm Public Pool Serving:**
+     - Keep warm-only (`is_warm_cluster_instance`) as the safe default for daily drivers so strangers can never cold-load or evict active work.
+     - Add explicit operator-configured `pinned_cluster_models` (CLI/config + Desktop pin toggle in Models / Cluster): auto-hydrates pinned sharded models across the Trusted Circle on boot / quorum-ready, exempts them from `idle_unload_timeout` (with automatic re-warm on helper rejoin), and keeps them continuously advertised to the Public Pool (when `public_donate_cluster_models` + helper consent are enabled) with zero cold-start TTFT and zero thrashing attack surface.
+     - *Optional follow-on:* Dedicated Farm On-Demand (`allow_public_cluster_cold_load`, default-OFF) with minimum residency cooldown (e.g. 15–30 min) and single-flight admission so unattended multi-GPU mini-farms can serve multiple large models safely.
+  3. **Cross-Gateway Load & Hardening:** Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination.
+  4. **Cross-Platform & Verification Tracks:** Native Windows/Linux LUMEN ACL qualification; independent correctness-evidence validator seam; Linux ARM64 VM qualification; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user); QR pairing code parked until mobile exists.
 
 ### `v0.3.2` Release, Phase 1 Brain-Dead Joining & Sharing, 4-Tier E2E Eval & Post-`v0.3.2` Polish (`299c2bd` → `69f2b6c`, 2026-12-11)
 
@@ -18,17 +41,6 @@
   - Persisted Desktop sidebar visibility, main window position (multi-monitor safe, Windows `-32000` filtered), and Activity Monitor visibility & geometry across `Cmd+Q` (`lib.rs`, `App.svelte`, `ChatPanel.svelte`).
   - Activity Monitor single-line header (`Topology`, `Cancel`, compact expand icon) & fixed local GPU SVG slice label (`MonitorWindow.svelte`).
   - Documented warm-only pooled cluster Public Pool sharing behavior (`is_warm_cluster_instance` in `worker_llama/mod.rs:1100-1121`) in Desktop `#cluster-donate-help`, `site/help/trusted-circle-sharding.md`, and `site/help/models-and-sharing.md`.
-- **Next Active Roadmap Tracks:**
-  1. **Brain-Dead Joining & Sharing — Phase 2 ("Magic Dust"):**
-     - **QR Code** in the Share modal (100% local inline SVG encoding `https://phasebased.net/join#<token>`, zero network calls).
-     - **Nearby on Wi-Fi (mDNS) + 6-Digit SAS Pairing** (reuse existing `phase-net` `mdns` discovery + Noise-authenticated session SAS confirmation → 1-step mutual Circle grants, disabled fail-closed in Tor mode).
-     - **Short Spoken Remote Pairing Codes (PAKE)** (short single-use spoken code over phone/call with SPAKE2/CPace key exchange + inviter-enforced single-attempt throttling & 5-min TTL so offline brute force is impossible).
-  2. **Pinned Keep-Warm (`pinned_cluster_models`) for Dedicated Mini-Farms & Always-Warm Public Pool Serving:**
-     - Keep warm-only (`is_warm_cluster_instance`) as the safe default for daily drivers so strangers can never cold-load or evict active work.
-     - Add explicit operator-configured `pinned_cluster_models` (CLI/config + Desktop pin toggle in Models / Cluster): auto-hydrates pinned sharded models across the Trusted Circle on boot / quorum-ready, exempts them from `idle_unload_timeout` (with automatic re-warm on helper rejoin), and keeps them continuously advertised to the Public Pool (when `public_donate_cluster_models` + helper consent are enabled) with zero cold-start TTFT and zero thrashing attack surface.
-     - *Optional follow-on:* Dedicated Farm On-Demand (`allow_public_cluster_cold_load`, default-OFF) with minimum residency cooldown (e.g. 15–30 min) and single-flight admission so unattended multi-GPU mini-farms can serve multiple large models safely.
-  3. **Cross-Gateway Load & Hardening:** Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination; cut `v0.3.3` signed Desktop release bundling post-`v0.3.2` polish + Phase 2 / Pinned Keep-Warm.
-  4. **Cross-Platform & Verification Tracks:** Native Windows/Linux LUMEN ACL qualification; Phase Boot Step 2 Linux VM image rebuild; independent correctness-evidence validator seam; Linux ARM64 VM qualification; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user).
 
 ### `v0.3.1` Day-0 Onboarding, Web Gateway Hardening & Server-Side `Auto` Load Balancing (`417a171` → `c7e70e8`, 2026-12-10)
 
