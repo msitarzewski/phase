@@ -191,6 +191,10 @@ pub struct StoredChatMessage {
     pub shard_summary: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<StoredToolCallRecord>,
+    /// Number of tools offered to the model on this turn (persisted so the
+    /// provenance drawer can report `0 called (N offered)` after reload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_offered: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -891,6 +895,7 @@ mod tests {
                     evidence: None,
                     shard_summary: None,
                     tool_calls: Vec::new(),
+                    tools_offered: None,
                     model: None,
                     prompt_tokens: None,
                     completion_tokens: None,
@@ -909,6 +914,7 @@ mod tests {
                     evidence: None,
                     shard_summary: None,
                     tool_calls: Vec::new(),
+                    tools_offered: Some(16),
                     model: Some("qwen3.8-27b".to_string()),
                     prompt_tokens: Some(42),
                     completion_tokens: Some(18),

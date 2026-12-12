@@ -201,6 +201,102 @@ export function verificationLabel(verification: VerificationState): string {
   }
 }
 
+/**
+ * Route-aware verification label: a locally coordinated Trusted Circle sharded
+ * reply runs its coordinator on this device (Noise-authenticated RPC to helper
+ * GPUs) rather than single-device local execution.
+ */
+export function evidenceVerificationLabel(
+  ev: Pick<ChatEvidence, "route" | "verification">,
+): string {
+  if (ev.route === "trusted-circle-sharded" && ev.verification === "local") {
+    return "Local Coordinator";
+  }
+  return verificationLabel(ev.verification);
+}
+
+/** Whether the reply's provenance earned a verified / locally coordinated state. */
+export function isEvidenceVerified(
+  ev: Pick<ChatEvidence, "route" | "verification">,
+): boolean {
+  return (
+    ev.verification === "receipt-verified" ||
+    ev.verification === "spot-checked" ||
+    ev.verification === "canary-qualified" ||
+    (ev.route === "trusted-circle-sharded" && ev.verification === "local")
+  );
+}
+
+/** Compact badge copy for the provenance drawer showing invoked vs. offered tools. */
+export function formatProvenanceToolsBadge(
+  calledCount: number,
+  offeredCount: number | null | undefined,
+): string | null {
+  const called = Math.max(0, Math.floor(calledCount));
+  const offered =
+    typeof offeredCount === "number" && Number.isFinite(offeredCount) && offeredCount >= 0
+      ? Math.floor(offeredCount)
+      : null;
+  if (called > 0) {
+    return offered != null && offered > 0
+      ? `Tools: ${called} called (${offered} offered)`
+      : `Tools: ${called} called`;
+  }
+  if (offered == null) return null;
+  if (offered === 0) return "Tools: none offered";
+  return `Tools: 0 called (${offered} offered)`;
+}
+
+export interface ProvenanceToolEntry {
+  name: string;
+  status: string;
+}
+
+export interface ProvenanceRecord {
+  route: RouteClass;
+  verification: VerificationState;
+  receipt_verified: boolean | null;
+  model: string | null;
+  sharded_gpus: string | null;
+  tools_offered: number | null;
+  tools_called: number;
+  tools_invoked: ProvenanceToolEntry[];
+  spec: "phase-receipt:v1";
+}
+
+/** Sanitized provenance record: route & tool-count facts only, never prompts, replies, args, outputs, device names or tokens. */
+export function buildProvenanceRecord(input: {
+  evidence?: ChatEvidence | null;
+  model?: string | null;
+  shardSummary?: string | null;
+  toolsOffered?: number | null;
+  toolActivities?: ReadonlyArray<{ name: string; status: string }> | null;
+}): ProvenanceRecord {
+  const ev = input.evidence ?? null;
+  const gpuMatch = input.shardSummary?.match(/^(\d+-GPU)/);
+  const invoked = (input.toolActivities ?? []).map((t) => ({
+    name: t.name,
+    status: t.status,
+  }));
+  const offered =
+    typeof input.toolsOffered === "number" &&
+    Number.isFinite(input.toolsOffered) &&
+    input.toolsOffered >= 0
+      ? Math.floor(input.toolsOffered)
+      : null;
+  return {
+    route: ev?.route ?? "unknown",
+    verification: ev?.verification ?? "unknown",
+    receipt_verified: ev?.receipt_verified ?? null,
+    model: input.model ?? null,
+    sharded_gpus: gpuMatch ? gpuMatch[1] : input.shardSummary ? "sharded" : null,
+    tools_offered: offered,
+    tools_called: invoked.length,
+    tools_invoked: invoked,
+    spec: "phase-receipt:v1",
+  };
+}
+
 interface WireChatEvidence {
   routed_via?: unknown;
   receipt_verified?: unknown;
@@ -406,6 +502,7 @@ export interface StoredChatMessage {
   } | null;
   shard_summary?: string | null;
   tool_calls?: StoredToolCallRecord[];
+  tools_offered?: number | null;
   model?: string | null;
   prompt_tokens?: number | null;
   completion_tokens?: number | null;

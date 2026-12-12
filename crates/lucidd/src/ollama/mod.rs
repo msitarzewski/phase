@@ -1702,6 +1702,9 @@ fn verification_state_for_result(
     use crate::public_guard::{RouteClass, VerificationState};
     let candidate = match (route, verification, trust_label) {
         (RouteClass::Local, _, _) => VerificationState::Local,
+        (RouteClass::TrustedCircleSharded, ReceiptVerification::Local, _) => {
+            VerificationState::Local
+        }
         (_, ReceiptVerification::Verified, Some(TrustLabel::RemoteSpotChecked)) => {
             VerificationState::SpotChecked
         }

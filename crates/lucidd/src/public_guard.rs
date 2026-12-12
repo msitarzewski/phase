@@ -611,9 +611,10 @@ impl VerificationState {
             .map(|value| value.map_or(Self::Unknown, Self::parse))
     }
 
-    /// The claim if `route` could have earned it, otherwise `Unknown`. Only a
-    /// local run is `Local`; canary qualification exists only for the public
-    /// pool; receipts and spot checks need a remote executor.
+    /// The claim if `route` could have earned it, otherwise `Unknown`. A local
+    /// run or locally coordinated sharded run can earn `Local`; canary
+    /// qualification exists only for the public pool; receipts and spot checks
+    /// need a remote executor.
     pub const fn earned_on(self, route: RouteClass) -> Self {
         let earned = matches!(
             (route, self),
@@ -623,7 +624,10 @@ impl VerificationState {
                     RouteClass::TrustedCircle,
                     Self::ReceiptVerified | Self::SpotChecked
                 )
-                | (RouteClass::TrustedCircleSharded, Self::ReceiptVerified)
+                | (
+                    RouteClass::TrustedCircleSharded,
+                    Self::Local | Self::ReceiptVerified
+                )
                 | (
                     RouteClass::PublicPool,
                     Self::ReceiptVerified | Self::CanaryQualified | Self::SpotChecked
@@ -2071,6 +2075,9 @@ mod tests {
             (R::PublicPool, V::ReceiptVerified, V::ReceiptVerified),
             (R::TrustedCircle, V::CanaryQualified, V::Unknown),
             (R::TrustedCircle, V::SpotChecked, V::SpotChecked),
+            (R::TrustedCircleSharded, V::Local, V::Local),
+            (R::TrustedCircleSharded, V::ReceiptVerified, V::ReceiptVerified),
+            (R::TrustedCircleSharded, V::CanaryQualified, V::Unknown),
             (R::TrustedCircleSharded, V::SpotChecked, V::Unknown),
             (R::Unknown, V::ReceiptVerified, V::Unknown),
             (R::Unknown, V::Local, V::Unknown),

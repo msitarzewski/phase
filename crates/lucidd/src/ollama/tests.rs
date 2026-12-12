@@ -570,6 +570,38 @@ async fn remote_trust_label_requires_a_matching_and_completed_spot_check() {
         Some(TrustLabel::TrustedCircleSharded)
     );
     assert_eq!(
+        verification_state_for_result(
+            crate::public_guard::RouteClass::TrustedCircleSharded,
+            ReceiptVerification::Local,
+            Some(TrustLabel::TrustedCircleSharded),
+        ),
+        crate::public_guard::VerificationState::Local
+    );
+    assert_eq!(
+        verification_state_for_result(
+            crate::public_guard::RouteClass::TrustedCircleSharded,
+            ReceiptVerification::Failed,
+            Some(TrustLabel::TrustedCircleSharded),
+        ),
+        crate::public_guard::VerificationState::Unknown
+    );
+    assert_eq!(
+        verification_state_for_result(
+            crate::public_guard::RouteClass::TrustedCircleSharded,
+            ReceiptVerification::Pending,
+            Some(TrustLabel::TrustedCircleSharded),
+        ),
+        crate::public_guard::VerificationState::Unknown
+    );
+    assert_eq!(
+        verification_state_for_result(
+            crate::public_guard::RouteClass::TrustedCircleSharded,
+            ReceiptVerification::Verified,
+            Some(TrustLabel::TrustedCircleSharded),
+        ),
+        crate::public_guard::VerificationState::ReceiptVerified
+    );
+    assert_eq!(
         completed_trust_label(Some("local"), &local_sharded, None).await,
         Some(TrustLabel::Local)
     );
@@ -3012,6 +3044,14 @@ async fn a_model_waiting_for_its_slices_is_hidden_refused_with_retry_after_and_r
     assert_eq!(
         served.headers[HEADER_ROUTED_VIA], "trusted-circle-sharded",
         "the plan uses helpers"
+    );
+    assert_eq!(
+        served.headers[HEADER_ROUTE], "trusted-circle-sharded",
+        "sharded route header matches"
+    );
+    assert_eq!(
+        served.headers[HEADER_VERIFICATION], "local",
+        "locally coordinated sharded run emits local verification instead of unknown"
     );
 
     // Rebalance needs the control token and returns the cluster status.

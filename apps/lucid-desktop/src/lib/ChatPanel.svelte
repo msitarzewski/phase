@@ -21,6 +21,7 @@
     MAX_PENDING_FILES,
     MESH_TOOL_SOURCE,
     assignChatFileRefs,
+    buildProvenanceRecord,
     capabilityApi,
     capabilityIdForTool,
     capabilityLabel,
@@ -38,10 +39,13 @@
     chooseImageBackend,
     collectCapabilityInputs,
     displayProviderName,
+    evidenceVerificationLabel,
     extractLeakedReActToolCall,
+    formatProvenanceToolsBadge,
     formatToolArguments,
     heldChatFileBytes,
     imageCommandAttachmentProblem,
+    isEvidenceVerified,
     isNeverAlwaysAllowTool,
     isPublicPoolChat,
     meshToolDefinitions,
@@ -68,7 +72,6 @@
     toolArgsPreview,
     toolsHubApi,
     validateChatFile,
-    verificationLabel,
     type CapabilityArtifact,
     type CapabilityCatalog,
     type CapabilityInputRef,
@@ -194,6 +197,8 @@
     status?: "streaming" | "complete" | "stopped" | "interrupted";
     statusMessage?: string | null;
     toolActivities?: ToolCallActivity[];
+    /** Number of tools offered to the model on this turn (null for legacy saved turns). */
+    toolsOffered?: number | null;
     model?: string | null;
     usage?: ChatUsage | null;
     generatedImages?: LumenResult[];
@@ -1254,6 +1259,7 @@
         status: t.status,
         output: t.output ?? null,
       })),
+      tools_offered: m.toolsOffered ?? null,
       model: m.model ?? (m.role === "assistant" ? selectedModel || null : null),
       prompt_tokens: m.usage?.prompt_tokens ?? null,
       completion_tokens: m.usage?.completion_tokens ?? null,
@@ -1331,7 +1337,7 @@
     const ev = restoreStoredEvidence(stored);
     if (!ev) return "Unknown Route";
     if (ev.route === "local") return routeLabel(ev.route);
-    return `${routeLabel(ev.route)} · ${verificationLabel(ev.verification)}`;
+    return `${routeLabel(ev.route)} · ${evidenceVerificationLabel(ev)}`;
   }
 
   interface ChatInfoModelStat {
@@ -1649,12 +1655,6 @@
     return routeLabel(ev.route);
   }
 
-  function isVerifiedRemotely(ev: ChatEvidence): boolean {
-    return ev.verification === "receipt-verified" ||
-      ev.verification === "spot-checked" ||
-      ev.verification === "canary-qualified";
-  }
-
   /**
    * Plain-English scope of what this reply's provenance does and does not
    * prove. Canary qualification means the receipt was still pending, so only
@@ -1668,6 +1668,9 @@
         ? "Inference ran on this device with helper GPUs from your Trusted Circle — the shard summary lists which devices took part."
         : "Inference ran strictly on this device.";
     }
+    if (ev.route === "trusted-circle-sharded" && ev.verification === "local") {
+      return "Coordinated locally on this device with Noise-authenticated helper GPUs from your Trusted Circle — does not prove TEE weight attestation or remote non-logging on helpers.";
+    }
     if (ev.verification === "receipt-verified" || ev.verification === "spot-checked") {
       return "Proves cryptographic signature & response integrity from the serving peer — does not prove TEE weight attestation or remote non-logging.";
     }
@@ -1677,19 +1680,16 @@
     return "No receipt was verified for this reply — neither the serving peer's signature nor response integrity is proven.";
   }
 
-  /** Sanitized provenance record: route facts only, never prompts, replies, device names or tokens. */
+  /** Sanitized provenance record: route & tool-count facts only, never prompts, replies, device names or tokens. */
   function provenanceJson(message: ChatMessage): string {
-    const ev = message.evidence;
-    const gpuMatch = message.shardSummary?.match(/^(\d+-GPU)/);
     return JSON.stringify(
-      {
-        route: ev?.route ?? "unknown",
-        verification: ev?.verification ?? "unknown",
-        receipt_verified: ev?.receipt_verified ?? null,
-        model: message.model ?? null,
-        sharded_gpus: gpuMatch ? gpuMatch[1] : message.shardSummary ? "sharded" : null,
-        spec: "phase-receipt:v1",
-      },
+      buildProvenanceRecord({
+        evidence: message.evidence,
+        model: message.model,
+        shardSummary: message.shardSummary,
+        toolsOffered: message.toolsOffered,
+        toolActivities: message.toolActivities,
+      }),
       null,
       2,
     );
@@ -2159,6 +2159,7 @@
         status: t.status === "pending" || t.status === "running" ? "done" : t.status,
         output: t.output ?? null,
       })),
+      tools_offered: m.toolsOffered ?? null,
       model: m.model ?? null,
       prompt_tokens: m.usage?.prompt_tokens ?? null,
       completion_tokens: m.usage?.completion_tokens ?? null,
@@ -2246,6 +2247,7 @@
             output: t.output ?? undefined,
           };
         }),
+        toolsOffered: typeof m.tools_offered === "number" ? m.tools_offered : null,
         kind: m.kind === "compaction" ? "compaction" : undefined,
         truncated: m.truncated === true,
         model: m.model ?? (m.role === "assistant" ? loaded.model || null : null),
@@ -2914,6 +2916,7 @@
           const fnName = (entry as { function?: { name?: unknown } })?.function?.name;
           if (typeof fnName === "string" && fnName) offeredToolNames.add(fnName);
         }
+        assistant.toolsOffered = Math.max(assistant.toolsOffered ?? 0, offeredToolNames.size);
         // Earlier rounds and the reply being continued; this round's chunks
         // are replaced by its terminal evidence.
         const priorEvidence = assistant.evidence ?? null;
@@ -3326,7 +3329,7 @@
         const meta: string[] = [];
         if (m.evidence) {
           meta.push(`Route: ${routeLabel(m.evidence.route)}`);
-          meta.push(`Verification: ${verificationLabel(m.evidence.verification)}`);
+          meta.push(`Verification: ${evidenceVerificationLabel(m.evidence)}`);
         }
         const header =
           m.role === "user"
@@ -5061,7 +5064,7 @@
                     <button
                       type="button"
                       class="provenance-chip"
-                      class:verified={isVerifiedRemotely(message.evidence)}
+                      class:verified={isEvidenceVerified(message.evidence)}
                       class:unverified={message.evidence.receipt_verified === false}
                       class:public={message.evidence.route === "public-pool"}
                       onclick={() =>
@@ -5073,22 +5076,29 @@
                       <span>{provenanceRouteLabel(message)}</span>
                       {#if message.evidence.route !== "local"}
                         <span class="prov-sep" aria-hidden="true">·</span>
-                        <span>{verificationLabel(message.evidence.verification)}</span>
+                        <span>{evidenceVerificationLabel(message.evidence)}</span>
                       {/if}
                     </button>
                   {/if}
                 </div>
 
                 {#if expandedEvidenceIndex === msgIdx && message.evidence}
+                  {@const toolsBadge = formatProvenanceToolsBadge(
+                    message.toolActivities?.length ?? 0,
+                    message.toolsOffered,
+                  )}
                   <div class="evidence-details" aria-label="Response provenance">
                     <span class="badge" class:public={message.evidence.route === "public-pool"}>
                       Route: {routeLabel(message.evidence.route)}
                     </span>
-                    <span class="badge" class:verified={isVerifiedRemotely(message.evidence)}>
-                      Verification: {verificationLabel(message.evidence.verification)}
+                    <span class="badge" class:verified={isEvidenceVerified(message.evidence)}>
+                      Verification: {evidenceVerificationLabel(message.evidence)}
                     </span>
                     {#if message.shardSummary}
                       <span class="badge sharded">{message.shardSummary}</span>
+                    {/if}
+                    {#if toolsBadge}
+                      <span class="badge">{toolsBadge}</span>
                     {/if}
                     {#if message.evidence.receipt_verified !== null}
                       <span

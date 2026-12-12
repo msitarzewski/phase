@@ -5,8 +5,12 @@ import { describe, test } from "node:test";
 
 import {
   PUBLIC_POOL_DISCLOSURE,
+  buildProvenanceRecord,
   earnedVerification,
+  evidenceVerificationLabel,
   extractLeakedReActToolCall,
+  formatProvenanceToolsBadge,
+  isEvidenceVerified,
   isPublicPoolChat,
   mergeTurnEvidence,
   normalizeEvidence,
@@ -314,5 +318,65 @@ describe("extractLeakedReActToolCall", () => {
       extractLeakedReActToolCall('{"action":"generate_image","action_input":{},"extra":1}', allowed),
       null,
     );
+  });
+});
+
+describe("sharded verification & provenance tool summary", () => {
+  test("locally coordinated sharded replies display Local Coordinator and verified styling", () => {
+    const shardedLocal = evidence("trusted-circle-sharded", "local", null);
+    assert.equal(evidenceVerificationLabel(shardedLocal), "Local Coordinator");
+    assert.equal(isEvidenceVerified(shardedLocal), true);
+
+    const shardedUnknown = evidence("trusted-circle-sharded", "unknown", false);
+    assert.equal(evidenceVerificationLabel(shardedUnknown), "Unverified");
+    assert.equal(isEvidenceVerified(shardedUnknown), false);
+
+    const singleLocal = evidence("local", "local", null);
+    assert.equal(evidenceVerificationLabel(singleLocal), "Local");
+    assert.equal(isEvidenceVerified(singleLocal), false);
+
+    assert.equal(
+      evidenceVerificationLabel(evidence("public-pool", "receipt-verified", true)),
+      "Receipt Verified",
+    );
+    assert.equal(isEvidenceVerified(evidence("public-pool", "receipt-verified", true)), true);
+  });
+
+  test("formatProvenanceToolsBadge covers zero-tool, multi-tool, none-offered, and legacy turns", () => {
+    assert.equal(formatProvenanceToolsBadge(0, 16), "Tools: 0 called (16 offered)");
+    assert.equal(formatProvenanceToolsBadge(2, 16), "Tools: 2 called (16 offered)");
+    assert.equal(formatProvenanceToolsBadge(2, null), "Tools: 2 called");
+    assert.equal(formatProvenanceToolsBadge(0, 0), "Tools: none offered");
+    assert.equal(formatProvenanceToolsBadge(0, null), null);
+  });
+
+  test("buildProvenanceRecord includes sanitized tool counts and invoked names only", () => {
+    const record = buildProvenanceRecord({
+      evidence: evidence("trusted-circle-sharded", "local", null),
+      model: "Qwen 4 35B",
+      shardSummary: "2-GPU Sharded · Metal 30L + pipx CUDA 10L",
+      toolsOffered: 16,
+      toolActivities: [],
+    });
+    assert.deepEqual(record, {
+      route: "trusted-circle-sharded",
+      verification: "local",
+      receipt_verified: null,
+      model: "Qwen 4 35B",
+      sharded_gpus: "2-GPU",
+      tools_offered: 16,
+      tools_called: 0,
+      tools_invoked: [],
+      spec: "phase-receipt:v1",
+    });
+
+    const withTool = buildProvenanceRecord({
+      evidence: evidence("local", "local", null),
+      model: "Qwen 4 35B",
+      toolsOffered: 16,
+      toolActivities: [{ name: "Web Search", status: "done" }],
+    });
+    assert.equal(withTool.tools_called, 1);
+    assert.deepEqual(withTool.tools_invoked, [{ name: "Web Search", status: "done" }]);
   });
 });
