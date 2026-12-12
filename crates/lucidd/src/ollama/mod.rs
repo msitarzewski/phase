@@ -4165,6 +4165,11 @@ struct ProvideToggleRequest {
     make_available_locally: Option<bool>,
     #[serde(default)]
     local_path: Option<String>,
+    /// When `enable == false` and `purge_storage == true`, also unregisters the
+    /// model and deletes LUCID's cached copy under `artifacts/` (never touching
+    /// original LM Studio / Ollama / user folder files).
+    #[serde(default)]
+    purge_storage: bool,
 }
 
 async fn handle_control_provide(
@@ -4202,7 +4207,7 @@ async fn handle_control_provide(
     // Match the approved model to a real read-only discovered file when present
     // (covers Ollama blobs, LM Studio nested dirs, and user-added folders).
     let discovered_match = probe.discovered_models.iter().find(|m| {
-        m.name == model_name
+        m.name.eq_ignore_ascii_case(&model_name)
             || req
                 .local_path
                 .as_deref()
@@ -4215,10 +4220,18 @@ async fn handle_control_provide(
         cfg.onboarding_completed = true;
         if req.enable {
             cfg.providing_enabled = true;
-            if !cfg.approved_provide_models.iter().any(|m| m == &model_name) {
+            if !cfg
+                .approved_provide_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&model_name))
+            {
                 cfg.approved_provide_models.push(model_name.clone());
             }
-            if !cfg.approved_local_models.iter().any(|m| m == &model_name) {
+            if !cfg
+                .approved_local_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&model_name))
+            {
                 cfg.approved_local_models.push(model_name.clone());
             }
             if let Some(found) = discovered_match {
@@ -4232,7 +4245,7 @@ async fn handle_control_provide(
                     && !cfg
                         .approved_model_sources
                         .iter()
-                        .any(|s| s.name == model_name)
+                        .any(|s| s.name.eq_ignore_ascii_case(&model_name))
                 {
                     cfg.approved_model_sources
                         .push(crate::node_config::ApprovedModelSource {
@@ -4244,23 +4257,36 @@ async fn handle_control_provide(
                 }
             }
         } else {
-            cfg.approved_provide_models.retain(|m| m != &model_name);
+            cfg.approved_provide_models
+                .retain(|m| !m.eq_ignore_ascii_case(&model_name));
             // Downloaded starter models stay approved for local use after
             // sharing stops; only Starter Models → Remove withdraws them.
             cfg.approved_model_sources.retain(|s| {
-                s.name != model_name || s.source == crate::starter_models::STARTER_SOURCE
+                !s.name.eq_ignore_ascii_case(&model_name)
+                    || s.source == crate::starter_models::STARTER_SOURCE
             });
+            if req.purge_storage {
+                cfg.approved_local_models
+                    .retain(|m| !m.eq_ignore_ascii_case(&model_name));
+            }
             if cfg.approved_provide_models.is_empty() {
                 cfg.providing_enabled = false;
             }
         }
-        if let Some(local) = req.make_available_locally {
-            if local {
-                if !cfg.approved_local_models.iter().any(|m| m == &model_name) {
-                    cfg.approved_local_models.push(model_name.clone());
+        if !req.purge_storage {
+            if let Some(local) = req.make_available_locally {
+                if local {
+                    if !cfg
+                        .approved_local_models
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&model_name))
+                    {
+                        cfg.approved_local_models.push(model_name.clone());
+                    }
+                } else {
+                    cfg.approved_local_models
+                        .retain(|m| !m.eq_ignore_ascii_case(&model_name));
                 }
-            } else {
-                cfg.approved_local_models.retain(|m| m != &model_name);
             }
         }
         Ok(())
@@ -4364,16 +4390,181 @@ async fn handle_control_provide(
         }
     }
 
+    // Optional cache purge when stopping a non-starter model: unregisters the
+    // model and deletes LUCID's cached copy under `artifacts/` without ever
+    // touching the user's original LM Studio / Ollama / local folder file.
+    let mut purged_cid: Option<String> = None;
+    let mut purged_bytes: u64 = 0;
+    if !req.enable && req.purge_storage {
+        let is_starter = updated.approved_model_sources.iter().any(|s| {
+            s.name.eq_ignore_ascii_case(&model_name)
+                && s.source == crate::starter_models::STARTER_SOURCE
+        });
+        if !is_starter {
+            let mut target_cid: Option<crate::ModelCid> = None;
+            let mut matched_aliases: Vec<String> = Vec::new();
+            for caps in state.registry.local_models_async().await {
+                if caps.model_id.eq_ignore_ascii_case(&model_name)
+                    || caps.model_cid.to_hex().eq_ignore_ascii_case(&model_name)
+                {
+                    target_cid = Some(caps.model_cid);
+                    matched_aliases.push(caps.model_id);
+                }
+            }
+            for inst in state.registry.local_installed_async().await {
+                if inst.model_id.eq_ignore_ascii_case(&model_name)
+                    || inst.model_cid.to_hex().eq_ignore_ascii_case(&model_name)
+                {
+                    if target_cid.is_none() {
+                        target_cid = Some(inst.model_cid);
+                    }
+                    if !matched_aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&inst.model_id))
+                    {
+                        matched_aliases.push(inst.model_id);
+                    }
+                }
+            }
+            if let Some(cid) = target_cid {
+                if let Err(err) = state.registry.withdraw(&cid).await {
+                    tracing::warn!(error = %err, "withdraw failed during model cache purge");
+                }
+                for alias in &matched_aliases {
+                    if let Err(err) = state.registry.withdraw_installed_content(alias).await {
+                        tracing::warn!(error = %err, "withdraw_installed_content failed during cache purge");
+                    }
+                }
+                if let Some(plane) = &state.content_plane {
+                    let _ = plane.persist_installed_catalog().await;
+                }
+                // Only remove the underlying blob if no other local model shares this CID.
+                let still_referenced = state
+                    .registry
+                    .local_models_async()
+                    .await
+                    .iter()
+                    .any(|c| c.model_cid == cid)
+                    || state
+                        .registry
+                        .local_installed_async()
+                        .await
+                        .iter()
+                        .any(|c| c.model_cid == cid);
+                if !still_referenced {
+                    let cid_hex = cid.to_hex();
+                    let store = state.artifact_store.clone();
+                    let verified_dir = state.verified_model_dir.clone();
+                    if let Ok(Ok(freed)) = tokio::task::spawn_blocking(move || {
+                        purge_cached_model_artifacts(
+                            &cid_hex,
+                            store.as_deref(),
+                            verified_dir.as_deref(),
+                        )
+                    })
+                    .await
+                    {
+                        purged_bytes = freed;
+                        purged_cid = Some(cid.to_hex());
+                    }
+                }
+            }
+        }
+    }
+
     control_response(
         StatusCode::OK,
         serde_json::json!({
             "providing_enabled": updated.providing_enabled,
             "approved_provide_models": updated.approved_provide_models,
             "imported_cid": imported_cid,
+            "purged_cid": purged_cid,
+            "purged_bytes": purged_bytes,
             "runtime_ready": probe.runtime.status == "ready",
             "restart_required": req.enable && state.model_dir.is_none() && probe.runtime.status == "ready",
         }),
     )
+}
+
+/// Safely deletes LUCID's own cached files for a single unreferenced `cid_hex`
+/// strictly inside `artifacts/` (`blobs/`, `verified-models/`, `slice-manifests/`,
+/// `model-sources/`). Never follows symlinks and never touches original model files.
+fn purge_cached_model_artifacts(
+    cid_hex: &str,
+    artifact_store: Option<&phase_artifact_server::ArtifactStore>,
+    verified_model_dir: Option<&std::path::Path>,
+) -> anyhow::Result<u64> {
+    if cid_hex.len() != 64 || !cid_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("invalid model CID hex");
+    }
+    let cid_lower = cid_hex.to_ascii_lowercase();
+    let mut freed: u64 = 0;
+
+    // Helper: remove a regular file (never a symlink) and return its size.
+    let remove_regular = |path: &std::path::Path| -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if !meta.file_type().is_file() {
+            return 0;
+        }
+        let size = meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::remove_file(path).is_ok() {
+            size
+        } else {
+            0
+        }
+    };
+
+    if let Some(verified_dir) = verified_model_dir {
+        let gguf = verified_dir.join(format!("{cid_lower}.gguf"));
+        let mmproj = verified_dir.join(format!("{cid_lower}.mmproj.gguf"));
+        let gguf_size = remove_regular(&gguf);
+        let mmproj_size = remove_regular(&mmproj);
+        // Verified `.gguf` is usually hardlinked to `blobs/<xx>/<cid>.bin`; only
+        // count the mmproj here and let `remove_blob` count the main weight bytes
+        // (or fall back to `gguf_size` if no blob existed).
+        freed = freed.saturating_add(mmproj_size);
+        if let Some(artifacts_root) = verified_dir.parent() {
+            let src_json = artifacts_root
+                .join("model-sources")
+                .join(format!("{cid_lower}.json"));
+            freed = freed.saturating_add(remove_regular(&src_json));
+            let manifests_dir = artifacts_root.join("slice-manifests");
+            if let Ok(rd) = std::fs::read_dir(&manifests_dir) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with(&cid_lower) {
+                        freed = freed.saturating_add(remove_regular(&entry.path()));
+                    }
+                }
+            }
+        }
+        if let Some(store) = artifact_store {
+            if let Some(blob_id) = phase_artifact_server::BlobId::from_hex(&cid_lower) {
+                if let Ok(Some(blob_size)) = store.remove_blob(&blob_id) {
+                    freed = freed.saturating_add(blob_size);
+                } else {
+                    freed = freed.saturating_add(gguf_size);
+                }
+            }
+        } else {
+            freed = freed.saturating_add(gguf_size);
+        }
+    } else if let Some(store) = artifact_store {
+        if let Some(blob_id) = phase_artifact_server::BlobId::from_hex(&cid_lower) {
+            if let Ok(Some(blob_size)) = store.remove_blob(&blob_id) {
+                freed = freed.saturating_add(blob_size);
+            }
+        }
+    }
+
+    Ok(freed)
 }
 
 #[derive(Deserialize)]

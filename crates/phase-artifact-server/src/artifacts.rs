@@ -482,6 +482,36 @@ impl ArtifactStore {
         }))
     }
 
+    /// Delete a content-addressed blob strictly inside this store's `blobs/` tree.
+    /// Refuses symlinks and returns the removed file's size in bytes (or `None` if absent).
+    pub fn remove_blob(&self, id: &BlobId) -> Result<Option<u64>> {
+        let path = self.base_dir.join(id.relative_path());
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("stat blob {:?}", path)),
+        };
+        if !meta.file_type().is_file() {
+            anyhow::bail!("refusing to remove non-regular blob path: {:?}", path);
+        }
+        let size = meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&path, perms);
+            }
+        }
+        fs::remove_file(&path).with_context(|| format!("remove blob {:?}", path))?;
+        Ok(Some(size))
+    }
+
     // ------------------------------------------------------------------
     // Hashing helpers
     // ------------------------------------------------------------------

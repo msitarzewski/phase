@@ -818,6 +818,7 @@ impl AppController {
             .state_dir
             .join(format!("control-{}.token", uuid::Uuid::new_v4().simple()));
         write_private_file(&token_path, token.as_bytes())?;
+        prune_stale_control_tokens(&self.state_dir, &token_path);
 
         let tor_proxy = configured_tor_socks5_proxy()?;
         let identity_path = if tor_proxy.is_some() {
@@ -2376,6 +2377,7 @@ async fn set_provide_permission(
     confirm_permission: bool,
     make_available_locally: Option<bool>,
     local_path: Option<String>,
+    purge_storage: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     ctrl.api_post(
@@ -2387,6 +2389,7 @@ async fn set_provide_permission(
             "confirm_permission": confirm_permission,
             "make_available_locally": make_available_locally,
             "local_path": local_path,
+            "purge_storage": purge_storage.unwrap_or(false),
         }),
         Duration::from_secs(120),
     )
@@ -4743,6 +4746,37 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Prunes abandoned `control-*.token` files older than 24 hours inside
+/// `state_dir` (never follows symlinks and never touches `keep_path`).
+fn prune_stale_control_tokens(state_dir: &Path, keep_path: &Path) {
+    let cutoff = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_path {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("control-") && name.ends_with(".token")) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().is_ok_and(|age| age >= cutoff) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String> {

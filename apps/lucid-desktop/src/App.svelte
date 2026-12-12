@@ -1473,6 +1473,32 @@
     }
   }
 
+  async function handlePurgeModelCache(model: ModelEntry) {
+    try {
+      busy = true;
+      errorBanner = null;
+      const res = await lucidApi.setProvidePermission(
+        model.name,
+        false,
+        false,
+        false,
+        model.local_path,
+        true
+      );
+      await refresh();
+      const freed = res.purged_bytes ?? 0;
+      showToast(
+        freed > 0
+          ? `Removed ${model.name} from LUCID cache (freed ${formatBytes(freed)}). Original file untouched.`
+          : `Removed ${model.name} from LUCID.`
+      );
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
   let lumenOnboardProbed = $state(false);
   $effect(() => {
     if (showOnboarding && !overview?.status.tor_socks5_active && !lumenOnboardProbed) {
@@ -4572,6 +4598,22 @@
                   {selectedModel.providing ? "Stop Providing" : "Provide…"}
                 </button>
               </div>
+              {#if selectedModel.on_device && selectedModel.source === "local" && selectedModel.cid && !starterStatus?.models.some((s) => s.id.toLowerCase() === selectedModel?.name.toLowerCase())}
+                <div class="permission-row">
+                  <div>
+                    <div class="permission-title">LUCID Verified Cache</div>
+                    <div class="muted small">
+                      Frees LUCID's verified copy under Application Support — never touches your original LM Studio or Ollama file.
+                    </div>
+                  </div>
+                  <button
+                    disabled={busy}
+                    onclick={() => selectedModel && void handlePurgeModelCache(selectedModel)}
+                  >
+                    Remove from Cache
+                  </button>
+                </div>
+              {/if}
             {/if}
           </section>
 

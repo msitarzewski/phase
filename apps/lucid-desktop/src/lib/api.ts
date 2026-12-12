@@ -228,6 +228,8 @@ export interface ProvideResponse {
   approved_provide_models: string[];
   runtime_ready: boolean;
   restart_required: boolean;
+  purged_cid?: string | null;
+  purged_bytes?: number;
 }
 
 /** One pinned, SHA-256-verified starter text + vision model (lucidd catalog). */
@@ -914,7 +916,8 @@ export const lucidApi = {
     enable: boolean,
     confirmPermission: boolean,
     makeAvailableLocally?: boolean,
-    localPath?: string | null
+    localPath?: string | null,
+    purgeStorage?: boolean
   ) =>
     invoke<ProvideResponse>("set_provide_permission", {
       modelName,
@@ -922,6 +925,7 @@ export const lucidApi = {
       confirmPermission,
       makeAvailableLocally: makeAvailableLocally ?? null,
       localPath: localPath ?? null,
+      purgeStorage: purgeStorage ?? false,
     }),
   pullModel: (model: string, cid?: string | null) =>
     invoke<{ status: string; model_id: string; cid: string; size_bytes: number }>("pull_model", {

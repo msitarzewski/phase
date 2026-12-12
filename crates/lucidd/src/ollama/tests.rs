@@ -5752,3 +5752,105 @@ async fn pairing_http_shapes_and_discoverability_round_trip() {
     assert_eq!(snapshot["sessions"][0]["state"], "cancelled");
     assert!(snapshot["sessions"][0]["code"].is_null());
 }
+
+#[test]
+fn purge_cached_model_artifacts_removes_only_lucid_owned_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let artifacts = tmp.path().join("artifacts");
+    let store = phase_artifact_server::ArtifactStore::new(artifacts.clone()).unwrap();
+    let verified_dir = artifacts.join("verified-models");
+    let manifests_dir = artifacts.join("slice-manifests");
+    let sources_dir = artifacts.join("model-sources");
+    std::fs::create_dir_all(&verified_dir).unwrap();
+    std::fs::create_dir_all(&manifests_dir).unwrap();
+    std::fs::create_dir_all(&sources_dir).unwrap();
+
+    // Original user model file outside artifacts/ must remain untouched.
+    let external_orig = tmp.path().join("Original-LMStudio.gguf");
+    std::fs::write(&external_orig, b"original-weights").unwrap();
+
+    let payload = b"GGUF\x03\x00\x00\x00test-model-bytes-for-cache-purge";
+    let blob_id = store.add_blob(payload).unwrap();
+    let cid_hex = blob_id.as_str().to_owned();
+    std::fs::write(verified_dir.join(format!("{cid_hex}.gguf")), payload).unwrap();
+    std::fs::write(
+        verified_dir.join(format!("{cid_hex}.mmproj.gguf")),
+        b"mmproj",
+    )
+    .unwrap();
+    std::fs::write(manifests_dir.join(format!("{cid_hex}.json")), b"{}").unwrap();
+    std::fs::write(sources_dir.join(format!("{cid_hex}.json")), b"{}").unwrap();
+
+    let freed = purge_cached_model_artifacts(&cid_hex, Some(&store), Some(&verified_dir)).unwrap();
+    assert!(freed >= (payload.len() + b"mmproj".len()) as u64);
+    assert!(store.get_blob_path(&blob_id).is_none());
+    assert!(!verified_dir.join(format!("{cid_hex}.gguf")).exists());
+    assert!(!verified_dir.join(format!("{cid_hex}.mmproj.gguf")).exists());
+    assert!(!manifests_dir.join(format!("{cid_hex}.json")).exists());
+    assert!(!sources_dir.join(format!("{cid_hex}.json")).exists());
+    assert!(
+        external_orig.exists(),
+        "original user model outside artifacts/ must never be touched"
+    );
+}
+
+#[tokio::test]
+async fn control_provide_stop_matches_mixed_case_models_case_insensitively() {
+    use serde_json::json;
+
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+
+    // Enable MixedCase model (as discovered from LM Studio).
+    let enable_resp = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/provide",
+        Some(&token),
+        Some(json!({
+            "model_name": "Qwen3.6-35B-A3B-Q4_K_M",
+            "enable": true,
+            "confirm_permission": true,
+            "make_available_locally": true,
+        })),
+    )
+    .await;
+    assert_eq!(enable_resp.status, StatusCode::OK);
+    let enabled_body = enable_resp.json();
+    assert_eq!(enabled_body["providing_enabled"], true);
+    assert_eq!(
+        enabled_body["approved_provide_models"],
+        json!(["Qwen3.6-35B-A3B-Q4_K_M"])
+    );
+
+    // Stop providing using the worker's canonical lowercase model_id.
+    let stop_resp = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/provide",
+        Some(&token),
+        Some(json!({
+            "model_name": "qwen3.6-35b-a3b-q4_k_m",
+            "enable": false,
+            "confirm_permission": false,
+            "make_available_locally": true,
+        })),
+    )
+    .await;
+    assert_eq!(stop_resp.status, StatusCode::OK);
+    let stopped_body = stop_resp.json();
+    assert_eq!(
+        stopped_body["approved_provide_models"],
+        json!([]),
+        "MixedCase model must be removed when stopped with lowercase canonical name"
+    );
+    assert_eq!(stopped_body["providing_enabled"], false);
+
+    // Persisted node.toml must not contain lowercase duplicate in approved_local_models.
+    let persisted =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap()
+            .snapshot();
+    assert!(persisted.approved_provide_models.is_empty());
+    assert_eq!(persisted.approved_local_models.len(), 1);
+}

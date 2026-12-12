@@ -1324,7 +1324,12 @@ async fn chat(
             return response;
         }
     };
-    if input.web_search && !input.compact {
+    let web_grounding_prompt = if input.web_search && !input.compact {
+        resolve_web_grounding_prompt(&input.messages)
+    } else {
+        None
+    };
+    if web_grounding_prompt.is_some() {
         if let Err(seconds) = state.admit_web(ip) {
             drop(lease);
             let mut response = error(
@@ -1373,15 +1378,16 @@ async fn chat(
     } else {
         compute_gateway_helpers(&last_user_text, chrono::Utc::now())
     };
-    if input.web_search && !input.compact {
-        let last_user = last_user_text.as_str();
-        if !last_user.trim().is_empty() {
+    if let Some(ground_query) = web_grounding_prompt.as_deref() {
+        if !ground_query.trim().is_empty() {
             let web_deadline = deadline.min(Instant::now() + WEB_GROUNDING_BUDGET);
             match timeout_at(web_deadline, state.web_lookup_slots.acquire()).await {
                 Ok(Ok(permit)) => {
                     let grounded = timeout_at(
                         web_deadline,
-                        state.web_grounder.ground(last_user, byok_search.as_ref()),
+                        state
+                            .web_grounder
+                            .ground(ground_query, byok_search.as_ref()),
                     )
                     .await;
                     drop(permit);
@@ -2513,6 +2519,199 @@ fn build_search_query(prompt: &str) -> String {
         .join(" ");
     let clean: String = stripped.chars().filter(|c| !c.is_control()).collect();
     truncate_chars(clean.trim(), MAX_WEB_QUERY_CHARS)
+}
+
+fn has_explicit_search_cue(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "search the web",
+        "search the internet",
+        "search online",
+        "look up",
+        "look it up",
+        "check online",
+        "check the web",
+        "fact check",
+        "fact-check",
+        "use the web",
+        "from the web",
+        "current events",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "search"
+                    | "lookup"
+                    | "google"
+                    | "browse"
+                    | "internet"
+                    | "online"
+                    | "latest"
+                    | "news"
+                    | "today"
+                    | "current"
+                    | "price"
+                    | "weather"
+                    | "sources"
+                    | "citations"
+                    | "verify"
+            )
+        })
+}
+
+fn is_retry_search_followup(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    const RETRY_PHRASES: &[&str] = &[
+        "try again",
+        "search again",
+        "look again",
+        "check again",
+        "retry",
+        "search the internet again",
+        "search the web again",
+    ];
+    RETRY_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+fn is_pure_transform_followup(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if has_explicit_search_cue(&lower) {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "rewrite",
+        "rephrase",
+        "reword",
+        "make it shorter",
+        "make that shorter",
+        "make it longer",
+        "make that longer",
+        "make it funnier",
+        "make that funnier",
+        "make it more",
+        "make that more",
+        "make it less",
+        "summarize that",
+        "summarize this",
+        "shorten that",
+        "shorten this",
+        "expand on",
+        "elaborate on",
+        "translate that",
+        "translate this",
+        "format that",
+        "format this",
+        "format as",
+        "turn that into",
+        "turn this into",
+        "convert that",
+        "convert this",
+        "proofread",
+        "polish that",
+        "polish this",
+        "fix the grammar",
+        "fix grammar",
+        "change the tone",
+        "in a more",
+        "continue",
+        "go on",
+        "keep going",
+        "explain that",
+        "explain this",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // Short acknowledgements / pleasantries with no question mark.
+    !lower.contains('?')
+        && matches!(
+            lower.trim_end_matches(['!', '.', ',']),
+            "thanks"
+                | "thank you"
+                | "cool"
+                | "nice"
+                | "awesome"
+                | "great"
+                | "ok"
+                | "okay"
+                | "got it"
+        )
+}
+
+/// Decides whether a Web-enabled turn should actually run gateway search/fetch
+/// and what prompt text to ground against:
+/// - Explicit `https://` URLs always ground.
+/// - Retry follow-ups ("search the internet, try again") carry forward the
+///   previous substantive user turn instead of searching the meta-instruction.
+/// - Pure transform/rewrite follow-ups ("rewrite that", "make it shorter") in
+///   an existing thread skip unnecessary web lookups.
+fn resolve_web_grounding_prompt(messages: &[ChatMessage]) -> Option<String> {
+    let last_idx = messages.iter().rposition(|m| m.role == "user")?;
+    let last = messages[last_idx].content.trim();
+    if last.is_empty() {
+        return None;
+    }
+    if !extract_explicit_https_urls(last).is_empty() {
+        return Some(last.to_owned());
+    }
+    let has_prior_context = messages[..last_idx].iter().any(|m| m.role == "assistant");
+    if has_prior_context && is_retry_search_followup(last) {
+        if let Some(prev) = messages[..last_idx].iter().rev().find(|m| {
+            m.role == "user"
+                && !m.content.trim().is_empty()
+                && !is_retry_search_followup(&m.content)
+                && !is_pure_transform_followup(&m.content)
+        }) {
+            return Some(prev.content.trim().to_owned());
+        }
+    }
+    if has_prior_context && is_pure_transform_followup(last) {
+        return None;
+    }
+    Some(last.to_owned())
+}
+
+/// When the user includes an explicit URL *and* a multi-keyword research request
+/// (e.g. "Find 10 examples of well performing TikTok videos ... to promote https://..."),
+/// run web search alongside the direct URL fetch instead of fetch-only.
+fn should_also_search_with_urls(stripped_query: &str) -> bool {
+    let keywords = extract_search_keywords(stripped_query);
+    if keywords.len() < 4 {
+        return false;
+    }
+    let lower = stripped_query.to_ascii_lowercase();
+    const RESEARCH_CUES: &[&str] = &[
+        "find ",
+        "examples",
+        "example ",
+        "compare",
+        "comparison",
+        "competitor",
+        "competing",
+        "alternative",
+        "versus",
+        " vs ",
+        "best ",
+        "top ",
+        "trending",
+        "popular",
+        "well performing",
+        "well-performing",
+        "highest performing",
+        "search",
+        "latest",
+        "reviews",
+        "benchmarks",
+    ];
+    RESEARCH_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 fn is_news_query(query: &str) -> bool {
@@ -3798,9 +3997,12 @@ impl WebGrounder for LiveWebGrounder {
         }
 
         // If the user explicitly supplied HTTPS URL(s) and we fetched them cleanly,
-        // ground solely on those pages without polluting sources with unrelated searches.
+        // keep fetch-only for simple URL lookups ("summarize https://..."), but run
+        // hybrid search + fetch when the remaining prompt also asks a real research
+        // question (e.g. "Find 10 examples of ... to promote https://...").
         let query = build_search_query(user_prompt);
-        let run_search = sources.is_empty() && !query.is_empty();
+        let run_search =
+            !query.is_empty() && (sources.is_empty() || should_also_search_with_urls(&query));
         if run_search {
             let keywords = extract_search_keywords(&query);
             let news_intent = is_news_query(&query);
@@ -4347,5 +4549,62 @@ mod tests {
         assert_eq!(balancer.lock().in_flight("qwen3-14b"), 1);
         drop(b);
         assert!(balancer.lock().in_flight.is_empty());
+    }
+
+    #[test]
+    fn web_search_triage_skips_rewrites_and_carries_forward_retries() {
+        let msg = |role: &str, content: &str| ChatMessage {
+            role: role.to_owned(),
+            content: content.to_owned(),
+        };
+        // Turn 4 rewrite skips search completely.
+        let rewrite_thread = vec![
+            msg("user", "Tell me about GPT 6.3 Astra"),
+            msg("assistant", "GPT 6.3 Astra is a new model..."),
+            msg(
+                "user",
+                "Use the whimsy injector agent to rewrite that, please :)",
+            ),
+        ];
+        assert_eq!(resolve_web_grounding_prompt(&rewrite_thread), None);
+
+        // Turn 2 retry carries forward Turn 1's actual topic.
+        let retry_thread = vec![
+            msg(
+                "user",
+                "Please write about GPT 6.3 Astra for the AGI Pilled.",
+            ),
+            msg("assistant", "I could not find GPT 6.3 Astra."),
+            msg(
+                "user",
+                "Search the internet, try again. You are not in a frontier model harness.",
+            ),
+        ];
+        assert_eq!(
+            resolve_web_grounding_prompt(&retry_thread).as_deref(),
+            Some("Please write about GPT 6.3 Astra for the AGI Pilled.")
+        );
+
+        // Explicit URL always grounds even in a follow-up.
+        let url_thread = vec![
+            msg("user", "Tell me about GPT 6.3 Astra"),
+            msg("assistant", "No evidence found."),
+            msg(
+                "user",
+                "Try this: https://openai.com/index/introducing-gpt-6-3-astra/",
+            ),
+        ];
+        assert_eq!(
+            resolve_web_grounding_prompt(&url_thread).as_deref(),
+            Some("Try this: https://openai.com/index/introducing-gpt-6-3-astra/")
+        );
+
+        // Hybrid URL + research query runs search alongside explicit URL fetch.
+        assert!(should_also_search_with_urls(
+            "Find 10 examples of well performing TikTok videos and write a compelling competing scene to promote"
+        ));
+        // Simple URL summary stays fetch-only.
+        assert!(!should_also_search_with_urls("Summarize this page"));
+        assert!(!should_also_search_with_urls("Try this:"));
     }
 }

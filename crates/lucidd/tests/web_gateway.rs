@@ -809,6 +809,7 @@ async fn web_gateway_events_emits_initial_sanitized_catalog_snapshot() {
 struct StubWebGrounder {
     bundle: Result<WebGrounding, GatewayError>,
     seen_byok: Mutex<Vec<Option<ByokSearchConfig>>>,
+    seen_prompts: Mutex<Vec<String>>,
 }
 
 impl StubWebGrounder {
@@ -816,6 +817,7 @@ impl StubWebGrounder {
         Self {
             bundle,
             seen_byok: Mutex::new(Vec::new()),
+            seen_prompts: Mutex::new(Vec::new()),
         }
     }
 }
@@ -824,9 +826,13 @@ impl StubWebGrounder {
 impl WebGrounder for StubWebGrounder {
     async fn ground(
         &self,
-        _user_prompt: &str,
+        user_prompt: &str,
         byok: Option<&ByokSearchConfig>,
     ) -> Result<WebGrounding, GatewayError> {
+        self.seen_prompts
+            .lock()
+            .unwrap()
+            .push(user_prompt.to_owned());
         self.seen_byok.lock().unwrap().push(byok.cloned());
         self.bundle.clone()
     }
@@ -1880,4 +1886,68 @@ async fn web_gateway_compact_uses_server_prompt_strips_system_and_caps_tokens() 
         .iter()
         .any(|m| m.content.contains("client system override attempt")));
     assert!(!reqs[0].messages[0].content.contains("[Active Specialist:"));
+}
+
+#[tokio::test]
+async fn web_gateway_skips_search_on_rewrites_and_carries_forward_retry_queries() {
+    let mock = Arc::new(MockBackend::default());
+    let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
+        sources: vec![WebSource {
+            title: "Result".into(),
+            url: "https://example.org/astra".into(),
+            host: "example.org".into(),
+            kind: "search".into(),
+        }],
+        context_text: "Verified excerpt about GPT 6.3 Astra.".into(),
+        notice: None,
+        provider_label: Some("Brave".into()),
+    })));
+    let state = WebGatewayState::new(mock, WebGatewayConfig::default())
+        .unwrap()
+        .with_web_grounder(grounder.clone());
+    let router = build_web_gateway_router(state);
+
+    // 1. Pure rewrite follow-up with web_search=true skips grounding entirely.
+    let resp = post(
+        &router,
+        IP,
+        json!({
+            "model": "public-model",
+            "web_search": true,
+            "messages": [
+                {"role": "user", "content": "Tell me about GPT 6.3 Astra"},
+                {"role": "assistant", "content": "Here is an overview..."},
+                {"role": "user", "content": "Use the whimsy injector agent to rewrite that, please :)"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert!(
+        grounder.seen_prompts.lock().unwrap().is_empty(),
+        "rewrite follow-up must not trigger web search"
+    );
+
+    // 2. Retry follow-up carries forward the prior substantive user turn.
+    let resp = post(
+        &router,
+        IP,
+        json!({
+            "model": "public-model",
+            "web_search": true,
+            "messages": [
+                {"role": "user", "content": "Write about GPT 6.3 Astra"},
+                {"role": "assistant", "content": "Not found."},
+                {"role": "user", "content": "Search the internet, try again."},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(
+        grounder.seen_prompts.lock().unwrap().as_slice(),
+        &["Write about GPT 6.3 Astra".to_owned()]
+    );
 }
