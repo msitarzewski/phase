@@ -10,30 +10,30 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
   <p class="tagline">Simple, signed installers for Mac, Windows, and Linux.</p>
   <p class="lede">Pick your computer below, download the installer, and open LUCID. No account to create, no subscription, and every download is automatically checked to make sure it has not been tampered with.</p>
   <div class="cta">
-    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.5">Download LUCID v0.3.5</a>
+    <a class="button primary" href="https://github.com/msitarzewski/phase/releases/tag/v0.3.6">Download LUCID v0.3.6</a>
     <a class="button" href="https://chat.phasebased.net/">Try Web Chat</a>
     <a class="button" href="help/install.html">Step-by-step install guide</a>
     <a class="button" href="help/first-chat.html">Your first chat</a>
   </div>
-  <p class="facts">Latest stable release: v0.3.5 · Apple-notarized Mac · Microsoft-signed Windows · Linux · Multi-region relays &amp; localized web gateways (US + EU)</p>
+  <p class="facts">Latest stable release: v0.3.6 · Apple-notarized Mac (Apple Silicon + Intel) · Microsoft-signed Windows · Linux · Multi-region relays &amp; localized web gateways (US + EU)</p>
 </header>
 
 <section class="band" id="downloads">
   <h2>Choose your computer</h2>
-  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.5</code></strong> (<a href="#v035">read what's new in <code>v0.3.5</code></a>).</p>
+  <p class="intro">Most people should pick the <strong>Desktop app</strong> for a clean chat window and built-in updates. Power users running headless servers can use the command-line installer. Latest stable release: <strong><code>v0.3.6</code></strong> (<a href="#v036">read what's new in <code>v0.3.6</code></a>).</p>
 
   <div class="grid">
     <div class="card">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg></span>
       <h3>Mac (Apple Silicon) <span class="pill ok">Desktop + CLI</span></h3>
-      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.5_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
+      <p>For M1–M5 Macs running macOS 14 or newer. Download <code>LUCID_0.3.6_aarch64.dmg</code> from GitHub Releases and drag <strong>LUCID</strong> into Applications, or run this one-line installer in Terminal:</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app</code></div>
     </div>
 
     <div class="card">
       <span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg></span>
       <h3>Mac (Intel) <span class="pill">Consumer-First</span></h3>
-      <p><strong>Chat, Trusted Circle, and Public Pool</strong> for Intel Macs running macOS 14 or newer. Your Intel Mac uses the models on your other devices or the community pool, with no model downloads. Intel builds (<code>LUCID_&lt;version&gt;_x64.dmg</code>) arrive with the next release after <code>v0.3.5</code>; the same one-line installer picks the right Mac build automatically:</p>
+      <p><strong>Chat, Trusted Circle, and Public Pool</strong> for Intel Macs running macOS 14 or newer. Your Intel Mac uses the models on your other devices or the community pool, with no model downloads. Download <code>LUCID_0.3.6_x64.dmg</code> from GitHub Releases, or run the same one-line installer (picks the right Mac build automatically):</p>
       <div class="cmd-box"><code>curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app</code></div>
     </div>
 
@@ -72,10 +72,23 @@ description: Get LUCID for Mac, Windows, or Linux in under a minute. Signed inst
 
 <section class="band" id="release-notes">
   <h2>Release notes</h2>
-  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.5</code></strong> (Latest Stable Release) and earlier <code>v0.3.4</code> / <code>v0.3.3</code> / <code>v0.3.2</code> / <code>v0.3.1</code> / <code>v0.3.0</code> / <code>v0.2.0</code> milestones.</p>
+  <p class="intro">Plain-language highlights for <strong>LUCID <code>v0.3.6</code></strong> (Latest Stable Release) and earlier <code>v0.3.5</code> / <code>v0.3.4</code> / <code>v0.3.3</code> / <code>v0.3.2</code> / <code>v0.3.1</code> / <code>v0.3.0</code> / <code>v0.2.0</code> milestones.</p>
+
+  <article class="release-entry" id="v036">
+    <h3>LUCID <code>v0.3.6</code> <span class="pill ok">Latest Stable Release · v0.3.6</span></h3>
+    <p class="release-meta">Published GitHub Release (Apple-notarized Apple Silicon &amp; Intel Mac · Microsoft-signed Windows · Linux) · December 2026</p>
+    <p>Opt-in on-device WebGPU co-pilot for Web Chat, zero-copy APFS &amp; Linux reflink model imports, Intel Mac consumer-first builds, mobile keyboard polish, and Phase Boot Step 2 hardening:</p>
+    <ul class="list">
+      <li><strong>Opt-in Enhanced Web Chat (Local WebGPU Co-Pilot):</strong> Strictly off by default with zero CSP regression on standard <code>/</code> (and zero third-party network traffic for standard/Tor users). Opting in mounts a CSP-isolated <code>/enhanced-copilot</code> runtime supporting Chrome/Edge's built-in AI or a local WebGPU model (<code>Qwen3 0.6B</code> / <code>Qwen2.5 0.5B</code> / <code>SmolLM2 360M</code>) for pre-send PII &amp; secret redaction, multi-turn search triage and query rewriting, 100% local conversation compaction, and subtle <code>$agent</code> suggestions.</li>
+      <li><strong>Zero-Copy APFS <code>clonefile</code> &amp; Linux <code>--reflink=always</code> Model Imports:</strong> Importing local LM Studio or Ollama GGUF files into LUCID's content-addressed artifact store now uses copy-on-write cloning (with full TOCTOU-safe SHA-256 verification on the cloned snapshot and automatic streaming fallback for Finder-locked files or cross-volume sources), eliminating hundreds of gigabytes of duplicate SSD usage.</li>
+      <li><strong>Intel Mac (<code>x86_64</code>) Consumer-First Builds:</strong> Ships Apple-notarized <code>LUCID_0.3.6_x64.dmg</code>, Desktop <code>.app.zip</code>, and CLI bundles with Rosetta-aware installer detection, full Mach-O architecture checks in the self-updater, and tailored Consumer-First onboarding for Chat, Trusted Circle, and Public Pool access without local GPU weights.</li>
+      <li><strong>Mobile / iPhone Keyboard Layout Polish:</strong> Locks Web Chat to <code>visualViewport</code> height when the on-screen keyboard opens, keeps the composer controls on a single horizontal row so Send never wraps, and switches the <code>$agent</code> popover to compact single-line rows so nothing clips off-screen.</li>
+      <li><strong>Phase Boot Step 2 Verification &amp; Hardening:</strong> Hardened <code>init</code> (strict no-write Private enforcement, fail-closed signature and SHA-256 checks before <code>kexec</code>, no external probe leaks), <code>phase-verify</code> (<code>verify_strict</code>, weak-key rejection, outer-vs-signed binding, <code>--not-before</code> build-epoch replay floor), and reproducible x86_64/arm64 VM smoke verification.</li>
+    </ul>
+  </article>
 
   <article class="release-entry" id="v035">
-    <h3>LUCID <code>v0.3.5</code> <span class="pill ok">Latest Stable Release · v0.3.5</span></h3>
+    <h3>LUCID <code>v0.3.5</code> <span class="pill">Previous stable · v0.3.5</span></h3>
     <p class="release-meta">Published GitHub Release (Apple-notarized Mac · Microsoft-signed Windows · Linux) · December 2026</p>
     <p>Smarter Web Chat search triage, mobile/fold keyboard polish, and Desktop model storage hygiene:</p>
     <ul class="list">
