@@ -1,12 +1,19 @@
 # Active Context: Current Sprint
 
 **Last Updated**: 2026-12-12
-**Sprint**: **`LUCID v0.3.3` Stable Release + Phase 2 Brain-Dead Joining & Sharing + Pre-`v0.3.3` Dual-Model Trust Hardening Wave + US/EU Gateway Rollout**
-**Status**: **Signed & Apple-notarized `LUCID v0.3.3` (`fbd64ce`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and official SHA-256-verified `v0.3.3` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships Phase 2 Brain-Dead Joining & Sharing (`439b1ae`: Nearby on Wi-Fi mDNS 3-round commit-then-reveal 6-digit SAS + short spoken remote CPace codes with atomic 3-attempt burn; 0 new `Cargo.lock` packages), the full dual-model (`GPT-6.3-Astra High` + `Claude Opus 5.5`) Trust Hardening wave (`2abe8a8`: 25 files across `phase-net`, `lucidd`, `web_gateway`, and `lucid-desktop`), and live-verified `v0.3.3` gateway security & `100%` `receipt_verified` `Auto` load balancing (both cloud relays' `identity.key` preserved unchanged).
+**Sprint**: **`LUCID v0.3.4` Stable Release — Pinned Agency Agents `$typeahead` (Desktop + Web Chat) & Web Chat Auto-Compaction**
+**Status**: **Signed & Apple-notarized `LUCID v0.3.4` (`0bd8372`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and official SHA-256-verified `v0.3.4` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships deterministic Agency Agents snapshot & `$agent` specialist typeahead across Desktop Chat and Web Chat (`66d9903`, pinned `msitarzewski/agency-agents@dca2ec4dfad6`, 283 agents / 18 divisions, 0 new crates) plus server-controlled Web Chat auto-compaction + sliding-window fallback (`36` messages / `32,768` chars, both cloud relays' `identity.key` preserved unchanged).
 
 ---
 
 ## Current Focus
+
+### `v0.3.4` Agency Agents `$typeahead` & Web Chat Auto-Compaction (`66d9903` → `0bd8372`, 2026-12-12)
+
+- **Deterministic Snapshot & Squish Pipeline (`scripts/sync-agency-agents.py`):** Pinned `msitarzewski/agency-agents@dca2ec4dfad6` (MIT), distilling 283 agents across 18 divisions from `4.14 MB` raw markdown to `429 KB` (`~131 KB` gzipped, avg `1,080` chars / max `1,190` chars per prompt, 10 featured picks, strict boundary/prompt-injection lint, zero emojis) into byte-identical `crates/lucidd/assets/agency_agents.json` and `apps/lucid-desktop/src/lib/generated/agencyAgents.json` (verified offline via `--check`).
+- **Web Gateway & Web Chat (`web_gateway.rs`, `web_gateway.html`):** Added `GET /api/gateway/agents` (metadata-only index, `~36 KB` gzipped, zero prompts sent to browsers), fail-closed `"agent": "<slug>"` server-side persona injection (`400` on unknown slugs), raised limits to `36` messages / `32,768` chars (`128 KiB` body), added server-controlled `"compact": true` turns (`COMPACT_SYSTEM_PROMPT`, `768` max tokens, strips client `system` roles), pure-DOM (`0 innerHTML`) `$` typeahead popover + persistent swappable chip (persisted in IndexedDB), and browser auto-compaction at ~80% with collapsible divider and automatic sliding-window fallback.
+- **LUCID Desktop (`agencyAgents.ts`, `ChatPanel.svelte`, `agencyAgents.test.ts`):** Matching `$` typeahead popover, persistent composer chip, `$` tray picker, direct leading `$slug` send, working across Local, Trusted Circle, and Public Pool chats (**204/204** Desktop tests, `svelte-check` 0/0, `web_gateway` **34/34**).
+- **Signed & Apple-Notarized `LUCID v0.3.4` (`0bd8372`) & Live US/EU Rollout:** `Release Bundles` (`48942791862`), `CI` (`48942791924`), and `Website` (`48942791882`) all green; macOS artifacts notarized + stapled (`10/10` assets + unified `SHA256SUMS.txt`); rolled out SHA-256-verified `lucidd 0.3.4` to US East & EU Frankfurt with both relays' `identity.key` preserved unchanged.
 
 ### `v0.3.3` Stable Release, Phase 2 Pairing & Dual-Model Trust Hardening (`439b1ae` → `fbd64ce`, 2026-12-11 → 2026-12-12)
 
@@ -23,13 +30,19 @@
   - `Release Bundles` (`48928968786`), `CI` (`48928968440`), and `Website` (`48928968466`) all green; macOS artifacts Developer ID signed, Apple-notarized, and stapled via `scripts/sign-macos-release.sh`, unified `SHA256SUMS.txt` regenerated across all 9 bundles (10/10 assets published live).
   - Upgraded both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) `lucidd-web-gateway.service` binaries to SHA-256-verified `lucidd 0.3.3` with both cloud relays' `identity.key` verified byte-for-byte unchanged; verified live `COOP`/`CORP`/`Permissions-Policy`, `415`/`403` CSRF, linear parsers, multilingual UTF-8 + `-5 + 3 = -2` helper, and `bench-gateway.py --model auto` `100%` `receipt_verified` across both regions.
 - **Next Active Roadmap Tracks:**
-  1. **Phase Boot Step 2:** Linux VM image rebuild & Phase Boot renewal track (independent of LUCID public distribution).
-  2. **Pinned Keep-Warm (`pinned_cluster_models`) for Dedicated Mini-Farms & Always-Warm Public Pool Serving:**
+  1. **Model Storage Hygiene & `Stop Providing` Fix (High-Priority Polish):**
+     - Fix case-sensitive `approved_provide_models` / `approved_model_sources` removal in `handle_control_provide` (`crates/lucidd/src/ollama/mod.rs:4247-4252`, where MixedCase LM Studio entries silently survived lowercase `model_id` stop requests) and deduplicate `approved_local_models` case-insensitively.
+     - Add explicit `"Remove from LUCID storage"` / unreferenced `artifacts/blobs/` + `verified-models/` + `slice-manifests/` + `model-sources/` cleanup (never touching original `~/.lmstudio` or `~/.ollama` files), plus macOS APFS `clonefile` copy-on-write on local GGUF imports so verified copies cost `0` extra SSD bytes, and stale `control-*.token` pruning on Desktop launch.
+  2. **Intel Mac (`x86_64-apple-darwin`) Consumer-First Build:**
+     - Cross-compile `x86_64-apple-darwin` `lucidd` + `LUCID.app` right on the existing Apple Silicon CI runner (no deprecated Intel runner needed) and sign/notarize via `scripts/sign-macos-release.sh`.
+     - Follow the Windows/Consumer precedent: default onboarding on Intel Macs to **Consumer / Join a Circle / Public Pool** (full Desktop Chat, `$agent` specialists, MCP tools, Capability Mesh consumption, and PLASM WASM CPU work) without maintaining deprecated upstream `macos-x64` Metal `llama-server` binaries; bare-metal compute on older Intel Macs stays served by **Phase Boot** on Linux.
+  3. **Phase Boot Step 2:** Linux VM image rebuild & Phase Boot renewal track (independent of LUCID public distribution).
+  4. **Pinned Keep-Warm (`pinned_cluster_models`) for Dedicated Mini-Farms & Always-Warm Public Pool Serving:**
      - Keep warm-only (`is_warm_cluster_instance`) as the safe default for daily drivers so strangers can never cold-load or evict active work.
      - Add explicit operator-configured `pinned_cluster_models` (CLI/config + Desktop pin toggle in Models / Cluster): auto-hydrates pinned sharded models across the Trusted Circle on boot / quorum-ready, exempts them from `idle_unload_timeout` (with automatic re-warm on helper rejoin), and keeps them continuously advertised to the Public Pool (when `public_donate_cluster_models` + helper consent are enabled) with zero cold-start TTFT and zero thrashing attack surface.
      - *Optional follow-on:* Dedicated Farm On-Demand (`allow_public_cluster_cold_load`, default-OFF) with minimum residency cooldown (e.g. 15–30 min) and single-flight admission so unattended multi-GPU mini-farms can serve multiple large models safely.
-  3. **Cross-Gateway Load & Hardening:** Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination.
-  4. **Cross-Platform & Verification Tracks:** Native Windows/Linux LUMEN ACL qualification; independent correctness-evidence validator seam; Linux ARM64 VM qualification; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user); QR pairing code parked until mobile exists.
+  5. **Cross-Gateway Load & Hardening:** Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination.
+  6. **Cross-Platform & Verification Tracks:** Native Windows/Linux LUMEN ACL qualification; independent correctness-evidence validator seam; Linux ARM64 VM qualification; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user); QR pairing code parked until mobile exists.
 
 ### `v0.3.2` Release, Phase 1 Brain-Dead Joining & Sharing, 4-Tier E2E Eval & Post-`v0.3.2` Polish (`299c2bd` → `69f2b6c`, 2026-12-11)
 

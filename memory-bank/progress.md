@@ -1,12 +1,19 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
 **Last Updated**: 2026-12-12
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + **LUCID `v0.3.3` Stable (`fbd64ce`)**
-**Phase**: **Signed & Apple-notarized `LUCID v0.3.3` (`fbd64ce`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and SHA-256-verified `v0.3.3` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships Phase 2 Brain-Dead Joining & Sharing (`439b1ae`: Nearby Wi-Fi mDNS 3-round commit-then-reveal 6-digit SAS + short spoken remote CPace codes with 3-attempt burn) and the full dual-model (`GPT-6.3-Astra High` + `Claude Opus 5.5`) Pre-`v0.3.3` Trust Hardening Wave (`2abe8a8`: 25 files, 0 new `Cargo.lock` packages, `cargo audit` 0 vulnerabilities). Next roadmap tracks: **Phase Boot Step 2** (Linux VM image rebuild & renewal) and **Pinned Keep-Warm (`pinned_cluster_models`)** for dedicated mini-farms. Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + **LUCID `v0.3.4` Stable (`0bd8372`)**
+**Phase**: **Signed & Apple-notarized `LUCID v0.3.4` (`0bd8372`, 10/10 assets + unified `SHA256SUMS.txt`) is live on GitHub Releases and `phasebased.net/releases.html`, and SHA-256-verified `v0.3.4` is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.** Ships pinned `msitarzewski/agency-agents@dca2ec4dfad6` `$agent` specialist typeahead & persistent composer chips across Desktop and Web Chat (`66d9903`, 283 agents / 18 divisions) plus server-controlled Web Chat auto-compaction + sliding-window fallback (`36` messages / `32,768` chars). Next roadmap tracks: **Model Storage Hygiene & `Stop Providing` Fix (case-insensitive removal + cache cleanup + APFS `clonefile`)**, **Intel Mac (`x86_64`) Consumer-First Build**, **Phase Boot Step 2**, and **Pinned Keep-Warm (`pinned_cluster_models`)**. Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---
 
 ## Major Deliverables
+
+### `v0.3.4` Agency Agents `$typeahead` (Desktop + Web Chat) & Web Chat Auto-Compaction (`66d9903` → `0bd8372`, 2026-12-12)
+
+- **Pinned Agency Agents Catalog (`scripts/sync-agency-agents.py`):** Deterministic MIT snapshot of `msitarzewski/agency-agents@dca2ec4dfad6` (283 agents across 18 divisions, 10 featured picks, distilled to `429 KB` / avg `1,080` chars per prompt, safety-linted, zero emojis, offline `--check` verified) bundled cleanly into `lucidd` and `lucid-desktop` (**0 new crates**).
+- **Web Gateway & Web Chat (`web_gateway.rs`, `web_gateway.html`):** Metadata-only `GET /api/gateway/agents`, fail-closed server-side `"agent": "<slug>"` persona injection, raised `36` messages / `32,768` chars window, server-controlled `"compact": true` turns (`768` token cap, strips client `system` roles), pure-DOM (`0 innerHTML`) `$` typeahead popover + persistent swappable specialist chip (IndexedDB persisted), and automatic ~80% browser compaction with collapsible divider and silent sliding-window fallback (**34/34** `web_gateway` integration tests).
+- **LUCID Desktop (`agencyAgents.ts`, `ChatPanel.svelte`, `agencyAgents.test.ts`):** Matching `$` typeahead, persistent chip, `$` tray picker, and direct leading `$slug` send across Local, Trusted Circle, and Public Pool chats (**204/204** Desktop tests, `svelte-check` 0/0, `vite build` clean).
+- **Signed & Apple-Notarized `v0.3.4` (`0bd8372`) & Live US/EU Rollout:** `Release Bundles` (`48942791862`), `CI`, and `Website` green; macOS artifacts notarized + stapled (`10/10` assets + unified `SHA256SUMS.txt`); rolled out SHA-256-verified `lucidd 0.3.4` to US East & EU Frankfurt (both relays' `identity.key` unchanged) and live-verified `GET /api/gateway/agents`, `$code-reviewer`, and `compact: true` (`receipt_verified`) across both regions.
 
 ### `v0.3.3` Stable Release, Phase 2 Brain-Dead Joining & Sharing, Dual-Model Trust Hardening & US/EU Gateway Rollout (`439b1ae` → `fbd64ce`, 2026-12-11 → 2026-12-12)
 
