@@ -734,12 +734,21 @@ textarea::placeholder { color:var(--text-dim); }
   .copilot-progress span { max-width:45%; }
 }
 
-/* Per-reply actions (receipt chip + Listen/Stop) */
+/* Per-reply actions (receipt chip + Listen/Stop + Verify) */
 .turn-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
-.listen-btn { cursor:pointer; }
-.listen-btn:hover { border-color:var(--border-strong); color:var(--text-muted); }
-.listen-btn svg { width:12px; height:12px; flex:0 0 auto; }
+.listen-btn,.verify-btn { cursor:pointer; }
+.listen-btn:hover,.verify-btn:hover { border-color:var(--border-strong); color:var(--text-muted); }
+.listen-btn svg,.verify-btn svg { width:12px; height:12px; flex:0 0 auto; }
 .listen-btn[aria-pressed="true"] { color:var(--link); border-color:var(--brand); background:var(--brand-tint); }
+.verify-btn:disabled { opacity:.5; cursor:default; }
+.source-badge.evidence-warn { color:#b45309; border-color:rgba(217,119,6,.4); background:rgba(245,158,11,.1); }
+.source-badge.evidence-bad { color:#b91c1c; border-color:rgba(220,38,38,.45); background:rgba(220,38,38,.09); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .source-badge.evidence-warn { color:#fbbf24; border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.1); }
+  :root:not([data-theme="light"]) .source-badge.evidence-bad { color:#f87171; border-color:rgba(248,113,113,.4); background:rgba(248,113,113,.1); }
+}
+:root[data-theme="dark"] .source-badge.evidence-warn { color:#fbbf24; border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.1); }
+:root[data-theme="dark"] .source-badge.evidence-bad { color:#f87171; border-color:rgba(248,113,113,.4); background:rgba(248,113,113,.1); }
 
 /* Settings dialog: left tab rail on desktop, horizontal tab strip on narrow screens */
 .settings-modal {
@@ -1435,7 +1444,12 @@ const I18N = {
     agencyCredit: "Agency Agents · {n} specialists · MIT",
     promptTooLongSingle: "This message exceeds the 32,768-character limit.",
     verifiedHelper: "Verified", localClock: "Local clock",
-    provDrawerAria: "Receipt provenance", provRoute: "Route & verification", provServedModel: "Served model", provTiming: "Timing",
+    provDrawerAria: "Receipt provenance", provRoute: "Execution receipt", provServedModel: "Served model", provTiming: "Timing",
+    provWebRetrieval: "Web retrieval", provEvidenceMatch: "Evidence match", provAuditMode: "Audit mode",
+    provEvidenceMatched: "Matched", provEvidenceWeak: "Partial match", provEvidenceOffTopic: "Off-topic — claims unverified",
+    provAuditCrossModel: "Independent cross-model audit", provAuditFreshContext: "Fresh-context audit (single model online)",
+    verifyBtn: "Verify", verifyBtnAria: "Fact-check this reply against live web sources",
+    verifyingStatus: "Fact-checking claims against live web…", verifyLabel: "LUCID · Fact-check",
     provQueue: "Queue {v}", provFirstToken: "First token {v}", provGeneration: "Generation {v}", provTotal: "Total {v}",
     provProvesLabel: "What this proves:",
     provProvesReceipt: "Signed by the serving volunteer node for this exact reply and tamper-evident in transit.",
@@ -1443,7 +1457,7 @@ const I18N = {
     provProvesCanary: "The serving node passed the canary baseline check for this model. This reply's own receipt was still pending, so its signature is not verified.",
     provProvesNone: "Nothing about who served this reply — no receipt was verified.",
     provLimitsLabel: "What this does not prove:",
-    provLimits: "Does not prove hardware enclave (TEE) weight attestation or that a volunteer node did not log your prompt.",
+    provLimits: "Does not prove factual accuracy, hardware enclave (TEE) weight attestation, or that a volunteer node did not log your prompt.",
     provSpecLink: "Read Receipt Spec",
     copilotShort: "Enhanced", copilotTitle: "Enhanced (Local GPU)",
     copilotBtnTitle: "Enhanced (Local GPU): optional on-device co-pilot — off by default",
@@ -3054,11 +3068,25 @@ function createChevronIcon() {
 /* Receipt provenance drawer (DOM APIs only; rebuilt on open so it follows the current language) */
 const RECEIPT_SPEC_URL = "https://github.com/msitarzewski/phase/blob/main/docs/RECEIPT-SPEC.md";
 const PROV_VERIFICATIONS = ["receipt_verified", "canary_qualified", "spot_checked", "unverified"];
+const PROV_RELEVANCES = ["matched", "weak", "off_topic"];
 function msField(v) {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
 }
 function modelIdField(v) {
   return typeof v === "string" && v.length > 0 && v.length <= 160 ? v : "";
+}
+function queryListField(v) {
+  if (!Array.isArray(v)) return [];
+  return v.filter(q => typeof q === "string" && q.trim().length > 0).map(q => q.trim().slice(0, 180)).slice(0, 3);
+}
+function relevanceField(v) {
+  return typeof v === "string" && PROV_RELEVANCES.includes(v) ? v : "";
+}
+function evidenceRelevanceText(r) {
+  if (r === "matched") return t("provEvidenceMatched");
+  if (r === "weak") return t("provEvidenceWeak");
+  if (r === "off_topic") return t("provEvidenceOffTopic");
+  return "";
 }
 function verificationText(v) {
   const labels = {receipt_verified:t("receiptVerified"), canary_qualified:t("canaryQualified"), spot_checked:t("spotChecked")};
@@ -3078,6 +3106,11 @@ function provFromTurn(item) {
     ttftMs: msField(item.ttftMs),
     generationMs: msField(item.generationMs),
     latencyMs: msField(item.latencyMs),
+    webProvider: typeof item.webProvider === "string" ? item.webProvider.slice(0, 32) : (typeof item.provider === "string" ? item.provider.slice(0, 32) : ""),
+    webQueries: queryListField(item.webQueries),
+    evidenceRelevance: relevanceField(item.evidenceRelevance),
+    verifyMode: item.verifyMode === true,
+    independentAuditor: item.independentAuditor === true,
   };
 }
 function servedModelLabel(id) {
@@ -3107,6 +3140,18 @@ function renderProvenanceDrawer(drawer, prov) {
     const human = servedModelLabel(prov.resolvedModel);
     if (human) addRow(t("provServedModel"), human + " · ", idEl);
     else addRow(t("provServedModel"), idEl);
+  }
+  if (prov.webProvider || (prov.webQueries && prov.webQueries.length)) {
+    const parts = [];
+    if (prov.webProvider) parts.push(prov.webProvider);
+    if (prov.webQueries && prov.webQueries.length) parts.push(prov.webQueries.map(q => "\u201c" + q + "\u201d").join(" + "));
+    addRow(t("provWebRetrieval"), parts.join(" · "));
+  }
+  if (prov.evidenceRelevance) {
+    addRow(t("provEvidenceMatch"), evidenceRelevanceText(prov.evidenceRelevance));
+  }
+  if (prov.verifyMode) {
+    addRow(t("provAuditMode"), prov.independentAuditor ? t("provAuditCrossModel") : t("provAuditFreshContext"));
   }
   const timing = [];
   if (prov.queueWaitMs !== null) timing.push(t("provQueue", {v: formatMs(prov.queueWaitMs)}));
@@ -3208,6 +3253,7 @@ function updateControls() {
   if (webToggle) webToggle.disabled = busy;
   if (webKeyBtn) webKeyBtn.disabled = busy;
   if (webKeyMenuBtn) webKeyMenuBtn.disabled = busy;
+  for (const btn of transcript.querySelectorAll(".verify-btn")) btn.disabled = !loaded || busy || preflight;
 }
 function detectLocalClockHelper(promptText) {
   const txt = String(promptText || "");
@@ -3246,8 +3292,10 @@ function createCopilotIcon() {
   svg.append(rect, path);
   return svg;
 }
-function renderSourcesBox(sourcesBox, sources, providerLabel, helpers, onSearchAnyway) {
+function renderSourcesBox(sourcesBox, sources, providerLabel, helpers, onSearchAnyway, meta) {
   sourcesBox.replaceChildren();
+  const queries = meta && Array.isArray(meta.queries) ? meta.queries : [];
+  const relevance = meta && typeof meta.relevance === "string" ? meta.relevance : "";
   if (Array.isArray(helpers)) {
     for (const h of helpers) {
       if (!h || typeof h.text !== "string" || !h.text) continue;
@@ -3275,7 +3323,15 @@ function renderSourcesBox(sourcesBox, sources, providerLabel, helpers, onSearchA
     const badge = document.createElement("span");
     badge.className = "source-badge";
     badge.textContent = providerLabel;
+    if (queries.length) badge.title = "Searched: " + queries.join(" · ");
     sourcesBox.append(badge);
+  }
+  if (relevance === "off_topic" || relevance === "weak") {
+    const relBadge = document.createElement("span");
+    relBadge.className = "source-badge " + (relevance === "off_topic" ? "evidence-bad" : "evidence-warn");
+    relBadge.textContent = t("provEvidenceMatch") + ": " + evidenceRelevanceText(relevance);
+    if (queries.length) relBadge.title = "Searched: " + queries.join(" · ");
+    sourcesBox.append(relBadge);
   }
   if (Array.isArray(sources)) {
     for (const s of sources) {
@@ -3855,17 +3911,20 @@ function loadSavedChat(record) {
   if (richTurns.length === 0) {
     renderEmptyHero();
   } else {
+    let lastSavedUserText = "";
     for (const item of richTurns) {
       if (item.role === "compaction") {
         renderCompactDivider(item.content || "", item.local === "webgpu" || item.local === "builtin" ? item.local : "");
       } else if (item.role === "user") {
+        lastSavedUserText = typeof item.content === "string" ? item.content : "";
         turn("user", t("you"), item.content || "");
       } else {
         const r = turn("assistant", item.label || record.model || "LUCID", "");
         const sb = document.createElement("div");
         sb.className = "sources";
         const savedHelpers = Array.isArray(item.helpers) ? item.helpers.slice() : [];
-        const renderSaved = () => renderSourcesBox(sb, item.sources || [], item.provider || "", savedHelpers);
+        const savedMeta = {queries: queryListField(item.webQueries), relevance: relevanceField(item.evidenceRelevance)};
+        const renderSaved = () => renderSourcesBox(sb, item.sources || [], item.provider || "", savedHelpers, null, savedMeta);
         renderSaved();
         r.box.insertBefore(sb, r.text);
         voiceTurns.set(r.box, {helpers: savedHelpers, render: renderSaved});
@@ -3874,8 +3933,16 @@ function loadSavedChat(record) {
         renderAssistant(r.text, savedText);
         if (item.chipText) {
           const receipt = createReceiptChip(r.box);
-          receipt.finish(item.chipText, item.verified, provFromTurn(item));
-          if (savedText.trim()) createListenButton(r.box, receipt.actions, () => savedText);
+          const savedProv = provFromTurn(item);
+          receipt.finish(item.chipText, item.verified, savedProv);
+          if (savedText.trim()) {
+            createListenButton(r.box, receipt.actions, () => savedText);
+            if (item.verifyMode !== true) {
+              const qForVerify = lastSavedUserText;
+              const authorForVerify = savedProv ? savedProv.resolvedModel : "";
+              createVerifyButton(receipt.actions, () => ({question: qForVerify, answer: savedText, authorModel: authorForVerify}));
+            }
+          }
         }
       }
     }
@@ -5185,6 +5252,213 @@ function createListenButton(box, actions, getText) {
   syncListenButton(btn);
   return btn;
 }
+function createVerifyIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const shield = document.createElementNS(ns, "path");
+  shield.setAttribute("d", "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z");
+  const check = document.createElementNS(ns, "path");
+  check.setAttribute("d", "m9 12 2 2 4-4");
+  svg.append(shield, check);
+  return svg;
+}
+function createVerifyButton(actions, getContext) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "meta verify-btn";
+  btn.replaceChildren(createVerifyIcon(), document.createTextNode(t("verifyBtn")));
+  btn.setAttribute("aria-label", t("verifyBtnAria"));
+  btn.title = t("verifyBtnAria");
+  btn.disabled = !loaded || controller !== null || preflight;
+  btn.addEventListener("click", () => {
+    const ctx = getContext();
+    if (!ctx || !ctx.answer || !ctx.answer.trim()) return;
+    verifyReplyClaims(ctx);
+  });
+  actions.append(btn);
+  return btn;
+}
+async function verifyReplyClaims(ctx) {
+  if (!loaded || controller || preflight) return;
+  const answer = String(ctx.answer || "").trim();
+  const question = String(ctx.question || "").trim();
+  const authorModel = modelIdField(ctx.authorModel);
+  if (!answer) return;
+  controller = new AbortController();
+  updateControls();
+  const auditLabel = t("verifyLabel");
+  const reply = turn("assistant", auditLabel, "");
+  const sourcesBox = document.createElement("div");
+  sourcesBox.className = "sources";
+  sourcesBox.hidden = true;
+  reply.box.insertBefore(sourcesBox, reply.text);
+  const receipt = createReceiptChip(reply.box);
+  receipt.setStatus(t("searchingWebChip"));
+  const listenBtn = createListenButton(reply.box, receipt.actions, () => rawReply);
+  listenBtn.hidden = true;
+  scrollToBottom(true);
+  status.textContent = t("verifyingStatus");
+  let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
+  let capturedSources = [], capturedProvider = "", capturedQueries = [], capturedRelevance = "";
+  const renderMetaSources = () => renderSourcesBox(
+    sourcesBox, capturedSources, capturedProvider, [], null, {queries: capturedQueries, relevance: capturedRelevance}
+  );
+  const scheduleRender = () => {
+    if (renderScheduled) return;
+    renderScheduled = true;
+    window.requestAnimationFrame(() => {
+      renderScheduled = false;
+      const stick = isNearBottom();
+      renderAssistant(reply.text, rawReply);
+      if (stick) scrollToBottom(true);
+    });
+  };
+  const processFrame = frame => {
+    const payload = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+    if (!payload) return;
+    const event = JSON.parse(payload);
+    if (Array.isArray(event.sources) && event.sources.length > 0) {
+      capturedSources = event.sources;
+      capturedProvider = typeof event.web_provider === "string" ? event.web_provider : "";
+      if (Array.isArray(event.web_queries)) capturedQueries = queryListField(event.web_queries);
+      if (typeof event.evidence_relevance === "string") capturedRelevance = relevanceField(event.evidence_relevance);
+      renderMetaSources();
+      receipt.setStatus(t("streamingPendingChip"));
+      status.textContent = t("streaming");
+      scrollToBottom(false);
+    }
+    if (typeof event.web_notice === "string" && event.web_notice) {
+      const note = document.createElement("p");
+      note.className = "web-note";
+      note.textContent = event.web_notice;
+      reply.box.insertBefore(note, reply.text);
+      receipt.setStatus(t("streamingPendingChip"));
+    }
+    if (typeof event.token === "string") {
+      if (!rawReply) receipt.setStatus(t("streamingPendingChip"));
+      rawReply += event.token;
+      scheduleRender();
+      status.textContent = t("streaming");
+    }
+    if (event.done === true) {
+      complete = true;
+      renderAssistant(reply.text, rawReply);
+      if (Array.isArray(event.web_queries) && !capturedQueries.length) capturedQueries = queryListField(event.web_queries);
+      if (typeof event.evidence_relevance === "string" && !capturedRelevance) capturedRelevance = relevanceField(event.evidence_relevance);
+      const prov = provFromTurn({
+        verification: !event.error && typeof event.verification === "string" ? event.verification : "unverified",
+        resolvedModel: modelIdField(event.model),
+        queueWaitMs: event.queue_wait_ms,
+        ttftMs: event.ttft_ms,
+        generationMs: event.generation_ms,
+        latencyMs: event.latency_ms,
+        webProvider: capturedProvider,
+        webQueries: capturedQueries,
+        evidenceRelevance: capturedRelevance,
+        verifyMode: true,
+        independentAuditor: event.independent_auditor === true,
+      });
+      const elapsed = prov.latencyMs !== null ? " · " + formatDecimal(prov.latencyMs / 1000, 1) + "s" : "";
+      const finalVerified = prov.verification === "receipt_verified" || prov.verification === "spot_checked";
+      const finalChipText = t("publicPool") + " · " + verificationText(prov.verification) + elapsed;
+      receipt.finish(finalChipText, finalVerified, prov);
+      scrollToBottom(false);
+      if (event.error) {
+        failureDetail = typeof event.error === "string" ? event.error : t("errDropped");
+        status.textContent = failureDetail;
+        if (!rawReply) complete = false;
+      } else {
+        richTurns.push({
+          role: "assistant", label: auditLabel, content: rawReply, sources: capturedSources, provider: capturedProvider,
+          webQueries: capturedQueries, evidenceRelevance: capturedRelevance, verifyMode: true,
+          independentAuditor: prov.independentAuditor, helpers: [], chipText: finalChipText, verified: finalVerified,
+          verification: prov.verification, resolvedModel: prov.resolvedModel,
+          queueWaitMs: prov.queueWaitMs, ttftMs: prov.ttftMs, generationMs: prov.generationMs, latencyMs: prov.latencyMs,
+        });
+        status.textContent = "";
+        persistCurrentChat();
+      }
+    }
+  };
+  try {
+    const reqHeaders = {"Content-Type": "application/json"};
+    if (searchKey && searchKeyEnabled) {
+      reqHeaders["X-Lucid-Search-Provider"] = searchProvider;
+      reqHeaders["X-Lucid-Search-Key"] = searchKey;
+    }
+    const auditMessages = [];
+    if (question) auditMessages.push({role: "user", content: question});
+    auditMessages.push({role: "assistant", content: answer});
+    const chatPayload = {model: AUTO_MODEL, messages: auditMessages, web_search: true, verify_claims: true};
+    if (authorModel) chatPayload.exclude_model = authorModel;
+    if (voicePrefs.spokenStyle) chatPayload.spoken_style = true;
+    const res = await fetch("/api/gateway/chat", {
+      method: "POST", headers: reqHeaders,
+      body: JSON.stringify(chatPayload), signal: controller.signal, cache: "no-store",
+    });
+    if (!res.ok) {
+      let msg = res.status === 429 ? t("errRateLimit") : res.status === 504 ? t("errTimeout") : res.status === 503 ? t("errUnavailable") : t("errUnreachable");
+      try { const errJson = await res.json(); if (errJson && typeof errJson.error === "string") msg = errJson.error; } catch (_) {}
+      failureDetail = msg;
+      status.textContent = msg;
+      return;
+    }
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (!complete) {
+        const {value, done} = await reader.read();
+        if (value) buffer += decoder.decode(value, {stream: !done}).replace(/\r\n/g, "\n");
+        else if (done) buffer += decoder.decode().replace(/\r\n/g, "\n");
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          processFrame(frame);
+          if (complete) break;
+        }
+        if (done) {
+          if (!complete && buffer.trim()) processFrame(buffer);
+          break;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (!complete && !failureDetail) {
+      failureDetail = t("errDroppedEarly");
+      status.textContent = failureDetail;
+    }
+  } catch (error) {
+    failureDetail = error.name === "AbortError" ? t("errStopped") : t("errNetwork");
+    status.textContent = failureDetail;
+  } finally {
+    listenBtn.hidden = !rawReply.trim();
+    if (!complete) {
+      if (rawReply) renderAssistant(reply.text, rawReply);
+      receipt.setStatus(t("incompleteChip"));
+      if (!rawReply) {
+        reply.text.replaceChildren();
+        const card = document.createElement("div");
+        card.className = "err-card";
+        const msgEl = document.createElement("span");
+        msgEl.className = "err-card-msg";
+        msgEl.textContent = failureDetail || t("errNoReply");
+        card.append(msgEl);
+        reply.text.append(card);
+      }
+    }
+    controller = null;
+    updateControls();
+  }
+}
 // Called synchronously from the Send click / Enter keydown so audio may start later. The
 // generation lets startAutoRead() refuse a start once Auto-read was turned off after Send.
 function voiceArmAutoRead() {
@@ -6052,26 +6326,37 @@ async function chat(overrideContent = null) {
   receipt.setStatus(useWeb ? t("searchingWebChip") : t("streamingPendingChip"));
   const listenBtn = createListenButton(reply.box, receipt.actions, () => rawReply);
   listenBtn.hidden = true; // shown once the reply is complete (or while auto-read speaks it)
+  let resolvedModelForVerify = "";
+  const verifyBtn = createVerifyButton(receipt.actions, () => ({
+    question: content,
+    answer: rawReply,
+    authorModel: resolvedModelForVerify,
+  }));
+  verifyBtn.hidden = true;
   scrollToBottom(true);
   status.textContent = useWeb ? t("searchingWeb") : t("connecting");
   let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
-  let capturedSources = [], capturedProvider = "", capturedHelpers = [], finalChipText = "", finalVerified = false;
+  let capturedSources = [], capturedProvider = "", capturedQueries = [], capturedRelevance = "", capturedHelpers = [], finalChipText = "", finalVerified = false;
+  const renderLiveSources = () => renderSourcesBox(
+    sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway,
+    {queries: capturedQueries, relevance: capturedRelevance}
+  );
   if (copilotActions.length > 0) {
     const tierTag = copilotStatus && copilotStatus.tier === "webgpu"
       ? copilotModelInfo(copilotStatus.model).name
       : copilotStatus && copilotStatus.tier === "builtin" ? "Built-in AI" : "";
     const summaryText = [tierTag, ...copilotActions].filter(Boolean).join(" · ");
     capturedHelpers.push({kind: "copilot", text: summaryText, ...(webSkippedByCopilot ? {searchAnyway: true} : {})});
-    renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
+    renderLiveSources();
   }
   const localClockHelper = detectLocalClockHelper(content);
   if (localClockHelper) {
     capturedHelpers.push(localClockHelper);
-    renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
+    renderLiveSources();
   }
   voiceTurns.set(reply.box, {
     helpers: capturedHelpers,
-    render: () => renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway),
+    render: renderLiveSources,
   });
   const autoReader = startAutoRead(autoReadArm, reply.box, listenBtn);
   const scheduleRender = () => {
@@ -6092,13 +6377,15 @@ async function chat(overrideContent = null) {
       for (const h of event.helpers) {
         if (h && typeof h.text === "string" && h.text) capturedHelpers.push({kind: String(h.kind || "calc"), text: h.text});
       }
-      renderSourcesBox(sourcesBox, capturedSources, capturedProvider, capturedHelpers, onSearchAnyway);
+      renderLiveSources();
       scrollToBottom(false);
     }
     if (Array.isArray(event.sources) && event.sources.length > 0) {
       capturedSources = event.sources;
       capturedProvider = typeof event.web_provider === "string" ? event.web_provider : "";
-      renderSourcesBox(sourcesBox, event.sources, capturedProvider, capturedHelpers, onSearchAnyway);
+      if (Array.isArray(event.web_queries)) capturedQueries = queryListField(event.web_queries);
+      if (typeof event.evidence_relevance === "string") capturedRelevance = relevanceField(event.evidence_relevance);
+      renderLiveSources();
       receipt.setStatus(t("streamingPendingChip"));
       status.textContent = t("streaming");
       scrollToBottom(false);
@@ -6135,6 +6422,8 @@ async function chat(overrideContent = null) {
       complete = true;
       renderAssistant(reply.text, rawReply);
       if (autoReader) autoReader.end();
+      if (Array.isArray(event.web_queries) && !capturedQueries.length) capturedQueries = queryListField(event.web_queries);
+      if (typeof event.evidence_relevance === "string" && !capturedRelevance) capturedRelevance = relevanceField(event.evidence_relevance);
       // The served model comes from the terminal event; "auto" itself is never a served model.
       const prov = provFromTurn({
         verification: !event.error && typeof event.verification === "string" ? event.verification : "unverified",
@@ -6143,7 +6432,11 @@ async function chat(overrideContent = null) {
         ttftMs: event.ttft_ms,
         generationMs: event.generation_ms,
         latencyMs: event.latency_ms,
+        webProvider: capturedProvider,
+        webQueries: capturedQueries,
+        evidenceRelevance: capturedRelevance,
       });
+      resolvedModelForVerify = prov.resolvedModel;
       const elapsed = prov.latencyMs !== null ? " · " + formatDecimal(prov.latencyMs / 1000, 1) + "s" : "";
       finalVerified = prov.verification === "receipt_verified" || prov.verification === "spot_checked";
       finalChipText = t("publicPool") + " · " + verificationText(prov.verification) + elapsed;
@@ -6162,6 +6455,7 @@ async function chat(overrideContent = null) {
           {role:"user", content},
           {
             role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider,
+            webQueries:capturedQueries, evidenceRelevance:capturedRelevance,
             helpers:capturedHelpers.filter(h => !h.voice).map(h => ({kind: h.kind, text: h.text})),
             chipText:finalChipText, verified:finalVerified, verification:prov.verification, resolvedModel:prov.resolvedModel,
             queueWaitMs:prov.queueWaitMs, ttftMs:prov.ttftMs, generationMs:prov.generationMs, latencyMs:prov.latencyMs,
@@ -6237,6 +6531,7 @@ async function chat(overrideContent = null) {
       else autoReader.end();
     }
     listenBtn.hidden = !rawReply.trim();
+    verifyBtn.hidden = !complete || !rawReply.trim();
     if (!complete) {
       if (rawReply) renderAssistant(reply.text, rawReply);
       receipt.setStatus(t("incompleteChip"));
