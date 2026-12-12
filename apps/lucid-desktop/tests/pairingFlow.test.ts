@@ -17,6 +17,8 @@ import {
   pairCountdownLabel,
   pairFailureMessage,
   pickSasSession,
+  sasAcceptsMutual,
+  sasShareBackDefault,
   visibleNearbyPeers,
   type NearbyPeer,
   type PairSessionInfo,
@@ -252,6 +254,28 @@ describe("pickSasSession", () => {
     assert.equal(pickSasSession(sessions, new Set(["seen"]))?.session_id, "fresh");
     assert.equal(pickSasSession(sessions, new Set(["seen", "fresh"])), null);
     assert.equal(pickSasSession(null), null);
+  });
+});
+
+describe("SAS share-back", () => {
+  test("an inbound request starts as One-Way Guest; the initiator keeps the role it chose", () => {
+    assert.equal(sasShareBackDefault(session({ session_id: "in", role: "responder" })), false);
+    assert.equal(sasShareBackDefault(session({ session_id: "out", role: "initiator" })), true);
+  });
+
+  test("a responder makes a Mutual Circle only by ticking share-back, never in client mode", () => {
+    const inbound = session({ session_id: "in", role: "responder", mutual_requested: true });
+    assert.equal(sasAcceptsMutual(inbound, sasShareBackDefault(inbound), false), false);
+    assert.equal(sasAcceptsMutual(inbound, true, false), true);
+    assert.equal(sasAcceptsMutual(inbound, true, true), false);
+  });
+
+  test("the initiator's request decides for it, and One-Way stays One-Way", () => {
+    const outbound = session({ session_id: "out", role: "initiator", mutual_requested: true });
+    assert.equal(sasAcceptsMutual(outbound, false, false), true);
+    const oneWay = session({ session_id: "one", role: "responder", mutual_requested: false });
+    assert.equal(sasAcceptsMutual(oneWay, true, false), false);
+    assert.equal(sasAcceptsMutual({ ...outbound, mutual_requested: false }, true, false), false);
   });
 });
 

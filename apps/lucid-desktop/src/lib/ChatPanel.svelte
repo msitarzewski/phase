@@ -22,13 +22,16 @@
     chatFileMime,
     chatFileProblem,
     chatFileRefProblem,
+    chatHasFileAttachments,
     chatHistoryApi,
     chooseImageBackend,
     collectCapabilityInputs,
     displayProviderName,
     extractLeakedReActToolCall,
+    formatToolArguments,
     heldChatFileBytes,
     imageCommandAttachmentProblem,
+    isNeverAlwaysAllowTool,
     isPublicPoolChat,
     meshToolDefinitions,
     parseImageToolArgs,
@@ -36,6 +39,7 @@
     publicPoolChatBlocked,
     publicSpilloverPrompt,
     regenerateAttachmentProblem,
+    renderStructuredOutput,
     runCapabilityWithConsent,
     mergeTurnEvidence,
     newUuid,
@@ -50,6 +54,7 @@
     storeEvidence,
     streamChatMessage,
     summarizeMeshCapabilities,
+    toolArgsPreview,
     toolsHubApi,
     validateChatFile,
     verificationLabel,
@@ -65,8 +70,11 @@
     type ChatUsage,
     type MeshToolSpec,
     type ParsedCapabilityCall,
+    type RenderedEntry,
     type StoredChatMessage,
     type StoredChatThread,
+    type ToolApprovalGrant,
+    type ToolArgsPreview,
     type ToolsHubSnapshot,
   } from "./chatClient";
   import { generateImage, lumenApi, type LumenStatus, type LumenResult } from "./lumenClient";
@@ -155,6 +163,10 @@
     displayName: string;
     source: string;
     isRemote: boolean;
+    /** The complete arguments on the card; an approved call runs exactly these. */
+    preview: ToolArgsPreview;
+    /** Browser navigation and page-script tools are never allowed for every chat. */
+    neverAlways: boolean;
     resolve: (decision: ToolApprovalDecision) => void;
   }
 
@@ -639,52 +651,6 @@
     showToolsModal = true;
   }
 
-  interface RenderedEntry {
-    key: string;
-    value: string;
-  }
-
-  interface RenderedToolOutput {
-    kind: "kv" | "list" | "text";
-    entries?: RenderedEntry[];
-    items?: Array<{ title?: string; fields: RenderedEntry[] }>;
-    text?: string;
-    truncated?: boolean;
-    fullText?: string;
-  }
-
-  function formatScalar(val: unknown): string {
-    if (val === null || val === undefined) return "—";
-    if (typeof val === "string") return val;
-    if (typeof val === "number" || typeof val === "boolean") return String(val);
-    if (Array.isArray(val)) {
-      if (val.every((v) => v === null || typeof v !== "object")) {
-        return val.map(formatScalar).join(", ");
-      }
-      return `${val.length} items`;
-    }
-    try {
-      return Object.entries(val as Record<string, unknown>)
-        .slice(0, 6)
-        .map(([k, v]) => `${k}: ${formatScalar(v)}`)
-        .join(" · ");
-    } catch {
-      return String(val);
-    }
-  }
-
-  function formatToolArguments(args: unknown): RenderedEntry[] {
-    if (!args || typeof args !== "object" || Array.isArray(args)) {
-      return [];
-    }
-    return Object.entries(args as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined && v !== null && v !== "")
-      .map(([key, value]) => ({
-        key: key.replaceAll("_", " "),
-        value: formatScalar(value),
-      }));
-  }
-
   function primaryToolHint(act: ToolCallActivity): string | null {
     const entries = formatToolArguments(act.arguments);
     if (entries.length === 0) return null;
@@ -731,56 +697,6 @@
       detail: summaryNames,
       state: hasError ? "error" : "done",
     };
-  }
-
-  function renderStructuredOutput(raw: string | undefined): RenderedToolOutput | null {
-    if (!raw || !raw.trim()) return null;
-    const trimmed = raw.trim();
-
-    if (
-      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-      (trimmed.startsWith("[") && trimmed.endsWith("]"))
-    ) {
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          const items = parsed.slice(0, 12).map((item) => {
-            if (item && typeof item === "object" && !Array.isArray(item)) {
-              const obj = item as Record<string, unknown>;
-              const titleRaw = obj.title ?? obj.name ?? obj.label ?? obj.url;
-              const title = typeof titleRaw === "string" ? titleRaw : undefined;
-              const fields = Object.entries(obj)
-                .filter(([k]) => !(title && (k === "title" || k === "name")))
-                .slice(0, 6)
-                .map(([k, v]) => ({ key: k.replaceAll("_", " "), value: formatScalar(v) }));
-              return { title, fields };
-            }
-            return { fields: [{ key: "value", value: formatScalar(item) }] };
-          });
-          return { kind: "list", items, truncated: parsed.length > 12 };
-        }
-        if (parsed && typeof parsed === "object") {
-          const entries = Object.entries(parsed as Record<string, unknown>)
-            .slice(0, 18)
-            .map(([k, v]) => ({ key: k.replaceAll("_", " "), value: formatScalar(v) }));
-          return { kind: "kv", entries, truncated: Object.keys(parsed).length > 18 };
-        }
-      } catch {
-        // Fall through to clean text preview.
-      }
-    }
-
-    const cleaned = trimmed.replace(/\n{3,}/g, "\n\n");
-    const maxChars = 420;
-    if (cleaned.length > maxChars) {
-      return {
-        kind: "text",
-        text: `${cleaned.slice(0, maxChars).trimEnd()}…`,
-        fullText: cleaned,
-        truncated: true,
-      };
-    }
-    return { kind: "text", text: cleaned, fullText: cleaned, truncated: false };
   }
 
   // Multimodal image attachment state
@@ -2223,6 +2139,8 @@
       currentThreadFolder = loaded.folder ?? null;
       currentThreadPinned = Boolean(loaded.pinned);
       currentThreadCreatedAt = loaded.created_at_ms;
+      // Allow Chat approvals belong to one chat, as in `startNewChat`.
+      sessionApprovedTools = new Set();
       if (loaded.model && models.includes(loaded.model)) {
         selectedModel = loaded.model;
       }
@@ -2334,8 +2252,19 @@
     activeRequest.abort();
   }
 
+  /** Why the card asks, after its source. */
+  function approvalScopeNote(approval: PendingApproval): string {
+    const name = approval.call.function.name;
+    if (approval.isRemote) return "Explicit one-time approval required for remote peer";
+    if (name === IMAGE_TOOL_NAME) return "Approval required for this image";
+    if (capabilityIdForTool(name)) return "Runs on this device or your Trusted Circle; approval required each time";
+    if (approval.neverAlways) return "Opens pages or runs scripts in your browser. Requires approval each session";
+    return "Approval required for this tool";
+  }
+
   function requestToolApproval(
     call: ChatToolCall,
+    preview: ToolArgsPreview,
     displayName: string,
     source: string,
     isRemote = false,
@@ -2347,6 +2276,8 @@
         displayName,
         source,
         isRemote,
+        preview,
+        neverAlways: isNeverAlwaysAllowTool(call.function.name),
         resolve: (decision) => {
           confirmingAlways = false;
           pendingApproval = null;
@@ -2554,7 +2485,11 @@
         if (chunk.delta) text += chunk.delta;
       },
       undefined,
-      { maxOutputTokens: summaryOutputTokens, publicPool: publicPoolChat },
+      {
+        maxOutputTokens: summaryOutputTokens,
+        publicPool: publicPoolChat,
+        hasAttachments: chatHasFileAttachments(messages),
+      },
     );
     if (destroyed || reply.cancelled || signal.aborted) return false;
     noteCalibration(reply.usage?.prompt_tokens, summaryRequest, null, false);
@@ -2913,6 +2848,7 @@
               estimatedInputTokens: fit.estimatedTokens,
             }),
             publicPool: publicRequest,
+            hasAttachments: chatHasFileAttachments(messages),
           },
         );
         if (destroyed) return;
@@ -3039,16 +2975,27 @@
           ];
 
           const turnIsLocal = reply.evidence?.route === "local";
-          const alwaysAllowedTools = toolsHub?.state.always_allowed_tools ?? [];
+          const safeAutoApprove = Boolean(spec && "safe_auto_approve" in spec && spec.safe_auto_approve);
+          // A browser tool saved as Always before that was refused still asks.
+          const savedAlways =
+            (toolsHub?.state.always_allowed_tools ?? []).includes(call.function.name) &&
+            !isNeverAlwaysAllowTool(call.function.name);
           const autoApproved = turnIsLocal && !isCapabilityTool && (
-            Boolean(spec && "safe_auto_approve" in spec && spec.safe_auto_approve) ||
-            alwaysAllowedTools.includes(call.function.name) ||
-            sessionApprovedTools.has(call.function.name));
+            safeAutoApprove || savedAlways || sessionApprovedTools.has(call.function.name));
+          /** The operator's answer on the card; null when none was shown. */
+          let approvalGrant: ToolApprovalGrant | null = null;
+          /** What runs: the call's arguments, or exactly what the approval card showed. */
+          let runArgs: unknown = call.function.arguments;
 
           let allowed = autoApproved;
           if (!autoApproved && (!isCapabilityTool || spec)) {
             const approvalSource = turnIsLocal ? source : `${source} · Requested by Remote Peer`;
-            const decision = await requestToolApproval(call, displayName, approvalSource, !turnIsLocal);
+            const preview = toolArgsPreview(call.function.arguments);
+            const decision = await requestToolApproval(call, preview, displayName, approvalSource, !turnIsLocal);
+            if (decision !== "deny") {
+              runArgs = JSON.parse(preview.json);
+              approvalGrant = decision;
+            }
             if (!turnIsLocal) {
               // Remote-requested tool calls are never persisted to session or always-allow lists.
               allowed = decision !== "deny";
@@ -3093,13 +3040,13 @@
             try {
               let execResult: MeshExecution;
               if (isMeshTool) {
-                const parsed = parseMeshToolCall(call.function.name, call.function.arguments, capabilityInputs({}, [...turn.commit, assistant]), {
+                const parsed = parseMeshToolCall(call.function.name, runArgs, capabilityInputs({}, [...turn.commit, assistant]), {
                   catalog: capabilityCatalog,
                   localOnly: chatLocalOnly(),
                 });
-                execResult = await runMeshCapability(parsed, call.function.arguments, assistant, request.signal);
+                execResult = await runMeshCapability(parsed, runArgs, assistant, request.signal);
               } else if (isImageTool) {
-                const args = call.function.arguments;
+                const args = runArgs;
                 // LUMEN's limits, for both the engine and the mesh path.
                 const { prompt, width, height, seed } = parseImageToolArgs(args);
                 if (imageBackend() === "mesh") {
@@ -3123,7 +3070,12 @@
                   }) };
                 }
               } else {
-                execResult = await toolsHubApi.executeTool(call.function.name, call.function.arguments ?? {});
+                execResult = await toolsHubApi.executeTool(call.function.name, runArgs ?? {}, {
+                  requestId: reply.request_id,
+                  callId: call.id || null,
+                  approvalGrant,
+                  threadId: currentThreadId,
+                });
               }
               updateActivity({
                 status: execResult.ok ? "done" : execResult.denied ? "denied" : "error",
@@ -4637,7 +4589,7 @@
 
                         {#if argEntries.length > 0}
                           <div class="tool-kv-grid">
-                            {#each argEntries as entry (entry.key)}
+                            {#each argEntries as entry, entryIdx (`${entryIdx}:${entry.id}`)}
                               <div class="tool-kv-row">
                                 <span class="tool-kv-key">{entry.key}</span>
                                 <span class="tool-kv-val">{entry.value}</span>
@@ -4650,7 +4602,7 @@
                           <div class="tool-rendered-out">
                             {#if rendered.kind === "kv" && rendered.entries}
                               <div class="tool-kv-grid">
-                                {#each rendered.entries as entry (entry.key)}
+                                {#each rendered.entries as entry, entryIdx (`${entryIdx}:${entry.id}`)}
                                   <div class="tool-kv-row">
                                     <span class="tool-kv-key">{entry.key}</span>
                                     <span class="tool-kv-val">{entry.value}</span>
@@ -4664,7 +4616,7 @@
                                     {#if item.title}
                                       <div class="tool-item-title">{item.title}</div>
                                     {/if}
-                                    {#each item.fields as field (field.key)}
+                                    {#each item.fields as field, fieldIdx (`${fieldIdx}:${field.id}`)}
                                       <div class="tool-kv-row compact">
                                         <span class="tool-kv-key">{field.key}</span>
                                         <span class="tool-kv-val">{field.value}</span>
@@ -4939,24 +4891,34 @@
           {/each}
 
           {#if pendingApproval}
-            {@const approvalArgs = formatToolArguments(pendingApproval.call.function.arguments)}
+            {@const hiddenChars = pendingApproval.preview.hiddenChars}
             <div class="approval-card" role="alertdialog" aria-label="Approve tool execution">
               <div class="approval-head">
                 <div>
                   <strong>Allow tool: {pendingApproval.displayName}?</strong>
-                  <span class="tool-src">{pendingApproval.source} · {pendingApproval.isRemote ? "Explicit one-time approval required for remote peer" : pendingApproval.call.function.name === IMAGE_TOOL_NAME ? "Approval required for this image" : capabilityIdForTool(pendingApproval.call.function.name) ? "Runs on this device or your Trusted Circle; approval required each time" : "Approval required for this tool"}</span>
+                  <span class="tool-src">{pendingApproval.source} · {approvalScopeNote(pendingApproval)}</span>
                 </div>
               </div>
-              {#if approvalArgs.length > 0}
-                <div class="tool-kv-grid approval-kv">
-                  {#each approvalArgs as entry (entry.key)}
-                    <div class="tool-kv-row">
-                      <span class="tool-kv-key">{entry.key}</span>
-                      <span class="tool-kv-val">{entry.value}</span>
-                    </div>
-                  {/each}
+              <div class="approval-args">
+                <div class="approval-args-head">
+                  <span>Arguments</span>
+                  {#if hiddenChars > 0}
+                    <span
+                      class="approval-hidden-badge"
+                      title="Invisible, control and text-direction characters can make text read differently from what runs. Each one is shown as a \uXXXX code."
+                    >
+                      {hiddenChars === 1 ? "1 hidden character" : `${hiddenChars} hidden characters`} · shown as \uXXXX
+                    </span>
+                  {/if}
                 </div>
-              {/if}
+                <div
+                  class="approval-json mono"
+                  role="textbox"
+                  aria-readonly="true"
+                  aria-multiline="true"
+                  aria-label="Exact tool arguments"
+                  tabindex="0">{pendingApproval.preview.json}</div>
+              </div>
               {#if confirmingAlways}
                 <div class="approval-warning-box" role="alert">
                   <p class="approval-warning-text">
@@ -5001,6 +4963,7 @@
                   >
                     Allow Chat
                   </button>
+                  {#if !pendingApproval.neverAlways}
                   <button
                     type="button"
                     class="ghost small warning-text"
@@ -5009,6 +4972,7 @@
                   >
                     Always
                   </button>
+                  {/if}
                   {/if}
                   <button
                     type="button"
@@ -5046,7 +5010,7 @@
               </div>
               {#if pendingSpillover.args.length > 0}
                 <div class="tool-kv-grid approval-kv">
-                  {#each pendingSpillover.args as entry (entry.key)}
+                  {#each pendingSpillover.args as entry, entryIdx (`${entryIdx}:${entry.id}`)}
                     <div class="tool-kv-row">
                       <span class="tool-kv-key">{entry.key}</span>
                       <span class="tool-kv-val">{entry.value}</span>
@@ -8113,6 +8077,57 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .approval-args {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .approval-args-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 560;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+  }
+
+  .approval-hidden-badge {
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid rgba(217, 119, 6, 0.45);
+    background: rgba(217, 119, 6, 0.1);
+    color: var(--amber);
+    font-size: 10.5px;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+
+  /* The complete arguments, exactly as they will run, never cut. Line breaks
+     inside values read as \n, so a soft wrap can't pass for one. */
+  .approval-json {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+    color: var(--text);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+    max-height: 240px;
+  }
+
+  .approval-json:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .approval-actions {

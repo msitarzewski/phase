@@ -431,7 +431,7 @@ struct Cli {
     /// Optional listen address for the stateless public-pool browser chat
     /// gateway (Wave 3, e.g. `127.0.0.1:8080`). Serves a zero-login web chat
     /// UI backed strictly by public-pool providers with per-IP rate limiting
-    /// and zero prompt logging.
+    /// and zero prompt logging. Requires `--mode consume-only --ephemeral-identity`.
     #[arg(long = "web-gateway-listen", value_name = "HOST:PORT")]
     web_gateway_listen: Option<SocketAddr>,
 
@@ -798,6 +798,23 @@ fn relay_reservation_target(raw: &str) -> Result<(PeerId, String), String> {
         .parse::<Multiaddr>()
         .map_err(|_| "relay candidate is not a valid multiaddr".to_string())?;
     Ok((peer_id, format!("{candidate}/p2p-circuit")))
+}
+
+fn validate_web_gateway_cli(cli: &Cli, tor_socks5_active: bool) -> Result<(), &'static str> {
+    if cli.web_gateway_trusted_proxy.is_some() && cli.web_gateway_listen.is_none() {
+        return Err("--web-gateway-trusted-proxy requires --web-gateway-listen");
+    }
+    if cli.web_gateway_listen.is_some() && tor_socks5_active {
+        return Err("--web-gateway-listen cannot be combined with --tor-socks5");
+    }
+    if cli.web_gateway_listen.is_some()
+        && (cli.mode != NodeMode::ConsumeOnly || !cli.ephemeral_identity)
+    {
+        return Err(
+            "--web-gateway-listen requires --mode consume-only --ephemeral-identity so anonymous browser chats never use a persistent Trusted Circle identity",
+        );
+    }
+    Ok(())
 }
 
 /// Validate fail-closed `--tor-socks5` / `LUCID_TOR_SOCKS5` CLI invariants
@@ -1793,18 +1810,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.llama_ctx_size == 0 || cli.llama_ctx_size > u32::MAX as usize {
         return Err("--llama-ctx-size must be in 1..=4294967295".into());
     }
-    if cli.web_gateway_trusted_proxy.is_some() && cli.web_gateway_listen.is_none() {
-        return Err("--web-gateway-trusted-proxy requires --web-gateway-listen".into());
-    }
-    if cli.web_gateway_listen.is_some() && tor_socks5_active {
-        return Err("--web-gateway-listen cannot be combined with --tor-socks5".into());
-    }
-    if cli.web_gateway_listen.is_some() && !cli.ephemeral_identity {
-        return Err(
-            "--web-gateway-listen requires --mode consume-only --ephemeral-identity so anonymous browser chats never use a persistent Trusted Circle identity"
-                .into(),
-        );
-    }
+    validate_web_gateway_cli(&cli, tor_socks5_active)?;
 
     let port: u16 = std::env::var("LUCIDD_PORT")
         .ok()
@@ -4420,6 +4426,26 @@ mod tests {
         gateway.reconcile(false).await.unwrap();
         assert!(primary.is_active());
         primary.shutdown().await;
+    }
+
+    #[test]
+    fn web_gateway_requires_explicit_consume_only_and_ephemeral_identity() {
+        let mut cli = Cli::try_parse_from([
+            "lucidd",
+            "--web-gateway-listen",
+            "127.0.0.1:8080",
+            "--ephemeral-identity",
+        ])
+        .unwrap();
+        for mode in [NodeMode::Auto, NodeMode::Worker, NodeMode::Infrastructure] {
+            cli.mode = mode;
+            assert!(validate_web_gateway_cli(&cli, false).is_err());
+        }
+        cli.mode = NodeMode::ConsumeOnly;
+        assert!(validate_web_gateway_cli(&cli, false).is_ok());
+        assert!(validate_web_gateway_cli(&cli, true).is_err());
+        cli.ephemeral_identity = false;
+        assert!(validate_web_gateway_cli(&cli, false).is_err());
     }
 
     #[test]

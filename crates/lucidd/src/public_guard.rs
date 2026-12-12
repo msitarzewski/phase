@@ -920,6 +920,44 @@ pub struct CanaryQualifier {
     state: Mutex<QualifierState>,
 }
 
+/// Own the outstanding probe across transport awaits, including cancellation.
+#[must_use = "dropping the guard aborts the outstanding probe"]
+pub(crate) struct ProbeGuard<'a> {
+    qualifier: &'a CanaryQualifier,
+    peer: &'a PeerId,
+    model: &'a str,
+    probe_id: u64,
+    armed: bool,
+}
+
+impl ProbeGuard<'_> {
+    pub(crate) fn record_reply(
+        mut self,
+        reply: &CanaryReply<'_>,
+        now_unix_ms: u64,
+    ) -> Result<CanaryVerdict, PublicGuardError> {
+        let verdict = self.qualifier.record_reply(
+            self.peer,
+            self.model,
+            self.probe_id,
+            reply,
+            now_unix_ms,
+        )?;
+        self.armed = false;
+        Ok(verdict)
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .qualifier
+                .abort_probe(self.peer, self.model, self.probe_id);
+        }
+    }
+}
+
 impl fmt::Debug for CanaryQualifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CanaryQualifier")
@@ -950,6 +988,21 @@ impl CanaryQualifier {
 
     pub fn config(&self) -> &CanaryConfig {
         &self.config
+    }
+
+    pub(crate) fn guard_probe<'a>(
+        &'a self,
+        peer: &'a PeerId,
+        model: &'a str,
+        probe_id: u64,
+    ) -> ProbeGuard<'a> {
+        ProbeGuard {
+            qualifier: self,
+            peer,
+            model,
+            probe_id,
+            armed: true,
+        }
     }
 
     /// Decide whether a real chat may go to `peer` for `model` now, issuing a
@@ -1083,7 +1136,7 @@ impl CanaryQualifier {
         }
     }
 
-    /// Clear an outstanding probe slot after a pre-reply transport failure so
+    /// Clear an outstanding probe slot after cancellation or a transport failure so
     /// the peer is not penalized with a false `NoReceipt` integrity strike or
     /// stuck in `AwaitingProbe` for the full timeout. Probe budget is still
     /// consumed to bound retries.
@@ -2188,6 +2241,36 @@ mod tests {
             CanaryAdmission::Probe(probe) => probe,
             other => panic!("expected a probe, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dropping_canary_probe_guard_allows_immediate_retry() {
+        let qualifier = CanaryQualifier::with_secret(small_config(), [7; 32]);
+        let peer = PeerId::random();
+        let model = "llama3";
+        let now = 10_000;
+        let first = expect_probe(qualifier.admit(&peer, model, now).unwrap());
+        let guard = qualifier.guard_probe(&peer, model, first.probe_id);
+        assert_eq!(
+            qualifier.admit(&peer, model, now).unwrap(),
+            CanaryAdmission::AwaitingProbe {
+                probe_id: first.probe_id
+            }
+        );
+        drop(guard);
+        let retry = expect_probe(qualifier.admit(&peer, model, now).unwrap());
+        assert_ne!(retry.probe_id, first.probe_id);
+        let guard = qualifier.guard_probe(&peer, model, retry.probe_id);
+        assert!(matches!(
+            guard
+                .record_reply(&reply(&honest_answer(&retry.prompt)), now)
+                .unwrap(),
+            CanaryVerdict::Pass { .. }
+        ));
+        assert!(matches!(
+            qualifier.admit(&peer, model, now).unwrap(),
+            CanaryAdmission::Qualified { .. }
+        ));
     }
 
     #[test]

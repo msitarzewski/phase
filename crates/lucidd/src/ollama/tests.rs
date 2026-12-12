@@ -174,6 +174,53 @@ fn dedupe_peer_connections_collapses_duplicate_peer_ids_keeping_best_path() {
 }
 
 #[tokio::test]
+async fn readiness_challenge_proves_control_token_without_bearer_only_on_loopback() {
+    use hmac::{Hmac, KeyInit, Mac};
+    use tower::ServiceExt as _;
+
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |r| r, true).await;
+    let token = std::fs::read(temp.path().join("control.token")).unwrap();
+    let nonce = "0123456789abcdefABCDEF0123456789";
+    let path = "/api/lucid/challenge";
+    for value in [nonce.to_owned(), nonce.repeat(2)] {
+        let uri = format!("{path}?nonce={value}");
+        let response = send_with_bearer(&app, Method::GET, &uri, None, None).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        let mut mac = Hmac::<sha2_11::Sha256>::new_from_slice(&token).unwrap();
+        mac.update(b"phase-lucid-ready-v1:");
+        mac.update(value.as_bytes());
+        let expected = hex::encode(mac.finalize().into_bytes());
+        assert_eq!(response.json(), serde_json::json!({"hmac": expected}));
+    }
+    for query in [
+        String::new(),
+        format!("?nonce={}", &nonce[..31]),
+        format!("?nonce={}0", nonce.repeat(2)),
+        format!("?nonce={nonce}G"),
+        format!("?nonce={nonce}%C3%A9"),
+        format!("?nonce={nonce}&nonce={nonce}"),
+    ] {
+        let uri = format!("{path}{query}");
+        let response = send_with_bearer(&app, Method::GET, &uri, None, None).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    let uri = format!("{path}?nonce={nonce}");
+    let request = Request::builder()
+        .uri(&uri)
+        .header(header::HOST, "host.docker.internal")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let (public, _temp) = test_app_with_bind(|_| None, "llama.cpp", None, |r| r, false).await;
+    let response = send_with_bearer(&public, Method::GET, &uri, None, None).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn loopback_host_guard_requires_one_host_header() {
     use tower::ServiceExt as _;
 

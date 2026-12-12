@@ -335,6 +335,7 @@ main {
 .md-table { border-collapse:collapse; width:100%; font-size:13px; }
 .md-table th,.md-table td { border:1px solid var(--border); padding:7px 10px; text-align:start; }
 .md-table th { background:var(--surface-raised); font-weight:650; }
+.md-host { color:var(--text-muted); font-size:0.85em; overflow-wrap:anywhere; }
 .md-a { color:var(--link); text-decoration:underline; text-underline-offset:2px; }
 
 .think {
@@ -2478,24 +2479,65 @@ function turn(role, label, content) {
   transcript.append(box);
   return {box, text};
 }
+function markdownLink(str, start) {
+  // Stop at the next opener even on malformed input. Runs of '[' must
+  // never cause repeated scans of the rest of the message.
+  let close = start + 1;
+  while (close < str.length && !/[\[\]\n]/.test(str[close])) close++;
+  if (close === start + 1 || !str.startsWith("](https://", close)) return null;
+  const urlStart = close + 2;
+  const hostStart = urlStart + "https://".length;
+  let end = hostStart;
+  if (str[end] === "[") end++; // IPv6 literal
+  while (end < str.length && !/[\s)\[]/.test(str[end])) end++;
+  if (str[end] !== ")" || end === hostStart) return null;
+  try {
+    const url = new URL(str.slice(urlStart, end));
+    return {label: str.slice(start + 1, close), url, end: end + 1};
+  } catch {
+    return null;
+  }
+}
 function appendInline(parent, str) {
-  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https:\/\/[^\s)]+)\))/g;
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[)/g;
   let last = 0, m;
   while ((m = re.exec(str)) !== null) {
-    if (m.index > last) parent.append(document.createTextNode(str.slice(last, m.index)));
     const tok = m[0];
-    if (tok.startsWith("`")) {
+    const link = tok === "[" ? markdownLink(str, m.index) : null;
+    if (tok === "[" && !link) continue;
+    if (m.index > last) parent.append(document.createTextNode(str.slice(last, m.index)));
+    if (link) {
+      const a = document.createElement("a");
+      a.className = "md-a";
+      a.href = link.url.href;
+      a.textContent = link.label;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      parent.append(a);
+      if (link.url.origin !== location.origin) {
+        const host = document.createElement("bdi");
+        host.className = "md-host";
+        host.dir = "ltr";
+        host.textContent = " (" + link.url.hostname + ")";
+        parent.append(host);
+      }
+      re.lastIndex = link.end;
+    } else if (tok.startsWith("`")) {
       const el = document.createElement("code"); el.className = "md-code"; el.textContent = tok.slice(1, -1); parent.append(el);
     } else if (tok.startsWith("**")) {
       const el = document.createElement("strong"); el.textContent = tok.slice(2, -2); parent.append(el);
-    } else if (tok.startsWith("*")) {
+    } else {
       const el = document.createElement("em"); el.textContent = tok.slice(1, -1); parent.append(el);
-    } else if (m[2] && m[3]) {
-      const a = document.createElement("a"); a.className = "md-a"; a.href = m[3]; a.textContent = m[2]; a.target = "_blank"; a.rel = "noopener noreferrer"; parent.append(a);
     }
     last = re.lastIndex;
   }
   if (last < str.length) parent.append(document.createTextNode(str.slice(last)));
+}
+function splitRow(row) {
+  return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+}
+function isTableSeparator(line) {
+  return line.includes("|") && splitRow(line).every(cell => /^:?-+:?$/.test(cell));
 }
 function renderMarkdownBlocks(container, raw) {
   const lines = raw.replace(/\r\n/g, "\n").split("\n");
@@ -2544,8 +2586,7 @@ function renderMarkdownBlocks(container, raw) {
       container.append(bq);
       continue;
     }
-    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      const splitRow = r => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = splitRow(line);
       i += 2;
       const rows = [];
@@ -2558,7 +2599,7 @@ function renderMarkdownBlocks(container, raw) {
       const tbody = document.createElement("tbody");
       for (const r of rows) {
         const rowEl = document.createElement("tr");
-        for (let c = 0; c < headers.length; c++) { const td = document.createElement("td"); appendInline(td, r[c] || ""); rowEl.append(td); }
+        for (let c = 0; c < Math.min(r.length, headers.length); c++) { const td = document.createElement("td"); appendInline(td, r[c] || ""); rowEl.append(td); }
         tbody.append(rowEl);
       }
       tbl.append(tbody); tw.append(tbl); container.append(tw);

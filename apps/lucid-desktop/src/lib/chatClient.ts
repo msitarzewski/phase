@@ -357,6 +357,11 @@ export interface StreamChatOptions {
    * the native layer refuses any tool call the reply asks for.
    */
   publicPool?: boolean;
+  /**
+   * The chat holds audio or PDF attachments (`chatHasFileAttachments`), so the
+   * native layer refuses the Public Pool too, not only the composer.
+   */
+  hasAttachments?: boolean;
 }
 
 interface ChatError {
@@ -642,6 +647,7 @@ export async function streamChatMessage(
       tools: !publicPool && tools && tools.length > 0 ? tools : null,
       maxOutputTokens: options?.maxOutputTokens ?? null,
       publicPool,
+      hasAttachments: options?.hasAttachments === true,
     });
     // Wait for the native command to register the request before asking it to stop.
     signal.addEventListener("abort", cancel, { once: true });
@@ -712,9 +718,289 @@ export const toolsHubApi = {
     invoke<ToolsHubSnapshot>("install_or_update_managed_node_runtime"),
   removeManagedNodeRuntime: () => invoke<ToolsHubSnapshot>("remove_managed_node_runtime"),
   discoverExternalMcp: () => invoke<ExternalMcpCandidate[]>("discover_external_mcp_servers"),
-  executeTool: (toolName: string, argumentsObj: unknown) =>
-    invoke<ToolExecutionResult>("execute_chat_tool", { toolName, arguments: argumentsObj }),
+  /** `argumentsObj` is the exact object the operator approved (`toolArgsPreview`). */
+  executeTool: (toolName: string, argumentsObj: unknown, grant: ToolExecutionGrant) =>
+    invoke<ToolExecutionResult>("execute_chat_tool", {
+      toolName,
+      arguments: argumentsObj,
+      requestId: grant.requestId,
+      callId: grant.callId,
+      approvalGrant: grant.approvalGrant,
+      threadId: grant.threadId,
+    }),
 };
+
+// ---------------------------------------------------------------------------
+// Tool approval: the operator approves the complete arguments, and exactly
+// those arguments run.
+
+/** How the operator allowed a tool call: this call, this chat, or every chat. */
+export type ToolApprovalGrant = "once" | "session" | "always";
+
+/** Which approval a tool call runs under, checked by `execute_chat_tool`. */
+export interface ToolExecutionGrant {
+  /** The chat request whose reply asked for the call. */
+  requestId: string | null;
+  /** The model's id for the call. */
+  callId: string | null;
+  /**
+   * The operator's answer on the approval card. Null when no card was shown:
+   * the native side then allows only safe tools, saved Always tools and this
+   * chat's Allow Chat grants, from its own records.
+   */
+  approvalGrant: ToolApprovalGrant | null;
+  /** The chat thread: Allow Chat grants hold for this thread only. */
+  threadId: string | null;
+}
+
+/**
+ * Control, format, zero-width and bidi characters: invisible or misleading
+ * wherever text has to read exactly as it is.
+ */
+const HIDDEN_CHAR_CLASS = String.raw`\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb`;
+/** Hidden characters plus Unicode tag characters, which can smuggle invisible text into a prompt. */
+const HIDDEN_TEXT_CHARS = new RegExp(String.raw`[${HIDDEN_CHAR_CLASS}]|[\u{e0000}-\u{e007f}]`, "gu");
+/** JSON already shows these as `\t`, `\n` and `\r`, and they are common in arguments. */
+const PLAIN_WHITESPACE = new Set(["\t", "\n", "\r"]);
+
+/** `ch` as `\uXXXX` escapes, one per UTF-16 unit: valid inside any JSON string. */
+function jsonUnicodeEscape(ch: string): string {
+  let out = "";
+  for (let i = 0; i < ch.length; i++) out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, "0")}`;
+  return out;
+}
+
+/** Hidden characters in every key and string of `value`, tabs and line breaks aside. */
+function countHiddenChars(value: unknown): number {
+  if (typeof value === "string") {
+    return (value.match(HIDDEN_TEXT_CHARS) ?? []).filter((ch) => !PLAIN_WHITESPACE.has(ch)).length;
+  }
+  if (Array.isArray(value)) {
+    return value.reduce((sum: number, item: unknown) => sum + countHiddenChars(item), 0);
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value).reduce(
+      (sum: number, [key, item]) => sum + countHiddenChars(key) + countHiddenChars(item),
+      0,
+    );
+  }
+  return 0;
+}
+
+/** A tool call's complete arguments as indented JSON: every key, item, null and empty string. */
+export function canonicalToolArgsJson(args: unknown): string {
+  return JSON.stringify(args ?? {}, null, 2);
+}
+
+export interface ToolArgsPreview {
+  /**
+   * `canonicalToolArgsJson` with every hidden character written as a `\uXXXX`
+   * escape. It is still JSON for the same arguments: the approval card shows
+   * this text, and an approved call runs `JSON.parse` of it.
+   */
+  json: string;
+  /** Hidden, control, bidi and tag characters in the arguments' keys and strings. */
+  hiddenChars: number;
+}
+
+/** `text` with every hidden character shown as a `\uXXXX` code; tabs and line breaks stay. */
+export function showHiddenChars(text: string): string {
+  return text.replace(HIDDEN_TEXT_CHARS, (ch) => (PLAIN_WHITESPACE.has(ch) ? ch : jsonUnicodeEscape(ch)));
+}
+
+export function toolArgsPreview(args: unknown): ToolArgsPreview {
+  // Outside strings the JSON holds only spaces and line breaks, so every other
+  // match is inside a string, where its `\uXXXX` escape stands for itself.
+  return { json: showHiddenChars(canonicalToolArgsJson(args)), hiddenChars: countHiddenChars(args) };
+}
+
+/** Browser tools that open pages or run scripts in them (aligned with Rust `is_never_always_allow_tool`). */
+const NEVER_ALWAYS_TOOL_NAMES = new Set([
+  "navigate",
+  "navigate_page",
+  "new_page",
+  "open_page",
+  "open_url",
+  "goto",
+  "goto_url",
+  "tab_new",
+  "new_tab",
+  "evaluate",
+  "evaluate_script",
+  "evaluate_js",
+]);
+const NEVER_ALWAYS_TOOL_FRAGMENTS = ["navigate", "new_page", "evaluate_script"];
+
+/**
+ * A browser navigation or page-script tool: allowed for one call or one chat,
+ * never for every chat. MCP tools arrive as `mcp__<server>__<tool>`.
+ */
+export function isNeverAlwaysAllowTool(toolName: string): boolean {
+  const name = toolName.toLowerCase().replaceAll("-", "_");
+  const parts = name.split("__");
+  return (
+    parts.some(
+      (part) =>
+        NEVER_ALWAYS_TOOL_NAMES.has(part) || part.endsWith("_goto") || part.endsWith("_evaluate"),
+    ) || NEVER_ALWAYS_TOOL_FRAGMENTS.some((fragment) => name.includes(fragment))
+  );
+}
+
+/**
+ * What `get_tools_hub` sends in place of a saved MCP header or environment
+ * secret, so the WebView never holds it. Saved back unchanged, it keeps the
+ * secret on disk.
+ */
+export const REDACTED_SECRET_SENTINEL = "__LUCID_REDACTED_SECRET__";
+/** How the MCP server editor shows a saved, hidden secret. */
+export const REDACTED_SECRET_PLACEHOLDER = "•••••• Saved (hidden)";
+
+/** A saved header or environment map for the editor: hidden secrets read as the placeholder. */
+export function maskRedactedSecrets(values: Record<string, string> | undefined): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(values ?? {}).map(([key, value]) => [
+      key,
+      value === REDACTED_SECRET_SENTINEL ? REDACTED_SECRET_PLACEHOLDER : value,
+    ]),
+  );
+}
+
+/**
+ * The header or environment map to save from the editor. A hidden secret left
+ * as the placeholder goes back as the sentinel, which keeps it; a new value
+ * replaces it, and a removed line removes it. `missing` lists keys that read
+ * as the placeholder with no hidden secret behind them (a new or renamed key):
+ * they need a real value before saving.
+ */
+export function restoreRedactedSecrets(
+  edited: Record<string, string>,
+  saved: Record<string, string> | undefined,
+): { values: Record<string, string>; missing: string[] } {
+  const values: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const [key, value] of Object.entries(edited)) {
+    if (value !== REDACTED_SECRET_PLACEHOLDER && value !== REDACTED_SECRET_SENTINEL) {
+      values[key] = value;
+    } else if (saved?.[key] === REDACTED_SECRET_SENTINEL) {
+      values[key] = REDACTED_SECRET_SENTINEL;
+    } else {
+      missing.push(key);
+    }
+  }
+  return { values, missing };
+}
+
+// ---------------------------------------------------------------------------
+// Tool rollup: compact views of a tool call's arguments and output.
+
+/** One argument or output field as the tool rollup shows it. */
+export interface RenderedEntry {
+  /** The raw key: unique within its object, so it keys `{#each}` blocks. */
+  id: string;
+  /** The key for display, underscores as spaces: two keys may display alike. */
+  key: string;
+  value: string;
+}
+
+export interface RenderedToolOutput {
+  kind: "kv" | "list" | "text";
+  entries?: RenderedEntry[];
+  items?: Array<{ title?: string; fields: RenderedEntry[] }>;
+  text?: string;
+  truncated?: boolean;
+  fullText?: string;
+}
+
+function renderedEntry(key: string, value: unknown): RenderedEntry {
+  return { id: key, key: key.replaceAll("_", " "), value: formatScalar(value) };
+}
+
+export function formatScalar(val: unknown): string {
+  if (val === null || val === undefined) return "—";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) {
+    if (val.every((v) => v === null || typeof v !== "object")) {
+      return val.map(formatScalar).join(", ");
+    }
+    return `${val.length} items`;
+  }
+  try {
+    return Object.entries(val as Record<string, unknown>)
+      .slice(0, 6)
+      .map(([k, v]) => `${k}: ${formatScalar(v)}`)
+      .join(" · ");
+  } catch {
+    return String(val);
+  }
+}
+
+/**
+ * A tool call's non-empty arguments for the rollup (the approval card shows
+ * them all). Hidden characters show as `\uXXXX`, as on the card, so a
+ * bidi-reordered name can't read differently here.
+ */
+export function formatToolArguments(args: unknown): RenderedEntry[] {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return [];
+  }
+  return Object.entries(args as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined && v !== null && v !== "")
+    .map(([key, value]) => {
+      const entry = renderedEntry(key, value);
+      return { ...entry, key: showHiddenChars(entry.key), value: showHiddenChars(entry.value) };
+    });
+}
+
+export function renderStructuredOutput(raw: string | undefined): RenderedToolOutput | null {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        const items = parsed.slice(0, 12).map((item) => {
+          if (item && typeof item === "object" && !Array.isArray(item)) {
+            const obj = item as Record<string, unknown>;
+            const titleRaw = obj.title ?? obj.name ?? obj.label ?? obj.url;
+            const title = typeof titleRaw === "string" ? titleRaw : undefined;
+            const fields = Object.entries(obj)
+              .filter(([k]) => !(title && (k === "title" || k === "name")))
+              .slice(0, 6)
+              .map(([k, v]) => renderedEntry(k, v));
+            return { title, fields };
+          }
+          return { fields: [renderedEntry("value", item)] };
+        });
+        return { kind: "list", items, truncated: parsed.length > 12 };
+      }
+      if (parsed && typeof parsed === "object") {
+        const entries = Object.entries(parsed as Record<string, unknown>)
+          .slice(0, 18)
+          .map(([k, v]) => renderedEntry(k, v));
+        return { kind: "kv", entries, truncated: Object.keys(parsed).length > 18 };
+      }
+    } catch {
+      // Fall through to clean text preview.
+    }
+  }
+
+  const cleaned = trimmed.replace(/\n{3,}/g, "\n\n");
+  const maxChars = 420;
+  if (cleaned.length > maxChars) {
+    return {
+      kind: "text",
+      text: `${cleaned.slice(0, maxChars).trimEnd()}…`,
+      fullText: cleaned,
+      truncated: true,
+    };
+  }
+  return { kind: "text", text: cleaned, fullText: cleaned, truncated: false };
+}
 
 // ---------------------------------------------------------------------------
 // Capability mesh: image, speech, transcription, translation, OCR, 3D, video
@@ -1135,9 +1421,9 @@ export function chatFileMime(name: string, declaredType: string): string | null 
   return null;
 }
 
-// Control, format and bidi characters, plus the characters the manifest uses
-// as delimiters, never reach the UI or a prompt.
-const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb"`<>[\]{}\\/]/g;
+// Hidden characters, plus the characters the manifest uses as delimiters,
+// never reach the UI or a prompt.
+const UNSAFE_NAME_CHARS = new RegExp(String.raw`[${HIDDEN_CHAR_CLASS}"` + "`" + String.raw`<>[\]{}\\/]`, "g");
 
 /** A bounded, single-line display name; keeps the extension when shortened. */
 export function sanitizeAttachmentName(raw: unknown, fallback = "attachment"): string {

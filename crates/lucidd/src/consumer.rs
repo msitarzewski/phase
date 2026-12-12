@@ -571,6 +571,14 @@ impl ConsumerControl {
         }))
     }
 
+    /// Prove possession of the control token without exposing it to the HTTP layer.
+    pub(crate) fn readiness_hmac(&self, nonce: &str) -> String {
+        use ring::hmac;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.token.as_bytes());
+        let message = format!("phase-lucid-ready-v1:{nonce}");
+        hex(hmac::sign(&key, message.as_bytes()).as_ref())
+    }
+
     /// The token is compared without an early per-byte mismatch return.
     pub fn authorize_bearer(&self, authorization: &str) -> bool {
         let Some(value) = authorization.strip_prefix("Bearer ") else {

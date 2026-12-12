@@ -761,6 +761,28 @@ export function pickSasSession(
   return candidates[0] ?? null;
 }
 
+/**
+ * Whether the SAS sheet's "Also share my models & GPU back" starts ticked.
+ * The initiator chose the role when it pressed Pair; a responder to an
+ * inbound request starts unticked and opts in, so a request this device
+ * didn't start never gets its models and GPU by default.
+ */
+export function sasShareBackDefault(session: Pick<PairSessionInfo, "role">): boolean {
+  return session.role === "initiator";
+}
+
+/**
+ * Whether approving this SAS pairing makes a Mutual Circle: the initiator
+ * asked for one, and a responder ticked share-back and isn't in client mode.
+ */
+export function sasAcceptsMutual(
+  session: Pick<PairSessionInfo, "role" | "mutual_requested">,
+  shareBack: boolean,
+  clientOnlyMode: boolean,
+): boolean {
+  return session.mutual_requested && (session.role === "initiator" || (shareBack && !clientOnlyMode));
+}
+
 export function findPairSession(
   sessions: readonly PairSessionInfo[] | null | undefined,
   sessionId: string | null | undefined,

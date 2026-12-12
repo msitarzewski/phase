@@ -61,6 +61,15 @@ const MONITOR_WINDOW_MAX_WIDTH: u32 = 1600;
 const MONITOR_WINDOW_MAX_HEIGHT: u32 = 1600;
 const WINDOW_POS_MIN: i32 = -16_384;
 const WINDOW_POS_MAX: i32 = 16_384;
+/// Bound for every authenticated loopback control response body.
+const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Domain separator for the unauthenticated startup readiness challenge.
+/// lucidd answers `HMAC-SHA256(control_token, CONTROL_CHALLENGE_DOMAIN || nonce)`.
+const CONTROL_CHALLENGE_DOMAIN: &str = "phase-lucid-ready-v1:";
+const CONTROL_CHALLENGE_PATH: &str = "/api/lucid/challenge";
+const MAX_CONTROL_CHALLENGE_RESPONSE_BYTES: usize = 4 * 1024;
+/// A listener that accepts but never answers the challenge is retried, not waited on.
+const CONTROL_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn sanitize_saved_window_size(width: u32, height: u32) -> Option<(u32, u32)> {
     if width < MAIN_WINDOW_MIN_WIDTH || height < MAIN_WINDOW_MIN_HEIGHT {
@@ -459,6 +468,9 @@ struct AppController {
     settings_update: Mutex<()>,
     http: reqwest::Client,
     active_chat: Mutex<Option<chat::ActiveChat>>,
+    /// Rust-side record of model tool calls and approvals that gates every
+    /// `execute_chat_tool` IPC call.
+    tool_calls: tools_hub::ToolCallAuthority,
     lumen_job: lumen::JobSlot,
     capability_job: lumen::JobSlot,
     capability_cancels: capabilities::EarlyCancels,
@@ -747,6 +759,7 @@ impl AppController {
             settings_update: Mutex::new(()),
             http,
             active_chat: Mutex::new(None),
+            tool_calls: tools_hub::ToolCallAuthority::default(),
             lumen_job: lumen::JobSlot::default(),
             capability_job: lumen::JobSlot::default(),
             capability_cancels: capabilities::EarlyCancels::default(),
@@ -947,8 +960,24 @@ impl AppController {
             }
             if let Ok(resp) = self.http.get(&health_url).send().await {
                 if resp.status().is_success() {
-                    emit_boot_stage(app, "gpu", 64, "Probing GPU & runtime");
-                    return Ok((port, token));
+                    // `/api/version` is unauthenticated, so anything squatting
+                    // on this port can answer it. Before the bearer token,
+                    // prompts, or invites go anywhere, the listener must prove
+                    // it holds this session's control token.
+                    match run_control_challenge(&self.http, port, &token).await {
+                        Ok(true) => {
+                            emit_boot_stage(app, "gpu", 64, "Probing GPU & runtime");
+                            return Ok((port, token));
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            drop(guard);
+                            self.stop_daemon().await;
+                            bail!(
+                                "LUCID's local port answered without proving it is this session's engine, so LUCID refused to use it: {error:#}"
+                            );
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1053,7 +1082,7 @@ impl AppController {
             .with_context(|| format!("local control GET {path} failed"))?;
         let status = resp.status();
         let trust_label = response_trust_label(resp.headers());
-        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        let body = read_bounded_control_json(resp, path, MAX_CONTROL_RESPONSE_BYTES).await?;
         if !status.is_success() {
             let msg = body
                 .get("error")
@@ -1083,7 +1112,7 @@ impl AppController {
             .await
             .with_context(|| format!("local control POST {path} failed"))?;
         let status = resp.status();
-        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        let body = read_bounded_control_json(resp, path, MAX_CONTROL_RESPONSE_BYTES).await?;
         if !status.is_success() {
             let msg = body
                 .get("error")
@@ -1093,6 +1122,89 @@ impl AppController {
         }
         Ok(body)
     }
+}
+
+/// Read an authenticated control response under `max_bytes`. An oversized or
+/// truncated body is an error; a malformed JSON body reads as `{}`.
+async fn read_bounded_control_json(
+    resp: reqwest::Response,
+    path: &str,
+    max_bytes: usize,
+) -> Result<serde_json::Value> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        bail!("local control response for {path} exceeded the {max_bytes}-byte limit");
+    }
+    let bytes = read_bounded_reqwest_bytes(resp, max_bytes)
+        .await
+        .with_context(|| format!("local control response for {path} could not be read"))?;
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({})))
+}
+
+fn control_challenge_message(nonce_hex: &str) -> String {
+    format!("{CONTROL_CHALLENGE_DOMAIN}{nonce_hex}")
+}
+
+/// 32 fresh random bytes as 64 lowercase hex characters.
+fn new_control_challenge_nonce() -> Result<String> {
+    use ring::rand::SecureRandom;
+    let mut nonce = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("could not generate a readiness challenge nonce"))?;
+    Ok(hex::encode(nonce))
+}
+
+/// Check lucidd's `{ "hmac": "<64 lowercase hex>" }` proof in constant time.
+fn verify_control_challenge_proof(token: &str, nonce_hex: &str, body: &[u8]) -> Result<()> {
+    #[derive(Deserialize)]
+    struct ChallengeProof {
+        hmac: String,
+    }
+    let proof: ChallengeProof =
+        serde_json::from_slice(body).context("readiness challenge reply is not valid JSON")?;
+    if proof.hmac.len() != 64
+        || !proof
+            .hmac
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("readiness challenge reply is not a 64-character lowercase hex HMAC");
+    }
+    let tag = hex::decode(&proof.hmac).context("readiness challenge HMAC is not hex")?;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+    ring::hmac::verify(&key, control_challenge_message(nonce_hex).as_bytes(), &tag).map_err(|_| {
+        anyhow!("readiness challenge HMAC does not match this session's control token")
+    })
+}
+
+/// Ask the listener on `port` to prove it holds `token`, without ever sending
+/// the token. `Ok(false)` means nothing answered yet (retry); `Err` means
+/// something answered and failed the proof (refuse the port).
+async fn run_control_challenge(http: &reqwest::Client, port: u16, token: &str) -> Result<bool> {
+    let nonce = new_control_challenge_nonce()?;
+    let url = format!("http://127.0.0.1:{port}{CONTROL_CHALLENGE_PATH}?nonce={nonce}");
+    let Ok(resp) = http
+        .get(&url)
+        .timeout(CONTROL_CHALLENGE_TIMEOUT)
+        .send()
+        .await
+    else {
+        return Ok(false);
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        bail!(
+            "readiness challenge returned HTTP {} instead of a proof",
+            resp.status()
+        );
+    }
+    let body = read_bounded_reqwest_bytes(resp, MAX_CONTROL_CHALLENGE_RESPONSE_BYTES)
+        .await
+        .context("readiness challenge reply could not be read")?;
+    verify_control_challenge_proof(token, &nonce, &body)?;
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -3154,6 +3266,123 @@ const UPDATE_REPO: &str = "msitarzewski/phase";
 const MAX_UPDATE_META_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_SUMS_BYTES: usize = 128 * 1024;
 const MAX_UPDATE_ARCHIVE_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_UPDATE_SIG_BYTES: usize = 1024;
+/// Optional Ed25519 release-signing public key (64 hex characters), baked in
+/// at build time. When present, every update requires `SHA256SUMS.txt.sig`
+/// (raw 64 bytes, 128 hex characters, or base64) to verify against it before
+/// any checksum is trusted. When absent, `SHA256SUMS.txt` is only same-origin.
+const RELEASE_SUMS_ED25519_PUBKEY_HEX: Option<&str> =
+    option_env!("LUCID_RELEASE_SUMS_ED25519_PUBKEY");
+
+/// Where the trusted SHA-256 for an update package came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseSumsProvenance {
+    /// `SHA256SUMS.txt` verified against the embedded Ed25519 release key.
+    Ed25519Signed,
+    /// `SHA256SUMS.txt` downloaded from the same GitHub release as the
+    /// package: it catches corruption, not a tampered release.
+    UnsignedSameOrigin,
+}
+
+fn embedded_release_sums_pubkey() -> Option<&'static str> {
+    RELEASE_SUMS_ED25519_PUBKEY_HEX
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
+fn decode_release_sums_signature(raw: &[u8]) -> Result<[u8; 64]> {
+    if let Ok(sig) = <[u8; 64]>::try_from(raw) {
+        return Ok(sig);
+    }
+    let text = std::str::from_utf8(raw)
+        .context("SHA256SUMS.txt.sig is neither a raw signature nor text")?
+        .trim();
+    let bytes = if text.len() == 128 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(text).context("SHA256SUMS.txt.sig hex is invalid")?
+    } else {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .context("SHA256SUMS.txt.sig is not hex or base64")?
+    };
+    <[u8; 64]>::try_from(bytes.as_slice())
+        .map_err(|_| anyhow!("SHA256SUMS.txt.sig must hold exactly one 64-byte Ed25519 signature"))
+}
+
+/// Verify `SHA256SUMS.txt` against an Ed25519 release key (`pubkey_hex`, 32 bytes).
+fn verify_release_sums_signature(sums: &[u8], sig_raw: &[u8], pubkey_hex: &str) -> Result<()> {
+    let pubkey = hex::decode(pubkey_hex.trim()).context("embedded release key is not hex")?;
+    if pubkey.len() != 32 {
+        bail!("embedded release key must be a 32-byte Ed25519 public key");
+    }
+    let signature = decode_release_sums_signature(sig_raw)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pubkey)
+        .verify(sums, &signature)
+        .map_err(|_| anyhow!("SHA256SUMS.txt signature does not match the LUCID release key"))
+}
+
+/// The version an update package declares (from its file name or bundle)
+/// must be the verified release, and that release must be strictly newer than
+/// the running app, so an older signed build can never be installed as an update.
+fn ensure_update_is_newer(
+    current: &str,
+    tag: &str,
+    packaged_version: &str,
+    what: &str,
+) -> Result<()> {
+    if !is_newer_desktop_release(current, tag) {
+        bail!("refusing update: release {tag} is not newer than the running LUCID {current}");
+    }
+    let release =
+        parse_update_semver(tag).ok_or_else(|| anyhow!("release tag {tag} is not a version"))?;
+    let packaged = parse_update_semver(packaged_version).ok_or_else(|| {
+        anyhow!("{what} does not declare a version; refusing a possible downgrade")
+    })?;
+    let core_matches = (packaged.major, packaged.minor, packaged.patch)
+        == (release.major, release.minor, release.patch);
+    let prerelease_matches =
+        packaged.prerelease.is_none() || packaged.prerelease == release.prerelease;
+    if !core_matches || !prerelease_matches {
+        bail!(
+            "{what} declares version {packaged_version}, not release {tag}; refusing a possible downgrade"
+        );
+    }
+    Ok(())
+}
+
+/// The version segment of a release asset named `{prefix}{version}{suffix}`.
+fn release_asset_version<'a>(asset_name: &'a str, prefix: &str, suffix: &str) -> &'a str {
+    asset_name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .unwrap_or_default()
+}
+
+/// Operator-facing description of a downloaded (not auto-installed) package.
+/// Only an Ed25519-signed checksum list is called verified.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn downloaded_update_detail(
+    provenance: ReleaseSumsProvenance,
+    sha256: &str,
+    saved_path: &str,
+    linux: bool,
+) -> String {
+    let digest = &sha256[..sha256.len().min(16)];
+    match (provenance, linux) {
+        (ReleaseSumsProvenance::Ed25519Signed, true) => format!(
+            "SHA-256 ({digest}) matched Ed25519-signed release checksums. Install with: sudo apt install \"{saved_path}\""
+        ),
+        (ReleaseSumsProvenance::UnsignedSameOrigin, true) => format!(
+            "SHA-256 matched release checksums (unsigned on Linux — review before running sudo). SHA-256 {digest}…; install with: sudo apt install \"{saved_path}\""
+        ),
+        (ReleaseSumsProvenance::Ed25519Signed, false) => format!(
+            "SHA-256 ({digest}) matched Ed25519-signed release checksums. Saved to {saved_path}"
+        ),
+        (ReleaseSumsProvenance::UnsignedSameOrigin, false) => format!(
+            "SHA-256 matched release checksums (unsigned — review before running). SHA-256 {digest}…; saved to {saved_path}"
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DesktopUpdateCheck {
@@ -3551,8 +3780,33 @@ async fn install_update_inner(
         );
     }
     let sums_bytes = read_bounded_reqwest_bytes(sums_resp, MAX_UPDATE_SUMS_BYTES).await?;
+    let provenance = if let Some(pubkey) = embedded_release_sums_pubkey() {
+        let sig_resp = client
+            .get(format!("{base_url}/SHA256SUMS.txt.sig"))
+            .header("Accept", "application/octet-stream")
+            .send()
+            .await
+            .context("download SHA256SUMS.txt.sig")?;
+        if !sig_resp.status().is_success() {
+            bail!(
+                "SHA256SUMS.txt.sig download failed (HTTP {}); this build requires signed release checksums",
+                sig_resp.status()
+            );
+        }
+        let sig_bytes = read_bounded_reqwest_bytes(sig_resp, MAX_UPDATE_SIG_BYTES).await?;
+        verify_release_sums_signature(&sums_bytes, &sig_bytes, pubkey)?;
+        ReleaseSumsProvenance::Ed25519Signed
+    } else {
+        ReleaseSumsProvenance::UnsignedSameOrigin
+    };
     let sums_text = String::from_utf8(sums_bytes).context("invalid UTF-8 in SHA256SUMS.txt")?;
     let (asset_name, expected_sha256) = select_verified_sum_entry(&sums_text, prefix, suffix)?;
+    ensure_update_is_newer(
+        &verified_check.current_version,
+        tag,
+        release_asset_version(&asset_name, prefix, suffix),
+        &asset_name,
+    )?;
 
     let temp_dir = std::env::temp_dir().join(format!(
         "lucid-desktop-update-{}",
@@ -3603,6 +3857,10 @@ async fn install_update_inner(
         }
     }
 
+    // macOS and Windows additionally verify the platform code signature.
+    #[cfg(any(target_os = "macos", windows))]
+    let _ = provenance;
+
     #[cfg(target_os = "macos")]
     {
         let res = install_verified_macos_app(
@@ -3641,19 +3899,12 @@ async fn install_update_inner(
         let final_path = dest_dir.join(&asset_name);
         fs::copy(&archive_path, &final_path).context("save verified update package")?;
         let _ = fs::remove_dir_all(&temp_dir);
-        let detail = if cfg!(target_os = "linux") {
-            format!(
-                "Verified SHA-256 ({}). Install with: sudo apt install \"{}\"",
-                &expected_sha256[..16],
-                final_path.display()
-            )
-        } else {
-            format!(
-                "Verified SHA-256 ({}). Saved to {}",
-                &expected_sha256[..16],
-                final_path.display()
-            )
-        };
+        let detail = downloaded_update_detail(
+            provenance,
+            &expected_sha256,
+            &final_path.display().to_string(),
+            cfg!(target_os = "linux"),
+        );
         Ok(DesktopUpdateInstall {
             tag: tag.to_string(),
             asset_name,
@@ -3761,6 +4012,20 @@ try {
 throw "Installer lacks an RFC 3161 timestamp for its Authenticode signer"
 "#;
 
+/// Prints the signed installer's `ProductVersion` (Tauri's NSIS template sets
+/// it to the app version). Read only after Authenticode verification, so the
+/// version resource is covered by the publisher's signature.
+#[cfg(any(windows, test))]
+const WINDOWS_INSTALLER_PRODUCT_VERSION: &str = r#"
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:LUCID_VERIFY_INSTALLER)
+if ([string]::IsNullOrWhiteSpace($info.ProductVersion)) {
+    throw "Installer has no ProductVersion"
+}
+[Console]::Out.Write($info.ProductVersion.Trim())
+"#;
+
 #[cfg(windows)]
 const WINDOWS_PRIVATE_UPDATE_DIRECTORY: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -3825,8 +4090,16 @@ fn windows_signature_command(
     cmd
 }
 
+#[cfg(any(windows, test))]
+fn windows_product_version_command(root: &Path, installer: &Path) -> std::process::Command {
+    let mut cmd = windows_powershell_command(root, WINDOWS_INSTALLER_PRODUCT_VERSION);
+    cmd.env("LUCID_VERIFY_INSTALLER", installer);
+    cmd
+}
+
+/// Runs a PowerShell update helper and returns its standard output.
 #[cfg(windows)]
-async fn run_windows_update_helper(command: std::process::Command, action: &str) -> Result<()> {
+async fn run_windows_update_helper(command: std::process::Command, action: &str) -> Result<String> {
     let mut command = Command::from(command);
     command.kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(45), command.output())
@@ -3839,7 +4112,7 @@ async fn run_windows_update_helper(command: std::process::Command, action: &str)
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(windows)]
@@ -3910,6 +4183,19 @@ async fn install_verified_windows_app(
             "verify the Windows installer signature",
         )
         .await?;
+        // The signed version resource, not the release asset's name, decides
+        // whether this is an upgrade: an older signed setup.exe is refused.
+        let installer_version = run_windows_update_helper(
+            windows_product_version_command(&root, &staged),
+            "read the Windows installer version",
+        )
+        .await?;
+        ensure_update_is_newer(
+            desktop_current_version(),
+            tag,
+            &installer_version,
+            "the LUCID installer in this update",
+        )?;
 
         ctrl.stop_daemon().await;
         let mut installer = std::process::Command::new(&staged)
@@ -3948,6 +4234,29 @@ async fn install_verified_windows_app(
         let _ = fs::remove_file(&staged);
     }
     result
+}
+
+/// `CFBundleShortVersionString` of an unpacked `.app` bundle.
+#[cfg(target_os = "macos")]
+fn read_app_bundle_short_version(app: &Path) -> Result<String> {
+    let plist = app.join("Contents").join("Info.plist");
+    let out = std::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .arg(&plist)
+        .stdin(Stdio::null())
+        .output()
+        .context("read the update bundle's version")?;
+    if !out.status.success() {
+        bail!("the LUCID.app in this update has no CFBundleShortVersionString");
+    }
+    let version = String::from_utf8(out.stdout)
+        .context("the update bundle's version is not UTF-8")?
+        .trim()
+        .to_string();
+    if version.is_empty() || version.len() > 64 {
+        bail!("the LUCID.app in this update has an invalid version");
+    }
+    Ok(version)
 }
 
 #[cfg(target_os = "macos")]
@@ -4012,6 +4321,14 @@ async fn install_verified_macos_app(
     if staged_meta.file_type().is_symlink() || !staged_meta.is_dir() {
         bail!("verified macOS update archive LUCID.app is not a real directory");
     }
+    // A correctly signed but older LUCID.app must never replace this one.
+    let bundle_version = read_app_bundle_short_version(&staged_app)?;
+    ensure_update_is_newer(
+        desktop_current_version(),
+        tag,
+        &bundle_version,
+        "the LUCID.app in this update",
+    )?;
 
     let backup_app = app_parent.join(format!(
         ".LUCID.app.backup-{}",
@@ -4917,6 +5234,318 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// Accept one loopback HTTP request, hand its head to `respond`, and write
+    /// back whatever it returns. Yields the raw request head.
+    async fn serve_one_http(
+        listener: tokio::net::TcpListener,
+        respond: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).await.unwrap() == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let reply = respond(&head);
+        socket.write_all(&reply).await.unwrap();
+        let _ = socket.shutdown().await;
+        head
+    }
+
+    fn http_json(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn nonce_from_request(head: &str) -> String {
+        let target = head.split_whitespace().nth(1).unwrap();
+        target
+            .split_once("?nonce=")
+            .map(|(_, nonce)| nonce.to_string())
+            .unwrap()
+    }
+
+    fn challenge_hmac(token: &str, nonce: &str) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+        hex::encode(ring::hmac::sign(&key, control_challenge_message(nonce).as_bytes()).as_ref())
+    }
+
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn control_challenge_proof_accepts_only_the_session_token_hmac() {
+        let token = "a".repeat(64);
+        let nonce = new_control_challenge_nonce().unwrap();
+        assert_eq!(nonce.len(), 64);
+        assert!(nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(nonce, new_control_challenge_nonce().unwrap());
+
+        let good = challenge_hmac(&token, &nonce);
+        let body = |hmac: &str| serde_json::json!({ "hmac": hmac }).to_string();
+        verify_control_challenge_proof(&token, &nonce, body(&good).as_bytes()).unwrap();
+
+        // Wrong token, wrong nonce, wrong domain, wrong case, wrong length, junk.
+        let other_token = challenge_hmac("b", &nonce);
+        assert!(
+            verify_control_challenge_proof(&token, &nonce, body(&other_token).as_bytes()).is_err()
+        );
+        let other_nonce = challenge_hmac(&token, &"0".repeat(64));
+        assert!(
+            verify_control_challenge_proof(&token, &nonce, body(&other_nonce).as_bytes()).is_err()
+        );
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+        let no_domain = hex::encode(ring::hmac::sign(&key, nonce.as_bytes()).as_ref());
+        assert!(
+            verify_control_challenge_proof(&token, &nonce, body(&no_domain).as_bytes()).is_err()
+        );
+        assert!(verify_control_challenge_proof(
+            &token,
+            &nonce,
+            body(&good.to_ascii_uppercase()).as_bytes()
+        )
+        .is_err());
+        assert!(
+            verify_control_challenge_proof(&token, &nonce, body(&good[..62]).as_bytes()).is_err()
+        );
+        assert!(verify_control_challenge_proof(&token, &nonce, b"not json").is_err());
+        assert!(verify_control_challenge_proof(&token, &nonce, b"{}").is_err());
+    }
+
+    #[tokio::test]
+    async fn control_challenge_never_sends_the_token_and_refuses_an_impostor() {
+        let token = "f".repeat(64);
+        let http = loopback_client();
+
+        // The real engine proves the token; the request never carries it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_token = token.clone();
+        let server = tokio::spawn(serve_one_http(listener, move |head| {
+            let nonce = nonce_from_request(head);
+            http_json(
+                "200 OK",
+                &serde_json::json!({ "hmac": challenge_hmac(&server_token, &nonce) }).to_string(),
+            )
+        }));
+        assert!(run_control_challenge(&http, port, &token).await.unwrap());
+        let head = server.await.unwrap();
+        assert!(head.starts_with(&format!("GET {CONTROL_CHALLENGE_PATH}?nonce=")));
+        assert!(!head.to_ascii_lowercase().contains("authorization"));
+        assert!(!head.contains(&token));
+
+        // A squatter that answers but cannot prove the token is refused.
+        for reply in [
+            http_json(
+                "200 OK",
+                &serde_json::json!({ "hmac": "0".repeat(64) }).to_string(),
+            ),
+            http_json("404 Not Found", "{}"),
+            http_json("200 OK", "{\"ok\":true}"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(serve_one_http(listener, move |_| reply));
+            assert!(run_control_challenge(&http, port, &token).await.is_err());
+            server.await.unwrap();
+        }
+
+        // Nothing listening yet: retry, not refuse.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(!run_control_challenge(&http, closed_port, &token)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn control_responses_are_bounded() {
+        let http = loopback_client();
+        let fetch = |port: u16| {
+            let http = http.clone();
+            async move {
+                let resp = http
+                    .get(format!("http://127.0.0.1:{port}/api/lucid/x"))
+                    .send()
+                    .await
+                    .unwrap();
+                read_bounded_control_json(resp, "/api/lucid/x", 64).await
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_one_http(listener, |_| {
+            http_json("200 OK", "{\"a\":1}")
+        }));
+        assert_eq!(fetch(port).await.unwrap(), serde_json::json!({ "a": 1 }));
+        server.await.unwrap();
+
+        // Malformed JSON still reads as `{}`, as before.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_one_http(listener, |_| http_json("200 OK", "nope")));
+        assert_eq!(fetch(port).await.unwrap(), serde_json::json!({}));
+        server.await.unwrap();
+
+        // Declared and streamed oversize bodies are both refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let big = format!("{{\"a\":\"{}\"}}", "x".repeat(200));
+        let server = tokio::spawn(serve_one_http(listener, move |_| http_json("200 OK", &big)));
+        assert!(fetch(port).await.is_err());
+        server.await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_one_http(listener, |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"a\":\"{}\"}}",
+                "y".repeat(500)
+            )
+            .into_bytes()
+        }));
+        assert!(fetch(port).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn release_sums_signature_verifies_raw_hex_and_base64_and_rejects_tampering() {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey_hex = hex::encode(pair.public_key().as_ref());
+        let sums = b"0123abcd  LUCID_0.3.3_amd64.deb\n";
+        let sig = pair.sign(sums);
+
+        let raw = sig.as_ref().to_vec();
+        let hex_text = format!("{}\n", hex::encode(sig.as_ref()));
+        let b64_text = format!(
+            "{}\n",
+            base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
+        );
+        for encoded in [raw.clone(), hex_text.into_bytes(), b64_text.into_bytes()] {
+            verify_release_sums_signature(sums, &encoded, &pubkey_hex).unwrap();
+        }
+
+        assert!(verify_release_sums_signature(b"tampered", &raw, &pubkey_hex).is_err());
+        let other = ring::signature::Ed25519KeyPair::from_pkcs8(
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap();
+        let other_hex = hex::encode(other.public_key().as_ref());
+        assert!(verify_release_sums_signature(sums, &raw, &other_hex).is_err());
+        assert!(verify_release_sums_signature(sums, &raw, "abcd").is_err());
+        assert!(verify_release_sums_signature(sums, &raw[..63], &pubkey_hex).is_err());
+        assert!(verify_release_sums_signature(sums, b"not a signature", &pubkey_hex).is_err());
+    }
+
+    #[test]
+    fn update_version_guard_refuses_same_older_and_mismatched_packages() {
+        for (os, arch, asset) in [
+            ("macos", "aarch64", "LUCID-0.3.3-aarch64-apple-darwin.zip"),
+            ("linux", "x86_64", "LUCID_0.3.3_amd64.deb"),
+            ("linux", "aarch64", "LUCID_0.3.3_arm64.deb"),
+            (
+                "windows",
+                "x86_64",
+                "LUCID-0.3.3-x86_64-pc-windows-msvc-setup.exe",
+            ),
+        ] {
+            let (prefix, suffix, _) = desktop_asset_pattern_for(os, arch).unwrap();
+            assert_eq!(release_asset_version(asset, prefix, suffix), "0.3.3");
+            ensure_update_is_newer("0.3.2", "v0.3.3", "0.3.3", asset).unwrap();
+        }
+        assert_eq!(release_asset_version("other.zip", "LUCID-", "-x.zip"), "");
+
+        // The release itself must be strictly newer.
+        assert!(ensure_update_is_newer("0.3.3", "v0.3.3", "0.3.3", "pkg").is_err());
+        assert!(ensure_update_is_newer("0.3.4", "v0.3.3", "0.3.3", "pkg").is_err());
+        // An older (validly signed) package under a newer tag is a downgrade.
+        assert!(ensure_update_is_newer("0.3.2", "v0.3.3", "0.3.1", "pkg").is_err());
+        assert!(ensure_update_is_newer("0.3.2", "v0.3.3", "0.3.2", "pkg").is_err());
+        assert!(ensure_update_is_newer("0.3.2", "v0.3.3", "", "pkg").is_err());
+        assert!(ensure_update_is_newer("0.3.2", "v0.3.3", "garbage", "pkg").is_err());
+        // Prerelease channels: a final release after its rc, packaged without a suffix.
+        ensure_update_is_newer("v0.3.3-rc1", "v0.3.3", "0.3.3", "pkg").unwrap();
+        ensure_update_is_newer("v0.3.3-rc1", "v0.3.3-rc2", "0.3.3", "pkg").unwrap();
+        assert!(ensure_update_is_newer("v0.3.3-rc1", "v0.3.3-rc2", "0.3.3-rc1", "pkg").is_err());
+    }
+
+    #[test]
+    fn downloaded_update_detail_never_calls_unsigned_checksums_verified() {
+        let sha = "ab".repeat(32);
+        let unsigned = downloaded_update_detail(
+            ReleaseSumsProvenance::UnsignedSameOrigin,
+            &sha,
+            "/home/u/Downloads/LUCID_0.3.3_amd64.deb",
+            true,
+        );
+        assert!(unsigned.starts_with(
+            "SHA-256 matched release checksums (unsigned on Linux — review before running sudo)"
+        ));
+        assert!(unsigned.contains("sudo apt install \"/home/u/Downloads/LUCID_0.3.3_amd64.deb\""));
+        assert!(!unsigned.to_ascii_lowercase().contains("verified"));
+
+        let signed = downloaded_update_detail(
+            ReleaseSumsProvenance::Ed25519Signed,
+            &sha,
+            "/tmp/x.deb",
+            true,
+        );
+        assert!(signed.contains("Ed25519-signed release checksums"));
+        let other = downloaded_update_detail(
+            ReleaseSumsProvenance::UnsignedSameOrigin,
+            &sha,
+            "/tmp/x",
+            false,
+        );
+        assert!(other.contains("unsigned"));
+        assert!(!other.to_ascii_lowercase().contains("verified"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_reads_staged_bundle_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("LUCID.app");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        fs::write(
+            app.join("Contents").join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.3.1</string></dict></plist>"#,
+        )
+        .unwrap();
+        let version = read_app_bundle_short_version(&app).unwrap();
+        assert_eq!(version, "0.3.1");
+        // An older signed bundle under a newer release tag is refused.
+        assert!(ensure_update_is_newer("0.3.2", "v0.3.3", &version, "LUCID.app").is_err());
+
+        let missing = dir.path().join("Missing.app");
+        assert!(read_app_bundle_short_version(&missing).is_err());
+    }
+
     #[test]
     fn webview_policy_allows_only_platform_app_origin_and_debug_dev_origin() {
         for (http_app_origin, bundled) in [
@@ -5526,6 +6155,22 @@ mod tests {
         assert_eq!(
             env[std::ffi::OsStr::new("LUCID_EXPECTED_PUBLISHER")],
             Some(std::ffi::OsStr::new(publisher))
+        );
+
+        let version = windows_product_version_command(root, installer);
+        let args = version.get_args().collect::<Vec<_>>();
+        assert_eq!(args[4], "-Command");
+        assert_eq!(args[5], WINDOWS_INSTALLER_PRODUCT_VERSION);
+        assert!(!WINDOWS_INSTALLER_PRODUCT_VERSION.contains("O'Brien"));
+        assert!(WINDOWS_INSTALLER_PRODUCT_VERSION
+            .contains("GetVersionInfo($env:LUCID_VERIFY_INSTALLER)"));
+        assert!(WINDOWS_INSTALLER_PRODUCT_VERSION.contains(".ProductVersion"));
+        let env = version
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LUCID_VERIFY_INSTALLER")],
+            Some(installer.as_os_str())
         );
     }
 

@@ -3413,6 +3413,52 @@ async fn cancelling_or_dropping_a_queued_local_job_gives_up_its_place() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn expired_queued_local_job_never_dispatches_on_or_after_slot_handoff() {
+    let worker = Arc::new(HeldWorker::new());
+    let client = NodeIdentity::generate();
+    let wait = Duration::from_secs(2);
+    let queue = one_slot_queue(SlotQueueConfig {
+        max_queue_wait: wait,
+        ..SlotQueueConfig::default()
+    });
+    for grant_early in [false, true] {
+        let held = queue.try_acquire(QueueCaller::Local).unwrap();
+        let Ok(Admission::Queued(ticket)) = queue.admit(QueueCaller::Local) else {
+            panic!("expected a queued job");
+        };
+        let job = inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+        let (_handle, mut stream, _) =
+            queued_local_execution(worker.clone(), job, ticket, false).unwrap();
+        assert_eq!(
+            queue_position_of(&next_job_event(&mut stream).await),
+            Some((1, 1))
+        );
+
+        if grant_early {
+            // The slot is ready but the reader pauses at the progress yield.
+            drop(held);
+            assert!(matches!(
+                next_job_event(&mut stream).await,
+                JobEvent::Progress(progress) if progress.kind == queue::DISPATCHED_PROGRESS_KIND
+            ));
+            tokio::time::advance(wait).await;
+        } else {
+            // Both the grant and deadline are ready at the next poll.
+            tokio::time::advance(wait).await;
+            drop(held);
+        }
+        assert!(matches!(
+            next_job_event(&mut stream).await,
+            JobEvent::Final { result, error }
+                if result.completion == Completion::Error && error.as_deref() == Some(QUEUE_WAIT_TIMEOUT_REASON)
+        ));
+        assert_eq!(worker.calls(), 0);
+        assert_eq!(queue.stats().active_slots, 0);
+        assert_eq!(queue.stats().queued, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_queued_local_job_gives_up_after_the_queue_wait_limit() {
     let worker = HeldWorker::new();
     let queue = one_slot_queue(SlotQueueConfig {

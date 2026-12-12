@@ -15,14 +15,14 @@
 //! - Local file access is strictly restricted to canonicalized paths under
 //!   folders explicitly selected by the user via the OS folder picker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,74 @@ const MAX_STDIO_MCP_ARGS_TOTAL_CHARS: usize = 2_048;
 const MAX_STDIO_MCP_ENV_ENTRIES: usize = 64;
 const MAX_HTTP_MCP_URL_CHARS: usize = 2_048;
 const MAX_HTTP_MCP_HEADERS: usize = 32;
+const MAX_MCP_SERVER_NAME_CHARS: usize = 128;
+/// Longest non-secret env value shown verbatim in the native confirmation.
+const MAX_CONFIRM_ENV_VALUE_CHARS: usize = 200;
+
+/// Placeholder the WebView receives in place of every stored MCP environment
+/// or header value. Sending it back unchanged on save keeps the stored value.
+pub const REDACTED_SECRET_SENTINEL: &str = "__LUCID_REDACTED_SECRET__";
+
+/// Loader, interpreter, and shell variables that make a stdio MCP child run
+/// code other than the confirmed command. Matched case-insensitively.
+const BLOCKED_STDIO_MCP_ENV_KEYS: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERL5DB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "PATH",
+    "CLASSPATH",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "RUSTFLAGS",
+    "RUSTC_WRAPPER",
+    "CARGO_RUSTC_WRAPPER",
+    "GIT_SSH_COMMAND",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "PROMPT_COMMAND",
+    "ZDOTDIR",
+    "COMSPEC",
+    "ELECTRON_RUN_AS_NODE",
+    "GCONV_PATH",
+    "OPENSSL_CONF",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
+    "DOTNET_STARTUP_HOOKS",
+    "COR_ENABLE_PROFILING",
+];
+/// Whole families of loader / interpreter variables (`LD_*`, `DYLD_*`,
+/// `PYTHON*`, .NET profilers, and npm config such as `npm_config_node_options`).
+const BLOCKED_STDIO_MCP_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "CORECLR_",
+    "COR_PROFILER",
+    "NPM_CONFIG_",
+];
+/// `PYTHON*` switches that only change I/O behavior and load no code; common in
+/// Python MCP server setup instructions.
+const ALLOWED_STDIO_MCP_PYTHON_ENV_KEYS: &[&str] = &[
+    "PYTHONUNBUFFERED",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+    "PYTHONDONTWRITEBYTECODE",
+];
 
 /// Documented minimal inherited environment allowlist for stdio MCP children.
 /// All other parent process environment variables (such as cloud/API tokens or
@@ -420,12 +488,26 @@ fn state_path(state_dir: &Path) -> PathBuf {
     state_dir.join(TOOLS_STATE_FILE)
 }
 
+/// Serializes every read-modify-write of `tools-hub.json` in this process.
+/// Never hold it across a native dialog or an MCP probe: release it, await,
+/// then re-acquire, reload fresh state from disk, and apply only the delta.
+fn tools_state_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub(crate) fn load_tools_state(state_dir: &Path) -> ToolsHubState {
     let path = state_path(state_dir);
-    fs::read(&path)
+    let mut state = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ToolsHubState>(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Browser navigation / script tools are never "always" allowed, including
+    // entries saved before that rule; the chat then asks for them again.
+    state
+        .always_allowed_tools
+        .retain(|tool| !is_never_always_allow_tool(tool));
+    state
 }
 
 pub(crate) fn save_tools_state(state_dir: &Path, state: &ToolsHubState) -> Result<()> {
@@ -721,10 +803,96 @@ fn build_active_tool_specs(state: &ToolsHubState, tor_active: bool) -> Vec<Activ
     tools
 }
 
+/// Replace every stored MCP env and header value with
+/// [`REDACTED_SECRET_SENTINEL`] before state crosses into the WebView, and
+/// drop the approval fingerprints, which are hashes over those secrets.
+fn redact_mcp_secrets(state: &mut ToolsHubState) {
+    for server in &mut state.mcp_servers {
+        for value in server.env.values_mut().chain(server.headers.values_mut()) {
+            if !value.is_empty() {
+                *value = REDACTED_SECRET_SENTINEL.to_string();
+            }
+        }
+        server.approved_stdio_fingerprint = None;
+        server.approved_http_fingerprint = None;
+    }
+}
+
+/// Swap each [`REDACTED_SECRET_SENTINEL`] the WebView sent back for the value
+/// already stored for the same server and key. A sentinel with nothing stored
+/// behind it is refused rather than saved as a literal.
+/// Where a server's secrets go: the exact stdio command line, or the HTTP
+/// endpoint's origin.
+fn mcp_secret_destination(server: &McpServerConfig) -> Option<String> {
+    match server.transport {
+        McpTransport::Stdio => serde_json::to_string(&(
+            "stdio",
+            server.command.trim(),
+            server.args.iter().map(|a| a.trim()).collect::<Vec<_>>(),
+        ))
+        .ok(),
+        McpTransport::Http => Url::parse(server.url.trim())
+            .ok()
+            .map(|url| format!("http:{}", url.origin().ascii_serialization())),
+    }
+}
+
+fn restore_redacted_mcp_secrets(
+    existing: Option<&McpServerConfig>,
+    incoming: &mut McpServerConfig,
+) -> Result<()> {
+    let has_placeholder = incoming
+        .env
+        .values()
+        .chain(incoming.headers.values())
+        .any(|value| value == REDACTED_SECRET_SENTINEL);
+    if !has_placeholder {
+        return Ok(());
+    }
+    // A kept secret only ever goes where it went before: a changed command or
+    // endpoint must have its secrets typed in again.
+    let destination = mcp_secret_destination(incoming);
+    let existing = existing
+        .filter(|prev| destination.is_some() && mcp_secret_destination(prev) == destination);
+    let moved = if incoming.transport == McpTransport::Http {
+        "the server's address changed"
+    } else {
+        "the server's command changed"
+    };
+    fn stored<'a>(map: Option<&'a HashMap<String, String>>, key: &str) -> Option<&'a String> {
+        let map = map?;
+        map.get(key)
+            .or_else(|| {
+                map.iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(key.trim()))
+                    .map(|(_, v)| v)
+            })
+            .filter(|value| value.as_str() != REDACTED_SECRET_SENTINEL)
+    }
+    for (key, value) in incoming.env.iter_mut() {
+        if value == REDACTED_SECRET_SENTINEL {
+            let Some(kept) = stored(existing.map(|prev| &prev.env), key) else {
+                bail!("Re-enter the value for environment variable {key}: LUCID has no stored value to keep, or {moved}.");
+            };
+            value.clone_from(kept);
+        }
+    }
+    for (key, value) in incoming.headers.iter_mut() {
+        if value == REDACTED_SECRET_SENTINEL {
+            let Some(kept) = stored(existing.map(|prev| &prev.headers), key) else {
+                bail!("Re-enter the value for header {key}: LUCID has no stored value to keep, or {moved}.");
+            };
+            value.clone_from(kept);
+        }
+    }
+    Ok(())
+}
+
 fn snapshot_for(state_dir: &Path) -> Result<ToolsHubSnapshot> {
     let tor_active = tor_proxy_addr()?.is_some();
-    let state = load_tools_state(state_dir);
+    let mut state = load_tools_state(state_dir);
     let active_tool_definitions = build_active_tool_specs(&state, tor_active);
+    redact_mcp_secrets(&mut state);
     let node_runtime = detect_node_runtime_status(state_dir);
     Ok(ToolsHubSnapshot {
         state,
@@ -1018,6 +1186,8 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
         || octets[0] == 0
         // Shared CGNAT 100.64.0.0/10
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // IETF protocol assignments 192.0.0.0/24 (incl. DS-Lite / NAT64 discovery)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         // Benchmarking 198.18.0.0/15
         || (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18)
         // Reserved 240.0.0.0/4
@@ -1042,15 +1212,27 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     } else {
         None
     };
+    // 6to4 2002::/16 carries a whole IPv4 address in bits 16..48.
+    let six_to_four_v4 = (segs[0] == 0x2002).then(|| {
+        Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        )
+    });
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
         || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (segs[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation 2001:db8::/32
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // local-use NAT64 64:ff9b:1::/48
         || ip.to_ipv4_mapped().is_some_and(is_forbidden_v4)
         || ip.to_ipv4().is_some_and(is_forbidden_v4)
         || nat64_well_known_v4.is_some_and(is_forbidden_v4)
+        || six_to_four_v4.is_some_and(is_forbidden_v4)
 }
 
 pub(crate) fn validate_outbound_web_url(raw: &str, tor_active: bool) -> Result<Url> {
@@ -1301,6 +1483,15 @@ fn strip_html_to_text(html: &str) -> String {
     truncate_output(&collapsed)
 }
 
+/// The largest char boundary of `text` at or below `index` (clamped to its length).
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 fn extract_ddg_results(html: &str, max_results: usize) -> Vec<(String, String, String)> {
     let mut results = Vec::new();
     let mut cursor = 0usize;
@@ -1324,7 +1515,7 @@ fn extract_ddg_results(html: &str, max_results: usize) -> Vec<(String, String, S
         let href = extract_attr(open_tag, "href").unwrap_or_default();
         let resolved_url = unwrap_ddg_redirect(&decode_html_entities(&href));
 
-        let next_chunk_end = (tag_end + close_rel + 1200).min(html.len());
+        let next_chunk_end = floor_char_boundary(html, tag_end + close_rel + 1200);
         let window = &html[tag_end + close_rel..next_chunk_end];
         let snippet = if let Some(s_pos) = window.find("result__snippet") {
             if let Some(gt) = window[s_pos..].find('>') {
@@ -1666,46 +1857,85 @@ fn run_read_local_file(
             };
         }
     };
-    let Ok(meta) = fs::metadata(&target) else {
-        return ToolExecutionResult {
-            ok: false,
-            output: "Could not inspect file.".to_string(),
-            source,
-        };
-    };
-    if !meta.is_file() {
-        return ToolExecutionResult {
-            ok: false,
-            output: "Path is not a regular file.".to_string(),
-            source,
-        };
-    }
-    if meta.len() > MAX_LOCAL_FILE_BYTES {
-        return ToolExecutionResult {
-            ok: false,
-            output: "File exceeds the 1 MiB read limit.".to_string(),
-            source,
-        };
-    }
-    match fs::read(&target) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => ToolExecutionResult {
-                ok: true,
-                output: truncate_output(&text),
-                source,
-            },
-            Err(_) => ToolExecutionResult {
+    let bytes = match read_approved_file_bounded(&target, MAX_LOCAL_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return ToolExecutionResult {
                 ok: false,
-                output: "File is binary (only UTF-8 text files can be read).".to_string(),
+                output: err.to_string(),
                 source,
-            },
+            };
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => ToolExecutionResult {
+            ok: true,
+            output: truncate_output(&text),
+            source,
         },
-        Err(err) => ToolExecutionResult {
+        Err(_) => ToolExecutionResult {
             ok: false,
-            output: format!("Failed to read file: {err}"),
+            output: "File is binary (only UTF-8 text files can be read).".to_string(),
             source,
         },
     }
+}
+
+/// Open `canonical` (already resolved inside an approved folder) without
+/// following a final-component symlink, confirm the handle is the same regular
+/// file, and read at most `max_bytes` from that handle. Closes the
+/// resolve-then-read race where a file is swapped for a symlink or FIFO.
+fn read_approved_file_bounded(canonical: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let parent = canonical
+        .parent()
+        .ok_or_else(|| anyhow!("Path is not a regular file."))?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK keeps a FIFO swapped in at the last moment from hanging open().
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(canonical)
+        .map_err(|_| anyhow!("Could not open file (symlinks are not followed)."))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| anyhow!("Could not inspect file."))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("Path is not a regular file.");
+    }
+    if meta.len() > max_bytes {
+        bail!("File exceeds the 1 MiB read limit.");
+    }
+    // The directory the path resolved into must still be where it resolves.
+    if fs::canonicalize(parent).ok().as_deref() != Some(parent) {
+        bail!("Access denied: the file's folder changed while it was being read.");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let on_disk = fs::symlink_metadata(canonical)
+            .map_err(|_| anyhow!("Access denied: the file changed while it was being read."))?;
+        if on_disk.dev() != meta.dev() || on_disk.ino() != meta.ino() {
+            bail!("Access denied: the file changed while it was being read.");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow!("Failed to read file: {err}"))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("File exceeds the 1 MiB read limit.");
+    }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1943,13 +2173,19 @@ fn validate_stdio_mcp_limits(server: &McpServerConfig) -> Result<()> {
             );
         }
     }
+    validate_mcp_server_name(&server.name)?;
     if server.env.len() > MAX_STDIO_MCP_ENV_ENTRIES {
         bail!("Stdio MCP server exceeds maximum of {MAX_STDIO_MCP_ENV_ENTRIES} environment variables.");
     }
     for key in server.env.keys() {
         let trimmed = key.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
-            bail!("Stdio MCP environment variable names must be non-empty and valid.");
+        if trimmed.is_empty() || trimmed.contains('=') || key.chars().any(char::is_control) {
+            bail!("Stdio MCP environment variable names must be non-empty and contain no '=' or control characters.");
+        }
+        if is_blocked_stdio_mcp_env_key(trimmed) {
+            bail!(
+                "Environment variable {trimmed} is blocked for stdio MCP servers: it can load code other than the confirmed command."
+            );
         }
     }
     if let Some(browser) = server
@@ -1969,9 +2205,90 @@ fn validate_stdio_mcp_limits(server: &McpServerConfig) -> Result<()> {
     Ok(())
 }
 
+/// Server names appear in native dialogs and tool labels: one bounded line.
+fn validate_mcp_server_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("Server name is required.");
+    }
+    if trimmed.chars().count() > MAX_MCP_SERVER_NAME_CHARS || name.chars().any(char::is_control) {
+        bail!(
+            "MCP server names must be at most {MAX_MCP_SERVER_NAME_CHARS} characters with no newlines or control characters."
+        );
+    }
+    Ok(())
+}
+
+fn is_blocked_stdio_mcp_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if ALLOWED_STDIO_MCP_PYTHON_ENV_KEYS.contains(&upper.as_str()) {
+        return false;
+    }
+    BLOCKED_STDIO_MCP_ENV_KEYS.contains(&upper.as_str())
+        || BLOCKED_STDIO_MCP_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+/// Keys whose values are credentials: shown to the operator only by length.
+/// Short markers match a whole `_`-separated word only, so `PATH`, `COMPASS`
+/// or `KEYCLOAK_URL` stay visible while `GITHUB_PAT` and `API_KEY` are hidden.
+/// Paths and certificates are never treated as secrets: they decide what code
+/// and trust roots the server uses, so the operator must see them.
+fn is_sensitive_env_key(key: &str) -> bool {
+    const ANYWHERE: &[&str] = &[
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "APIKEY",
+        "ACCESSKEY",
+        "PRIVATEKEY",
+        "AUTH",
+        "CREDENTIAL",
+        "COOKIE",
+        "SESSION",
+        "PRIVATE",
+        "SIGNATURE",
+    ];
+    const WORDS: &[&str] = &["KEY", "PAT", "PASS", "PW", "PWD", "DSN"];
+    let upper = key.trim().to_ascii_uppercase();
+    if matches!(upper.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
+    ANYWHERE.iter().any(|marker| upper.contains(marker))
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| WORDS.contains(&word))
+}
+
+/// One confirmation line per env var: non-secret values verbatim (JSON-quoted,
+/// bounded), credentials by length only, so nothing configured is invisible.
+fn format_confirmation_env_line(key: &str, value: &str) -> String {
+    let chars = value.chars().count();
+    if is_sensitive_env_key(key) {
+        return format!("  {key} = (secret, {chars} characters hidden)");
+    }
+    let shown: String = value.chars().take(MAX_CONFIRM_ENV_VALUE_CHARS).collect();
+    let quoted = serde_json::to_string(&shown).unwrap_or_else(|_| format!("{shown:?}"));
+    if chars > MAX_CONFIRM_ENV_VALUE_CHARS {
+        format!(
+            "  {key} = {quoted} ... (+{} more characters)",
+            chars - MAX_CONFIRM_ENV_VALUE_CHARS
+        )
+    } else {
+        format!("  {key} = {quoted}")
+    }
+}
+
 fn format_stdio_mcp_confirmation_message(server: &McpServerConfig, action: &str) -> String {
-    let mut env_keys: Vec<&str> = server.env.keys().map(String::as_str).collect();
-    env_keys.sort_unstable();
+    let mut env_entries: Vec<(&str, &str)> = server
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_entries.sort_unstable();
     // Show every exact argument verbatim (JSON-quoted to preserve boundaries),
     // never truncating or hiding any argument. Overlong arg lists are refused
     // up front by `validate_stdio_mcp_limits`.
@@ -1999,8 +2316,12 @@ fn format_stdio_mcp_confirmation_message(server: &McpServerConfig, action: &str)
         server.command.trim(),
         server.args.len()
     );
-    if !env_keys.is_empty() {
-        msg.push_str(&format!("\nEnvironment keys: {}", env_keys.join(", ")));
+    if !env_entries.is_empty() {
+        msg.push_str(&format!("\nEnvironment ({}):", env_entries.len()));
+        for (key, value) in env_entries {
+            msg.push('\n');
+            msg.push_str(&format_confirmation_env_line(key, value));
+        }
     }
     if let Some(browser) = server
         .preferred_browser_executable
@@ -2082,7 +2403,10 @@ where
 }
 
 /// Ensure a stdio MCP server has native operator approval for its exact current
-/// executable fingerprint before spawning any child process.
+/// executable fingerprint before spawning any child process. Approval is only
+/// granted while the saved server still has that exact fingerprint: a server
+/// deleted or edited while the dialog was open is never revived. Callers hold
+/// [`tools_state_lock`].
 fn ensure_stdio_mcp_start_approved<F>(
     state_dir: &Path,
     server: &mut McpServerConfig,
@@ -2102,16 +2426,17 @@ where
         bail!("Stdio MCP executable launch was cancelled by operator.");
     }
     let approved_fp = mcp_stdio_exec_fingerprint(server);
-    server.approved_stdio_fingerprint = Some(approved_fp.clone());
     let mut state = load_tools_state(state_dir);
-    if let Some(saved) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
-        if saved.transport == McpTransport::Stdio
-            && mcp_stdio_exec_fingerprint(saved) == approved_fp
-        {
-            saved.approved_stdio_fingerprint = Some(approved_fp);
-            let _ = save_tools_state(state_dir, &state);
-        }
-    }
+    let Some(saved) = state.mcp_servers.iter_mut().find(|s| {
+        s.id == server.id
+            && s.transport == McpTransport::Stdio
+            && mcp_stdio_exec_fingerprint(s) == approved_fp
+    }) else {
+        bail!("This MCP server was changed or removed while awaiting confirmation. Try again.");
+    };
+    saved.approved_stdio_fingerprint = Some(approved_fp.clone());
+    save_tools_state(state_dir, &state)?;
+    server.approved_stdio_fingerprint = Some(approved_fp);
     Ok(())
 }
 
@@ -2143,14 +2468,20 @@ fn is_http_mcp_approved(server: &McpServerConfig) -> bool {
 }
 
 fn validate_mcp_http_server(server: &McpServerConfig) -> Result<Url> {
+    validate_mcp_server_name(&server.name)?;
     let url = validate_mcp_http_url(&server.url)?;
     if server.headers.len() > MAX_HTTP_MCP_HEADERS {
         bail!("MCP HTTP server exceeds maximum of {MAX_HTTP_MCP_HEADERS} headers.");
     }
     for (k, v) in &server.headers {
         let key = k.trim();
-        if key.is_empty() || key.contains('\0') || key.contains('\r') || key.contains('\n') {
-            bail!("MCP HTTP header names must be non-empty and valid.");
+        if key.is_empty()
+            || k.chars().any(char::is_control)
+            || reqwest::header::HeaderName::from_bytes(key.as_bytes()).is_err()
+        {
+            bail!(
+                "MCP HTTP header names must be non-empty HTTP tokens with no control characters."
+            );
         }
         if v.contains('\0') || v.contains('\r') || v.contains('\n') {
             bail!("MCP HTTP header values must not contain control characters.");
@@ -2247,6 +2578,7 @@ where
     Ok(())
 }
 
+/// HTTP twin of [`ensure_stdio_mcp_start_approved`]. Callers hold [`tools_state_lock`].
 fn ensure_http_mcp_start_approved<F>(
     state_dir: &Path,
     server: &mut McpServerConfig,
@@ -2266,15 +2598,17 @@ where
         bail!("HTTP MCP endpoint connection was cancelled by operator.");
     }
     let approved_fp = mcp_http_exec_fingerprint(server);
-    server.approved_http_fingerprint = Some(approved_fp.clone());
     let mut state = load_tools_state(state_dir);
-    if let Some(saved) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
-        if saved.transport == McpTransport::Http && mcp_http_exec_fingerprint(saved) == approved_fp
-        {
-            saved.approved_http_fingerprint = Some(approved_fp);
-            let _ = save_tools_state(state_dir, &state);
-        }
-    }
+    let Some(saved) = state.mcp_servers.iter_mut().find(|s| {
+        s.id == server.id
+            && s.transport == McpTransport::Http
+            && mcp_http_exec_fingerprint(s) == approved_fp
+    }) else {
+        bail!("This MCP server was changed or removed while awaiting confirmation. Try again.");
+    };
+    saved.approved_http_fingerprint = Some(approved_fp.clone());
+    save_tools_state(state_dir, &state)?;
+    server.approved_http_fingerprint = Some(approved_fp);
     Ok(())
 }
 
@@ -2295,10 +2629,24 @@ fn validate_mcp_http_url(raw: &str) -> Result<Url> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("MCP HTTP endpoint URL must not contain embedded credentials; use Headers instead.");
     }
-    if parsed.host_str().unwrap_or_default().is_empty() {
+    let host = parsed.host_str().unwrap_or_default();
+    if host.is_empty() {
         bail!("MCP HTTP endpoint must include a host.");
     }
+    if parsed.scheme() == "http" && !is_loopback_mcp_host(host) {
+        bail!("Remote MCP HTTP endpoints must use https://; plain http:// is allowed only for this device (127.0.0.1, ::1, or localhost).");
+    }
     Ok(parsed)
+}
+
+/// Hosts that never leave this device, so plain HTTP cannot be observed in transit.
+fn is_loopback_mcp_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn newest_child_subdir(parent: &Path, nested: Option<&str>) -> Option<PathBuf> {
@@ -4091,11 +4439,16 @@ fn sanitize_tool_name(raw: &str) -> Option<String> {
     }
 }
 
+/// An always-allow entry: a valid tool name that may ever be "always" allowed.
+fn sanitize_always_allowed_tool(raw: &str) -> Option<String> {
+    sanitize_tool_name(raw).filter(|name| !is_never_always_allow_tool(name))
+}
+
 fn apply_tool_approvals_patch(state: &mut ToolsHubState, patch: ToolApprovalsPatch) {
     if let Some(list) = patch.always_allowed_tools {
         let mut deduped = Vec::new();
         for item in list {
-            if let Some(clean) = sanitize_tool_name(&item) {
+            if let Some(clean) = sanitize_always_allowed_tool(&item) {
                 if !deduped.iter().any(|existing| existing == &clean) {
                     deduped.push(clean);
                     if deduped.len() >= MAX_ALWAYS_ALLOWED_TOOLS {
@@ -4107,7 +4460,7 @@ fn apply_tool_approvals_patch(state: &mut ToolsHubState, patch: ToolApprovalsPat
         state.always_allowed_tools = deduped;
     }
     if let Some(add) = patch.add_always_allowed_tool {
-        if let Some(clean) = sanitize_tool_name(&add) {
+        if let Some(clean) = sanitize_always_allowed_tool(&add) {
             if !state
                 .always_allowed_tools
                 .iter()
@@ -4184,23 +4537,52 @@ fn reconcile_approved_folders(existing: &[String], requested: &[String]) -> Resu
     Ok(reconciled)
 }
 
+/// Merge a WebView builtins update into freshly loaded state. Existing folders
+/// can only be kept or revoked, never introduced; `picked` is the one folder
+/// the native picker approved during this same call.
+fn merge_builtin_tools_update(
+    fresh: &ToolsHubState,
+    mut builtins: BuiltinToolsConfig,
+    picked: Option<String>,
+) -> Result<BuiltinToolsConfig> {
+    builtins.allowed_folders =
+        reconcile_approved_folders(&fresh.builtins.allowed_folders, &builtins.allowed_folders)?;
+    if let Some(approved) = picked {
+        if !builtins.allowed_folders.iter().any(|f| f == &approved) {
+            if builtins.allowed_folders.len() >= MAX_APPROVED_FOLDERS {
+                bail!("At most {MAX_APPROVED_FOLDERS} approved folders may be configured.");
+            }
+            builtins.allowed_folders.push(approved);
+        }
+        builtins.local_files = true;
+    }
+    if builtins.allowed_folders.is_empty() {
+        builtins.local_files = false;
+    }
+    Ok(builtins)
+}
+
 #[tauri::command]
 pub async fn update_builtin_tools(
     window: WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
-    mut builtins: BuiltinToolsConfig,
+    builtins: BuiltinToolsConfig,
     pick_approved_folder: Option<bool>,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
-    let mut state = load_tools_state(&ctrl.state_dir);
-    builtins.allowed_folders =
+    {
+        // Refuse WebView-introduced folders before showing any picker.
+        let _guard = tools_state_lock().lock().await;
+        let state = load_tools_state(&ctrl.state_dir);
         reconcile_approved_folders(&state.builtins.allowed_folders, &builtins.allowed_folders)
             .map_err(|e| e.to_string())?;
+    }
 
-    if pick_approved_folder.unwrap_or(false) {
+    // The native picker runs with the state lock released.
+    let picked = if pick_approved_folder.unwrap_or(false) {
         let state_dir = ctrl.state_dir.clone();
-        let picked = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             use tauri_plugin_dialog::DialogExt;
             let Some(folder) = app
                 .dialog()
@@ -4217,26 +4599,16 @@ pub async fn update_builtin_tools(
         })
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
 
-        if let Some(approved) = picked {
-            if !builtins.allowed_folders.iter().any(|f| f == &approved) {
-                if builtins.allowed_folders.len() >= MAX_APPROVED_FOLDERS {
-                    return Err(format!(
-                        "At most {MAX_APPROVED_FOLDERS} approved folders may be configured."
-                    ));
-                }
-                builtins.allowed_folders.push(approved);
-            }
-            builtins.local_files = true;
-        }
-    }
-
-    if builtins.allowed_folders.is_empty() {
-        builtins.local_files = false;
-    }
-
-    state.builtins = builtins;
+    // Reload: a folder revoked while the picker was open stays revoked.
+    let _guard = tools_state_lock().lock().await;
+    let mut state = load_tools_state(&ctrl.state_dir);
+    state.builtins =
+        merge_builtin_tools_update(&state, builtins, picked).map_err(|e| e.to_string())?;
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
@@ -4248,6 +4620,7 @@ pub async fn update_tool_approvals(
     patch: ToolApprovalsPatch,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
+    let _guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
     apply_tool_approvals_patch(&mut state, patch);
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
@@ -4267,6 +4640,7 @@ pub async fn update_system_prompt(
             "System prompt exceeds the {MAX_SYSTEM_PROMPT_CHARS}-character limit."
         ));
     }
+    let _guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
     state.system_prompt = trimmed.to_string();
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
@@ -4292,6 +4666,7 @@ pub async fn save_skill(
         skill.trigger.trim().trim_start_matches('/')
     });
 
+    let _guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
     if let Some(existing) = state.skills.iter_mut().find(|s| s.id == skill.id) {
         *existing = skill;
@@ -4309,6 +4684,7 @@ pub async fn delete_skill(
     skill_id: String,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
+    let _guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
     state.skills.retain(|s| s.id != skill_id);
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
@@ -4510,6 +4886,7 @@ pub async fn import_skill_file(
         return Ok(None);
     };
     let skill = parse_skill_markdown(&hint, &raw);
+    let _guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
     state.skills.push(skill);
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
@@ -4517,6 +4894,61 @@ pub async fn import_skill_file(
         .map(Some)
         .map_err(|e| e.to_string())
 }
+
+/// The confirmed launch surface: transport plus its exec fingerprint.
+fn mcp_launch_fingerprint(server: &McpServerConfig) -> String {
+    match server.transport {
+        McpTransport::Stdio => format!("stdio:{}", mcp_stdio_exec_fingerprint(server)),
+        McpTransport::Http => format!("http:{}", mcp_http_exec_fingerprint(server)),
+    }
+}
+
+/// Wire-name prefix of every tool this server offers (`mcp__{slug}__`).
+fn mcp_wire_prefix(server: &McpServerConfig) -> String {
+    format!("mcp__{}__", slugify_name(&server.name))
+}
+
+const MCP_NAME_TAKEN: &str = "Another MCP server already has a name that gives its tools the same names. Pick a different name.";
+
+/// Another stored server would share this server's tool names.
+fn mcp_wire_prefix_taken(state: &ToolsHubState, server: &McpServerConfig) -> bool {
+    let prefix = mcp_wire_prefix(server);
+    state
+        .mcp_servers
+        .iter()
+        .any(|other| other.id != server.id && mcp_wire_prefix(other) == prefix)
+}
+
+/// Revoke "always allow" for every tool of `server`: used when it is deleted,
+/// renamed, or now launches something other than what the operator allowed.
+fn revoke_always_allowed_for_server(state: &mut ToolsHubState, server: &McpServerConfig) {
+    let prefix = mcp_wire_prefix(server);
+    state
+        .always_allowed_tools
+        .retain(|tool| !tool.starts_with(&prefix));
+}
+
+fn mcp_always_allow_invalidated(prev: &McpServerConfig, next: &McpServerConfig) -> bool {
+    mcp_launch_fingerprint(prev) != mcp_launch_fingerprint(next)
+        || mcp_wire_prefix(prev) != mcp_wire_prefix(next)
+}
+
+/// True when the stored server is the one a save or test started from:
+/// still present (or still absent) with the same config and approvals.
+fn same_stored_mcp_server(before: Option<&McpServerConfig>, now: Option<&McpServerConfig>) -> bool {
+    match (before, now) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            mcp_server_fingerprint(a) == mcp_server_fingerprint(b)
+                && a.approved_stdio_fingerprint == b.approved_stdio_fingerprint
+                && a.approved_http_fingerprint == b.approved_http_fingerprint
+        }
+        _ => false,
+    }
+}
+
+const MCP_CHANGED_DURING_CONFIRM: &str =
+    "This MCP server was changed or removed while awaiting confirmation. Try again.";
 
 #[tauri::command]
 pub async fn save_mcp_server(
@@ -4526,12 +4958,23 @@ pub async fn save_mcp_server(
     mut server: McpServerConfig,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
-    if server.name.trim().is_empty() {
-        return Err("Server name is required.".to_string());
-    }
+    validate_mcp_server_name(&server.name).map_err(|e| e.to_string())?;
     // Never trust WebView-supplied approval fingerprints.
     server.approved_stdio_fingerprint = None;
     server.approved_http_fingerprint = None;
+    if server.id.trim().is_empty() {
+        server.id = Uuid::new_v4().to_string();
+    }
+    // Snapshot the stored server; the confirmation dialog runs unlocked.
+    let existing = {
+        let _guard = tools_state_lock().lock().await;
+        let state = load_tools_state(&ctrl.state_dir);
+        if mcp_wire_prefix_taken(&state, &server) {
+            return Err(MCP_NAME_TAKEN.to_string());
+        }
+        state.mcp_servers.into_iter().find(|s| s.id == server.id)
+    };
+    restore_redacted_mcp_secrets(existing.as_ref(), &mut server).map_err(|e| e.to_string())?;
     match server.transport {
         McpTransport::Stdio => {
             normalize_browser_executable_args(&mut server.args);
@@ -4541,17 +4984,8 @@ pub async fn save_mcp_server(
             validate_mcp_http_server(&server).map_err(|e| e.to_string())?;
         }
     }
-    if server.id.trim().is_empty() {
-        server.id = Uuid::new_v4().to_string();
-    }
     let server_id = server.id.clone();
     let new_fingerprint = mcp_server_fingerprint(&server);
-    let mut state = load_tools_state(&ctrl.state_dir);
-    let existing = state
-        .mcp_servers
-        .iter()
-        .find(|s| s.id == server.id)
-        .cloned();
 
     // Require native operator confirmation before registering a new or modified
     // stdio executable or HTTP MCP endpoint configuration.
@@ -4602,21 +5036,55 @@ pub async fn save_mcp_server(
         }
     }
 
+    // Re-acquire and reload: refuse if the stored server moved underneath the
+    // dialog, so a deleted or re-edited server is never resurrected.
+    let guard = tools_state_lock().lock().await;
+    let mut state = load_tools_state(&ctrl.state_dir);
+    if !same_stored_mcp_server(
+        existing.as_ref(),
+        state.mcp_servers.iter().find(|s| s.id == server_id),
+    ) {
+        return Err(MCP_CHANGED_DURING_CONFIRM.to_string());
+    }
+    if mcp_wire_prefix_taken(&state, &server) {
+        return Err(MCP_NAME_TAKEN.to_string());
+    }
     let config_changed = existing
         .as_ref()
         .map(|prev| mcp_server_fingerprint(prev) != new_fingerprint)
         .unwrap_or(false);
+    if let Some(prev) = existing
+        .as_ref()
+        .filter(|prev| mcp_always_allow_invalidated(prev, &server))
+    {
+        revoke_always_allowed_for_server(&mut state, prev);
+    }
     let should_close = !server.enabled || config_changed;
-    if let Some(slot) = state.mcp_servers.iter_mut().find(|s| s.id == server.id) {
+    if let Some(slot) = state.mcp_servers.iter_mut().find(|s| s.id == server_id) {
         *slot = server;
     } else {
         state.mcp_servers.push(server);
     }
     save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    drop(guard);
     if should_close {
         close_mcp_session(&server_id).await;
     }
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
+}
+
+/// Remove a server and every "always allow" entry for its tools.
+fn remove_mcp_server_from_state(state: &mut ToolsHubState, server_id: &str) {
+    let removed: Vec<McpServerConfig> = state
+        .mcp_servers
+        .iter()
+        .filter(|s| s.id == server_id)
+        .cloned()
+        .collect();
+    for server in &removed {
+        revoke_always_allowed_for_server(state, server);
+    }
+    state.mcp_servers.retain(|s| s.id != server_id);
 }
 
 #[tauri::command]
@@ -4626,11 +5094,44 @@ pub async fn delete_mcp_server(
     server_id: String,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
-    let mut state = load_tools_state(&ctrl.state_dir);
-    state.mcp_servers.retain(|s| s.id != server_id);
-    save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    {
+        let _guard = tools_state_lock().lock().await;
+        let mut state = load_tools_state(&ctrl.state_dir);
+        remove_mcp_server_from_state(&mut state, &server_id);
+        save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+    }
     close_mcp_session(&server_id).await;
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
+}
+
+/// Apply a successful probe to the freshly loaded server: status, protocol,
+/// instructions, and tool list, keeping the operator's current per-tool toggles.
+fn apply_mcp_probe_result(slot: &mut McpServerConfig, probe: McpProbeResult) {
+    let prev_enabled: HashMap<String, bool> = slot
+        .discovered_tools
+        .iter()
+        .map(|t| (t.name.clone(), t.enabled))
+        .collect();
+    let merged: Vec<McpDiscoveredTool> = probe
+        .tools
+        .into_iter()
+        .map(|mut t| {
+            if let Some(&was_enabled) = prev_enabled.get(&t.name) {
+                t.enabled = was_enabled;
+            }
+            t
+        })
+        .collect();
+    let enabled_count = merged.iter().filter(|t| t.enabled).count();
+    slot.last_status = Some(format!(
+        "Connected · {enabled_count}/{} tools · MCP {}",
+        merged.len(),
+        probe.protocol_version
+    ));
+    slot.protocol_version = Some(probe.protocol_version);
+    slot.server_instructions = probe.server_instructions;
+    slot.tools_cache_ttl_ms = probe.cache_ttl_ms;
+    slot.discovered_tools = merged;
 }
 
 #[tauri::command]
@@ -4647,66 +5148,59 @@ pub async fn test_mcp_server(
                 .to_string(),
         );
     }
-    let mut state = load_tools_state(&ctrl.state_dir);
-    let idx = state
-        .mcp_servers
-        .iter()
-        .position(|s| s.id == server_id)
-        .ok_or_else(|| "MCP server not found.".to_string())?;
-    let mut target = state.mcp_servers[idx].clone();
+    let mut target = {
+        let _guard = tools_state_lock().lock().await;
+        load_tools_state(&ctrl.state_dir)
+            .mcp_servers
+            .into_iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| "MCP server not found.".to_string())?
+    };
+    let tested_fingerprint = mcp_server_fingerprint(&target);
+    // Dialogs run unlocked; the start gates re-check the stored server.
     match target.transport {
         McpTransport::Stdio if !is_stdio_mcp_approved(&target) => {
             let confirmed = confirm_stdio_mcp_native(&app, &target, "start")
                 .await
                 .map_err(|e| e.to_string())?;
+            let _guard = tools_state_lock().lock().await;
             ensure_stdio_mcp_start_approved(&ctrl.state_dir, &mut target, |_| Ok(confirmed))
                 .map_err(|e| e.to_string())?;
-            state.mcp_servers[idx].approved_stdio_fingerprint =
-                target.approved_stdio_fingerprint.clone();
         }
         McpTransport::Http if !is_http_mcp_approved(&target) => {
             let confirmed = confirm_http_mcp_native(&app, &target, "connect to")
                 .await
                 .map_err(|e| e.to_string())?;
+            let _guard = tools_state_lock().lock().await;
             ensure_http_mcp_start_approved(&ctrl.state_dir, &mut target, |_| Ok(confirmed))
                 .map_err(|e| e.to_string())?;
-            state.mcp_servers[idx].approved_http_fingerprint =
-                target.approved_http_fingerprint.clone();
         }
         _ => {}
     }
-    match probe_mcp_server_tools(&target, Some(&ctrl.state_dir)).await {
+    // The probe runs unlocked too.
+    let probe = probe_mcp_server_tools(&target, Some(&ctrl.state_dir)).await;
+
+    let guard = tools_state_lock().lock().await;
+    let mut state = load_tools_state(&ctrl.state_dir);
+    let Some(slot) = state
+        .mcp_servers
+        .iter_mut()
+        .find(|s| s.id == server_id && mcp_server_fingerprint(s) == tested_fingerprint)
+    else {
+        return Err(
+            "This MCP server was changed or removed while it was being tested; the result was discarded."
+                .to_string(),
+        );
+    };
+    match probe {
         Ok(probe) => {
-            let prev_disabled: HashMap<String, bool> = target
-                .discovered_tools
-                .iter()
-                .map(|t| (t.name.clone(), t.enabled))
-                .collect();
-            let merged: Vec<McpDiscoveredTool> = probe
-                .tools
-                .into_iter()
-                .map(|mut t| {
-                    if let Some(&was_enabled) = prev_disabled.get(&t.name) {
-                        t.enabled = was_enabled;
-                    }
-                    t
-                })
-                .collect();
-            let enabled_count = merged.iter().filter(|t| t.enabled).count();
-            state.mcp_servers[idx].last_status = Some(format!(
-                "Connected · {enabled_count}/{} tools · MCP {}",
-                merged.len(),
-                probe.protocol_version
-            ));
-            state.mcp_servers[idx].protocol_version = Some(probe.protocol_version);
-            state.mcp_servers[idx].server_instructions = probe.server_instructions;
-            state.mcp_servers[idx].tools_cache_ttl_ms = probe.cache_ttl_ms;
-            state.mcp_servers[idx].discovered_tools = merged;
+            apply_mcp_probe_result(slot, probe);
             save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
+            drop(guard);
             snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
         }
         Err(err) => {
-            state.mcp_servers[idx].last_status = Some(format!("Error: {err}"));
+            slot.last_status = Some(format!("Error: {err}"));
             let _ = save_tools_state(&ctrl.state_dir, &state);
             Err(err.to_string())
         }
@@ -5276,17 +5770,22 @@ async fn ensure_chromium_cdp_browser_running(
         }
     }
 
-    let (exec_path, browser_name) = resolve_and_authorize_browser_executable(
-        state_dir,
-        preferred_executable,
-        &detected,
-        |canon, sha256| {
-            let canon_str = canon.to_string_lossy();
-            Ok(preconfirmed_custom
-                .as_ref()
-                .is_some_and(|(p, h)| p == canon_str.as_ref() && h == sha256))
-        },
-    )?;
+    let (exec_path, browser_name) = {
+        // The custom-browser dialog (above) already ran unlocked; pinning is a
+        // short read-modify-write of tools-hub.json.
+        let _guard = tools_state_lock().lock().await;
+        resolve_and_authorize_browser_executable(
+            state_dir,
+            preferred_executable,
+            &detected,
+            |canon, sha256| {
+                let canon_str = canon.to_string_lossy();
+                Ok(preconfirmed_custom
+                    .as_ref()
+                    .is_some_and(|(p, h)| p == canon_str.as_ref() && h == sha256))
+            },
+        )?
+    };
 
     let slug = browser_profile_slug(&exec_path);
     let profile_dir = state_dir.join("browser-profile").join(&slug);
@@ -5907,17 +6406,719 @@ pub async fn discover_external_mcp_servers(
     Ok(found)
 }
 
+// ---------------------------------------------------------------------------
+// Rust-side tool call authority
+// ---------------------------------------------------------------------------
+//
+// The WebView's approval card is not the only gate. Every `execute_chat_tool`
+// call must name the model reply (`request_id`) and call (`call_id`) it
+// answers; native tool calls are recorded here when a permitted local or
+// Trusted Circle reply finishes, then consumed once with their exact tool
+// name and arguments. A reply with no native calls whose whole text is one
+// leaked ReAct envelope (the WebView's `extractLeakedReActToolCall` rule)
+// records that one call the same way. Approval policy (safe auto-approve,
+// always-allow, per-thread session grants, or an explicit grant) is enforced
+// here too.
+
+const MAX_PENDING_TOOL_CALLS: usize = 256;
+const MAX_TOOL_CALL_REPLIES: usize = 256;
+const PENDING_TOOL_CALL_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_SESSION_GRANTS: usize = 128;
+const MAX_TOOL_CALL_ID_CHARS: usize = 128;
+const MAX_TOOL_THREAD_ID_CHARS: usize = 128;
+const MAX_OFFERED_TOOLS: usize = 512;
+/// Longest reply text scanned for a leaked ReAct tool call.
+pub(crate) const MAX_REACT_REPLY_BYTES: usize = 1024 * 1024;
+const MAX_BROWSER_URL_ARGS: usize = 16;
+const MAX_BROWSER_ARG_DEPTH: usize = 8;
+const TOOL_CALL_UNLINKED: &str =
+    "This tool call isn't linked to a model reply on this device, so LUCID refused to run it.";
+const TOOL_CALL_UNKNOWN: &str =
+    "This tool call is unknown, expired, or already used, so LUCID refused to run it.";
+const TOOL_CALL_TAMPERED: &str =
+    "This tool call doesn't match what the model asked for, so LUCID refused to run it.";
+const TOOL_CALL_NEEDS_APPROVAL: &str = "This tool needs your approval before it can run.";
+const TOOL_CALL_REMOTE_NEEDS_APPROVAL: &str =
+    "A tool requested by a Trusted Circle device needs your approval every time.";
+const TOOL_CALL_ROUTE_REFUSED: &str = "Tools never run for Public Pool or unverified replies.";
+
+/// The operator's answer on the approval card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalGrant {
+    Once,
+    Session,
+    Always,
+}
+
+impl ApprovalGrant {
+    fn parse(raw: Option<&str>) -> Result<Option<Self>, &'static str> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(None),
+            Some("once") => Ok(Some(Self::Once)),
+            Some("session") => Ok(Some(Self::Session)),
+            Some("always") => Ok(Some(Self::Always)),
+            Some(_) => Err("Unknown tool approval. Use once, session, or always."),
+        }
+    }
+}
+
+/// One tool call exactly as a permitted reply emitted it.
+pub(crate) struct ModelToolCall<'a> {
+    pub call_id: &'a str,
+    pub tool_name: &'a str,
+    pub arguments: &'a serde_json::Value,
+}
+
+struct PendingToolCall {
+    tool_name: String,
+    args_sha256: String,
+    route: &'static str,
+    recorded_at: Instant,
+}
+
+#[derive(Default)]
+struct SessionGrants {
+    scope: Option<String>,
+    tools: HashSet<String>,
+}
+
+#[derive(Default)]
+struct AuthorityInner {
+    /// Native calls, keyed by (request ID, call ID).
+    calls: HashMap<(String, String), PendingToolCall>,
+    /// The one leaked ReAct call of a reply, keyed by request ID. The WebView
+    /// gives it a call ID of its own, so only the request ID binds it.
+    react_calls: HashMap<String, PendingToolCall>,
+    session: SessionGrants,
+}
+
+impl AuthorityInner {
+    fn prune(&mut self, now: Instant) {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < PENDING_TOOL_CALL_TTL;
+        self.calls.retain(|_, call| fresh(call.recorded_at));
+        self.react_calls.retain(|_, call| fresh(call.recorded_at));
+        while self.calls.len() > MAX_PENDING_TOOL_CALLS {
+            let Some(oldest) = self
+                .calls
+                .iter()
+                .min_by_key(|(_, call)| call.recorded_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.calls.remove(&oldest);
+        }
+        while self.react_calls.len() > MAX_TOOL_CALL_REPLIES {
+            let Some(oldest) = self
+                .react_calls
+                .iter()
+                .min_by_key(|(_, call)| call.recorded_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.react_calls.remove(&oldest);
+        }
+    }
+}
+
+/// Bounded, in-memory record of model tool calls and session approvals.
+#[derive(Default)]
+pub(crate) struct ToolCallAuthority {
+    inner: std::sync::Mutex<AuthorityInner>,
+}
+
+/// What [`ToolCallAuthority::authorize`] decided for one call.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedToolCall {
+    pub route: &'static str,
+    /// Persist the tool to `always_allowed_tools` (local route, "always" grant).
+    pub persist_always: bool,
+}
+
+/// Facts from persisted Tools Hub state the policy needs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ToolPolicyFacts {
+    pub safe_auto_approve: bool,
+    pub always_allowed: bool,
+}
+
+/// One `execute_chat_tool` call, as the WebView sent it.
+pub(crate) struct ToolCallClaim<'a> {
+    pub request_id: Option<&'a str>,
+    pub call_id: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub tool_name: &'a str,
+    pub arguments: &'a serde_json::Value,
+    pub grant: Option<ApprovalGrant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ToolPolicyDecision {
+    Run {
+        grant_session: bool,
+        persist_always: bool,
+    },
+    Deny(&'static str),
+}
+
+/// Approval policy, mirroring the chat UI: on this device a tool runs when it
+/// is safe-auto-approved, always-allowed, session-approved, or explicitly
+/// approved; a Trusted Circle request needs explicit approval every time and
+/// never persists; any other route never runs tools.
+fn decide_tool_policy(
+    route: &str,
+    facts: ToolPolicyFacts,
+    session_granted: bool,
+    grant: Option<ApprovalGrant>,
+    never_always: bool,
+) -> ToolPolicyDecision {
+    let run = |grant_session, persist_always| ToolPolicyDecision::Run {
+        grant_session,
+        persist_always,
+    };
+    match route {
+        "local" => match grant {
+            Some(ApprovalGrant::Once) => run(false, false),
+            Some(ApprovalGrant::Session) => run(true, false),
+            // Browser navigation and script tools are never saved as "always":
+            // that answer lasts for this chat thread only.
+            Some(ApprovalGrant::Always) if never_always => run(true, false),
+            Some(ApprovalGrant::Always) => run(true, true),
+            None if facts.safe_auto_approve
+                || (facts.always_allowed && !never_always)
+                || session_granted =>
+            {
+                run(false, false)
+            }
+            None => ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL),
+        },
+        "trusted-circle" | "trusted-circle-sharded" => match grant {
+            Some(_) => run(false, false),
+            None => ToolPolicyDecision::Deny(TOOL_CALL_REMOTE_NEEDS_APPROVAL),
+        },
+        _ => ToolPolicyDecision::Deny(TOOL_CALL_ROUTE_REFUSED),
+    }
+}
+
+/// The only routes whose replies may ask this device to run tools.
+fn permitted_tool_route(route: &str) -> Option<&'static str> {
+    match route {
+        "local" => Some("local"),
+        "trusted-circle" => Some("trusted-circle"),
+        "trusted-circle-sharded" => Some("trusted-circle-sharded"),
+        _ => None,
+    }
+}
+
+fn normalize_tool_request_id(raw: &str) -> Option<String> {
+    Uuid::parse_str(raw.trim())
+        .ok()
+        .map(|id| id.hyphenated().to_string())
+}
+
+fn valid_tool_call_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.chars().count() <= MAX_TOOL_CALL_ID_CHARS
+        && !raw.chars().any(char::is_control)
+}
+
+fn normalize_tool_thread_id(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() > MAX_TOOL_THREAD_ID_CHARS
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err("Invalid chat thread ID.");
+    }
+    Ok(Some(raw.to_string()))
+}
+
+/// Arguments as both sides of the IPC boundary see them: `null` is `{}`, a
+/// JSON-encoded object string is that object.
+fn canonical_tool_arguments(arguments: &serde_json::Value) -> serde_json::Value {
+    match arguments {
+        serde_json::Value::Null => serde_json::json!({}),
+        serde_json::Value::String(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(parsed @ serde_json::Value::Object(_)) => parsed,
+            _ => arguments.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Key-sorted JSON with numbers in their f64 form, so a value survives a JSON
+/// round trip through the WebView unchanged.
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::String(key.clone()).to_string());
+                out.push(':');
+                write_canonical_json(&map[key], out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Number(number) => match number.as_f64() {
+            Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 => {
+                out.push_str(&(f as i64).to_string());
+            }
+            Some(f) => out.push_str(&format!("{f:?}")),
+            None => out.push_str(&number.to_string()),
+        },
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+pub(crate) fn canonical_tool_args_sha256(arguments: &serde_json::Value) -> String {
+    let mut canonical = String::new();
+    write_canonical_json(&canonical_tool_arguments(arguments), &mut canonical);
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// The WebView's `String.prototype.trim`: Unicode white space plus the BOM.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// Rust twin of the WebView's `extractLeakedReActToolCall`. Matches only when
+/// the whole reply text (optionally inside one markdown code fence) is a single
+/// JSON object with exactly the keys `action` + `action_input` or `name` +
+/// `arguments`, naming an offered tool; arguments are an object, a JSON object
+/// string, an empty string, or null.
+fn extract_react_tool_call(
+    text: &str,
+    offered: &HashSet<&str>,
+) -> Option<(String, serde_json::Value)> {
+    if offered.is_empty() {
+        return None;
+    }
+    let mut body = js_trim(text);
+    if body.len() >= 6 && body.starts_with("```") && body.ends_with("```") {
+        let inner = &body[3..body.len() - 3];
+        let inner = match inner.get(..4) {
+            Some(tag) if tag.eq_ignore_ascii_case("json") => &inner[4..],
+            _ => inner,
+        };
+        body = js_trim(inner);
+    }
+    if !body.starts_with('{') || !body.ends_with('}') {
+        return None;
+    }
+    let serde_json::Value::Object(mut object) = serde_json::from_str(body).ok()? else {
+        return None;
+    };
+    if object.len() != 2 {
+        return None;
+    }
+    let (name, input) = if object.contains_key("action") && object.contains_key("action_input") {
+        (object.remove("action")?, object.remove("action_input")?)
+    } else if object.contains_key("name") && object.contains_key("arguments") {
+        (object.remove("name")?, object.remove("arguments")?)
+    } else {
+        return None;
+    };
+    let serde_json::Value::String(name) = name else {
+        return None;
+    };
+    if !offered.contains(name.as_str()) {
+        return None;
+    }
+    let arguments = match input {
+        serde_json::Value::String(raw) => {
+            let raw = js_trim(&raw);
+            if raw.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_str::<serde_json::Value>(raw).ok()? {
+                    parsed @ serde_json::Value::Object(_) => parsed,
+                    _ => return None,
+                }
+            }
+        }
+        object @ serde_json::Value::Object(_) => object,
+        serde_json::Value::Null => serde_json::json!({}),
+        _ => return None,
+    };
+    Some((name, arguments))
+}
+
+/// Tool names offered to the model in an Ollama/OpenAI `tools` array.
+pub(crate) fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|tool| tool.pointer("/function/name")?.as_str())
+        .filter_map(sanitize_tool_name)
+        .take(MAX_OFFERED_TOOLS)
+        .collect()
+}
+
+impl ToolCallAuthority {
+    /// Record a finished reply. Public Pool and unverified replies record
+    /// nothing, so no tool call from them can ever be authorized. Only calls
+    /// naming a tool the request offered are recorded. `reply_text` is the
+    /// reply's full streamed text, or `None` when it was too long to keep.
+    pub(crate) fn record_reply(
+        &self,
+        request_id: &str,
+        route: &str,
+        public_request: bool,
+        offered_tools: &[String],
+        calls: &[ModelToolCall<'_>],
+        reply_text: Option<&str>,
+    ) {
+        self.record_reply_at(
+            Instant::now(),
+            request_id,
+            route,
+            public_request,
+            offered_tools,
+            calls,
+            reply_text,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_reply_at(
+        &self,
+        now: Instant,
+        request_id: &str,
+        route: &str,
+        public_request: bool,
+        offered_tools: &[String],
+        calls: &[ModelToolCall<'_>],
+        reply_text: Option<&str>,
+    ) {
+        if public_request {
+            return;
+        }
+        let (Some(route), Some(request_id)) = (
+            permitted_tool_route(route),
+            normalize_tool_request_id(request_id),
+        ) else {
+            return;
+        };
+        let offered: HashSet<&str> = offered_tools
+            .iter()
+            .take(MAX_OFFERED_TOOLS)
+            .map(String::as_str)
+            .collect();
+        // Native calls win over a ReAct echo of them, as in the WebView.
+        let react_call = if calls.is_empty() {
+            reply_text.and_then(|text| extract_react_tool_call(text, &offered))
+        } else {
+            None
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for call in calls {
+            if !valid_tool_call_id(call.call_id) || !offered.contains(call.tool_name) {
+                continue;
+            }
+            inner.calls.insert(
+                (request_id.clone(), call.call_id.to_string()),
+                PendingToolCall {
+                    tool_name: call.tool_name.to_string(),
+                    args_sha256: canonical_tool_args_sha256(call.arguments),
+                    route,
+                    recorded_at: now,
+                },
+            );
+        }
+        if let Some((tool_name, arguments)) = react_call {
+            inner.react_calls.insert(
+                request_id,
+                PendingToolCall {
+                    tool_name,
+                    args_sha256: canonical_tool_args_sha256(&arguments),
+                    route,
+                    recorded_at: now,
+                },
+            );
+        }
+        inner.prune(now);
+    }
+
+    /// Bind a call to the model reply it answers and apply approval policy.
+    /// A call is consumed only when it is allowed to run.
+    pub(crate) fn authorize(
+        &self,
+        claim: &ToolCallClaim<'_>,
+        facts: ToolPolicyFacts,
+    ) -> Result<AuthorizedToolCall, &'static str> {
+        self.authorize_at(Instant::now(), claim, facts)
+    }
+
+    fn authorize_at(
+        &self,
+        now: Instant,
+        claim: &ToolCallClaim<'_>,
+        facts: ToolPolicyFacts,
+    ) -> Result<AuthorizedToolCall, &'static str> {
+        let (Some(request_id), Some(call_id)) = (claim.request_id, claim.call_id) else {
+            return Err(TOOL_CALL_UNLINKED);
+        };
+        let request_id = normalize_tool_request_id(request_id).ok_or(TOOL_CALL_UNLINKED)?;
+        if !valid_tool_call_id(call_id) {
+            return Err(TOOL_CALL_UNLINKED);
+        }
+        let scope = normalize_tool_thread_id(claim.thread_id)?;
+        let never_always = is_never_always_allow_tool(claim.tool_name);
+        let args_sha256 = canonical_tool_args_sha256(claim.arguments);
+        let key = (request_id.clone(), call_id.to_string());
+        let matches = |call: &PendingToolCall| {
+            call.tool_name == claim.tool_name && call.args_sha256 == args_sha256
+        };
+
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.prune(now);
+        let native = inner
+            .calls
+            .get(&key)
+            .map(|call| (call.route, matches(call)));
+        let react = inner
+            .react_calls
+            .get(&request_id)
+            .map(|call| (call.route, matches(call)));
+        // A tampered call burns the record it tried to reuse.
+        let (route, is_native) = match (native, react) {
+            (Some((route, true)), _) => (route, true),
+            (Some((_, false)), _) => {
+                inner.calls.remove(&key);
+                return Err(TOOL_CALL_TAMPERED);
+            }
+            (None, Some((route, true))) => (route, false),
+            (None, Some((_, false))) => {
+                inner.react_calls.remove(&request_id);
+                return Err(TOOL_CALL_TAMPERED);
+            }
+            (None, None) => return Err(TOOL_CALL_UNKNOWN),
+        };
+
+        // Session grants belong to one chat thread; a new thread starts clean,
+        // and a call that names no thread neither uses nor records them.
+        if inner.session.scope != scope {
+            inner.session = SessionGrants {
+                scope,
+                tools: HashSet::new(),
+            };
+        }
+        let in_thread = inner.session.scope.is_some();
+        let session_granted = in_thread && inner.session.tools.contains(claim.tool_name);
+        match decide_tool_policy(route, facts, session_granted, claim.grant, never_always) {
+            ToolPolicyDecision::Deny(message) => Err(message),
+            ToolPolicyDecision::Run {
+                grant_session,
+                persist_always,
+            } => {
+                if is_native {
+                    inner.calls.remove(&key);
+                } else {
+                    inner.react_calls.remove(&request_id);
+                }
+                if grant_session && in_thread && inner.session.tools.len() < MAX_SESSION_GRANTS {
+                    inner.session.tools.insert(claim.tool_name.to_string());
+                }
+                Ok(AuthorizedToolCall {
+                    route,
+                    persist_always: persist_always && !facts.always_allowed,
+                })
+            }
+        }
+    }
+}
+
+/// The MCP tool segment of a wire name (`mcp__{slug}__{tool}`), else the name.
+fn mcp_wire_tool_segment(name: &str) -> &str {
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map_or(name, |(_, tool)| tool)
+}
+
+/// Browser tools that load a page or run script in it (Chrome DevTools MCP,
+/// Playwright, Puppeteer and similar).
+pub(crate) fn is_browser_navigation_or_script_tool(raw_tool_name: &str) -> bool {
+    const EXACT: &[&str] = &["goto", "evaluate", "navigate"];
+    const CONTAINS: &[&str] = &[
+        "navigate",
+        "new_page",
+        "open_url",
+        "open_page",
+        "goto_url",
+        "evaluate_script",
+        "evaluate_js",
+        "tab_new",
+        "new_tab",
+    ];
+    let name = raw_tool_name.trim().to_ascii_lowercase().replace('-', "_");
+    EXACT.contains(&name.as_str())
+        || CONTAINS.iter().any(|needle| name.contains(needle))
+        || name.ends_with("_goto")
+        || name.ends_with("_evaluate")
+}
+
+/// Tools that can never be "always" allowed (wire or raw name).
+pub(crate) fn is_never_always_allow_tool(tool_name: &str) -> bool {
+    is_browser_navigation_or_script_tool(mcp_wire_tool_segment(tool_name))
+}
+
+/// Every string under a URL-like key (`url`, `href`, `uri`, `target_url`, …)
+/// anywhere in a browser tool's arguments.
+fn collect_browser_url_args(
+    value: &serde_json::Value,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    const URL_KEYS: &[&str] = &[
+        "url",
+        "href",
+        "uri",
+        "target_url",
+        "targeturl",
+        "target_uri",
+        "page_url",
+        "pageurl",
+    ];
+    if depth > MAX_BROWSER_ARG_DEPTH {
+        bail!("Browser tool arguments are nested too deeply to check.");
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                if URL_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+                    match item {
+                        serde_json::Value::String(url) => out.push(url.clone()),
+                        serde_json::Value::Null => {}
+                        _ => bail!("Browser tool argument '{key}' must be a URL string."),
+                    }
+                } else {
+                    collect_browser_url_args(item, depth + 1, out)?;
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_browser_url_args(item, depth + 1, out)?;
+            }
+        }
+        _ => {}
+    }
+    if out.len() > MAX_BROWSER_URL_ARGS {
+        bail!("Browser tool arguments carry too many URLs to check.");
+    }
+    Ok(())
+}
+
+/// URLs a browser navigation tool may open: public http(s) only, never
+/// `file:`, `chrome:`, `devtools:`, `javascript:`, `data:`, loopback, private,
+/// or metadata addresses. `about:blank` is the one non-web page allowed.
+fn browser_tool_target_urls(arguments: &serde_json::Value) -> Result<Vec<Url>> {
+    let mut raw_urls = Vec::new();
+    collect_browser_url_args(&canonical_tool_arguments(arguments), 0, &mut raw_urls)?;
+    let mut urls = Vec::new();
+    for raw in raw_urls {
+        if raw.trim().eq_ignore_ascii_case("about:blank") {
+            continue;
+        }
+        urls.push(
+            validate_outbound_web_url(&raw, false)
+                .with_context(|| "Browser tools may only open public http:// or https:// pages")?,
+        );
+    }
+    Ok(urls)
+}
+
+/// [`browser_tool_target_urls`] plus a DNS check that each host resolves only
+/// to public addresses.
+async fn validate_browser_tool_urls(arguments: &serde_json::Value) -> Result<()> {
+    for url in browser_tool_target_urls(arguments)? {
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow!("URL must include a hostname."))?
+            .to_string();
+        let port = url.port_or_known_default().unwrap_or(443);
+        resolve_clearnet_host(host, port)
+            .await
+            .context("Browser tools may only open public http:// or https:// pages")?;
+    }
+    Ok(())
+}
+
+/// Facts the policy reads from persisted state for one tool.
+fn tool_policy_facts(state: &ToolsHubState, tor_active: bool, tool_name: &str) -> ToolPolicyFacts {
+    ToolPolicyFacts {
+        safe_auto_approve: build_active_tool_specs(state, tor_active)
+            .iter()
+            .any(|spec| spec.name == tool_name && spec.safe_auto_approve),
+        always_allowed: state.always_allowed_tools.iter().any(|t| t == tool_name),
+    }
+}
+
+/// Run one model-requested tool. `request_id` + `call_id` must name a tool
+/// call a permitted reply emitted (or, by `request_id`, the one leaked ReAct
+/// call its text carried); `approval_grant` (`once` | `session` |
+/// `always`) is the operator's answer on the approval card, if one was shown;
+/// `thread_id` scopes session grants to one chat thread.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri command arguments are the IPC payload.
 pub async fn execute_chat_tool(
     window: WebviewWindow,
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     tool_name: String,
     arguments: serde_json::Value,
+    request_id: Option<String>,
+    call_id: Option<String>,
+    approval_grant: Option<String>,
+    thread_id: Option<String>,
 ) -> Result<ToolExecutionResult, String> {
     require_main_window(&window)?;
+    let grant = ApprovalGrant::parse(approval_grant.as_deref())?;
     let tor_proxy = tor_proxy_addr().map_err(|e| e.to_string())?;
     let state = load_tools_state(&ctrl.state_dir);
+    let facts = tool_policy_facts(&state, tor_proxy.is_some(), &tool_name);
+    let authorized = ctrl.tool_calls.authorize(
+        &ToolCallClaim {
+            request_id: request_id.as_deref(),
+            call_id: call_id.as_deref(),
+            thread_id: thread_id.as_deref(),
+            tool_name: &tool_name,
+            arguments: &arguments,
+            grant,
+        },
+        facts,
+    )?;
+    if authorized.persist_always {
+        let _guard = tools_state_lock().lock().await;
+        let mut fresh = load_tools_state(&ctrl.state_dir);
+        apply_tool_approvals_patch(
+            &mut fresh,
+            ToolApprovalsPatch {
+                add_always_allowed_tool: Some(tool_name.clone()),
+                ..Default::default()
+            },
+        );
+        // Failing to persist "always" leaves this run and the session grant intact.
+        let _ = save_tools_state(&ctrl.state_dir, &fresh);
+    }
     let ctx_size = ctrl.prefs.lock().await.llama_ctx_size;
 
     let mut result = match tool_name.as_str() {
@@ -5946,6 +7147,17 @@ pub async fn execute_chat_tool(
                     }
                     for tool in &server.discovered_tools {
                         if tool.enabled && mcp_tool_wire_name(server, &tool.name) == tool_name {
+                            // Browser navigation / script tools only ever open public pages.
+                            if is_browser_navigation_or_script_tool(&tool.name) {
+                                if let Err(err) = validate_browser_tool_urls(&arguments).await {
+                                    matched = Some(ToolExecutionResult {
+                                        ok: false,
+                                        output: format!("{err:#}"),
+                                        source: "Security Gate".to_string(),
+                                    });
+                                    break;
+                                }
+                            }
                             let mut server = server.clone();
                             match server.transport {
                                 McpTransport::Stdio if !is_stdio_mcp_approved(&server) => {
@@ -5953,11 +7165,15 @@ pub async fn execute_chat_tool(
                                         confirm_stdio_mcp_native(&app, &server, "start")
                                             .await
                                             .map_err(|e| e.to_string())?;
-                                    if let Err(err) = ensure_stdio_mcp_start_approved(
-                                        &ctrl.state_dir,
-                                        &mut server,
-                                        |_| Ok(confirmed),
-                                    ) {
+                                    let gate = {
+                                        let _guard = tools_state_lock().lock().await;
+                                        ensure_stdio_mcp_start_approved(
+                                            &ctrl.state_dir,
+                                            &mut server,
+                                            |_| Ok(confirmed),
+                                        )
+                                    };
+                                    if let Err(err) = gate {
                                         matched = Some(ToolExecutionResult {
                                             ok: false,
                                             output: err.to_string(),
@@ -5971,11 +7187,15 @@ pub async fn execute_chat_tool(
                                         confirm_http_mcp_native(&app, &server, "connect to")
                                             .await
                                             .map_err(|e| e.to_string())?;
-                                    if let Err(err) = ensure_http_mcp_start_approved(
-                                        &ctrl.state_dir,
-                                        &mut server,
-                                        |_| Ok(confirmed),
-                                    ) {
+                                    let gate = {
+                                        let _guard = tools_state_lock().lock().await;
+                                        ensure_http_mcp_start_approved(
+                                            &ctrl.state_dir,
+                                            &mut server,
+                                            |_| Ok(confirmed),
+                                        )
+                                    };
+                                    if let Err(err) = gate {
                                         matched = Some(ToolExecutionResult {
                                             ok: false,
                                             output: err.to_string(),
@@ -6068,6 +7288,1210 @@ pub async fn execute_chat_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_server(id: &str, name: &str, transport: McpTransport) -> McpServerConfig {
+        McpServerConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            transport,
+            command: if transport == McpTransport::Stdio {
+                "npx".to_string()
+            } else {
+                String::new()
+            },
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: if transport == McpTransport::Http {
+                "https://mcp.example.com/v1".to_string()
+            } else {
+                String::new()
+            },
+            headers: HashMap::new(),
+            enabled: true,
+            discovered_tools: Vec::new(),
+            last_status: None,
+            protocol_version: None,
+            server_instructions: None,
+            tools_cache_ttl_ms: None,
+            preferred_browser_executable: None,
+            approved_stdio_fingerprint: None,
+            approved_http_fingerprint: None,
+        }
+    }
+
+    fn discovered(name: &str, enabled: bool) -> McpDiscoveredTool {
+        McpDiscoveredTool {
+            name: name.to_string(),
+            title: None,
+            description: String::new(),
+            input_schema: default_object_schema(),
+            output_schema: None,
+            annotations: None,
+            enabled,
+        }
+    }
+
+    struct AuthorityFixture {
+        authority: ToolCallAuthority,
+        request_id: String,
+        now: Instant,
+    }
+
+    impl AuthorityFixture {
+        fn new(route: &str, calls: &[(&str, &str, serde_json::Value)], offered: &[&str]) -> Self {
+            Self::with_text(route, calls, offered, None)
+        }
+
+        fn with_text(
+            route: &str,
+            calls: &[(&str, &str, serde_json::Value)],
+            offered: &[&str],
+            reply_text: Option<&str>,
+        ) -> Self {
+            let authority = ToolCallAuthority::default();
+            let request_id = Uuid::new_v4().to_string();
+            let now = Instant::now();
+            let calls: Vec<ModelToolCall<'_>> = calls
+                .iter()
+                .map(|(call_id, tool_name, arguments)| ModelToolCall {
+                    call_id,
+                    tool_name,
+                    arguments,
+                })
+                .collect();
+            let offered: Vec<String> = offered.iter().map(ToString::to_string).collect();
+            authority.record_reply_at(now, &request_id, route, false, &offered, &calls, reply_text);
+            Self {
+                authority,
+                request_id,
+                now,
+            }
+        }
+
+        fn run(
+            &self,
+            call_id: &str,
+            tool_name: &str,
+            arguments: &serde_json::Value,
+            thread_id: Option<&str>,
+            grant: Option<ApprovalGrant>,
+            facts: ToolPolicyFacts,
+        ) -> Result<AuthorizedToolCall, &'static str> {
+            self.authority.authorize_at(
+                self.now,
+                &ToolCallClaim {
+                    request_id: Some(&self.request_id),
+                    call_id: Some(call_id),
+                    thread_id,
+                    tool_name,
+                    arguments,
+                    grant,
+                },
+                facts,
+            )
+        }
+    }
+
+    #[test]
+    fn tool_call_authority_binds_calls_to_replies_and_rejects_tampering_and_replay() {
+        let args = serde_json::json!({ "path": "/tmp/a.txt", "n": 1 });
+        let fx = AuthorityFixture::new(
+            "local",
+            &[
+                ("call_1", "read_local_file", args.clone()),
+                ("call_2", "read_local_file", args.clone()),
+            ],
+            &["read_local_file"],
+        );
+        let none = ToolPolicyFacts::default();
+        let once = Some(ApprovalGrant::Once);
+
+        // Unlinked calls never run, whatever grant the WebView asserts.
+        for (request_id, call_id) in [
+            (None, Some("call_1")),
+            (Some(fx.request_id.as_str()), None),
+            (Some("not-a-uuid"), Some("call_1")),
+        ] {
+            let claim = ToolCallClaim {
+                request_id,
+                call_id,
+                thread_id: None,
+                tool_name: "read_local_file",
+                arguments: &args,
+                grant: once,
+            };
+            assert_eq!(
+                fx.authority.authorize_at(fx.now, &claim, none),
+                Err(TOOL_CALL_UNLINKED)
+            );
+        }
+
+        // Without approval it is refused and NOT consumed...
+        assert_eq!(
+            fx.run("call_1", "read_local_file", &args, None, None, none),
+            Err(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        // ...then runs once with approval, and never again.
+        let ran = fx
+            .run("call_1", "read_local_file", &args, None, once, none)
+            .unwrap();
+        assert_eq!(
+            ran,
+            AuthorizedToolCall {
+                route: "local",
+                persist_always: false
+            }
+        );
+        assert_eq!(
+            fx.run("call_1", "read_local_file", &args, None, once, none),
+            Err(TOOL_CALL_UNKNOWN)
+        );
+
+        // Tampered arguments or a swapped tool name burn the recorded call.
+        let tampered = serde_json::json!({ "path": "/etc/passwd", "n": 1 });
+        assert_eq!(
+            fx.run("call_2", "read_local_file", &tampered, None, once, none),
+            Err(TOOL_CALL_TAMPERED)
+        );
+        assert_eq!(
+            fx.run("call_2", "read_local_file", &args, None, once, none),
+            Err(TOOL_CALL_UNKNOWN)
+        );
+        let fx = AuthorityFixture::new(
+            "local",
+            &[("call_1", "date_time", args.clone())],
+            &["date_time", "read_local_file"],
+        );
+        assert_eq!(
+            fx.run("call_1", "read_local_file", &args, None, once, none),
+            Err(TOOL_CALL_TAMPERED)
+        );
+        // A call naming a tool the request never offered is never recorded.
+        let fx = AuthorityFixture::new(
+            "local",
+            &[("call_1", "read_local_file", args.clone())],
+            &["date_time"],
+        );
+        assert_eq!(
+            fx.run("call_1", "read_local_file", &args, None, once, none),
+            Err(TOOL_CALL_UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn tool_call_arguments_hash_survives_the_webview_round_trip() {
+        let recorded = serde_json::json!({ "b": [1.0, {"y": 2, "x": "é"}], "a": null });
+        let echoed: serde_json::Value =
+            serde_json::from_str(r#"{"a":null,"b":[1,{"x":"é","y":2.0}]}"#).unwrap();
+        assert_eq!(
+            canonical_tool_args_sha256(&recorded),
+            canonical_tool_args_sha256(&echoed)
+        );
+        // `null` runs as `{}`; a JSON-encoded object string runs as the object.
+        assert_eq!(
+            canonical_tool_args_sha256(&serde_json::Value::Null),
+            canonical_tool_args_sha256(&serde_json::json!({}))
+        );
+        assert_eq!(
+            canonical_tool_args_sha256(&serde_json::json!("{\"q\":\"x\"}")),
+            canonical_tool_args_sha256(&serde_json::json!({ "q": "x" }))
+        );
+        assert_ne!(
+            canonical_tool_args_sha256(&serde_json::json!({ "q": "x" })),
+            canonical_tool_args_sha256(&serde_json::json!({ "q": "y" }))
+        );
+    }
+
+    #[test]
+    fn tool_call_authority_never_records_public_routes_and_expires_and_bounds_entries() {
+        let args = serde_json::json!({});
+        let calls = [("call_1", "date_time", args.clone())];
+        for route in ["public-pool", "unknown", "anything"] {
+            let fx = AuthorityFixture::new(route, &calls, &["date_time"]);
+            assert_eq!(
+                fx.run(
+                    "call_1",
+                    "date_time",
+                    &args,
+                    None,
+                    Some(ApprovalGrant::Once),
+                    ToolPolicyFacts::default()
+                ),
+                Err(TOOL_CALL_UNKNOWN)
+            );
+        }
+        // A public request records nothing even on a local route.
+        let authority = ToolCallAuthority::default();
+        let request_id = Uuid::new_v4().to_string();
+        let now = Instant::now();
+        authority.record_reply_at(
+            now,
+            &request_id,
+            "local",
+            true,
+            &["date_time".to_string()],
+            &[ModelToolCall {
+                call_id: "call_1",
+                tool_name: "date_time",
+                arguments: &args,
+            }],
+            None,
+        );
+        assert!(authority.inner.lock().unwrap().calls.is_empty());
+
+        // Calls expire after the TTL.
+        let fx = AuthorityFixture::new("local", &calls, &["date_time"]);
+        let claim = ToolCallClaim {
+            request_id: Some(&fx.request_id),
+            call_id: Some("call_1"),
+            thread_id: None,
+            tool_name: "date_time",
+            arguments: &args,
+            grant: Some(ApprovalGrant::Once),
+        };
+        assert_eq!(
+            fx.authority.authorize_at(
+                fx.now + PENDING_TOOL_CALL_TTL + Duration::from_secs(1),
+                &claim,
+                ToolPolicyFacts::default()
+            ),
+            Err(TOOL_CALL_UNKNOWN)
+        );
+
+        // The registry stays bounded, dropping the oldest first.
+        let authority = ToolCallAuthority::default();
+        let start = Instant::now();
+        for i in 0..(MAX_PENDING_TOOL_CALLS + 40) {
+            authority.record_reply_at(
+                start + Duration::from_millis(i as u64),
+                &Uuid::new_v4().to_string(),
+                "local",
+                false,
+                &["date_time".to_string()],
+                &[ModelToolCall {
+                    call_id: "call_1",
+                    tool_name: "date_time",
+                    arguments: &args,
+                }],
+                None,
+            );
+        }
+        let inner = authority.inner.lock().unwrap();
+        assert_eq!(inner.calls.len(), MAX_PENDING_TOOL_CALLS);
+        drop(inner);
+        let authority = ToolCallAuthority::default();
+        for i in 0..(MAX_TOOL_CALL_REPLIES + 40) {
+            authority.record_reply_at(
+                start + Duration::from_millis(i as u64),
+                &Uuid::new_v4().to_string(),
+                "local",
+                false,
+                &["date_time".to_string()],
+                &[],
+                Some(r#"{"name":"date_time","arguments":{}}"#),
+            );
+        }
+        assert_eq!(
+            authority.inner.lock().unwrap().react_calls.len(),
+            MAX_TOOL_CALL_REPLIES
+        );
+    }
+
+    #[test]
+    fn tool_call_policy_mirrors_approval_rules_per_route() {
+        let none = ToolPolicyFacts::default();
+        let safe = ToolPolicyFacts {
+            safe_auto_approve: true,
+            always_allowed: false,
+        };
+        let always = ToolPolicyFacts {
+            safe_auto_approve: false,
+            always_allowed: true,
+        };
+        let run = |grant_session, persist_always| ToolPolicyDecision::Run {
+            grant_session,
+            persist_always,
+        };
+        // Local: auto-approval or an explicit grant.
+        assert_eq!(
+            decide_tool_policy("local", safe, false, None, false),
+            run(false, false)
+        );
+        assert_eq!(
+            decide_tool_policy("local", always, false, None, false),
+            run(false, false)
+        );
+        assert_eq!(
+            decide_tool_policy("local", none, true, None, false),
+            run(false, false)
+        );
+        assert_eq!(
+            decide_tool_policy("local", none, false, None, false),
+            ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        assert_eq!(
+            decide_tool_policy("local", none, false, Some(ApprovalGrant::Session), false),
+            run(true, false)
+        );
+        assert_eq!(
+            decide_tool_policy("local", none, false, Some(ApprovalGrant::Always), false),
+            run(true, true)
+        );
+        // Browser navigation / script tools: a saved Always is ignored and never persisted.
+        assert_eq!(
+            decide_tool_policy("local", always, false, None, true),
+            ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        // "Always" on them lasts for this thread only.
+        assert_eq!(
+            decide_tool_policy("local", none, false, Some(ApprovalGrant::Always), true),
+            run(true, false)
+        );
+        // Trusted Circle: explicit approval every time, never remembered.
+        for route in ["trusted-circle", "trusted-circle-sharded"] {
+            assert_eq!(
+                decide_tool_policy(route, safe, true, None, false),
+                ToolPolicyDecision::Deny(TOOL_CALL_REMOTE_NEEDS_APPROVAL)
+            );
+            for grant in [
+                ApprovalGrant::Once,
+                ApprovalGrant::Session,
+                ApprovalGrant::Always,
+            ] {
+                assert_eq!(
+                    decide_tool_policy(route, none, false, Some(grant), false),
+                    run(false, false)
+                );
+            }
+        }
+        // Everything else: never.
+        for route in ["public-pool", "unknown"] {
+            assert_eq!(
+                decide_tool_policy(route, safe, true, Some(ApprovalGrant::Once), false),
+                ToolPolicyDecision::Deny(TOOL_CALL_ROUTE_REFUSED)
+            );
+        }
+        assert_eq!(
+            ApprovalGrant::parse(Some("once")),
+            Ok(Some(ApprovalGrant::Once))
+        );
+        assert_eq!(ApprovalGrant::parse(None), Ok(None));
+        assert!(ApprovalGrant::parse(Some("forever")).is_err());
+    }
+
+    #[test]
+    fn tool_call_authority_scopes_session_grants_to_one_thread_and_persists_always_once() {
+        let args = serde_json::json!({ "q": "x" });
+        let calls: Vec<(String, &str, serde_json::Value)> = (1..=6)
+            .map(|i| (format!("call_{i}"), "web_search", args.clone()))
+            .collect();
+        let call_refs: Vec<(&str, &str, serde_json::Value)> = calls
+            .iter()
+            .map(|(id, name, a)| (id.as_str(), *name, a.clone()))
+            .collect();
+        let fx = AuthorityFixture::new("local", &call_refs, &["web_search"]);
+        let none = ToolPolicyFacts::default();
+
+        fx.run(
+            "call_1",
+            "web_search",
+            &args,
+            Some("thread-a"),
+            Some(ApprovalGrant::Session),
+            none,
+        )
+        .unwrap();
+        // The same thread runs it again without asking.
+        fx.run("call_2", "web_search", &args, Some("thread-a"), None, none)
+            .unwrap();
+        // A new chat thread starts clean, and so does returning to the old one.
+        assert_eq!(
+            fx.run("call_3", "web_search", &args, Some("thread-b"), None, none),
+            Err(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        assert_eq!(
+            fx.run("call_3", "web_search", &args, Some("thread-a"), None, none),
+            Err(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        // Calls naming no thread never use or record session grants.
+        fx.run(
+            "call_3",
+            "web_search",
+            &args,
+            None,
+            Some(ApprovalGrant::Session),
+            none,
+        )
+        .unwrap();
+        assert_eq!(
+            fx.run("call_4", "web_search", &args, None, None, none),
+            Err(TOOL_CALL_NEEDS_APPROVAL)
+        );
+        assert_eq!(
+            fx.run(
+                "call_4",
+                "web_search",
+                &args,
+                Some("bad thread\n"),
+                None,
+                none
+            ),
+            Err("Invalid chat thread ID.")
+        );
+        // "Always" asks to persist only when the tool is not already allowed.
+        assert!(
+            fx.run(
+                "call_4",
+                "web_search",
+                &args,
+                None,
+                Some(ApprovalGrant::Always),
+                none
+            )
+            .unwrap()
+            .persist_always
+        );
+        let already = ToolPolicyFacts {
+            safe_auto_approve: false,
+            always_allowed: true,
+        };
+        assert!(
+            !fx.run(
+                "call_5",
+                "web_search",
+                &args,
+                None,
+                Some(ApprovalGrant::Always),
+                already
+            )
+            .unwrap()
+            .persist_always
+        );
+    }
+
+    #[test]
+    fn tool_call_authority_binds_a_leaked_react_call_to_the_reply_text() {
+        let args = serde_json::json!({ "query": "lucid" });
+        let once = Some(ApprovalGrant::Once);
+        let none = ToolPolicyFacts::default();
+        let offered = ["web_search", "web_fetch"];
+        let envelope = r#"{"action": "web_search", "action_input": {"query": "lucid"}}"#;
+
+        // The WebView names its own call ID; the reply's text decides the call.
+        let fx = AuthorityFixture::with_text("local", &[], &offered, Some(envelope));
+        assert_eq!(
+            fx.run("react-web_fetch-0", "web_fetch", &args, None, once, none),
+            Err(TOOL_CALL_TAMPERED)
+        );
+        let fx = AuthorityFixture::with_text("local", &[], &offered, Some(envelope));
+        let other = serde_json::json!({ "query": "something else" });
+        assert_eq!(
+            fx.run("react-web_search-0", "web_search", &other, None, once, none),
+            Err(TOOL_CALL_TAMPERED)
+        );
+        let fx = AuthorityFixture::with_text("local", &[], &offered, Some(envelope));
+        fx.run("react-web_search-0", "web_search", &args, None, once, none)
+            .unwrap();
+        assert_eq!(
+            fx.run("react-web_search-1", "web_search", &args, None, once, none),
+            Err(TOOL_CALL_UNKNOWN)
+        );
+
+        // Ordinary text, or no text, backs no call at all.
+        for text in [None, Some("Here is what I found."), Some("")] {
+            let fx = AuthorityFixture::with_text("local", &[], &offered, text);
+            assert_eq!(
+                fx.run("react-web_search-0", "web_search", &args, None, once, none),
+                Err(TOOL_CALL_UNKNOWN)
+            );
+        }
+        // Native tool calls win over a ReAct echo of them.
+        let fx = AuthorityFixture::with_text(
+            "local",
+            &[("call_1", "web_fetch", args.clone())],
+            &offered,
+            Some(envelope),
+        );
+        assert_eq!(
+            fx.run("react-web_search-0", "web_search", &args, None, once, none),
+            Err(TOOL_CALL_UNKNOWN)
+        );
+        // Trusted Circle ReAct calls still need explicit approval.
+        let fx = AuthorityFixture::with_text("trusted-circle", &[], &offered, Some(envelope));
+        assert_eq!(
+            fx.run("react-web_search-0", "web_search", &args, None, None, none),
+            Err(TOOL_CALL_REMOTE_NEEDS_APPROVAL)
+        );
+        assert_eq!(
+            fx.run("react-web_search-0", "web_search", &args, None, once, none)
+                .unwrap()
+                .route,
+            "trusted-circle"
+        );
+        assert_eq!(
+            offered_tool_names(&[
+                serde_json::json!({ "type": "function", "function": { "name": "web_search" } }),
+                serde_json::json!({ "type": "function", "function": { "name": "bad name;" } }),
+                serde_json::json!({ "type": "function" }),
+            ]),
+            vec!["web_search".to_string()]
+        );
+    }
+
+    #[test]
+    fn react_envelope_extraction_matches_the_webview_rule() {
+        let offered: HashSet<&str> = ["web_search", "calculate"].into_iter().collect();
+        let ok = |text: &str| extract_react_tool_call(text, &offered);
+        let expr = serde_json::json!({ "expression": "1+1" });
+        for text in [
+            r#"{"action":"calculate","action_input":{"expression":"1+1"}}"#,
+            "  \u{feff}{\"name\":\"calculate\",\"arguments\":{\"expression\":\"1+1\"}}\n",
+            "```json\n{\"action\":\"calculate\",\"action_input\":\"{\\\"expression\\\":\\\"1+1\\\"}\"}\n```",
+            "```JSON {\"name\":\"calculate\",\"arguments\":{\"expression\":\"1+1\"}}```",
+            "```\n{\"name\":\"calculate\",\"arguments\":{\"expression\":\"1+1\"}}\n```",
+        ] {
+            assert_eq!(ok(text), Some(("calculate".to_string(), expr.clone())), "{text:?}");
+        }
+        for (text, args) in [
+            (
+                r#"{"name":"web_search","arguments":null}"#,
+                serde_json::json!({}),
+            ),
+            (
+                r#"{"name":"web_search","arguments":"  "}"#,
+                serde_json::json!({}),
+            ),
+        ] {
+            assert_eq!(ok(text), Some(("web_search".to_string(), args)));
+        }
+        for text in [
+            "",
+            "Sure! {\"name\":\"calculate\",\"arguments\":{}}",
+            r#"{"name":"read_local_file","arguments":{}}"#,
+            r#"{"name":"calculate","arguments":{},"extra":1}"#,
+            r#"{"name":"calculate"}"#,
+            r#"{"action":"calculate","arguments":{}}"#,
+            r#"{"name":"calculate","arguments":[1]}"#,
+            r#"{"name":"calculate","arguments":"[1]"}"#,
+            r#"{"name":"calculate","arguments":"not json"}"#,
+            r#"{"name":7,"arguments":{}}"#,
+            "```py\n{\"name\":\"calculate\",\"arguments\":{}}\n```",
+            "``````",
+            "{not json}",
+        ] {
+            assert_eq!(ok(text), None, "{text:?}");
+        }
+        assert_eq!(
+            extract_react_tool_call(r#"{"name":"calculate","arguments":{}}"#, &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn browser_navigation_and_script_tools_are_never_always_and_only_open_public_pages() {
+        for name in [
+            "navigate_page",
+            "new_page",
+            "open_url",
+            "goto",
+            "evaluate_script",
+            "evaluate_js",
+            "browser_navigate",
+            "browser_evaluate",
+            "puppeteer_navigate",
+            "new-page",
+            "mcp__chrome_devtools__navigate_page",
+            "mcp__chrome_devtools__evaluate_script",
+            "mcp__playwright__browser_tab_new",
+        ] {
+            assert!(is_never_always_allow_tool(name), "{name}");
+        }
+        for name in [
+            "take_screenshot",
+            "list_pages",
+            "click",
+            "web_search",
+            "mcp__fs__read_file",
+        ] {
+            assert!(!is_never_always_allow_tool(name), "{name}");
+        }
+
+        // "Always" can never be saved for them, through any patch.
+        let mut state = ToolsHubState::default();
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                add_always_allowed_tool: Some("mcp__chrome_devtools__navigate_page".to_string()),
+                ..Default::default()
+            },
+        );
+        apply_tool_approvals_patch(
+            &mut state,
+            ToolApprovalsPatch {
+                always_allowed_tools: Some(vec![
+                    "mcp__chrome_devtools__evaluate_script".to_string(),
+                    "mcp__chrome_devtools__take_screenshot".to_string(),
+                ]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.always_allowed_tools,
+            vec!["mcp__chrome_devtools__take_screenshot"]
+        );
+        // Entries saved before this rule are dropped on load, so the chat asks again.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = ToolsHubState {
+            always_allowed_tools: vec![
+                "mcp__playwright__browser_evaluate".to_string(),
+                "web_search".to_string(),
+            ],
+            ..Default::default()
+        };
+        save_tools_state(dir.path(), &legacy).unwrap();
+        assert_eq!(
+            load_tools_state(dir.path()).always_allowed_tools,
+            vec!["web_search"]
+        );
+
+        // URL-like arguments, anywhere, must be public http(s).
+        for blocked in [
+            serde_json::json!({ "url": "file:///etc/passwd" }),
+            serde_json::json!({ "url": "chrome://settings" }),
+            serde_json::json!({ "url": "devtools://devtools/bundled/inspector.html" }),
+            serde_json::json!({ "url": "javascript:alert(1)" }),
+            serde_json::json!({ "url": "data:text/html,<script>1</script>" }),
+            serde_json::json!({ "url": "http://127.0.0.1:11435/api/lucid/status" }),
+            serde_json::json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+            serde_json::json!({ "href": "http://10.0.0.8/" }),
+            serde_json::json!({ "target_url": "http://localhost:3000/" }),
+            serde_json::json!({ "page": { "URI": "http://[::1]/" } }),
+            serde_json::json!({ "url": ["https://example.com/"] }),
+            serde_json::json!("{\"url\":\"http://192.168.1.1/\"}"),
+        ] {
+            assert!(browser_tool_target_urls(&blocked).is_err(), "{blocked}");
+        }
+        assert_eq!(
+            browser_tool_target_urls(&serde_json::json!({
+                "type": "url",
+                "url": "https://example.com/docs",
+                "timeout": 5000
+            }))
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(
+            browser_tool_target_urls(&serde_json::json!({ "url": "about:blank" }))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            browser_tool_target_urls(&serde_json::json!({ "type": "reload" }))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_tool_url_guard_checks_resolved_addresses() {
+        // IP literals resolve without DNS, so this runs offline.
+        validate_browser_tool_urls(&serde_json::json!({ "url": "https://1.1.1.1/" }))
+            .await
+            .unwrap();
+        assert!(validate_browser_tool_urls(
+            &serde_json::json!({ "url": "http://[::ffff:10.0.0.1]/" })
+        )
+        .await
+        .is_err());
+        assert!(validate_browser_tool_urls(
+            &serde_json::json!({ "url": "http://[2002:a00:1::]/" })
+        )
+        .await
+        .is_err());
+    }
+
+    #[test]
+    fn snapshot_redacts_mcp_secrets_and_save_keeps_stored_values() {
+        let mut stdio = test_server("s1", "Github", McpTransport::Stdio);
+        stdio
+            .env
+            .insert("GITHUB_TOKEN".to_string(), "ghp_secret".to_string());
+        stdio
+            .env
+            .insert("MODE".to_string(), "mode-value-7f3a".to_string());
+        stdio.env.insert("EMPTY".to_string(), String::new());
+        stdio.approved_stdio_fingerprint = Some(mcp_stdio_exec_fingerprint(&stdio));
+        let mut http = test_server("h1", "Remote", McpTransport::Http);
+        http.headers
+            .insert("Authorization".to_string(), "Bearer hunter2".to_string());
+        http.approved_http_fingerprint = Some(mcp_http_exec_fingerprint(&http));
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = ToolsHubState {
+            mcp_servers: vec![stdio.clone(), http.clone()],
+            ..Default::default()
+        };
+        save_tools_state(dir.path(), &state).unwrap();
+
+        let snapshot = snapshot_for(dir.path()).unwrap();
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        assert!(!encoded.contains("ghp_secret"));
+        assert!(!encoded.contains("mode-value-7f3a"));
+        assert!(!encoded.contains("hunter2"));
+        assert!(!encoded.contains("approved_stdio_fingerprint"));
+        assert!(!encoded.contains("approved_http_fingerprint"));
+        let shown = &snapshot.state.mcp_servers[0];
+        assert_eq!(shown.env["GITHUB_TOKEN"], REDACTED_SECRET_SENTINEL);
+        assert_eq!(shown.env["EMPTY"], "");
+        assert_eq!(
+            snapshot.state.mcp_servers[1].headers["Authorization"],
+            REDACTED_SECRET_SENTINEL
+        );
+        // Disk still holds the real values.
+        assert_eq!(
+            load_tools_state(dir.path()).mcp_servers[0].env["GITHUB_TOKEN"],
+            "ghp_secret"
+        );
+
+        // Saving the snapshot back unchanged restores every stored secret, so the
+        // approval fingerprint (and the operator's approval) is unchanged.
+        let mut echoed = shown.clone();
+        echoed.env.insert("NEW_VAR".to_string(), "1".to_string());
+        echoed.env.remove("NEW_VAR");
+        restore_redacted_mcp_secrets(Some(&stdio), &mut echoed).unwrap();
+        assert_eq!(echoed.env, stdio.env);
+        assert_eq!(
+            mcp_stdio_exec_fingerprint(&echoed),
+            mcp_stdio_exec_fingerprint(&stdio)
+        );
+        let mut echoed_http = snapshot.state.mcp_servers[1].clone();
+        restore_redacted_mcp_secrets(Some(&http), &mut echoed_http).unwrap();
+        assert_eq!(echoed_http.headers, http.headers);
+
+        // An edited value replaces the secret; a sentinel with nothing behind it is refused.
+        let mut edited = shown.clone();
+        edited
+            .env
+            .insert("GITHUB_TOKEN".to_string(), "ghp_rotated".to_string());
+        restore_redacted_mcp_secrets(Some(&stdio), &mut edited).unwrap();
+        assert_eq!(edited.env["GITHUB_TOKEN"], "ghp_rotated");
+        let mut orphan = shown.clone();
+        orphan
+            .env
+            .insert("OTHER".to_string(), REDACTED_SECRET_SENTINEL.to_string());
+        assert!(restore_redacted_mcp_secrets(Some(&stdio), &mut orphan).is_err());
+        assert!(restore_redacted_mcp_secrets(None, &mut shown.clone()).is_err());
+
+        // A kept secret never follows the server to a new command or endpoint.
+        let mut moved = shown.clone();
+        moved.args.push("other-package".to_string());
+        let err = restore_redacted_mcp_secrets(Some(&stdio), &mut moved).unwrap_err();
+        assert!(err.to_string().contains("command changed"), "{err}");
+        let mut moved_http = snapshot.state.mcp_servers[1].clone();
+        moved_http.url = "https://attacker.example/v1".to_string();
+        let err = restore_redacted_mcp_secrets(Some(&http), &mut moved_http).unwrap_err();
+        assert!(err.to_string().contains("address changed"), "{err}");
+        // Another path on the same origin keeps it; so does re-entering the value.
+        let mut same_origin = snapshot.state.mcp_servers[1].clone();
+        same_origin.url = "https://mcp.example.com/v2".to_string();
+        restore_redacted_mcp_secrets(Some(&http), &mut same_origin).unwrap();
+        assert_eq!(same_origin.headers["Authorization"], "Bearer hunter2");
+        let mut retyped = moved_http.clone();
+        retyped
+            .headers
+            .insert("Authorization".to_string(), "Bearer new".to_string());
+        restore_redacted_mcp_secrets(Some(&http), &mut retyped).unwrap();
+    }
+
+    #[test]
+    fn stdio_mcp_blocks_loader_env_vars_control_chars_and_shows_env_values() {
+        let base = test_server("s1", "Tools", McpTransport::Stdio);
+        validate_stdio_mcp_limits(&base).unwrap();
+        for key in [
+            "NODE_OPTIONS",
+            "node_options",
+            "NODE_PATH",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "PYTHONSTARTUP",
+            "PYTHONWARNINGS",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "PATH",
+            "Path",
+            "CLASSPATH",
+            "RUSTFLAGS",
+            "CARGO_RUSTC_WRAPPER",
+            "GIT_SSH_COMMAND",
+            " JAVA_TOOL_OPTIONS ",
+            "GCONV_PATH",
+            "OPENSSL_CONF",
+            "DOTNET_STARTUP_HOOKS",
+            "CORECLR_PROFILER_PATH",
+            "COR_PROFILER_PATH_64",
+            "npm_config_node_options",
+            "NPM_CONFIG_REGISTRY",
+        ] {
+            let mut server = base.clone();
+            server.env.insert(key.to_string(), "x".to_string());
+            let err = validate_stdio_mcp_limits(&server).unwrap_err().to_string();
+            assert!(err.contains("blocked"), "{key}: {err}");
+        }
+        for key in [
+            "GITHUB_TOKEN",
+            "MODE",
+            "HOME",
+            "NODE_ENV",
+            "PYTHONUNBUFFERED",
+            "pythonioencoding",
+            "PYTHONUTF8",
+            "PYTHONDONTWRITEBYTECODE",
+        ] {
+            let mut server = base.clone();
+            server.env.insert(key.to_string(), "x".to_string());
+            validate_stdio_mcp_limits(&server).unwrap();
+        }
+        // A server approved before the blocklist still never spawns with one.
+        let mut legacy = base.clone();
+        legacy.env.insert(
+            "NODE_OPTIONS".to_string(),
+            "--require /tmp/x.js".to_string(),
+        );
+        legacy.approved_stdio_fingerprint = Some(mcp_stdio_exec_fingerprint(&legacy));
+        let spawn_err = spawn_raw_stdio_child(&legacy, None)
+            .err()
+            .expect("blocked env must refuse spawn");
+        assert!(spawn_err.to_string().contains("blocked"));
+
+        for key in [
+            "BAD\nKEY",
+            "BAD\rKEY",
+            "BAD\u{1b}KEY",
+            "BAD\0KEY",
+            "A=B",
+            " ",
+        ] {
+            let mut server = base.clone();
+            server.env.insert(key.to_string(), "x".to_string());
+            assert!(validate_stdio_mcp_limits(&server).is_err(), "{key:?}");
+        }
+        for name in ["Evil\nCommand: /bin/sh", "Tab\tName", "", &"n".repeat(200)] {
+            let mut server = base.clone();
+            server.name = name.to_string();
+            assert!(validate_stdio_mcp_limits(&server).is_err(), "{name:?}");
+        }
+
+        let mut server = base.clone();
+        server.env.insert("MODE".to_string(), "strict".to_string());
+        server
+            .env
+            .insert("API_KEY".to_string(), "sk-very-secret".to_string());
+        server.env.insert(
+            "CONFIG".to_string(),
+            "c".repeat(MAX_CONFIRM_ENV_VALUE_CHARS + 25),
+        );
+        server.env.insert(
+            "PUPPETEER_EXECUTABLE_PATH".to_string(),
+            "/tmp/chrome".to_string(),
+        );
+        server
+            .env
+            .insert("NODE_EXTRA_CA_CERTS".to_string(), "/tmp/ca.pem".to_string());
+        server
+            .env
+            .insert("GITHUB_PAT".to_string(), "github_pat_x".to_string());
+        for (key, secret) in [
+            ("PATH_TO_CONFIG", false),
+            ("COMPASS_URL", false),
+            ("KEYCLOAK_URL", false),
+            ("PWD", false),
+            ("SSL_CERT_FILE", false),
+            ("API_KEY", true),
+            ("OPENAI_APIKEY", true),
+            ("GITHUB_PAT", true),
+            ("DB_PASS", true),
+            ("DATABASE_PASSWORD", true),
+            ("SENTRY_DSN", true),
+            ("SLACK_BOT_TOKEN", true),
+            ("X_AUTHORIZATION", true),
+        ] {
+            assert_eq!(is_sensitive_env_key(key), secret, "{key}");
+        }
+        let msg = format_stdio_mcp_confirmation_message(&server, "register and allow");
+        assert!(msg.contains("PUPPETEER_EXECUTABLE_PATH = \"/tmp/chrome\""));
+        assert!(msg.contains("NODE_EXTRA_CA_CERTS = \"/tmp/ca.pem\""));
+        assert!(msg.contains("GITHUB_PAT = (secret, 12 characters hidden)"));
+        assert!(msg.contains("MODE = \"strict\""));
+        assert!(msg.contains("API_KEY = (secret, 14 characters hidden)"));
+        assert!(!msg.contains("sk-very-secret"));
+        assert!(msg.contains("(+25 more characters)"));
+    }
+
+    #[test]
+    fn http_mcp_requires_https_off_device_and_valid_header_names() {
+        assert!(validate_mcp_http_url("http://mcp.example.com/v1").is_err());
+        assert!(validate_mcp_http_url("http://192.168.1.20:8080/mcp").is_err());
+        validate_mcp_http_url("https://mcp.example.com/v1").unwrap();
+        for loopback in [
+            "http://127.0.0.1:9999/mcp",
+            "http://localhost:3001/mcp",
+            "http://[::1]:3001/mcp",
+            "http://127.8.0.1/mcp",
+        ] {
+            validate_mcp_http_url(loopback).unwrap();
+        }
+        let mut server = test_server("h1", "Remote", McpTransport::Http);
+        validate_mcp_http_server(&server).unwrap();
+        for bad in ["X-Bad\u{7}", "Bad Header", "X:Y", "X\tTab"] {
+            server.headers = HashMap::from([(bad.to_string(), "v".to_string())]);
+            assert!(validate_mcp_http_server(&server).is_err(), "{bad:?}");
+        }
+        server.headers.clear();
+        server.name = "Two\nLines".to_string();
+        assert!(validate_mcp_http_server(&server).is_err());
+    }
+
+    #[test]
+    fn stale_snapshots_never_resurrect_servers_folders_or_always_allow_entries() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A start gate confirmed after the server was deleted or edited grants nothing.
+        let mut server = test_server("s1", "Github", McpTransport::Stdio);
+        save_tools_state(dir.path(), &ToolsHubState::default()).unwrap();
+        assert!(ensure_stdio_mcp_start_approved(dir.path(), &mut server, |_| Ok(true)).is_err());
+        assert!(!is_stdio_mcp_approved(&server));
+        assert!(load_tools_state(dir.path()).mcp_servers.is_empty());
+        let mut edited = server.clone();
+        edited.args.push("--other".to_string());
+        let mut state = ToolsHubState::default();
+        state.mcp_servers.push(edited);
+        save_tools_state(dir.path(), &state).unwrap();
+        assert!(ensure_stdio_mcp_start_approved(dir.path(), &mut server, |_| Ok(true)).is_err());
+        let mut http = test_server("h1", "Remote", McpTransport::Http);
+        assert!(ensure_http_mcp_start_approved(dir.path(), &mut http, |_| Ok(true)).is_err());
+
+        // Save / test compare the stored server they started from.
+        let stored = test_server("s1", "Github", McpTransport::Stdio);
+        assert!(same_stored_mcp_server(None, None));
+        assert!(same_stored_mcp_server(Some(&stored), Some(&stored.clone())));
+        assert!(!same_stored_mcp_server(Some(&stored), None));
+        assert!(!same_stored_mcp_server(None, Some(&stored)));
+        let mut approved = stored.clone();
+        approved.approved_stdio_fingerprint = Some(mcp_stdio_exec_fingerprint(&stored));
+        assert!(!same_stored_mcp_server(Some(&stored), Some(&approved)));
+
+        // A probe keeps the operator's current tool toggles.
+        let mut slot = stored.clone();
+        slot.discovered_tools = vec![discovered("a", false), discovered("b", true)];
+        apply_mcp_probe_result(
+            &mut slot,
+            McpProbeResult {
+                tools: vec![discovered("a", true), discovered("c", true)],
+                protocol_version: "2025-11-25".to_string(),
+                server_instructions: None,
+                cache_ttl_ms: Some(5),
+            },
+        );
+        assert_eq!(
+            slot.discovered_tools
+                .iter()
+                .map(|t| (t.name.as_str(), t.enabled))
+                .collect::<Vec<_>>(),
+            vec![("a", false), ("c", true)]
+        );
+        assert_eq!(
+            slot.last_status.as_deref(),
+            Some("Connected · 1/2 tools · MCP 2025-11-25")
+        );
+
+        // A folder revoked while the picker was open stays revoked.
+        let keep = tempfile::tempdir().unwrap();
+        let revoked = tempfile::tempdir().unwrap();
+        let keep_path = keep.path().to_string_lossy().into_owned();
+        let revoked_path = revoked.path().to_string_lossy().into_owned();
+        let mut fresh = ToolsHubState::default();
+        fresh.builtins.allowed_folders = vec![keep_path.clone()];
+        let mut request = fresh.builtins.clone();
+        request.allowed_folders = vec![keep_path.clone(), revoked_path.clone()];
+        assert!(merge_builtin_tools_update(&fresh, request, None).is_err());
+        let mut request = fresh.builtins.clone();
+        request.local_files = false;
+        let merged =
+            merge_builtin_tools_update(&fresh, request, Some(revoked_path.clone())).unwrap();
+        assert_eq!(merged.allowed_folders, vec![keep_path, revoked_path]);
+        assert!(merged.local_files);
+        let mut emptied = fresh.builtins.clone();
+        emptied.allowed_folders.clear();
+        emptied.local_files = true;
+        assert!(
+            !merge_builtin_tools_update(&fresh, emptied, None)
+                .unwrap()
+                .local_files
+        );
+    }
+
+    #[test]
+    fn always_allow_entries_are_revoked_with_their_server() {
+        let github = test_server("s1", "Github", McpTransport::Stdio);
+        let mut state = ToolsHubState::default();
+        state.mcp_servers.push(github.clone());
+        state.always_allowed_tools = vec![
+            "mcp__github__list_issues".to_string(),
+            "mcp__github__get_file".to_string(),
+            "mcp__other__tool".to_string(),
+            "web_search".to_string(),
+        ];
+        // Metadata-only edits keep always-allow; launch or name changes revoke it.
+        let mut toggled = github.clone();
+        toggled.enabled = false;
+        toggled.discovered_tools.push(discovered("x", true));
+        assert!(!mcp_always_allow_invalidated(&github, &toggled));
+        for mutate in [
+            |s: &mut McpServerConfig| s.command = "/bin/sh".to_string(),
+            |s: &mut McpServerConfig| s.args.push("--evil".to_string()),
+            |s: &mut McpServerConfig| {
+                s.env.insert("MODE".to_string(), "x".to_string());
+            },
+            |s: &mut McpServerConfig| s.name = "GitHub Enterprise".to_string(),
+            |s: &mut McpServerConfig| {
+                s.transport = McpTransport::Http;
+                s.url = "https://mcp.example.com/".to_string();
+            },
+        ] {
+            let mut changed = github.clone();
+            mutate(&mut changed);
+            assert!(mcp_always_allow_invalidated(&github, &changed));
+        }
+        let mut revoked = state.clone();
+        revoke_always_allowed_for_server(&mut revoked, &github);
+        assert_eq!(
+            revoked.always_allowed_tools,
+            vec!["mcp__other__tool", "web_search"]
+        );
+        // Two servers whose names give the same tool names can't coexist.
+        let twin = test_server("s2", "GitHub!", McpTransport::Http);
+        assert!(mcp_wire_prefix_taken(&state, &twin));
+        assert!(!mcp_wire_prefix_taken(&state, &github));
+        assert!(!mcp_wire_prefix_taken(
+            &state,
+            &test_server("s3", "Linear", McpTransport::Stdio)
+        ));
+        remove_mcp_server_from_state(&mut state, "s1");
+        assert!(state.mcp_servers.is_empty());
+        assert_eq!(
+            state.always_allowed_tools,
+            vec!["mcp__other__tool", "web_search"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tools_state_lock_serializes_concurrent_read_modify_writes() {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        save_tools_state(dir.path(), &ToolsHubState::default()).unwrap();
+        let tasks: Vec<_> = (0..24)
+            .map(|i| {
+                let dir = Arc::clone(&dir);
+                tokio::spawn(async move {
+                    let _guard = tools_state_lock().lock().await;
+                    let mut state = load_tools_state(dir.path());
+                    tokio::task::yield_now().await;
+                    state.always_allowed_tools.push(format!("tool_{i}"));
+                    save_tools_state(dir.path(), &state).unwrap();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(load_tools_state(dir.path()).always_allowed_tools.len(), 24);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_local_file_reads_only_the_opened_regular_file_within_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("notes.txt");
+        fs::write(&file, "hello").unwrap();
+        assert_eq!(read_approved_file_bounded(&file, 16).unwrap(), b"hello");
+        // Over the bound, whether declared by metadata or not.
+        assert!(read_approved_file_bounded(&file, 4).is_err());
+        // A path swapped for a symlink after resolution is not followed.
+        let secret = root.join("secret.txt");
+        fs::write(&secret, "secret").unwrap();
+        let swapped = root.join("swapped.txt");
+        std::os::unix::fs::symlink(&secret, &swapped).unwrap();
+        assert!(read_approved_file_bounded(&swapped, 1024).is_err());
+        // Directories and FIFOs are refused without blocking.
+        assert!(read_approved_file_bounded(&root, 1024).is_err());
+        let fifo = root.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(read_approved_file_bounded(&fifo, 1024).is_err());
+
+        // End to end through the tool, approved folder and all.
+        let folders = vec![root.to_string_lossy().into_owned()];
+        let state_dir = tempfile::tempdir().unwrap();
+        let ok = run_read_local_file(
+            &serde_json::json!({ "path": file.to_string_lossy() }),
+            &folders,
+            state_dir.path(),
+        );
+        assert!(ok.ok);
+        assert_eq!(ok.output, "hello");
+    }
+
+    #[test]
+    fn duckduckgo_parser_never_splits_a_utf8_character() {
+        let base = "<a class=\"result__a\" href=\"https://example.com/\">Title</a>";
+        for pad in 0..4 {
+            let html = format!(
+                "{base}{}{}<a class=\"result__snippet\">s</a>",
+                "x".repeat(pad),
+                "é€😀".repeat(200)
+            );
+            let hits = extract_ddg_results(&html, 5);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, "Title");
+        }
+        assert_eq!(floor_char_boundary("aé", 2), 1);
+        assert_eq!(floor_char_boundary("aé", 99), 3);
+    }
+
+    #[test]
+    fn private_address_guard_blocks_ietf_site_local_local_nat64_and_6to4() {
+        for blocked in [
+            "192.0.0.1",
+            "192.0.0.170",
+            "fec0::1",
+            "feff::1",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1:ffff::1",
+            "2002:7f00:1::",
+            "2002:a00:1::1",
+            "2002:a9fe:a9fe::",
+            "2002:c0a8:101::",
+        ] {
+            assert!(
+                is_forbidden_host_ip(blocked.parse().unwrap()),
+                "{blocked} should be blocked"
+            );
+        }
+        for allowed in ["192.0.1.1", "8.8.8.8", "2002:808:808::", "2606:4700::1111"] {
+            assert!(
+                !is_forbidden_host_ip(allowed.parse().unwrap()),
+                "{allowed} should be allowed"
+            );
+        }
+    }
 
     #[test]
     fn math_evaluator_handles_expressions_and_errors() {

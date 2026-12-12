@@ -1437,6 +1437,7 @@ fn build_router(
             post(handle_capability_invoke)
                 .layer(DefaultBodyLimit::max(MAX_CAPABILITY_HTTP_BODY_BYTES)),
         )
+        .route("/api/lucid/challenge", get(handle_readiness_challenge))
         .route("/api/lucid/status", get(handle_consumer_status))
         .route(
             "/api/lucid/public-identity/rotate",
@@ -1929,6 +1930,29 @@ fn control_response(status: StatusCode, value: serde_json::Value) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[derive(Deserialize)]
+struct ReadinessChallenge {
+    nonce: String,
+}
+
+// Desktop checks this proof before sending its first authenticated request.
+async fn handle_readiness_challenge(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    Query(ReadinessChallenge { nonce }): Query<ReadinessChallenge>,
+) -> Response {
+    if !monitor.loopback_bind {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !(32..=64).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    control_response(
+        StatusCode::OK,
+        serde_json::json!({"hmac": state.consumer.readiness_hmac(&nonce)}),
+    )
 }
 
 fn bridge_response(result: Result<(), crate::capability_bridge::BridgeError>) -> Response {

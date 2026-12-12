@@ -153,6 +153,48 @@ fn frames(text: &str) -> Vec<Value> {
 const IP: &str = "192.0.2.1:1234";
 
 #[tokio::test]
+async fn web_gateway_chat_requires_json_and_rejects_cross_site_requests() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+    let chat = || request("/api/gateway/chat", IP, Some(input()), None);
+    for mime in [None, Some("text/plain"), Some("application/jsonp")] {
+        let mut req = chat();
+        req.headers_mut().remove(header::CONTENT_TYPE);
+        if let Some(mime) = mime {
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, mime.parse().unwrap());
+        }
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    for (name, value) in [
+        ("sec-fetch-site", "cross-site"),
+        ("origin", "https://foreign.example"),
+        ("origin", "https://chat.example.evil.example"),
+        ("origin", "https://chat.example:8443"),
+        ("origin", "null"),
+    ] {
+        let mut req = chat();
+        req.headers_mut()
+            .insert(header::HOST, "chat.example".parse().unwrap());
+        req.headers_mut().insert(name, value.parse().unwrap());
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name} = {value}");
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+
+    let mut req = chat();
+    let headers = req.headers_mut();
+    headers.insert(header::HOST, "chat.example:8443".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://CHAT.example:8443".parse().unwrap());
+    headers.insert(
+        header::CONTENT_TYPE,
+        "Application/JSON; charset=UTF-8".parse().unwrap(),
+    );
+    assert_eq!(router.oneshot(req).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn web_gateway_html_and_security_headers() {
     let router = app(
         Arc::new(MockBackend::default()),
@@ -165,6 +207,12 @@ async fn web_gateway_html_and_security_headers() {
     assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
     assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        headers["permissions-policy"],
+        "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+    );
+    assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
     let csp = headers[header::CONTENT_SECURITY_POLICY]
         .to_str()
         .unwrap()
@@ -190,6 +238,10 @@ async fn web_gateway_html_and_security_headers() {
     }
     assert!(html.contains("Public Pool · Pseudonymous"));
     assert!(html.contains("Download LUCID"));
+    assert!(html.contains("markdownLink(str, m.index)"));
+    assert!(html.contains("isTableSeparator(lines[i + 1])"));
+    assert!(html.contains("link.url.hostname"));
+    assert!(html.contains("noopener noreferrer"));
     assert!(html.contains("textContent"));
     assert!(!html.contains("innerHTML"));
 }
@@ -1119,6 +1171,16 @@ async fn web_gateway_always_injects_utc_clock_and_verified_math_unit_calendar_he
             Some("(1420 * 365) / 12 = 43191.666667"),
         ),
         ("Tell me a short poem about rain.", None),
+        ("¿Cómo estás hoy?", None),
+        ("आप कैसे हैं?", None),
+        ("आज हवामान कसे आहे?", None),
+        ("今日は元気ですか？", None),
+        ("Hello 👩🏽‍💻!", None),
+        ("-5 + 3", Some("-5 + 3 = -2")),
+        ("(-4) * 2", Some("(-4) * 2 = -8")),
+        ("计算 -3 * -2 🧮", Some("-3 * -2 = 6")),
+        ("-10 C to F", Some("-10 °C = 14 °F")),
+        ("Convert -40°F to C", Some("-40 °F = -40 °C")),
     ];
 
     for (idx, (prompt, expected_helper)) in cases.iter().enumerate() {

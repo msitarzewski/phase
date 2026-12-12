@@ -270,7 +270,7 @@ description: Open a LUCID Trusted Circle invite. The invite stays in your browse
       return;
     }
     const at = new Date(invite.expiresAt * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-    ui.status.textContent = `Valid · Expires in ${formatLeft(left)} (at ${at})`;
+    ui.status.textContent = `Format valid · verified in LUCID · Expires in ${formatLeft(left)} (at ${at})`;
     ui.status.className = "join-status";
   }
 

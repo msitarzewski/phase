@@ -3473,8 +3473,21 @@ where
     postcard::from_bytes(&encoded).context("decode live relay frame")
 }
 
+// Keep the in-flight read_exact calls in the stream. Dropping next() when
+// another select! branch wins must not discard a partial length or body.
+fn postcard_frames<R, T>(reader: R, maximum: usize) -> impl futures::Stream<Item = Result<T>>
+where
+    R: AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    futures::stream::try_unfold(reader, move |mut reader| async move {
+        let frame = read_postcard_frame(&mut reader, maximum).await?;
+        Ok(Some((frame, reader)))
+    })
+}
+
 async fn drive_outbound_job_relay_stream<R, W>(
-    mut reader: R,
+    reader: R,
     mut writer: W,
     job_id: [u8; 32],
     frames_tx: mpsc::Sender<std::result::Result<JobRelayStreamFrame, String>>,
@@ -3487,6 +3500,8 @@ async fn drive_outbound_job_relay_stream<R, W>(
 {
     let mut validator = JobRelayStreamValidator::new(job_id);
     let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let frames = postcard_frames::<_, JobRelayStreamFrame>(reader, JOB_RELAY_STREAM_WIRE_MAX_BYTES);
+    tokio::pin!(frames);
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
@@ -3567,10 +3582,7 @@ async fn drive_outbound_job_relay_stream<R, W>(
                     break;
                 }
             }
-            result = read_postcard_frame::<_, JobRelayStreamFrame>(
-                &mut reader,
-                JOB_RELAY_STREAM_WIRE_MAX_BYTES,
-            ) => {
+            Some(result) = frames.next() => {
                 let frame = match result {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -3722,6 +3734,9 @@ async fn serve_incoming_job_relay_stream(
     let mut validator = JobRelayStreamValidator::new(job_id);
     let mut accepted = false;
     let mut next_sequence = 0_u64;
+    let controls =
+        postcard_frames::<_, JobRelayStreamControl>(reader, JOB_RELAY_STREAM_MAX_OPEN_BYTES);
+    tokio::pin!(controls);
 
     loop {
         tokio::select! {
@@ -3783,10 +3798,7 @@ async fn serve_incoming_job_relay_stream(
                 .map_err(|_| anyhow!("live relay response write timed out"))??;
                 idle_deadline = tokio::time::Instant::now() + idle_timeout;
             }
-            result = read_postcard_frame::<_, JobRelayStreamControl>(
-                &mut reader,
-                JOB_RELAY_STREAM_MAX_OPEN_BYTES,
-            ) => {
+            Some(result) = controls.next() => {
                 let control = match result {
                     Ok(control) => control,
                     Err(error) => {

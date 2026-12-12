@@ -856,6 +856,19 @@ impl QueueTicket {
             .map_or(TicketUpdate::Closed, TicketUpdate::Granted)
     }
 
+    /// Deadline wins ties, even when a slot has already been handed off.
+    pub(super) async fn next_update_before(
+        &mut self,
+        deadline: TokioInstant,
+    ) -> Option<TicketUpdate> {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => None,
+            // A sub-millisecond deadline may pass before the timer wakes.
+            update = self.next_update() => (TokioInstant::now() < deadline).then_some(update),
+        }
+    }
+
     /// When this waiter should give up: `max_queue_wait` after it joined,
     /// or `job_deadline` if that is sooner.
     pub fn wait_deadline(&self, job_deadline: Option<TokioInstant>) -> TokioInstant {

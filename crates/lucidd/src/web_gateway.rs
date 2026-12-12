@@ -855,6 +855,20 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
                     HeaderValue::from_static("no-referrer"),
                 );
                 headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                headers.insert(
+                    "permissions-policy",
+                    HeaderValue::from_static(
+                        "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+                    ),
+                );
+                headers.insert(
+                    "cross-origin-opener-policy",
+                    HeaderValue::from_static("same-origin"),
+                );
+                headers.insert(
+                    "cross-origin-resource-policy",
+                    HeaderValue::from_static("same-origin"),
+                );
                 response
             }
         }))
@@ -1054,12 +1068,59 @@ async fn events(State(state): State<WebGatewayState>) -> Response {
     Sse::new(stream).into_response()
 }
 
+fn chat_origin_allowed(headers: &HeaderMap) -> bool {
+    if headers.get_all("sec-fetch-site").iter().any(|value| {
+        value
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"cross-site")
+    }) {
+        return false;
+    }
+    // Non-browser clients may omit Origin. Behind TLS termination, compare the
+    // full authority (including any port) against Host, never forwarded headers.
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Some((scheme, authority)) = origin.to_str().ok().and_then(|s| s.split_once("://")) else {
+        return false;
+    };
+    origins.next().is_none()
+        && hosts.next().is_none()
+        && matches!(scheme, "http" | "https")
+        && !host.is_empty()
+        && authority.eq_ignore_ascii_case(host)
+}
+
 async fn chat(
     State(state): State<WebGatewayState>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    let is_json = content_types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json || content_types.next().is_some() {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json.",
+        );
+    }
+    if !chat_origin_allowed(&headers) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Cross-site chat requests are forbidden.",
+        );
+    }
     let Some(ConnectInfo(peer)) = peer else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2843,38 +2904,32 @@ fn extract_math_candidate(prompt: &str) -> Option<String> {
     // Reject prompts whose only hyphenated numbers look like an ISO date (YYYY-MM-DD).
     let trimmed = prompt.trim().trim_end_matches(['?', '!', '.']);
     let mut best: Option<String> = None;
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_start = bytes[i].is_ascii_digit()
-            || bytes[i] == b'('
-            || trimmed[i..].starts_with("sqrt(")
-            || trimmed[i..].starts_with("abs(")
-            || trimmed[i..].starts_with("round(")
-            || trimmed[i..].starts_with("floor(")
-            || trimmed[i..].starts_with("ceil(")
-            || trimmed[i..].starts_with("log10(")
-            || trimmed[i..].starts_with("ln(");
-        if !is_start {
-            i += 1;
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((start, _)) = chars.next() {
+        // Keep a unary sign in the expression passed to parse_unary, without
+        // treating the hyphen in a word as the start of a math expression.
+        let rest = &trimmed[start..];
+        let operand = rest
+            .strip_prefix('-')
+            .map_or(rest, |s| s.trim_start_matches(' '));
+        if !operand.starts_with(|c: char| c.is_ascii_digit() || c == '(')
+            && ![
+                "sqrt(", "abs(", "round(", "floor(", "ceil(", "log10(", "ln(",
+            ]
+            .iter()
+            .any(|name| operand.starts_with(name))
+        {
             continue;
         }
-        let start = i;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_digit()
-                || b.is_ascii_alphabetic()
-                || matches!(
-                    b,
-                    b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'(' | b')' | b'.' | b' '
-                )
-            {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        let slice = trimmed[start..i].trim();
+        while chars
+            .next_if(|&(_, c)| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '(' | ')' | '.' | ' ')
+            })
+            .is_some()
+        {}
+        let end = chars.peek().map_or(trimmed.len(), |&(i, _)| i);
+        let slice = trimmed[start..end].trim();
         let has_op = slice.contains(['+', '*', '/', '^', '%'])
             || slice.contains(" - ")
             || slice.starts_with("sqrt(")

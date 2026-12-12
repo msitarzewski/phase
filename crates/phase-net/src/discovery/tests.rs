@@ -132,6 +132,65 @@ fn recorded_control(bytes: &Arc<std::sync::Mutex<Vec<u8>>>) -> JobRelayStreamCon
 }
 
 #[tokio::test]
+async fn outbound_live_relay_keeps_fragmented_frames_across_control_writes() {
+    use futures::TryStreamExt;
+
+    let job_id = [0x58; 32];
+    let accepted = JobRelayStreamFrame {
+        schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+        job_id,
+        sequence: 0,
+        kind: JobRelayStreamFrameKind::Accepted,
+    };
+    let failed = JobRelayStreamFrame {
+        sequence: 1,
+        kind: JobRelayStreamFrameKind::Failed {
+            reason: "cancelled".into(),
+        },
+        ..accepted.clone()
+    };
+    let cancel = JobRelayStreamControl {
+        schema_version: JOB_RELAY_STREAM_SCHEMA_VERSION,
+        job_id,
+        kind: JobRelayStreamControlKind::Cancel {
+            reason: "stop".into(),
+        },
+    };
+    let mut wire = PendingAfterBytes::with_frame(&accepted).bytes;
+    wire.extend(PendingAfterBytes::with_frame(&failed).bytes);
+    for split in [2, 11] {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let (writer, recorded) = recording_writer();
+        let (frames_tx, mut frames_rx) = mpsc::channel(2);
+        let (controls_tx, controls_rx) = mpsc::channel(1);
+        let driver = drive_outbound_job_relay_stream(
+            rx.into_async_read(),
+            writer,
+            job_id,
+            frames_tx,
+            controls_rx,
+            Duration::from_secs(10),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        );
+        tokio::pin!(driver);
+
+        // Poll to Pending at a known byte of the prefix or payload. The only
+        // ready branch on the next poll is the outgoing control.
+        tx.unbounded_send(Ok(wire[..split].to_vec())).unwrap();
+        assert!(futures::poll!(&mut driver).is_pending());
+        controls_tx.try_send(cancel.clone()).unwrap();
+        assert!(futures::poll!(&mut driver).is_pending());
+        assert_eq!(recorded_control(&recorded), cancel);
+        tx.unbounded_send(Ok(wire[split..].to_vec())).unwrap();
+        drop(tx);
+        driver.await;
+        assert_eq!(frames_rx.try_recv().unwrap().unwrap(), accepted);
+        assert_eq!(frames_rx.try_recv().unwrap().unwrap(), failed);
+        assert!(frames_rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn outbound_live_relay_silence_fails_and_sends_cancel() {
     let reader = PendingAfterBytes::silent();
     let (writer, recorded) = recording_writer();

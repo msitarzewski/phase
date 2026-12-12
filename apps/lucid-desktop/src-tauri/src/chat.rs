@@ -38,6 +38,9 @@ const ROUTER_BUSY: &str =
 const CONTEXT_EXCEEDED_PREFIX: &str = "context window exceeded:";
 const CONTEXT_EXCEEDED: &str =
     "This turn exceeded the model’s active context window. Compact the chat, increase Context Size in Settings, or start a new chat.";
+/// The WebView asked to send file attachments to a Public Pool model.
+const PUBLIC_ATTACHMENTS_REFUSED: &str =
+    "Attachments never go to the Public Pool. Remove them, or switch to a local or Trusted Circle model.";
 /// A reply on a Public Pool or unverified route asked to run a tool here.
 const PUBLIC_TOOL_REFUSED: &str =
     "This reply asked to run a tool on this device from a Public Pool or unverified route. LUCID refused: tools never run on those routes.";
@@ -460,6 +463,74 @@ fn strip_tool_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .collect()
 }
 
+/// Files attached on this device never leave it for a volunteer provider.
+fn refuse_public_attachments(public_pool: bool, has_attachments: bool) -> ChatResult<()> {
+    if public_pool && has_attachments {
+        Err(PUBLIC_ATTACHMENTS_REFUSED)
+    } else {
+        Ok(())
+    }
+}
+
+/// Register a finished reply's tool calls with the Rust tool-call authority,
+/// before the WebView learns of them, so `execute_chat_tool` can bind each
+/// call to this reply. Public and unverified replies register nothing.
+/// `reply_text` lets a leaked ReAct envelope register as that reply's call.
+fn record_reply_tool_calls(
+    authority: &crate::tools_hub::ToolCallAuthority,
+    request_id: &str,
+    public_pool: bool,
+    offered_tools: &[String],
+    outcome: &StreamOutcome,
+    reply_text: Option<&str>,
+) {
+    let calls: Vec<crate::tools_hub::ModelToolCall<'_>> = outcome
+        .tool_calls
+        .iter()
+        .map(|call| crate::tools_hub::ModelToolCall {
+            call_id: &call.id,
+            tool_name: &call.function.name,
+            arguments: &call.function.arguments,
+        })
+        .collect();
+    authority.record_reply(
+        request_id,
+        outcome.evidence.route,
+        public_pool,
+        offered_tools,
+        &calls,
+        reply_text,
+    );
+}
+
+/// The streamed reply text, kept only while it could still be one leaked
+/// ReAct tool call; `None` once it outgrows that.
+struct ReplyTextCapture {
+    text: Option<String>,
+}
+
+impl ReplyTextCapture {
+    fn new(enabled: bool) -> Self {
+        Self {
+            text: enabled.then(String::new),
+        }
+    }
+
+    fn push(&mut self, delta: &str) {
+        if let Some(text) = self.text.as_mut() {
+            if text.len() + delta.len() > crate::tools_hub::MAX_REACT_REPLY_BYTES {
+                self.text = None;
+            } else {
+                text.push_str(delta);
+            }
+        }
+    }
+
+    fn as_deref(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
 fn validate_loopback_chat_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).context("invalid local chat URL")?;
     let port = url
@@ -488,15 +559,21 @@ pub async fn send_chat_message(
     tools: Option<Vec<serde_json::Value>>,
     max_output_tokens: Option<u32>,
     public_pool: Option<bool>,
+    has_attachments: Option<bool>,
 ) -> Result<(), String> {
     crate::require_main_window(&window)?;
     // Public Pool turns never advertise tools or send tool history.
     let public_pool = public_pool.unwrap_or(false);
+    refuse_public_attachments(public_pool, has_attachments.unwrap_or(false))?;
     let (messages, tools) = if public_pool {
         (strip_tool_history(messages), None)
     } else {
         (messages, tools)
     };
+    let offered_tools = tools
+        .as_deref()
+        .map(crate::tools_hub::offered_tool_names)
+        .unwrap_or_default();
     let id = Uuid::parse_str(&request_id).map_err(|_| "Invalid chat request ID.")?;
     let num_predict = {
         let prefs = ctrl.prefs.lock().await;
@@ -519,6 +596,7 @@ pub async fn send_chat_message(
     let ctrl = ctrl.inner().clone();
     tauri::async_runtime::spawn(async move {
         let target = EventTarget::webview_window(window.label());
+        let mut reply_text = ReplyTextCapture::new(!public_pool && !offered_tools.is_empty());
         let result = until_cancelled(cancelled, async {
             let (port, _) = ctrl
                 .ensure_started(window.app_handle())
@@ -536,6 +614,7 @@ pub async fn send_chat_message(
                 public_pool,
                 num_predict,
                 |delta, evidence, status_message| {
+                    reply_text.push(delta);
                     window
                         .emit_to(
                             target.clone(),
@@ -567,6 +646,14 @@ pub async fn send_chat_message(
                 );
             }
             Some(Ok(outcome)) => {
+                record_reply_tool_calls(
+                    &ctrl.tool_calls,
+                    &request_id,
+                    public_pool,
+                    &offered_tools,
+                    &outcome,
+                    reply_text.as_deref(),
+                );
                 let _ = window.emit_to(
                     target,
                     CHAT_DONE,
@@ -1034,6 +1121,168 @@ fn apply_frame_with_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn outcome_on(route: &'static str, calls: Vec<ChatToolCall>) -> StreamOutcome {
+        StreamOutcome {
+            evidence: ChatEvidence {
+                routed_via: Some("local"),
+                receipt_verified: None,
+                trust_label: None,
+                route,
+                verification: "unknown",
+            },
+            tool_calls: calls,
+            usage: None,
+            done_reason: Some("stop"),
+        }
+    }
+
+    fn model_tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ChatToolCall {
+        ChatToolCall {
+            id: id.to_string(),
+            function: ChatToolFunction {
+                index: None,
+                name: name.to_string(),
+                arguments,
+            },
+        }
+    }
+
+    #[test]
+    fn public_pool_turns_refuse_attachments_before_anything_is_sent() {
+        assert_eq!(
+            refuse_public_attachments(true, true),
+            Err(PUBLIC_ATTACHMENTS_REFUSED)
+        );
+        assert_eq!(refuse_public_attachments(true, false), Ok(()));
+        assert_eq!(refuse_public_attachments(false, true), Ok(()));
+        assert_eq!(refuse_public_attachments(false, false), Ok(()));
+    }
+
+    #[test]
+    fn only_permitted_replies_register_tool_calls_for_execution() {
+        use crate::tools_hub::{ApprovalGrant, ToolCallAuthority, ToolCallClaim, ToolPolicyFacts};
+        let request_id = Uuid::new_v4().to_string();
+        let args = serde_json::json!({ "expression": "2+2" });
+        let claim = |grant| ToolCallClaim {
+            request_id: Some(&request_id),
+            call_id: Some("call_1"),
+            thread_id: None,
+            tool_name: "calculate",
+            arguments: &args,
+            grant,
+        };
+        let offered = vec!["calculate".to_string()];
+
+        // A local reply's call is bound to its request and runs once.
+        let authority = ToolCallAuthority::default();
+        let outcome = outcome_on(
+            "local",
+            vec![model_tool_call("call_1", "calculate", args.clone())],
+        );
+        record_reply_tool_calls(&authority, &request_id, false, &offered, &outcome, None);
+        let ran = authority
+            .authorize(
+                &claim(Some(ApprovalGrant::Once)),
+                ToolPolicyFacts::default(),
+            )
+            .unwrap();
+        assert_eq!(ran.route, "local");
+        assert!(authority
+            .authorize(
+                &claim(Some(ApprovalGrant::Once)),
+                ToolPolicyFacts::default()
+            )
+            .is_err());
+
+        // Public Pool turns and unverified or public routes register nothing.
+        for (public_pool, route) in [(true, "local"), (false, "public-pool"), (false, "unknown")] {
+            let authority = ToolCallAuthority::default();
+            let outcome = outcome_on(
+                route,
+                vec![model_tool_call("call_1", "calculate", args.clone())],
+            );
+            record_reply_tool_calls(
+                &authority,
+                &request_id,
+                public_pool,
+                &offered,
+                &outcome,
+                None,
+            );
+            assert!(authority
+                .authorize(
+                    &claim(Some(ApprovalGrant::Once)),
+                    ToolPolicyFacts::default()
+                )
+                .is_err());
+        }
+
+        // A call to a tool the request never offered is not registered.
+        let authority = ToolCallAuthority::default();
+        let outcome = outcome_on(
+            "local",
+            vec![model_tool_call("call_1", "calculate", args.clone())],
+        );
+        record_reply_tool_calls(
+            &authority,
+            &request_id,
+            false,
+            &["web_search".to_string()],
+            &outcome,
+            None,
+        );
+        assert!(authority
+            .authorize(
+                &claim(Some(ApprovalGrant::Once)),
+                ToolPolicyFacts::default()
+            )
+            .is_err());
+
+        // A reply whose whole text is a leaked ReAct call registers exactly that call.
+        let authority = ToolCallAuthority::default();
+        let mut text = ReplyTextCapture::new(true);
+        text.push("```json\n{\"action\": \"calculate\", ");
+        text.push("\"action_input\": \"{\\\"expression\\\": \\\"2+2\\\"}\"}\n```");
+        record_reply_tool_calls(
+            &authority,
+            &request_id,
+            false,
+            &offered,
+            &outcome_on("local", Vec::new()),
+            text.as_deref(),
+        );
+        let react = |args: &serde_json::Value| {
+            authority.authorize(
+                &ToolCallClaim {
+                    request_id: Some(&request_id),
+                    call_id: Some("react-calculate-0"),
+                    thread_id: None,
+                    tool_name: "calculate",
+                    arguments: args,
+                    grant: Some(ApprovalGrant::Once),
+                },
+                ToolPolicyFacts::default(),
+            )
+        };
+        assert!(react(&args).is_ok());
+        assert!(react(&args).is_err());
+    }
+
+    #[test]
+    fn reply_text_capture_is_bounded_and_off_when_tools_cannot_run() {
+        let mut off = ReplyTextCapture::new(false);
+        off.push("{}");
+        assert_eq!(off.as_deref(), None);
+        let mut on = ReplyTextCapture::new(true);
+        on.push("ab");
+        on.push("cd");
+        assert_eq!(on.as_deref(), Some("abcd"));
+        on.push(&"x".repeat(crate::tools_hub::MAX_REACT_REPLY_BYTES));
+        assert_eq!(on.as_deref(), None);
+        on.push("{}");
+        assert_eq!(on.as_deref(), None);
+    }
     use reqwest::header::HeaderValue;
 
     #[test]

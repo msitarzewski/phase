@@ -1,6 +1,14 @@
+<script lang="ts" module>
+  // What `get_tools_hub` sends for a saved MCP secret; defined with its helpers in chatClient.ts.
+  export { REDACTED_SECRET_SENTINEL } from "./chatClient";
+</script>
+
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
   import {
+    REDACTED_SECRET_PLACEHOLDER,
+    maskRedactedSecrets,
+    restoreRedactedSecrets,
     toolsHubApi,
     type BuiltinToolsConfig,
     type DetectedChromiumBrowser,
@@ -86,6 +94,9 @@
   type ChromeBrowserMode = "visible" | "persistent" | "attach" | "headless";
 
   const CHROME_DEVTOOLS_PRESET_ID = "preset-chrome-devtools";
+  // Pinned, never @latest: npx would otherwise run whatever was published last.
+  // 1.16.0 accepts every flag below; check them before moving the pin.
+  const CHROME_DEVTOOLS_MCP_PACKAGE = "chrome-devtools-mcp@1.16.0";
   const DEFAULT_CDP_URL = "http://127.0.0.1:9222";
   const CHROME_BASIC_TOOLS = new Set([
     "list_pages",
@@ -263,7 +274,7 @@
   ): string[] {
     const args = [
       "-y",
-      "chrome-devtools-mcp@latest",
+      CHROME_DEVTOOLS_MCP_PACKAGE,
       "--no-usage-statistics",
       "--no-performance-crux",
     ];
@@ -734,7 +745,7 @@
     try {
       const args = [
         "-y",
-        "chrome-devtools-mcp@latest",
+        CHROME_DEVTOOLS_MCP_PACKAGE,
         "--no-usage-statistics",
         "--no-performance-crux",
         "--browserUrl",
@@ -771,7 +782,7 @@
       if (chromeBrowserMode === "attach" && !getArgFlagValue(srv.args, "--browserUrl")) {
         const args = [
           "-y",
-          "chrome-devtools-mcp@latest",
+          CHROME_DEVTOOLS_MCP_PACKAGE,
           "--no-usage-statistics",
           "--no-performance-crux",
           "--browserUrl",
@@ -916,6 +927,9 @@
     };
   }
 
+  const SAVED_SECRET_HINT =
+    "Saved values stay hidden. Leave “Saved (hidden)” as it is to keep one, replace it to change it, or delete the line to remove it.";
+
   function startEditMcpServer(server: McpServerConfig) {
     clearFeedback();
     editingServer = {
@@ -924,11 +938,12 @@
       transport: server.transport ?? "stdio",
       command: server.command,
       argsText: server.args.join(" "),
-      envLines: Object.entries(server.env)
+      // Saved secrets never reach this view: they read as the placeholder.
+      envLines: Object.entries(maskRedactedSecrets(server.env))
         .map(([k, v]) => `${k}=${v}`)
         .join("\n"),
       url: server.url ?? "",
-      headersLines: Object.entries(server.headers ?? {})
+      headersLines: Object.entries(maskRedactedSecrets(server.headers))
         .map(([k, v]) => `${k}: ${v}`)
         .join("\n"),
       enabled: server.enabled,
@@ -989,19 +1004,30 @@
   async function submitMcpServer() {
     if (!editingServer) return;
     clearFeedback();
+    const existing = snapshot.state.mcp_servers.find((s) => s.id === editingServer?.id);
+    const isHttp = editingServer.transport === "http";
+    // A hidden secret left as "Saved (hidden)" is kept; a new value replaces it.
+    const env = restoreRedactedSecrets(isHttp ? {} : parseEnvLines(editingServer.envLines), existing?.env);
+    const headers = restoreRedactedSecrets(
+      isHttp ? parseHeaderLines(editingServer.headersLines) : {},
+      existing?.headers,
+    );
+    const missing = [...headers.missing, ...env.missing];
+    if (missing.length > 0) {
+      statusError = `Enter a value for ${missing.join(", ")}: only a saved key keeps its hidden value.`;
+      return;
+    }
     busy = true;
     try {
-      const existing = snapshot.state.mcp_servers.find((s) => s.id === editingServer?.id);
-      const isHttp = editingServer.transport === "http";
       const next = await toolsHubApi.saveMcpServer({
         id: editingServer.id,
         name: editingServer.name.trim(),
         transport: editingServer.transport,
         command: isHttp ? "" : editingServer.command.trim(),
         args: isHttp ? [] : splitArgs(editingServer.argsText),
-        env: isHttp ? {} : parseEnvLines(editingServer.envLines),
+        env: env.values,
         url: isHttp ? editingServer.url.trim() : "",
-        headers: isHttp ? parseHeaderLines(editingServer.headersLines) : {},
+        headers: headers.values,
         enabled: editingServer.enabled,
         discovered_tools: existing?.discovered_tools ?? [],
         last_status: existing?.last_status ?? null,
@@ -2042,6 +2068,9 @@
                   bind:value={editingServer.headersLines}
                   placeholder="Authorization: Bearer ..."
                 ></textarea>
+                {#if editingServer.headersLines.includes(REDACTED_SECRET_PLACEHOLDER)}
+                  <span class="tool-desc">{SAVED_SECRET_HINT}</span>
+                {/if}
               </label>
             {:else}
               <label>
@@ -2062,6 +2091,9 @@
                   bind:value={editingServer.envLines}
                   placeholder="GITHUB_TOKEN=..."
                 ></textarea>
+                {#if editingServer.envLines.includes(REDACTED_SECRET_PLACEHOLDER)}
+                  <span class="tool-desc">{SAVED_SECRET_HINT}</span>
+                {/if}
               </label>
             {/if}
             <div class="editor-actions">

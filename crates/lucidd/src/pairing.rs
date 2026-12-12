@@ -152,6 +152,7 @@ impl Lifetime {
 enum Directive {
     Pending,
     Approve { accept_mutual: bool },
+    Committing,
     Stop,
 }
 
@@ -168,7 +169,7 @@ struct Session {
     ended_at: Option<Instant>,
     directive: watch::Sender<Directive>,
     secret: Option<CodeSecret>,
-    committing: bool,
+    attempt_gen: u64,
 }
 
 impl Session {
@@ -194,7 +195,7 @@ impl Session {
             ended_at: None,
             directive: watch::Sender::new(Directive::Pending),
             secret: None,
-            committing: false,
+            attempt_gen: 0,
         }
     }
 
@@ -217,6 +218,10 @@ impl Session {
         }
     }
 
+    fn committing(&self) -> bool {
+        *self.directive.borrow() == Directive::Committing
+    }
+
     fn require_active(&self) -> Result<()> {
         ensure!(
             !self.info.state.is_terminal() && !self.life.expired(),
@@ -231,6 +236,7 @@ struct Sessions {
     discoverable: Option<Lifetime>,
     entries: HashMap<String, Session>,
     handler_installed: bool,
+    last_attempt_gen: u64,
 }
 
 impl Sessions {
@@ -240,7 +246,8 @@ impl Sessions {
         }
         let retention = Duration::from_secs(TERMINAL_RETENTION_SECS);
         for session in self.entries.values_mut() {
-            if !session.info.state.is_terminal() && session.life.expired() {
+            if !session.info.state.is_terminal() && !session.committing() && session.life.expired()
+            {
                 session.set_state(PairState::Expired);
             }
         }
@@ -252,7 +259,7 @@ impl Sessions {
         });
     }
 
-    fn insert(&mut self, session: Session) -> Result<PairSessionInfo> {
+    fn insert(&mut self, mut session: Session) -> Result<(PairSessionInfo, u64)> {
         let id = session.info.session_id.clone();
         ensure!(
             !self.entries.contains_key(&id),
@@ -268,9 +275,15 @@ impl Sessions {
                 .context("too many active pairing sessions")?;
             self.entries.remove(&oldest);
         }
+        // A spoken-code retry reuses the wire ID, even after pruning the previous entry.
+        self.last_attempt_gen = self
+            .last_attempt_gen
+            .checked_add(1)
+            .context("pairing generation exhausted")?;
+        session.attempt_gen = self.last_attempt_gen;
         let info = session.info.clone();
         self.entries.insert(id, session);
-        Ok(info)
+        Ok((info, self.last_attempt_gen))
     }
 
     fn get_mut(&mut self, id: &str) -> Result<&mut Session> {
@@ -467,7 +480,7 @@ impl PairingControl {
         let mut sessions = self.sessions()?;
         let session = sessions.get_mut(id)?;
         if !session.info.state.is_terminal() {
-            ensure!(!session.committing, "pairing is already committing");
+            ensure!(!session.committing(), "pairing is already committing");
             session.set_state(PairState::Cancelled);
         }
         self.sync_handler(&mut sessions)
@@ -511,11 +524,11 @@ impl PairingControl {
         let mut entry = Session::new(id.clone(), PairMode::Sas, PairRole::Initiator, life, mutual);
         entry.identify_peer(peer);
         let stop = entry.directive.subscribe();
-        let info = self.sessions()?.insert(entry)?;
+        let (info, attempt_gen) = self.sessions()?.insert(entry)?;
 
         let control = self.clone();
+        let task = SessionTask::new(control.clone(), id.clone(), attempt_gen);
         tokio::spawn(async move {
-            let task = SessionTask::new(control.clone(), id.clone());
             let result = run_session(life.deadline, stop, async {
                 let mut stream = control.discovery.open_pair_stream(peer, addresses).await?;
                 let nonce = os_random()?;
@@ -543,7 +556,7 @@ impl PairingControl {
                 )
                 .await?;
                 let exchange = SasExchange {
-                    local_id: &id,
+                    task: &task,
                     wire_id: &id,
                     peer,
                     local_nonce: nonce,
@@ -633,20 +646,21 @@ impl PairingControl {
             generator: code.generator(&id),
             mutual,
         });
-        {
+        let attempt_gen = {
             let mut sessions = self.sessions()?;
-            sessions.insert(entry)?;
+            let (_, attempt_gen) = sessions.insert(entry)?;
             if let Err(error) = self.sync_handler(&mut sessions) {
                 sessions.entries.remove(&id);
                 return Err(error);
             }
-        }
+            attempt_gen
+        };
         // Clean up if publishing fails or the request is dropped in flight.
-        let mut publication = SessionTask::new(self.clone(), id.clone());
+        let mut publication = SessionTask::new(self.clone(), id.clone(), attempt_gen);
         self.discovery
             .publish_kad_record(slot_dht_key(slot), record)
             .await?;
-        let info = self.sessions()?.get_mut(&id)?.info.clone();
+        let info = publication.session(&mut *self.sessions()?)?.info.clone();
         publication.disarm();
         Ok(info)
     }
@@ -691,7 +705,7 @@ impl PairingControl {
         let mut entry = Session::new(id.clone(), PairMode::Pake, PairRole::Initiator, life, false);
         entry.identify_peer(slot.peer);
         let stop = entry.directive.subscribe();
-        let info = {
+        let (info, attempt_gen) = {
             let mut sessions = self.sessions()?;
             // A user may retry after a mistyped, cancelled, or expired attempt on the same slot.
             if let Some(previous) = sessions.entries.get(&id) {
@@ -709,15 +723,15 @@ impl PairingControl {
             sessions.insert(entry)?
         };
         let control = self.clone();
+        let task = SessionTask::new(control.clone(), id.clone(), attempt_gen);
         tokio::spawn(async move {
-            let task = SessionTask::new(control.clone(), id.clone());
             let result = run_session(life.deadline, stop, async {
                 let mut stream = control
                     .discovery
                     .open_pair_stream(slot.peer, slot.addrs)
                     .await?;
                 control
-                    .pake_joiner(&mut stream, &id, slot.peer, &code, accept_mutual)
+                    .pake_joiner(&mut stream, &task, slot.peer, &code, accept_mutual)
                     .await
             })
             .await;
@@ -745,11 +759,10 @@ impl PairingControl {
                 nonce_commitment,
                 mutual,
             } => {
-                let Ok((local_id, deadline, stop)) = self.admit_sas(&wire_id, peer, mutual).await
+                let Ok((task, deadline, stop)) = self.admit_sas(&wire_id, peer, mutual).await
                 else {
                     return;
                 };
-                let task = SessionTask::new(self.clone(), local_id.clone());
                 let result = run_session(deadline, stop, async {
                     let local_nonce = os_random()?;
                     send(
@@ -775,7 +788,7 @@ impl PairingControl {
                         "SAS nonce commitment mismatch"
                     );
                     let exchange = SasExchange {
-                        local_id: &local_id,
+                        task: &task,
                         wire_id: &wire_id,
                         peer,
                         local_nonce,
@@ -803,11 +816,11 @@ impl PairingControl {
     }
 
     async fn admit_sas(
-        &self,
+        self: &Arc<Self>,
         wire_id: &str,
         peer: PeerId,
         mutual: bool,
-    ) -> Result<(String, Instant, watch::Receiver<Directive>)> {
+    ) -> Result<(SessionTask, Instant, watch::Receiver<Directive>)> {
         ensure!(
             self.discovery.mdns_enabled() && valid_id(wire_id),
             "nearby pairing is unavailable"
@@ -848,8 +861,9 @@ impl PairingControl {
         );
         session.identify_peer(peer);
         let stop = session.directive.subscribe();
-        sessions.insert(session)?;
-        Ok((local_id, life.deadline, stop))
+        let (_, attempt_gen) = sessions.insert(session)?;
+        let task = SessionTask::new(self.clone(), local_id, attempt_gen);
+        Ok((task, life.deadline, stop))
     }
 
     async fn sas_confirm(
@@ -858,7 +872,7 @@ impl PairingControl {
         exchange: SasExchange<'_>,
     ) -> Result<()> {
         let SasExchange {
-            local_id,
+            task,
             wire_id,
             peer,
             local_nonce,
@@ -870,7 +884,7 @@ impl PairingControl {
         let code = sas_code(local, &peer, &local_nonce, &remote_nonce, mutual);
         let mut decision = {
             let mut sessions = self.sessions()?;
-            let session = sessions.get_mut(local_id)?;
+            let session = task.session(&mut sessions)?;
             session.require_active()?;
             session.identify_peer(peer);
             session.info.sas_code = Some(code);
@@ -940,7 +954,7 @@ impl PairingControl {
         self.finish_exchange(
             stream,
             GrantExchange {
-                local_id,
+                task,
                 wire_id,
                 peer,
                 role,
@@ -999,14 +1013,18 @@ impl PairingControl {
             let guess = sessions.verify_joiner(id, &keys, &tag, peer);
             let permit = if guess == Guess::Accepted {
                 let session = sessions.get_mut(id)?;
-                Some((session.life.deadline, session.directive.subscribe()))
+                Some((
+                    session.life.deadline,
+                    session.directive.subscribe(),
+                    session.attempt_gen,
+                ))
             } else {
                 None
             };
             self.sync_handler(&mut sessions)?;
             (guess, permit)
         };
-        let Some((deadline, stop)) = permit else {
+        let Some((deadline, stop, attempt_gen)) = permit else {
             let reason = match guess {
                 Guess::Burned => Rejection::Burned,
                 _ => Rejection::Failed,
@@ -1016,7 +1034,7 @@ impl PairingControl {
         };
 
         // No inviter proof or reusable approval exists before a valid joiner MAC.
-        let task = SessionTask::new(self.clone(), id.to_owned());
+        let task = SessionTask::new(self.clone(), id.to_owned(), attempt_gen);
         let result = run_session(deadline, stop, async {
             send(
                 stream,
@@ -1043,7 +1061,7 @@ impl PairingControl {
             self.finish_exchange(
                 stream,
                 GrantExchange {
-                    local_id: id,
+                    task: &task,
                     wire_id: id,
                     peer,
                     role: PairRole::Responder,
@@ -1062,11 +1080,12 @@ impl PairingControl {
     async fn pake_joiner(
         &self,
         stream: &mut impl PairStream,
-        id: &str,
+        task: &SessionTask,
         peer: PeerId,
         code: &SpokenCode,
         accept_mutual: bool,
     ) -> Result<()> {
+        let id = task.id.as_str();
         let (x, ya) = ephemeral(&code.generator(id))?;
         send(
             stream,
@@ -1108,7 +1127,7 @@ impl PairingControl {
 
         {
             let mut sessions = self.sessions()?;
-            let session = sessions.get_mut(id)?;
+            let session = task.session(&mut sessions)?;
             session.require_active()?;
             session.info.mutual_requested = mutual_requested;
             session.set_state(PairState::WaitingRemoteConfirm);
@@ -1132,7 +1151,7 @@ impl PairingControl {
         self.finish_exchange(
             stream,
             GrantExchange {
-                local_id: id,
+                task,
                 wire_id: id,
                 peer,
                 role: PairRole::Initiator,
@@ -1167,7 +1186,7 @@ impl PairingControl {
         exchange: GrantExchange<'_>,
     ) -> Result<()> {
         let GrantExchange {
-            local_id,
+            task,
             wire_id,
             peer,
             role,
@@ -1185,12 +1204,8 @@ impl PairingControl {
                     matches!(receive_frame(stream).await?, Frame::Ready),
                     "peer did not validate the grants"
                 );
-                self.begin_commit(local_id)?;
+                self.begin_commit(task)?;
                 send(stream, &Frame::Commit).await?;
-                ensure!(
-                    matches!(receive_frame(stream).await?, Frame::Commit),
-                    "peer did not commit pairing"
-                );
             }
             PairRole::Responder => {
                 ensure!(
@@ -1202,49 +1217,68 @@ impl PairingControl {
                     matches!(receive_frame(stream).await?, Frame::Commit),
                     "peer did not commit pairing"
                 );
+                self.begin_commit(task)?;
             }
         }
+        // Both peers validated the grants. Persist before waiting for the final
+        // acknowledgement so losing that frame cannot undo local enrollment.
         {
             let mut sessions = self.sessions()?;
-            let session = sessions.get_mut(local_id)?;
-            session.require_active()?;
+            let session = task.session(&mut sessions)?;
             let mutual = issued.is_some() && received.is_some();
             self.consumer
                 .complete_pair_grants(&peer, wire_id, &transcript, issued, received)?;
             session.info.mutual_granted = Some(mutual);
-            session.set_state(PairState::Completed);
         }
-        if role == PairRole::Responder {
-            // Acknowledge only after the enrollment store has committed.
-            send(stream, &Frame::Commit).await?;
+        match role {
+            PairRole::Initiator => ensure!(
+                matches!(receive_frame(stream).await?, Frame::Commit),
+                "peer did not commit pairing"
+            ),
+            PairRole::Responder => send(stream, &Frame::Commit).await?,
         }
+        task.session(&mut *self.sessions()?)?
+            .set_state(PairState::Completed);
         Ok(())
     }
 
-    fn begin_commit(&self, id: &str) -> Result<()> {
+    fn begin_commit(&self, task: &SessionTask) -> Result<()> {
         let mut sessions = self.sessions()?;
-        let session = sessions.get_mut(id)?;
+        let session = task.session(&mut sessions)?;
         session.require_active()?;
-        session.committing = true;
+        session.directive.send_replace(Directive::Committing);
         Ok(())
     }
 }
 
 struct SessionTask {
     control: Arc<PairingControl>,
-    id: Option<String>,
+    id: String,
+    attempt_gen: u64,
+    armed: bool,
 }
 
 impl SessionTask {
-    fn new(control: Arc<PairingControl>, id: String) -> Self {
+    fn new(control: Arc<PairingControl>, id: String, attempt_gen: u64) -> Self {
         Self {
             control,
-            id: Some(id),
+            id,
+            attempt_gen,
+            armed: true,
         }
     }
 
+    fn session<'a>(&self, sessions: &'a mut Sessions) -> Result<&'a mut Session> {
+        let session = sessions.get_mut(&self.id)?;
+        ensure!(
+            session.attempt_gen == self.attempt_gen,
+            "pairing attempt was replaced"
+        );
+        Ok(session)
+    }
+
     fn disarm(&mut self) {
-        self.id = None;
+        self.armed = false;
     }
 
     fn finish(mut self, result: Result<()>) {
@@ -1256,11 +1290,19 @@ impl SessionTask {
     }
 
     fn terminate(&mut self, end: PairState) {
-        let Some(id) = self.id.take() else { return };
+        if !self.armed {
+            return;
+        }
+        self.disarm();
         if let Ok(mut sessions) = self.control.sessions() {
-            if let Ok(session) = sessions.get_mut(&id) {
+            if let Ok(session) = self.session(&mut sessions) {
                 if !session.info.state.is_terminal() {
-                    session.set_state(end);
+                    if session.info.mutual_granted.is_some() {
+                        session.set_state(PairState::Failed);
+                        session.info.message = "Connection dropped during final confirmation — check Peers to verify whether the other device finished pairing.".into();
+                    } else {
+                        session.set_state(end);
+                    }
                 }
             }
             let _ = self.control.sync_handler(&mut sessions);
@@ -1283,18 +1325,24 @@ async fn run_session(
     mut directive: watch::Receiver<Directive>,
     exchange: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    tokio::pin!(exchange);
     tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(deadline) => Err(PeerStopped(PairState::Expired).into()),
-        _ = directive.wait_for(|decision| *decision == Directive::Stop) => {
-            Err(PeerStopped(PairState::Cancelled).into())
+        decision = directive.wait_for(|d| matches!(d, Directive::Committing | Directive::Stop)) => {
+            if *decision? != Directive::Committing {
+                return Err(PeerStopped(PairState::Cancelled).into());
+            }
         }
-        result = exchange => result,
+        _ = tokio::time::sleep_until(deadline) => return Err(PeerStopped(PairState::Expired).into()),
+        result = &mut exchange => return result,
     }
+    // Once committed to enrollment, allow a bounded final exchange even if
+    // the original confirmation window closes while the ACK is in flight.
+    tokio::time::timeout(HANDSHAKE_TTL, exchange).await?
 }
 
 struct SasExchange<'a> {
-    local_id: &'a str,
+    task: &'a SessionTask,
     wire_id: &'a str,
     peer: PeerId,
     local_nonce: [u8; 32],
@@ -1304,7 +1352,7 @@ struct SasExchange<'a> {
 }
 
 struct GrantExchange<'a> {
-    local_id: &'a str,
+    task: &'a SessionTask,
     wire_id: &'a str,
     peer: PeerId,
     role: PairRole,
@@ -2457,6 +2505,103 @@ mod tests {
         assert_eq!(ended.state, PairState::Failed);
         assert!(ended.sas_code.is_none());
         assert!(!responder.ledger.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_spoken_code_task_cannot_terminate_retry() {
+        let node = Node::new(ReachabilityConfig::default());
+        let id = session_id();
+        let attempt = || {
+            Session::new(
+                id.clone(),
+                PairMode::Pake,
+                PairRole::Initiator,
+                Lifetime::new(SAS_TTL),
+                false,
+            )
+        };
+        let (_, first) = node.control.sessions().unwrap().insert(attempt()).unwrap();
+        let stale = SessionTask::new(node.control.clone(), id.clone(), first);
+        node.control.cancel(&id).unwrap();
+        let (_, retry) = {
+            let mut sessions = node.control.sessions().unwrap();
+            sessions.entries.remove(&id);
+            sessions.insert(attempt()).unwrap()
+        };
+        assert!(retry > first);
+        assert!(node.control.begin_commit(&stale).is_err());
+        drop(stale);
+        let sessions = node.control.sessions().unwrap();
+        let current = &sessions.entries[&id];
+        assert_eq!(current.attempt_gen, retry);
+        assert_eq!(current.info.state, PairState::WaitingPeer);
+        assert!(*current.directive.borrow() == Directive::Pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_survives_session_deadline_and_pending_poll() {
+        let node = Node::new(ReachabilityConfig::default());
+        let id = session_id();
+        let life = Lifetime::new(1);
+        let entry = Session::new(id.clone(), PairMode::Pake, PairRole::Initiator, life, true);
+        let stop = entry.directive.subscribe();
+        let (_, generation) = node.control.sessions().unwrap().insert(entry).unwrap();
+        let task = SessionTask::new(node.control.clone(), id.clone(), generation);
+        run_session(life.deadline, stop, async {
+            node.control.begin_commit(&task)?;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(!node.control.pending()?[0].state.is_terminal());
+            assert!(node.control.cancel(&id).is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_commit_ack_preserves_local_grant_and_reports_uncertainty() {
+        let inviter = Node::new(ReachabilityConfig::default());
+        let joiner = Node::new(ReachabilityConfig::default());
+        let id = session_id();
+        let life = Lifetime::new(SAS_TTL);
+        let entry = Session::new(id.clone(), PairMode::Pake, PairRole::Initiator, life, false);
+        let stop = entry.directive.subscribe();
+        let (_, generation) = joiner.control.sessions().unwrap().insert(entry).unwrap();
+        let task = SessionTask::new(joiner.control.clone(), id.clone(), generation);
+        let transcript = [33; 32];
+        let grant = inviter
+            .consumer
+            .sign_pair_grant(&joiner.peer(), &id, &transcript)
+            .unwrap();
+        let exchange = GrantExchange {
+            task: &task,
+            wire_id: &id,
+            peer: inviter.peer(),
+            role: PairRole::Initiator,
+            transcript,
+            issued: None,
+            received: Some(grant),
+        };
+        // The initiator overwrites the first Ready, reads the second, writes
+        // Commit, then encounters EOF instead of the responder's final ACK.
+        let mut stream = futures::io::Cursor::new(Vec::new());
+        send(&mut stream, &Frame::Ready).await.unwrap();
+        send(&mut stream, &Frame::Ready).await.unwrap();
+        stream.set_position(0);
+        let result = run_session(
+            life.deadline,
+            stop,
+            joiner.control.finish_exchange(&mut stream, exchange),
+        )
+        .await;
+        assert!(result.is_err());
+        task.finish(result);
+        let info = joiner.control.pending().unwrap().pop().unwrap();
+        assert_eq!(info.state, PairState::Failed);
+        assert_eq!(info.message, "Connection dropped during final confirmation — check Peers to verify whether the other device finished pairing.");
+        assert_eq!(info.mutual_granted, Some(false));
+        assert_eq!(joiner.direction(&inviter), "outbound_only");
+        assert_eq!(joiner.consumer.recent_joins().len(), 1);
     }
 
     #[test]

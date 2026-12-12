@@ -23,6 +23,8 @@
     pairFailureMessage,
     pickSasSession,
     recentJoinKey,
+    sasAcceptsMutual,
+    sasShareBackDefault,
     sharingAudience,
     sharingSummary,
     visibleNearbyPeers,
@@ -220,7 +222,7 @@
   /** Poll issue number when the sheet took its session; only later polls can report it gone. */
   let sasSince = 0;
   let sasGone = $state(false);
-  let sasAcceptMutual = $state(true);
+  let sasAcceptMutual = $state(false);
   let sasBusy = $state(false);
   let sasError = $state<string | null>(null);
   /** SAS sessions finished, cancelled or dismissed here: never shown again. */
@@ -1911,8 +1913,8 @@
     sasSession = session;
     sasSince = pairPollIssued;
     sasGone = false;
-    // Default to sharing back; the responder can opt down to One-Way Guest.
-    sasAcceptMutual = true;
+    // An inbound request starts as One-Way Guest: the responder opts in to sharing back.
+    sasAcceptMutual = sasShareBackDefault(session);
     sasBusy = false;
     sasError = null;
   }
@@ -1940,11 +1942,8 @@
   async function handleSasDecision(approve: boolean) {
     const session = sasSession;
     if (!session || sasBusy) return;
-    // The initiator chose the role when it pressed Pair; the responder may opt down.
-    const acceptMutual =
-      approve &&
-      session.mutual_requested &&
-      (session.role === "initiator" || (sasAcceptMutual && !clientOnlyMode));
+    // The initiator chose the role when it pressed Pair; the responder opts in.
+    const acceptMutual = approve && sasAcceptsMutual(session, sasAcceptMutual, clientOnlyMode);
     sasBusy = true;
     sasError = null;
     try {
@@ -5433,6 +5432,8 @@
   {@const sasDigits = formatSasCode(session.sas_code)}
   {@const responderChoice =
     session.role === "responder" && session.mutual_requested && session.state === "awaiting_confirm" && !ended}
+  <!-- While the responder chooses, the badge shows what approving makes; otherwise what was asked. -->
+  {@const sasMutual = responderChoice ? sasAcceptsMutual(session, sasAcceptMutual, clientOnlyMode) : session.mutual_requested}
   <div class="backdrop sas-layer">
     <div
       class="modal sas-sheet"
@@ -5480,8 +5481,8 @@
           Check that the exact same 6 digits appear on the other device.
         </p>
         <div class="sas-role">
-          <span class="sas-role-badge" class:mutual={session.mutual_requested}>
-            {session.mutual_requested ? "Mutual Circle — share both ways" : "One-Way Guest"}
+          <span class="sas-role-badge" class:mutual={sasMutual}>
+            {sasMutual ? "Mutual Circle — share both ways" : "One-Way Guest"}
           </span>
           {#if !responderChoice}
             <span class="row-help">
@@ -5507,8 +5508,8 @@
               <span>
                 <span class="join-consent-title">Also share my models &amp; GPU back</span>
                 <span class="row-help">
-                  Untick to pair as a One-Way Guest: you use their models, and they don't run jobs on
-                  this device.
+                  They asked to share both ways. Leave this unticked to pair as a One-Way Guest: you use
+                  their models, and they don't run jobs on this device.
                 </span>
               </span>
             </label>

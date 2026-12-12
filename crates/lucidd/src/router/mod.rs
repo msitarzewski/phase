@@ -2255,6 +2255,7 @@ impl Router {
                 })
             }
             crate::public_guard::CanaryAdmission::Probe(probe) => {
+                let guard = qualifier.guard_probe(&peer_id, &cid_key, probe.probe_id);
                 let mut sampling = phase_protocol::SamplingParams::default();
                 sampling
                     .params
@@ -2366,7 +2367,6 @@ impl Router {
                             error = %transport_err,
                             "public provider canary probe transport error"
                         );
-                        let _ = qualifier.abort_probe(&peer_id, &cid_key, probe.probe_id);
                         return Err(RouterError::Refused {
                             reason: "public provider unreachable during canary qualification"
                                 .into(),
@@ -2379,11 +2379,11 @@ impl Router {
                     completion,
                     receipt_verified,
                 };
-                match qualifier
-                    .record_reply(&peer_id, &cid_key, probe.probe_id, &reply, unix_time_ms())
-                    .map_err(|_| RouterError::Refused {
+                match guard.record_reply(&reply, unix_time_ms()).map_err(|_| {
+                    RouterError::Refused {
                         reason: "public provider canary check failed".into(),
-                    })? {
+                    }
+                })? {
                     crate::public_guard::CanaryVerdict::Pass { .. } => Ok(()),
                     crate::public_guard::CanaryVerdict::Fail(failure) => {
                         tracing::warn!(
@@ -3709,6 +3709,10 @@ fn queued_local_execution(
     let wait_deadline = ticket.wait_deadline(job_deadline);
     let (handle, mut producer) = JobHandle::new(JobId(manifest_hash));
     let stream: JobStream = Box::pin(stream! {
+        let queue_failure = |reason: &str| {
+            let (commitment, count) = CommitmentAccumulator::new().finalize();
+            failed_terminal_event(manifest_hash, commitment, count, reason.to_string())
+        };
         yield JobEvent::Progress(queue::queued_progress(ticket.status()));
         let mut heartbeat = tokio::time::interval_at(
             TokioInstant::now() + LOCAL_QUEUE_HEARTBEAT,
@@ -3721,31 +3725,15 @@ fn queued_local_execution(
                 _ = producer.cancelled() => {
                     LocalQueueStep::Finished(cancelled_terminal_event(manifest_hash))
                 }
-                update = ticket.next_update() => match update {
-                    TicketUpdate::Granted(permit) => LocalQueueStep::Granted(permit),
-                    TicketUpdate::Moved(status) => LocalQueueStep::Position(status),
-                    TicketUpdate::Closed => {
-                        let (commitment, count) = CommitmentAccumulator::new().finalize();
-                        LocalQueueStep::Finished(failed_terminal_event(
-                            manifest_hash,
-                            commitment,
-                            count,
-                            "busy: slot queue closed".to_string(),
-                        ))
-                    }
+                update = ticket.next_update_before(wait_deadline) => match update {
+                    Some(TicketUpdate::Granted(permit)) => LocalQueueStep::Granted(permit),
+                    Some(TicketUpdate::Moved(status)) => LocalQueueStep::Position(status),
+                    Some(TicketUpdate::Closed) => LocalQueueStep::Finished(queue_failure("busy: slot queue closed")),
+                    None => LocalQueueStep::Finished(queue_failure(QUEUE_WAIT_TIMEOUT_REASON)),
                 },
                 _ = heartbeat.tick() => {
                     ticket.refresh();
                     LocalQueueStep::Position(ticket.status())
-                }
-                _ = tokio::time::sleep_until(wait_deadline) => {
-                    let (commitment, count) = CommitmentAccumulator::new().finalize();
-                    LocalQueueStep::Finished(failed_terminal_event(
-                        manifest_hash,
-                        commitment,
-                        count,
-                        QUEUE_WAIT_TIMEOUT_REASON.to_string(),
-                    ))
                 }
             };
             match step {
@@ -3754,6 +3742,7 @@ fn queued_local_execution(
                     yield JobEvent::Progress(queue::queued_progress(status));
                 }
                 LocalQueueStep::Finished(event) => {
+                    drop(ticket);
                     yield event;
                     return;
                 }
@@ -3761,6 +3750,15 @@ fn queued_local_execution(
         };
         drop(ticket);
         yield JobEvent::Progress(queue::dispatched_progress());
+
+        // A slow reader can suspend us at the progress yield past the deadline.
+        if TokioInstant::now() >= wait_deadline
+            || job.expires_at.is_some_and(|expiry| expiry <= chrono::Utc::now())
+        {
+            drop(permit);
+            yield queue_failure(QUEUE_WAIT_TIMEOUT_REASON);
+            return;
+        }
 
         let dispatched = tokio::select! {
             biased;
