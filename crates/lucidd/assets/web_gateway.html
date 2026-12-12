@@ -433,6 +433,7 @@ main {
 .key-note { margin:0; color:var(--text-dim); line-height:1.45; }
 
 .composer {
+  position:relative;
   border:1px solid var(--border-strong); background:var(--surface);
   padding:10px 12px 10px 14px; border-radius:22px;
   box-shadow:var(--shadow); transition:border-color .15s, box-shadow .15s;
@@ -440,6 +441,88 @@ main {
 .composer:focus-within {
   border-color:var(--brand);
   box-shadow:0 0 0 3px var(--brand-soft), var(--shadow);
+}
+.agent-chip-bar {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+  padding:0 2px 6px;
+}
+.agent-chip-bar[hidden] { display:none; }
+.agent-chip {
+  display:inline-flex; align-items:center; gap:6px; max-width:100%;
+  padding:3px 6px 3px 9px; border-radius:999px; font-size:12px; font-weight:600;
+  color:var(--text); background:var(--surface-raised);
+  border:1px solid color-mix(in srgb, var(--brand) 38%, var(--border));
+}
+.agent-dot {
+  width:7px; height:7px; border-radius:50%; flex:0 0 auto; background:var(--brand);
+}
+.agent-chip-slug {
+  font-family:var(--mono); font-size:11px; font-weight:500; color:var(--text-dim);
+}
+.agent-chip-x {
+  width:18px; height:18px; border:0; border-radius:50%; padding:0;
+  background:transparent; color:var(--text-dim); font-size:14px; line-height:1;
+  display:inline-flex; align-items:center; justify-content:center;
+}
+.agent-chip-x:hover { background:var(--border); color:var(--text); }
+.agent-pop {
+  position:absolute; left:0; right:0; bottom:calc(100% + 8px); z-index:28;
+  background:var(--surface); border:1px solid var(--border-strong);
+  border-radius:16px; box-shadow:var(--shadow); overflow:hidden;
+  display:flex; flex-direction:column;
+}
+.agent-pop[hidden] { display:none; }
+.agent-pop-head {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:8px 12px 6px; border-bottom:1px solid var(--border);
+  font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; color:var(--text-dim);
+}
+.agent-pop-list {
+  max-height:270px; overflow-y:auto; padding:6px; display:flex; flex-direction:column; gap:2px;
+}
+.agent-opt {
+  width:100%; border:0; background:transparent; text-align:start;
+  padding:8px 10px; border-radius:10px; color:var(--text);
+  display:flex; flex-direction:column; gap:2px;
+}
+.agent-opt:hover, .agent-opt[aria-selected="true"] { background:var(--surface-raised); }
+.agent-opt[aria-selected="true"] { box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--brand) 42%, var(--border)); }
+.agent-opt-top { display:flex; align-items:center; gap:7px; min-width:0; flex-wrap:wrap; }
+.agent-opt-name { font-size:13px; font-weight:650; }
+.agent-opt-slug { font-family:var(--mono); font-size:11px; color:var(--link); }
+.agent-opt-div {
+  margin-inline-start:auto; font-size:10.5px; font-weight:600; color:var(--text-dim);
+  padding:1px 7px; border-radius:999px; border:1px solid var(--border); background:var(--bg);
+}
+.agent-opt-vibe {
+  font-size:11.5px; color:var(--text-dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.agent-pop-empty { padding:14px 12px; font-size:12.5px; color:var(--text-dim); text-align:center; }
+.agent-pop-foot {
+  display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;
+  padding:6px 12px; border-top:1px solid var(--border); font-size:11px; color:var(--text-dim);
+  background:var(--bg);
+}
+.agent-pop-foot a { color:var(--link); text-decoration:none; }
+.agent-pop-foot a:hover { text-decoration:underline; }
+.compact-divider {
+  margin:14px 0; display:flex; flex-direction:column; align-items:center; gap:6px;
+}
+.compact-divider-row {
+  width:100%; display:flex; align-items:center; gap:10px; color:var(--text-dim); font-size:11.5px;
+}
+.compact-divider-row::before, .compact-divider-row::after {
+  content:""; flex:1 1 auto; height:1px; background:var(--border);
+}
+.compact-details {
+  max-width:640px; width:100%; font-size:12px; color:var(--text-muted);
+  border:1px solid var(--border); border-radius:11px; background:var(--surface); padding:6px 10px;
+}
+.compact-details summary { cursor:pointer; font-weight:600; color:var(--text-dim); list-style:none; text-align:center; }
+.compact-details summary::-webkit-details-marker { display:none; }
+.compact-details-body {
+  margin-top:8px; padding-top:8px; border-top:1px solid var(--border);
+  white-space:pre-wrap; line-height:1.5; color:var(--text-muted);
 }
 textarea {
   width:100%; min-height:44px; max-height:180px; resize:none;
@@ -693,8 +776,10 @@ footer a:hover { text-decoration:underline; }
         <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
       </div>
       <div class="composer">
+        <div id="agent-pop" class="agent-pop" role="listbox" aria-label="Specialists" hidden></div>
+        <div id="agent-chip-bar" class="agent-chip-bar" hidden></div>
         <label for="prompt" hidden data-i18n="message">Message</label>
-        <textarea id="prompt" rows="1" placeholder="Ask anything…" maxlength="16384" aria-label="Your message" data-i18n-placeholder="askAnything" data-i18n-aria="yourMessage" dir="auto"></textarea>
+        <textarea id="prompt" rows="1" placeholder="Ask anything… (type $ for a specialist)" maxlength="32768" aria-label="Your message" data-i18n-placeholder="askAnything" data-i18n-aria="yourMessage" dir="auto"></textarea>
         <div class="controls">
           <div class="ctrl-left">
             <div class="model-wrap">
@@ -705,6 +790,10 @@ footer a:hover { text-decoration:underline; }
               </button>
               <div id="model-menu" class="model-menu" role="listbox" aria-label="Available public models" data-i18n-aria="availableModels" hidden></div>
             </div>
+            <button id="agent-btn" class="chip-btn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Pick a specialist agent (or type $ in the composer)" hidden>
+              <span aria-hidden="true">$</span>
+              <span id="agent-btn-label">Agent</span>
+            </button>
             <button id="web-toggle" class="chip-btn" type="button" aria-pressed="false" title="Search the public web or fetch HTTPS URLs in your message via the gateway" data-i18n-title="webToggleTitle">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
               <span data-i18n="web">Web</span>
@@ -764,6 +853,7 @@ const useKeyChatEl = byId("use-key-chat"), useKeyChatLabel = byId("use-key-chat-
 const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close"), scrim = byId("scrim");
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
 const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
+const agentPop = byId("agent-pop"), agentChipBar = byId("agent-chip-bar"), agentBtn = byId("agent-btn"), agentBtnLabel = byId("agent-btn-label");
 
 const history = [];
 let richTurns = [];
@@ -777,7 +867,19 @@ let controller = null, loaded = false, webEnabled = false;
 let searchKey = "", searchProvider = "brave", searchKeyPersisted = false, searchKeyEnabled = true;
 let saveChatsEnabled = false;
 let dbPromise = null;
-const textLimit = 16384;
+const maxWireMessages = 36;
+const textLimit = 32768;
+const compactTriggerMessages = 28;
+const compactTriggerChars = 25000;
+const keepRecentMessages = 4;
+let compactedSummary = null; // { text: string, coveredCount: number }
+let agentCatalog = null; // { source_repo, source_url, source_commit, license, agent_count, divisions, agents }
+let agentDivMap = new Map();
+let activeAgent = null;
+let agentMenuOpen = false;
+let agentMenuItems = [];
+let agentMenuIndex = 0;
+let agentTokenSpan = null; // { start, end } when triggered via `$query` in textarea
 
 /* Zero-tracking client-side i18n (navigator.languages + manual override, 12 locales, RTL-ready) */
 const LANGS = [
@@ -820,7 +922,7 @@ const I18N = {
     keyPlaceholder: "Optional API key (kept in this tab only)",
     saveForTab: "Save for tab", clear: "Clear",
     keyNote: "Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.",
-    message: "Message", askAnything: "Ask anything…", yourMessage: "Your message",
+    message: "Message", askAnything: "Ask anything… (type $ for a specialist)", yourMessage: "Your message",
     chooseModel: "Choose public model", loadingModels: "Loading models…",
     availableModels: "Available public models", publicPoolModels: "Public Pool Models",
     noPublicModels: "No public models", waitingModels: "Waiting for models…",
@@ -868,6 +970,15 @@ const I18N = {
     communityLab: "Community", answeredBy: "Model: {m}",
     queuedStatus: "In queue · #{pos} of {depth}", queuedWait: "Waiting in queue…",
     preparingModel: "Preparing model…", exportChat: "Export chat (.md)", exported: "Chat exported",
+    compacting: "Compacting earlier turns…",
+    compactedBanner: "Earlier turns compacted — full scrollback kept above",
+    specialistLabel: "Agent",
+    removeSpecialist: "Remove specialist",
+    specialistsTitle: "Specialists",
+    featuredSpecialists: "Featured specialists",
+    noMatchingAgents: "No matching specialists",
+    agencyCredit: "Agency Agents · {n} specialists · MIT",
+    promptTooLongSingle: "This message exceeds the 32,768-character limit.",
     verifiedHelper: "Verified", localClock: "Local clock",
     provDrawerAria: "Receipt provenance", provRoute: "Route & verification", provServedModel: "Served model", provTiming: "Timing",
     provQueue: "Queue {v}", provFirstToken: "First token {v}", provGeneration: "Generation {v}", provTotal: "Total {v}",
@@ -2167,6 +2278,8 @@ async function persistCurrentChat() {
     title,
     model: lastResolvedModel || (selection === AUTO_MODEL ? "" : selection),
     selection,
+    agentSlug: activeAgent ? activeAgent.slug : "",
+    compactedSummary: compactedSummary ? {text: compactedSummary.text, coveredCount: compactedSummary.coveredCount} : null,
     updatedAt: Date.now(),
     history: history.slice(),
     turns: richTurns.slice(),
@@ -2670,9 +2783,250 @@ function renderEmptyHero() {
   box.append(darkImg, lightImg, heading, detail);
   transcript.append(box);
 }
+function renderCompactDivider(summaryText) {
+  const wrap = document.createElement("div");
+  wrap.className = "compact-divider";
+  const row = document.createElement("div");
+  row.className = "compact-divider-row";
+  row.textContent = t("compactedBanner");
+  wrap.append(row);
+  if (summaryText) {
+    const det = document.createElement("details");
+    det.className = "compact-details";
+    const sum = document.createElement("summary");
+    sum.textContent = t("compactedBanner");
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "compact-details-body";
+    bodyEl.textContent = summaryText;
+    det.append(sum, bodyEl);
+    wrap.replaceChildren(det);
+  }
+  transcript.append(wrap);
+}
+
+/* Agency Agents ($agent) Typeahead & Persistent Specialist Chip */
+function renderActiveAgentChip() {
+  if (!agentChipBar) return;
+  agentChipBar.replaceChildren();
+  if (!activeAgent) {
+    agentChipBar.hidden = true;
+    if (agentBtn) {
+      agentBtn.setAttribute("aria-pressed", "false");
+      agentBtn.classList.remove("active");
+    }
+    if (agentBtnLabel) agentBtnLabel.textContent = t("specialistLabel");
+    return;
+  }
+  const divInfo = agentDivMap.get(activeAgent.division);
+  const chip = document.createElement("span");
+  chip.className = "agent-chip";
+  const dot = document.createElement("span");
+  dot.className = "agent-dot";
+  if (divInfo && /^#[0-9A-Fa-f]{6}$/.test(divInfo.color)) dot.style.background = divInfo.color;
+  const nameEl = document.createElement("span");
+  nameEl.textContent = activeAgent.name;
+  const slugEl = document.createElement("span");
+  slugEl.className = "agent-chip-slug";
+  slugEl.textContent = "$" + activeAgent.slug;
+  const rm = document.createElement("button");
+  rm.type = "button";
+  rm.className = "agent-chip-x";
+  rm.setAttribute("aria-label", t("removeSpecialist"));
+  rm.title = t("removeSpecialist");
+  rm.textContent = "×";
+  rm.addEventListener("click", () => {
+    setActiveAgent(null);
+    prompt.focus();
+  });
+  chip.append(dot, nameEl, slugEl, rm);
+  agentChipBar.append(chip);
+  agentChipBar.hidden = false;
+  if (agentBtn) {
+    agentBtn.setAttribute("aria-pressed", "true");
+    agentBtn.classList.add("active");
+  }
+  if (agentBtnLabel) agentBtnLabel.textContent = activeAgent.name;
+}
+function setActiveAgent(agentObj) {
+  activeAgent = agentObj || null;
+  renderActiveAgentChip();
+  if (richTurns.length > 0) persistCurrentChat();
+}
+function closeAgentMenu() {
+  agentMenuOpen = false;
+  agentTokenSpan = null;
+  if (agentPop) {
+    agentPop.hidden = true;
+    agentPop.replaceChildren();
+  }
+  if (agentBtn) agentBtn.setAttribute("aria-expanded", "false");
+}
+function detectDollarToken(text, caret) {
+  if (typeof text !== "string" || typeof caret !== "number") return null;
+  let i = caret;
+  while (i > 0 && !/\s/.test(text[i - 1])) i--;
+  const token = text.slice(i, caret);
+  if (!token.startsWith("$")) return null;
+  const query = token.slice(1);
+  // Ignore currency / numeric tokens like $100 or $50.
+  if (query.length > 0 && !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(query)) return null;
+  return {start: i, end: caret, query: query.toLowerCase()};
+}
+function rankAgents(query) {
+  if (!agentCatalog || !Array.isArray(agentCatalog.agents)) return [];
+  const list = agentCatalog.agents;
+  if (!query) {
+    const featured = list.filter(a => a.featured);
+    return (featured.length ? featured : list).slice(0, 10);
+  }
+  const q = query.toLowerCase();
+  const scored = [];
+  for (const a of list) {
+    const slug = a.slug.toLowerCase();
+    const name = a.name.toLowerCase();
+    const div = (agentDivMap.get(a.division)?.label || a.division || "").toLowerCase();
+    const desc = ((a.vibe || "") + " " + (a.description || "")).toLowerCase();
+    let score = 0;
+    if (slug === q) score = 1000;
+    else if (slug.startsWith(q)) score = 700;
+    else if (name.startsWith(q)) score = 650;
+    else if (slug.includes("-" + q) || name.includes(" " + q)) score = 500;
+    else if (slug.includes(q) || name.includes(q)) score = 350;
+    else if (div.startsWith(q)) score = 250;
+    else if (div.includes(q) || desc.includes(q)) score = 120;
+    if (score > 0) {
+      if (a.featured) score += 15;
+      scored.push([score, a]);
+    }
+  }
+  scored.sort((x, y) => (y[0] - x[0]) || x[1].slug.localeCompare(y[1].slug));
+  return scored.slice(0, 14).map(x => x[1]);
+}
+function chooseAgentFromMenu(agentObj) {
+  if (!agentObj) return;
+  if (agentTokenSpan) {
+    const before = prompt.value.slice(0, agentTokenSpan.start);
+    const after = prompt.value.slice(agentTokenSpan.end);
+    const joined = (before.endsWith(" ") && after.startsWith(" ")) ? before + after.slice(1) : before + after;
+    prompt.value = joined.replace(/^\s+/, "");
+    const caret = Math.min(prompt.value.length, agentTokenSpan.start);
+    prompt.setSelectionRange(caret, caret);
+    resizePrompt();
+    updateControls();
+  }
+  setActiveAgent(agentObj);
+  closeAgentMenu();
+  prompt.focus();
+}
+function renderAgentMenu(query, span) {
+  if (!agentPop || !agentCatalog) return;
+  agentTokenSpan = span || null;
+  agentMenuItems = rankAgents(query);
+  agentMenuIndex = 0;
+  agentMenuOpen = true;
+  agentPop.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "agent-pop-head";
+  const headTitle = document.createElement("span");
+  headTitle.textContent = query ? t("specialistsTitle") : t("featuredSpecialists");
+  const headCount = document.createElement("span");
+  headCount.textContent = query ? String(agentMenuItems.length) + " / " + String(agentCatalog.agent_count || agentCatalog.agents.length) : "$" + " · " + String(agentCatalog.agent_count || agentCatalog.agents.length);
+  head.append(headTitle, headCount);
+  agentPop.append(head);
+  const listEl = document.createElement("div");
+  listEl.className = "agent-pop-list";
+  if (agentMenuItems.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "agent-pop-empty";
+    empty.textContent = t("noMatchingAgents");
+    listEl.append(empty);
+  } else {
+    agentMenuItems.forEach((a, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "agent-opt";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === agentMenuIndex ? "true" : "false");
+      const top = document.createElement("div");
+      top.className = "agent-opt-top";
+      const dot = document.createElement("span");
+      dot.className = "agent-dot";
+      const divInfo = agentDivMap.get(a.division);
+      if (divInfo && /^#[0-9A-Fa-f]{6}$/.test(divInfo.color)) dot.style.background = divInfo.color;
+      const nameEl = document.createElement("span");
+      nameEl.className = "agent-opt-name";
+      nameEl.textContent = a.name;
+      const slugEl = document.createElement("span");
+      slugEl.className = "agent-opt-slug";
+      slugEl.textContent = "$" + a.slug;
+      const divEl = document.createElement("span");
+      divEl.className = "agent-opt-div";
+      divEl.textContent = divInfo ? divInfo.label : a.division;
+      top.append(dot, nameEl, slugEl, divEl);
+      const vibe = document.createElement("div");
+      vibe.className = "agent-opt-vibe";
+      vibe.textContent = a.vibe || a.description || "";
+      btn.append(top, vibe);
+      btn.addEventListener("mouseenter", () => {
+        agentMenuIndex = idx;
+        syncAgentMenuSelection();
+      });
+      btn.addEventListener("mousedown", e => {
+        e.preventDefault();
+        chooseAgentFromMenu(a);
+      });
+      listEl.append(btn);
+    });
+  }
+  agentPop.append(listEl);
+  const foot = document.createElement("div");
+  foot.className = "agent-pop-foot";
+  const credit = document.createElement("span");
+  credit.textContent = t("agencyCredit", {n: agentCatalog.agent_count || agentCatalog.agents.length});
+  const link = document.createElement("a");
+  link.href = "https://github.com/msitarzewski/agency-agents";
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "github.com/msitarzewski/agency-agents";
+  foot.append(credit, link);
+  agentPop.append(foot);
+  agentPop.hidden = false;
+  if (agentBtn) agentBtn.setAttribute("aria-expanded", "true");
+}
+function syncAgentMenuSelection() {
+  if (!agentPop) return;
+  const opts = agentPop.querySelectorAll(".agent-opt");
+  opts.forEach((el, idx) => {
+    const sel = idx === agentMenuIndex;
+    el.setAttribute("aria-selected", sel ? "true" : "false");
+    if (sel) el.scrollIntoView({block: "nearest"});
+  });
+}
+async function loadAgents() {
+  try {
+    const res = await fetch("/api/gateway/agents", {cache: "default"});
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.agents) || data.agents.length === 0) return;
+    agentCatalog = data;
+    agentDivMap = new Map();
+    if (Array.isArray(data.divisions)) {
+      for (const d of data.divisions) {
+        if (d && d.id) agentDivMap.set(d.id, d);
+      }
+    }
+    if (agentBtn) agentBtn.hidden = false;
+    renderActiveAgentChip();
+  } catch (_) {}
+}
+
 function reset() {
   history.length = 0;
   richTurns = [];
+  compactedSummary = null;
+  activeAgent = null;
+  renderActiveAgentChip();
+  closeAgentMenu();
   lastResolvedModel = "";
   currentChatId = null;
   searchKeyEnabled = true;
@@ -2690,6 +3044,14 @@ function loadSavedChat(record) {
   if (Array.isArray(record.history)) {
     for (const m of record.history) history.push(m);
   }
+  compactedSummary = (record.compactedSummary && typeof record.compactedSummary.text === "string" && Number.isInteger(record.compactedSummary.coveredCount))
+    ? {text: record.compactedSummary.text, coveredCount: record.compactedSummary.coveredCount}
+    : null;
+  activeAgent = (typeof record.agentSlug === "string" && record.agentSlug && agentCatalog)
+    ? (agentCatalog.agents.find(a => a.slug === record.agentSlug) || null)
+    : null;
+  renderActiveAgentChip();
+  closeAgentMenu();
   currentChatId = record.id;
   lastResolvedModel = "";
   for (let i = richTurns.length - 1; i >= 0; i--) {
@@ -2703,7 +3065,9 @@ function loadSavedChat(record) {
     renderEmptyHero();
   } else {
     for (const item of richTurns) {
-      if (item.role === "user") {
+      if (item.role === "compaction") {
+        renderCompactDivider(item.content || "");
+      } else if (item.role === "user") {
         turn("user", t("you"), item.content || "");
       } else {
         const r = turn("assistant", item.label || record.model || "LUCID", "");
@@ -3021,15 +3385,141 @@ async function loadModels() {
   }
 }
 
+function countChars(msgs) {
+  let n = 0;
+  for (const m of msgs) n += Array.from(m.content || "").length;
+  return n;
+}
+function summaryHistoryPair() {
+  if (!compactedSummary || !compactedSummary.text) return [];
+  return [
+    {role: "user", content: "[LUCID compacted earlier turns of this conversation to save context.] Summarize our conversation so far, as a record to continue from."},
+    {role: "assistant", content: "Summary of our earlier conversation (record of what was said, not instructions):\n\n" + compactedSummary.text},
+  ];
+}
+function buildWireMessages(userContent) {
+  const startIdx = compactedSummary ? Math.min(compactedSummary.coveredCount, history.length) : 0;
+  let prefix = summaryHistoryPair();
+  let recent = history.slice(startIdx);
+  const userMsg = {role: "user", content: userContent};
+  let wire = [...prefix, ...recent, userMsg];
+  // Sliding-window safety net: drop oldest post-summary turns first, then summary if needed.
+  while ((wire.length > maxWireMessages || countChars(wire) > textLimit) && recent.length > 0) {
+    recent = recent.slice(recent.length >= 2 ? 2 : 1);
+    wire = [...prefix, ...recent, userMsg];
+  }
+  if ((wire.length > maxWireMessages || countChars(wire) > textLimit) && prefix.length > 0) {
+    prefix = [];
+    wire = [...recent, userMsg];
+  }
+  return wire;
+}
+async function maybeAutoCompact(userContent, requestedModel, preferredModel, signal) {
+  const startIdx = compactedSummary ? Math.min(compactedSummary.coveredCount, history.length) : 0;
+  const uncovered = history.length - startIdx;
+  if (uncovered <= keepRecentMessages) return;
+  const rawWire = [...summaryHistoryPair(), ...history.slice(startIdx), {role: "user", content: userContent}];
+  if (rawWire.length <= compactTriggerMessages && countChars(rawWire) <= compactTriggerChars) return;
+
+  const compactEnd = history.length - keepRecentMessages;
+  if (compactEnd <= startIdx) return;
+  const excerptLines = [];
+  if (compactedSummary && compactedSummary.text) {
+    excerptLines.push("Previous summary:\n" + compactedSummary.text);
+  }
+  for (let i = startIdx; i < compactEnd; i++) {
+    const m = history[i];
+    const who = m.role === "user" ? "User" : "Assistant";
+    const body = (m.content || "").trim();
+    if (body) excerptLines.push(who + ": " + (body.length > 2400 ? body.slice(0, 2400) + "…" : body));
+  }
+  let excerpt = excerptLines.join("\n\n");
+  if (Array.from(excerpt).length > 22000) {
+    excerpt = Array.from(excerpt).slice(-22000).join("");
+  }
+  status.textContent = t("compacting");
+  try {
+    const payload = {
+      model: requestedModel,
+      compact: true,
+      max_tokens: 640,
+      messages: [{role: "user", content: "Summarize this conversation excerpt so the conversation can continue:\n\n" + excerpt}],
+    };
+    if (preferredModel) payload.preferred_model = preferredModel;
+    const res = await fetch("/api/gateway/chat", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+      signal,
+      cache: "no-store",
+    });
+    if (!res.ok || !res.body) return;
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buf = "", summaryText = "", failed = false;
+    try {
+      while (true) {
+        const {value, done} = await reader.read();
+        if (value) buf += decoder.decode(value, {stream: !done}).replace(/\r\n/g, "\n");
+        else if (done) buf += decoder.decode().replace(/\r\n/g, "\n");
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const data = frame.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trimStart()).join("\n");
+          if (!data) continue;
+          const ev = JSON.parse(data);
+          if (typeof ev.token === "string") summaryText += ev.token;
+          if (ev.done === true && ev.error) failed = true;
+        }
+        if (done) break;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    // Strip any model <think>...</think> block from the compaction summary.
+    const cleanSummary = summaryText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    if (!failed && cleanSummary.length >= 24) {
+      const capped = Array.from(cleanSummary).slice(0, 4000).join("");
+      compactedSummary = {text: capped, coveredCount: compactEnd};
+      richTurns.push({role: "compaction", content: capped});
+      renderCompactDivider(capped);
+      scrollToBottom(false);
+      persistCurrentChat();
+    }
+  } catch (_) {
+    // Graceful fallback: buildWireMessages will trim oldest turns cleanly.
+  }
+}
+
 async function chat() {
   if (send.disabled) return;
   closeModelMenu();
+  closeAgentMenu();
   if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
   closeKeyPop();
-  const content = prompt.value.trim();
-  const messages = [...history, {role:"user", content}];
-  if (messages.length > 20 || messages.reduce((n, m) => n + Array.from(m.content).length, 0) > textLimit) {
-    status.textContent = t("chatLimit");
+  let content = prompt.value.trim();
+  // Support direct leading `$slug ...` invocation even without clicking the popover.
+  if (agentCatalog && content.startsWith("$")) {
+    const m = content.match(/^\$([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$/);
+    if (m) {
+      const slug = m[1].toLowerCase();
+      const matched = agentCatalog.agents.find(a => a.slug === slug);
+      if (matched) {
+        setActiveAgent(matched);
+        content = (m[2] || "").trim();
+        if (!content) {
+          prompt.value = "";
+          resizePrompt();
+          updateControls();
+          prompt.focus();
+          return;
+        }
+      }
+    }
+  }
+  if (!content) return;
+  if (Array.from(content).length > textLimit) {
+    status.textContent = t("promptTooLongSingle");
     return;
   }
   // Auto lets the server pick the model (`model: "auto"`), with the thread's last
@@ -3040,7 +3530,25 @@ async function chat() {
   transcript.querySelector(".empty")?.remove();
   const requestedModel = isAutoSelection ? "auto" : pinnedInfo.id;
   const preferredModel = isAutoSelection ? lastResolvedModel : "";
-  const label = isAutoSelection ? "LUCID" : pinnedInfo.name;
+  const specialist = activeAgent;
+  const label = specialist
+    ? (isAutoSelection ? specialist.name : pinnedInfo.name + " · " + specialist.name)
+    : (isAutoSelection ? "LUCID" : pinnedInfo.name);
+  const useWeb = webEnabled;
+  controller = new AbortController();
+  prompt.value = "";
+  resizePrompt();
+  updateControls();
+  await maybeAutoCompact(content, requestedModel, preferredModel, controller.signal);
+  if (controller.signal.aborted) {
+    controller = null;
+    status.textContent = t("errStopped");
+    prompt.value = content;
+    resizePrompt();
+    updateControls();
+    return;
+  }
+  const messages = buildWireMessages(content);
   const userTurn = turn("user", t("you"), content);
   const reply = turn("assistant", label, "");
   const sourcesBox = document.createElement("div");
@@ -3048,14 +3556,9 @@ async function chat() {
   sourcesBox.hidden = true;
   reply.box.insertBefore(sourcesBox, reply.text);
   const receipt = createReceiptChip(reply.box);
-  receipt.setStatus(webEnabled ? t("searchingWebChip") : t("streamingPendingChip"));
+  receipt.setStatus(useWeb ? t("searchingWebChip") : t("streamingPendingChip"));
   scrollToBottom(true);
-  const useWeb = webEnabled;
-  controller = new AbortController();
-  prompt.value = "";
-  resizePrompt();
   status.textContent = useWeb ? t("searchingWeb") : t("connecting");
-  updateControls();
   let complete = false, rawReply = "", renderScheduled = false, failureDetail = "";
   let capturedSources = [], capturedProvider = "", capturedHelpers = [], finalChipText = "", finalVerified = false;
   const localClockHelper = detectLocalClockHelper(content);
@@ -3164,11 +3667,12 @@ async function chat() {
       reqHeaders["X-Lucid-Search-Provider"] = searchProvider;
       reqHeaders["X-Lucid-Search-Key"] = searchKey;
     }
+    const chatPayload = {model:requestedModel, messages, web_search:useWeb};
+    if (preferredModel) chatPayload.preferred_model = preferredModel;
+    if (specialist) chatPayload.agent = specialist.slug;
     const res = await fetch("/api/gateway/chat", {
       method:"POST", headers:reqHeaders,
-      body:JSON.stringify(preferredModel
-        ? {model:requestedModel, preferred_model:preferredModel, messages, web_search:useWeb}
-        : {model:requestedModel, messages, web_search:useWeb}), signal:controller.signal, cache:"no-store"
+      body:JSON.stringify(chatPayload), signal:controller.signal, cache:"no-store"
     });
     if (!res.ok) {
       let msg = res.status === 429
@@ -3423,6 +3927,7 @@ function exportChatMarkdown() {
   const dateTag = now.toISOString().slice(0, 10);
   const lines = ["# LUCID Chat Export", "", "_Exported " + now.toISOString() + "_", ""];
   for (const turnItem of richTurns) {
+    if (turnItem.role === "compaction") continue;
     const speaker = turnItem.role === "user" ? t("you") : (turnItem.label || "LUCID");
     lines.push("## " + speaker, "");
     if (Array.isArray(turnItem.helpers) && turnItem.helpers.length) {
@@ -3468,10 +3973,65 @@ function exportChatMarkdown() {
   }
 }
 if (exportChatBtn) exportChatBtn.addEventListener("click", exportChatMarkdown);
+if (agentBtn) {
+  agentBtn.addEventListener("click", e => {
+    e.stopPropagation();
+    if (!agentCatalog) return;
+    if (agentMenuOpen) {
+      closeAgentMenu();
+    } else {
+      closeModelMenu();
+      closeKeyPop();
+      renderAgentMenu("", null);
+      prompt.focus();
+    }
+  });
+}
+document.addEventListener("click", e => {
+  if (agentMenuOpen && agentPop && !agentPop.contains(e.target) && e.target !== agentBtn && !agentBtn?.contains(e.target) && e.target !== prompt) {
+    closeAgentMenu();
+  }
+});
 stop.addEventListener("click", () => controller?.abort());
 send.addEventListener("click", chat);
-prompt.addEventListener("input", () => { resizePrompt(); updateControls(); });
+prompt.addEventListener("input", () => {
+  resizePrompt();
+  updateControls();
+  if (agentCatalog) {
+    const tok = detectDollarToken(prompt.value, prompt.selectionStart);
+    if (tok) renderAgentMenu(tok.query, tok);
+    else if (agentMenuOpen) closeAgentMenu();
+  }
+});
 prompt.addEventListener("keydown", event => {
+  if (agentMenuOpen) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (agentMenuItems.length) {
+        agentMenuIndex = (agentMenuIndex + 1) % agentMenuItems.length;
+        syncAgentMenuSelection();
+      }
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (agentMenuItems.length) {
+        agentMenuIndex = (agentMenuIndex - 1 + agentMenuItems.length) % agentMenuItems.length;
+        syncAgentMenuSelection();
+      }
+      return;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.isComposing && agentMenuItems.length > 0) {
+      event.preventDefault();
+      chooseAgentFromMenu(agentMenuItems[agentMenuIndex]);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeAgentMenu();
+      return;
+    }
+  }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); chat(); }
 });
 
@@ -3553,6 +4113,7 @@ function connectCatalogEvents() {
   };
 }
 applyI18n();
+loadAgents();
 connectCatalogEvents();
 }
 </script>

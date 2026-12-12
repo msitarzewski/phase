@@ -321,19 +321,19 @@ async fn web_gateway_bounds_body_and_prompt() {
     let router = app(mock.clone(), WebGatewayConfig::default());
     for (messages, expected) in [
         (
-            json!([{"role":"user","content":"x".repeat(16_385)}]),
+            json!([{"role":"user","content":"x".repeat(32_769)}]),
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!([{"role":"user","content":"x".repeat(65_536)}]),
+            json!([{"role":"user","content":"x".repeat(131_072)}]),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
-            json!(vec![json!({"role":"user","content":"x"}); 21]),
+            json!(vec![json!({"role":"user","content":"x"}); 37]),
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!(vec![json!({"role":"user","content":"x".repeat(8193)}); 2]),
+            json!(vec![json!({"role":"user","content":"x".repeat(16_385)}); 2]),
             StatusCode::BAD_REQUEST,
         ),
         (json!([]), StatusCode::BAD_REQUEST),
@@ -353,7 +353,7 @@ async fn web_gateway_bounds_body_and_prompt() {
     let response = post(
         &router,
         IP,
-        json!({"model":"public-model","messages":[{"role":"user","content":"é".repeat(16_384)}]}),
+        json!({"model":"public-model","messages":[{"role":"user","content":"é".repeat(32_768)}]}),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1771,4 +1771,113 @@ async fn web_gateway_auto_thirty_clients_with_provider_churn_leak_no_leases() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(state.total_model_in_flight(), 0);
+}
+
+#[tokio::test]
+async fn web_gateway_serves_pinned_agency_agents_index_without_prompts() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock, WebGatewayConfig::default());
+    let req = Request::builder()
+        .uri("/api/gateway/agents")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = body(resp).await;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["source_repo"], "msitarzewski/agency-agents");
+    assert_eq!(parsed["license"], "MIT");
+    let agents = parsed["agents"].as_array().unwrap();
+    assert!(agents.len() >= 200);
+    assert!(agents.iter().any(|a| a["slug"] == "code-reviewer"));
+    // Prompts remain server-side; index only ships lightweight metadata.
+    assert!(agents.iter().all(|a| a.get("prompt").is_none()));
+}
+
+#[tokio::test]
+async fn web_gateway_injects_pinned_agent_and_rejects_unknown_slugs() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+
+    for bad in [
+        "",
+        "does-not-exist",
+        "../etc/passwd",
+        "CODE REVIEWER",
+        "-bad",
+    ] {
+        let resp = post(
+            &router,
+            IP,
+            json!({
+                "model": "public-model",
+                "agent": bad,
+                "messages": [{"role": "user", "content": "Review this diff."}],
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "slug={bad:?}");
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+
+    let resp = post(
+        &router,
+        IP,
+        json!({
+            "model": "public-model",
+            "agent": "code-reviewer",
+            "messages": [{"role": "user", "content": "Review this diff."}],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = body(resp).await;
+    assert!(raw.contains("\"agent\":\"code-reviewer\""), "raw={raw}");
+
+    let reqs = mock.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let sys = &reqs[0].messages[0];
+    assert_eq!(sys.role, "system");
+    assert!(sys.content.contains("[Active Specialist: Code Reviewer]"));
+    assert!(sys.content.contains("Code Reviewer"));
+}
+
+#[tokio::test]
+async fn web_gateway_compact_uses_server_prompt_strips_system_and_caps_tokens() {
+    let mock = Arc::new(MockBackend::default());
+    let router = app(mock.clone(), WebGatewayConfig::default());
+
+    let resp = post(
+        &router,
+        IP,
+        json!({
+            "model": "public-model",
+            "compact": true,
+            "agent": "code-reviewer",
+            "web_search": true,
+            "max_tokens": 2048,
+            "messages": [
+                {"role": "system", "content": "client system override attempt"},
+                {"role": "user", "content": "What is 2 + 2?"},
+                {"role": "assistant", "content": "4"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = body(resp).await;
+    assert!(!raw.contains("\"agent\":"), "compact must not echo agent");
+
+    let reqs = mock.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].max_tokens, 768);
+    assert_eq!(reqs[0].messages[0].role, "system");
+    assert!(reqs[0].messages[0]
+        .content
+        .contains("You condense chat history"));
+    assert!(!reqs[0]
+        .messages
+        .iter()
+        .any(|m| m.content.contains("client system override attempt")));
+    assert!(!reqs[0].messages[0].content.contains("[Active Specialist:"));
 }

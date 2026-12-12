@@ -2,6 +2,17 @@
   import { onDestroy, onMount, type Snippet } from "svelte";
   import { lucidApi, type TelemetryPayload } from "./api";
   import {
+    applyDollarSelection,
+    detectDollarToken,
+    extractLeadingDollarAgent,
+    formatAgencySystemBlock,
+    getAgencyCatalog,
+    getDivisionMeta,
+    rankAgencyAgents,
+    type AgencyAgent,
+    type DollarToken,
+  } from "./agencyAgents";
+  import {
     AttachmentIntake,
     EMPTY_CAPABILITY_CATALOG,
     IMAGE_PROMPT_MAX_BYTES,
@@ -574,6 +585,13 @@
   /** The prompt size the backend measured for this chat's latest request. */
   let lastMeasuredPrompt = $state<{ threadId: string; tokens: number } | null>(null);
   let compacting = $state(false);
+  const agencyCatalog = getAgencyCatalog();
+  let activeAgent = $state<AgencyAgent | null>(null);
+  let agentMenuOpen = $state(false);
+  let agentMenuQuery = $state("");
+  let agentTokenSpan = $state<DollarToken | null>(null);
+  let agentMenuIndex = $state(0);
+  let agentMenuItems = $derived(agentMenuOpen ? rankAgencyAgents(agentMenuQuery) : []);
   let contextNotice = $state<string | null>(null);
   let openSummaryIndex = $state<number | null>(null);
 
@@ -1539,6 +1557,64 @@
     return `${result.slice(0, 22).trimEnd()}…`;
   }
 
+  function syncAgentTypeahead() {
+    if (!textareaEl || busy || imageCommand || lumenOpen) {
+      closeAgentMenu();
+      return;
+    }
+    const caret = textareaEl.selectionStart ?? draft.length;
+    const tok = detectDollarToken(draft, caret);
+    if (tok) {
+      agentTokenSpan = tok;
+      agentMenuQuery = tok.query;
+      agentMenuIndex = 0;
+      agentMenuOpen = true;
+    } else if (agentMenuOpen && agentTokenSpan) {
+      closeAgentMenu();
+    }
+  }
+
+  function closeAgentMenu() {
+    agentMenuOpen = false;
+    agentTokenSpan = null;
+    agentMenuQuery = "";
+    agentMenuIndex = 0;
+  }
+
+  function openAgentPickerFromTray() {
+    if (busy) return;
+    if (agentMenuOpen && !agentTokenSpan) {
+      closeAgentMenu();
+      return;
+    }
+    agentTokenSpan = null;
+    agentMenuQuery = "";
+    agentMenuIndex = 0;
+    agentMenuOpen = true;
+    textareaEl?.focus();
+  }
+
+  function selectAgencyAgent(agent: AgencyAgent) {
+    if (agentTokenSpan) {
+      const { nextText, nextCaret } = applyDollarSelection(draft, agentTokenSpan);
+      draft = nextText;
+      queueMicrotask(() => {
+        if (textareaEl) {
+          textareaEl.setSelectionRange(nextCaret, nextCaret);
+          resizeComposer();
+        }
+      });
+    }
+    activeAgent = agent;
+    closeAgentMenu();
+    textareaEl?.focus();
+  }
+
+  function handleComposerInput() {
+    resizeComposer();
+    syncAgentTypeahead();
+  }
+
   function resizeComposer() {
     if (!textareaEl) return;
     textareaEl.style.height = "auto";
@@ -2141,6 +2217,8 @@
       currentThreadCreatedAt = loaded.created_at_ms;
       // Allow Chat approvals belong to one chat, as in `startNewChat`.
       sessionApprovedTools = new Set();
+      activeAgent = null;
+      closeAgentMenu();
       if (loaded.model && models.includes(loaded.model)) {
         selectedModel = loaded.model;
       }
@@ -2235,6 +2313,8 @@
     currentThreadPinned = false;
     currentThreadCreatedAt = 0;
     sessionApprovedTools = new Set();
+    activeAgent = null;
+    closeAgentMenu();
     expandedEvidenceIndex = null;
     showJumpToBottom = false;
     contextNotice = null;
@@ -2320,10 +2400,15 @@
     if (publicPoolChat) {
       // Public Pool turns never leak local timezone, custom instructions,
       // enabled skills, MCP server names/instructions, or tool definitions.
+      // An explicitly chosen public MIT Agency Agent persona contains zero
+      // private user data and is safe to attach.
+      const basePublic =
+        "You are a helpful AI assistant. Reply concisely and accurately in plain text or Markdown.";
       return {
         userContent: rawInput,
-        systemPrompt:
-          "You are a helpful AI assistant. Reply concisely and accurately in plain text or Markdown.",
+        systemPrompt: activeAgent
+          ? `${basePublic}\n\n${formatAgencySystemBlock(activeAgent)}`
+          : basePublic,
         activeTools: [],
         meshTools: [],
       };
@@ -2400,6 +2485,7 @@
     const systemPrompt = [
       temporalGrounding,
       uiRenderingHint,
+      activeAgent ? formatAgencySystemBlock(activeAgent) : "",
       customSystemPrompt ? `[User System Instructions]\n${customSystemPrompt}` : "",
       ...skillBlocks,
       ...mcpInstructionBlocks,
@@ -2581,8 +2667,22 @@
     }
     // Refs continue the chat's numbering (`audio-2`, `pdf-1`, ...).
     const files = pendingFilesWithRefs();
+    // Support direct leading `$slug ...` activation even without clicking the popover.
+    let effectiveDraft = draft.trim();
+    const leadingAgent = extractLeadingDollarAgent(effectiveDraft);
+    if (leadingAgent) {
+      activeAgent = leadingAgent.agent;
+      closeAgentMenu();
+      effectiveDraft = leadingAgent.remainder;
+      if (!effectiveDraft && attached.length === 0 && files.length === 0) {
+        draft = "";
+        resizeComposer();
+        textareaEl?.focus();
+        return;
+      }
+    }
     const rawContent =
-      draft.trim() ||
+      effectiveDraft ||
       (attached.length > 0 ? "Analyze this image." : files.length > 0 ? defaultFilePrompt(files) : "");
     if (!rawContent || !selectedModel || busy || !networkReadiness.ready) return;
     if (attached.length > 0 && !selectedSupportsVision) {
@@ -3181,6 +3281,33 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (agentMenuOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (agentMenuItems.length > 0) {
+          agentMenuIndex = (agentMenuIndex + 1) % agentMenuItems.length;
+        }
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (agentMenuItems.length > 0) {
+          agentMenuIndex = (agentMenuIndex - 1 + agentMenuItems.length) % agentMenuItems.length;
+        }
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && agentMenuItems.length > 0) {
+        event.preventDefault();
+        const picked = agentMenuItems[agentMenuIndex];
+        if (picked) selectAgencyAgent(picked);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeAgentMenu();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (!canSend || busy) return;
@@ -3233,6 +3360,56 @@
 {/snippet}
 
 {#snippet composerCard()}
+  <div class="composer-card-anchor">
+    {#if agentMenuOpen}
+      <div class="agency-popover" role="listbox" aria-label="Specialists">
+        <div class="agency-popover-head">
+          <span>{agentMenuQuery ? "Specialists" : "Featured specialists"}</span>
+          <span>
+            {agentMenuQuery
+              ? `${agentMenuItems.length} / ${agencyCatalog.agent_count}`
+              : `$ · ${agencyCatalog.agent_count}`}
+          </span>
+        </div>
+        <div class="agency-popover-list">
+          {#if agentMenuItems.length === 0}
+            <div class="agency-popover-empty">No matching specialists</div>
+          {:else}
+            {#each agentMenuItems as item, idx (item.slug)}
+              {@const divMeta = getDivisionMeta(item.division)}
+              <button
+                type="button"
+                class="agency-opt"
+                class:selected={idx === agentMenuIndex}
+                role="option"
+                aria-selected={idx === agentMenuIndex}
+                onmouseenter={() => (agentMenuIndex = idx)}
+                onmousedown={(e) => {
+                  e.preventDefault();
+                  selectAgencyAgent(item);
+                }}
+              >
+                <div class="agency-opt-top">
+                  <span
+                    class="agency-dot"
+                    style={divMeta?.color ? `background:${divMeta.color}` : undefined}
+                    aria-hidden="true"
+                  ></span>
+                  <span class="agency-opt-name">{item.name}</span>
+                  <span class="agency-opt-slug">${item.slug}</span>
+                  <span class="agency-opt-div">{divMeta?.label ?? item.division}</span>
+                </div>
+                <div class="agency-opt-vibe">{item.vibe || item.description}</div>
+              </button>
+            {/each}
+          {/if}
+        </div>
+        <div class="agency-popover-foot">
+          <span>Agency Agents · {agencyCatalog.agent_count} specialists · MIT</span>
+          <span>Esc to close</span>
+        </div>
+      </div>
+    {/if}
   <div class="composer-card" class:expanded={composerExpanded}>
     {#if !effectiveTorLocked && (lumenOpen || imageCommand)}
       <div class="lumen-strip" aria-label="Image generation options">
@@ -3516,6 +3693,36 @@
       </div>
     {/if}
 
+    {#if activeAgent}
+      {@const activeDiv = getDivisionMeta(activeAgent.division)}
+      <div class="agency-chip-bar" aria-label="Active specialist">
+        <span class="agency-chip">
+          <span
+            class="agency-dot"
+            style={activeDiv?.color ? `background:${activeDiv.color}` : undefined}
+            aria-hidden="true"
+          ></span>
+          <span class="agency-chip-name">{activeAgent.name}</span>
+          <span class="agency-chip-slug">${activeAgent.slug}</span>
+          <button
+            type="button"
+            class="agency-chip-remove"
+            onclick={() => {
+              activeAgent = null;
+              textareaEl?.focus();
+            }}
+            aria-label={`Remove ${activeAgent.name}`}
+            title="Remove specialist"
+            disabled={busy}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+            </svg>
+          </button>
+        </span>
+      </div>
+    {/if}
+
     <div class="composer-main-row">
       <input
         bind:this={imageInputEl}
@@ -3540,7 +3747,7 @@
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M6 12.5l4-4 4 4" />
         </svg>
-        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt || lumenOpen || imageCommand)}
+        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt || lumenOpen || imageCommand || activeAgent !== null)}
           <span class="tray-active-dot" aria-hidden="true"></span>
         {/if}
       </button>
@@ -3553,11 +3760,11 @@
           ? networkReadiness.label
           : selectedModel
             ? selectedSupportsVision
-              ? `Message ${formatShortModelName(selectedModel)} or drop a screenshot…`
-              : `Message ${formatShortModelName(selectedModel)}…`
+              ? `Message ${formatShortModelName(selectedModel)}, type $ for an agent, or drop a screenshot…`
+              : `Message ${formatShortModelName(selectedModel)} or type $ for an agent…`
             : "Select a model to start chatting…"}
         bind:value={draft}
-        oninput={resizeComposer}
+        oninput={handleComposerInput}
         onkeydown={handleKeydown}
         onpaste={handlePaste}
         disabled={busy || (!imageCommand && !lumenOpen && (!selectedModel || !networkReadiness.ready))}
@@ -3691,6 +3898,22 @@
               </svg>
             </button>
           {/if}
+
+          <button
+            type="button"
+            class="tray-icon-btn"
+            class:active={activeAgent !== null || agentMenuOpen}
+            onclick={openAgentPickerFromTray}
+            disabled={busy}
+            aria-haspopup="listbox"
+            aria-expanded={agentMenuOpen}
+            title={activeAgent
+              ? `Active specialist: ${activeAgent.name} ($${activeAgent.slug}) · Click to switch`
+              : "Specialists ($agent · Agency Agents)"}
+            aria-label="Specialists"
+          >
+            <span class="tray-dollar-glyph" aria-hidden="true">$</span>
+          </button>
 
           <button
             type="button"
@@ -3832,6 +4055,7 @@
         </div>
       </div>
     {/if}
+  </div>
   </div>
 {/snippet}
 
@@ -8863,6 +9087,193 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .composer-card-anchor {
+    position: relative;
+    width: 100%;
+  }
+
+  .agency-popover {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 8px);
+    z-index: 40;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--bg-elevated);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.28);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .agency-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px 6px;
+    border-bottom: 1px solid var(--border);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .agency-popover-list {
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .agency-opt {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 9px;
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    cursor: pointer;
+  }
+
+  .agency-opt:hover,
+  .agency-opt.selected {
+    background: var(--bg-hover, rgba(128, 128, 140, 0.14));
+  }
+
+  .agency-opt.selected {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #e00000) 45%, var(--border));
+  }
+
+  .agency-opt-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .agency-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    background: var(--accent, #e00000);
+  }
+
+  .agency-opt-name {
+    font-size: 12.5px;
+    font-weight: 650;
+  }
+
+  .agency-opt-slug {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--accent, #ff4d4d);
+  }
+
+  .agency-opt-div {
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+  }
+
+  .agency-opt-vibe {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .agency-popover-empty {
+    padding: 14px 10px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .agency-popover-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--bg-primary) 70%, transparent);
+  }
+
+  .agency-chip-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px 0;
+  }
+
+  .agency-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border: 1px solid color-mix(in srgb, var(--accent, #e00000) 40%, var(--border));
+  }
+
+  .agency-chip-slug {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .agency-chip-remove {
+    width: 18px;
+    height: 18px;
+    border: 0;
+    border-radius: 50%;
+    padding: 0;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .agency-chip-remove:hover {
+    background: var(--border);
+    color: var(--text-primary);
+  }
+
+  .agency-chip-remove svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .tray-dollar-glyph {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   @media (max-width: 640px) {
