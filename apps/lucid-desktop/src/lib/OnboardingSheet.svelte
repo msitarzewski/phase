@@ -61,6 +61,9 @@
       hardware.gpu_backend !== "cpu" &&
       (hardware.gpu_vram_bytes ?? 0) > 0
   );
+  // Intel Macs are consumer-first: they use models on the Trusted Circle or
+  // the Public Pool and never host local model weights.
+  const isIntelMac = $derived(hardware.os === "macos" && hardware.arch === "x86_64");
 
   const totalPoolBytes = $derived(
     isDiscreteGpu ? (hardware.gpu_vram_bytes ?? hardware.total_memory_bytes) : hardware.total_memory_bytes
@@ -189,7 +192,13 @@
   );
 
   const hardwarePill = $derived.by(() => {
-    const chip = hardware.gpu_name ?? (hardware.gpu_backend === "metal" ? "Apple Silicon" : `${hardware.cpu_cores}-core CPU`);
+    const chip =
+      hardware.gpu_name ??
+      (hardware.gpu_backend === "metal"
+        ? "Apple Silicon"
+        : isIntelMac
+          ? "Intel Mac"
+          : `${hardware.cpu_cores}-core CPU`);
     const memPart = isDiscreteGpu
       ? `${totalPoolGb} GB VRAM`
       : `${Math.round(hardware.total_memory_bytes / GIB)} GB Memory`;
@@ -304,7 +313,11 @@
       <div class="eyebrow">LUCID</div>
       <h1>Welcome to LUCID.</h1>
       <p class="client-sub">
-        Private AI on your own hardware, or instant chat on the community pool — you stay in control.
+        {#if isIntelMac}
+          Your Intel Mac connects instantly, with no models to download: text chat and $agent specialists on the Public Pool, plus MCP tools and the Capability Mesh through your Trusted Circle.
+        {:else}
+          Private AI on your own hardware, or instant chat on the community pool — you stay in control.
+        {/if}
       </p>
       <div class="hw-pill">{hardwarePill}</div>
 
@@ -320,7 +333,11 @@
             <span class="choice-badge public">Public Pool · Instant</span>
           </div>
           <p class="choice-desc">
-            Chat right away on volunteer GPUs with an isolated ephemeral identity. Zero download, text-only — switch to private local AI anytime.
+            {#if isIntelMac}
+              Text chat and $agent specialists right away on volunteer GPUs with an isolated ephemeral identity. Zero download — add your Trusted Circle anytime for MCP tools and the Capability Mesh.
+            {:else}
+              Chat right away on volunteer GPUs with an isolated ephemeral identity. Zero download, text-only — switch to private local AI anytime.
+            {/if}
           </p>
         </button>
 
@@ -364,7 +381,11 @@
             <span class="choice-badge">Your Devices</span>
           </div>
           <p class="choice-desc">
-            Have a <span class="mono">lucid://join/…</span> invite from another Mac, PC, or friend? Connect directly with end-to-end encryption.
+            {#if isIntelMac}
+              Use the models on your other Macs and PCs from here, with MCP tools and the Capability Mesh. Have a <span class="mono">lucid://join/…</span> invite? Connect directly with end-to-end encryption.
+            {:else}
+              Have a <span class="mono">lucid://join/…</span> invite from another Mac, PC, or friend? Connect directly with end-to-end encryption.
+            {/if}
           </p>
         </button>
       </div>
@@ -694,7 +715,11 @@
     {:else}
       <h1>Ready to use LUCID.</h1>
       <p class="client-sub">
-        This {hardware.os === "macos" ? "Mac" : "computer"} will connect to your other devices instead of hosting models locally.
+        {#if isIntelMac}
+          This Intel Mac connects to your Trusted Circle or the Public Pool instead of hosting models locally.
+        {:else}
+          This {hardware.os === "macos" ? "Mac" : "computer"} will connect to your other devices instead of hosting models locally.
+        {/if}
       </p>
 
       <section class="client-card">
@@ -716,14 +741,25 @@
             />
           </div>
         {/if}
-        <p class="client-explain">
-          {hardware.contribute_reason ??
-            "This computer doesn't have enough graphics memory to host AI models smoothly — so LUCID won't slow it down by asking it to share."}
-        </p>
-        <ul class="client-checks">
-          <li>Instant access to models on your other devices</li>
-          <li>Zero local GPU or storage load</li>
-        </ul>
+        {#if isIntelMac}
+          <p class="client-explain">
+            LUCID on an Intel Mac is built for connecting, not hosting: models run on your Trusted Circle or the Public Pool, so this Mac stays fast and quiet.
+          </p>
+          <ul class="client-checks">
+            <li>Text chat and $agent specialists on the Public Pool or your Trusted Circle</li>
+            <li>MCP tools and the Capability Mesh through your Trusted Circle</li>
+            <li>No model downloads and zero GPU load</li>
+          </ul>
+        {:else}
+          <p class="client-explain">
+            {hardware.contribute_reason ??
+              "This computer doesn't have enough graphics memory to host AI models smoothly — so LUCID won't slow it down by asking it to share."}
+          </p>
+          <ul class="client-checks">
+            <li>Instant access to models on your other devices</li>
+            <li>Zero local GPU or storage load</li>
+          </ul>
+        {/if}
       </section>
 
       {#if !embedded}

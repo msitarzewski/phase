@@ -7,15 +7,17 @@
 //!   phase-fetch --manifest manifest.json --output /boot --artifact all
 //!   phase-fetch --manifest manifest.json --output /boot --artifact kernel --retry 5
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use clap::Parser;
+use reqwest::{blocking::Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tracing::{error, info, warn, Level};
+use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 /// Phase Fetch - Boot artifact downloader
@@ -25,8 +27,17 @@ use tracing_subscriber::FmtSubscriber;
 #[command(version)]
 struct Args {
     /// Path to verified manifest JSON file
-    #[arg(short, long)]
-    manifest: PathBuf,
+    #[arg(short, long, required_unless_present = "manifest_url")]
+    manifest: Option<PathBuf>,
+
+    /// Retrieve only an untrusted manifest to OUTPUT/manifest.json for phase-verify
+    #[arg(long, conflicts_with_all = ["manifest", "artifact"])]
+    manifest_url: Option<String>,
+
+    /// Local mode only: restrict all requests to loopback or private LAN addresses,
+    /// allowing HTTP as well as HTTPS. No external DNS, redirects or proxies.
+    #[arg(long)]
+    local_provider: bool,
 
     /// Output directory for artifacts
     #[arg(short, long)]
@@ -79,8 +90,6 @@ struct Artifact {
 struct DownloadResult {
     artifact_name: String,
     size: u64,
-    #[allow(dead_code)] // Surfaced via the Debug derive for tracing.
-    hash: String,
     output_path: PathBuf,
 }
 
@@ -97,9 +106,35 @@ fn main() -> Result<()> {
         let _ = tracing::subscriber::set_global_default(subscriber);
     }
 
-    // Load manifest
+    let client = Client::builder()
+        .timeout(Duration::from_secs(args.timeout))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve("localhost", ([127, 0, 0, 1], 0).into())
+        .build()?;
+    if let Some(url) = &args.manifest_url {
+        let url = provider_url(url, args.local_provider)?;
+        let response = client.get(url).send().context("Manifest request failed")?;
+        ensure!(
+            response.status().is_success(),
+            "Manifest HTTP error: {}",
+            response.status()
+        );
+        const MAX_MANIFEST: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        response.take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() as u64 <= MAX_MANIFEST,
+            "Invalid manifest size"
+        );
+        fs::create_dir_all(&args.output)?;
+        File::create_new(args.output.join("manifest.json"))?.write_all(&bytes)?;
+        return Ok(());
+    }
+
+    let manifest_path = args.manifest.as_ref().context("Missing manifest")?;
     let manifest_content =
-        fs::read_to_string(&args.manifest).context("Failed to read manifest file")?;
+        fs::read_to_string(manifest_path).context("Failed to read manifest file")?;
 
     let manifest: Manifest =
         serde_json::from_str(&manifest_content).context("Failed to parse manifest JSON")?;
@@ -130,7 +165,6 @@ fn main() -> Result<()> {
 
     // Fetch each artifact
     let mut results = Vec::new();
-    let mut failed = false;
 
     for artifact_name in artifacts_to_fetch {
         let artifact = match artifact_name {
@@ -141,6 +175,10 @@ fn main() -> Result<()> {
         };
 
         let Some(artifact) = artifact else {
+            ensure!(
+                args.artifact.eq_ignore_ascii_case("all"),
+                "Requested artifact absent"
+            );
             if !args.quiet {
                 warn!(
                     "Artifact {} not present in manifest, skipping",
@@ -150,38 +188,9 @@ fn main() -> Result<()> {
             continue;
         };
 
-        if !args.quiet {
-            info!(
-                "Fetching {} ({} bytes, hash: {}...)",
-                artifact_name,
-                artifact.size,
-                &artifact.hash[..16]
-            );
-        }
-
-        match fetch_artifact(
-            artifact_name,
-            artifact,
-            &args.output,
-            args.retry,
-            args.timeout,
-            args.quiet,
-        ) {
-            Ok(result) => {
-                if !args.quiet {
-                    info!("Successfully fetched {}", artifact_name);
-                }
-                results.push(result);
-            }
-            Err(e) => {
-                error!("Failed to fetch {}: {}", artifact_name, e);
-                failed = true;
-            }
-        }
-    }
-
-    if failed {
-        return Err(anyhow!("One or more artifacts failed to download"));
+        let result = fetch_artifact(artifact_name, artifact, &client, &args)
+            .with_context(|| format!("Failed to fetch {artifact_name}"))?;
+        results.push(result);
     }
 
     // Summary
@@ -200,22 +209,72 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn normalize_hash(value: &str) -> Result<String> {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value);
+    ensure!(
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected SHA-256 with 64 hexadecimal digits"
+    );
+    Ok(hex.to_ascii_lowercase())
+}
+
+fn provider_url(value: &str, local: bool) -> Result<Url> {
+    let url = Url::parse(value)?;
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "Provider credentials are forbidden"
+    );
+    ensure!(
+        url.scheme() == "https" || (local && url.scheme() == "http"),
+        "HTTPS required"
+    );
+    if local {
+        let host = url.host_str().context("Missing provider host")?;
+        let address = host.trim_matches(['[', ']']).parse::<IpAddr>();
+        let allowed = match address {
+            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+            Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Err(_) => host == "localhost",
+        };
+        ensure!(
+            allowed,
+            "Local providers require a loopback or private LAN address"
+        );
+    }
+    Ok(url)
+}
+
 /// Fetch a single artifact with retry logic
 fn fetch_artifact(
     name: &str,
     artifact: &Artifact,
-    output_dir: &Path,
-    retry_count: u32,
-    timeout_secs: u64,
-    quiet: bool,
+    client: &Client,
+    args: &Args,
 ) -> Result<DownloadResult> {
-    let output_path = output_dir.join(name);
-    let hash_path = output_dir.join(format!("{}.sha256", name));
+    let hash = normalize_hash(&artifact.hash)?;
+    ensure!(artifact.size > 0, "Empty boot artifact");
+    let output_path = args.output.join(name);
+    let hash_path = args.output.join(format!("{}.sha256", name));
+    let retry_count = args.retry;
+    let quiet = args.quiet;
+    if !quiet {
+        info!(
+            "Fetching {} ({} bytes, hash: {})",
+            name, artifact.size, hash
+        );
+    }
 
     // Try each URL with retry logic
     let mut last_error = None;
 
     for (url_idx, url) in artifact.urls.iter().enumerate() {
+        let url = match provider_url(url, args.local_provider) {
+            Ok(url) => url,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
         for attempt in 0..retry_count {
             if !quiet && attempt > 0 {
                 info!(
@@ -227,22 +286,20 @@ fn fetch_artifact(
             }
 
             match download_and_verify(
-                url,
-                &artifact.hash,
+                client,
+                url.clone(),
+                &hash,
                 artifact.size,
                 &output_path,
-                timeout_secs,
                 quiet,
             ) {
                 Ok(_) => {
                     // Write hash file
-                    fs::write(&hash_path, &artifact.hash)
-                        .context("Failed to write .sha256 file")?;
+                    fs::write(&hash_path, &hash).context("Failed to write .sha256 file")?;
 
                     return Ok(DownloadResult {
                         artifact_name: name.to_string(),
                         size: artifact.size,
-                        hash: artifact.hash.clone(),
                         output_path,
                     });
                 }
@@ -250,7 +307,7 @@ fn fetch_artifact(
                     last_error = Some(e);
                     if attempt < retry_count - 1 {
                         // Exponential backoff: 2^attempt seconds
-                        let backoff_secs = 2_u64.pow(attempt);
+                        let backoff_secs = 2_u64.pow(attempt.min(6));
                         if !quiet {
                             warn!("  Download failed, retrying in {} seconds...", backoff_secs);
                         }
@@ -275,26 +332,13 @@ fn fetch_artifact(
 
 /// Download file and verify hash
 fn download_and_verify(
-    url: &str,
+    client: &Client,
+    url: Url,
     expected_hash: &str,
     expected_size: u64,
     output_path: &Path,
-    timeout_secs: u64,
     quiet: bool,
 ) -> Result<()> {
-    // Create HTTP client with timeout
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .context("Failed to create HTTP client")?;
-
-    // Download to temporary file
-    let temp_path = output_path.with_extension("tmp");
-
-    if !quiet {
-        info!("  Downloading from {}...", url);
-    }
-
     let mut response = client.get(url).send().context("HTTP request failed")?;
 
     if !response.status().is_success() {
@@ -313,7 +357,30 @@ fn download_and_verify(
     }
 
     // Download with progress indication
-    let mut file = File::create(&temp_path).context("Failed to create temporary file")?;
+    let temp_path = output_path.with_extension("tmp");
+    let mut file = File::create_new(&temp_path).context("Failed to create temporary file")?;
+    let result = copy_verified(
+        &mut response,
+        &mut file,
+        expected_hash,
+        expected_size,
+        quiet,
+    );
+    drop(file);
+    if let Err(error) = result {
+        fs::remove_file(&temp_path)?;
+        return Err(error);
+    }
+    fs::rename(&temp_path, output_path).context("Failed to move file to final location")
+}
+
+fn copy_verified(
+    response: &mut impl Read,
+    file: &mut impl Write,
+    expected_hash: &str,
+    expected_size: u64,
+    quiet: bool,
+) -> Result<()> {
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
     let mut buffer = [0u8; 8192];
@@ -327,6 +394,10 @@ fn download_and_verify(
             break;
         }
 
+        ensure!(
+            (bytes_read as u64) <= expected_size - total_bytes,
+            "Artifact larger than signed size"
+        );
         file.write_all(&buffer[..bytes_read])
             .context("Failed to write to file")?;
         hasher.update(&buffer[..bytes_read]);
@@ -339,11 +410,9 @@ fn download_and_verify(
     }
 
     file.flush().context("Failed to flush file")?;
-    drop(file);
 
     // Verify size
     if total_bytes != expected_size {
-        let _ = fs::remove_file(&temp_path);
         return Err(anyhow!(
             "Size mismatch: expected {} bytes, downloaded {} bytes",
             expected_size,
@@ -354,7 +423,6 @@ fn download_and_verify(
     // Verify hash
     let computed_hash = hex::encode(hasher.finalize());
     if computed_hash != expected_hash {
-        let _ = fs::remove_file(&temp_path);
         return Err(anyhow!(
             "Hash mismatch: expected {}, computed {}",
             expected_hash,
@@ -362,12 +430,79 @@ fn download_and_verify(
         ));
     }
 
-    if !quiet {
-        info!("  Hash verified: {}", &computed_hash[..16]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_and_prefixed_hashes_have_one_representation() {
+        let hash = "ab".repeat(32);
+        assert_eq!(normalize_hash(&hash.to_uppercase()).unwrap(), hash);
+        assert_eq!(normalize_hash(&format!("sha256:{hash}")).unwrap(), hash);
     }
 
-    // Move to final location
-    fs::rename(&temp_path, output_path).context("Failed to move file to final location")?;
+    #[test]
+    fn short_non_ascii_and_malformed_hashes_return_errors() {
+        for invalid in [
+            "",
+            "abc",
+            "sha256:abcd",
+            &"x".repeat(64),
+            &"a".repeat(65),
+            &"ü".repeat(32),
+            &format!("sha512:{}", "1".repeat(64)),
+        ] {
+            assert!(normalize_hash(invalid).is_err());
+        }
+    }
 
-    Ok(())
+    #[test]
+    fn verifies_exact_bytes() {
+        let mut output = Vec::new();
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        copy_verified(&mut &b"abc"[..], &mut output, hash, 3, true).unwrap();
+        assert_eq!(output, b"abc");
+    }
+
+    #[test]
+    fn rejects_changed_bytes_and_wrong_sizes() {
+        let hash = hex::encode(Sha256::digest(b"abc"));
+        for size in [2, 3, 4] {
+            assert!(copy_verified(&mut &b"abd"[..], &mut Vec::new(), &hash, size, true).is_err());
+        }
+    }
+
+    #[test]
+    fn https_is_default_and_lan_is_explicit() {
+        assert!(provider_url("https://example.org/linux", false).is_ok());
+        for local in [
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://[::1]",
+            "http://10.0.2.2",
+            "http://172.31.255.2",
+            "http://192.168.1.2",
+            "http://[fd00::1]",
+        ] {
+            assert!(provider_url(local, false).is_err());
+            assert!(provider_url(local, true).is_ok(), "{local}");
+        }
+        for url in [
+            "http://example.org",
+            "http://172.32.0.1",
+            "http://localhost.example",
+            "http://127.0.0.1@public.example",
+            "http://[::ffff:8.8.8.8]",
+            "file:///etc/passwd",
+            "ftp://localhost",
+            "http://192.168.1.2.example",
+        ] {
+            assert!(provider_url(url, false).is_err());
+            assert!(provider_url(url, true).is_err());
+        }
+        assert!(provider_url("https://example.org", true).is_err());
+    }
 }

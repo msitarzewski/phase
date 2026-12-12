@@ -7,6 +7,11 @@
 
 # Default architecture (can be overridden: make ARCH=arm64)
 ARCH ?= x86_64
+SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
+export SOURCE_DATE_EPOCH
+SERIAL = $(if $(filter arm64,$(ARCH)),ttyAMA0,ttyS0)
+RUST_TARGET ?= $(if $(filter arm64,$(ARCH)),aarch64,x86_64)-unknown-linux-musl
+BUSYBOX ?= $(firstword $(wildcard /bin/busybox /usr/bin/busybox /bin/busybox-static /usr/bin/busybox-static))
 
 # Version and branding
 VERSION := 0.1.0-M1
@@ -32,12 +37,6 @@ IMAGE_SIZE := 4096
 ESP_SIZE := 512
 CACHE_SIZE := 1024
 ROOTFS_SIZE := 512
-
-# Kernel URLs (using mainstream kernel.org stable kernels)
-KERNEL_VERSION := 6.6.59
-KERNEL_BASE_URL := https://cdn.kernel.org/pub/linux/kernel/v6.x
-KERNEL_X86_64 := linux-$(KERNEL_VERSION).tar.xz
-KERNEL_ARM64 := linux-$(KERNEL_VERSION).tar.xz
 
 # Bootloader
 SYSTEMD_BOOT_X86 := /usr/lib/systemd/boot/efi/systemd-bootx64.efi
@@ -67,7 +66,7 @@ COLOR_CYAN := \033[36m
 
 .PHONY: all clean help deps \
         esp kernel-x86_64 kernel-arm64 download-kernel initramfs rootfs image \
-        test-qemu-x86 test-qemu-arm \
+        vm test-qemu-x86 test-qemu-arm \
         verify dirs
 
 #------------------------------------------------------------------------------
@@ -98,6 +97,7 @@ help:
 	@echo "  $(COLOR_BLUE)kernel-arm64$(COLOR_RESET)     - Download/prepare ARM64 kernel"
 	@echo "  $(COLOR_BLUE)initramfs$(COLOR_RESET)        - Build initramfs for current ARCH"
 	@echo "  $(COLOR_BLUE)rootfs$(COLOR_RESET)           - Build seed SquashFS"
+	@echo "  $(COLOR_BLUE)vm$(COLOR_RESET)               - Rootless UEFI seed disk (Private by default)"
 	@echo "  $(COLOR_BLUE)image$(COLOR_RESET)            - Assemble full USB image"
 	@echo ""
 	@echo "$(COLOR_BOLD)Testing Targets:$(COLOR_RESET)"
@@ -248,11 +248,12 @@ esp: dirs kernel-$(ARCH)
 	# Copy boot loader configuration
 	@echo "  Copying boot configurations..."
 	@cp -r $(ESP_SRC)/loader/loader.conf $(ESP_BUILD)/loader/
-	@cp -r $(ESP_SRC)/loader/entries/*.conf $(ESP_BUILD)/loader/entries/
-
-	# Update kernel paths in boot entries for current architecture
-	@sed -i 's|/vmlinuz-x86_64|/vmlinuz-$(ARCH)|g' $(ESP_BUILD)/loader/entries/*.conf
-	@sed -i 's|/initramfs-x86_64.img|/initramfs-$(ARCH).img|g' $(ESP_BUILD)/loader/entries/*.conf
+	@set -e; for entry in $(ESP_SRC)/loader/entries/*.conf; do \
+		sed -e 's|/vmlinuz-x86_64|/vmlinuz-$(ARCH)|g' \
+		    -e 's|/initramfs-x86_64.img|/initramfs-$(ARCH).img|g' \
+		    -e 's|console=ttyS0,|console=$(SERIAL),|g' \
+		    "$$entry" > "$(ESP_BUILD)/loader/entries/$${entry##*/}"; \
+	done
 
 	@echo "$(COLOR_GREEN)✓ ESP partition built$(COLOR_RESET)"
 
@@ -274,27 +275,16 @@ initramfs: dirs
 	# Ensure init script is executable
 	@chmod +x $(INITRAMFS_BUILD)/work/init
 
-	# Find and copy busybox (REQUIRED - check multiple locations)
-	@echo "  Installing busybox..."
+	# Use target-architecture static tools. Without a trust anchor or kexec
+	# the image can enter offline recovery but cannot hand off a netboot.
 	@mkdir -p $(INITRAMFS_BUILD)/work/bin
-	@BUSYBOX=""; \
-	for path in /bin/busybox /usr/bin/busybox /bin/busybox-static /usr/bin/busybox-static; do \
-		if [ -f "$$path" ]; then BUSYBOX="$$path"; break; fi; \
-	done; \
-	if [ -z "$$BUSYBOX" ]; then \
-		echo "$(COLOR_RED)  ERROR: busybox not found!$(COLOR_RESET)"; \
-		echo "  Install with: sudo apt install busybox-static"; \
-		exit 1; \
-	fi; \
-	echo "  Found busybox at: $$BUSYBOX"; \
-	cp "$$BUSYBOX" $(INITRAMFS_BUILD)/work/bin/busybox; \
-	chmod +x $(INITRAMFS_BUILD)/work/bin/busybox; \
-	cd $(INITRAMFS_BUILD)/work/bin && \
-		for cmd in sh ash ls cat cp mv rm mkdir mount umount ip ifconfig \
-			ps grep sed awk sleep echo printf test expr head tail \
-			ln chmod chown mknod switch_root udhcpc dmesg; do \
-			ln -sf busybox $$cmd 2>/dev/null || true; \
-		done
+	@cp "$(BUSYBOX)" $(INITRAMFS_BUILD)/work/bin/busybox
+	@if [ -n "$(PHASE_ROOT_KEY)" ]; then \
+		mkdir -p $(INITRAMFS_BUILD)/work/etc/phase && \
+		cp "$(PHASE_ROOT_KEY)" $(INITRAMFS_BUILD)/work/etc/phase/root.pub; \
+	else echo "No PHASE_ROOT_KEY supplied, network boot disabled"; fi
+	@if [ -n "$(KEXEC_BIN)" ]; then cp "$(KEXEC_BIN)" $(INITRAMFS_BUILD)/work/bin/kexec; fi
+	@if [ -n "$(FDTPUT_BIN)" ]; then cp "$(FDTPUT_BIN)" $(INITRAMFS_BUILD)/work/bin/fdtput; fi
 
 	# Build and copy Phase binaries (if workspace crate is available)
 	@echo "  Building Phase binaries..."
@@ -321,8 +311,7 @@ initramfs: dirs
 			echo "$(COLOR_RED)  ERROR: Phase helper build failed for ARCH=$(ARCH)$(COLOR_RESET)"; \
 			exit 1; \
 		fi; \
-		for bin in phase-discover phase-verify phase-fetch; do \
-			BIN_PATH="$$BIN_DIR/$$bin"; \
+		for BIN_PATH in "$$BIN_DIR/phase-discover" "$$BIN_DIR/phase-verify" "$$BIN_DIR/phase-fetch" $(INITRAMFS_BUILD)/work/bin/*; do \
 			if [ ! -f "$$BIN_PATH" ]; then \
 				echo "$(COLOR_RED)  ERROR: Expected binary missing: $$BIN_PATH$(COLOR_RESET)"; \
 				exit 1; \
@@ -368,32 +357,12 @@ initramfs: dirs
 		cp "$$BIN_DIR/phase-discover" "$$BIN_DIR/phase-verify" "$$BIN_DIR/phase-fetch" $(INITRAMFS_BUILD)/work/bin/ && \
 		echo "  $(COLOR_GREEN)OK: Phase binaries verified (static Linux $(ARCH) ELF) and installed$(COLOR_RESET)"; \
 	else \
-		echo "  $(COLOR_YELLOW)Warning: crates/plasm/Cargo.toml not found, skipping Phase binaries$(COLOR_RESET)"; \
+		echo "  $(COLOR_YELLOW)Error: crates/plasm/Cargo.toml not found$(COLOR_RESET)"; exit 1; \
 	fi
 
-	# Create device nodes
-	@echo "  Creating device nodes..."
-	@mkdir -p $(INITRAMFS_BUILD)/work/dev
-	@cd $(INITRAMFS_BUILD)/work/dev && \
-		(mknod -m 600 console c 5 1 2>/dev/null || true) && \
-		(mknod -m 666 null c 1 3 2>/dev/null || true) && \
-		(mknod -m 666 zero c 1 5 2>/dev/null || true) && \
-		(mknod -m 666 tty c 5 0 2>/dev/null || true) && \
-		true
-
-	# Create other required directories
-	@mkdir -p $(INITRAMFS_BUILD)/work/proc
-	@mkdir -p $(INITRAMFS_BUILD)/work/sys
-	@mkdir -p $(INITRAMFS_BUILD)/work/run
-	@mkdir -p $(INITRAMFS_BUILD)/work/tmp
-	@mkdir -p $(INITRAMFS_BUILD)/work/mnt
-	@mkdir -p $(INITRAMFS_BUILD)/work/newroot
-
-	# Build initramfs archive
-	@echo "  Creating initramfs archive..."
-	@cd $(INITRAMFS_BUILD)/work && \
-		find . -print0 | LC_ALL=C sort -z | cpio --null --create --verbose --format=newc 2>/dev/null | \
-		gzip -9 -n > ../initramfs-$(ARCH).img
+	# Shared rootless newc writer normalizes ownership, inodes and mtimes.
+	@BUSYBOX= $(SCRIPTS_DIR)/build-initramfs.sh --arch $(ARCH) \
+		--source $(INITRAMFS_BUILD)/work --output $(INITRAMFS_BUILD)/initramfs-$(ARCH).img
 
 	# Copy to ESP
 	@cp $(INITRAMFS_BUILD)/initramfs-$(ARCH).img $(ESP_BUILD)/
@@ -419,32 +388,62 @@ rootfs: dirs
 	@cp -a $(ROOTFS_SRC)/* $(ROOTFS_BUILD)/work/
 
 	# Create additional directories
-	@mkdir -p $(ROOTFS_BUILD)/work/{dev,proc,sys,run,tmp}
-	@mkdir -p $(ROOTFS_BUILD)/work/var/{log,cache,lib,tmp}
-	@mkdir -p $(ROOTFS_BUILD)/work/usr/{bin,sbin,lib}
-	@mkdir -p $(ROOTFS_BUILD)/work/etc/{network,init.d}
-
-	# Install busybox if available
-	@if [ -f /bin/busybox ]; then \
-		echo "  Installing busybox utilities..."; \
-		mkdir -p $(ROOTFS_BUILD)/work/bin; \
-		cp /bin/busybox $(ROOTFS_BUILD)/work/bin/busybox; \
+	@cd $(ROOTFS_BUILD)/work && mkdir -p dev proc sys run tmp var/log var/cache var/lib var/tmp \
+		usr/bin usr/sbin usr/lib etc/network etc/init.d
+	@if [ -n "$(BUSYBOX)" ]; then \
+		mkdir -p $(ROOTFS_BUILD)/work/bin && \
+		cp "$(BUSYBOX)" $(ROOTFS_BUILD)/work/bin/busybox; \
 	fi
 
 	# Create version file
 	@echo "Phase Boot $(VERSION)" > $(ROOTFS_BUILD)/work/etc/phase-version
 	@echo "Architecture: $(ARCH)" >> $(ROOTFS_BUILD)/work/etc/phase-version
-	@echo "Build date: $$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $(ROOTFS_BUILD)/work/etc/phase-version
+	@python3 -c 'import os,time; print(time.strftime("Build date: %Y-%m-%dT%H:%M:%SZ", time.gmtime(int(os.environ["SOURCE_DATE_EPOCH"]))))' >> $(ROOTFS_BUILD)/work/etc/phase-version
 
-	# Build SquashFS
-	@echo "  Creating SquashFS image..."
-	@$(MKSQUASHFS) $(ROOTFS_BUILD)/work $(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs \
-		-comp xz -b 1M -noappend -no-recovery 2>/dev/null || \
-		$(MKSQUASHFS) $(ROOTFS_BUILD)/work $(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs \
-		-noappend -no-recovery
+	@MKSQUASHFS=$(MKSQUASHFS) $(SCRIPTS_DIR)/build-rootfs.sh \
+		--source $(ROOTFS_BUILD)/work --output $(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs
 
 	@echo "$(COLOR_GREEN)✓ Rootfs built: $(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs$(COLOR_RESET)"
 	@ls -lh $(ROOTFS_BUILD)/rootfs-$(ARCH).sqfs
+
+#------------------------------------------------------------------------------
+# Rootless VM image (single FAT32 volume, no persistent cache or loop devices)
+#------------------------------------------------------------------------------
+
+VM_EFI = $(if $(filter arm64,$(ARCH)),BOOTAA64.EFI,BOOTX64.EFI)
+VM_INITRAMFS ?= $(INITRAMFS_BUILD)/initramfs-$(ARCH).img
+VM_RDINIT ?= /init
+VM_DISK = $(BUILD_DIR)/$(PROJECT)-$(ARCH)-vm.img
+
+# An explicit VM_INITRAMFS lets the offline harness supply a recovery-only
+# archive. The normal target still builds and checks the static Linux helpers.
+vm: esp
+ifeq ($(origin VM_INITRAMFS),file)
+vm: initramfs
+endif
+vm:
+	@set -eu; export TZ=UTC LC_ALL=C; \
+	    test -f "$(VM_INITRAMFS)"; \
+	    test -f "$(if $(filter arm64,$(ARCH)),$(SYSTEMD_BOOT_ARM),$(SYSTEMD_BOOT_X86))" || \
+	        { echo "vm requires systemd-boot EFI for $(ARCH)"; exit 1; }; \
+	    test ! -e "$(VM_DISK)" || { test -f "$(VM_DISK)" && test ! -L "$(VM_DISK)"; } || exit 1; \
+	    stage=$$(mktemp -d "$(BUILD_DIR)/vm.XXXXXXXX"); \
+	    trap 'rm -rf "$$stage"' EXIT; \
+	    disk=$$stage/seed.img; \
+	    sed -e 's/^default .*/default private.conf/' -e 's/^timeout .*/timeout 0/' \
+	        $(ESP_BUILD)/loader/loader.conf > "$$stage/loader.conf"; \
+	    sed 's|^options |options rdinit=$(VM_RDINIT) |' \
+	        $(ESP_BUILD)/loader/entries/private.conf > "$$stage/private.conf"; \
+	    mformat -i "$$disk" -C -F -T 262144 -N 50484153 -v PHASE_ESP ::; \
+	    mmd -i "$$disk" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries; \
+	    mcopy -i "$$disk" $(ESP_BUILD)/EFI/BOOT/$(VM_EFI) ::/EFI/BOOT/; \
+	    mcopy -i "$$disk" "$$stage/loader.conf" ::/loader/; \
+	    mcopy -i "$$disk" $(ESP_BUILD)/loader/entries/internet.conf \
+	        $(ESP_BUILD)/loader/entries/local.conf "$$stage/private.conf" ::/loader/entries/; \
+	    mcopy -i "$$disk" $(ESP_BUILD)/vmlinuz-$(ARCH) ::/; \
+	    mcopy -i "$$disk" "$(VM_INITRAMFS)" ::/initramfs-$(ARCH).img; \
+	    mv "$$disk" "$(VM_DISK)"
+	@echo "VM image: $(VM_DISK)"
 
 #------------------------------------------------------------------------------
 # Full USB Image Assembly
@@ -562,46 +561,3 @@ clean:
 	@echo "$(COLOR_YELLOW)→ Cleaning build artifacts...$(COLOR_RESET)"
 	@rm -rf $(BUILD_DIR)
 	@echo "$(COLOR_GREEN)✓ Clean complete$(COLOR_RESET)"
-
-#------------------------------------------------------------------------------
-# Build Helper Scripts
-#------------------------------------------------------------------------------
-
-# Create the image building script if it doesn't exist
-$(SCRIPTS_DIR)/build-image.sh: dirs
-	@echo "$(COLOR_YELLOW)→ Creating image build script...$(COLOR_RESET)"
-	@printf '#!/bin/bash\n' > $@
-	@printf 'set -e\n\n' >> $@
-	@printf 'IMAGE_FILE="$$1"\n' >> $@
-	@printf 'ESP_SOURCE="$$2"\n' >> $@
-	@printf 'ROOTFS_SOURCE="$$3"\n\n' >> $@
-	@printf 'if [ "$$EUID" -ne 0 ]; then\n' >> $@
-	@printf '    echo "Requesting sudo for partition operations..."\n' >> $@
-	@printf '    exec sudo "$$0" "$$@"\n' >> $@
-	@printf 'fi\n\n' >> $@
-	@printf 'echo "Setting up loop device..."\n' >> $@
-	@printf 'LOOP_DEV=$$(losetup -f)\n' >> $@
-	@printf 'losetup -P "$$LOOP_DEV" "$$IMAGE_FILE"\n\n' >> $@
-	@printf '# Wait for partition devices\n' >> $@
-	@printf 'sleep 1\n\n' >> $@
-	@printf 'echo "Formatting ESP partition (FAT32)..."\n' >> $@
-	@printf 'mkfs.vfat -F 32 -n "PHASE_ESP" "$${LOOP_DEV}p1" >/dev/null\n\n' >> $@
-	@printf 'echo "Copying ESP contents..."\n' >> $@
-	@printf 'MOUNT_POINT=$$(mktemp -d)\n' >> $@
-	@printf 'mount "$${LOOP_DEV}p1" "$$MOUNT_POINT"\n' >> $@
-	@printf 'cp -r "$$ESP_SOURCE"/* "$$MOUNT_POINT"/\n' >> $@
-	@printf 'sync\n' >> $@
-	@printf 'umount "$$MOUNT_POINT"\n\n' >> $@
-	@printf 'echo "Creating seed partition..."\n' >> $@
-	@printf 'dd if="$$ROOTFS_SOURCE" of="$${LOOP_DEV}p2" bs=1M status=none\n\n' >> $@
-	@printf 'echo "Formatting cache partition (ext4)..."\n' >> $@
-	@printf 'mkfs.ext4 -L "PHASE_CACHE" -q "$${LOOP_DEV}p3" >/dev/null\n\n' >> $@
-	@printf 'echo "Cleaning up..."\n' >> $@
-	@printf 'losetup -d "$$LOOP_DEV"\n' >> $@
-	@printf 'rm -rf "$$MOUNT_POINT"\n\n' >> $@
-	@printf 'echo "Image build complete!"\n' >> $@
-	@chmod +x $@
-	@echo "$(COLOR_GREEN)✓ Image build script created$(COLOR_RESET)"
-
-# Ensure script exists before image target
-image: $(SCRIPTS_DIR)/build-image.sh

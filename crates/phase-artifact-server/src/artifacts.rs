@@ -383,34 +383,158 @@ impl ArtifactStore {
                 staged_file
                     .sync_all()
                     .with_context(|| format!("sync staged blob {:?}", staged_path))?;
-                Ok(())
+                let metadata = staged_file
+                    .metadata()
+                    .with_context(|| format!("inspect verified staged blob {:?}", staged_path))?;
+                Ok(BlobFileIdentity::from_metadata(&metadata))
             });
-        if let Err(error) = copy_result {
-            drop(staged_file);
-            Self::cleanup_staging_file(&staged_path);
-            return Err(error);
-        }
-        let verified_identity = BlobFileIdentity::from_metadata(
-            &staged_file
-                .metadata()
-                .with_context(|| format!("inspect verified staged blob {:?}", staged_path))?,
-        );
         drop(staged_file);
+        let verified_identity =
+            copy_result.inspect_err(|_| Self::cleanup_staging_file(&staged_path))?;
 
         self.publish_verified_staging(&staged_path, expected_id, expected_size, &verified_identity)
     }
 
-    /// Stream a source file through the verified installer. The source is
-    /// never moved or removed; only the store-owned staging file is consumed.
+    /// Clone a local file into staging when supported, otherwise stream it.
+    /// Verify and publish only store-owned bytes, leaving source permissions intact.
     pub fn install_blob_from_path(
         &self,
         source: &Path,
         expected_id: &BlobId,
         expected_size: u64,
     ) -> Result<ArtifactMeta> {
-        let source_file = fs::File::open(source)
+        self.install_blob_from_path_with(source, expected_id, expected_size, Self::clone_file)
+    }
+
+    fn install_blob_from_path_with(
+        &self,
+        source: &Path,
+        expected_id: &BlobId,
+        expected_size: u64,
+        clone_file: impl FnOnce(&Path, &Path) -> Result<()>,
+    ) -> Result<ArtifactMeta> {
+        let canonical = fs::canonicalize(source)
+            .with_context(|| format!("resolve blob source for import {:?}", source))?;
+        if !fs::symlink_metadata(&canonical)?.is_file() {
+            anyhow::bail!("blob source is not a regular file: {:?}", source);
+        }
+        let source_file = fs::File::open(&canonical)
             .with_context(|| format!("open blob source for import {:?}", source))?;
-        self.install_blob(source_file, expected_id, expected_size)
+        if let Some(meta) = self.verify_existing_blob(expected_id, expected_size)? {
+            return Ok(meta);
+        }
+
+        let (staged_path, reservation) = self.create_unique_staging_file(expected_id)?;
+        drop(reservation);
+        if let Err(error) = clone_file(&canonical, &staged_path) {
+            Self::cleanup_staging_file(&staged_path);
+            tracing::debug!(%error, "blob clone unavailable, streaming import");
+            return self.install_blob(source_file, expected_id, expected_size);
+        }
+
+        // Never retry a successful clone's validation failure against a potentially
+        // different source. Hash the isolated snapshot in commit_staged_blob.
+        Self::prepare_cloned_blob(&staged_path, expected_size)
+            .and_then(|()| self.commit_staged_blob(&staged_path, expected_id, expected_size))
+            .inspect_err(|_| Self::cleanup_staging_file(&staged_path))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn clone_file(source: &Path, staged_path: &Path) -> Result<()> {
+        use std::process::{Command, Stdio};
+
+        #[cfg(target_os = "macos")]
+        let (program, flag) = {
+            use std::os::macos::fs::MetadataExt as MacosMetadataExt;
+            // macOS cp -c copies BSD file flags (such as Finder's uchg lock) onto
+            // the staged clone, which blocks chmod/unlink. Fall back to streaming
+            // whenever the source carries any non-zero BSD flags.
+            if fs::metadata(source)
+                .context("inspect blob source BSD flags")?
+                .st_flags()
+                != 0
+            {
+                anyhow::bail!("blob source has BSD file flags; falling back to streaming");
+            }
+            // macOS cp -c silently copies on EXDEV or ENOTSUP. Require two
+            // records for the same APFS volume before handing it a large file.
+            let mounts = Command::new("/bin/df")
+                .args(["-P", "-T", "apfs", "--"])
+                .arg(source)
+                .arg(staged_path)
+                .output()
+                .context("check APFS clone support")?;
+            let output = String::from_utf8_lossy(&mounts.stdout);
+            let mut devices = output
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_whitespace().next());
+            if !mounts.status.success()
+                || !matches!((devices.next(), devices.next()), (Some(a), Some(b)) if a == b)
+            {
+                anyhow::bail!("blob source and staging are not on the same APFS volume");
+            }
+            ("/bin/cp", "-c")
+        };
+        #[cfg(target_os = "linux")]
+        let (program, flag) = ("cp", "--reflink=always");
+
+        let status = Command::new(program)
+            .args([flag, "--"])
+            .arg(source)
+            .arg(staged_path)
+            .stderr(Stdio::null())
+            .status()
+            .context("run copy-on-write clone")?;
+        if !status.success() {
+            anyhow::bail!("copy-on-write clone failed with {status}");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn clone_file(_source: &Path, _staged_path: &Path) -> Result<()> {
+        anyhow::bail!("copy-on-write imports unavailable on this platform")
+    }
+
+    fn prepare_cloned_blob(path: &Path, expected_size: u64) -> Result<()> {
+        let metadata = fs::symlink_metadata(path).context("inspect cloned blob")?;
+        if !metadata.is_file() {
+            anyhow::bail!("cloned blob is not a regular file: {:?}", path);
+        }
+        if metadata.len() != expected_size {
+            anyhow::bail!(
+                "blob size mismatch: expected {expected_size} bytes, got {}",
+                metadata.len()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // Change permissions on the inspected inode even if the path is swapped.
+            let file = fs::File::open(path).context("open cloned blob")?;
+            let opened = file.metadata()?;
+            if opened.nlink() != 1
+                || opened.dev() != metadata.dev()
+                || opened.ino() != metadata.ino()
+            {
+                anyhow::bail!("cloned blob changed or is hard-linked: {:?}", path);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::macos::fs::MetadataExt as MacosMetadataExt;
+                if opened.st_flags() != 0 {
+                    let _ = std::process::Command::new("/usr/bin/chflags")
+                        .args(["--", "0"])
+                        .arg(path)
+                        .status();
+                    anyhow::bail!("cloned blob carries BSD file flags: {:?}", path);
+                }
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .context("restrict cloned blob permissions")?;
+        }
+        Ok(())
     }
 
     /// Verify and atomically publish a completed resumable staging file.
@@ -617,15 +741,28 @@ impl ArtifactStore {
     }
 
     fn create_unique_staging_file(&self, id: &BlobId) -> Result<(PathBuf, fs::File)> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let directory = self.staging_dir_for(id);
         fs::create_dir_all(&directory)
             .with_context(|| format!("create blob staging directory {:?}", directory))?;
 
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         for _ in 0..128 {
             let sequence = NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed);
-            let filename = format!("{}.{}.{}.part", id.as_str(), std::process::id(), sequence);
+            let filename = format!("{id}.{}.{nanos}.{sequence}.part", std::process::id());
             let path = directory.join(filename);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match options.open(&path) {
                 Ok(file) => return Ok((path, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
@@ -702,7 +839,8 @@ impl ArtifactStore {
             .parent()
             .context("blob final path has no parent directory")?;
         fs::create_dir_all(final_parent)
-            .with_context(|| format!("create blob bucket directory {:?}", final_parent))?;
+            .with_context(|| format!("create blob bucket directory {:?}", final_parent))
+            .inspect_err(|_| Self::cleanup_staging_file(staged_path))?;
 
         match self.verify_existing_blob(expected_id, expected_size) {
             Ok(Some(meta)) => {
@@ -1244,19 +1382,294 @@ mod tests {
     }
 
     #[test]
-    fn install_blob_from_path_streams_and_preserves_source() {
+    fn install_blob_from_path_publishes_independent_verified_bytes() {
         let (temp, store) = setup_test_store();
-        let source = temp.path().join("source.bin");
+        let source = temp.path().join("-local model.gguf");
         let content = b"file import";
         fs::write(&source, content).unwrap();
+        let permissions = fs::metadata(&source).unwrap().permissions();
         let expected_id = BlobId::from_content(content);
+        let size = content.len() as u64;
 
         let meta = store
-            .install_blob_from_path(&source, &expected_id, content.len() as u64)
+            .install_blob_from_path(&source, &expected_id, size)
             .unwrap();
 
+        assert_eq!(meta.path, temp.path().join(expected_id.relative_path()));
+        assert_eq!(meta.hash, format!("sha256:{expected_id}"));
+        assert_eq!(meta.size_bytes, size);
+        assert_eq!(fs::metadata(&source).unwrap().permissions(), permissions);
         assert_eq!(fs::read(&source).unwrap(), content);
+        fs::write(&source, b"changed after import").unwrap();
         assert_eq!(fs::read(&meta.path).unwrap(), content);
+        assert_eq!(
+            ArtifactStore::compute_blob_id(&meta.path).unwrap(),
+            (expected_id, size)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&meta.path).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_import_resolves_cache_symlinks_to_regular_files() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("cache blob");
+        let link = temp.path().join("model.gguf");
+        let content = b"cached model";
+        fs::write(&source, content).unwrap();
+        std::os::unix::fs::symlink("cache blob", &link).unwrap();
+        let id = BlobId::from_content(content);
+
+        let meta = store
+            .install_blob_from_path(&link, &id, content.len() as u64)
+            .unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(&meta.path).unwrap().is_file());
+        assert_eq!(fs::read(&meta.path).unwrap(), content);
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[test]
+    fn path_import_rejects_wrong_cid_and_size_without_publication() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"tampered model";
+        fs::write(&source, content).unwrap();
+        let size = content.len() as u64;
+        let id = BlobId::from_content(content);
+        let wrong_id = BlobId::from_content(b"original model");
+
+        for (expected, length, message) in [
+            (&wrong_id, size, "CID mismatch"),
+            (&id, size + 1, "size mismatch"),
+            (&id, size - 1, "size"),
+        ] {
+            let error = store
+                .install_blob_from_path(&source, expected, length)
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error:#}");
+            assert!(store.get_blob_path(expected).is_none());
+            assert!(store.get_blob_path(&id).is_none());
+            assert_eq!(count_files_below(&store.staging_root()), 0);
+        }
+        assert_eq!(fs::read(&source).unwrap(), content);
+    }
+
+    #[test]
+    fn path_import_validates_source_and_skips_clone_on_verified_hit() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"already installed";
+        let size = content.len() as u64;
+        let id = store.add_blob(content).unwrap();
+        fs::write(&source, content).unwrap();
+
+        let meta = store
+            .install_blob_from_path_with(&source, &id, size, |_, _| {
+                panic!("verified content should not be cloned again")
+            })
+            .unwrap();
+        assert_eq!(fs::read(meta.path).unwrap(), content);
+        assert!(store
+            .install_blob_from_path(temp.path(), &id, size)
+            .is_err());
+        assert!(store
+            .install_blob_from_path(&temp.path().join("missing"), &id, size)
+            .is_err());
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[test]
+    fn failed_clone_cleans_partial_and_streams_source() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"portable import";
+        let id = BlobId::from_content(content);
+        fs::write(&source, content).unwrap();
+
+        let meta = store
+            .install_blob_from_path_with(&source, &id, content.len() as u64, |_, staged| {
+                fs::write(staged, b"partial")?;
+                anyhow::bail!("reflink unavailable")
+            })
+            .unwrap();
+        assert_eq!(fs::read(meta.path).unwrap(), content);
+        assert_eq!(fs::read(source).unwrap(), content);
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[test]
+    fn corrupt_clone_is_never_retried_against_valid_source() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"original";
+        let id = BlobId::from_content(content);
+        fs::write(&source, content).unwrap();
+
+        for (bytes, message) in [("short", "size mismatch"), ("tampered", "CID mismatch")] {
+            let error = store
+                .install_blob_from_path_with(&source, &id, content.len() as u64, |_, staged| {
+                    fs::write(staged, bytes)?;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error:#}");
+            assert!(store.get_blob_path(&id).is_none());
+            assert_eq!(count_files_below(&store.staging_root()), 0);
+        }
+    }
+
+    #[test]
+    fn streaming_fallback_cleans_staging_on_publish_failure() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"publish failure";
+        let id = BlobId::from_content(content);
+        fs::write(&source, content).unwrap();
+        fs::create_dir_all(temp.path().join("blobs")).unwrap();
+        fs::write(
+            temp.path().join("blobs").join(id.prefix()),
+            b"blocked bucket",
+        )
+        .unwrap();
+
+        let error = store
+            .install_blob_from_path_with(&source, &id, content.len() as u64, |_, _| {
+                anyhow::bail!("reflink unavailable")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("create blob bucket directory"));
+        assert_eq!(fs::read(source).unwrap(), content);
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_import_rejects_staged_links_without_changing_the_source() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"source bytes";
+        let id = BlobId::from_content(content);
+        fs::write(&source, content).unwrap();
+        let permissions = fs::metadata(&source).unwrap().permissions();
+
+        for symlink in [true, false] {
+            let result = store.install_blob_from_path_with(
+                &source,
+                &id,
+                content.len() as u64,
+                |canonical, staged| {
+                    fs::remove_file(staged)?;
+                    if symlink {
+                        std::os::unix::fs::symlink(canonical, staged)?;
+                    } else {
+                        fs::hard_link(canonical, staged)?;
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::metadata(&source).unwrap().permissions(), permissions);
+            assert!(store.get_blob_path(&id).is_none());
+            assert_eq!(count_files_below(&store.staging_root()), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apfs_clone_preserves_snapshot_when_source_changes_before_verification() {
+        let (temp, store) = setup_test_store();
+        if !std::process::Command::new("/bin/df")
+            .args(["-T", "apfs", "--"])
+            .arg(temp.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            // TMPDIR can be on a separate, non-APFS filesystem.
+            return;
+        }
+        let source = temp.path().join("model.gguf");
+        let content = b"snapshot";
+        let id = BlobId::from_content(content);
+        fs::write(&source, content).unwrap();
+
+        let meta = store
+            .install_blob_from_path_with(&source, &id, content.len() as u64, |canonical, staged| {
+                ArtifactStore::clone_file(canonical, staged)
+                    .expect("clone on temporary APFS volume");
+                fs::write(canonical, b"modified")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(source).unwrap(), b"modified");
+        assert_eq!(fs::read(meta.path).unwrap(), content);
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn locked_source_falls_back_to_streaming_without_staging_leak() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("locked-model.gguf");
+        let content = b"finder-locked gguf bytes";
+        let id = BlobId::from_content(content);
+        fs::write(&source, content).unwrap();
+
+        let lock_status = std::process::Command::new("/usr/bin/chflags")
+            .args(["--", "uchg"])
+            .arg(&source)
+            .status()
+            .expect("invoke chflags uchg");
+        assert!(lock_status.success(), "chflags uchg should succeed");
+
+        let import_result = store.install_blob_from_path(&source, &id, content.len() as u64);
+
+        // Unlock before asserting so TempDir cleanup always succeeds even on failure.
+        let _ = std::process::Command::new("/usr/bin/chflags")
+            .args(["--", "nouchg"])
+            .arg(&source)
+            .status();
+
+        let meta = import_result.expect("locked source must fall back to streaming import");
+        assert_eq!(fs::read(&meta.path).unwrap(), content);
+        assert_eq!(count_files_below(&store.staging_root()), 0);
+    }
+
+    #[test]
+    fn concurrent_path_imports_leave_resumable_staging_untouched() {
+        let (temp, store) = setup_test_store();
+        let source = temp.path().join("model.gguf");
+        let content = b"shared model import";
+        fs::write(&source, content).unwrap();
+        let id = BlobId::from_content(content);
+        let resumable = store.prepare_staging_path(&id).unwrap();
+        fs::write(&resumable, b"partial").unwrap();
+        let barrier = std::sync::Barrier::new(8);
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let meta = store
+                        .install_blob_from_path(&source, &id, content.len() as u64)
+                        .unwrap();
+                    assert_eq!(fs::read(meta.path).unwrap(), content);
+                });
+            }
+        });
+        assert_eq!(fs::read(resumable).unwrap(), b"partial");
+        assert_eq!(count_files_below(&store.staging_root()), 1);
     }
 
     #[test]

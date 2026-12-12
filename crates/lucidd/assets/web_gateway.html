@@ -88,6 +88,7 @@ body {
   margin:0;
   height:100vh;
   height:100dvh;
+  height:var(--vvh, 100dvh);
   display:flex;
   overflow:hidden;
   background:var(--void);
@@ -411,6 +412,7 @@ main {
   margin-bottom:8px; padding:11px 13px; border:1px solid var(--border-strong);
   border-radius:16px; background:var(--surface); box-shadow:var(--shadow);
   display:flex; flex-direction:column; gap:8px; font-size:12px;
+  max-height:min(55dvh, 420px); overflow-y:auto; -webkit-overflow-scrolling:touch;
 }
 .key-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
 .key-row select,.key-row input,.key-row button {
@@ -662,12 +664,62 @@ textarea::placeholder { color:var(--text-dim); }
 .stop-btn:hover { border-color:var(--brand); color:var(--link); }
 .send-btn svg,.stop-btn svg { width:16px; height:16px; }
 
+/* Opt-in Enhanced (Local GPU) co-pilot (reuses .key-panel / .chip-btn / .agent-chip) */
+.copilot-head { display:flex; align-items:baseline; justify-content:space-between; gap:4px 10px; flex-wrap:wrap; font-size:12.5px; color:var(--text); }
+.copilot-cap { font-size:11.5px; font-weight:600; color:var(--text-dim); }
+.copilot-cap.ok { color:var(--tip); }
+.copilot-progress { display:flex; align-items:center; gap:8px; min-width:0; }
+.copilot-progress progress { flex:1 1 auto; min-width:80px; height:6px; accent-color:var(--brand); }
+.copilot-progress span { flex:0 1 auto; max-width:55%; font-size:11px; color:var(--text-dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.copilot-foot { display:flex; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:wrap; }
+.copilot-state { color:var(--text-muted); line-height:1.4; }
+.copilot-link,.copilot-inline-btn {
+  border:0; background:transparent; padding:0; color:var(--link); font-size:12px; font-weight:600;
+  text-decoration:underline; text-underline-offset:2px;
+}
+.copilot-link:hover,.copilot-inline-btn:hover { color:var(--brand-hi); }
+.pii-guard { border-color:rgba(220,38,38,.45); }
+.pii-guard strong { font-size:12.5px; color:var(--text); }
+.pii-list { margin:0; padding-inline-start:18px; display:flex; flex-direction:column; gap:2px; color:var(--text); }
+.pii-preview { font-family:var(--mono); font-size:11px; color:var(--text-dim); }
+.pii-confirmed,.pii-more { color:var(--text-dim); }
+.agent-suggest { border-style:dashed; padding-inline-start:4px; background:transparent; }
+.agent-suggest-try {
+  border:0; background:transparent; padding:0 4px; color:var(--text); font-size:12px; font-weight:600;
+  font-family:var(--mono);
+}
+.agent-suggest-try:hover { color:var(--link); }
+@media (max-width: 480px) {
+  .copilot-label { display:none; }
+  .copilot-progress span { max-width:45%; }
+}
+
 footer { text-align:center; margin:8px 0 0; padding-bottom:env(safe-area-inset-bottom, 0px); font-size:11.5px; color:var(--text-dim); display:flex; flex-direction:column; gap:3px; }
 .chat-disclaimer { color:var(--text-dim); font-size:11.5px; }
 footer a { color:var(--link); text-decoration:none; }
 footer a:hover { text-decoration:underline; }
 body.kbd-open footer { display:none; }
-body.kbd-open .dock { padding-bottom:max(6px, env(safe-area-inset-bottom, 0px)); }
+body.kbd-open header { height:44px; padding:0 10px; }
+body.kbd-open main { padding-top:4px; }
+body.kbd-open .dock { padding:4px 0 max(4px, env(safe-area-inset-bottom, 0px)); }
+body.kbd-open .composer { padding:7px 10px; border-radius:18px; }
+body.kbd-open textarea { min-height:28px; max-height:84px; padding:2px 2px 5px; }
+body.kbd-open .controls { flex-wrap:nowrap; gap:4px; }
+body.kbd-open .ctrl-left {
+  flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; min-width:0; flex:1 1 auto; gap:4px;
+}
+body.kbd-open .ctrl-left::-webkit-scrollbar { display:none; }
+body.kbd-open .model-btn,
+body.kbd-open .chip-btn { padding:4px 8px; font-size:12px; flex:0 0 auto; white-space:nowrap; }
+body.kbd-open .key-caret-btn { padding:4px 6px 4px 4px; flex:0 0 auto; }
+body.kbd-open .ctrl-right { gap:5px; flex:0 0 auto; }
+body.kbd-open .send { width:32px; height:32px; flex:0 0 auto; }
+body.kbd-open .agent-pop { bottom:calc(100% + 6px); border-radius:14px; }
+body.kbd-open .agent-pop-head { padding:6px 10px 5px; }
+body.kbd-open .agent-pop-list { max-height:none; padding:4px; }
+body.kbd-open .agent-opt { padding:6px 9px; }
+body.kbd-open .agent-opt-vibe { display:none; }
+body.kbd-open .agent-pop-foot { display:none; }
 @media (max-height: 620px) {
   .agent-pop { max-height:min(240px, 46dvh); }
   .agent-opt { padding:6px 9px; }
@@ -686,6 +738,14 @@ body.kbd-open .dock { padding-bottom:max(6px, env(safe-area-inset-bottom, 0px));
   main { width:calc(100% - 16px); padding-top:8px; }
   .cta { padding:6px 12px; font-size:12.5px; }
   .model-btn { max-width:155px; }
+}
+@media (max-width: 430px) {
+  /* Phone widths: logo-only brand (name kept for screen readers), globe-only language button. */
+  header,.hdr-left,.hdr-right { gap:4px; }
+  .brand span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  #lang-code { display:none; }
+  .lang-btn { padding:0 8px; }
+  .cta { padding:6px 10px; font-size:12px; }
 }
 </style>
 </head>
@@ -788,6 +848,39 @@ body.kbd-open .dock { padding-bottom:max(6px, env(safe-area-inset-bottom, 0px));
         </div>
         <p class="key-note" data-i18n="keyNote">Bring your own Brave or Tavily search key for full-web results. By default it stays in this browser tab only (sessionStorage) — never stored on this gateway, never logged, and never sent to AI peers.</p>
       </div>
+      <div id="copilot-panel" class="key-panel" role="region" aria-labelledby="copilot-title" hidden>
+        <div class="copilot-head">
+          <strong id="copilot-title" data-i18n="copilotTitle">Enhanced (Local GPU)</strong>
+          <span id="copilot-cap" class="copilot-cap">Checking this device…</span>
+        </div>
+        <p class="key-note" data-i18n="copilotDisclosure">Optional and off by default. When enabled, a small AI model runs 100% inside this browser to catch pasted secrets before they reach the Public Pool, skip unnecessary web searches, suggest $agents and compact long chats. Prompts never leave this device for triage, redaction or compaction.</p>
+        <p id="copilot-note" class="key-note"></p>
+        <div class="key-row">
+          <label for="copilot-model" hidden data-i18n="copilotModel">Local model</label>
+          <select id="copilot-model" aria-label="Local model" data-i18n-aria="copilotModel" hidden></select>
+          <button id="copilot-enable" class="btn-save" type="button">Enable</button>
+          <button id="copilot-cancel" type="button" data-i18n="copilotCancel" hidden>Cancel download</button>
+          <button id="copilot-disable" type="button" data-i18n="copilotDisable" hidden>Turn off</button>
+        </div>
+        <div id="copilot-progress-row" class="copilot-progress" hidden>
+          <progress id="copilot-progress" max="100" value="0" aria-labelledby="copilot-title"></progress>
+          <span id="copilot-progress-text"></span>
+        </div>
+        <div class="copilot-foot">
+          <span id="copilot-state" class="copilot-state" role="status" aria-live="polite"></span>
+          <button id="copilot-wipe" class="copilot-link" type="button" data-i18n="copilotWipe">Wipe local model cache</button>
+        </div>
+      </div>
+      <div id="pii-guard" class="key-panel pii-guard" role="alertdialog" aria-labelledby="pii-guard-title" aria-describedby="pii-guard-desc" hidden>
+        <strong id="pii-guard-title" data-i18n="piiTitle">Possible secrets or personal data</strong>
+        <p id="pii-guard-desc" class="key-note" data-i18n="piiDesc">Found on this device before sending. Volunteer Public Pool providers can read what you send.</p>
+        <ul id="pii-guard-list" class="pii-list"></ul>
+        <div class="key-row">
+          <button id="pii-redact" class="btn-save" type="button" data-i18n="piiRedact">Redact &amp; Send</button>
+          <button id="pii-send" type="button" data-i18n="piiSendAnyway">Send Anyway</button>
+          <button id="pii-cancel" type="button" data-i18n="piiCancel">Cancel</button>
+        </div>
+      </div>
       <div class="composer">
         <div id="agent-pop" class="agent-pop" role="listbox" aria-label="Specialists" hidden></div>
         <div id="agent-chip-bar" class="agent-chip-bar" hidden></div>
@@ -831,6 +924,10 @@ body.kbd-open .dock { padding-bottom:max(6px, env(safe-area-inset-bottom, 0px));
                 </button>
               </div>
             </div>
+            <button id="copilot-btn" class="chip-btn" type="button" aria-pressed="false" aria-expanded="false" aria-controls="copilot-panel" aria-label="Enhanced (Local GPU)" title="Enhanced (Local GPU): optional on-device co-pilot — off by default">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/></svg>
+              <span id="copilot-btn-label" class="copilot-label">Enhanced</span>
+            </button>
           </div>
           <div class="ctrl-right">
             <span id="status" role="status" aria-live="polite">Connecting…</span>
@@ -867,6 +964,11 @@ const sidebarToggle = byId("sidebar-toggle"), sidebarClose = byId("sidebar-close
 const saveChatsToggle = byId("save-chats-toggle"), saveChatsSub = byId("save-chats-sub"), chatListEl = byId("chat-list"), clearHistoryBtn = byId("clear-history");
 const themeToggle = byId("theme-toggle"), langBtn = byId("lang-btn"), langCodeEl = byId("lang-code"), langMenu = byId("lang-menu");
 const agentPop = byId("agent-pop"), agentChipBar = byId("agent-chip-bar"), agentBtn = byId("agent-btn"), agentBtnLabel = byId("agent-btn-label");
+const copilotBtn = byId("copilot-btn"), copilotBtnLabel = byId("copilot-btn-label"), copilotPanel = byId("copilot-panel");
+const copilotCapEl = byId("copilot-cap"), copilotNoteEl = byId("copilot-note"), copilotModelEl = byId("copilot-model");
+const copilotEnableBtn = byId("copilot-enable"), copilotCancelBtn = byId("copilot-cancel"), copilotDisableBtn = byId("copilot-disable"), copilotWipeBtn = byId("copilot-wipe");
+const copilotProgressRow = byId("copilot-progress-row"), copilotProgressEl = byId("copilot-progress"), copilotProgressText = byId("copilot-progress-text"), copilotStateEl = byId("copilot-state");
+const piiGuard = byId("pii-guard"), piiGuardList = byId("pii-guard-list"), piiRedactBtn = byId("pii-redact"), piiSendBtn = byId("pii-send"), piiCancelBtn = byId("pii-cancel");
 
 const history = [];
 let richTurns = [];
@@ -893,6 +995,25 @@ let agentMenuOpen = false;
 let agentMenuItems = [];
 let agentMenuIndex = 0;
 let agentTokenSpan = null; // { start, end } when triggered via `$query` in textarea
+// Opt-in "Enhanced (Local GPU)" co-pilot. Off by default: no iframe, device probe
+// or download happens until the user opens its panel and explicitly enables it.
+const COPILOT_STORE_KEY = "lucid_enhanced_copilot_v1";
+const COPILOT_NS = "lucid-copilot";
+const COPILOT_PATH = "/enhanced-copilot";
+const COPILOT_WEBLLM_VERSION = "0.2.79";
+const COPILOT_MODELS = [
+  {id: "Qwen3-0.6B-q4f16_1-MLC", name: "Qwen3 0.6B", mb: 352, recommended: true},
+  {id: "Qwen2.5-0.5B-Instruct-q4f16_1-MLC", name: "Qwen2.5 0.5B Instruct", mb: 290},
+  {id: "SmolLM2-360M-Instruct-q4f16_1-MLC", name: "SmolLM2 360M Instruct", mb: 207},
+];
+const COPILOT_TRIAGE_MS = 2500, COPILOT_SCAN_MS = 1500, COPILOT_COMPACT_MS = 60000;
+const COPILOT_GENERIC_PARTS = new Set(["agent", "expert", "specialist", "engineer", "developer", "manager", "assistant", "and", "the"]);
+let copilotPrefs = {enabled: false, model: COPILOT_MODELS[0].id, download: false};
+let copilotFrame = null, copilotStatus = null, copilotCaps = null, copilotCapsPending = null, copilotSeq = 0;
+const copilotPending = new Map();
+let copilotSuggestion = null, copilotEpoch = 0, copilotApprovedText = "";
+const copilotDismissed = new Set();
+let preflight = false, forceWebNextTurn = false, piiGuardResolve = null;
 
 /* Zero-tracking client-side i18n (navigator.languages + manual override, 12 locales, RTL-ready) */
 const LANGS = [
@@ -1003,6 +1124,43 @@ const I18N = {
     provLimitsLabel: "What this does not prove:",
     provLimits: "Does not prove hardware enclave (TEE) weight attestation or that a volunteer node did not log your prompt.",
     provSpecLink: "Read Receipt Spec",
+    copilotShort: "Enhanced", copilotTitle: "Enhanced (Local GPU)",
+    copilotBtnTitle: "Enhanced (Local GPU): optional on-device co-pilot — off by default",
+    copilotChecking: "Checking this device…",
+    copilotCapBuiltin: "Built-in AI ready (0 MB)",
+    copilotCapWebgpu: "WebGPU detected (≈{mb} MB one-time download)",
+    copilotCapNone: "WebGPU unavailable — local PII guard still available",
+    copilotDisclosure: "Optional and off by default. When enabled, a small AI model runs 100% inside this browser to catch pasted secrets before they reach the Public Pool, skip unnecessary web searches, suggest $agents and compact long chats. Prompts never leave this device for triage, redaction or compaction.",
+    copilotDownloadNote: "One-time download: ≈{mb} MB of model files from Hugging Face plus the pinned WebLLM {v} runtime from esm.sh / jsDelivr, then cached in this browser. Nothing downloads until you click Enable.",
+    copilotBuiltinNote: "Uses your browser's built-in on-device model — nothing to download.",
+    copilotNoGpuNote: "No download: only on-device rules (secret & PII guard, search triage) run in this browser.",
+    copilotModel: "Local model", copilotModelOpt: "{name} · ≈{mb} MB", copilotRecommended: "recommended",
+    copilotEnable: "Enable", copilotEnableDownload: "Enable · download ≈{mb} MB", copilotDownload: "Download ≈{mb} MB model",
+    copilotCancel: "Cancel download", copilotDisable: "Turn off",
+    copilotWipe: "Wipe local model cache", copilotWiped: "Local model cache wiped",
+    copilotStateOff: "Off — nothing loaded, nothing downloaded.",
+    copilotStateStarting: "Starting local co-pilot…",
+    copilotStateLoading: "Loading {model} on your GPU…",
+    copilotStateBuiltin: "On · built-in AI · on-device",
+    copilotStateWebgpu: "On · {model} via WebGPU · on-device",
+    copilotStateRules: "On · local secret & PII guard (no model loaded)",
+    copilotStateError: "Model unavailable ({err}) — local guard still on",
+    copilotStateCancelled: "Download cancelled — local guard still on",
+    copilotEnabledStatus: "Enhanced co-pilot on", copilotDisabledStatus: "Enhanced co-pilot off",
+    copilotScanning: "Checking for secrets on this device…",
+    copilotTriaging: "Local co-pilot: checking if web search is needed…",
+    copilotSkippedWeb: "Local co-pilot skipped an unnecessary web search for this turn.",
+    copilotSearchAnyway: "Search anyway",
+    compactingLocal: "Compacting earlier turns locally…",
+    compactedLocalWebgpu: "Compacted locally (WebGPU) — full scrollback kept above",
+    compactedLocalBuiltin: "Compacted locally (Built-in AI) — full scrollback kept above",
+    piiTitle: "Possible secrets or personal data",
+    piiDesc: "Found on this device before sending. Volunteer Public Pool providers can read what you send.",
+    piiRedact: "Redact & Send", piiSendAnyway: "Send Anyway", piiCancel: "Cancel",
+    piiCancelled: "Not sent — your message is still in the composer.",
+    piiMore: "+{n} more", piiConfirmed: "confirmed by local model",
+    agentSuggestTry: "Try ${slug}", agentSuggestDismiss: "Dismiss suggestion",
+    agentSuggestTitle: "Suggested by your local co-pilot — click to use this specialist",
   },
   es: {
     pageTitle: "LUCID — Chat del Pool Público",
@@ -2035,6 +2193,7 @@ function applyI18n() {
     if (h1) h1.textContent = t("heroTitle");
     if (p) p.textContent = t("heroSub");
   }
+  syncCopilotUi();
 }
 function setLanguage(code, persist) {
   if (!Object.prototype.hasOwnProperty.call(I18N, code)) return;
@@ -2525,13 +2684,13 @@ function createReceiptChip(box) {
 }
 function updateControls() {
   const busy = controller !== null;
-  send.disabled = !loaded || busy || !prompt.value.trim();
+  send.disabled = !loaded || busy || preflight || !prompt.value.trim();
   send.hidden = busy;
   stop.hidden = !busy;
   stop.disabled = !busy;
   model.disabled = !loaded || busy;
   if (modelBtn) modelBtn.disabled = !loaded || busy;
-  if (newChat) newChat.disabled = busy;
+  if (newChat) newChat.disabled = busy || preflight;
   if (exportChatBtn) exportChatBtn.disabled = busy || richTurns.length === 0;
   if (webToggle) webToggle.disabled = busy;
   if (webKeyBtn) webKeyBtn.disabled = busy;
@@ -2796,18 +2955,19 @@ function renderEmptyHero() {
   box.append(darkImg, lightImg, heading, detail);
   transcript.append(box);
 }
-function renderCompactDivider(summaryText) {
+function renderCompactDivider(summaryText, localTier) {
+  const label = localTier === "webgpu" ? t("compactedLocalWebgpu") : localTier === "builtin" ? t("compactedLocalBuiltin") : t("compactedBanner");
   const wrap = document.createElement("div");
   wrap.className = "compact-divider";
   const row = document.createElement("div");
   row.className = "compact-divider-row";
-  row.textContent = t("compactedBanner");
+  row.textContent = label;
   wrap.append(row);
   if (summaryText) {
     const det = document.createElement("details");
     det.className = "compact-details";
     const sum = document.createElement("summary");
-    sum.textContent = t("compactedBanner");
+    sum.textContent = label;
     const bodyEl = document.createElement("div");
     bodyEl.className = "compact-details-body";
     bodyEl.textContent = summaryText;
@@ -2828,6 +2988,7 @@ function renderActiveAgentChip() {
       agentBtn.classList.remove("active");
     }
     if (agentBtnLabel) agentBtnLabel.textContent = t("specialistLabel");
+    renderCopilotSuggestion();
     return;
   }
   const divInfo = agentDivMap.get(activeAgent.division);
@@ -2860,8 +3021,41 @@ function renderActiveAgentChip() {
   }
   if (agentBtnLabel) agentBtnLabel.textContent = activeAgent.name;
 }
+// Subtle, dismissible `Try $slug` chip from the opt-in local co-pilot; it never
+// edits the prompt or activates a specialist on its own.
+function renderCopilotSuggestion() {
+  if (!agentChipBar || activeAgent || !copilotSuggestion || !copilotPrefs.enabled) return;
+  const sug = copilotSuggestion;
+  const chip = document.createElement("span");
+  chip.className = "agent-chip agent-suggest";
+  chip.title = t("agentSuggestTitle");
+  const tryBtn = document.createElement("button");
+  tryBtn.type = "button";
+  tryBtn.className = "agent-suggest-try";
+  tryBtn.textContent = t("agentSuggestTry", {slug: sug.slug});
+  tryBtn.addEventListener("click", () => {
+    setActiveAgent(sug);
+    prompt.focus();
+  });
+  const rm = document.createElement("button");
+  rm.type = "button";
+  rm.className = "agent-chip-x";
+  rm.setAttribute("aria-label", t("agentSuggestDismiss"));
+  rm.title = t("agentSuggestDismiss");
+  rm.textContent = "×";
+  rm.addEventListener("click", () => {
+    copilotDismissed.add(sug.slug);
+    copilotSuggestion = null;
+    renderActiveAgentChip();
+    prompt.focus();
+  });
+  chip.append(tryBtn, rm);
+  agentChipBar.append(chip);
+  agentChipBar.hidden = false;
+}
 function setActiveAgent(agentObj) {
   activeAgent = agentObj || null;
+  copilotSuggestion = null;
   renderActiveAgentChip();
   if (richTurns.length > 0) persistCurrentChat();
 }
@@ -3014,12 +3208,8 @@ function fitAgentPopoverHeight() {
   const rect = composerEl.getBoundingClientRect();
   const vv = window.visualViewport;
   const vpTop = vv ? vv.offsetTop : 0;
-  const availAbove = Math.floor(rect.top - vpTop - 12);
-  if (availAbove > 80) {
-    agentPop.style.maxHeight = Math.min(340, availAbove) + "px";
-  } else {
-    agentPop.style.maxHeight = "";
-  }
+  const availAbove = Math.floor(rect.top - vpTop - 8);
+  agentPop.style.maxHeight = Math.max(88, Math.min(340, availAbove)) + "px";
 }
 function syncMobileKeyboardState() {
   const vv = window.visualViewport;
@@ -3027,7 +3217,14 @@ function syncMobileKeyboardState() {
   const focused = document.activeElement === prompt;
   const compact = window.innerWidth <= 760 || vpH <= 620;
   const shrunk = vv ? (window.innerHeight - vv.height) > 110 : false;
-  document.body.classList.toggle("kbd-open", Boolean(compact && (focused || shrunk)));
+  const kbdOpen = Boolean(compact && (focused || shrunk));
+  document.body.classList.toggle("kbd-open", kbdOpen);
+  if (vv && kbdOpen && shrunk) {
+    document.documentElement.style.setProperty("--vvh", Math.round(vv.height) + "px");
+    if (window.scrollY !== 0) window.scrollTo(0, 0);
+  } else {
+    document.documentElement.style.removeProperty("--vvh");
+  }
   if (agentMenuOpen) window.requestAnimationFrame(fitAgentPopoverHeight);
 }
 function syncAgentMenuSelection() {
@@ -3062,6 +3259,9 @@ function reset() {
   richTurns = [];
   compactedSummary = null;
   activeAgent = null;
+  copilotEpoch++;
+  copilotSuggestion = null;
+  if (piiGuardResolve) piiGuardResolve("cancel");
   renderActiveAgentChip();
   closeAgentMenu();
   lastResolvedModel = "";
@@ -3087,6 +3287,8 @@ function loadSavedChat(record) {
   activeAgent = (typeof record.agentSlug === "string" && record.agentSlug && agentCatalog)
     ? (agentCatalog.agents.find(a => a.slug === record.agentSlug) || null)
     : null;
+  copilotEpoch++;
+  copilotSuggestion = null;
   renderActiveAgentChip();
   closeAgentMenu();
   currentChatId = record.id;
@@ -3103,7 +3305,7 @@ function loadSavedChat(record) {
   } else {
     for (const item of richTurns) {
       if (item.role === "compaction") {
-        renderCompactDivider(item.content || "");
+        renderCompactDivider(item.content || "", item.local === "webgpu" || item.local === "builtin" ? item.local : "");
       } else if (item.role === "user") {
         turn("user", t("you"), item.content || "");
       } else {
@@ -3114,6 +3316,7 @@ function loadSavedChat(record) {
           renderSourcesBox(sb, item.sources || [], item.provider || "", item.helpers || []);
           r.box.insertBefore(sb, r.text);
         }
+        if (item.copilotWebSkip === true) renderCopilotWebSkipNote(r, null, "");
         renderAssistant(r.text, item.content || "");
         if (item.chipText) {
           createReceiptChip(r.box).finish(item.chipText, item.verified, provFromTurn(item));
@@ -3422,6 +3625,468 @@ async function loadModels() {
   }
 }
 
+/* Opt-in Enhanced (Local GPU) co-pilot: hidden same-origin iframe with strict origin-checked RPC */
+try {
+  const savedCopilot = JSON.parse(window.localStorage.getItem(COPILOT_STORE_KEY) || "null");
+  if (savedCopilot && savedCopilot.enabled === true) {
+    copilotPrefs = {
+      enabled: true,
+      model: COPILOT_MODELS.some(m => m.id === savedCopilot.model) ? savedCopilot.model : COPILOT_MODELS[0].id,
+      download: savedCopilot.download === true,
+    };
+  }
+} catch (_) {}
+function copilotModelInfo(id) {
+  return COPILOT_MODELS.find(m => m.id === id) || COPILOT_MODELS[0];
+}
+function copilotSavePrefs() {
+  try {
+    if (copilotPrefs.enabled) window.localStorage.setItem(COPILOT_STORE_KEY, JSON.stringify(copilotPrefs));
+    else window.localStorage.removeItem(COPILOT_STORE_KEY);
+  } catch (_) {}
+}
+function copilotSanitizeStatus(raw) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  const pick = (v, allowed, fallback) => allowed.includes(v) ? v : fallback;
+  const pr = Number(s.progress);
+  return {
+    tier: pick(s.tier, ["builtin", "webgpu", "heuristic"], "heuristic"),
+    phase: pick(s.phase, ["idle", "loading", "ready"], "idle"),
+    model: typeof s.model === "string" ? s.model : "",
+    progress: Number.isFinite(pr) ? Math.min(1, Math.max(0, pr)) : 0,
+    text: typeof s.text === "string" ? s.text.slice(0, 160) : "",
+    error: typeof s.error === "string" ? s.error.slice(0, 200) : "",
+    builtin: s.builtin === true,
+    webgpu: s.webgpu === true,
+    f16: s.f16 === true,
+  };
+}
+function copilotActive() {
+  return Boolean(copilotPrefs.enabled && copilotFrame && copilotStatus);
+}
+function copilotModelReady() {
+  return copilotActive() && copilotStatus.phase === "ready" && (copilotStatus.tier === "webgpu" || copilotStatus.tier === "builtin");
+}
+function copilotRejectPending(reason) {
+  for (const entry of Array.from(copilotPending.values())) entry.reject(new Error(reason));
+  copilotPending.clear();
+}
+function copilotMount() {
+  if (copilotFrame) return;
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+  frame.setAttribute("aria-hidden", "true");
+  frame.setAttribute("tabindex", "-1");
+  frame.title = "LUCID local co-pilot";
+  frame.hidden = true;
+  frame.style.display = "none";
+  frame.src = COPILOT_PATH;
+  copilotFrame = frame;
+  copilotStatus = null;
+  document.body.append(frame);
+}
+function copilotUnmount() {
+  copilotRejectPending("co-pilot off");
+  if (copilotFrame) copilotFrame.remove();
+  copilotFrame = null;
+  copilotStatus = null;
+}
+function copilotCall(action, payload, timeoutMs, signal) {
+  return new Promise((resolve, reject) => {
+    const target = copilotFrame && copilotFrame.contentWindow;
+    if (!target || !copilotStatus) { reject(new Error("co-pilot unavailable")); return; }
+    if (signal && signal.aborted) { reject(new Error("aborted")); return; }
+    const id = ++copilotSeq;
+    let timer = 0;
+    const onAbort = () => settle(reject, new Error("aborted"));
+    function settle(fn, value) {
+      if (!copilotPending.has(id)) return;
+      copilotPending.delete(id);
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(value);
+    }
+    copilotPending.set(id, {resolve: v => settle(resolve, v), reject: e => settle(reject, e)});
+    timer = setTimeout(() => settle(reject, new Error("timeout")), timeoutMs);
+    if (signal) signal.addEventListener("abort", onAbort, {once: true});
+    target.postMessage({ns: COPILOT_NS, id, action, payload: payload || {}}, window.location.origin);
+  });
+}
+function copilotInit() {
+  copilotCall("init", {model: copilotPrefs.model, allow_download: copilotPrefs.download, prefer_builtin: true}, 5000).catch(() => {});
+}
+window.addEventListener("message", event => {
+  // Only our own hidden same-origin co-pilot frame may talk to this page.
+  if (!copilotFrame || event.source !== copilotFrame.contentWindow || event.origin !== window.location.origin) return;
+  const data = event.data;
+  if (!data || typeof data !== "object" || data.ns !== COPILOT_NS) return;
+  if (data.event === "hello") {
+    copilotStatus = copilotSanitizeStatus(data.status);
+    copilotInit();
+  } else if (data.event === "status") {
+    copilotStatus = copilotSanitizeStatus(data.status);
+    const running = copilotStatus.phase === "ready" && copilotStatus.tier === "webgpu" ? copilotModelInfo(copilotStatus.model) : null;
+    if (running && running.id === copilotStatus.model && running.id !== copilotPrefs.model) {
+      // A cancelled or failed switch keeps the previously consented model running: remember that one.
+      copilotPrefs.model = running.id;
+      copilotPrefs.download = true;
+      copilotSavePrefs();
+    } else if (copilotStatus.phase === "ready" && copilotStatus.error && copilotStatus.tier !== "webgpu" && copilotPrefs.download) {
+      // Never silently retry a failed download on the next page load.
+      copilotPrefs.download = false;
+      copilotSavePrefs();
+    }
+  } else if (data.event === "progress" && copilotStatus) {
+    const pr = Number(data.progress);
+    if (Number.isFinite(pr)) copilotStatus.progress = Math.min(1, Math.max(0, pr));
+    copilotStatus.text = typeof data.text === "string" ? data.text.slice(0, 160) : "";
+  } else if (Number.isSafeInteger(data.id) && copilotPending.has(data.id)) {
+    const entry = copilotPending.get(data.id);
+    if (data.ok === true) entry.resolve(data.result);
+    else entry.reject(new Error(typeof data.error === "string" ? data.error : "co-pilot error"));
+    return;
+  } else {
+    return;
+  }
+  syncCopilotUi();
+});
+function copilotDetect() {
+  if (copilotCaps) return Promise.resolve(copilotCaps);
+  if (copilotCapsPending) return copilotCapsPending;
+  copilotCapsPending = (async () => {
+    const caps = {builtin: false, webgpu: false, f16: false};
+    try {
+      const LM = window.LanguageModel;
+      if (LM && typeof LM.availability === "function") {
+        caps.builtin = (await LM.availability()) === "available";
+      } else if (window.ai && window.ai.languageModel && typeof window.ai.languageModel.capabilities === "function") {
+        caps.builtin = ((await window.ai.languageModel.capabilities()) || {}).available === "readily";
+      }
+    } catch (_) {}
+    const isMobile = Boolean(
+      (navigator.userAgentData && navigator.userAgentData.mobile)
+      || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "")
+      || (window.matchMedia && window.matchMedia("(pointer: coarse)").matches && window.innerWidth < 768)
+    );
+    try {
+      if (!isMobile && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
+        const adapter = await navigator.gpu.requestAdapter();
+        caps.webgpu = Boolean(adapter);
+        caps.f16 = Boolean(adapter && adapter.features && adapter.features.has("shader-f16"));
+      }
+    } catch (_) {}
+    copilotCaps = caps;
+    copilotCapsPending = null;
+    syncCopilotUi();
+    return caps;
+  })();
+  return copilotCapsPending;
+}
+function copilotEffectiveCaps() {
+  if (copilotPrefs.enabled && copilotStatus && copilotStatus.phase !== "idle") {
+    return {builtin: copilotStatus.builtin, webgpu: copilotStatus.webgpu, f16: copilotStatus.f16};
+  }
+  return copilotCaps;
+}
+function syncCopilotUi() {
+  if (!copilotBtn) return;
+  const st = copilotPrefs.enabled ? copilotStatus : null;
+  const loading = Boolean(st && st.phase === "loading");
+  const modelOn = Boolean(st && st.phase === "ready" && (st.tier === "webgpu" || st.tier === "builtin"));
+  const pct = loading ? Math.round(st.progress * 100) : 0;
+  if (copilotBtnLabel) copilotBtnLabel.textContent = loading ? t("copilotShort") + " · " + pct + "%" : t("copilotShort");
+  copilotBtn.setAttribute("aria-pressed", copilotPrefs.enabled ? "true" : "false");
+  copilotBtn.setAttribute("aria-label", loading ? t("copilotTitle") + " · " + pct + "%" : t("copilotTitle"));
+  copilotBtn.classList.toggle("active", modelOn);
+  copilotBtn.title = t("copilotBtnTitle");
+  if (!copilotPanel) return;
+  const caps = copilotEffectiveCaps();
+  const info = copilotModelInfo(copilotPrefs.model);
+  const canDownload = Boolean(caps && caps.webgpu && !caps.builtin);
+  if (copilotCapEl) {
+    copilotCapEl.textContent = !caps ? t("copilotChecking")
+      : caps.builtin ? t("copilotCapBuiltin")
+      : caps.webgpu ? t("copilotCapWebgpu", {mb: info.mb})
+      : t("copilotCapNone");
+    copilotCapEl.classList.toggle("ok", Boolean(caps && (caps.builtin || caps.webgpu)));
+  }
+  if (copilotNoteEl) {
+    copilotNoteEl.textContent = !caps ? ""
+      : caps.builtin ? t("copilotBuiltinNote")
+      : caps.webgpu ? t("copilotDownloadNote", {mb: info.mb, v: COPILOT_WEBLLM_VERSION})
+      : t("copilotNoGpuNote");
+    copilotNoteEl.hidden = !caps;
+  }
+  if (copilotModelEl) {
+    if (copilotModelEl.options.length !== COPILOT_MODELS.length) {
+      copilotModelEl.replaceChildren();
+      for (const m of COPILOT_MODELS) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        copilotModelEl.append(opt);
+      }
+    }
+    COPILOT_MODELS.forEach((m, i) => {
+      copilotModelEl.options[i].textContent = t("copilotModelOpt", {name: m.name, mb: m.mb}) + (m.recommended ? " · " + t("copilotRecommended") : "");
+    });
+    copilotModelEl.value = copilotPrefs.model;
+    copilotModelEl.hidden = !canDownload;
+    copilotModelEl.disabled = loading;
+  }
+  const webgpuForSelection = Boolean(st && st.tier === "webgpu" && st.model === copilotPrefs.model);
+  let enableLabel = "";
+  if (!copilotPrefs.enabled) enableLabel = canDownload ? t("copilotEnableDownload", {mb: info.mb}) : t("copilotEnable");
+  else if (st && st.phase === "ready" && canDownload && !webgpuForSelection) enableLabel = t("copilotDownload", {mb: info.mb});
+  if (copilotEnableBtn) {
+    copilotEnableBtn.hidden = !enableLabel;
+    if (enableLabel) copilotEnableBtn.textContent = enableLabel;
+  }
+  if (copilotCancelBtn) copilotCancelBtn.hidden = !loading;
+  if (copilotDisableBtn) copilotDisableBtn.hidden = !copilotPrefs.enabled;
+  if (copilotProgressRow) copilotProgressRow.hidden = !loading;
+  if (loading) {
+    if (copilotProgressEl) copilotProgressEl.value = pct;
+    if (copilotProgressText) copilotProgressText.textContent = st.text || pct + "%";
+  }
+  if (copilotStateEl) {
+    copilotStateEl.textContent = !copilotPrefs.enabled ? t("copilotStateOff")
+      : !st || st.phase === "idle" ? t("copilotStateStarting")
+      : loading ? t("copilotStateLoading", {model: info.name})
+      : st.tier === "builtin" ? t("copilotStateBuiltin")
+      : st.tier === "webgpu" ? t("copilotStateWebgpu", {model: copilotModelInfo(st.model).name})
+      : st.error === "cancelled" ? t("copilotStateCancelled")
+      : st.error ? t("copilotStateError", {err: st.error})
+      : t("copilotStateRules");
+  }
+}
+function closeCopilotPanel() {
+  if (copilotPanel) copilotPanel.hidden = true;
+  if (copilotBtn) copilotBtn.setAttribute("aria-expanded", "false");
+}
+async function copilotEnable() {
+  const caps = copilotEffectiveCaps() || await copilotDetect();
+  copilotPrefs.enabled = true;
+  // The click follows the size/source disclosure shown in the panel: that is the download consent.
+  copilotPrefs.download = Boolean(caps && caps.webgpu && !caps.builtin);
+  copilotSavePrefs();
+  if (copilotFrame) {
+    if (copilotStatus) copilotInit(); // else the frame's hello will init with these prefs
+  } else {
+    copilotMount();
+  }
+  syncCopilotUi();
+  if (!controller) status.textContent = t("copilotEnabledStatus");
+}
+function copilotDisable() {
+  copilotPrefs = {enabled: false, model: copilotPrefs.model, download: false};
+  copilotSavePrefs();
+  copilotUnmount();
+  copilotSuggestion = null;
+  renderActiveAgentChip();
+  syncCopilotUi();
+  if (!controller) status.textContent = t("copilotDisabledStatus");
+}
+async function copilotWipeStores() {
+  let removed = 0;
+  try {
+    if (window.caches) {
+      for (const key of await window.caches.keys()) {
+        if (key.startsWith("webllm/") && await window.caches.delete(key)) removed++;
+      }
+    }
+  } catch (_) {}
+  try {
+    if (window.indexedDB && typeof window.indexedDB.databases === "function") {
+      for (const db of await window.indexedDB.databases()) {
+        if (!db || typeof db.name !== "string" || !db.name.startsWith("webllm/")) continue;
+        await new Promise(resolve => {
+          const req = window.indexedDB.deleteDatabase(db.name);
+          req.onsuccess = req.onerror = req.onblocked = () => resolve();
+        });
+        removed++;
+      }
+    }
+  } catch (_) {}
+  return removed;
+}
+async function copilotWipe() {
+  if (copilotWipeBtn) copilotWipeBtn.disabled = true;
+  copilotPrefs.download = false;
+  copilotSavePrefs();
+  try {
+    if (copilotActive()) await copilotCall("wipe_cache", {}, 15000);
+    else await copilotWipeStores();
+  } catch (_) {
+    await copilotWipeStores();
+  }
+  if (copilotWipeBtn) copilotWipeBtn.disabled = false;
+  syncCopilotUi();
+  if (!controller) status.textContent = t("copilotWiped");
+}
+if (copilotBtn && copilotPanel) {
+  copilotBtn.addEventListener("click", e => {
+    e.stopPropagation();
+    if (!copilotPanel.hidden) {
+      closeCopilotPanel();
+      return;
+    }
+    closeModelMenu();
+    closeAgentMenu();
+    closeKeyPop();
+    if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
+    copilotPanel.hidden = false;
+    copilotBtn.setAttribute("aria-expanded", "true");
+    syncCopilotUi();
+    copilotDetect(); // device probe only after the user opens the panel
+  });
+}
+if (copilotEnableBtn) copilotEnableBtn.addEventListener("click", copilotEnable);
+if (copilotDisableBtn) copilotDisableBtn.addEventListener("click", copilotDisable);
+if (copilotWipeBtn) copilotWipeBtn.addEventListener("click", copilotWipe);
+if (copilotCancelBtn) {
+  copilotCancelBtn.addEventListener("click", () => {
+    copilotPrefs.download = false;
+    copilotSavePrefs();
+    if (copilotActive()) copilotCall("cancel", {}, 10000).catch(() => {});
+  });
+}
+if (copilotModelEl) {
+  copilotModelEl.addEventListener("change", () => {
+    if (!COPILOT_MODELS.some(m => m.id === copilotModelEl.value)) return;
+    copilotPrefs.model = copilotModelEl.value;
+    if (copilotPrefs.enabled) copilotSavePrefs();
+    syncCopilotUi();
+  });
+}
+
+/* Pre-send PII & secret guard (opt-in co-pilot only; scan runs inside this browser) */
+function showPiiGuard(scan) {
+  return new Promise(resolve => {
+    if (!piiGuard || !piiGuardList) { resolve("send"); return; }
+    if (piiGuardResolve) piiGuardResolve("cancel");
+    piiGuardList.replaceChildren();
+    const shown = scan.findings.slice(0, 6);
+    for (const f of shown) {
+      const li = document.createElement("li");
+      const label = document.createElement("span");
+      label.textContent = f && typeof f.label === "string" ? f.label : String((f && f.type) || "");
+      const preview = document.createElement("span");
+      preview.className = "pii-preview";
+      preview.textContent = f && typeof f.preview === "string" ? f.preview : "";
+      li.append(label, document.createTextNode(" "), preview);
+      if (f && f.confirmed === true) {
+        const note = document.createElement("span");
+        note.className = "pii-confirmed";
+        note.textContent = " · " + t("piiConfirmed");
+        li.append(note);
+      }
+      piiGuardList.append(li);
+    }
+    const total = Number.isInteger(scan.total) ? scan.total : scan.findings.length;
+    if (total > shown.length) {
+      const more = document.createElement("li");
+      more.className = "pii-more";
+      more.textContent = t("piiMore", {n: total - shown.length});
+      piiGuardList.append(more);
+    }
+    closeCopilotPanel();
+    piiGuard.hidden = false;
+    piiGuardResolve = choice => {
+      piiGuardResolve = null;
+      piiGuard.hidden = true;
+      piiGuardList.replaceChildren();
+      resolve(choice);
+    };
+    piiRedactBtn?.focus();
+  });
+}
+if (piiRedactBtn) piiRedactBtn.addEventListener("click", () => piiGuardResolve && piiGuardResolve("redact"));
+if (piiSendBtn) piiSendBtn.addEventListener("click", () => piiGuardResolve && piiGuardResolve("send"));
+if (piiCancelBtn) piiCancelBtn.addEventListener("click", () => piiGuardResolve && piiGuardResolve("cancel"));
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  if (piiGuardResolve) {
+    e.preventDefault();
+    piiGuardResolve("cancel");
+  } else if (copilotPanel && !copilotPanel.hidden) {
+    closeCopilotPanel();
+  }
+});
+
+/* Smart search triage & $agent suggestion (bounded; never blocks a turn > COPILOT_TRIAGE_MS) */
+function copilotAgentCandidates(text) {
+  if (!agentCatalog || !Array.isArray(agentCatalog.agents) || activeAgent) return [];
+  const words = Array.from(new Set((String(text).toLowerCase().match(/[a-z][a-z0-9]{2,}/g) || []).slice(0, 200)));
+  if (!words.length) return [];
+  const hit = part => words.some(w => w === part || (w.length >= 4 && part.startsWith(w)) || (part.length >= 4 && w.startsWith(part)));
+  const scored = [];
+  for (const a of agentCatalog.agents) {
+    if (!a || typeof a.slug !== "string" || copilotDismissed.has(a.slug)) continue;
+    const parts = a.slug.split("-").filter(p => p.length >= 3);
+    let hits = 0, specific = 0;
+    for (const p of parts) {
+      if (!hit(p)) continue;
+      hits++;
+      if (!COPILOT_GENERIC_PARTS.has(p)) specific++;
+    }
+    if (!specific) continue;
+    scored.push({a, score: specific * 100 + hits * 10 + (a.featured ? 5 : 0), full: parts.length >= 2 && hits === parts.length});
+  }
+  scored.sort((x, y) => (y.score - x.score) || x.a.slug.localeCompare(y.a.slug));
+  return scored.slice(0, 6).map(({a, full}) => ({
+    slug: a.slug, name: String(a.name || ""), vibe: String(a.vibe || a.description || "").slice(0, 140), full,
+  }));
+}
+async function copilotTriage(content, webOn) {
+  try {
+    const turns = history.slice(-6).map(m => ({role: m.role, content: String(m.content || "").slice(0, 600)}));
+    const result = await copilotCall("triage", {
+      prompt: content.slice(0, 4000),
+      turns,
+      web_enabled: webOn,
+      candidates: copilotAgentCandidates(content),
+      budget_ms: COPILOT_TRIAGE_MS - 200,
+    }, COPILOT_TRIAGE_MS);
+    return result && typeof result === "object" ? result : null;
+  } catch (_) {
+    return null;
+  }
+}
+function applyCopilotSuggestion(tri, epoch) {
+  if (epoch !== copilotEpoch || !copilotPrefs.enabled) return;
+  const slug = tri && typeof tri.suggested_agent === "string" ? tri.suggested_agent : "";
+  copilotSuggestion = slug && !activeAgent && agentCatalog && !copilotDismissed.has(slug)
+    ? (agentCatalog.agents.find(a => a.slug === slug) || null)
+    : null;
+  renderActiveAgentChip();
+}
+function renderCopilotWebSkipNote(reply, userTurn, content) {
+  const note = document.createElement("p");
+  note.className = "web-note";
+  note.append(document.createTextNode(t("copilotSkippedWeb")));
+  if (userTurn) {
+    // Override: re-run this (latest) turn with web search forced on.
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "copilot-inline-btn";
+    again.textContent = t("copilotSearchAnyway");
+    again.addEventListener("click", () => {
+      if (controller || preflight || transcript.lastElementChild !== reply.box) return;
+      const h = history.length;
+      if (h >= 2 && history[h - 2].role === "user" && history[h - 2].content === content) history.splice(h - 2, 2);
+      const r = richTurns.length;
+      if (r >= 2 && richTurns[r - 2].role === "user" && richTurns[r - 2].content === content) richTurns.splice(r - 2, 2);
+      userTurn.box.remove();
+      reply.box.remove();
+      persistCurrentChat();
+      forceWebNextTurn = true;
+      chat(content);
+    });
+    note.append(document.createTextNode(" "), again);
+  }
+  reply.box.insertBefore(note, reply.text);
+}
+
 function countChars(msgs) {
   let n = 0;
   for (const m of msgs) n += Array.from(m.content || "").length;
@@ -3460,19 +4125,50 @@ async function maybeAutoCompact(userContent, requestedModel, preferredModel, sig
 
   const compactEnd = history.length - keepRecentMessages;
   if (compactEnd <= startIdx) return;
+  const EXCERPT_BUDGET = 22000;
   const excerptLines = [];
+  let excerptChars = 0;
   if (compactedSummary && compactedSummary.text) {
-    excerptLines.push("Previous summary:\n" + compactedSummary.text);
+    const prevBlock = "Previous summary:\n" + compactedSummary.text;
+    excerptLines.push(prevBlock);
+    excerptChars += Array.from(prevBlock).length;
   }
+  let actualCompactEnd = startIdx;
   for (let i = startIdx; i < compactEnd; i++) {
     const m = history[i];
     const who = m.role === "user" ? "User" : "Assistant";
     const body = (m.content || "").trim();
-    if (body) excerptLines.push(who + ": " + (body.length > 2400 ? body.slice(0, 2400) + "…" : body));
+    if (!body) {
+      actualCompactEnd = i + 1;
+      continue;
+    }
+    const line = who + ": " + (body.length > 2400 ? body.slice(0, 2400) + "…" : body);
+    const lineLen = Array.from(line).length + (excerptLines.length ? 2 : 0);
+    if (actualCompactEnd > startIdx && excerptChars + lineLen > EXCERPT_BUDGET) break;
+    excerptLines.push(line);
+    excerptChars += lineLen;
+    actualCompactEnd = i + 1;
   }
+  if (actualCompactEnd <= startIdx) return;
   let excerpt = excerptLines.join("\n\n");
-  if (Array.from(excerpt).length > 22000) {
-    excerpt = Array.from(excerpt).slice(-22000).join("");
+  if (Array.from(excerpt).length > EXCERPT_BUDGET) {
+    excerpt = Array.from(excerpt).slice(0, EXCERPT_BUDGET).join("");
+  }
+  // Opt-in co-pilot: summarize 100% locally first; fall back to server `compact: true`.
+  if (copilotModelReady()) {
+    status.textContent = t("compactingLocal");
+    let local = null;
+    try {
+      local = await copilotCall("compact", {excerpt, budget_ms: COPILOT_COMPACT_MS}, COPILOT_COMPACT_MS + 3000, signal);
+    } catch (_) {}
+    if (signal.aborted) return;
+    const localText = local && local.local === true && typeof local.summary === "string"
+      ? local.summary.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
+      : "";
+    if (localText.length >= 24) {
+      applyCompaction(localText, actualCompactEnd, local.tier === "builtin" ? "builtin" : "webgpu");
+      return;
+    }
   }
   status.textContent = t("compacting");
   try {
@@ -3515,26 +4211,33 @@ async function maybeAutoCompact(userContent, requestedModel, preferredModel, sig
     }
     // Strip any model <think>...</think> block from the compaction summary.
     const cleanSummary = summaryText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-    if (!failed && cleanSummary.length >= 24) {
-      const capped = Array.from(cleanSummary).slice(0, 4000).join("");
-      compactedSummary = {text: capped, coveredCount: compactEnd};
-      richTurns.push({role: "compaction", content: capped});
-      renderCompactDivider(capped);
-      scrollToBottom(false);
-      persistCurrentChat();
-    }
+    if (!failed && cleanSummary.length >= 24) applyCompaction(cleanSummary, actualCompactEnd, "");
   } catch (_) {
     // Graceful fallback: buildWireMessages will trim oldest turns cleanly.
   }
 }
+function applyCompaction(summaryText, compactEnd, localTier) {
+  const capped = Array.from(summaryText).slice(0, 4000).join("");
+  compactedSummary = {text: capped, coveredCount: compactEnd};
+  const record = {role: "compaction", content: capped};
+  if (localTier) record.local = localTier;
+  richTurns.push(record);
+  renderCompactDivider(capped, localTier);
+  scrollToBottom(false);
+  persistCurrentChat();
+}
 
-async function chat() {
-  if (send.disabled) return;
+async function chat(overrideContent = null) {
+  const fromOverride = typeof overrideContent === "string";
+  if ((!fromOverride && send.disabled) || controller || preflight) return;
+  const forceWeb = forceWebNextTurn;
+  forceWebNextTurn = false;
   closeModelMenu();
   closeAgentMenu();
   if (webKeyPanel) { webKeyPanel.hidden = true; webKeyBtn?.setAttribute("aria-expanded", "false"); }
   closeKeyPop();
-  let content = prompt.value.trim();
+  closeCopilotPanel();
+  let content = (fromOverride ? overrideContent : prompt.value).trim();
   // Support direct leading `$slug ...` invocation even without clicking the popover.
   if (agentCatalog && content.startsWith("$")) {
     const m = content.match(/^\$([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+([\s\S]*))?$/);
@@ -3564,6 +4267,35 @@ async function chat() {
   const isAutoSelection = model.value === AUTO_MODEL || !model.value;
   const pinnedInfo = isAutoSelection ? null : catalogModels.find(m => m.id === model.value) || null;
   if (!catalogModels.length || (!isAutoSelection && !pinnedInfo)) return;
+  // Opt-in pre-send PII & secret guard: scanned inside this browser before anything leaves it.
+  if (copilotActive() && content !== copilotApprovedText) {
+    preflight = true;
+    prompt.readOnly = true;
+    updateControls();
+    status.textContent = t("copilotScanning");
+    let scan = null;
+    try { scan = await copilotCall("scan_pii", {text: content}, COPILOT_SCAN_MS); } catch (_) {}
+    const flagged = Boolean(scan && Array.isArray(scan.findings) && scan.findings.length > 0);
+    const choice = flagged ? await showPiiGuard(scan) : "send";
+    preflight = false;
+    prompt.readOnly = false;
+    status.textContent = "";
+    updateControls();
+    if (choice === "cancel") {
+      status.textContent = t("piiCancelled");
+      prompt.focus();
+      return;
+    }
+    if (choice === "redact" && typeof scan.redacted_text === "string" && scan.redacted_text.trim()) {
+      content = scan.redacted_text.trim();
+      if (Array.from(content).length > textLimit) {
+        status.textContent = t("promptTooLongSingle");
+        return;
+      }
+    } else if (flagged) {
+      copilotApprovedText = content;
+    }
+  }
   transcript.querySelector(".empty")?.remove();
   const requestedModel = isAutoSelection ? "auto" : pinnedInfo.id;
   const preferredModel = isAutoSelection ? lastResolvedModel : "";
@@ -3571,11 +4303,34 @@ async function chat() {
   const label = specialist
     ? (isAutoSelection ? specialist.name : pinnedInfo.name + " · " + specialist.name)
     : (isAutoSelection ? "LUCID" : pinnedInfo.name);
-  const useWeb = webEnabled;
+  let useWeb = webEnabled || forceWeb;
+  let searchQuery = "", webSkippedByCopilot = false;
+  for (const old of transcript.querySelectorAll(".copilot-inline-btn")) old.remove();
   controller = new AbortController();
-  prompt.value = "";
-  resizePrompt();
+  if (!fromOverride) {
+    prompt.value = "";
+    resizePrompt();
+  }
   updateControls();
+  const hasExplicitHttpsUrl = /https:\/\/[^\s<>"'`]+/i.test(content);
+  // Opt-in smart search triage + query rewrite (bounded) and a non-blocking $agent hint.
+  if (copilotActive() && !forceWeb && (useWeb || (!specialist && agentCatalog))) {
+    const epoch = copilotEpoch;
+    const triaged = copilotTriage(content, useWeb);
+    if (useWeb) {
+      status.textContent = t("copilotTriaging");
+      const tri = await triaged;
+      if (tri && tri.needs_web === false && !hasExplicitHttpsUrl) {
+        useWeb = false;
+        webSkippedByCopilot = true;
+      } else if (tri && typeof tri.search_query === "string" && !hasExplicitHttpsUrl) {
+        searchQuery = tri.search_query.trim().slice(0, 240);
+      }
+      applyCopilotSuggestion(tri, epoch);
+    } else {
+      triaged.then(tri => applyCopilotSuggestion(tri, epoch));
+    }
+  }
   await maybeAutoCompact(content, requestedModel, preferredModel, controller.signal);
   if (controller.signal.aborted) {
     controller = null;
@@ -3592,6 +4347,7 @@ async function chat() {
   sourcesBox.className = "sources";
   sourcesBox.hidden = true;
   reply.box.insertBefore(sourcesBox, reply.text);
+  if (webSkippedByCopilot) renderCopilotWebSkipNote(reply, userTurn, content);
   const receipt = createReceiptChip(reply.box);
   receipt.setStatus(useWeb ? t("searchingWebChip") : t("streamingPendingChip"));
   scrollToBottom(true);
@@ -3691,6 +4447,7 @@ async function chat() {
             role:"assistant", label, content:rawReply, sources:capturedSources, provider:capturedProvider, helpers:capturedHelpers,
             chipText:finalChipText, verified:finalVerified, verification:prov.verification, resolvedModel:prov.resolvedModel,
             queueWaitMs:prov.queueWaitMs, ttftMs:prov.ttftMs, generationMs:prov.generationMs, latencyMs:prov.latencyMs,
+            ...(webSkippedByCopilot ? {copilotWebSkip: true} : {}),
           }
         );
         status.textContent = "";
@@ -3705,6 +4462,7 @@ async function chat() {
       reqHeaders["X-Lucid-Search-Key"] = searchKey;
     }
     const chatPayload = {model:requestedModel, messages, web_search:useWeb};
+    if (useWeb && searchQuery) chatPayload.search_query = searchQuery;
     if (preferredModel) chatPayload.preferred_model = preferredModel;
     if (specialist) chatPayload.agent = specialist.slug;
     const res = await fetch("/api/gateway/chat", {
@@ -3816,6 +4574,7 @@ function closeKeyPop() {
 }
 function openKeySettingsPanel() {
   closeKeyPop();
+  closeCopilotPanel();
   if (!webKeyPanel) return;
   webKeyPanel.hidden = false;
   webKeyBtn?.setAttribute("aria-expanded", "true");
@@ -4159,6 +4918,7 @@ function connectCatalogEvents() {
 applyI18n();
 loadAgents();
 connectCatalogEvents();
+if (copilotPrefs.enabled) copilotMount(); // only for users who explicitly opted in earlier
 }
 </script>
 </body>

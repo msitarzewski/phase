@@ -4,7 +4,7 @@
 # Creates compressed CPIO initramfs archives
 #
 
-set -e
+set -euo pipefail
 
 #------------------------------------------------------------------------------
 # Color Output
@@ -80,21 +80,20 @@ done
 #------------------------------------------------------------------------------
 
 install_busybox_symlinks() {
-    local busybox_path="$1"
-    local bin_dir="$2"
+    local bin_dir="$1"
 
     info "Installing BusyBox symlinks..."
 
     # Common busybox applets needed for boot
     local applets=(
         # Shell
-        sh ash
+        sh ash uname date touch mktemp find insmod modprobe dmesg
         # Core utils
         ls cat echo cp mv rm mkdir rmdir ln pwd basename dirname
         # File operations
         head tail wc grep sed awk cut sort uniq tr
         # System
-        mount umount losetup sync
+        mount umount losetup sync chmod chown mknod switch_root stat mountpoint
         # Process
         ps kill sleep
         # Network
@@ -104,7 +103,7 @@ install_busybox_symlinks() {
         # Archive
         tar cpio
         # Misc
-        true false test [ env clear reset
+        true false test '[' env clear reset
         # DHCP
         udhcpc
     )
@@ -112,7 +111,8 @@ install_busybox_symlinks() {
     local count=0
     for applet in "${applets[@]}"; do
         if [[ ! -e "${bin_dir}/${applet}" ]]; then
-            ln -sf busybox "${bin_dir}/${applet}" 2>/dev/null && ((count++)) || true
+            ln -sf busybox "${bin_dir}/${applet}"
+            count=$((count + 1))
         fi
     done
 
@@ -126,11 +126,10 @@ install_busybox_symlinks() {
 build_initramfs() {
     info "Building initramfs for ${ARCH}..."
 
-    # Create temporary working directory and sibling CPIO staging file
+    # Stage outside the output directory.
     WORK_DIR=$(mktemp -d)
-    CPIO_FILE=$(mktemp)
     cleanup_initramfs() {
-        rm -rf "${WORK_DIR:-}" "${CPIO_FILE:-}"
+        rm -rf "${WORK_DIR:-}"
     }
     trap cleanup_initramfs EXIT
 
@@ -138,14 +137,14 @@ build_initramfs() {
     info "Work directory: $work_dir"
 
     # Copy source to work directory
-    cp -a "$INITRAMFS_SRC"/* "$work_dir/" 2>/dev/null || true
+    cp -a "$INITRAMFS_SRC/." "$work_dir/"
 
     # Ensure init is executable
     if [[ -f "$work_dir/init" ]]; then
         chmod +x "$work_dir/init"
         ok "Init script found and made executable"
     else
-        warn "No init script found in $INITRAMFS_SRC"
+        fail "No init script found in $INITRAMFS_SRC"
     fi
 
     # Create essential directories
@@ -154,15 +153,19 @@ build_initramfs() {
     # Install busybox symlinks if busybox exists
     if [[ "$INSTALL_BUSYBOX" == "true" ]]; then
         # Check for busybox in work dir or try to copy from host
+        if [[ -n "${BUSYBOX:-}" ]]; then
+            cp "$BUSYBOX" "$work_dir/bin/busybox"
+            chmod +x "$work_dir/bin/busybox"
+        fi
         if [[ -f "$work_dir/bin/busybox" ]]; then
-            install_busybox_symlinks "$work_dir/bin/busybox" "$work_dir/bin"
+            install_busybox_symlinks "$work_dir/bin"
         elif command -v busybox &>/dev/null; then
             local host_busybox
             host_busybox=$(command -v busybox)
-            if file "$host_busybox" | grep -q "statically linked"; then
+            if [[ $(file "$host_busybox") == *"statically linked"* ]]; then
                 cp "$host_busybox" "$work_dir/bin/busybox"
                 chmod +x "$work_dir/bin/busybox"
-                install_busybox_symlinks "$work_dir/bin/busybox" "$work_dir/bin"
+                install_busybox_symlinks "$work_dir/bin"
             else
                 warn "Host busybox is not static, skipping copy"
             fi
@@ -171,25 +174,60 @@ build_initramfs() {
         fi
     fi
 
-    # Create device nodes (these will be overwritten by devtmpfs but needed for init)
-    if [[ $EUID -eq 0 ]]; then
-        mknod -m 622 "$work_dir/dev/console" c 5 1 2>/dev/null || true
-        mknod -m 666 "$work_dir/dev/null"    c 1 3 2>/dev/null || true
-        mknod -m 666 "$work_dir/dev/zero"    c 1 5 2>/dev/null || true
-        mknod -m 666 "$work_dir/dev/tty"     c 5 0 2>/dev/null || true
-    else
-        warn "Not root, skipping device node creation"
-    fi
+    # BSD cpio lacks --reproducible. Write the same Linux newc headers
+    # everywhere, including early device nodes without mknod or privileges.
+    local epoch=${SOURCE_DATE_EPOCH:-$(git -C "$BOOT_DIR" log -1 --format=%ct 2>/dev/null || echo 0)}
+    mkdir -p "$work_dir/etc/phase"
+    printf '%s\n' "$epoch" > "$work_dir/etc/phase/not-before"
+    python3 - "$work_dir" "$OUTPUT" "$epoch" <<'PYTHON'
+import gzip
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
 
-    # Create deterministic CPIO archive outside work_dir so cpio never includes it
-    info "Creating CPIO archive..."
-    local cpio_file="$CPIO_FILE"
+root, output = map(Path, sys.argv[1:3])
+epoch = int(sys.argv[3])
+if not 0 <= epoch <= 0xffffffff:
+    sys.exit("SOURCE_DATE_EPOCH outside newc range")
 
-    (cd "$work_dir" && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --quiet > "$cpio_file")
+nodes = {"dev/console": (0o600, 5, 1), "dev/null": (0o666, 1, 3),
+         "dev/zero": (0o666, 1, 5), "dev/tty": (0o666, 5, 0)}
+paths = {p.relative_to(root).as_posix() for p in root.rglob("*")}
 
-    # Compress with gzip (omit mtime header for reproducibility)
-    info "Compressing with gzip..."
-    gzip -9 -n -c "$cpio_file" > "$OUTPUT"
+def entry(stream, ino, name, mode, size, major=0, minor=0):
+    path = os.fsencode(name) + b"\0"
+    fields = (ino, mode, 0, 0, 1, epoch, size, 0, 0, major, minor, len(path), 0)
+    if size > 0xffffffff:
+        sys.exit("File too large for newc: " + name)
+    header = b"070701" + b"".join(b"%08x" % value for value in fields)
+    stream.write(header + path + bytes(-(len(header) + len(path)) % 4))
+
+with output.open("wb") as out, gzip.GzipFile(filename="", fileobj=out, mode="wb", mtime=0) as archive:
+    for ino, name in enumerate(sorted(paths.union(nodes)), 1):
+        if name in nodes:
+            perm, major, minor = nodes[name]
+            entry(archive, ino, name, stat.S_IFCHR | perm, 0, major, minor)
+            continue
+        path = root / name
+        metadata = path.lstat()
+        if stat.S_ISDIR(metadata.st_mode):
+            entry(archive, ino, name, stat.S_IFDIR | 0o755, 0)
+        elif stat.S_ISLNK(metadata.st_mode):
+            target = os.fsencode(os.readlink(path))
+            entry(archive, ino, name, stat.S_IFLNK | 0o777, len(target))
+            archive.write(target + bytes(-len(target) % 4))
+        elif stat.S_ISREG(metadata.st_mode):
+            perm = 0o755 if metadata.st_mode & 0o111 else 0o644
+            entry(archive, ino, name, stat.S_IFREG | perm, metadata.st_size)
+            with path.open("rb") as src:
+                shutil.copyfileobj(src, archive)
+            archive.write(bytes(-metadata.st_size % 4))
+        else:
+            sys.exit("Unsupported initramfs entry: " + name)
+    entry(archive, 0, "TRAILER!!!", 0, 0)
+PYTHON
 
     # Report results
     local size

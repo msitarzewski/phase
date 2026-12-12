@@ -1,5 +1,5 @@
 #!/bin/bash
-# download-kernel.sh - Download pre-built kernels from Alpine Linux
+# download-kernel.sh - Pinned Debian VM inputs or historical Alpine USB kernel
 # Part of Phase Boot - minimal bootloader system
 
 set -e
@@ -15,11 +15,13 @@ NC='\033[0m' # No Color
 ARCH="x86_64"
 OUTPUT_DIR="$(dirname "$0")/../build/kernel"
 VERSION="edge"
+VM=false
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --vm) VM=true; shift ;;
         --arch)
             ARCH="$2"
             shift 2
@@ -35,11 +37,13 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             echo "Usage: $0 [OPTIONS]"
             echo ""
-            echo "Download pre-built kernels from Alpine Linux"
+            echo "Download pre-built kernels for Phase Boot"
             echo ""
             echo "Options:"
             echo "  --arch ARCH       Architecture: x86_64 or arm64 (default: x86_64)"
             echo "  --output DIR      Output directory (default: ../build/kernel)"
+            echo "  --vm              Pinned Debian kernel, BusyBox, block driver and EFI loader"
+            echo "                    PHASE_VM_PACKAGES can point to a local directory of .debs"
             echo "  --version VER     Alpine version: edge, v3.19, etc (default: edge)"
             echo "  -h, --help        Show this help message"
             echo ""
@@ -70,6 +74,67 @@ case "$ARCH" in
         exit 1
         ;;
 esac
+
+# The VM profile is independent of the old USB downloader below. Hashes are
+# from the authenticated Debian trixie and trixie-security package indexes.
+if [[ "$VM" == true ]]; then
+    set -eu
+    case "$ARCH" in
+        x86_64)
+            deb_arch=amd64
+            efi=x64
+            kernel_sha=1f4a33ce7871990e4a02c01a2e2673e8d59168c49ef3769ee8c2bff6c47df3f6
+            busybox_sha=598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53
+            efi_sha=390ecdcef9bbb753f51bb6d8f696bdae2f1dbedde7239c49ccb2512f137a8933
+            ;;
+        arm64)
+            deb_arch=arm64
+            efi=aa64
+            kernel_sha=92c28ac25398021a3b20cf61b0dd04ccfde42d0987e5a0026608ffe4245495fb
+            busybox_sha=c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c
+            efi_sha=0e4529d9a72b35c31f34151ef8a0df20f322cfef679f4f5439394e60505b91a2
+            ;;
+    esac
+    mkdir -p "$OUTPUT_DIR"
+    stage=$(mktemp -d "$OUTPUT_DIR/.vm.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    vm_package() {
+        local path=$1 expected=$2 pkg
+        pkg=${path##*/}
+        if [[ -n ${PHASE_VM_PACKAGES:-} ]]; then
+            # apt-get download includes the encoded epoch on busybox packages.
+            if [[ ! -f "$PHASE_VM_PACKAGES/$pkg" && $pkg == busybox-static_* ]]; then
+                pkg=${pkg/busybox-static_/busybox-static_1%3a}
+            fi
+            cp "$PHASE_VM_PACKAGES/$pkg" "$stage/package.deb"
+        else
+            curl -fsSL --proto '=https' --proto-redir '=https' \
+                "https://deb.debian.org/$path" -o "$stage/package.deb"
+        fi
+        (
+            cd "$stage"
+            if command -v sha256sum >/dev/null; then
+                printf '%s  package.deb\n' "$expected" | sha256sum -c -
+            else
+                printf '%s  package.deb\n' "$expected" | shasum -a 256 -c -
+            fi
+        )
+        ar -p "$stage/package.deb" data.tar.xz > "$stage/data.tar.xz"
+    }
+
+    kernel="6.12.121+deb13-cloud-$deb_arch"
+    vm_package "debian-security/pool/updates/main/l/linux-signed-$deb_arch/linux-image-${kernel}_6.12.121-1_${deb_arch}.deb" "$kernel_sha"
+    tar -xJOf "$stage/data.tar.xz" "./boot/vmlinuz-$kernel" > "$stage/$KERNEL_NAME"
+    tar -xJOf "$stage/data.tar.xz" "./usr/lib/modules/$kernel/kernel/drivers/block/virtio_blk.ko.xz" > "$stage/virtio_blk.ko.xz"
+    vm_package "debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_${deb_arch}.deb" "$busybox_sha"
+    tar -xJOf "$stage/data.tar.xz" ./usr/bin/busybox > "$stage/busybox"
+    chmod +x "$stage/busybox"
+    vm_package "debian/pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_${deb_arch}.deb" "$efi_sha"
+    tar -xJOf "$stage/data.tar.xz" "./usr/lib/systemd/boot/efi/systemd-boot$efi.efi" > "$stage/loader.efi"
+    mv "$stage/$KERNEL_NAME" "$stage/virtio_blk.ko.xz" "$stage/busybox" "$stage/loader.efi" "$OUTPUT_DIR/"
+    echo "Verified $kernel VM inputs in $OUTPUT_DIR"
+    exit 0
+fi
 
 echo -e "${BLUE}Phase Boot Kernel Downloader${NC}"
 echo -e "${BLUE}============================${NC}"
@@ -172,7 +237,6 @@ tar -xzf APKINDEX.tar.gz APKINDEX 2>/dev/null || {
 
 # Find the linux-lts package name
 KERNEL_PKG=$(grep -A20 "^P:linux-lts$" APKINDEX | grep "^V:" | head -1 | cut -d: -f2)
-KERNEL_REL=$(grep -A20 "^P:linux-lts$" APKINDEX | grep "^V:" | head -1 | cut -d- -f3)
 
 if [ -z "$KERNEL_PKG" ]; then
     echo -e "${RED}Error: Could not find linux-lts package${NC}"
@@ -228,8 +292,6 @@ echo -e "${GREEN}✓ Kernel extracted: $KERNEL_NAME${NC}"
 echo ""
 echo -e "${BLUE}Downloading kernel modules...${NC}"
 
-# Find linux-lts package for modules
-MODULES_PKG="linux-lts-${KERNEL_PKG}.apk"
 # Already downloaded as KERNEL_APK, so we extract modules
 
 mkdir -p modules-extract
@@ -239,7 +301,7 @@ tar -xzf "../$KERNEL_APK" 2>/dev/null || true
 # Copy modules if they exist
 if [ -d "lib/modules" ]; then
     mkdir -p ../modules
-    cp -r lib/modules/* ../modules/ 2>/dev/null || true
+    cp -R lib/modules/* ../modules/ 2>/dev/null || true
     echo -e "${GREEN}✓ Modules extracted${NC}"
 else
     echo -e "${YELLOW}Note: No modules found in package${NC}"

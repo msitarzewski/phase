@@ -175,7 +175,6 @@ create_image() {
 format_partitions() {
     if [[ $EUID -ne 0 ]]; then
         warn "Not running as root, skipping filesystem creation"
-        warn "Run 'sudo $0 $*' to format partitions"
         return 0
     fi
 
@@ -196,7 +195,7 @@ format_partitions() {
     # Format ESP as FAT32
     if [[ -e "${loop_dev}p1" ]]; then
         info "Formatting ESP as FAT32..."
-        mkfs.vfat -F 32 -n "PHASEEFI" "${loop_dev}p1"
+        mkfs.vfat -F 32 -n "PHASE_ESP" "${loop_dev}p1"
         ok "Formatted ESP"
     fi
 
@@ -206,7 +205,7 @@ format_partitions() {
     # Format Cache as ext4
     if [[ -e "${loop_dev}p3" ]]; then
         info "Formatting Cache as ext4..."
-        mkfs.ext4 -L "PHASECACHE" -q "${loop_dev}p3"
+        mkfs.ext4 -L "PHASE_CACHE" -q "${loop_dev}p3"
         ok "Formatted Cache"
     fi
 

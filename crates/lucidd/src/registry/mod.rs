@@ -62,7 +62,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -4372,8 +4372,7 @@ fn materialize_gguf(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let blob_id = hash_open_gguf(&mut file, size_bytes)?;
-    file.rewind()?;
-    let installed = artifact_store.install_blob(&mut file, &blob_id, size_bytes)?;
+    let installed = artifact_store.install_blob_from_path(&source.path, &blob_id, size_bytes)?;
     if GgufFileStamp::from_metadata(&file.metadata()?)? != source.stamp
         || GgufFileKey::inspect(&source.path)? != source
     {

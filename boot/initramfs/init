@@ -7,166 +7,83 @@
 # needed to bootstrap the Phase network discovery system.
 #
 
-# Don't use set -e - handle errors gracefully
-# set -e
-
-#------------------------------------------------------------------------------
-# Configuration & Defaults
-#------------------------------------------------------------------------------
-
 PHASE_VERSION="0.1.0-M3"
-SCRIPTS_DIR="/scripts"
-PHASE_MODE="internet"
-PHASE_CHANNEL="stable"
-PHASE_CACHE="true"
-PHASE_NOWRITE="false"
-PHASE_PROVIDER=""  # Direct provider URL (e.g., http://192.168.2.1:8080)
+SCRIPTS_DIR=/scripts
+ROOT_KEY=/etc/phase/root.pub
+NOT_BEFORE_FILE=/etc/phase/not-before
+BOOT_DIR=/run/phase-boot
 
-#------------------------------------------------------------------------------
-# Mount Essential Filesystems
-#------------------------------------------------------------------------------
-
-mount_essential() {
-    # Create mount points if they don't exist
-    [ -d /proc ] || mkdir -p /proc
-    [ -d /sys ]  || mkdir -p /sys
-    [ -d /dev ]  || mkdir -p /dev
-    [ -d /run ]  || mkdir -p /run
-    [ -d /tmp ]  || mkdir -p /tmp
-
-    # /proc - Process information pseudo-filesystem
-    mount -t proc proc /proc
-
-    # /sys - Kernel and device information
-    mount -t sysfs sysfs /sys
-
-    # /dev - Device nodes (devtmpfs is auto-populated by kernel)
-    mount -t devtmpfs devtmpfs /dev
-
-    # /run - Runtime data (tmpfs, volatile)
-    mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
-
-    # /tmp - Temporary files
-    mount -t tmpfs -o nosuid,nodev tmpfs /tmp
-
-    # Use kernel log for visible output (shows on console like kernel messages)
-    echo "<6>PHASE_BOOT: mount_essential complete" > /dev/kmsg 2>/dev/null || true
+# This is the first PID 1 action. A fresh initramfs has no procfs, so
+# bootstrap only the read-only kernel API needed to read the command line.
+# /proc is created by the archive builder, never on boot media.
+read_cmdline() {
+    if [ ! -r /proc/cmdline ]; then
+        mount -t proc -o ro,nosuid,nodev,noexec proc /proc || return 1
+    fi
+    IFS= read -r cmdline < /proc/cmdline
 }
-
-# Log to kernel ring buffer - WILL show on console
-klog() {
-    echo "<6>PHASE_BOOT: $1" > /dev/kmsg 2>/dev/null || true
-}
-
-#------------------------------------------------------------------------------
-# Parse Kernel Command Line
-#------------------------------------------------------------------------------
 
 parse_cmdline() {
-    echo "Parsing kernel command line..."
-
-    # Read kernel command line
-    if [ -f /proc/cmdline ]; then
-        CMDLINE=$(cat /proc/cmdline)
-
-        # Parse each parameter
-        for param in $CMDLINE; do
-            case "$param" in
-                phase.mode=*)
-                    PHASE_MODE="${param#phase.mode=}"
-                    ;;
-                phase.channel=*)
-                    PHASE_CHANNEL="${param#phase.channel=}"
-                    ;;
-                phase.cache=*)
-                    PHASE_CACHE="${param#phase.cache=}"
-                    ;;
-                phase.nowrite=*)
-                    PHASE_NOWRITE="${param#phase.nowrite=}"
-                    ;;
-                phase.provider=*)
-                    PHASE_PROVIDER="${param#phase.provider=}"
-                    ;;
-            esac
-        done
+    PHASE_MODE=private
+    PHASE_NOWRITE=true
+    PHASE_CACHE=false
+    PHASE_PROVIDER=
+    PHASE_CHANNEL=stable
+    PHASE_CONSOLES=
+    if [ "$#" -eq 0 ]; then
+        read_cmdline || return 1
+    else
+        cmdline=$1
     fi
 
-    # Validate mode
-    case "$PHASE_MODE" in
-        internet|local|private)
-            ;;
-        *)
-            echo "Warning: Unknown phase.mode=$PHASE_MODE, defaulting to 'internet'"
-            PHASE_MODE="internet"
-            ;;
-    esac
-
-    echo "Mode: $PHASE_MODE"
-    [ -n "$PHASE_CHANNEL" ] && echo "Channel: $PHASE_CHANNEL"
-    [ -n "$PHASE_PROVIDER" ] && echo "Provider: $PHASE_PROVIDER"
-}
-
-#------------------------------------------------------------------------------
-# Set Up Console - DISABLED for 2009 MacBook compatibility
-#------------------------------------------------------------------------------
-
-setup_console() {
-    # No-op: Any exec redirects cause hangs on vintage Mac hardware
-    # The kernel already routes stdout/stderr to the console
-    :
-}
-
-#------------------------------------------------------------------------------
-# Persist Logs to Boot Partition (best-effort)
-#------------------------------------------------------------------------------
-
-mount_boot_partition() {
-    BOOT_MOUNT="/boot"
-    mkdir -p "$BOOT_MOUNT"
-
-    # Log available block devices for debugging
-    echo "Available block devices:"
-    ls -la /dev/sd* /dev/hd* /dev/vd* /dev/nvme* /dev/mmcblk* 2>/dev/null || echo "  (none found with standard names)"
-    cat /proc/partitions 2>/dev/null | head -20
-
-    # Try multiple times in case the device appears late
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        # Try ALL possible device patterns (expanded for old Macs)
-        for dev in \
-            /dev/sda1 /dev/sda2 /dev/sda \
-            /dev/sdb1 /dev/sdb2 /dev/sdb \
-            /dev/sdc1 /dev/sdc2 /dev/sdc \
-            /dev/sdd1 /dev/sdd2 /dev/sdd \
-            /dev/hda1 /dev/hda2 /dev/hda \
-            /dev/hdb1 /dev/hdb2 /dev/hdb \
-            /dev/vda1 /dev/vda2 \
-            /dev/nvme0n1p1 /dev/nvme0n1p2 \
-            /dev/mmcblk0p1 /dev/mmcblk0p2
-        do
-            [ -e "$dev" ] || continue
-            if mount -t vfat -o rw "$dev" "$BOOT_MOUNT" 2>/dev/null; then
-                echo "Boot partition mounted at $dev (attempt $attempt)"
-                return 0
-            fi
-        done
-
-        sleep 1
+    # Parse words literally. Never expand kernel parameters as filenames.
+    set -f
+    # shellcheck disable=SC2086 # Split only on cmdline whitespace.
+    set -- $cmdline
+    set +f
+    mode=
+    nowrite=false
+    cache=true
+    for param do
+        case "$param" in
+            phase.mode=internet|phase.mode=local|phase.mode=private)
+                [ -z "$mode" ] || return 1
+                mode=${param#phase.mode=}
+                ;;
+            phase.nowrite=true) nowrite=true ;;
+            phase.nowrite=false) ;; # A later flag cannot undo true.
+            phase.cache=true|phase.cache=enabled) cache=true ;;
+            phase.cache=false|phase.cache=disabled) cache=false ;;
+            phase.channel=stable|phase.channel=testing|phase.channel=nightly)
+                PHASE_CHANNEL=${param#phase.channel=} ;;
+            phase.provider=*) PHASE_PROVIDER=${param#phase.provider=} ;;
+            phase.mode=*|phase.cache=*|phase.nowrite=*|phase.channel=*) return 1 ;;
+            console=?*) PHASE_CONSOLES="${PHASE_CONSOLES:+$PHASE_CONSOLES }$param" ;;
+        esac
     done
-
-    echo "Boot partition not mounted after 10 attempts."
-    return 1
+    PHASE_MODE=${mode:-internet}
+    if [ "$PHASE_MODE" = private ]; then
+        PHASE_PROVIDER=
+    else
+        PHASE_NOWRITE=$nowrite
+        [ "$nowrite" = true ] || PHASE_CACHE=$cache
+    fi
+    PHASE_ARCH=$(uname -m) || return 1
+    case "$PHASE_ARCH" in
+        aarch64|arm64) PHASE_ARCH=arm64; serial=ttyAMA0 ;;
+        x86_64) serial=ttyS0 ;;
+        *) return 1 ;;
+    esac
+    PHASE_CONSOLES=${PHASE_CONSOLES:-console=$serial,115200}
+    export PHASE_MODE PHASE_NOWRITE PHASE_CACHE
 }
 
-persist_logs_if_possible() {
-    if grep -q " /boot " /proc/mounts 2>/dev/null; then
-        echo "Persisting init log to /boot/phase-init.log"
-        (
-            while true; do
-                cp /run/phase-init.log /boot/phase-init.log 2>/dev/null && sync
-                sleep 2
-            done
-        ) &
-    fi
+mount_essential() {
+    # No block devices, log persistence, markers or write probes in any mode.
+    mount -t sysfs sysfs /sys &&
+    mount -t devtmpfs devtmpfs /dev &&
+    mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run &&
+    mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
 }
 
 #------------------------------------------------------------------------------
@@ -182,7 +99,7 @@ load_modules() {
         if [ -d "/lib/modules/$KVER" ]; then
             # Order matters: packet (for DHCP) -> virtio base -> pci helpers -> pci -> failover -> net
             for mod in af_packet virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci failover net_failover virtio_net; do
-                modpath=$(find /lib/modules/$KVER -name "${mod}.ko" 2>/dev/null | head -1)
+                modpath=$(find "/lib/modules/$KVER" -name "${mod}.ko" 2>/dev/null | head -1)
                 if [ -n "$modpath" ]; then
                     insmod "$modpath" 2>/dev/null && echo "  Loaded: $mod" || true
                 fi
@@ -205,113 +122,23 @@ load_modules() {
 setup_network() {
     echo "Initializing network..."
 
-    # Use modular network scripts if available
-    if [ -x "$SCRIPTS_DIR/net-init.sh" ]; then
-        echo "Using modular network initialization..."
-        if "$SCRIPTS_DIR/net-init.sh"; then
-            if [ -f /tmp/network.status ] && [ "$(cat /tmp/network.status)" = "up" ]; then
-                NETWORK_STATUS="UP ($(cat /tmp/network.interface 2>/dev/null || echo 'unknown'))"
-                NETWORK_IP=$(cat /tmp/network.ip 2>/dev/null || echo "unknown")
-            else
-                NETWORK_STATUS="DOWN"
-            fi
-        else
-            NETWORK_STATUS="FAILED"
-        fi
-    else
-        # Fallback to basic network initialization
-        echo "Modular scripts not available, using basic initialization..."
-
-        # Bring up loopback interface
-        ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || {
-            echo "Warning: Failed to bring up loopback interface"
-        }
-
-        # Find and configure network interfaces
-        NETWORK_STATUS="No network configured"
-
-        for iface in /sys/class/net/*; do
-            iface=$(basename "$iface")
-            [ "$iface" = "lo" ] && continue
-
-            echo "Trying interface: $iface"
-            ip link set "$iface" up 2>/dev/null || { echo "  Failed to bring up"; continue; }
-            echo "  Interface up, requesting DHCP..."
-
-            if command -v udhcpc >/dev/null 2>&1; then
-                # Use explicit script path and longer timeout for DHCP
-                UDHCPC_SCRIPT="/usr/share/udhcpc/default.script"
-                if [ -x "$UDHCPC_SCRIPT" ]; then
-                    UDHCPC_OPTS="-s $UDHCPC_SCRIPT"
-                else
-                    UDHCPC_OPTS=""
-                fi
-                if udhcpc -i "$iface" $UDHCPC_OPTS -t 5 -T 3 -n 2>&1; then
-                    # Read IP from status file (set by default.script) or from interface
-                    if [ -f /tmp/network.ip ]; then
-                        NETWORK_IP=$(cat /tmp/network.ip)
-                    else
-                        NETWORK_IP=$(ip addr show "$iface" | grep 'inet ' | awk '{print $2}' | cut -d/ -f1)
-                    fi
-                    NETWORK_STATUS="DHCP on $iface ($NETWORK_IP)"
-                    break
-                else
-                    echo "  DHCP failed on $iface"
-                fi
-            elif command -v dhcpcd >/dev/null 2>&1; then
-                dhcpcd -q "$iface" 2>/dev/null && {
-                    NETWORK_STATUS="DHCP on $iface"
-                    break
-                }
-            fi
-        done
+    if [ "$PHASE_MODE" = private ]; then
+        NETWORK_STATUS=OFFLINE
+        return 0
     fi
-
-    echo "Network: $NETWORK_STATUS"
-}
-
-#------------------------------------------------------------------------------
-# Phase Discovery (M2+)
-#------------------------------------------------------------------------------
-
-run_discovery() {
-    echo "Starting Phase discovery..."
-
-    # Skip discovery in some cases
-    if [ "$PHASE_MODE" = "local" ]; then
-        echo "Local mode: Using mDNS discovery (if available)"
-        DISCOVERY_METHOD="mdns"
+    if "$SCRIPTS_DIR/net-init.sh" && [ "$(cat /tmp/network.status)" = up ]; then
+        NETWORK_STATUS=UP
     else
-        echo "Using DHT discovery..."
-        DISCOVERY_METHOD="dht"
-    fi
-
-    # Check for phase-discover binary
-    if [ -x "/bin/phase-discover" ]; then
-        echo "Running phase-discover..."
-
-        # Build discovery arguments
-        DISCOVER_ARGS="--arch $(uname -m) --channel ${PHASE_CHANNEL:-stable}"
-
-        # Add ephemeral flag for private mode
-        if [ "$PHASE_MODE" = "private" ]; then
-            DISCOVER_ARGS="$DISCOVER_ARGS --ephemeral"
-        fi
-
-        # Run discovery with timeout
-        if /bin/phase-discover $DISCOVER_ARGS --timeout 30 --quiet > /tmp/manifest_url 2>/dev/null; then
-            MANIFEST_URL=$(cat /tmp/manifest_url)
-            echo "Discovered manifest: $MANIFEST_URL"
-            return 0
-        else
-            echo "Discovery failed or timed out"
-            return 1
-        fi
-    else
-        echo "phase-discover not available (M2 binary not installed)"
-        echo "Skipping discovery - will drop to shell"
+        NETWORK_STATUS=DOWN
         return 1
     fi
+}
+
+run_discovery() {
+    # The current discovery client is DHT-only. Never fall back to DHT on LAN.
+    [ "$PHASE_MODE" = internet ] || return 1
+    MANIFEST_URL=$(phase-discover --arch "$PHASE_ARCH" --channel "$PHASE_CHANNEL" \
+        --timeout 30 --quiet) && [ -n "$MANIFEST_URL" ]
 }
 
 #------------------------------------------------------------------------------
@@ -319,169 +146,58 @@ run_discovery() {
 #------------------------------------------------------------------------------
 
 fetch_and_boot() {
-    PROVIDER_URL="$1"
-    echo ""
-    echo "=========================================="
-    echo "  PHASE BOOT - Fetching from Provider"
-    echo "=========================================="
-    echo ""
-    echo "Provider: $PROVIDER_URL"
-    echo ""
+    url=$1
+    case "$PHASE_MODE" in
+        local) set -- --local-provider ;;
+        internet) set -- ;;
+        *) return 1 ;;
+    esac
+    [ -s "$ROOT_KEY" ] || { echo "Missing provisioned boot trust anchor"; return 1; }
+    mkdir -m 700 "$BOOT_DIR" || return 1
+    manifest=$BOOT_DIR/manifest.json
 
-    # Create download directory
-    mkdir -p /tmp/phase-boot
-
-    # Step 1: Fetch manifest
-    echo "[1/4] Fetching manifest..."
-    MANIFEST_URL="${PROVIDER_URL}/manifest.json"
-    if ! wget -q -O /tmp/phase-boot/manifest.json "$MANIFEST_URL" 2>/dev/null; then
-        echo "  FAILED: Could not fetch manifest from $MANIFEST_URL"
-        return 1
-    fi
-    echo "  OK: Manifest downloaded"
-
-    # Parse manifest for artifact URLs (simple parsing with grep/sed)
-    # Look for kernel and initramfs download URLs
-    KERNEL_PATH=$(grep -o '"download_url":"[^"]*kernel[^"]*"' /tmp/phase-boot/manifest.json | head -1 | sed 's/.*:"\([^"]*\)".*/\1/')
-    INITRAMFS_PATH=$(grep -o '"download_url":"[^"]*initramfs[^"]*"' /tmp/phase-boot/manifest.json | head -1 | sed 's/.*:"\([^"]*\)".*/\1/')
-
-    if [ -z "$KERNEL_PATH" ] || [ -z "$INITRAMFS_PATH" ]; then
-        echo "  FAILED: Could not parse artifact URLs from manifest"
-        cat /tmp/phase-boot/manifest.json
-        return 1
-    fi
-
-    # Build full URLs
-    KERNEL_URL="${PROVIDER_URL}${KERNEL_PATH}"
-    INITRAMFS_URL="${PROVIDER_URL}${INITRAMFS_PATH}"
-
-    echo "  Kernel URL: $KERNEL_URL"
-    echo "  Initramfs URL: $INITRAMFS_URL"
-    echo ""
-
-    # Step 2: Download kernel
-    echo "[2/4] Downloading kernel..."
-    if ! wget -O /tmp/phase-boot/kernel "$KERNEL_URL" 2>&1; then
-        echo "  FAILED: Could not download kernel"
-        return 1
-    fi
-    KERNEL_SIZE=$(ls -lh /tmp/phase-boot/kernel | awk '{print $5}')
-    echo "  OK: Kernel downloaded ($KERNEL_SIZE)"
-    echo ""
-
-    # Step 3: Download initramfs
-    echo "[3/4] Downloading initramfs..."
-    if ! wget -O /tmp/phase-boot/initramfs "$INITRAMFS_URL" 2>&1; then
-        echo "  FAILED: Could not download initramfs"
-        return 1
-    fi
-    INITRAMFS_SIZE=$(ls -lh /tmp/phase-boot/initramfs | awk '{print $5}')
-    echo "  OK: Initramfs downloaded ($INITRAMFS_SIZE)"
-    echo ""
-
-    # Step 4: Verify downloads
-    echo "[4/4] Verifying downloads..."
-    if [ ! -s /tmp/phase-boot/kernel ] || [ ! -s /tmp/phase-boot/initramfs ]; then
-        echo "  FAILED: Downloaded files are empty"
-        return 1
-    fi
-    echo "  OK: Files verified"
-    echo ""
-
-    # Show what we downloaded
-    echo "=========================================="
-    echo "  Download Complete!"
-    echo "=========================================="
-    ls -lh /tmp/phase-boot/
-    echo ""
-
-    # Check for kexec
-    if command -v kexec >/dev/null 2>&1; then
-        echo "kexec available - preparing to boot into downloaded kernel..."
-        echo ""
-
-        # ARM64 requires the Device Tree Blob (DTB)
-        # Copy FDT to a regular file and zero out kaslr-seed for kexec
-        DTB_ARGS=""
-        if [ -f /sys/firmware/fdt ]; then
-            echo "Copying DTB from /sys/firmware/fdt..."
-            cp /sys/firmware/fdt /tmp/phase-boot/device.dtb
-            chmod 644 /tmp/phase-boot/device.dtb
-
-            # Zero out kaslr-seed (kexec refuses non-zero kaslr-seed)
-            if command -v fdtput >/dev/null 2>&1; then
-                echo "Zeroing kaslr-seed in DTB (required for kexec)..."
-                fdtput -t x /tmp/phase-boot/device.dtb /chosen kaslr-seed 0 0 2>/dev/null || \
-                    echo "  Warning: Could not zero kaslr-seed"
-            else
-                echo "  Warning: fdtput not available, kaslr-seed not zeroed"
-            fi
-
-            DTB_ARGS="--dtb=/tmp/phase-boot/device.dtb"
-            echo "  DTB size: $(ls -lh /tmp/phase-boot/device.dtb | awk '{print $5}')"
-        fi
-
-        # Try kexec -l (legacy syscall, proven to work on ARM64 Fedora)
-        echo ""
-        echo "Attempting kexec -l (legacy load)..."
-        if kexec -l /tmp/phase-boot/kernel --initrd=/tmp/phase-boot/initramfs $DTB_ARGS --append="console=ttyAMA0 phase.mode=$PHASE_MODE" 2>&1; then
-            echo "Kernel loaded successfully with kexec -l!"
-            echo ""
-            echo "=========================================="
-            echo "  EXECUTING KEXEC - Booting new kernel!"
-            echo "=========================================="
-            sleep 2
-            kexec -e
-            # Should not reach here
-            echo "ERROR: kexec -e failed!"
-        else
-            echo "kexec -l failed, trying kexec -s (file-based syscall)..."
-            if kexec -s /tmp/phase-boot/kernel --initrd=/tmp/phase-boot/initramfs $DTB_ARGS --append="console=ttyAMA0 phase.mode=$PHASE_MODE" 2>&1; then
-                echo "Kernel loaded with kexec -s!"
-                echo ""
-                echo "=========================================="
-                echo "  EXECUTING KEXEC - Booting new kernel!"
-                echo "=========================================="
-                sleep 2
-                kexec -e
-                echo "ERROR: kexec -e failed!"
-            else
-                echo ""
-                echo "=========================================="
-                echo "  KEXEC FAILED - Manual debugging"
-                echo "=========================================="
-                echo ""
-                echo "Both kexec methods failed. Debug info:"
-                echo "  Kernel: $(ls -lh /tmp/phase-boot/kernel)"
-                echo "  Initramfs: $(ls -lh /tmp/phase-boot/initramfs)"
-                [ -f /tmp/phase-boot/device.dtb ] && echo "  DTB: $(ls -lh /tmp/phase-boot/device.dtb)"
-                echo ""
-                echo "Try manually:"
-                echo "  kexec -d -l /tmp/phase-boot/kernel \\"
-                echo "    --initrd=/tmp/phase-boot/initramfs \\"
-                [ -n "$DTB_ARGS" ] && echo "    $DTB_ARGS \\"
-                echo "    --append=\"console=ttyAMA0\""
-                echo ""
-                return 1
-            fi
-        fi
+    # The same transport policy applies to discovery results and signed URLs.
+    phase-fetch --manifest-url "$url" --output "$BOOT_DIR" "$@" || return 1
+    if [ -r "$NOT_BEFORE_FILE" ]; then
+        not_before=$(cat "$NOT_BEFORE_FILE")
+        phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
+            --not-before "$not_before" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || return 1
     else
-        echo "=========================================="
-        echo "  SUCCESS - Ready for kexec"
-        echo "=========================================="
-        echo ""
-        echo "kexec not available in this initramfs."
-        echo "Downloaded artifacts are ready at /tmp/phase-boot/"
-        echo ""
-        echo "To complete the boot (if kexec were available):"
-        echo "  kexec -l /tmp/phase-boot/kernel \\"
-        echo "    --initrd=/tmp/phase-boot/initramfs \\"
-        echo "    --append=\"console=ttyAMA0 phase.mode=internet\""
-        echo "  kexec -e"
-        echo ""
-        echo "For now, dropping to shell for inspection..."
-        return 0
+        phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
+            --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || return 1
     fi
+    # phase-fetch checks the signed byte count and SHA-256 before each rename.
+    phase-fetch --manifest "$manifest" --output "$BOOT_DIR" --artifact all "$@" || return 1
+    [ -s "$BOOT_DIR/kernel" ] && [ -s "$BOOT_DIR/initramfs" ] || return 1
+
+    append="$PHASE_CONSOLES phase.mode=$PHASE_MODE phase.channel=$PHASE_CHANNEL"
+    append="$append phase.nowrite=$PHASE_NOWRITE phase.cache=$PHASE_CACHE"
+    [ "$PHASE_NOWRITE" = false ] || append="$append ro"
+    set -- "$BOOT_DIR/kernel" "--initrd=$BOOT_DIR/initramfs" "--append=$append"
+    if [ "$PHASE_ARCH" = arm64 ] && [ -f /sys/firmware/fdt ]; then
+        dtb=$BOOT_DIR/device.dtb
+        cp /sys/firmware/fdt "$dtb" || return 1
+        fdtput -t x "$dtb" /chosen kaslr-seed 0 0 || return 1
+        set -- "$@" "--dtb=$dtb"
+    fi
+
+    kexec -l "$@" || kexec -s -l "$@" || return 1
+    kexec -e
+    # Successful execution never returns.
+    return 1
+}
+
+boot_from_provider() {
+    [ "$PHASE_MODE" != private ] || return 1
+    if [ -n "$PHASE_PROVIDER" ]; then
+        case "$PHASE_PROVIDER" in
+            *.json) MANIFEST_URL=$PHASE_PROVIDER ;;
+            *) MANIFEST_URL=${PHASE_PROVIDER%/}/manifest.json ;;
+        esac
+    else
+        run_discovery || return 1
+    fi
+    fetch_and_boot "$MANIFEST_URL"
 }
 
 #------------------------------------------------------------------------------
@@ -521,7 +237,7 @@ EOF
     if [ -x "$SCRIPTS_DIR/net-diag.sh" ]; then
         echo "  $SCRIPTS_DIR/net-diag.sh - Network diagnostics"
     fi
-    if [ -x "/bin/phase-discover" ]; then
+    if [ "$PHASE_MODE" = internet ] && [ -x "/bin/phase-discover" ]; then
         echo "  phase-discover   - Manual manifest discovery"
     fi
     echo ""
@@ -534,206 +250,29 @@ EOF
 #------------------------------------------------------------------------------
 
 main() {
-    klog "=== PHASE BOOT STARTING ==="
-
-    # Execute initialization steps
-    mount_essential
-    klog "1-filesystems mounted"
-
-    # Try to mount boot partition for marker files
-    mount_boot_partition
-    if grep -q " /boot " /proc/mounts 2>/dev/null; then
-        klog "2-boot partition mounted OK"
+    parse_cmdline || return 1
+    mount_essential || return 1
+    echo "PHASE_BOOT: mode=$PHASE_MODE nowrite=$PHASE_NOWRITE cache=$PHASE_CACHE"
+    if [ "$PHASE_MODE" = private ]; then
+        NETWORK_STATUS=OFFLINE
+        echo "PHASE_BOOT: private offline"
     else
-        klog "2-boot partition FAILED to mount"
-    fi
-
-    # Helper to write markers (silent, best-effort)
-    marker() {
-        if grep -q " /boot " /proc/mounts 2>/dev/null; then
-            echo "$1: $(date 2>/dev/null || echo 'ok')" >> /boot/MARKERS.txt
-            sync 2>/dev/null || true
+        load_modules
+        if setup_network; then
+            boot_from_provider || echo "PHASE_BOOT: verified handoff unavailable"
         fi
-    }
-
-    marker "1-MOUNT_ESSENTIAL_DONE"
-
-    parse_cmdline
-    klog "3-cmdline parsed mode=$PHASE_MODE"
-    marker "3-CMDLINE_PARSED"
-
-    load_modules
-    klog "4-modules loaded"
-    marker "4-MODULES_LOADED"
-
-    setup_console
-    klog "5-console setup"
-    marker "5-CONSOLE_SETUP"
-
-    persist_logs_if_possible
-    klog "6-persist started"
-    marker "6-PERSIST_STARTED"
-
-    setup_network
-    klog "7-network setup"
-    marker "7-NETWORK_SETUP"
-
-    # Check for direct provider URL first (phase.provider=URL)
-    if [ -n "$PHASE_PROVIDER" ]; then
-        echo "Direct provider specified: $PHASE_PROVIDER"
-        echo ""
-        if fetch_and_boot "$PHASE_PROVIDER"; then
-            echo ""
-            echo "Fetch completed successfully."
-        else
-            echo ""
-            echo "Fetch failed - dropping to shell for debugging."
-        fi
-        print_banner
-        echo "Starting interactive shell..."
-        echo ""
-        exec /bin/sh
     fi
-
-    # Attempt Phase discovery (M2+) if no direct provider
-    DISCOVERY_SUCCESS=false
-    if [ "$NETWORK_STATUS" != "DOWN" ] && [ "$NETWORK_STATUS" != "FAILED" ]; then
-        echo "Network available, attempting discovery..."
-        if run_discovery; then
-            DISCOVERY_SUCCESS=true
-            echo ""
-            echo "Discovery successful!"
-            # Fetch from discovered provider
-            if [ -n "$MANIFEST_URL" ]; then
-                # Extract base URL from manifest URL
-                DISCOVERED_PROVIDER=$(echo "$MANIFEST_URL" | sed 's|/manifest.json$||')
-                if fetch_and_boot "$DISCOVERED_PROVIDER"; then
-                    echo ""
-                    echo "Fetch completed successfully."
-                else
-                    echo ""
-                    echo "Fetch failed - dropping to shell."
-                fi
-            fi
-        else
-            echo ""
-            echo "Discovery not available or failed."
-        fi
-    else
-        echo "Network not available, skipping discovery."
-    fi
-    echo ""
-
     print_banner
-    klog "8-ready for shell"
-    marker "8-READY_FOR_SHELL"
+    echo "PHASE_BOOT: recovery ready"
+}
 
-    klog "=== RUNNING DIAGNOSTICS ==="
-
-    # Load modules in dependency order for USB storage
-    klog "Loading storage modules..."
-
-    # SCSI core first (required by sd_mod, usb-storage)
-    for mod in scsi_mod; do
-        modprobe $mod 2>/dev/null && klog "Loaded: $mod"
-    done
-
-    # USB host controllers (OHCI for 2009 Mac)
-    for mod in ohci_hcd ohci_pci ehci_hcd ehci_pci uhci_hcd; do
-        modprobe $mod 2>/dev/null && klog "Loaded: $mod"
-    done
-
-    # USB storage
-    for mod in usb_storage uas; do
-        modprobe $mod 2>/dev/null && klog "Loaded: $mod"
-    done
-
-    # SCSI disk
-    for mod in sd_mod; do
-        modprobe $mod 2>/dev/null && klog "Loaded: $mod"
-    done
-
-    # SATA (for internal drive)
-    for mod in libata ahci; do
-        modprobe $mod 2>/dev/null && klog "Loaded: $mod"
-    done
-
-    # Wait for USB to settle
-    klog "Waiting 5s for USB devices..."
-    sleep 5
-
-    # Show partition info
-    klog "--- /proc/partitions ---"
-    cat /proc/partitions | while read line; do
-        klog "PART: $line"
-    done
-
-    # Show block devices
-    klog "--- block devices in /dev ---"
-    ls /dev/sd* /dev/hd* /dev/vd* 2>/dev/null | while read dev; do
-        klog "DEV: $dev"
-    done
-
-    # Try to find and mount USB (not sda which is internal)
-    klog "--- trying to mount non-sda devices ---"
-    for dev in /dev/sdb1 /dev/sdb /dev/sdc1 /dev/sdc; do
-        if [ -e "$dev" ]; then
-            klog "Found: $dev - trying mount"
-            if mount -t vfat "$dev" /boot 2>/dev/null; then
-                klog "SUCCESS: mounted $dev at /boot"
-                echo "BOOT_SUCCESS $(date)" > /boot/MARKERS.txt
-                sync
-                break
-            fi
-        fi
-    done
-
-    # Check if boot mounted
-    if grep -q " /boot " /proc/mounts; then
-        klog "Boot partition: MOUNTED"
-    else
-        klog "Boot partition: NOT MOUNTED"
-    fi
-
-    klog "=== DIAGNOSTICS COMPLETE ==="
-
-    # Try to start shell with proper tty - if it fails, keep init alive
-    if [ -c /dev/tty0 ]; then
-        klog "Trying shell on /dev/tty0"
-        setsid sh -c 'exec sh </dev/tty0 >/dev/tty0 2>&1' &
-    elif [ -c /dev/console ]; then
-        klog "Trying shell on /dev/console"
-        setsid sh -c 'exec sh </dev/console >/dev/console 2>&1' &
-    else
-        klog "No tty available for shell"
-    fi
-
-    # Keep init alive (PID 1 must not exit)
-    klog "Init staying alive - system ready"
+# Only PID 1 may initialize the system. The recovery helper and tests source
+# these functions without starting network services or mounting filesystems.
+if [ "$$" -eq 1 ] && [ "$0" = /init ]; then
+    export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+    main || echo "PHASE_BOOT: initialization failed"
     while true; do
-        sleep 60
+        /bin/sh
+        sleep 1
     done
-}
-
-#------------------------------------------------------------------------------
-# Cleanup Handler (if we ever get here)
-#------------------------------------------------------------------------------
-
-cleanup() {
-    echo ""
-    echo "Phase Boot shutting down..."
-    umount /run 2>/dev/null || true
-    umount /dev 2>/dev/null || true
-    umount /sys 2>/dev/null || true
-    umount /proc 2>/dev/null || true
-}
-
-# Register cleanup handler
-trap cleanup EXIT
-
-# Run main initialization
-main
-
-# Should never reach here due to 'exec /bin/sh' in main()
-echo "ERROR: Init script terminated unexpectedly"
-exit 1
+fi

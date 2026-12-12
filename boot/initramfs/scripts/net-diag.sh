@@ -33,34 +33,6 @@ else
 fi
 echo ""
 
-# Connectivity tests
-echo "=== Connectivity Tests ==="
-
-echo -n "Ping 1.1.1.1 (Cloudflare DNS): "
-if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then
-    echo "OK"
-else
-    echo "FAILED"
-fi
-
-echo -n "Ping 8.8.8.8 (Google DNS): "
-if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-    echo "OK"
-else
-    echo "FAILED"
-fi
-
-# Try DNS resolution if ping works
-if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then
-    echo -n "DNS resolution (google.com): "
-    if ping -c 1 -W 2 google.com >/dev/null 2>&1; then
-        echo "OK"
-    else
-        echo "FAILED (DNS issue)"
-    fi
-fi
-echo ""
-
 # DHCP status
 echo "=== DHCP Status ==="
 DHCP_FOUND=false
@@ -115,12 +87,6 @@ if ! ip route show | grep -q "default"; then
     echo "! No default gateway"
     echo "  - DHCP may have failed"
     echo "  - Try manual: ip route add default via <gateway>"
-fi
-
-if ! ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then
-    echo "! Cannot reach internet"
-    echo "  - Check firewall/router settings"
-    echo "  - Verify gateway is reachable"
 fi
 
 echo ""

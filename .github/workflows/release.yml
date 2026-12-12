@@ -1,6 +1,6 @@
 # Build and publish installable LUCID release bundles (Linux x86_64, Linux ARM64,
-# macOS Apple Silicon, and Windows x86_64 CLI + native desktop packages) with
-# SHA-256 checksums.
+# macOS Apple Silicon, macOS Intel, and Windows x86_64 CLI + native desktop
+# packages) with SHA-256 checksums.
 #
 # Triggered automatically on `v*` tags or manually via `workflow_dispatch` (e.g.
 # prerelease test candidates so every test machine installs via
@@ -192,6 +192,139 @@ jobs:
             ${{ runner.temp }}/dist-upload/*.tar.gz
             ${{ runner.temp }}/dist-upload/*.zip
             ${{ runner.temp }}/dist-upload/*.dmg
+
+  # Intel Macs are consumer-first: they use models on the Trusted Circle or the
+  # Public Pool and bundle only the lucidd sidecar, no llama-server/Metal
+  # runtime. Cross-compiled on the Apple Silicon runner (GitHub's Intel macOS
+  # runners are deprecated), and every packaged binary is checked to be a thin
+  # x86_64 Mach-O.
+  build-macos-intel:
+    name: Build macOS Intel (x86_64 CLI + LUCID.app)
+    needs: advisories
+    runs-on: macos-latest
+    timeout-minutes: 60
+    # Cargo build scripts and npm lifecycle scripts run here: never with a
+    # write token or persisted git credentials.
+    permissions:
+      contents: read
+    env:
+      TARGET: x86_64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable (+ x86_64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/lucid-desktop/src-tauri -> target
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cross-compile and package the Intel CLI bundle
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo build --release --locked --bin lucidd --target "$TARGET"
+          BIN="target/$TARGET/release/lucidd"
+          file "$BIN"
+          ARCHS="$(lipo -archs "$BIN")"
+          if [ "$ARCHS" != "x86_64" ]; then
+            echo "::error::$BIN is '$ARCHS', not a thin x86_64 Mach-O"
+            exit 1
+          fi
+          VERSION="$(awk -F '"' '/^version = / { print $2; exit }' crates/lucidd/Cargo.toml)"
+          BUNDLE="lucidd-${VERSION}-${TARGET}"
+          STAGE_ROOT="$RUNNER_TEMP/cli-stage"
+          STAGE="$STAGE_ROOT/$BUNDLE"
+          mkdir -p "$STAGE/bin" "$STAGE/systemd" "$STAGE/config" "$RUNNER_TEMP/dist-upload"
+          cp "$BIN" "$STAGE/bin/lucidd"
+          cp crates/lucidd/systemd/lucidd-relay.service "$STAGE/systemd/"
+          cp crates/lucidd/systemd/infrastructure.env.example "$STAGE/config/"
+          cp LICENSE-AGPL-3.0 "$STAGE/LICENSE"
+          cp LICENSE "$STAGE/LICENSE-APACHE-2.0"
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 "$STAGE/bin/lucidd" --help >/dev/null
+          else
+            echo "::warning::Rosetta 2 is not available on this runner; skipped the x86_64 lucidd --help smoke test"
+          fi
+          COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -czf "$RUNNER_TEMP/dist-upload/$BUNDLE.tar.gz" "$BUNDLE"
+          tar -tzf "$RUNNER_TEMP/dist-upload/$BUNDLE.tar.gz"
+
+      - name: Build consumer-first LUCID Desktop for Intel (.dmg + .app.zip)
+        working-directory: apps/lucid-desktop
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F '"' '/^version = / { print $2; exit }' "$GITHUB_WORKSPACE/crates/lucidd/Cargo.toml")"
+          # lucidd is the only Tauri externalBin; stage the x86_64 build as
+          # binaries/lucidd-x86_64-apple-darwin.
+          bash stage-sidecar.sh "$GITHUB_WORKSPACE/target/$TARGET/release/lucidd" "$TARGET"
+          npm ci
+          npm run check
+          npx tauri build --target "$TARGET" --bundles app,dmg -- --locked
+          BUNDLE_DIR="src-tauri/target/$TARGET/release/bundle"
+          APP="$BUNDLE_DIR/macos/LUCID.app"
+          for dir in "$APP" "$APP/Contents" "$APP/Contents/MacOS"; do
+            if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+              echo "::error::$dir must be a real directory, not a symlink"
+              exit 1
+            fi
+          done
+          # Both the desktop binary and its lucidd sidecar are required, each a
+          # regular (non-symlink) thin x86_64 executable.
+          for name in lucid-desktop lucidd; do
+            bin="$APP/Contents/MacOS/$name"
+            if [ -L "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+              echo "::error::LUCID.app is missing Contents/MacOS/$name as a regular, non-symlink executable"
+              exit 1
+            fi
+          done
+          # Every other entry in Contents/MacOS is held to the same rule.
+          for bin in "$APP"/Contents/MacOS/*; do
+            if [ -L "$bin" ] || [ ! -f "$bin" ]; then
+              echo "::error::$bin is not a regular file"
+              exit 1
+            fi
+            file "$bin"
+            ARCHS="$(lipo -archs "$bin")"
+            if [ "$ARCHS" != "x86_64" ]; then
+              echo "::error::$bin is '$ARCHS', not a thin x86_64 Mach-O"
+              exit 1
+            fi
+          done
+          # Same ad-hoc CI signing as the Apple Silicon job; maintainers sign,
+          # notarize, and staple both architectures locally via
+          # scripts/sign-macos-release.sh.
+          codesign --force --deep --sign - --timestamp=none "$APP"
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$APP" \
+            "$RUNNER_TEMP/dist-upload/LUCID-${VERSION}-${TARGET}.zip"
+          shopt -s nullglob
+          DMGS=("$BUNDLE_DIR"/dmg/*_x64.dmg)
+          [ "${#DMGS[@]}" -eq 1 ] || { echo "::error::expected one *_x64.dmg, found ${#DMGS[@]}"; exit 1; }
+          cp "${DMGS[0]}" "$RUNNER_TEMP/dist-upload/"
+
+      - name: Upload macOS Intel bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-x86_64-apple-darwin
+          path: |
+            ${{ runner.temp }}/dist-upload/*.tar.gz
+            ${{ runner.temp }}/dist-upload/*.zip
+            ${{ runner.temp }}/dist-upload/*.dmg
+          if-no-files-found: error
 
   build-windows-cli:
     name: Build Windows x86_64 CLI
@@ -633,7 +766,7 @@ jobs:
 
   publish:
     name: Checksum & Publish GitHub Release
-    needs: [build-linux, build-macos, verify-windows-release]
+    needs: [build-linux, build-macos, build-macos-intel, verify-windows-release]
     runs-on: ubuntu-latest
     steps:
       - name: Download publishable release bundles

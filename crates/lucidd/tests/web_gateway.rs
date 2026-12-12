@@ -1951,3 +1951,413 @@ async fn web_gateway_skips_search_on_rewrites_and_carries_forward_retry_queries(
         &["Write about GPT 6.3 Astra".to_owned()]
     );
 }
+
+/// Sources listed for one CSP directive (empty when the directive is absent).
+fn csp_sources<'a>(csp: &'a str, directive: &str) -> Vec<&'a str> {
+    csp.split(';')
+        .find_map(|d| {
+            let mut parts = d.split_whitespace();
+            (parts.next() == Some(directive)).then(|| parts.collect())
+        })
+        .unwrap_or_default()
+}
+
+fn inline_hash_source(html: &str, tag: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let content = html
+        .split_once(&format!("<{tag}>"))
+        .unwrap()
+        .1
+        .split_once(&format!("</{tag}>"))
+        .unwrap()
+        .0;
+    format!(
+        "'sha256-{}'",
+        STANDARD.encode(Sha256::digest(content.as_bytes()))
+    )
+}
+
+#[tokio::test]
+async fn web_gateway_root_csp_stays_zero_wasm_first_party_and_frames_only_self() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let response = router
+        .clone()
+        .oneshot(request("/", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let html = body(response).await;
+    assert_eq!(csp_sources(&csp, "default-src"), ["'none'"]);
+    assert_eq!(csp_sources(&csp, "frame-src"), ["'self'"]);
+    assert_eq!(csp_sources(&csp, "connect-src"), ["'self'"]);
+    assert_eq!(csp_sources(&csp, "frame-ancestors"), ["'none'"]);
+    assert_eq!(
+        csp_sources(&csp, "script-src"),
+        [inline_hash_source(&html, "script").as_str()]
+    );
+    assert_eq!(
+        csp_sources(&csp, "style-src"),
+        [inline_hash_source(&html, "style").as_str()]
+    );
+    for forbidden in [
+        "wasm-unsafe-eval",
+        "unsafe-eval",
+        "unsafe-inline",
+        "huggingface.co",
+        "hf.co",
+        "esm.sh",
+        "jsdelivr",
+        "githubusercontent",
+        "https:",
+        "http:",
+        "data:",
+        "blob:",
+        "*",
+    ] {
+        assert!(
+            !csp.contains(forbidden),
+            "root CSP must not allow {forbidden}: {csp}"
+        );
+    }
+
+    // The co-pilot is opt-in: no static iframe; JS mounts the same-origin,
+    // sandboxed runtime only behind the stored explicit opt-in, and the root
+    // page itself never references third-party runtime/model URLs.
+    assert!(!html.contains("<iframe"));
+    assert!(html.contains("const COPILOT_STORE_KEY = \"lucid_enhanced_copilot_v1\";"));
+    assert!(html.contains("const COPILOT_PATH = \"/enhanced-copilot\";"));
+    assert!(html.contains("let copilotPrefs = {enabled: false,"));
+    assert!(html.contains("if (copilotPrefs.enabled) copilotMount();"));
+    assert!(html.contains("\"allow-scripts allow-same-origin\""));
+    assert!(html.contains(
+        "event.source !== copilotFrame.contentWindow || event.origin !== window.location.origin"
+    ));
+    assert!(html.contains(
+        "postMessage({ns: COPILOT_NS, id, action, payload: payload || {}}, window.location.origin)"
+    ));
+    for marker in [
+        "id=\"copilot-btn\"",
+        "id=\"copilot-panel\"",
+        "id=\"copilot-wipe\"",
+        "id=\"copilot-cancel\"",
+        "id=\"pii-guard\"",
+        "Redact &amp; Send",
+        "Send Anyway",
+        "chatPayload.search_query = searchQuery",
+        "compactedLocalWebgpu",
+        "Compacted locally (WebGPU)",
+        "agentSuggestTry",
+    ] {
+        assert!(html.contains(marker), "root page missing {marker}");
+    }
+    for url in [
+        "https://esm.sh",
+        "https://cdn.jsdelivr.net",
+        "https://huggingface.co",
+        "https://raw.githubusercontent.com",
+    ] {
+        assert!(!html.contains(url), "root page must not reference {url}");
+    }
+
+    // Every other response keeps the strict root framing policy.
+    let api = router
+        .oneshot(request("/api/gateway/health", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(api.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(
+        api.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap(),
+        csp
+    );
+}
+
+#[tokio::test]
+async fn web_gateway_enhanced_copilot_route_has_scoped_csp_and_same_origin_framing() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let response = router
+        .oneshot(request("/enhanced-copilot", IP, None, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    assert!(headers[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+    let csp = headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let html = body(response).await;
+
+    assert_eq!(csp_sources(&csp, "default-src"), ["'none'"]);
+    assert_eq!(csp_sources(&csp, "frame-ancestors"), ["'self'"]);
+    assert_eq!(csp_sources(&csp, "base-uri"), ["'none'"]);
+    assert_eq!(csp_sources(&csp, "form-action"), ["'none'"]);
+    assert_eq!(csp_sources(&csp, "object-src"), ["'none'"]);
+    assert_eq!(
+        csp_sources(&csp, "script-src"),
+        [
+            inline_hash_source(&html, "script").as_str(),
+            "'wasm-unsafe-eval'",
+            "https://esm.sh",
+            "https://cdn.jsdelivr.net",
+        ]
+    );
+    assert_eq!(
+        csp_sources(&csp, "style-src"),
+        [inline_hash_source(&html, "style").as_str()]
+    );
+    let connect = csp_sources(&csp, "connect-src");
+    for origin in [
+        "https://huggingface.co",
+        "https://cdn-lfs.huggingface.co",
+        "https://cdn-lfs-us-1.huggingface.co",
+        "https://cdn-lfs-eu-1.huggingface.co",
+        "https://*.hf.co",
+        "https://raw.githubusercontent.com",
+        "https://esm.sh",
+        "https://cdn.jsdelivr.net",
+    ] {
+        assert!(connect.contains(&origin), "connect-src missing {origin}");
+    }
+    for broad in [
+        "*",
+        "https:",
+        "http:",
+        "data:",
+        "blob:",
+        "'self'",
+        "'unsafe-inline'",
+        "'unsafe-eval'",
+    ] {
+        assert!(
+            !connect.contains(&broad),
+            "connect-src must not allow {broad}"
+        );
+    }
+    assert!(!csp.contains("'unsafe-inline'"));
+    assert!(!csp.split_whitespace().any(|t| t == "'unsafe-eval'"));
+    assert!(!csp.contains("frame-src"), "the runtime frames nothing");
+
+    // Strict origin + source check; replies only to its own origin.
+    assert!(html.contains("if (event.origin !== ORIGIN || event.source !== window.parent) return;"));
+    assert!(html.contains("window.parent.postMessage(Object.assign({ns: NS}, msg), ORIGIN)"));
+    assert!(!html.contains("\"*\")"));
+    for needle in [
+        "const WEBLLM_VERSION = \"0.2.79\";",
+        "https://esm.sh/@mlc-ai/web-llm@",
+        "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@",
+        "\"Qwen3-0.6B-q4f16_1-MLC\"",
+        "\"SmolLM2-360M-Instruct-q4f16_1-MLC\"",
+        "\"Qwen2.5-0.5B-Instruct-q4f16_1-MLC\"",
+        "LanguageModel",
+        "navigator.gpu",
+        "shader-f16",
+        "initProgressCallback",
+        "eng.unload()",
+        "startsWith(\"webllm/\")",
+        "scan_pii: scanPii",
+        "triage,",
+        "compact,",
+        "wipe_cache: wipeCache",
+        "luhnValid",
+        "{local: false}",
+    ] {
+        assert!(html.contains(needle), "runtime missing {needle}");
+    }
+    // WebLLM 0.2.79 latches its interrupt flag for non-streaming requests (every later
+    // request returns ""), so local generation must stay streaming.
+    assert!(html.contains("stream: true,") && !html.contains("stream: false"));
+}
+
+#[tokio::test]
+async fn web_gateway_pages_never_use_html_string_sinks() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    for page in ["/", "/enhanced-copilot"] {
+        let html = body(
+            router
+                .clone()
+                .oneshot(request(page, IP, None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        if page == "/" {
+            assert!(html.contains("textContent"), "/ renders text via DOM nodes");
+        } else {
+            // The co-pilot runtime is headless: it never builds or renders DOM.
+            let script = html.split_once("<script>").unwrap().1;
+            assert!(!script.contains("document."), "{page} must stay headless");
+        }
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "srcdoc",
+        ] {
+            assert!(!html.contains(sink), "{page} must not use {sink}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn web_gateway_search_query_is_bounded_sanitized_and_gated_by_web_search() {
+    let mock = Arc::new(MockBackend::default());
+    let grounder = Arc::new(StubWebGrounder::new(Ok(WebGrounding {
+        sources: vec![WebSource {
+            title: "Rust blog".into(),
+            url: "https://blog.rust-lang.org/".into(),
+            host: "blog.rust-lang.org".into(),
+            kind: "search".into(),
+        }],
+        context_text: "Rust 1.80 stabilized LazyCell and LazyLock.".into(),
+        notice: None,
+        provider_label: Some("Web".into()),
+    })));
+    let state = WebGatewayState::new(mock.clone(), WebGatewayConfig::default())
+        .unwrap()
+        .with_web_grounder(grounder.clone());
+    let router = build_web_gateway_router(state);
+    let turn = |content: &str, web: bool, query: Value| {
+        json!({
+            "model": "public-model",
+            "web_search": web,
+            "search_query": query,
+            "messages": [
+                {"role": "user", "content": "What is Rust?"},
+                {"role": "assistant", "content": "A systems language."},
+                {"role": "user", "content": content},
+            ],
+        })
+    };
+    let seen = || grounder.seen_prompts.lock().unwrap().clone();
+    // Fresh client IP per request keeps chat and web-search buckets out of play.
+    let mut ip = 0;
+    let mut send = |payload: Value| {
+        ip += 1;
+        let router = router.clone();
+        async move { post(&router, &client_ip(ip), payload).await }
+    };
+
+    // 1. Over-long or non-string queries are rejected before any dispatch,
+    //    whether or not Web is on for the turn.
+    for (query, web) in [
+        (json!("q".repeat(241)), true),
+        (json!("q".repeat(241)), false),
+        (json!(42), true),
+        (json!(["latest", "rust"]), true),
+    ] {
+        let resp = send(turn("Tell me more about it", web, query.clone())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query={query}");
+    }
+    assert!(mock.requests.lock().unwrap().is_empty());
+    assert!(seen().is_empty());
+
+    // 2. A query at the bound is accepted and forwarded verbatim.
+    let resp = send(turn("Tell me more about it", true, json!("q".repeat(240)))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(seen(), ["q".repeat(240)]);
+
+    // 3. Control characters become spaces, whitespace collapses and URL-like
+    //    tokens are dropped, so the query can only drive a search. It is never
+    //    echoed to the client nor added to the messages sent to the pool.
+    let bell = char::from(7u8);
+    let dirty = format!(
+        "  rust{bell}1.80\nrelease\tnotes  https://evil.example/x (https://evil.example/y) HTTP://Evil.example  "
+    );
+    let resp = send(turn("Tell me more about it", true, json!(dirty))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = body(resp).await;
+    assert_eq!(seen().last().unwrap(), "rust 1.80 release notes");
+    assert!(!raw.contains("release notes") && !raw.contains("search_query"));
+    let last_request = mock
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .messages
+        .clone();
+    assert!(last_request
+        .iter()
+        .all(|m| !m.content.contains("rust 1.80 release notes")));
+
+    // 4. With Web off, the query is ignored and nothing is grounded.
+    let before = seen().len();
+    let resp = send(turn(
+        "Tell me more about it",
+        false,
+        json!("rust 1.80 release notes"),
+    ))
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(seen().len(), before);
+
+    // 5. Blank / control-only queries fall back to server-side resolution.
+    let resp = send(turn(
+        "What changed in Rust 1.80?",
+        true,
+        json!(format!(" \n\t{bell} ")),
+    ))
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(seen().last().unwrap(), "What changed in Rust 1.80?");
+
+    // 6. Explicit HTTPS URLs in the user's own turn keep the server path, so
+    //    a rewritten query can never drop the user's fetch intent.
+    let with_url = "Summarize https://blog.rust-lang.org/2024/07/25/Rust-1.80.0.html";
+    let resp = send(turn(with_url, true, json!("rust 1.80 release notes"))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(seen().last().unwrap(), with_url);
+
+    // 7. Compaction turns never search, even with a query.
+    let before = seen().len();
+    let mut compact = turn(
+        "Tell me more about it",
+        true,
+        json!("rust 1.80 release notes"),
+    );
+    compact["compact"] = json!(true);
+    let resp = send(compact).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(seen().len(), before);
+
+    // 8. Absent query: unchanged server-side resolution (rewrite follow-ups skip).
+    let mut plain = turn("Rewrite that more concisely", true, Value::Null);
+    plain.as_object_mut().unwrap().remove("search_query");
+    let resp = send(plain).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    body(resp).await;
+    assert_eq!(seen().len(), before);
+}

@@ -35,6 +35,18 @@ use tokio::{
 };
 
 const HTML: &str = include_str!("../assets/web_gateway.html");
+/// Opt-in "Enhanced (Local GPU)" co-pilot runtime. `/` frames it (hidden,
+/// same-origin) only after the user explicitly enables it; it is the only page
+/// allowed to run WebAssembly or reach the pinned third-party origins below.
+const ENHANCED_COPILOT_HTML: &str = include_str!("../assets/web_gateway_enhanced.html");
+const ENHANCED_COPILOT_PATH: &str = "/enhanced-copilot";
+/// Pinned `@mlc-ai/web-llm` ESM hosts (primary + fallback).
+const ENHANCED_SCRIPT_ORIGINS: &str = "https://esm.sh https://cdn.jsdelivr.net";
+/// WebLLM module hosts, Hugging Face model files (whose `resolve/` URLs
+/// redirect to the `*.hf.co` Xet CDN) and the MLC model-library WASM host.
+const ENHANCED_CONNECT_ORIGINS: &str = "https://esm.sh https://cdn.jsdelivr.net https://huggingface.co https://cdn-lfs.huggingface.co https://cdn-lfs-us-1.huggingface.co https://cdn-lfs-eu-1.huggingface.co https://*.hf.co https://raw.githubusercontent.com";
+/// Upper bound for a client-rewritten `search_query` (opt-in local co-pilot).
+const MAX_CLIENT_SEARCH_QUERY_CHARS: usize = 240;
 const AGENCY_AGENTS_JSON: &str = include_str!("../assets/agency_agents.json");
 const ICON_DARK_PNG: &[u8] = include_bytes!("../assets/icon-dark.png");
 const ICON_LIGHT_PNG: &[u8] = include_bytes!("../assets/icon-light.png");
@@ -146,6 +158,11 @@ struct ChatInput {
     /// using the pinned compaction prompt and a tight token cap).
     #[serde(default)]
     compact: bool,
+    /// Optional search query rewritten on-device by the opt-in local co-pilot.
+    /// Bounded and sanitized; it can only drive a search (never a URL fetch)
+    /// and is ignored unless `web_search` is on for this (non-compact) turn.
+    #[serde(default)]
+    search_query: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -914,27 +931,41 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Base64 SHA-256 of an embedded page's first inline `<tag>` body, for CSP.
+fn inline_sha256(html: &str, tag: &str) -> String {
+    let start = format!("<{tag}>");
+    let end = format!("</{tag}>");
+    let content = html
+        .split_once(&start)
+        .and_then(|(_, rest)| rest.split_once(&end))
+        .expect("embedded gateway asset must contain its inline script/style")
+        .0;
+    STANDARD.encode(Sha256::digest(content.as_bytes()))
+}
+
 pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
     // Hash the exact inline bytes; no unsafe-inline, external scripts or nonce
     // reuse. The HTML is static, so these hashes are stable for each build.
-    let hash = |tag: &str| {
-        let start = format!("<{tag}>");
-        let end = format!("</{tag}>");
-        let content = HTML
-            .split_once(&start)
-            .and_then(|(_, rest)| rest.split_once(&end))
-            .expect("embedded gateway asset must contain its inline script/style")
-            .0;
-        STANDARD.encode(Sha256::digest(content.as_bytes()))
-    };
+    // `/` stays zero-WASM and first-party only; `frame-src 'self'` lets it mount
+    // the opt-in co-pilot iframe, which carries its own scoped policy below.
     let csp = HeaderValue::from_str(&format!(
-        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
-        hash("script"), hash("style")
+        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; connect-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+        inline_sha256(HTML, "script"), inline_sha256(HTML, "style")
+    ))
+    .expect("valid static CSP");
+    let enhanced_csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; script-src 'sha256-{}' 'wasm-unsafe-eval' {ENHANCED_SCRIPT_ORIGINS}; style-src 'sha256-{}'; connect-src {ENHANCED_CONNECT_ORIGINS}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'",
+        inline_sha256(ENHANCED_COPILOT_HTML, "script"),
+        inline_sha256(ENHANCED_COPILOT_HTML, "style")
     ))
     .expect("valid static CSP");
     let request_timeout = state.config.request_timeout;
     Router::new()
         .route("/", get(|| async { Html(HTML) }))
+        .route(
+            ENHANCED_COPILOT_PATH,
+            get(|| async { Html(ENHANCED_COPILOT_HTML) }),
+        )
         .route(
             "/assets/icon-dark.png",
             get(|| async { png_asset(ICON_DARK_PNG) }),
@@ -951,7 +982,12 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
         .route("/api/gateway/chat", post(chat))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn(move |request: Request, next: Next| {
-            let csp = csp.clone();
+            // Only the opt-in co-pilot runtime may be framed (by `/`, same origin).
+            let (csp, frame_options) = if request.uri().path() == ENHANCED_COPILOT_PATH {
+                (enhanced_csp.clone(), "SAMEORIGIN")
+            } else {
+                (csp.clone(), "DENY")
+            };
             async move {
                 let mut response = match timeout(request_timeout, next.run(request)).await {
                     Ok(response) => response,
@@ -963,7 +999,10 @@ pub fn build_web_gateway_router(state: WebGatewayState) -> Router {
                     header::X_CONTENT_TYPE_OPTIONS,
                     HeaderValue::from_static("nosniff"),
                 );
-                headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+                headers.insert(
+                    header::X_FRAME_OPTIONS,
+                    HeaderValue::from_static(frame_options),
+                );
                 headers.insert(
                     header::REFERRER_POLICY,
                     HeaderValue::from_static("no-referrer"),
@@ -1310,6 +1349,15 @@ async fn chat(
     } else {
         None
     };
+    let client_search_query = match input
+        .search_query
+        .as_deref()
+        .map(sanitize_client_search_query)
+        .transpose()
+    {
+        Ok(query) => query.flatten(),
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search query."),
+    };
     let byok_search = match extract_byok_search_config(&headers) {
         Ok(cfg) => cfg,
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search API key header."),
@@ -1325,7 +1373,7 @@ async fn chat(
         }
     };
     let web_grounding_prompt = if input.web_search && !input.compact {
-        resolve_web_grounding_prompt(&input.messages)
+        select_web_grounding_prompt(&input.messages, client_search_query)
     } else {
         None
     };
@@ -2677,6 +2725,43 @@ fn resolve_web_grounding_prompt(messages: &[ChatMessage]) -> Option<String> {
         return None;
     }
     Some(last.to_owned())
+}
+
+/// Validates the opt-in local co-pilot's rewritten `search_query`: rejects
+/// anything over `MAX_CLIENT_SEARCH_QUERY_CHARS`, turns control characters
+/// into spaces, collapses whitespace and drops URL-like tokens so the query can
+/// only ever drive a search, never a page fetch. Blank results mean "absent".
+fn sanitize_client_search_query(raw: &str) -> Result<Option<String>, GatewayError> {
+    if raw.chars().count() > MAX_CLIENT_SEARCH_QUERY_CHARS {
+        return Err(GatewayError);
+    }
+    let query = sanitize_plain_line(raw, MAX_CLIENT_SEARCH_QUERY_CHARS)
+        .split(' ')
+        .filter(|token| !token.is_empty() && !token.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((!query.is_empty()).then_some(query))
+}
+
+/// Grounding text for a Web turn. A sanitized co-pilot `search_query`
+/// replaces server-side resolution, except when the latest user turn names
+/// explicit HTTPS URLs: the user's own fetch intent always keeps the server
+/// path. Without a client query, `resolve_web_grounding_prompt` decides.
+fn select_web_grounding_prompt(
+    messages: &[ChatMessage],
+    client_query: Option<String>,
+) -> Option<String> {
+    if let Some(query) = client_query {
+        let last_names_urls = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .is_some_and(|m| !extract_explicit_https_urls(&m.content).is_empty());
+        if !last_names_urls {
+            return Some(query);
+        }
+    }
+    resolve_web_grounding_prompt(messages)
 }
 
 /// When the user includes an explicit URL *and* a multi-keyword research request

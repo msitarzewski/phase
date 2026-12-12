@@ -37,8 +37,6 @@ SEED_SIZE="1G"
 # Build artifact paths (will be set based on ARCH)
 ESP_SOURCE=""
 ROOTFS_SQFS=""
-KERNEL=""
-INITRAMFS=""
 
 #------------------------------------------------------------------------------
 # Usage
@@ -284,7 +282,7 @@ populate_image() {
 
     # Format ESP as FAT32
     info "Formatting ESP partition (FAT32)..."
-    mkfs.vfat -F 32 -n "PHASEEFI" "${loop_dev}p1" &>/dev/null
+    mkfs.vfat -F 32 -n "PHASE_ESP" "${loop_dev}p1" &>/dev/null
     ok "ESP formatted"
 
     # Copy ESP contents
@@ -293,7 +291,7 @@ populate_image() {
     mount_point=$(mktemp -d)
     mount "${loop_dev}p1" "$mount_point"
 
-    cp -r "$ESP_SOURCE"/* "$mount_point"/
+    cp -R "$ESP_SOURCE"/* "$mount_point"/
     local file_count
     file_count=$(find "$mount_point" -type f | wc -l)
 
@@ -309,7 +307,7 @@ populate_image() {
 
     # Format Cache as ext4
     info "Formatting cache partition (ext4)..."
-    mkfs.ext4 -L "PHASECACHE" -q "${loop_dev}p3" &>/dev/null
+    mkfs.ext4 -L "PHASE_CACHE" -q "${loop_dev}p3" &>/dev/null
     ok "Cache partition formatted"
 
     # Cleanup

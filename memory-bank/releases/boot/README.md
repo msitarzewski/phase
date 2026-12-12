@@ -5,7 +5,7 @@
 
 ## December 2026 renewal roadmap
 
-**Status:** Accepted direction; parallel development track. The original November 2025 implementation and evidence are preserved. The refreshed operating environment has not yet passed new build, hardware, distribution or privacy qualification. No new release version has been assigned.
+**Status:** Accepted direction; parallel development track. The original November 2025 implementation and evidence are preserved. The offline seed passed limited VM and build checks. Full operating environment, hardware, distribution and privacy qualification remain open. No new release version has been assigned.
 
 **Product:** Phase Boot is the portable, privacy-focused computing environment within **Safe. Open. Global compute.** It is not merely a bootstrap mechanism for GPU helpers. Use the same versioned, verified, headless-capable managed engine as LUCID, with the workload libraries for LUMEN and PLASM. Keep Boot separately focused and released within this monorepo for now; reconsider extraction only once reproducible build and dependency boundaries are stable.
 
@@ -25,6 +25,12 @@ Preserve and test the existing Internet/Local/Private boot contracts during migr
 5. Publish a separate Boot build/CI plan, supported-platform hardware matrix, updated threat model and operator runbook, reproducible signed release packages and claims review. Independent approval is required before any public release.
 
 Do not interrupt the current LUCID distribution track for this renewal. Shared defects should be corrected once in the existing substrate/engine rather than forked. [Accepted architecture decision](../../decisions.md#2026-12-06-safe-open-global-compute-and-phase-boot-renewal).
+
+### Step 2 progress (2026-12-12)
+
+**Partial qualification.** The offline Private seed booted through EDK2 and direct kernel load on both QEMU x86_64 and ARM64. All four writable test disks retained their pre-boot SHA-256. Linux rebuilds reproduced the initramfs, FAT32 VM disk and separate SquashFS for both architectures. The host signed-pipeline harness passed all ten cases, and both Contract A tests passed.
+
+The VM boots ended in recovery. Live signed network boot through kexec, the target OS, hardware, release trust provisioning and independent privacy checks remain open. See [Step 2 qualification, serial evidence and reproduction commands](./step2-qualification.md).
 
 ## Historical November 2025 milestones
 - M1 — Boot Stub & Media Layout

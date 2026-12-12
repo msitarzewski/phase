@@ -10,8 +10,8 @@ set -e
 MAX_RETRIES=3
 RETRY_DELAY=5
 DHCP_TIMEOUT=10
-PING_TARGET="1.1.1.1"
-LOG_FILE="/tmp/network.log"
+NETWORK_DIR=/tmp
+LOG_FILE="$NETWORK_DIR/network.log"
 
 # Logging
 log() {
@@ -35,7 +35,7 @@ find_wired_interfaces() {
     for iface in /sys/class/net/*; do
         iface_name=$(basename "$iface")
         case "$iface_name" in
-            eth*|en*|eno*|enp*|ens*)
+            eth*|en*)
                 # Check it's not wireless
                 if [ ! -d "/sys/class/net/$iface_name/wireless" ]; then
                     echo "$iface_name"
@@ -47,7 +47,7 @@ find_wired_interfaces() {
 
 # Bring up interface
 bring_up_interface() {
-    local iface="$1"
+    iface=$1
 
     log "Bringing up interface: $iface"
 
@@ -58,11 +58,10 @@ bring_up_interface() {
     fi
 
     # Bring interface up
-    ip link set "$iface" up
+    ip link set "$iface" up || return 1
     sleep 1
 
     # Check link state
-    local state
     state=$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || echo "unknown")
     log "Interface $iface state: $state"
 
@@ -76,14 +75,14 @@ bring_up_interface() {
 
 # Request DHCP lease
 request_dhcp() {
-    local iface="$1"
+    iface=$1
 
     log "Requesting DHCP lease on $iface..."
 
     # Try udhcpc (busybox) first, then dhcpcd
     if command -v udhcpc >/dev/null 2>&1; then
         log "Using udhcpc"
-        if udhcpc -i "$iface" -t "$DHCP_TIMEOUT" -T 2 -n -q 2>>"$LOG_FILE"; then
+        if udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -t "$DHCP_TIMEOUT" -T 2 -n -q 2>>"$LOG_FILE"; then
             log "DHCP successful via udhcpc"
             return 0
         fi
@@ -101,32 +100,19 @@ request_dhcp() {
     return 1
 }
 
-# Test connectivity
-test_connectivity() {
-    log "Testing connectivity to $PING_TARGET..."
-
-    if ping -c 1 -W 2 "$PING_TARGET" >/dev/null 2>&1; then
-        log "Connectivity test passed"
-        return 0
-    fi
-
-    warn "Connectivity test failed"
-    return 1
-}
-
 # Get IP address
 get_ip_address() {
-    local iface="$1"
+    iface=$1
     ip -4 addr show "$iface" 2>/dev/null | grep -o 'inet [0-9.]*' | cut -d' ' -f2
 }
 
 # Main function
 main() {
+    case "${PHASE_MODE:-}" in local|internet) ;; *) return 1 ;; esac
     touch "$LOG_FILE"
     log "Starting wired network initialization"
 
     # Find wired interfaces
-    local interfaces
     interfaces=$(find_wired_interfaces)
 
     if [ -z "$interfaces" ]; then
@@ -141,25 +127,21 @@ main() {
         log "Trying interface: $iface"
 
         # Retry loop
-        local attempt=1
+        attempt=1
         while [ $attempt -le $MAX_RETRIES ]; do
             log "Attempt $attempt of $MAX_RETRIES"
 
             if bring_up_interface "$iface"; then
                 if request_dhcp "$iface"; then
-                    local ip
                     ip=$(get_ip_address "$iface")
                     if [ -n "$ip" ]; then
                         log "SUCCESS: Interface $iface has IP $ip"
 
-                        # Test connectivity
-                        if test_connectivity; then
-                            log "Network is fully operational"
-                            echo "up" > /tmp/network.status
-                            echo "$iface" > /tmp/network.interface
-                            echo "$ip" > /tmp/network.ip
-                            return 0
-                        fi
+                        # A DHCP address is sufficient on an isolated LAN.
+                        echo "up" > "$NETWORK_DIR/network.status"
+                        echo "$iface" > "$NETWORK_DIR/network.interface"
+                        echo "$ip" > "$NETWORK_DIR/network.ip"
+                        return 0
                     fi
                 fi
             fi
@@ -175,9 +157,8 @@ main() {
     done
 
     error "All wired interfaces failed"
-    echo "down" > /tmp/network.status
+    echo "down" > "$NETWORK_DIR/network.status"
     return 1
 }
 
-# Run main
-main "$@"
+case "$0" in */net-wired.sh|net-wired.sh) main "$@" ;; esac

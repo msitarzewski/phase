@@ -3434,6 +3434,7 @@ fn desktop_update_asset_pattern() -> Result<(&'static str, &'static str, bool)> 
 fn desktop_asset_pattern_for(os: &str, arch: &str) -> Result<(&'static str, &'static str, bool)> {
     match (os, arch) {
         ("macos", "aarch64") => Ok(("LUCID-", "-aarch64-apple-darwin.zip", true)),
+        ("macos", "x86_64") => Ok(("LUCID-", "-x86_64-apple-darwin.zip", true)),
         ("linux", "x86_64") => Ok(("LUCID_", "_amd64.deb", false)),
         ("linux", "aarch64") => Ok(("LUCID_", "_arm64.deb", false)),
         ("windows", "x86_64") => Ok(("LUCID-", "-x86_64-pc-windows-msvc-setup.exe", true)),
@@ -4262,6 +4263,232 @@ fn read_app_bundle_short_version(app: &Path) -> Result<String> {
     Ok(version)
 }
 
+/// Mach-O `cputype` values from `<mach/machine.h>`.
+#[cfg(any(target_os = "macos", test))]
+const MACHO_CPU_TYPE_X86_64: u32 = 0x0100_0007;
+#[cfg(any(target_os = "macos", test))]
+const MACHO_CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+/// The Mach-O `cputype` a macOS build for `arch` must contain.
+#[cfg(any(target_os = "macos", test))]
+fn macho_cpu_type_for_arch(arch: &str) -> Result<u32> {
+    match arch {
+        "aarch64" => Ok(MACHO_CPU_TYPE_ARM64),
+        "x86_64" => Ok(MACHO_CPU_TYPE_X86_64),
+        other => bail!("unsupported macOS architecture: {other}"),
+    }
+}
+
+/// Byte length of a complete `mach_header_64`.
+#[cfg(any(target_os = "macos", test))]
+const MACH_HEADER_64_LEN: u64 = 32;
+
+/// Fill `buf` from `offset` of a `len`-byte image, refusing any read that
+/// would run past the end of the image.
+#[cfg(any(target_os = "macos", test))]
+fn read_macho_bytes<R: Read + std::io::Seek>(
+    image: &mut R,
+    len: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    if !offset
+        .checked_add(buf.len() as u64)
+        .is_some_and(|end| end <= len)
+    {
+        bail!("truncated Mach-O image");
+    }
+    image
+        .seek(std::io::SeekFrom::Start(offset))
+        .context("seek in Mach-O image")?;
+    image.read_exact(buf).context("read Mach-O image")
+}
+
+/// The CPU type of the thin 64-bit little-endian Mach-O executable occupying
+/// `size` bytes at `offset`: it must hold a complete `mach_header_64` of an
+/// `MH_EXECUTE` image whose load commands fit inside it.
+#[cfg(any(target_os = "macos", test))]
+fn thin_macho_cpu_type<R: Read + std::io::Seek>(
+    image: &mut R,
+    len: u64,
+    offset: u64,
+    size: u64,
+) -> Result<u32> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_EXECUTE: u32 = 0x2;
+    if size < MACH_HEADER_64_LEN {
+        bail!("truncated mach_header_64");
+    }
+    let mut header = [0u8; MACH_HEADER_64_LEN as usize];
+    read_macho_bytes(image, len, offset, &mut header)?;
+    let field = |at: usize| {
+        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    if field(0) != MH_MAGIC_64 {
+        bail!("not a 64-bit Mach-O executable");
+    }
+    if field(12) != MH_EXECUTE {
+        bail!("not a Mach-O executable (file type {})", field(12));
+    }
+    if MACH_HEADER_64_LEN + u64::from(field(20)) > size {
+        bail!("Mach-O load commands overrun the image");
+    }
+    Ok(field(4))
+}
+
+/// CPU types of a `len`-byte Mach-O executable image: the one type of a thin
+/// 64-bit image, or every slice of a universal (fat) image in either byte
+/// order. A fat table must lie wholly inside the file, every slice must be a
+/// non-empty range past the table and inside the file, and every slice's own
+/// header must be a complete 64-bit executable of the CPU type its table
+/// entry declares. Anything else, including a Java class file (which shares
+/// the fat magic), is rejected.
+#[cfg(any(target_os = "macos", test))]
+fn macho_cpu_types<R: Read + std::io::Seek>(image: &mut R, len: u64) -> Result<Vec<u32>> {
+    const FAT_MAGIC: u32 = 0xcafe_babe;
+    const FAT_CIGAM: u32 = 0xbeba_feca;
+    const FAT_MAGIC_64: u32 = 0xcafe_babf;
+    const FAT_CIGAM_64: u32 = 0xbfba_feca;
+    const FAT_HEADER_LEN: u64 = 8;
+    const MAX_FAT_SLICES: u32 = 8;
+
+    let mut fat_header = [0u8; FAT_HEADER_LEN as usize];
+    read_macho_bytes(image, len, 0, &mut fat_header[..4])?;
+    let magic = u32::from_be_bytes([fat_header[0], fat_header[1], fat_header[2], fat_header[3]]);
+    let (big_endian, wide) = match magic {
+        FAT_MAGIC => (true, false),
+        FAT_CIGAM => (false, false),
+        FAT_MAGIC_64 => (true, true),
+        FAT_CIGAM_64 => (false, true),
+        _ => return Ok(vec![thin_macho_cpu_type(image, len, 0, len)?]),
+    };
+    let word = |b: &[u8]| {
+        let bytes = [b[0], b[1], b[2], b[3]];
+        if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    let dword = |b: &[u8]| {
+        let bytes = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        if big_endian {
+            u64::from_be_bytes(bytes)
+        } else {
+            u64::from_le_bytes(bytes)
+        }
+    };
+
+    read_macho_bytes(image, len, 0, &mut fat_header)?;
+    let slices = word(&fat_header[4..8]);
+    if slices == 0 || slices > MAX_FAT_SLICES {
+        bail!("not a universal Mach-O ({slices} slices)");
+    }
+    let entry_len: usize = if wide { 32 } else { 20 };
+    let mut table = vec![0u8; slices as usize * entry_len];
+    read_macho_bytes(image, len, FAT_HEADER_LEN, &mut table)
+        .context("truncated universal Mach-O table")?;
+    let table_end = FAT_HEADER_LEN + table.len() as u64;
+
+    let mut cpu_types = Vec::with_capacity(slices as usize);
+    for entry in table.chunks_exact(entry_len) {
+        let declared = word(&entry[0..4]);
+        let (offset, size) = if wide {
+            (dword(&entry[8..16]), dword(&entry[16..24]))
+        } else {
+            (
+                u64::from(word(&entry[8..12])),
+                u64::from(word(&entry[12..16])),
+            )
+        };
+        let inside_file = offset.checked_add(size).is_some_and(|end| end <= len);
+        if offset < table_end || size == 0 || !inside_file {
+            bail!("universal Mach-O slice at {offset} ({size} bytes) lies outside the file");
+        }
+        let actual = thin_macho_cpu_type(image, len, offset, size)
+            .context("universal Mach-O slice is not a 64-bit executable")?;
+        if actual != declared {
+            bail!("universal Mach-O slice declares CPU type {declared:#x} but holds {actual:#x}");
+        }
+        cpu_types.push(declared);
+    }
+    Ok(cpu_types)
+}
+
+/// True for a regular (non-symlink) file with an execute bit set.
+#[cfg(all(unix, any(target_os = "macos", test)))]
+fn is_regular_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(all(not(unix), test))]
+fn is_regular_executable(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_file()
+}
+
+/// The staged bundle must hold the desktop binary and its `lucidd` sidecar
+/// as regular, non-symlink executables in real (non-symlink) `Contents` and
+/// `Contents/MacOS` directories, and every executable there must run
+/// natively on this Mac's `arch`, so an Intel Mac never installs an Apple
+/// Silicon build, or the reverse, even under a mislabeled release asset.
+#[cfg(any(target_os = "macos", test))]
+fn ensure_app_bundle_arch(app: &Path, arch: &str) -> Result<()> {
+    const REQUIRED_EXECUTABLES: [&str; 2] = ["lucid-desktop", "lucidd"];
+    let expected = macho_cpu_type_for_arch(arch)?;
+    let contents = app.join("Contents");
+    let macos_dir = contents.join("MacOS");
+    for (dir, label) in [
+        (app, "LUCID.app"),
+        (contents.as_path(), "Contents"),
+        (macos_dir.as_path(), "Contents/MacOS"),
+    ] {
+        let meta = fs::symlink_metadata(dir)
+            .with_context(|| format!("the update bundle has no {label}"))?;
+        if !meta.file_type().is_dir() {
+            bail!("{label} in the update bundle is not a real directory");
+        }
+    }
+    for name in REQUIRED_EXECUTABLES {
+        let meta = fs::symlink_metadata(macos_dir.join(name)).with_context(|| {
+            format!("the LUCID.app in this update has no Contents/MacOS/{name}")
+        })?;
+        if !is_regular_executable(&meta) {
+            bail!("Contents/MacOS/{name} in this update is not a regular, non-symlink executable");
+        }
+    }
+    for entry in fs::read_dir(&macos_dir).context("read the update bundle's Contents/MacOS")? {
+        let path = entry
+            .context("read the update bundle's Contents/MacOS")?
+            .path();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !fs::symlink_metadata(&path)
+            .with_context(|| format!("inspect {name} in the update bundle"))?
+            .file_type()
+            .is_file()
+        {
+            bail!("the LUCID.app in this update has a non-file entry {name:?} in Contents/MacOS");
+        }
+        let mut file =
+            File::open(&path).with_context(|| format!("open {name} in the update bundle"))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("inspect {name} in the update bundle"))?
+            .len();
+        let cpu_types = macho_cpu_types(&mut file, len)
+            .with_context(|| format!("{name} in the update bundle is not a macOS executable"))?;
+        if !cpu_types.contains(&expected) {
+            bail!(
+                "{name} in this update is not built for this Mac ({arch}); refusing to install another architecture's LUCID.app"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 async fn install_verified_macos_app(
     ctrl: &AppController,
@@ -4332,6 +4559,8 @@ async fn install_verified_macos_app(
         &bundle_version,
         "the LUCID.app in this update",
     )?;
+    // Its executables must be this Mac's architecture (arm64 or x86_64).
+    ensure_app_bundle_arch(&staged_app, std::env::consts::ARCH)?;
 
     let backup_app = app_parent.join(format!(
         ".LUCID.app.backup-{}",
@@ -5498,6 +5727,7 @@ mod tests {
     fn update_version_guard_refuses_same_older_and_mismatched_packages() {
         for (os, arch, asset) in [
             ("macos", "aarch64", "LUCID-0.3.3-aarch64-apple-darwin.zip"),
+            ("macos", "x86_64", "LUCID-0.3.3-x86_64-apple-darwin.zip"),
             ("linux", "x86_64", "LUCID_0.3.3_amd64.deb"),
             ("linux", "aarch64", "LUCID_0.3.3_arm64.deb"),
             (
@@ -6133,6 +6363,269 @@ mod tests {
             select_verified_sum_entry(&sums, prefix, suffix).unwrap(),
             (asset.to_string(), hash)
         );
+    }
+
+    #[test]
+    fn macos_update_selects_only_this_macs_architecture() {
+        let arm_hash = "1".repeat(64);
+        let intel_hash = "2".repeat(64);
+        let other = "3".repeat(64);
+        let arm_zip = "LUCID-0.3.6-aarch64-apple-darwin.zip";
+        let intel_zip = "LUCID-0.3.6-x86_64-apple-darwin.zip";
+        let sums = format!(
+            "{arm_hash}  {arm_zip}\n{intel_hash}  {intel_zip}\n\
+             {other}  LUCID_0.3.6_aarch64.dmg\n{other}  LUCID_0.3.6_x64.dmg\n\
+             {other}  lucidd-0.3.6-aarch64-apple-darwin.tar.gz\n\
+             {other}  lucidd-0.3.6-x86_64-apple-darwin.tar.gz\n"
+        );
+        for (arch, native, native_hash, foreign) in [
+            ("aarch64", arm_zip, &arm_hash, intel_zip),
+            ("x86_64", intel_zip, &intel_hash, arm_zip),
+        ] {
+            let (prefix, suffix, auto_install) = desktop_asset_pattern_for("macos", arch).unwrap();
+            assert!(auto_install);
+            assert_eq!(
+                select_verified_sum_entry(&sums, prefix, suffix).unwrap(),
+                (native.to_string(), native_hash.clone())
+            );
+            assert_eq!(release_asset_version(native, prefix, suffix), "0.3.6");
+            // The release check's asset match and the version guard both
+            // refuse the other architecture's bundle.
+            assert!(!(foreign.starts_with(prefix) && foreign.ends_with(suffix)));
+            let foreign_version = release_asset_version(foreign, prefix, suffix);
+            assert_eq!(foreign_version, "");
+            assert!(ensure_update_is_newer("0.3.5", "v0.3.6", foreign_version, foreign).is_err());
+        }
+
+        // A release that predates Intel builds offers an Intel Mac nothing,
+        // never the Apple Silicon bundle.
+        let arm_only = format!("{arm_hash}  {arm_zip}\n");
+        let (prefix, suffix, _) = desktop_asset_pattern_for("macos", "x86_64").unwrap();
+        assert!(select_verified_sum_entry(&arm_only, prefix, suffix).is_err());
+        assert!(desktop_asset_pattern_for("macos", "powerpc").is_err());
+    }
+
+    /// A complete thin `mach_header_64` (MH_EXECUTE, no load commands) plus a
+    /// little body.
+    fn thin_macho(cpu_type: u32) -> Vec<u8> {
+        let mut image = Vec::new();
+        for field in [0xfeed_facf_u32, cpu_type, 0, 2, 0, 0, 0, 0] {
+            image.extend_from_slice(&field.to_le_bytes());
+        }
+        image.extend_from_slice(&[0; 32]);
+        image
+    }
+
+    /// A structurally valid universal image: a 32- or 64-bit fat table in
+    /// either byte order whose entries point at complete thin slices.
+    fn fat_macho(cpu_types: &[u32], wide: bool, big_endian: bool) -> Vec<u8> {
+        let word = |v: u32| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let dword = |v: u64| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let entry_len = if wide { 32 } else { 20 };
+        let slice_len = thin_macho(0).len();
+        let table_end = 8 + entry_len * cpu_types.len();
+        let mut image = word(if wide { 0xcafe_babf } else { 0xcafe_babe }).to_vec();
+        image.extend_from_slice(&word(cpu_types.len() as u32));
+        for (i, cpu_type) in cpu_types.iter().enumerate() {
+            let offset = table_end + i * slice_len;
+            image.extend_from_slice(&word(*cpu_type));
+            image.extend_from_slice(&word(0));
+            if wide {
+                image.extend_from_slice(&dword(offset as u64));
+                image.extend_from_slice(&dword(slice_len as u64));
+                image.extend_from_slice(&word(0));
+                image.extend_from_slice(&word(0));
+            } else {
+                image.extend_from_slice(&word(offset as u32));
+                image.extend_from_slice(&word(slice_len as u32));
+                image.extend_from_slice(&word(0));
+            }
+        }
+        for cpu_type in cpu_types {
+            image.extend_from_slice(&thin_macho(*cpu_type));
+        }
+        image
+    }
+
+    fn cpu_types_of(image: &[u8]) -> Result<Vec<u32>> {
+        macho_cpu_types(&mut std::io::Cursor::new(image), image.len() as u64)
+    }
+
+    fn write_executable(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn macho_parser_accepts_only_complete_executables_and_bounded_slices() {
+        const X86: u32 = MACHO_CPU_TYPE_X86_64;
+        const ARM: u32 = MACHO_CPU_TYPE_ARM64;
+        let arm = thin_macho(ARM);
+        let intel = thin_macho(X86);
+        assert_eq!(cpu_types_of(&arm).unwrap(), vec![ARM]);
+        assert_eq!(cpu_types_of(&intel).unwrap(), vec![X86]);
+        // FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, and FAT_CIGAM_64 tables.
+        for (wide, big_endian) in [(false, true), (false, false), (true, true), (true, false)] {
+            assert_eq!(
+                cpu_types_of(&fat_macho(&[X86, ARM], wide, big_endian)).unwrap(),
+                vec![X86, ARM],
+                "wide={wide} big_endian={big_endian}"
+            );
+        }
+
+        // A thin header must be a complete 32-byte MH_EXECUTE mach_header_64
+        // whose load commands fit in the file.
+        assert!(cpu_types_of(&arm[..31]).is_err());
+        let mut dylib = intel.clone();
+        dylib[12] = 6;
+        assert!(cpu_types_of(&dylib).is_err());
+        let mut overrun = intel.clone();
+        overrun[20..24].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(cpu_types_of(&overrun).is_err());
+
+        let universal = fat_macho(&[X86, ARM], false, true);
+        let entry = |i: usize| 8 + i * 20;
+        // The whole fat table must be present.
+        assert!(cpu_types_of(&universal[..entry(1)]).is_err());
+        // A slice cut short by the end of the file.
+        assert!(cpu_types_of(&universal[..universal.len() - 1]).is_err());
+        // Zero-length slices (no slice header at all).
+        let mut empty_slices = universal.clone();
+        for i in 0..2 {
+            empty_slices[entry(i) + 12..entry(i) + 16].copy_from_slice(&0u32.to_be_bytes());
+        }
+        assert!(cpu_types_of(&empty_slices).is_err());
+        // A slice at offset 0, or overlapping the fat table itself.
+        for offset in [0u32, 8] {
+            let mut bad = universal.clone();
+            bad[entry(0) + 8..entry(0) + 12].copy_from_slice(&offset.to_be_bytes());
+            assert!(cpu_types_of(&bad).is_err(), "slice offset {offset}");
+        }
+        // A slice offset past the end of the file.
+        let mut past_end = universal.clone();
+        past_end[entry(1) + 8..entry(1) + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(cpu_types_of(&past_end).is_err());
+        // A 64-bit table whose offset + size overflows.
+        let mut overflow = fat_macho(&[X86], true, true);
+        overflow[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(cpu_types_of(&overflow).is_err());
+        // The table claims x86_64, but the slice's own header is arm64.
+        let mut mislabeled = universal.clone();
+        mislabeled[entry(1)..entry(1) + 4].copy_from_slice(&X86.to_be_bytes());
+        assert!(cpu_types_of(&mislabeled).is_err());
+
+        // A Java class file shares the fat magic; its version is no slice count.
+        assert!(cpu_types_of(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x41]).is_err());
+        for not_macho in [
+            &b"\x7fELF\x02\x01\x01\x00"[..],
+            b"MZ\x90\x00\x03\x00\x00\x00",
+            b"#!/bin/sh\n",
+            &arm[..6],
+            &universal[..12],
+            b"",
+        ] {
+            assert!(cpu_types_of(not_macho).is_err());
+        }
+    }
+
+    #[test]
+    fn macos_update_refuses_executables_for_another_architecture() {
+        let arm = thin_macho(MACHO_CPU_TYPE_ARM64);
+        let intel = thin_macho(MACHO_CPU_TYPE_X86_64);
+        let universal = fat_macho(&[MACHO_CPU_TYPE_X86_64, MACHO_CPU_TYPE_ARM64], false, true);
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("LUCID.app");
+        let contents = app.join("Contents");
+        let macos = contents.join("MacOS");
+        assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+        fs::create_dir_all(&macos).unwrap();
+        assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+        // Both the desktop binary and the lucidd sidecar are required.
+        write_executable(&macos.join("lucid-desktop"), &intel);
+        assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+        write_executable(&macos.join("lucidd"), &intel);
+        ensure_app_bundle_arch(&app, "x86_64").unwrap();
+        assert!(ensure_app_bundle_arch(&app, "aarch64").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sidecar = macos.join("lucidd");
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_app_bundle_arch(&app, "x86_64").unwrap();
+        }
+        // One Apple Silicon sidecar inside an Intel bundle is enough to refuse it.
+        write_executable(&macos.join("lucidd"), &arm);
+        assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+        assert!(ensure_app_bundle_arch(&app, "aarch64").is_err());
+        write_executable(&macos.join("lucid-desktop"), &arm);
+        ensure_app_bundle_arch(&app, "aarch64").unwrap();
+        assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+        // A universal build carries a native slice for both.
+        write_executable(&macos.join("lucid-desktop"), &universal);
+        write_executable(&macos.join("lucidd"), &universal);
+        ensure_app_bundle_arch(&app, "x86_64").unwrap();
+        ensure_app_bundle_arch(&app, "aarch64").unwrap();
+        assert!(ensure_app_bundle_arch(&app, "powerpc").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // An extra symlinked entry.
+            symlink(macos.join("lucidd"), macos.join("helper")).unwrap();
+            assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+            fs::remove_file(macos.join("helper")).unwrap();
+            // A required executable that is a symlink.
+            fs::rename(macos.join("lucidd"), dir.path().join("lucidd")).unwrap();
+            symlink(dir.path().join("lucidd"), macos.join("lucidd")).unwrap();
+            assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+            fs::remove_file(macos.join("lucidd")).unwrap();
+            fs::rename(dir.path().join("lucidd"), macos.join("lucidd")).unwrap();
+            ensure_app_bundle_arch(&app, "x86_64").unwrap();
+            // A symlinked Contents/MacOS, then a symlinked Contents.
+            for linked in [&macos, &contents] {
+                let real = dir.path().join("real");
+                fs::rename(linked, &real).unwrap();
+                symlink(&real, linked).unwrap();
+                assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+                fs::remove_file(linked).unwrap();
+                fs::rename(&real, linked).unwrap();
+                ensure_app_bundle_arch(&app, "x86_64").unwrap();
+            }
+        }
+        fs::write(macos.join("README"), b"not an executable").unwrap();
+        assert!(ensure_app_bundle_arch(&app, "x86_64").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_arch_check_reads_a_real_binary() {
+        let mut file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let len = file.metadata().unwrap().len();
+        let cpu_types = macho_cpu_types(&mut file, len).unwrap();
+        let other = match std::env::consts::ARCH {
+            "x86_64" => "aarch64",
+            _ => "x86_64",
+        };
+        assert!(cpu_types.contains(&macho_cpu_type_for_arch(std::env::consts::ARCH).unwrap()));
+        assert!(!cpu_types.contains(&macho_cpu_type_for_arch(other).unwrap()));
     }
 
     #[test]

@@ -76,7 +76,8 @@ done
 [[ ! -d "$ROOTFS_SRC" ]] && fail "Rootfs source not found: $ROOTFS_SRC"
 
 # Check for mksquashfs
-command -v mksquashfs &>/dev/null || fail "mksquashfs not found. Install squashfs-tools"
+MKSQUASHFS=${MKSQUASHFS:-mksquashfs}
+command -v "$MKSQUASHFS" &>/dev/null || fail "mksquashfs not found. Install squashfs-tools"
 
 #------------------------------------------------------------------------------
 # Build SquashFS
@@ -95,7 +96,10 @@ build_rootfs() {
 
     # Create SquashFS
     info "Creating SquashFS image..."
-    mksquashfs "$ROOTFS_SRC" "$OUTPUT" \
+    local epoch=${SOURCE_DATE_EPOCH:-$(git -C "$BOOT_DIR" log -1 --format=%ct 2>/dev/null || echo 0)}
+    # squashfs-tools rejects explicit timestamps combined with the env var.
+    env -u SOURCE_DATE_EPOCH "$MKSQUASHFS" "$ROOTFS_SRC" "$OUTPUT" \
+        -all-root -mkfs-time "$epoch" -all-time "$epoch" \
         -comp "$COMPRESSION" \
         -b "$BLOCK_SIZE" \
         -no-xattrs \
@@ -116,20 +120,8 @@ build_rootfs() {
     info "Compression: $COMPRESSION"
     info "SHA256:      ${checksum:0:16}..."
 
-    # Verify mount (if root)
-    if [[ $EUID -eq 0 ]]; then
-        local mount_point
-        mount_point=$(mktemp -d)
-        if mount -t squashfs -o loop,ro "$OUTPUT" "$mount_point" 2>/dev/null; then
-            local file_count
-            file_count=$(find "$mount_point" -type f | wc -l)
-            umount "$mount_point"
-            rmdir "$mount_point"
-            ok "Verified: $file_count files in image"
-        else
-            warn "Could not verify mount (might need root)"
-            rmdir "$mount_point" 2>/dev/null || true
-        fi
+    if command -v unsquashfs >/dev/null; then
+        unsquashfs -s "$OUTPUT" >/dev/null
     fi
 }
 

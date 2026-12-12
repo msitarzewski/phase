@@ -7,9 +7,11 @@
 //!   phase-verify --manifest manifest.json
 //!   phase-verify --manifest manifest.json --key targets.pub --check-version /cache/version
 
+use anyhow::{ensure, Context};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::{DateTime, Utc};
 use clap::Parser;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -30,6 +32,22 @@ struct Args {
     /// Path to targets public key (optional, uses embedded key if not provided)
     #[arg(short, long)]
     key: Option<PathBuf>,
+
+    /// Require the signed manifest to target this release channel
+    #[arg(long)]
+    channel: Option<String>,
+
+    /// Require the signed manifest to target this CPU architecture
+    #[arg(long)]
+    arch: Option<String>,
+
+    /// Reject manifests with no expiration (required for network boot)
+    #[arg(long)]
+    require_expiry: bool,
+
+    /// Minimum UTC Unix timestamp floor for expiry checks (defeats clockless/dead-CMOS replay)
+    #[arg(long)]
+    not_before: Option<i64>,
 
     /// Path to cached version file for rollback protection
     #[arg(long)]
@@ -62,8 +80,16 @@ struct Manifest {
     artifacts: Artifacts,
     #[serde(default)]
     cmdline: Option<String>,
+}
+
+// Keep the complete JSON object, including fields unknown to this version.
+// Comparing only reserialized typed fields would drop e.g. artifact IDs.
+#[derive(Deserialize)]
+struct Envelope {
     signatures: Vec<ManifestSignature>,
     signed: SignedData,
+    #[serde(flatten)]
+    payload: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -141,11 +167,11 @@ fn main() -> anyhow::Result<()> {
 
     // Check rollback protection
     if let Some(version_path) = &args.check_version {
-        if version_path.exists() {
+        if version_path.try_exists()? {
             let cached_version: u64 = fs::read_to_string(version_path)?
                 .trim()
                 .parse()
-                .unwrap_or(0);
+                .context("Invalid rollback counter")?;
 
             if manifest.manifest_version < cached_version {
                 let result = VerificationResult {
@@ -191,39 +217,15 @@ fn main() -> anyhow::Result<()> {
     // Parse public key
     let verifying_key = parse_public_key(&key_bytes)?;
 
-    // Verify at least one signature
-    let mut verified = false;
-    let mut verified_keyid = String::new();
+    let envelope: Envelope = serde_json::from_str(&manifest_content)?;
+    let verification = verify_manifest_at(envelope, &verifying_key, Utc::now(), &args);
 
-    for sig in &manifest.signatures {
-        match verify_signature(&manifest.signed.data, &sig.sig, &verifying_key) {
-            Ok(true) => {
-                verified = true;
-                verified_keyid = sig.keyid.clone();
-                if !args.quiet {
-                    info!("Signature verified (keyid: {})", sig.keyid);
-                }
-                break;
-            }
-            Ok(false) => {
-                if !args.quiet {
-                    warn!("Signature invalid (keyid: {})", sig.keyid);
-                }
-            }
-            Err(e) => {
-                if !args.quiet {
-                    warn!("Signature error (keyid: {}): {}", sig.keyid, e);
-                }
-            }
-        }
-    }
-
-    if verified {
+    if let Ok(verified_keyid) = &verification {
         // Update cached version if requested
         if args.update_version {
             if let Some(version_path) = &args.check_version {
                 if let Some(parent) = version_path.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    fs::create_dir_all(parent)?;
                 }
                 fs::write(version_path, manifest.manifest_version.to_string())?;
                 if !args.quiet {
@@ -237,7 +239,7 @@ fn main() -> anyhow::Result<()> {
             manifest_version: manifest.manifest_version,
             channel: manifest.channel,
             arch: manifest.arch,
-            key_id: verified_keyid,
+            key_id: verified_keyid.clone(),
             error: None,
         };
         output_result(&args, &result)?;
@@ -249,7 +251,7 @@ fn main() -> anyhow::Result<()> {
             channel: manifest.channel,
             arch: manifest.arch,
             key_id: "none".to_string(),
-            error: Some("No valid signature found".to_string()),
+            error: verification.err().map(|e| e.to_string()),
         };
         output_result(&args, &result)?;
         std::process::exit(1);
@@ -290,32 +292,66 @@ fn parse_public_key(bytes: &[u8]) -> anyhow::Result<VerifyingKey> {
     ))
 }
 
-/// Verify Ed25519 signature
-fn verify_signature(data_b64: &str, sig_b64: &str, key: &VerifyingKey) -> anyhow::Result<bool> {
-    // Decode the signed data
-    let data = BASE64.decode(data_b64)?;
+fn verify_manifest_at(
+    envelope: Envelope,
+    verifying_key: &VerifyingKey,
+    now: DateTime<Utc>,
+    args: &Args,
+) -> anyhow::Result<String> {
+    ensure!(!verifying_key.is_weak(), "Weak Ed25519 public key");
+    let data = BASE64.decode(envelope.signed.data)?;
+    let digest = Sha256::digest(&data);
+    let _valid = envelope
+        .signatures
+        .into_iter()
+        .find(|entry| {
+            BASE64
+                .decode(&entry.sig)
+                .ok()
+                .and_then(|bytes| Signature::from_slice(&bytes).ok())
+                .is_some_and(|sig| verifying_key.verify_strict(&digest, &sig).is_ok())
+        })
+        .context("No valid signature found")?;
 
-    // Decode the signature
-    let sig_bytes = BASE64.decode(sig_b64)?;
-    if sig_bytes.len() != 64 {
-        return Err(anyhow::anyhow!("Invalid signature length"));
+    // Authenticate the original bytes, then compare JSON independently of key order.
+    let payload: serde_json::Value = serde_json::from_slice(&data)?;
+    ensure!(
+        payload.as_object() == Some(&envelope.payload),
+        "Signed payload mismatch"
+    );
+    let manifest: Manifest = serde_json::from_slice(&data)?;
+    ensure!(manifest.manifest_version > 0, "Invalid manifest version");
+    if let Some(channel) = &args.channel {
+        ensure!(channel == &manifest.channel, "Channel mismatch");
     }
-
-    let sig_array: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid signature length"))?;
-    let signature = Signature::from_bytes(&sig_array);
-
-    // Hash the data (pre-hash signing)
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let hash = hasher.finalize();
-
-    // Verify signature
-    match key.verify(&hash, &signature) {
-        Ok(()) => Ok(true),
-        Err(_) => Ok(false),
+    if let Some(arch) = &args.arch {
+        ensure!(
+            arch == &manifest.arch
+                || matches!(
+                    (arch.as_str(), manifest.arch.as_str()),
+                    ("arm64", "aarch64") | ("aarch64", "arm64")
+                ),
+            "Architecture mismatch"
+        );
     }
+    let effective_now = match args.not_before {
+        Some(ts) => {
+            let floor = DateTime::from_timestamp(ts, 0).context("Invalid not_before")?;
+            now.max(floor)
+        }
+        None => now,
+    };
+    if let Some(expires) = &manifest.expires_at {
+        let deadline = DateTime::parse_from_rfc3339(expires).context("Invalid expires_at")?;
+        ensure!(effective_now < deadline, "Manifest expired");
+    } else {
+        ensure!(
+            !args.require_expiry && !envelope.payload.contains_key("expires_at"),
+            "Missing expires_at"
+        );
+    }
+    let key_fp = hex::encode(Sha256::digest(verifying_key.as_bytes()));
+    Ok(format!("sha256:{}", &key_fp[..16]))
 }
 
 /// Output verification result
@@ -340,4 +376,167 @@ fn output_result(args: &Args, result: &VerificationResult) -> anyhow::Result<()>
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{json, Value};
+
+    fn signed(expiry: &str) -> (Value, VerifyingKey) {
+        let key = SigningKey::from_bytes(&[17; 32]);
+        let artifact = json!({"id":"linux", "hash":format!("sha256:{}", "a".repeat(64)),
+            "size":14, "urls":["https://example.org/image"]});
+        let mut object = json!({"version":"0.1","manifest_version":3,"channel":"stable","arch":"arm64",
+            "expires_at":expiry, "artifacts":{"kernel":artifact,"initramfs":artifact}});
+        let data = serde_json::to_vec(&object).unwrap();
+        let sig = key.sign(&Sha256::digest(&data));
+        object["signed"] = json!({"data":BASE64.encode(&data)});
+        object["signatures"] = json!([{"keyid":"test", "sig":BASE64.encode(sig.to_bytes())}]);
+        (object, key.verifying_key())
+    }
+
+    fn check(object: Value, key: &VerifyingKey) -> anyhow::Result<String> {
+        let args = Args::parse_from([
+            "phase-verify",
+            "--manifest",
+            "unused",
+            "--require-expiry",
+            "--channel",
+            "stable",
+            "--arch",
+            "aarch64",
+        ]);
+        verify_manifest_at(
+            serde_json::from_value(object)?,
+            key,
+            "2030-01-01T00:00:00Z".parse()?,
+            &args,
+        )
+    }
+
+    #[test]
+    fn valid_signature_and_future_expiry() {
+        let (object, key) = signed("2030-01-01T00:00:01Z");
+        let fp = check(object, &key).unwrap();
+        assert!(fp.starts_with("sha256:") && fp.len() == 7 + 16, "{fp}");
+    }
+
+    #[test]
+    fn rejects_manifest_older_than_not_before_floor() {
+        let (object, key) = signed("2026-12-12T00:00:00Z");
+        let args = Args::parse_from([
+            "phase-verify",
+            "--manifest",
+            "unused",
+            "--require-expiry",
+            "--not-before",
+            "1797096705",
+            "--channel",
+            "stable",
+            "--arch",
+            "aarch64",
+        ]);
+        // Even with a clockless system time at Unix epoch 1970, --not-before enforces the floor.
+        let err = verify_manifest_at(
+            serde_json::from_value(object).unwrap(),
+            &key,
+            DateTime::from_timestamp(0, 0).unwrap(),
+            &args,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Manifest expired");
+    }
+
+    #[test]
+    fn every_unsigned_outer_change_fails() {
+        let (original, key) = signed("2031-01-01T00:00:00Z");
+        for path in [
+            "/artifacts/kernel/hash",
+            "/artifacts/kernel/id",
+            "/artifacts/kernel/size",
+            "/artifacts/initramfs/urls/0",
+            "/manifest_version",
+            "/expires_at",
+            "/arch",
+            "/channel",
+        ] {
+            let mut changed = original.clone();
+            let field = changed.pointer_mut(path).unwrap();
+            *field = if field.is_number() {
+                json!(123)
+            } else {
+                json!("changed")
+            };
+            assert_eq!(
+                check(changed, &key).unwrap_err().to_string(),
+                "Signed payload mismatch",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_expired_including_exact_instant_and_offsets() {
+        for time in ["2029-12-31T23:59:59Z", "2030-01-01T01:00:00+01:00"] {
+            let (object, key) = signed(time);
+            assert_eq!(
+                check(object, &key).unwrap_err().to_string(),
+                "Manifest expired"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_expiry() {
+        let (object, key) = signed("tomorrow");
+        assert_eq!(
+            check(object, &key).unwrap_err().to_string(),
+            "Invalid expires_at"
+        );
+    }
+
+    #[test]
+    fn rejects_weak_key() {
+        let (object, _) = signed("2031-01-01T00:00:00Z");
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        let weak = VerifyingKey::from_bytes(&identity).unwrap();
+        assert_eq!(
+            check(object, &weak).unwrap_err().to_string(),
+            "Weak Ed25519 public key"
+        );
+    }
+
+    #[test]
+    fn invalid_signature() {
+        let (object, _) = signed("2031-01-01T00:00:00Z");
+        let other = SigningKey::from_bytes(&[19; 32]).verifying_key();
+        assert_eq!(
+            check(object, &other).unwrap_err().to_string(),
+            "No valid signature found"
+        );
+    }
+
+    #[test]
+    fn rejects_noncanonical_scalar() {
+        let (mut object, key) = signed("2031-01-01T00:00:00Z");
+        let sig = &mut object["signatures"][0]["sig"];
+        let mut raw = BASE64.decode(sig.as_str().unwrap()).unwrap();
+        // S + group order represents the same scalar, but is not canonical.
+        let order = hex::decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+            .unwrap();
+        let mut carry = 0u16;
+        for (byte, add) in raw[32..].iter_mut().zip(order) {
+            let sum = u16::from(*byte) + u16::from(add) + carry;
+            *byte = sum as u8;
+            carry = sum >> 8;
+        }
+        *sig = json!(BASE64.encode(raw));
+        assert_eq!(
+            check(object, &key).unwrap_err().to_string(),
+            "No valid signature found"
+        );
+    }
 }
