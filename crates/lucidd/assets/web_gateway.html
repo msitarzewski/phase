@@ -243,9 +243,10 @@ header {
 
 main {
   flex:1 1 auto; min-height:0; display:flex; flex-direction:column;
-  width:min(100% - 24px, 800px); margin:0 auto; padding-top:10px;
+  width:100%; padding-top:10px;
 }
 .notice {
+  width:min(100% - 24px, 800px); margin:0 auto;
   flex:0 0 auto; display:flex; gap:10px; align-items:center;
   background:var(--surface); border:1px solid var(--border);
   padding:8px 12px; border-radius:12px; font-size:12px; color:var(--text-muted);
@@ -271,7 +272,9 @@ main {
 
 #transcript {
   flex:1 1 auto; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch;
-  display:flex; flex-direction:column; gap:26px; padding:22px 2px 24px; overflow-wrap:anywhere;
+  display:flex; flex-direction:column; gap:26px;
+  padding:22px max(12px, calc((100% - 800px) / 2)) 24px;
+  overflow-wrap:anywhere;
 }
 .empty {
   text-align:center; margin:auto; max-width:460px; padding:12px;
@@ -405,7 +408,8 @@ main {
 
 /* Pinned Bottom Composer Dock */
 .dock {
-  flex:0 0 auto; padding:6px 0 max(10px, env(safe-area-inset-bottom));
+  flex:0 0 auto; width:min(100% - 24px, 800px); margin:0 auto;
+  padding:6px 0 max(10px, env(safe-area-inset-bottom));
   background:var(--void); position:relative;
 }
 .key-panel {
@@ -743,7 +747,7 @@ body.kbd-open .model-btn,
 body.kbd-open .chip-btn { padding:4px 8px; font-size:12px; flex:0 0 auto; white-space:nowrap; }
 body.kbd-open .key-caret-btn { padding:4px 6px 4px 4px; flex:0 0 auto; }
 body.kbd-open .ctrl-right { gap:5px; flex:0 0 auto; }
-body.kbd-open .send { width:32px; height:32px; flex:0 0 auto; }
+body.kbd-open .send-btn,body.kbd-open .stop-btn { width:32px; height:32px; flex:0 0 auto; }
 body.kbd-open .agent-pop { bottom:calc(100% + 6px); border-radius:14px; }
 body.kbd-open .agent-pop-head { padding:6px 10px 5px; }
 body.kbd-open .agent-pop-list { max-height:none; padding:4px; }
@@ -765,7 +769,9 @@ body.kbd-open .agent-pop-foot { display:none; }
 @media (max-width: 640px) {
   .pill-text { display:none; }
   .pill { padding:4px 8px; }
-  main { width:calc(100% - 16px); padding-top:8px; }
+  main { padding-top:8px; }
+  .notice,.dock { width:calc(100% - 16px); }
+  #transcript { padding-inline:8px; }
   .cta { padding:6px 12px; font-size:12.5px; }
   .model-btn { max-width:155px; }
 }
