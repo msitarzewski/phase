@@ -557,6 +557,15 @@ impl ContentPlane {
         })
     }
 
+    /// Configured context window for locally activated GGUF models, when this
+    /// node hosts a local `llama.cpp` worker.
+    pub fn local_context_length(&self) -> Option<u32> {
+        self.config
+            .local_gguf_activation
+            .as_ref()
+            .map(|activation| activation.context_length)
+    }
+
     /// Inbound content handler for [`Discovery::set_blob_stream_handler`].
     /// Only exact CIDs in the verified installed-content catalog are served.
     /// Caller policy additionally decides whether this handler is installed.

@@ -1254,6 +1254,12 @@ impl StarterModels {
             // next start; `status()` reports `setup: "restart"`.
             return Ok(());
         }
+        let context_length = self
+            .ctx
+            .content_plane
+            .as_ref()
+            .and_then(|plane| plane.local_context_length())
+            .unwrap_or(STARTER_CONTEXT_LENGTH);
         let imported = self
             .ctx
             .registry
@@ -1264,7 +1270,7 @@ impl StarterModels {
                 mmproj_path,
                 self.ctx.verified_model_dir.clone(),
                 spec.id,
-                STARTER_CONTEXT_LENGTH,
+                context_length,
                 1,
                 "llama.cpp",
             )

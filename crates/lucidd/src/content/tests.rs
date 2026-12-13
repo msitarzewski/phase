@@ -824,6 +824,7 @@ async fn verified_gguf_activates_only_when_a_local_llama_worker_is_configured() 
         },
     )
     .unwrap();
+    assert_eq!(worker_plane.local_context_length(), Some(16_384));
     let restored = worker_plane.restore_installed_catalog().await.unwrap();
     assert_eq!(restored.len(), 1);
     let loaded = worker_registry.local_models_async().await;

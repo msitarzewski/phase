@@ -4367,6 +4367,11 @@ async fn handle_control_provide(
                 .map(std::path::PathBuf::from)
                 .filter(|p| p.is_absolute());
             if let Some(parent) = src_path.parent().map(std::path::Path::to_path_buf) {
+                let context_length = state
+                    .content_plane
+                    .as_ref()
+                    .and_then(|plane| plane.local_context_length())
+                    .unwrap_or(8192);
                 match state
                     .registry
                     .import_verified_gguf_file(
@@ -4376,7 +4381,7 @@ async fn handle_control_provide(
                         mmproj_source,
                         verified_dir,
                         &model_name,
-                        8192,
+                        context_length,
                         1,
                         "llama.cpp",
                     )
