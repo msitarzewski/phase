@@ -36,6 +36,7 @@ echo "PASS syntax ($(wc -l < "$work/scripts" | tr -d ' ') shell files)"
     [ "$PHASE_CONSOLES" = 'console=tty0 console=ttyUSB0,9600' ]
     if parse_cmdline 'phase.mode=private phase.mode=internet'; then exit 1; fi
     if parse_cmdline 'phase.nowrite=maybe'; then exit 1; fi
+    if parse_cmdline 'console=ttyS0" phase.mode=local'; then exit 1; fi
     echo "PASS cmdline, conflicting flags and serial consoles"
 
     # A separate executable works in POSIX shells which reject hyphenated functions.
@@ -53,8 +54,10 @@ SH
     if grep -qx -- '--local-provider' "$work/phase-discover.args"; then exit 1; fi
     parse_cmdline 'phase.mode=local'
     if run_discovery >/dev/null; then exit 1; fi
+    parse_cmdline 'phase.mode=local phase.bootstrap=/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWTest'
+    if run_discovery >/dev/null; then exit 1; fi
     parse_cmdline 'phase.mode=local phase.bootstrap=/ip4/10.0.2.2/tcp/4001/p2p/12D3KooWTest'
-    run_discovery >/dev/null
+    PHASE_BOOTSTRAP_PEERS=/ip4/203.0.113.7/tcp/4001/p2p/12D3KooWEnv run_discovery >/dev/null
     grep -qx -- '--local-provider' "$work/phase-discover.args"
     grep -qx -- '--bootstrap' "$work/phase-discover.args"
     grep -qx '/ip4/10.0.2.2/tcp/4001/p2p/12D3KooWTest' "$work/phase-discover.args"

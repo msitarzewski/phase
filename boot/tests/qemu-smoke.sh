@@ -327,7 +327,7 @@ if live:
                  "local WASM 17 + 25 = 42, Receipt verified: true"]
     if live_chat:
         expected.append("live LUCID public chat ")
-        expected.append("verification=receipt_verified")
+        expected.append("gateway_reported=receipt_verified")
         expected.append("answer=42")
     for marker in expected:
         if marker not in serial_data:

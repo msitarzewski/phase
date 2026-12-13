@@ -1119,6 +1119,8 @@ fn require_requested_dht(plan: &ServeDhtPlan, requested: bool) -> Result<()> {
 /// Default DHT listener: the address the HTTP listener binds, ephemeral port.
 /// A host name is resolved the way `TcpListener::bind` resolves it (first
 /// address), so `--bind localhost` keeps the DHT node on loopback.
+/// Wildcard binds (`0.0.0.0` / `::`) require an explicit `--dht-listen` so
+/// passing `--manifest-url` never silently exposes a wildcard DHT listener.
 fn default_dht_listen(bind: &str) -> Result<String> {
     let ip = match bind.parse::<std::net::IpAddr>() {
         Ok(ip) => ip,
@@ -1134,10 +1136,125 @@ fn default_dht_listen(bind: &str) -> Result<String> {
                 .ip()
         }
     };
+    anyhow::ensure!(
+        !ip.is_unspecified(),
+        "--bind {bind} is a wildcard address; pass an explicit --dht-listen /ip4|ip6/<addr>/tcp/<port>"
+    );
     Ok(match ip {
         std::net::IpAddr::V4(ip) => format!("/ip4/{ip}/tcp/0"),
         std::net::IpAddr::V6(ip) => format!("/ip6/{ip}/tcp/0"),
     })
+}
+
+/// Strict bootstrap multiaddr check matching `phase-discover`:
+/// `/ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>` with no extra protocols.
+fn validate_dht_bootstrap(peer: &str) -> Result<()> {
+    let addr: Multiaddr = peer
+        .parse()
+        .with_context(|| format!("invalid --dht-bootstrap multiaddr {peer:?}"))?;
+    let mut protocols = addr.iter();
+    anyhow::ensure!(
+        matches!(protocols.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_)))
+            && matches!(protocols.next(), Some(Protocol::Tcp(_)))
+            && matches!(protocols.next(), Some(Protocol::P2p(_)))
+            && protocols.next().is_none(),
+        "--dht-bootstrap {peer:?} must be /ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>"
+    );
+    Ok(())
+}
+
+/// Resolve an existing ancestor directory so symlinked/relative paths can be
+/// checked against the served `--artifacts` directory even before creation.
+fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory")?
+            .join(path)
+    };
+    let mut cur = abs.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if cur.exists() {
+            let mut resolved = std::fs::canonicalize(cur)
+                .with_context(|| format!("canonicalize {}", cur.display()))?;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cur.file_name() else {
+            return Ok(abs);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(abs);
+        };
+        cur = parent;
+    }
+}
+
+/// Validate `--dht-identity` placement and permissions without mutating an
+/// existing parent directory's permissions, and refuse identities inside the
+/// HTTP-served `--artifacts` tree.
+fn load_or_create_serve_dht_identity(
+    path: &Path,
+    artifacts_dir: Option<&Path>,
+) -> Result<NodeIdentity> {
+    if let Some(artifacts) = artifacts_dir {
+        let resolved_key = resolve_existing_ancestor(path)?;
+        let resolved_artifacts = resolve_existing_ancestor(artifacts)?;
+        anyhow::ensure!(
+            !resolved_key.starts_with(&resolved_artifacts),
+            "--dht-identity {} must not live inside served --artifacts directory {}",
+            path.display(),
+            artifacts.display()
+        );
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "--dht-identity {} must be a regular file (not a symlink or directory)",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                anyhow::ensure!(
+                    mode & 0o077 == 0,
+                    "--dht-identity {} has unsafe permissions {:04o} (expected 0600)",
+                    path.display(),
+                    mode
+                );
+            }
+            NodeIdentity::load(path).context("load --dht-identity")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    std::fs::create_dir_all(parent).context("create --dht-identity directory")?;
+                }
+            }
+            let identity = NodeIdentity::generate();
+            let raw = identity.signing_key().to_bytes();
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(path).context("create --dht-identity")?;
+            use std::io::Write;
+            file.write_all(&raw).context("write --dht-identity")?;
+            file.sync_all().context("sync --dht-identity")?;
+            Ok(identity)
+        }
+        Err(error) => Err(error).context("stat --dht-identity"),
+    }
 }
 
 /// phase-discover dials only TCP over a literal IP, so the provider listens
@@ -1181,24 +1298,15 @@ async fn start_serve_dht_node(
     listen: &str,
     bootstrap: &[String],
     identity: Option<&Path>,
+    artifacts_dir: Option<&Path>,
 ) -> Result<ServeDhtNode> {
     validate_dht_listen(listen)?;
     for peer in bootstrap {
-        let addr: Multiaddr = peer
-            .parse()
-            .with_context(|| format!("invalid --dht-bootstrap multiaddr {peer:?}"))?;
-        anyhow::ensure!(
-            matches!(
-                addr.iter().next(),
-                Some(Protocol::Ip4(_) | Protocol::Ip6(_))
-            ) && matches!(addr.iter().last(), Some(Protocol::P2p(_))),
-            "--dht-bootstrap {peer:?} must be /ip4|ip6/.../p2p/<peer-id>"
-        );
+        validate_dht_bootstrap(peer)?;
     }
     let identity = identity
-        .map(NodeIdentity::load_or_create)
-        .transpose()
-        .context("load --dht-identity")?;
+        .map(|path| load_or_create_serve_dht_identity(path, artifacts_dir))
+        .transpose()?;
     // Extends the `plasmd start` pattern: a node with no registered execution
     // handler never advertises a callable worker.
     let discovery = Discovery::new(DiscoveryConfig {
@@ -1334,16 +1442,59 @@ fn spawn_manifest_refresh(
     })
 }
 
-/// Write one dialable multiaddr per line, atomically, so a reader never sees
-/// a partial file.
+/// Write one dialable multiaddr per line atomically via an exclusively
+/// created random temporary file, so predictable `.tmp` symlinks cannot
+/// redirect or truncate unrelated files.
 fn write_dht_addr_file(path: &Path, addrs: &[Multiaddr]) -> Result<()> {
+    use std::io::Write;
     let body: String = addrs.iter().map(|addr| format!("{addr}\n")).collect();
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
-    let temp = PathBuf::from(temp);
-    std::fs::write(&temp, body).context("write --dht-addr-file")?;
-    std::fs::rename(&temp, path).context("publish --dht-addr-file")?;
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dht-addrs");
+    let pid = std::process::id();
+    let mut temp_path = None;
+    let mut file = None;
+    for attempt in 0..32u32 {
+        let nonce: u64 = rand::random();
+        let candidate = parent.join(format!(".{stem}.{pid}.{nonce:016x}.{attempt}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("create temp --dht-addr-file"),
+        }
+    }
+    let (Some(temp), Some(mut opened)) = (temp_path, file) else {
+        anyhow::bail!("could not allocate unique temp file for --dht-addr-file");
+    };
+    let write_result = (|| -> Result<()> {
+        opened
+            .write_all(body.as_bytes())
+            .context("write --dht-addr-file")?;
+        opened.sync_all().context("sync --dht-addr-file")?;
+        drop(opened);
+        std::fs::rename(&temp, path).context("publish --dht-addr-file")?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_result
 }
 
 #[tokio::main]
@@ -1672,29 +1823,48 @@ async fn main() -> Result<()> {
                     || dht_addr_file.is_some()
                     || dht_identity.is_some(),
             )?;
+            let dht_listen_resolved = match &dht_plan {
+                ServeDhtPlan::Publish { .. } => {
+                    let listen = match &dht_listen {
+                        Some(listen) => {
+                            validate_dht_listen(listen)?;
+                            listen.clone()
+                        }
+                        None => default_dht_listen(&config.bind_addr)?,
+                    };
+                    for peer in &dht_bootstrap {
+                        validate_dht_bootstrap(peer)?;
+                    }
+                    Some(listen)
+                }
+                ServeDhtPlan::Disabled | ServeDhtPlan::NotPublished(_) => None,
+            };
+            let dht_node = match &dht_listen_resolved {
+                Some(listen) => Some(
+                    start_serve_dht_node(
+                        listen,
+                        &dht_bootstrap,
+                        dht_identity.as_deref(),
+                        Some(config.artifacts_dir.as_path()),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
             if let Some(path) = &dht_addr_file {
-                // A script waiting for this file must never read a previous run's peer.
+                // Remove any stale file only after DHT configuration is validated
+                // and the new node is ready to publish its fresh addresses.
                 match std::fs::remove_file(path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
+                        if let Some(node) = dht_node {
+                            node.discovery.shutdown().await;
+                        }
                         return Err(error).context("remove stale --dht-addr-file");
                     }
                 }
             }
-            let dht_node = match &dht_plan {
-                ServeDhtPlan::Publish { .. } => {
-                    let listen = match &dht_listen {
-                        Some(listen) => listen.clone(),
-                        None => default_dht_listen(&config.bind_addr)?,
-                    };
-                    Some(
-                        start_serve_dht_node(&listen, &dht_bootstrap, dht_identity.as_deref())
-                            .await?,
-                    )
-                }
-                ServeDhtPlan::Disabled | ServeDhtPlan::NotPublished(_) => None,
-            };
 
             // Report DNS-SD honestly: ask the advertiser instead of assuming it runs.
             let mut dns_sd_advertiser = None;
@@ -2534,7 +2704,10 @@ mod tests {
             default_dht_listen("127.0.0.1").unwrap(),
             "/ip4/127.0.0.1/tcp/0"
         );
-        assert_eq!(default_dht_listen("0.0.0.0").unwrap(), "/ip4/0.0.0.0/tcp/0");
+        // Wildcard HTTP binds require an explicit --dht-listen so --manifest-url
+        // never silently exposes a wildcard DHT listener.
+        assert!(default_dht_listen("0.0.0.0").is_err());
+        assert!(default_dht_listen("::").is_err());
         assert_eq!(default_dht_listen("::1").unwrap(), "/ip6/::1/tcp/0");
         // A loopback host name keeps the DHT node on loopback.
         let listen: Multiaddr = default_dht_listen("localhost").unwrap().parse().unwrap();
@@ -2612,9 +2785,10 @@ mod tests {
             "nope",
             "/ip4/127.0.0.1/tcp/4001",
             "/dns4/x.example/tcp/1/p2p/12D3KooW",
+            "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN",
         ] {
             assert!(
-                start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[bad.to_string()], None)
+                start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[bad.to_string()], None, None)
                     .await
                     .is_err(),
                 "{bad}"
@@ -2622,14 +2796,28 @@ mod tests {
         }
         for listen in ["not-a-multiaddr", "/ip4/127.0.0.1/udp/0/quic-v1"] {
             assert!(
-                start_serve_dht_node(listen, &[], None).await.is_err(),
+                start_serve_dht_node(listen, &[], None, None).await.is_err(),
                 "{listen}"
             );
         }
 
         let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        // An identity inside the served --artifacts tree must be refused.
+        let inside_artifacts = artifacts.join("dht.key");
+        assert!(start_serve_dht_node(
+            "/ip4/127.0.0.1/tcp/0",
+            &[],
+            Some(&inside_artifacts),
+            Some(&artifacts),
+        )
+        .await
+        .is_err());
+        assert!(!inside_artifacts.exists());
+
         let key = dir.path().join("dht.key");
-        let node = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key))
+        let node = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key), Some(&artifacts))
             .await
             .unwrap();
         let peer = *node.discovery.local_peer_id();
@@ -2640,11 +2828,52 @@ mod tests {
         }
         // The identity file gives the node a stable peer ID across restarts.
         node.discovery.shutdown().await;
-        let again = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key))
+        let again = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key), Some(&artifacts))
             .await
             .unwrap();
         assert_eq!(*again.discovery.local_peer_id(), peer);
         again.discovery.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_dht_addr_file_ignores_predictable_tmp_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let target = dir.path().join("dht.addrs");
+        let predictable_tmp = dir.path().join("dht.addrs.tmp");
+        std::os::unix::fs::symlink(&victim, &predictable_tmp).unwrap();
+
+        let addr: Multiaddr =
+            "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"
+                .parse()
+                .unwrap();
+        write_dht_addr_file(&target, std::slice::from_ref(&addr)).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            format!("{addr}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dht_identity_rejects_symlink_and_preserves_parent_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let key = dir.path().join("dht.key");
+        let _ = load_or_create_serve_dht_identity(&key, None).unwrap();
+        let parent_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert!(load_or_create_serve_dht_identity(&link, None).is_err());
+
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_create_serve_dht_identity(&key, None).is_err());
     }
 
     #[cfg(unix)]

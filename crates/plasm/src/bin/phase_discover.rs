@@ -22,6 +22,11 @@ use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use futures::StreamExt;
 use libp2p::{
+    core::{
+        transport::{DialOpts, ListenerId, TransportError, TransportEvent},
+        upgrade::Version,
+        Transport,
+    },
     kad::{self, store::MemoryStore, GetRecordOk, Mode, QueryId, QueryResult, RecordKey},
     multiaddr::Protocol,
     noise,
@@ -33,7 +38,9 @@ use phase_artifact_server::{
 };
 use reqwest::Url;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::process::ExitCode;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, warn, Level};
@@ -275,19 +282,20 @@ impl DiscoverConfig {
         } else {
             args.bootstrap.clone()
         };
+        let policy = if args.local_provider {
+            UrlPolicy::Local
+        } else {
+            UrlPolicy::Internet
+        };
         let bootstrap = raw
             .iter()
-            .map(|addr| parse_bootstrap(addr))
+            .map(|addr| parse_bootstrap(addr, policy))
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Self {
             channel: args.channel.clone(),
             arch: canonical_arch(&args.arch).to_string(),
             bootstrap,
-            policy: if args.local_provider {
-                UrlPolicy::Local
-            } else {
-                UrlPolicy::Internet
-            },
+            policy,
             timeout: Duration::from_secs(args.timeout),
             ephemeral: args.ephemeral,
             log: !args.quiet,
@@ -302,10 +310,42 @@ fn split_bootstrap_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    }
+}
+
+/// True iff `addr` starts with a literal loopback/RFC1918/ULA IP address and
+/// uses no DNS protocols (so it can never dial a public Internet host).
+fn is_local_multiaddr(addr: &Multiaddr) -> bool {
+    let mut protocols = addr.iter();
+    let Some(first) = protocols.next() else {
+        return false;
+    };
+    let ip = match first {
+        Protocol::Ip4(ip) => IpAddr::V4(ip),
+        Protocol::Ip6(ip) => IpAddr::V6(ip),
+        _ => return false,
+    };
+    if !is_local_ip(ip) {
+        return false;
+    }
+    !protocols.any(|p| {
+        matches!(
+            p,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)
+        )
+    })
+}
+
 /// Parse a dialable bootstrap peer. Only TCP over a literal IP address is
 /// supported, because this client has no DNS or QUIC transport; anything
 /// else is refused here rather than failing silently at dial time.
-fn parse_bootstrap(raw: &str) -> anyhow::Result<(PeerId, Multiaddr)> {
+/// In `--local-provider` mode, only loopback, RFC 1918 IPv4, or IPv6 ULA
+/// peers are accepted so local discovery can never contact public networks.
+fn parse_bootstrap(raw: &str, policy: UrlPolicy) -> anyhow::Result<(PeerId, Multiaddr)> {
     let addr: Multiaddr = raw
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid bootstrap multiaddr {raw:?}: {error}"))?;
@@ -318,9 +358,61 @@ fn parse_bootstrap(raw: &str) -> anyhow::Result<(PeerId, Multiaddr)> {
         matches!(protocols.next(), Some(Protocol::Tcp(_))),
         "bootstrap multiaddr {raw:?} must use /tcp"
     );
-    match (protocols.next(), protocols.next()) {
-        (Some(Protocol::P2p(peer)), None) => Ok((peer, addr)),
+    let peer = match (protocols.next(), protocols.next()) {
+        (Some(Protocol::P2p(peer)), None) => peer,
         _ => anyhow::bail!("bootstrap multiaddr {raw:?} must end with /p2p/<peer-id>"),
+    };
+    if policy == UrlPolicy::Local {
+        anyhow::ensure!(
+            is_local_multiaddr(&addr),
+            "--local-provider requires loopback or private LAN bootstrap peers (refused {raw:?})"
+        );
+    }
+    Ok((peer, addr))
+}
+
+/// Transport wrapper that blocks any outbound dial to non-local addresses
+/// before a TCP socket is opened, preventing Kademlia referrals from leaking
+/// traffic to public networks in `--local-provider` mode.
+struct LocalOnlyTransport<T> {
+    inner: T,
+    local_only: bool,
+}
+
+impl<T: Transport + Unpin> Transport for LocalOnlyTransport<T> {
+    type Output = T::Output;
+    type Error = T::Error;
+    type ListenerUpgrade = T::ListenerUpgrade;
+    type Dial = T::Dial;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        opts: DialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        if self.local_only && !is_local_multiaddr(&addr) {
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
+        self.inner.dial(addr, opts)
+    }
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        Pin::new(&mut self.inner).poll(cx)
     }
 }
 
@@ -342,8 +434,7 @@ fn check_manifest_url(value: &str, policy: UrlPolicy) -> Result<Url, String> {
     if local {
         let host = url.host_str().ok_or("manifest URL has no host")?;
         let allowed = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
-            Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Ok(ip) => is_local_ip(ip),
             Err(_) => host == "localhost",
         };
         if !allowed {
@@ -371,15 +462,23 @@ fn manifest_key_string(channel: &str, arch: &str) -> String {
     String::from_utf8_lossy(ManifestRecord::dht_key(channel, arch).as_ref()).into_owned()
 }
 
-fn build_swarm(query_timeout: Duration) -> anyhow::Result<Swarm<DiscoverBehaviour>> {
+fn build_swarm(
+    query_timeout: Duration,
+    policy: UrlPolicy,
+) -> anyhow::Result<Swarm<DiscoverBehaviour>> {
     let local_key = libp2p::identity::Keypair::generate_ed25519();
+    let local_only = policy == UrlPolicy::Local;
+    let noise_cfg = noise::Config::new(&local_key)?;
     let swarm = libp2p::SwarmBuilder::with_existing_identity(local_key)
         .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
+        .with_other_transport(|_| {
+            let inner = tcp::tokio::Transport::new(tcp::Config::default())
+                .upgrade(Version::V1)
+                .authenticate(noise_cfg)
+                .multiplex(yamux::Config::default())
+                .boxed();
+            LocalOnlyTransport { inner, local_only }
+        })?
         .with_behaviour(|key| {
             let peer_id = PeerId::from(key.public());
             let mut config = kad::Config::new(kad::PROTOCOL_NAME);
@@ -425,8 +524,8 @@ async fn wait_until(at: Option<Instant>) {
 /// produces no events at all (for example a peer that never answers).
 async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
     let deadline = Instant::now() + config.timeout;
-    let mut swarm =
-        build_swarm(config.timeout.min(MAX_QUERY_TIMEOUT)).map_err(DiscoverError::Setup)?;
+    let mut swarm = build_swarm(config.timeout.min(MAX_QUERY_TIMEOUT), config.policy)
+        .map_err(DiscoverError::Setup)?;
     let local_peer = *swarm.local_peer_id();
     let key = ManifestRecord::dht_key(&config.channel, &config.arch);
 
@@ -451,7 +550,9 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
     }
 
     let mut query = Some(start_lookup(&mut swarm, config, &key));
-    let _ = swarm.behaviour_mut().kademlia.bootstrap();
+    if config.policy != UrlPolicy::Local {
+        let _ = swarm.behaviour_mut().kademlia.bootstrap();
+    }
     let mut retry_at: Option<Instant> = None;
     let mut backoff = RETRY_BACKOFF_MIN;
     let mut rejected: Vec<String> = Vec::new();
@@ -491,22 +592,34 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
                 let finished = step.last || matches!(result, QueryResult::GetRecord(Err(_)));
                 match result {
                     QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(found))) => {
-                        match accept_record(&found.record.value, config, Utc::now()) {
-                            Ok(manifest) => {
-                                return Ok(Found {
-                                    manifest,
-                                    source_peer: found.peer,
-                                    local_peer,
-                                });
+                        if found.record.key != key {
+                            let reason = "record key mismatch".to_string();
+                            if config.log {
+                                warn!("Rejected manifest record: {reason}");
                             }
-                            Err(reason) => {
-                                if config.log {
-                                    warn!("Rejected manifest record: {reason}");
+                            if !rejected.contains(&reason)
+                                && rejected.len() < MAX_REPORTED_REJECTIONS
+                            {
+                                rejected.push(reason);
+                            }
+                        } else {
+                            match accept_record(&found.record.value, config, Utc::now()) {
+                                Ok(manifest) => {
+                                    return Ok(Found {
+                                        manifest,
+                                        source_peer: found.peer,
+                                        local_peer,
+                                    });
                                 }
-                                if !rejected.contains(&reason)
-                                    && rejected.len() < MAX_REPORTED_REJECTIONS
-                                {
-                                    rejected.push(reason);
+                                Err(reason) => {
+                                    if config.log {
+                                        warn!("Rejected manifest record: {reason}");
+                                    }
+                                    if !rejected.contains(&reason)
+                                        && rejected.len() < MAX_REPORTED_REJECTIONS
+                                    {
+                                        rejected.push(reason);
+                                    }
                                 }
                             }
                         }
@@ -716,7 +829,7 @@ mod tests {
             format!("/ip4/127.0.0.1/udp/4001/quic-v1/p2p/{p}"),
             format!("/ip4/127.0.0.1/tcp/4001/p2p/{p}/p2p-circuit"),
         ] {
-            assert!(parse_bootstrap(&bad).is_err(), "{bad}");
+            assert!(parse_bootstrap(&bad, UrlPolicy::Internet).is_err(), "{bad}");
             assert!(
                 DiscoverConfig::from_args(&args(&["--bootstrap", &bad]), None).is_err(),
                 "{bad}"
@@ -756,8 +869,11 @@ mod tests {
             }
         });
         let mut config = config(UrlPolicy::Local);
-        config.bootstrap =
-            vec![parse_bootstrap(&format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", peer())).unwrap()];
+        config.bootstrap = vec![parse_bootstrap(
+            &format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", peer()),
+            UrlPolicy::Local,
+        )
+        .unwrap()];
         config.timeout = Duration::from_millis(400);
 
         let started = std::time::Instant::now();
@@ -783,8 +899,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let mut config = config(UrlPolicy::Local);
-        config.bootstrap =
-            vec![parse_bootstrap(&format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", peer())).unwrap()];
+        config.bootstrap = vec![parse_bootstrap(
+            &format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", peer()),
+            UrlPolicy::Local,
+        )
+        .unwrap()];
         config.timeout = Duration::from_millis(1500);
 
         let started = std::time::Instant::now();
@@ -809,5 +928,47 @@ mod tests {
             message.contains("rejected: record expired 3s ago"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn local_provider_rejects_public_bootstrap_peer() {
+        let public = format!("/ip4/203.0.113.7/tcp/4001/p2p/{}", peer());
+        assert!(parse_bootstrap(&public, UrlPolicy::Internet).is_ok());
+        assert!(parse_bootstrap(&public, UrlPolicy::Local).is_err());
+
+        let local = format!("/ip4/10.0.2.2/tcp/4001/p2p/{}", peer());
+        assert!(parse_bootstrap(&local, UrlPolicy::Local).is_ok());
+
+        let ula = format!("/ip6/fd00::1/tcp/4001/p2p/{}", peer());
+        assert!(parse_bootstrap(&ula, UrlPolicy::Local).is_ok());
+
+        let v4_mapped = format!("/ip6/::ffff:203.0.113.7/tcp/4001/p2p/{}", peer());
+        assert!(parse_bootstrap(&v4_mapped, UrlPolicy::Local).is_err());
+    }
+
+    #[test]
+    fn local_only_transport_refuses_public_dial_address() {
+        let key = libp2p::identity::Keypair::generate_ed25519();
+        let inner = tcp::tokio::Transport::new(tcp::Config::default())
+            .upgrade(Version::V1)
+            .authenticate(noise::Config::new(&key).unwrap())
+            .multiplex(yamux::Config::default())
+            .boxed();
+        let mut transport = LocalOnlyTransport {
+            inner,
+            local_only: true,
+        };
+        let public: Multiaddr = "/ip4/203.0.113.7/tcp/4001".parse().unwrap();
+        let err = transport
+            .dial(
+                public.clone(),
+                DialOpts {
+                    role: libp2p::core::Endpoint::Dialer,
+                    port_use: libp2p::core::transport::PortUse::New,
+                },
+            )
+            .err()
+            .expect("public address must be refused before socket dial");
+        assert!(matches!(err, TransportError::MultiaddrNotSupported(a) if a == public));
     }
 }

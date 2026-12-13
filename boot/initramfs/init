@@ -65,7 +65,13 @@ parse_cmdline() {
             phase.livechat=1) PHASE_LIVECHAT=1 ;;
             phase.provider=*) PHASE_PROVIDER=${param#phase.provider=} ;;
             phase.mode=*|phase.cache=*|phase.nowrite=*|phase.channel=*) return 1 ;;
-            console=?*) PHASE_CONSOLES="${PHASE_CONSOLES:+$PHASE_CONSOLES }$param" ;;
+            console=?*)
+                val=${param#console=}
+                case "$val" in
+                    *[!A-Za-z0-9,._:-]*) return 1 ;;
+                esac
+                PHASE_CONSOLES="${PHASE_CONSOLES:+$PHASE_CONSOLES }$param"
+                ;;
         esac
     done
     PHASE_MODE=${mode:-internet}
@@ -108,6 +114,7 @@ load_modules() {
     # Other initramfs layouts may supply them as separate modules.
     for mod in af_packet virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev \
                virtio_pci failover net_failover virtio_net virtio_blk; do
+        [ -d "/sys/module/$mod" ] && continue
         path=$(find "$modules" -name "$mod.ko" | head -1)
         [ -z "$path" ] || insmod "$path" || return 1
     done
@@ -138,6 +145,15 @@ setup_network() {
     fi
 }
 
+is_local_bootstrap_addr() {
+    case "$1" in
+        /ip4/127.*|/ip4/10.*|/ip4/192.168.*) return 0 ;;
+        /ip4/172.1[6-9].*|/ip4/172.2[0-9].*|/ip4/172.3[0-1].*) return 0 ;;
+        /ip6/::1/*|/ip6/fc*|/ip6/fd*|/ip6/FC*|/ip6/FD*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 run_discovery() {
     # Internet mode runs HTTPS-only DHT discovery. Local mode only uses DHT
     # when an explicit local bootstrap peer is configured (never public DHT).
@@ -154,12 +170,19 @@ run_discovery() {
         set -f
         # shellcheck disable=SC2086 # Multiaddrs contain no whitespace; split peers only.
         for peer in $PHASE_BOOTSTRAP; do
+            if [ "$PHASE_MODE" = local ] && ! is_local_bootstrap_addr "$peer"; then
+                set +f
+                return 1
+            fi
             set -- "$@" --bootstrap "$peer"
         done
         set +f
     fi
-    MANIFEST_URL=$(phase-discover --ephemeral "$@" --arch "$PHASE_ARCH" --channel "$PHASE_CHANNEL" \
-        --timeout 30 --quiet 2>/dev/null) && [ -n "$MANIFEST_URL" ] || return 1
+    # Clear any kernel-cmdline environment variable so discovery only uses
+    # peers validated by parse_cmdline.
+    MANIFEST_URL=$(unset PHASE_BOOTSTRAP_PEERS; phase-discover --ephemeral "$@" \
+        --arch "$PHASE_ARCH" --channel "$PHASE_CHANNEL" --timeout 30 --quiet 2>/dev/null) &&
+        [ -n "$MANIFEST_URL" ] || return 1
     echo "PHASE_BOOT: manifest discovered via DHT"
 }
 
@@ -186,10 +209,14 @@ fetch_and_boot() {
     esac
     floor=$(cat "$NOT_BEFORE_FILE") || return 1
     case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; return 1 ;; esac
+    if ! [ "$floor" -ge 1735689600 ] 2>/dev/null; then
+        echo "Invalid seed time floor (pre-2025)"
+        return 1
+    fi
     now=$(date -u +%s) || now=
     echo "PHASE_BOOT: guest UTC $(date -u)"
-    if ! [ "$now" -ge 1735689600 ] 2>/dev/null; then
-        echo "PHASE_BOOT: RTC clock skew (invalid or pre-2025), refusing verification"
+    if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
+        echo "PHASE_BOOT: RTC clock skew (invalid or before seed time floor), refusing verification"
         return 1
     fi
     phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
