@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --arch ARCH       Architecture: x86_64 or arm64 (default: x86_64)"
             echo "  --output DIR      Output directory (default: ../build/kernel)"
-            echo "  --vm              Pinned Debian kernel, BusyBox, block driver and EFI loader"
+            echo "  --vm              Pinned Debian kernel, BusyBox, VM modules and EFI loader"
             echo "                    PHASE_VM_PACKAGES can point to a local directory of .debs"
             echo "  --version VER     Alpine version: edge, v3.19, etc (default: edge)"
             echo "  -h, --help        Show this help message"
@@ -109,7 +109,8 @@ if [[ "$VM" == true ]]; then
             cp "$PHASE_VM_PACKAGES/$pkg" "$stage/package.deb"
         else
             curl -fsSL --proto '=https' --proto-redir '=https' \
-                "https://deb.debian.org/$path" -o "$stage/package.deb"
+                "https://snapshot.debian.org/archive/${path%%/*}/20261212T200000Z/${path#*/}" \
+                -o "$stage/package.deb"
         fi
         (
             cd "$stage"
@@ -124,13 +125,32 @@ if [[ "$VM" == true ]]; then
 
     kernel="6.12.121+deb13-cloud-$deb_arch"
     vm_package "debian-security/pool/updates/main/l/linux-signed-$deb_arch/linux-image-${kernel}_6.12.121-1_${deb_arch}.deb" "$kernel_sha"
-    tar -xJOf "$stage/data.tar.xz" "./boot/vmlinuz-$kernel" > "$stage/$KERNEL_NAME"
-    tar -xJOf "$stage/data.tar.xz" "./usr/lib/modules/$kernel/kernel/drivers/block/virtio_blk.ko.xz" > "$stage/virtio_blk.ko.xz"
+    # Extract only the drivers for this exact ABI. PCI transport (including
+    # modern/legacy helpers) and AF_PACKET are built into both cloud kernels.
+    drivers="./usr/lib/modules/$kernel/kernel"
+    tar -xJf "$stage/data.tar.xz" -C "$stage" "./boot/vmlinuz-$kernel" "./boot/config-$kernel" \
+        "$drivers/drivers/block/virtio_blk.ko.xz" "$drivers/drivers/block/loop.ko.xz" \
+        "$drivers/net/core/failover.ko.xz" "$drivers/drivers/net/net_failover.ko.xz" \
+        "$drivers/drivers/net/virtio_net.ko.xz" "$drivers/fs/squashfs/squashfs.ko.xz" \
+        "$drivers/fs/overlayfs/overlay.ko.xz"
+    for config in PACKET VIRTIO VIRTIO_PCI VIRTIO_PCI_LIB VIRTIO_PCI_LIB_LEGACY KEXEC SQUASHFS_XZ; do
+        grep -qx "CONFIG_${config}=y" "$stage/boot/config-$kernel" ||
+            { echo "Missing built-in CONFIG_$config" >&2; exit 1; }
+    done
+    mv "$stage/boot/vmlinuz-$kernel" "$stage/$KERNEL_NAME"
+    cp "$stage/$drivers/drivers/block/virtio_blk.ko.xz" "$stage/virtio_blk.ko.xz"
+    mkdir -p "$stage/modules/$kernel"
+    for module in "$stage/$drivers"/*/*/*.ko.xz; do
+        name=${module##*/}
+        xz -dc "$module" > "$stage/modules/$kernel/${name%.xz}"
+    done
     vm_package "debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_${deb_arch}.deb" "$busybox_sha"
     tar -xJOf "$stage/data.tar.xz" ./usr/bin/busybox > "$stage/busybox"
     chmod +x "$stage/busybox"
     vm_package "debian/pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_${deb_arch}.deb" "$efi_sha"
     tar -xJOf "$stage/data.tar.xz" "./usr/lib/systemd/boot/efi/systemd-boot$efi.efi" > "$stage/loader.efi"
+    mkdir -p "$OUTPUT_DIR/modules/$kernel"
+    mv "$stage/modules/$kernel/"*.ko "$OUTPUT_DIR/modules/$kernel/"
     mv "$stage/$KERNEL_NAME" "$stage/virtio_blk.ko.xz" "$stage/busybox" "$stage/loader.efi" "$OUTPUT_DIR/"
     echo "Verified $kernel VM inputs in $OUTPUT_DIR"
     exit 0

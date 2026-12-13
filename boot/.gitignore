@@ -1,2 +1,9 @@
 # Build artifacts (generated, large binaries)
 build/
+*.img
+*.sqfs
+*.squashfs
+*.cpio*
+vmlinuz*
+*.pem
+__pycache__/

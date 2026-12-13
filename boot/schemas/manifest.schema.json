@@ -32,6 +32,11 @@
       "format": "date-time",
       "description": "Manifest creation timestamp (ISO 8601)"
     },
+    "not_before": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Earliest valid guest UTC time in Unix seconds"
+    },
     "expires_at": {
       "type": "string",
       "format": "date-time",

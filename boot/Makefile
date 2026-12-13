@@ -99,6 +99,15 @@ help:
 	@echo "  $(COLOR_BLUE)rootfs$(COLOR_RESET)           - Build seed SquashFS"
 	@echo "  $(COLOR_BLUE)vm$(COLOR_RESET)               - Rootless UEFI seed disk (Private by default)"
 	@echo "  $(COLOR_BLUE)image$(COLOR_RESET)            - Assemble full USB image"
+	@echo "  lab              - Build pinned Linux seed, Debian 13 target and signed boot.json"
+	@echo "  demo1 / demo2    - Boot lab target directly / via local plasmd and kexec"
+	@echo "  check-rtc        - Require seed rejection with a pre-2025 RTC"
+	@echo "  make lab demo1 demo2 ARCH=x86_64   # or ARCH=arm64"
+	@echo "  Lab needs Docker, QEMU, mtools, Python 3, Cargo, ar and xz."
+	@echo "  PHASE_VM_PACKAGES optionally points at cached Debian kernel inputs."
+	@echo "  Fix SOURCE_DATE_EPOCH and reuse the local lab key for identical bytes."
+	@echo "  Manifests expire a week after that epoch. Set it to current UTC Unix time to renew."
+	@echo "  Override LUCID_NETWORK via /etc/phase/lucid.env in the guest to opt into peers."
 	@echo ""
 	@echo "$(COLOR_BOLD)Testing Targets:$(COLOR_RESET)"
 	@echo "  $(COLOR_BLUE)test-qemu-x86$(COLOR_RESET)    - Test x86_64 image in QEMU"
@@ -286,6 +295,11 @@ initramfs: dirs
 	@if [ -n "$(KEXEC_BIN)" ]; then cp "$(KEXEC_BIN)" $(INITRAMFS_BUILD)/work/bin/kexec; fi
 	@if [ -n "$(FDTPUT_BIN)" ]; then cp "$(FDTPUT_BIN)" $(INITRAMFS_BUILD)/work/bin/fdtput; fi
 
+	@if [ -n "$(JQ_BIN)" ]; then cp "$(JQ_BIN)" $(INITRAMFS_BUILD)/work/bin/jq; \
+	elif [ -n "$(PHASE_ROOT_KEY)" ]; then echo "Set JQ_BIN to static jq or use make lab"; exit 1; fi
+	@if [ -n "$(VM_MODULES)" ]; then mkdir -p $(INITRAMFS_BUILD)/work/lib && \
+		cp -a "$(VM_MODULES)" $(INITRAMFS_BUILD)/work/lib/modules; fi
+
 	# Build and copy Phase binaries (if workspace crate is available)
 	@echo "  Building Phase binaries..."
 	@if [ -f "../crates/plasm/Cargo.toml" ]; then \
@@ -306,8 +320,10 @@ initramfs: dirs
 			CARGO_TARGET_FLAGS=""; \
 			BIN_DIR="../target/release"; \
 		fi; \
-		echo "  Compiling phase-discover, phase-verify, phase-fetch from crates/plasm..."; \
-		if ! (cd .. && cargo build --release --locked $$CARGO_TARGET_FLAGS -p plasm --bin phase-discover --bin phase-verify --bin phase-fetch); then \
+		echo "  Preparing phase-discover, phase-verify, phase-fetch from crates/plasm..."; \
+		if [ -n "$(PHASE_BIN_DIR)" ]; then \
+			BIN_DIR="$(PHASE_BIN_DIR)"; \
+		elif ! (cd .. && cargo build --release --locked $$CARGO_TARGET_FLAGS -p plasm --bin phase-discover --bin phase-verify --bin phase-fetch); then \
 			echo "$(COLOR_RED)  ERROR: Phase helper build failed for ARCH=$(ARCH)$(COLOR_RESET)"; \
 			exit 1; \
 		fi; \
@@ -561,3 +577,46 @@ clean:
 	@echo "$(COLOR_YELLOW)→ Cleaning build artifacts...$(COLOR_RESET)"
 	@rm -rf $(BUILD_DIR)
 	@echo "$(COLOR_GREEN)✓ Clean complete$(COLOR_RESET)"
+
+# Signed two-kernel QEMU lab. Keep the private key outside the served tree.
+CPU = $(if $(filter arm64,$(ARCH)),aarch64,x86_64)
+DEB_ARCH = $(if $(filter arm64,$(ARCH)),arm64,amd64)
+LAB = $(abspath $(BUILD_DIR)/$(ARCH))
+TOOLS = phase-boot-tools:$(ARCH)
+RUN_TOOLS = docker run --rm -v "$(abspath ..):/src:ro" -v "$(LAB):/out" \
+	-e CPU=$(CPU) -e ARCH=$(ARCH) -e SOURCE_DATE_EPOCH
+
+.PHONY: vm-tools linux-bins
+vm-tools:
+	@case "$(ARCH)" in x86_64|arm64) ;; *) exit 2 ;; esac
+	@mkdir -p "$(LAB)"
+	docker build --build-arg CPU=$(CPU) --target tools -t $(TOOLS) - < scripts/Dockerfile.vm
+
+linux-bins: vm-tools
+	$(RUN_TOOLS) -v phase-boot-cargo-$(ARCH):/cache $(TOOLS) boot/scripts/build-linux.sh
+
+.PHONY: vm-pack
+vm-pack:
+	docker build --build-arg CPU=$(CPU) --build-arg DEB_ARCH=$(DEB_ARCH) --target pack \
+		-t phase-boot-pack:$(ARCH) - < scripts/Dockerfile.vm
+
+LAB_PORT ?= 18080
+.PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 check-rtc
+lab-kernel:
+	@scripts/download-kernel.sh --vm --arch $(ARCH) --output "$(LAB)/kernel"
+
+lab: linux-bins vm-pack lab-kernel
+	$(MAKE) lab-images
+
+lab-images:
+	$(RUN_TOOLS) --network none -e LAB_PORT=$(LAB_PORT) phase-boot-pack:$(ARCH) boot/scripts/build-linux.sh pack
+
+ifndef PLASMD
+PLASMD = $(abspath $(BUILD_DIR)/host/debug/plasmd)
+lab-provider:
+	@CARGO_TARGET_DIR="$(abspath $(BUILD_DIR)/host)" cargo build --locked -p plasm --bin plasmd
+endif
+
+demo2 check-rtc: lab-provider
+demo1 demo2 check-rtc:
+	@PLASMD="$(PLASMD)" LAB_PORT=$(LAB_PORT) tests/qemu-smoke.sh $@ $(ARCH) "$(LAB)"

@@ -1,0 +1,15 @@
+[Unit]
+Description=Phase boot guest assertions
+ConditionKernelCommandLine=phase.demo=1
+After=lucidd.service
+Requires=lucidd.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/phase/guest-check.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+TimeoutStartSec=120

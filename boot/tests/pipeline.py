@@ -1,4 +1,6 @@
-"""Drive PID 1's fetch_and_boot through real CLIs, intercepting only kexec."""
+"""Sign lab artifacts or drive the seed through real CLIs with kexec intercepted."""
+from datetime import datetime, timezone
+import os
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -9,7 +11,7 @@ import sys
 import threading
 
 work = Path(sys.argv[1])
-key = work / "test-key.pem"
+key = work / "lab-key.pem"
 public = work / "root.pub"
 artifacts = {"kernel": b"test kernel", "initramfs": b"test initramfs", "rootfs": b"test rootfs"}
 requests = []
@@ -19,7 +21,9 @@ def openssl(*args):
     return subprocess.check_output(["openssl", *args])
 
 
-openssl("genpkey", "-algorithm", "Ed25519", "-out", key)
+if not key.exists():
+    openssl("genpkey", "-algorithm", "Ed25519", "-out", key)
+key.chmod(0o600)
 public.write_bytes(openssl("pkey", "-in", key, "-pubout", "-outform", "DER")[-32:])
 
 
@@ -29,7 +33,41 @@ def sign(payload):
     digest.write_bytes(hashlib.sha256(data).digest())
     sig = openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", digest)
     return dict(payload, signed={"data": base64.b64encode(data).decode()},
-                signatures=[{"keyid": "test", "sig": base64.b64encode(sig).decode()}])
+                signatures=[{"keyid": "sha256:" + hashlib.sha256(public.read_bytes()).hexdigest(), "sig": base64.b64encode(sig).decode()}])
+
+
+def publish(arch, port):
+    import jsonschema
+
+    epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+    if not 1 <= port <= 65535 or arch not in ("x86_64", "arm64"):
+        sys.exit("Invalid lab port or architecture")
+    directory = work / "provider" / "stable" / arch
+    # QEMU user networking maps this synthetic gateway to the host loopback.
+    base = f"http://10.0.2.2:{port}/stable/{arch}"
+    def utc(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+    payload = {"version": "0.1", "manifest_version": epoch, "arch": arch, "channel": "stable",
+               "created_at": utc(epoch), "not_before": epoch, "expires_at": utc(epoch + 7 * 86400),
+               "artifacts": {}}
+    for name in ("kernel", "initramfs"):
+        path = directory / name
+        with path.open("rb") as src:
+            digest = hashlib.file_digest(src, "sha256").hexdigest()
+        payload["artifacts"][name] = {"hash": "sha256:" + digest, "size": path.stat().st_size,
+                                      "urls": [base + "/" + name]}
+    envelope = sign(payload)
+    schema = Path(__file__).resolve().parents[1] / "schemas/manifest.schema.json"
+    validator = jsonschema.Draft202012Validator(json.loads(schema.read_text()))
+    if not validator.is_valid(envelope):
+        sys.exit("Contract B failed schema validation")
+    (directory / "boot.json").write_text(json.dumps(envelope, sort_keys=True) + "\n")
+    print("PASS signed Contract B schema", arch)
+
+
+if len(sys.argv) == 4:
+    publish(sys.argv[2], int(sys.argv[3]))
+    sys.exit(0)
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -60,6 +98,8 @@ uname() { echo x86_64; }
 kexec() { printf '%s\n' "$*" >> "$BOOT_DIR/handoff"; }
 parse_cmdline "phase.mode=$1 phase.nowrite=true phase.provider=$2" || exit 2
 ROOT_KEY=$3
+NOT_BEFORE_FILE=$5
+if [ "$6" = clock ]; then date() { echo 1609459200; }; fi
 BOOT_DIR=$4
 boot_from_provider
 """
@@ -68,7 +108,7 @@ boot_from_provider
 def exercise(server, case, expected):
     base = f"http://127.0.0.1:{server.server_port}"
     payload = {"version": "0.1", "manifest_version": 4, "arch": "x86_64", "channel": "stable",
-               "expires_at": "2099-01-01T00:00:00Z", "artifacts": {}}
+               "not_before": 1735689600, "expires_at": "2099-01-01T00:00:00Z", "artifacts": {}}
     server.blobs = artifacts.copy()
     for name, body in artifacts.items():
         prefix = "" if name == "initramfs" else "sha256:"
@@ -82,6 +122,8 @@ def exercise(server, case, expected):
         payload["expires_at"] = "2000-01-01T00:00:00Z"
     elif case == "missing-expiry":
         del payload["expires_at"]
+    elif case == "future":
+        payload["not_before"] = 4000000000
     elif case == "wrong-arch":
         payload["arch"] = "arm64"
     elif case == "redirect":
@@ -95,7 +137,9 @@ def exercise(server, case, expected):
     requests.clear()
     mode = "internet" if case == "plaintext" else "local"
     output = work / case
-    result = subprocess.run(["sh", "-c", drive, "phase-test", mode, base, public, output],
+    floor = work / "not-before"
+    floor.write_text("1735689600\n")
+    result = subprocess.run(["sh", "-c", drive, "phase-test", mode, base, public, output, floor, case],
                             text=True, capture_output=True, timeout=30)
     log = result.stdout + result.stderr
     # A real kexec never returns. The test double returns after recording -e.
@@ -128,6 +172,7 @@ with HTTPServer(("127.0.0.1", 0), Provider) as provider:
         for name, message in [
             ("valid", "VERIFIED"), ("tampered", "Hash mismatch"),
             ("short", "64 hexadecimal digits"), ("outer", "Signed payload mismatch"),
+            ("clock", "RTC clock skew"), ("future", "future not_before"),
             ("expired", "Manifest expired"), ("missing-expiry", "Missing expires_at"),
             ("unsigned", "No valid signature"), ("wrong-arch", "Architecture mismatch"),
             ("plaintext", "HTTPS required"), ("redirect", "Manifest HTTP error: 302"),

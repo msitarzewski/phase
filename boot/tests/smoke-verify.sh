@@ -38,6 +38,24 @@ echo "PASS syntax ($(wc -l < "$work/scripts" | tr -d ' ') shell files)"
     if parse_cmdline 'phase.nowrite=maybe'; then exit 1; fi
     echo "PASS cmdline, conflicting flags and serial consoles"
 
+    # A separate executable works in POSIX shells which reject hyphenated functions.
+    cat > "$work/phase-discover" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+echo https://example.invalid/boot.json
+SH
+    chmod +x "$work/phase-discover"
+    PATH=$work:$PATH
+    parse_cmdline 'phase.mode=internet phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234'
+    run_discovery
+    grep -qx -- '--bootstrap' "$work/phase-discover.args"
+    grep -qx '/dns4/bootstrap.invalid/tcp/1234' "$work/phase-discover.args"
+    parse_cmdline 'phase.mode=local phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234'
+    if run_discovery; then exit 1; fi
+    parse_cmdline 'phase.mode=private phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234'
+    [ -z "$PHASE_BOOTSTRAP" ]
+    echo "PASS Internet bootstrap override and Private/Local discovery isolation"
+
     # Exercise main, replacing every system action with a log or a failure.
     read_cmdline() {
         [ ! -s "$work/mounts" ] || return 1

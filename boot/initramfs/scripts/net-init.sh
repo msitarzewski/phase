@@ -73,10 +73,8 @@ show_status() {
 
     if [ -f /tmp/network.status ] && [ "$(cat /tmp/network.status)" = "up" ]; then
         iface=$(cat /tmp/network.interface 2>/dev/null || echo "unknown")
-        ip=$(cat /tmp/network.ip 2>/dev/null || echo "unknown")
         echo "Status:    UP"
         echo "Interface: $iface"
-        echo "IP:        $ip"
     else
         echo "Status:    DOWN"
     fi

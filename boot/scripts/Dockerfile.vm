@@ -1,0 +1,45 @@
+ARG DEB_ARCH=amd64
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS tools
+ARG CPU
+RUN rustup target add "$CPU-unknown-linux-musl"
+RUN set -eu; rm /etc/apt/sources.list.d/debian.sources; \
+    echo 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261211T000000Z/ bookworm main' >/etc/apt/sources.list; \
+    apt-get -o Acquire::Retries=3 update --error-on=any -qq; \
+    cross=; if [ "$(uname -m)" != "$CPU" ]; then cross="g++-$(echo "$CPU" | tr _ -)-linux-gnu"; fi; \
+    apt-get install -y --no-install-recommends cmake wabt squashfs-tools python3-jsonschema $cross
+ENV CARGO_TARGET_DIR=/cache/target CARGO_HOME=/cache/cargo CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=32 CARGO_PROFILE_RELEASE_OPT_LEVEL=1
+WORKDIR /src
+
+FROM --platform=linux/${DEB_ARCH} debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS trixie
+COPY --from=tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+ENV DEBIAN_FRONTEND=noninteractive
+RUN echo 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";' >/etc/apt/apt.conf.d/99ca && rm /etc/apt/sources.list.d/debian.sources && \
+    echo 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261211T000000Z/ trixie main' >/etc/apt/sources.list && \
+    apt-get -o Acquire::Retries=3 update --error-on=any
+
+FROM trixie AS target
+RUN apt-get install -y --no-install-recommends systemd-sysv libkmod2 curl jq openssl ca-certificates && \
+    groupadd --system lucid && useradd --system --gid lucid --home-dir /run/lucid --shell /usr/sbin/nologin lucid && \
+    rm -rf /var/lib/apt/lists/* /var/cache/* /usr/share/doc /usr/share/man /usr/share/locale /usr/share/info \
+      /var/log/* /etc/machine-id /var/lib/dbus/machine-id /var/lib/systemd/random-seed /etc/ld.so.cache \
+      /etc/*- /var/lib/dpkg /var/lib/apt /etc/apt && \
+    # Normalize locked system-account creation dates to the package snapshot.
+    sed -Ei 's/^([^:]+:[!*][^:]*:)[0-9]+:/\120798:/' /etc/shadow && \
+    touch /etc/machine-id && mkdir -p /etc/systemd/system/multi-user.target.wants
+
+FROM trixie AS kexec
+RUN sed 's/^deb /deb-src /' /etc/apt/sources.list >/etc/apt/sources.list.d/src.list && \
+    apt-get -o Acquire::Retries=3 update --error-on=any && \
+    apt-get install -y --no-install-recommends build-essential autoconf automake libtool \
+      liblzma-dev zlib1g-dev libfdt-dev pkg-config flex bison gojq && \
+    apt-get source kexec-tools device-tree-compiler
+RUN set -eux; cd /kexec-tools-*/; \
+    ./configure --without-zstd --without-xen --without-zlib --without-lzma LDFLAGS=-static; \
+    make -j4; install -Ds build/sbin/kexec /static/kexec; install /usr/bin/gojq /static/jq; \
+    if [ "$(uname -m)" = aarch64 ]; then cd /device-tree-compiler-*/; \
+        make NO_PYTHON=1 NO_YAML=1 fdtput.o util.o; gcc -static -o fdtput fdtput.o util.o -lfdt; install -Ds fdtput /static/fdtput; fi
+
+FROM tools AS pack
+COPY --from=target / /debian/
+COPY --from=kexec /static /static

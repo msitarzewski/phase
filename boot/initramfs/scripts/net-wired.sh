@@ -82,7 +82,7 @@ request_dhcp() {
     # Try udhcpc (busybox) first, then dhcpcd
     if command -v udhcpc >/dev/null 2>&1; then
         log "Using udhcpc"
-        if udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -t "$DHCP_TIMEOUT" -T 2 -n -q 2>>"$LOG_FILE"; then
+        if udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -t "$DHCP_TIMEOUT" -T 2 -n -q >/dev/null 2>&1; then
             log "DHCP successful via udhcpc"
             return 0
         fi
@@ -90,7 +90,7 @@ request_dhcp() {
 
     if command -v dhcpcd >/dev/null 2>&1; then
         log "Using dhcpcd"
-        if dhcpcd "$iface" --timeout "$DHCP_TIMEOUT" --waitip 2>>"$LOG_FILE"; then
+        if dhcpcd "$iface" --timeout "$DHCP_TIMEOUT" --waitip >/dev/null 2>&1; then
             log "DHCP successful via dhcpcd"
             return 0
         fi
@@ -135,7 +135,7 @@ main() {
                 if request_dhcp "$iface"; then
                     ip=$(get_ip_address "$iface")
                     if [ -n "$ip" ]; then
-                        log "SUCCESS: Interface $iface has IP $ip"
+                        log "SUCCESS: Interface $iface has a DHCP lease"
 
                         # A DHCP address is sufficient on an isolated LAN.
                         echo "up" > "$NETWORK_DIR/network.status"

@@ -28,6 +28,8 @@ parse_cmdline() {
     PHASE_NOWRITE=true
     PHASE_CACHE=false
     PHASE_PROVIDER=
+    PHASE_BOOTSTRAP=
+    PHASE_DEMO=
     PHASE_CHANNEL=stable
     PHASE_CONSOLES=
     if [ "$#" -eq 0 ]; then
@@ -56,6 +58,8 @@ parse_cmdline() {
             phase.cache=false|phase.cache=disabled) cache=false ;;
             phase.channel=stable|phase.channel=testing|phase.channel=nightly)
                 PHASE_CHANNEL=${param#phase.channel=} ;;
+            phase.bootstrap=?*) PHASE_BOOTSTRAP=${param#phase.bootstrap=} ;;
+            phase.demo=1) PHASE_DEMO=1 ;;
             phase.provider=*) PHASE_PROVIDER=${param#phase.provider=} ;;
             phase.mode=*|phase.cache=*|phase.nowrite=*|phase.channel=*) return 1 ;;
             console=?*) PHASE_CONSOLES="${PHASE_CONSOLES:+$PHASE_CONSOLES }$param" ;;
@@ -64,6 +68,7 @@ parse_cmdline() {
     PHASE_MODE=${mode:-internet}
     if [ "$PHASE_MODE" = private ]; then
         PHASE_PROVIDER=
+        PHASE_BOOTSTRAP=
     else
         PHASE_NOWRITE=$nowrite
         [ "$nowrite" = true ] || PHASE_CACHE=$cache
@@ -93,26 +98,20 @@ mount_essential() {
 load_modules() {
     echo "Loading kernel modules..."
 
-    # Load virtio modules for QEMU/VM networking (in dependency order)
-    if [ -d /lib/modules ]; then
-        KVER=$(uname -r)
-        if [ -d "/lib/modules/$KVER" ]; then
-            # Order matters: packet (for DHCP) -> virtio base -> pci helpers -> pci -> failover -> net
-            for mod in af_packet virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci failover net_failover virtio_net; do
-                modpath=$(find "/lib/modules/$KVER" -name "${mod}.ko" 2>/dev/null | head -1)
-                if [ -n "$modpath" ]; then
-                    insmod "$modpath" 2>/dev/null && echo "  Loaded: $mod" || true
-                fi
-            done
-        fi
+    modules=/lib/modules/$(uname -r)
+    [ -d "$modules" ] || return 0
+    # AF_PACKET and virtio_pci are built into the pinned Debian kernels.
+    # Other initramfs layouts may supply them as separate modules.
+    for mod in af_packet virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev \
+               virtio_pci failover net_failover virtio_net virtio_blk; do
+        path=$(find "$modules" -name "$mod.ko" | head -1)
+        [ -z "$path" ] || insmod "$path" || return 1
+    done
+    echo "PHASE_BOOT: VirtIO drivers loaded"
+    if [ "$PHASE_DEMO" = 1 ]; then
+        [ "$(cat /sys/class/block/vda/ro)" = 0 ] || return 1
+        echo "PHASE_BOOT: writable test disk present"
     fi
-
-    # Give devices time to appear
-    sleep 2
-
-    # Show available interfaces
-    echo "Available interfaces:"
-    ls /sys/class/net/ 2>/dev/null || echo "  (none)"
 }
 
 #------------------------------------------------------------------------------
@@ -128,6 +127,7 @@ setup_network() {
     fi
     if "$SCRIPTS_DIR/net-init.sh" && [ "$(cat /tmp/network.status)" = up ]; then
         NETWORK_STATUS=UP
+        echo "PHASE_BOOT: DHCP up"
     else
         NETWORK_STATUS=DOWN
         return 1
@@ -137,8 +137,10 @@ setup_network() {
 run_discovery() {
     # The current discovery client is DHT-only. Never fall back to DHT on LAN.
     [ "$PHASE_MODE" = internet ] || return 1
-    MANIFEST_URL=$(phase-discover --arch "$PHASE_ARCH" --channel "$PHASE_CHANNEL" \
-        --timeout 30 --quiet) && [ -n "$MANIFEST_URL" ]
+    set --
+    [ -z "$PHASE_BOOTSTRAP" ] || set -- --bootstrap "$PHASE_BOOTSTRAP"
+    MANIFEST_URL=$(phase-discover --ephemeral "$@" --arch "$PHASE_ARCH" --channel "$PHASE_CHANNEL" \
+        --timeout 30 --quiet 2>/dev/null) && [ -n "$MANIFEST_URL" ]
 }
 
 #------------------------------------------------------------------------------
@@ -157,31 +159,55 @@ fetch_and_boot() {
     manifest=$BOOT_DIR/manifest.json
 
     # The same transport policy applies to discovery results and signed URLs.
-    phase-fetch --manifest-url "$url" --output "$BOOT_DIR" "$@" || return 1
-    if [ -r "$NOT_BEFORE_FILE" ]; then
-        not_before=$(cat "$NOT_BEFORE_FILE")
-        phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
-            --not-before "$not_before" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || return 1
-    else
-        phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
-            --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || return 1
+    phase-fetch --quiet --manifest-url "$url" --output "$BOOT_DIR" "$@" || return 1
+    case "$url" in
+        */boot.json) echo "PHASE_BOOT: boot.json fetched" ;;
+        *) echo "PHASE_BOOT: manifest fetched" ;;
+    esac
+    floor=$(cat "$NOT_BEFORE_FILE") || return 1
+    case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; return 1 ;; esac
+    now=$(date -u +%s) || now=
+    echo "PHASE_BOOT: guest UTC $(date -u)"
+    if ! [ "$now" -ge 1735689600 ] 2>/dev/null; then
+        echo "PHASE_BOOT: RTC clock skew (invalid or pre-2025), refusing verification"
+        return 1
     fi
-    # phase-fetch checks the signed byte count and SHA-256 before each rename.
-    phase-fetch --manifest "$manifest" --output "$BOOT_DIR" --artifact all "$@" || return 1
-    [ -s "$BOOT_DIR/kernel" ] && [ -s "$BOOT_DIR/initramfs" ] || return 1
+    phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
+        --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || return 1
+    # The verifier binds extension fields but uses --not-before only as an
+    # expiry floor. Enforce the signed start time independently after binding.
+    jq -e --argjson now "$now" 'if has("not_before") then
+        (.not_before | type == "number" and . >= 0 and . == floor and . <= $now)
+        else true end' "$manifest" >/dev/null ||
+        { echo "PHASE_BOOT: invalid or future not_before (check RTC clock skew)"; return 1; }
+    echo "PHASE_BOOT: phase-verify VERIFIED, time window valid"
+    phase-fetch --quiet --manifest "$manifest" --output "$BOOT_DIR" --artifact all "$@" || return 1
+    for name in kernel initramfs; do
+        [ -s "$BOOT_DIR/$name" ] && [ -s "$BOOT_DIR/$name.sha256" ] || return 1
+        echo "PHASE_BOOT: phase-fetch SHA-256 verified $name $(cat "$BOOT_DIR/$name.sha256")"
+    done
 
     append="$PHASE_CONSOLES phase.mode=$PHASE_MODE phase.channel=$PHASE_CHANNEL"
     append="$append phase.nowrite=$PHASE_NOWRITE phase.cache=$PHASE_CACHE"
     [ "$PHASE_NOWRITE" = false ] || append="$append ro"
+    [ -z "$PHASE_DEMO" ] || append="$append phase.demo=1 quiet systemd.show_status=no"
+    if [ "$PHASE_DEMO" = 1 ]; then
+        awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || return 1
+        echo "PHASE_BOOT: seed disk writes=0"
+    fi
     set -- "$BOOT_DIR/kernel" "--initrd=$BOOT_DIR/initramfs" "--append=$append"
     if [ "$PHASE_ARCH" = arm64 ] && [ -f /sys/firmware/fdt ]; then
         dtb=$BOOT_DIR/device.dtb
         cp /sys/firmware/fdt "$dtb" || return 1
+        # kexec-tools 2.0.29 requires a wiped 64-bit slot. It fills that
+        # slot itself with getrandom() when constructing the second FDT.
         fdtput -t x "$dtb" /chosen kaslr-seed 0 0 || return 1
         set -- "$@" "--dtb=$dtb"
     fi
 
-    kexec -l "$@" || kexec -s -l "$@" || return 1
+    kexec -l "$@" || kexec -s -l "$@" ||
+        { echo "PHASE_BOOT: kernel load failed"; return 1; }
+    echo "PHASE_BOOT: kexec loaded, executing"
     kexec -e
     # Successful execution never returns.
     return 1
@@ -252,14 +278,24 @@ EOF
 main() {
     parse_cmdline || return 1
     mount_essential || return 1
+    if [ -s /target.squashfs ]; then
+        echo "PHASE_BOOT: target boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+        if [ "$PHASE_MODE" != private ]; then
+            load_modules && setup_network || return 1
+        fi
+        exec /scripts/switch-root.sh
+    fi
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        echo "PHASE_BOOT: seed boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+    fi
     echo "PHASE_BOOT: mode=$PHASE_MODE nowrite=$PHASE_NOWRITE cache=$PHASE_CACHE"
     if [ "$PHASE_MODE" = private ]; then
         NETWORK_STATUS=OFFLINE
         echo "PHASE_BOOT: private offline"
     else
-        load_modules
+        load_modules || return 1
         if setup_network; then
-            boot_from_provider || echo "PHASE_BOOT: verified handoff unavailable"
+            boot_from_provider 2>/dev/null || echo "PHASE_BOOT: verified handoff unavailable"
         fi
     fi
     print_banner
