@@ -36,6 +36,31 @@ function input(round = 1): McpInputRequired {
 }
 
 describe("MCP form inputs", () => {
+  test("checks optional bounds before submitting and keeps enum labels separate from values", () => {
+    const request = input();
+    const props = request.forms[0].requestedSchema.properties;
+    props.user = { type: "string", minLength: 2, maxLength: 3 };
+    props.count = { type: "integer", minimum: 1, maximum: 2 };
+    props.plan.enumNames = ["Free", "Paid"];
+    const forms = normalizeMcpForms(request);
+    const [user, , count, , plan] = forms[0].fields;
+    const respond = () => buildMcpResponses(forms, false, "accept").forms.account;
+    user.value = "🏔";
+    assert.throws(respond, /at least 2/);
+    user.value = "four";
+    assert.throws(respond, /at most 3/);
+    user.value = "🏔🏔";
+    count.value = 0;
+    assert.throws(respond, /minimum/);
+    count.value = 3;
+    assert.throws(respond, /maximum/);
+    count.value = 2;
+    assert.deepEqual(plan.enumNames, ["Free", "Paid"]);
+    const answer = respond();
+    assert.equal(answer.action, "accept");
+    assert.equal(answer.content.plan, "basic");
+  });
+
   test("normalizes titles, required flags and typed defaults without mutating the schema", () => {
     const request = input();
     const [form] = normalizeMcpForms(request);

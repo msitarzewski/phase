@@ -9,6 +9,11 @@ interface Property {
   title?: string;
   description?: string;
   enum?: Scalar[];
+  enumNames?: string[];
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
   default?: Scalar;
 }
 
@@ -85,7 +90,8 @@ export function normalizeMcpForms(input: McpInputRequired): McpForm[] {
   });
 }
 
-function validateField({ label, value, type, required, enum: options }: Field) {
+function validateField(field: Field) {
+  const { label, value, type, required, enum: options } = field;
   if (value == null || (type === "string" && value === "")) {
     if (required) throw new Error(`Enter a value for ${label}.`);
     return undefined;
@@ -97,6 +103,19 @@ function validateField({ label, value, type, required, enum: options }: Field) {
       && !/\p{Cc}/u.test(value) && (!required || value.trim().length > 0);
   if (!valid || (options && !options.includes(value))) {
     throw new Error(`Choose a valid value for ${label}.`);
+  }
+  // Match native validation before submitting a one-shot continuation.
+  if (typeof value === "string") {
+    const length = Array.from(value).length;
+    if (field.minLength !== undefined && length < field.minLength) {
+      throw new Error(`Enter at least ${field.minLength} characters for ${label}.`);
+    }
+    if (field.maxLength !== undefined && length > field.maxLength) {
+      throw new Error(`Enter at most ${field.maxLength} characters for ${label}.`);
+    }
+  } else if (typeof value === "number") {
+    if (field.minimum !== undefined && value < field.minimum) throw new Error(`The minimum for ${label} is ${field.minimum}.`);
+    if (field.maximum !== undefined && value > field.maximum) throw new Error(`The maximum for ${label} is ${field.maximum}.`);
   }
   return value;
 }

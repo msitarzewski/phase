@@ -264,7 +264,7 @@ fn has_hidden_chars(value: &str) -> bool {
 
 /// Display text from a server: one line, no control or invisible characters,
 /// whitespace collapsed, bounded.
-fn clean_label(raw: &str, max_chars: usize) -> String {
+pub(crate) fn clean_label(raw: &str, max_chars: usize) -> String {
     let visible: String = raw
         .chars()
         .filter(|c| !is_invisible_format_char(*c))
@@ -461,7 +461,7 @@ async fn list_catalog_items<T>(
     state_dir: Option<&Path>,
     spec: CatalogList<T>,
     session: &mut Option<McpListSession>,
-) -> Result<Vec<T>> {
+) -> Result<Option<Vec<T>>> {
     let mut out: Vec<T> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -470,7 +470,7 @@ async fn list_catalog_items<T>(
             Some(c) => serde_json::json!({ "cursor": c }),
             None => serde_json::json!({}),
         };
-        let result = match mcp_jsonrpc_exchange(
+        let (result, protocol_version, server_instructions) = match mcp_jsonrpc_exchange(
             server,
             state_dir,
             spec.method,
@@ -479,26 +479,19 @@ async fn list_catalog_items<T>(
         )
         .await
         {
-            Ok((result, protocol_version, server_instructions)) => {
-                session.get_or_insert(McpListSession {
-                    protocol_version,
-                    server_instructions,
-                });
-                result
-            }
+            Ok(reply) => reply,
             Err(err) if is_method_not_found(&err) => break,
-            Err(err) => return Err(err),
+            Err(err) if crate::tools_hub::mcp_oauth::is_terminal_error(&err) => return Err(err),
+            // An optional capability can fail independently. Keep its cache.
+            Err(_) => return Ok(None),
         };
-        let items = result
-            .get(spec.array_key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                anyhow!(
-                    "MCP server returned no '{}' array for {}.",
-                    spec.array_key,
-                    spec.method
-                )
-            })?;
+        let Some(items) = result.get(spec.array_key).and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        session.get_or_insert(McpListSession {
+            protocol_version,
+            server_instructions,
+        });
         for item in items {
             if out.len() >= spec.max_items {
                 break;
@@ -523,7 +516,7 @@ async fn list_catalog_items<T>(
         }
         cursor = next;
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Discover resources, resource templates and prompts, one list after
@@ -531,7 +524,7 @@ async fn list_catalog_items<T>(
 pub(crate) async fn probe_mcp_context_catalog(
     server: &McpServerConfig,
     state_dir: Option<&Path>,
-) -> McpCatalogProbe {
+) -> Result<McpCatalogProbe> {
     let mut session = None;
     let resources = list_catalog_items(
         server,
@@ -545,8 +538,7 @@ pub(crate) async fn probe_mcp_context_catalog(
         },
         &mut session,
     )
-    .await
-    .ok();
+    .await?;
     let templates = list_catalog_items(
         server,
         state_dir,
@@ -559,8 +551,7 @@ pub(crate) async fn probe_mcp_context_catalog(
         },
         &mut session,
     )
-    .await
-    .ok();
+    .await?;
     let prompts = list_catalog_items(
         server,
         state_dir,
@@ -573,14 +564,13 @@ pub(crate) async fn probe_mcp_context_catalog(
         },
         &mut session,
     )
-    .await
-    .ok();
-    McpCatalogProbe {
+    .await?;
+    Ok(McpCatalogProbe {
         resources,
         templates,
         prompts,
         session,
-    }
+    })
 }
 
 /// The discovered catalog is Rust-owned: a save keeps the stored server's
@@ -591,10 +581,30 @@ pub(crate) fn keep_rust_owned_catalog(
     stored: Option<&McpServerConfig>,
     incoming: &mut McpServerConfig,
 ) {
-    incoming.context_catalog = stored
-        .filter(|prev| mcp_server_fingerprint(prev) == mcp_server_fingerprint(incoming))
-        .map(|prev| prev.context_catalog.clone())
+    let current =
+        stored.filter(|prev| mcp_server_fingerprint(prev) == mcp_server_fingerprint(incoming));
+    incoming.context_catalog = current
+        .map(|s| s.context_catalog.clone())
         .unwrap_or_default();
+    incoming.server_instructions = current.and_then(|s| s.server_instructions.clone());
+    incoming.last_status = current.and_then(|s| s.last_status.clone());
+    incoming.protocol_version = current.and_then(|s| s.protocol_version.clone());
+    incoming.tools_cache_ttl_ms = current.and_then(|s| s.tools_cache_ttl_ms);
+    // Only operator toggles are editable. In particular a stale modal cannot
+    // restore tools and instructions cleared by a concurrent sign-out.
+    let mut tools = current
+        .map(|s| s.discovered_tools.clone())
+        .unwrap_or_default();
+    for tool in &mut tools {
+        if let Some(toggle) = incoming
+            .discovered_tools
+            .iter()
+            .find(|t| t.name == tool.name)
+        {
+            tool.enabled = toggle.enabled;
+        }
+    }
+    incoming.discovered_tools = tools;
 }
 
 // ---------------------------------------------------------------------------
@@ -614,7 +624,7 @@ fn is_smuggling_char(ch: char) -> bool {
 
 /// Keeps newlines and tabs; drops every other control character and the
 /// characters [`is_smuggling_char`] names.
-fn sanitize_context_text(raw: &str) -> String {
+pub(crate) fn sanitize_context_text(raw: &str) -> String {
     raw.chars()
         .filter(|&c| (matches!(c, '\n' | '\t') || !c.is_control()) && !is_smuggling_char(c))
         .collect()
@@ -959,16 +969,38 @@ pub(crate) async fn get_mcp_prompt_from_state(
     })
 }
 
+/// Bind the WebView's selection to this exchange only. The transport checks
+/// it against native settings and the current login before dispatch.
+fn context_state_for_revision(
+    dir: &Path,
+    server_id: &str,
+    revision: String,
+) -> Result<ToolsHubState> {
+    let mut state = load_tools_state(dir);
+    let server = state
+        .mcp_servers
+        .iter_mut()
+        .find(|s| s.id == server_id)
+        .ok_or_else(|| anyhow!("MCP server not found."))?;
+    if revision.is_empty() {
+        bail!("MCP server unavailable. Reopen Tools Hub and check its sign-in status.");
+    }
+    server.mcp_revision = revision;
+    Ok(state)
+}
+
 #[tauri::command]
 pub async fn read_mcp_resource(
     window: WebviewWindow,
     ctrl: State<'_, Arc<AppController>>,
     server_id: String,
+    revision: String,
     uri: String,
 ) -> Result<McpResourceReadResult, String> {
     require_main_window(&window)?;
     let tor_active = tor_proxy_addr().map_err(|e| e.to_string())?.is_some();
-    let state = load_tools_state(&ctrl.state_dir);
+    let state = context_state_for_revision(&ctrl.state_dir, &server_id, revision)
+        .map_err(|e| e.to_string())?;
     read_mcp_resource_from_state(&state, Some(&ctrl.state_dir), tor_active, &server_id, &uri)
         .await
         .map_err(|e| format!("{e:#}"))
@@ -979,12 +1011,14 @@ pub async fn get_mcp_prompt(
     window: WebviewWindow,
     ctrl: State<'_, Arc<AppController>>,
     server_id: String,
+    revision: String,
     name: String,
     arguments: Option<BTreeMap<String, String>>,
 ) -> Result<McpPromptGetResult, String> {
     require_main_window(&window)?;
     let tor_active = tor_proxy_addr().map_err(|e| e.to_string())?.is_some();
-    let state = load_tools_state(&ctrl.state_dir);
+    let state = context_state_for_revision(&ctrl.state_dir, &server_id, revision)
+        .map_err(|e| e.to_string())?;
     get_mcp_prompt_from_state(
         &state,
         Some(&ctrl.state_dir),
@@ -1096,9 +1130,13 @@ mod tests {
                 };
                 reply["jsonrpc"] = serde_json::json!("2.0");
                 reply["id"] = body.get("id").cloned().unwrap_or(Value::Null);
+                let status = reply
+                    .get("httpStatus")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200);
                 let payload = reply.to_string();
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                     payload.len()
                 );
                 let _ = sock.write_all(response.as_bytes()).await;
@@ -1217,6 +1255,7 @@ mod tests {
         // Discovery: paginated, de-duplicated, invalid entries dropped.
         probe_mcp_context_catalog(&server, None)
             .await
+            .unwrap()
             .apply_to(&mut server);
         let catalog = &server.context_catalog;
         let uris: Vec<&str> = catalog
@@ -1371,6 +1410,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_stops_on_auth_failure_at_every_list_including_tools_free_servers() {
+        let methods = [
+            "tools/list",
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list",
+        ];
+        for (index, &failed) in methods.iter().enumerate() {
+            for status in [401, 403] {
+                let (url, log) = spawn_mock_mcp(Arc::new(move |method, _| {
+                    if method == failed {
+                        return serde_json::json!({"httpStatus":status});
+                    }
+                    match method {
+                        "tools/list" if status == 403 => method_not_found(),
+                        "tools/list" => serde_json::json!({"result":{"tools":[]}}),
+                        "resources/list" => serde_json::json!({"result":{"resources":[]}}),
+                        "resources/templates/list" => {
+                            serde_json::json!({"result":{"resourceTemplates":[]}})
+                        }
+                        _ => method_not_found(),
+                    }
+                }))
+                .await;
+                let server = approved_http_server(&format!("auth-{index}-{status}"), &url);
+                let dir = tempfile::tempdir().unwrap();
+                crate::tools_hub::save_tools_state(dir.path(), &state_with(vec![server.clone()]))
+                    .unwrap();
+                let err = crate::tools_hub::probe_mcp_server(&server, Some(dir.path()))
+                    .await
+                    .err()
+                    .expect("auth must fail the entire probe");
+                assert!(
+                    crate::tools_hub::mcp_oauth::is_terminal_error(&err),
+                    "{err:#}"
+                );
+                assert!(err.to_string().contains(&status.to_string()), "{err:#}");
+                let lists: Vec<_> = requests(&log)
+                    .into_iter()
+                    .map(|r| r.method)
+                    .filter(|m| m.ends_with("/list"))
+                    .collect();
+                assert_eq!(lists, methods[..=index]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_context_selection_fails_before_resource_or_prompt_dispatch() {
+        let (url, log) = spawn_mock_mcp(rich_handler()).await;
+        let server = approved_http_server("stale-selection", &url);
+        let dir = tempfile::tempdir().unwrap();
+        crate::tools_hub::save_tools_state(dir.path(), &state_with(vec![server])).unwrap();
+        assert!(context_state_for_revision(dir.path(), "stale-selection", String::new()).is_err());
+        let state =
+            context_state_for_revision(dir.path(), "stale-selection", "old-login".into()).unwrap();
+        let read = read_mcp_resource_from_state(
+            &state,
+            Some(dir.path()),
+            false,
+            "stale-selection",
+            "file:///notes",
+        )
+        .await
+        .unwrap_err();
+        let prompt = get_mcp_prompt_from_state(
+            &state,
+            Some(dir.path()),
+            false,
+            "stale-selection",
+            "review",
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+        for err in [read, prompt] {
+            assert!(err.to_string().contains("login changed"), "{err:#}");
+        }
+        // Even a once-valid selection must fail if the destination changed
+        // while the renderer or native caller was waiting to dispatch.
+        let mut original = load_tools_state(dir.path());
+        crate::tools_hub::mcp_oauth::populate_status(dir.path(), &mut original.mcp_servers);
+        let replacement = approved_http_server("stale-selection", &format!("{url}/other"));
+        crate::tools_hub::save_tools_state(dir.path(), &state_with(vec![replacement])).unwrap();
+        let stale = read_mcp_resource_from_state(
+            &original,
+            Some(dir.path()),
+            false,
+            "stale-selection",
+            "file:///notes",
+        )
+        .await
+        .unwrap_err();
+        assert!(stale.to_string().contains("login changed"));
+        assert!(requests(&log).is_empty());
+    }
+
+    #[tokio::test]
     async fn discovery_skips_method_not_found_and_keeps_lists_that_failed_otherwise() {
         let (url, log) = spawn_mock_mcp(Arc::new(|_, _| method_not_found())).await;
         let mut tools_only = approved_http_server("mcp-ext-tools-only", &url);
@@ -1378,7 +1515,7 @@ mod tests {
             name: "stale".to_string(),
             ..McpPromptSummary::default()
         }];
-        let probe = probe_mcp_context_catalog(&tools_only, None).await;
+        let probe = probe_mcp_context_catalog(&tools_only, None).await.unwrap();
         assert_eq!(probe.session, None);
         assert_eq!(probe.resources.as_deref(), Some(&[][..]));
         assert_eq!(probe.templates.as_deref(), Some(&[][..]));
@@ -1410,7 +1547,7 @@ mod tests {
             name: "kept".to_string(),
             ..McpResourceSummary::default()
         }];
-        let probe = probe_mcp_context_catalog(&flaky, None).await;
+        let probe = probe_mcp_context_catalog(&flaky, None).await.unwrap();
         assert!(probe.resources.is_none());
         probe.apply_to(&mut flaky);
         assert_eq!(
@@ -1437,6 +1574,9 @@ mod tests {
         }))
         .await;
         let server = approved_http_server("mcp-ext-prompts-only", &url);
+        assert!(crate::tools_hub::probe_mcp_server(&server, None)
+            .await
+            .is_ok());
         let tools = mcp_jsonrpc_exchange(
             &server,
             None,
@@ -1448,7 +1588,7 @@ mod tests {
         .expect_err("a server without tools answers tools/list with -32601");
         assert!(is_method_not_found(&tools));
 
-        let probe = probe_mcp_context_catalog(&server, None).await;
+        let probe = probe_mcp_context_catalog(&server, None).await.unwrap();
         let session = probe.session.clone().expect("prompts/list was answered");
         assert_eq!(session.protocol_version, "2026-07-28");
         assert_eq!(probe.prompts.as_ref().map(Vec::len), Some(1));

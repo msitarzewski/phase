@@ -55,6 +55,8 @@
     publicPoolChatBlocked,
     publicSpilloverPrompt,
     regenerateAttachmentProblem,
+    canContinueReply,
+    replyTruncated,
     renderStructuredOutput,
     runCapabilityWithConsent,
     mergeTurnEvidence,
@@ -114,11 +116,14 @@
     mcpContextAddProblem,
     mcpContextAllowed,
     mcpContextPublicPoolBlocked,
+    mcpInstructionBlocks,
+    mcpServersChanged,
     promptArgumentFields,
     rankSlashCommands,
     regenerateMcpContextProblem,
     resolvePromptArguments,
     restoreMcpContext,
+    restoredMcpPrivacy,
     slashCommandQuery,
     slashEnterSends,
     storeMcpContext,
@@ -506,7 +511,7 @@
           assistant.statusMessage = null;
           // MCP data never reaches the Public Pool, not even copied into a
           // capability's arguments.
-          if (chatHasMcpContext(messages)) {
+          if (mcpPrivate) {
             mcpKeptPrivate = true;
             return Promise.resolve(false);
           }
@@ -585,12 +590,11 @@
     }
   }
   async function sendImage(prompt: string) {
-    if (busy || !prompt || effectiveTorLocked || !lumenReady) return;
+    if (busy || mcpInProgress || mcpLoading !== null || pendingMcpContext.length || !prompt || effectiveTorLocked || !lumenReady) return;
     const attachmentProblem = imageCommandAttachmentProblem({ images: pendingImages.length, files: pendingFiles.length });
     if (attachmentProblem) { error = attachmentProblem; return; }
-    const request = new AbortController();
-    activeRequest = request;
-    busy = true; error = null; followReply = true;
+    const request = beginTurn();
+    error = null; followReply = true;
     const turn = messages.length;
     messages.push({ role: "user", content: draft.trim(), inHistory: false }, {
       role: "assistant", content: "", inHistory: false, status: "streaming",
@@ -687,6 +691,7 @@
   let searchQuery = $state("");
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let currentThreadId = $state<string>(newUuid());
+  let currentThreadMcpPrivate = $state(false);
   let currentThreadTitle = $state<string>("");
   let currentThreadFolder = $state<string | null>(null);
   let currentThreadPinned = $state<boolean>(false);
@@ -1352,6 +1357,7 @@
     const now = Date.now();
     return {
       id: currentThreadId,
+      mcp_private: mcpPrivate,
       title: currentThreadTitle || messages.find((m) => m.role === "user")?.content.slice(0, 60) || "Current Chat",
       model: selectedModel || "unknown",
       folder: currentThreadFolder,
@@ -1731,8 +1737,18 @@
     closeMcpPicker();
   }
 
+  /** A turn and its tool continuations own the composer until cleanup. */
+  function beginTurn(): AbortController {
+    // A pending history load predates this turn, even if it resolves after cleanup.
+    threadLoad += 1;
+    dismissMcpPicker();
+    busy = true;
+    activeRequest = new AbortController();
+    return activeRequest;
+  }
+
   function toggleMcpPicker() {
-    if (busy) return;
+    if (!mcpContextAllowed(mcpGate)) return;
     if (mcpMenuOpen || mcpForm) {
       dismissMcpPicker();
       return;
@@ -1766,36 +1782,39 @@
   }
 
   function startMcpPrompt(prompt: McpPromptOption) {
+    if (!mcpContextAllowed(mcpGate) || mcpLoading !== null) return;
     if (prompt.arguments.length === 0) {
       mcpMenuOpen = false;
       void fetchMcpPrompt(prompt, {});
       return;
     }
-    openMcpForm({ kind: "prompt", prompt, fields: promptArgumentFields(prompt), values: {}, problem: null });
+    openMcpForm({ kind: "prompt", prompt, fields: promptArgumentFields(prompt), values: Object.create(null), problem: null });
   }
 
   function startMcpTemplate(template: McpTemplateOption) {
+    if (!mcpContextAllowed(mcpGate) || mcpLoading !== null) return;
     if (template.variables.length === 0) {
       mcpMenuOpen = false;
-      void fetchMcpResource(template.serverId, template.uriTemplate, template.label);
+      void fetchMcpResource(template, template.uriTemplate);
       return;
     }
     openMcpForm({
       kind: "template",
       template,
       fields: template.variables.map((name) => ({ name, label: name, description: "", required: true })),
-      values: {},
+      values: Object.create(null),
       problem: null,
     });
   }
 
   function attachMcpResource(resource: McpResourceOption) {
-    void fetchMcpResource(resource.serverId, resource.uri, resource.label);
+    if (!mcpContextAllowed(mcpGate)) return;
+    void fetchMcpResource(resource, resource.uri);
   }
 
   async function submitMcpForm() {
     const form = mcpForm;
-    if (!form || mcpLoading) return;
+    if (!form || mcpLoading !== null || !mcpContextAllowed(mcpGate)) return;
     if (form.kind === "prompt") {
       const { arguments: args, missing } = resolvePromptArguments(form.prompt, form.values);
       if (missing.length > 0) {
@@ -1810,7 +1829,7 @@
       form.problem = "Fill in every field.";
       return;
     }
-    await fetchMcpResource(form.template.serverId, uri, form.template.label);
+    await fetchMcpResource(form.template, uri);
   }
 
   function mcpErrorText(cause: unknown): string {
@@ -1823,13 +1842,12 @@
     else error = message;
   }
 
-  /** Runs one MCP read for the current chat; a result that lands after a chat switch is dropped. */
   /**
    * Runs one MCP read for the current chat. A read abandoned meanwhile
    * (Cancel, Esc, the loading pill's ×, a chat switch) is dropped when it lands.
    */
   async function runMcpRead(label: string, read: () => Promise<McpContextAttachment>) {
-    if (mcpLoading || !mcpContextAllowed(mcpGate)) return;
+    if (mcpLoading !== null || !mcpContextAllowed(mcpGate)) return;
     const token = ++mcpReadToken;
     const thread = currentThreadId;
     const live = () => !destroyed && token === mcpReadToken && thread === currentThreadId;
@@ -1838,21 +1856,25 @@
       const item = await read();
       if (live()) addMcpContext(item);
     } catch (cause) {
-      if (live()) reportMcpProblem(mcpErrorText(cause));
+      if (live()) {
+        // An exhausted OAuth refresh can revoke the login and its instructions.
+        reportMcpProblem(mcpErrorText(cause));
+        void refreshToolsHub();
+      }
     } finally {
       if (!destroyed && token === mcpReadToken) mcpLoading = null;
     }
   }
 
-  function fetchMcpResource(serverId: string, uri: string, label: string): Promise<void> {
-    return runMcpRead(label, async () =>
-      attachmentFromResource(await toolsHubApi.readMcpResource(serverId, uri), newUuid()),
+  function fetchMcpResource(source: McpResourceOption | McpTemplateOption, uri: string): Promise<void> {
+    return runMcpRead(source.label, async () =>
+      attachmentFromResource(await toolsHubApi.readMcpResource(source.serverId, uri, source.revision), newUuid()),
     );
   }
 
   function fetchMcpPrompt(prompt: McpPromptOption, args: Record<string, string>): Promise<void> {
     return runMcpRead(prompt.label, async () =>
-      attachmentFromPrompt(await toolsHubApi.getMcpPrompt(prompt.serverId, prompt.name, args), newUuid()),
+      attachmentFromPrompt(await toolsHubApi.getMcpPrompt(prompt.serverId, prompt.name, args, prompt.revision), newUuid()),
     );
   }
 
@@ -2057,10 +2079,25 @@
     }
   }
 
+  let hubRevision = 0;
+  function applyToolsHub(next: ToolsHubSnapshot) {
+    if (destroyed) return;
+    hubRevision += 1;
+    if (toolsHub && (mcpServersChanged(toolsHub.state.mcp_servers, next.state.mcp_servers) ||
+        next.mcp_locked_by_tor !== toolsHub.mcp_locked_by_tor)) {
+      dismissMcpPicker();
+      sessionApprovedTools = new Set([...sessionApprovedTools].filter((name) => !name.startsWith("mcp__")));
+      if (pendingApproval?.call.function.name.startsWith("mcp__")) pendingApproval.resolve("deny");
+      if (mcpInProgress) stop();
+    }
+    toolsHub = next;
+  }
+
   async function refreshToolsHub() {
+    const revision = ++hubRevision;
     try {
       const next = await toolsHubApi.get();
-      if (!destroyed) toolsHub = next;
+      if (revision === hubRevision) applyToolsHub(next);
     } catch {
       // Tools are optional; never block chat.
     }
@@ -2087,7 +2124,8 @@
   const enabledSkills = $derived(
     (toolsHub?.state.skills ?? []).filter((s) => s.enabled),
   );
-  const effectiveTorLocked = $derived(torActive || historyConfig.tor_locked);
+  const effectiveTorLocked = $derived(torActive || historyConfig.tor_locked ||
+    toolsHub?.mcp_locked_by_tor === true || toolsHub?.tor_active === true);
   // Sticky: once any reply came from the Public Pool, the whole chat is.
   const publicPoolChat = $derived(
     isPublicPoolChat(selectedModel, publicPoolModels, messages.map((m) => m.evidence)),
@@ -2101,15 +2139,20 @@
    * (sent, reopened or waiting in the composer), never sends or compacts on
    * the Public Pool.
    */
+  const mcpPrivate = $derived(chatHasMcpContext(messages, currentThreadMcpPrivate));
   const publicPoolLock = $derived(
     publicPoolChatBlocked({ publicPoolChat, messages }) ??
       mcpContextPublicPoolBlocked({
         publicPoolChat,
-        messages: [...messages, { mcpContext: pendingMcpContext }],
+        mcpPrivate,
+        messages: [{ mcpContext: pendingMcpContext }],
       }),
   );
   /** MCP context is never offered in Tor mode or on a Public Pool chat. */
-  const mcpGate = $derived({ torLocked: effectiveTorLocked, publicPoolChat });
+  const mcpGate = $derived({ torLocked: effectiveTorLocked, publicPoolChat, busy, mcpInProgress });
+  $effect(() => {
+    if (!mcpContextAllowed(mcpGate)) dismissMcpPicker();
+  });
   const mcpSources = $derived(listMcpContextSources(toolsHub?.state.mcp_servers, mcpGate));
   const mcpSourceCount = $derived(
     mcpSources.resources.length + mcpSources.templates.length + mcpSources.prompts.length,
@@ -2202,9 +2245,9 @@
     }, delayMs);
   }
 
-  let canSend = $derived(readingAttachments === 0 && (imageCommand
+  let canSend = $derived(!busy && !mcpInProgress && mcpLoading === null && readingAttachments === 0 && (imageCommand
     ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && !imageCommandAttachmentProblem({ images: pendingImages.length, files: pendingFiles.length }) && pendingMcpContext.length === 0 && (!lumenReference || lumenCanEdit)
-    : networkReadiness.ready && Boolean(selectedModel) && !publicPoolLock && !fileRefProblem && mcpLoading === null && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0 || pendingMcpContext.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked) && (pendingMcpContext.length === 0 || mcpContextAllowed(mcpGate))));
+    : networkReadiness.ready && Boolean(selectedModel) && !publicPoolLock && !fileRefProblem && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0 || pendingMcpContext.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked) && (pendingMcpContext.length === 0 || mcpContextAllowed(mcpGate))));
 
   // Live context gauge: the next request as the context manager would build it.
   let compactCommand = $derived(!imageCommand && COMPACT_COMMAND.test(draft.trim()));
@@ -2242,7 +2285,7 @@
   );
   let compactionCount = $derived(messages.filter((m) => m.kind === "compaction").length);
   let canCompact = $derived(
-    !busy && Boolean(selectedModel) && networkReadiness.ready && !publicPoolLock && planCompaction(messages) !== null,
+    !busy && !mcpInProgress && mcpLoading === null && Boolean(selectedModel) && networkReadiness.ready && !publicPoolLock && planCompaction(messages) !== null,
   );
   let showContextGauge = $derived(
     !imageCommand && Boolean(selectedModel) && (messages.length > 0 || contextUsage.level !== "normal"),
@@ -2458,6 +2501,7 @@
     try {
       const saved = await chatHistoryApi.saveThread({
         id: currentThreadId,
+        mcp_private: mcpPrivate,
         title: currentThreadTitle,
         model: selectedModel || "unknown",
         folder: currentThreadFolder,
@@ -2466,7 +2510,8 @@
         updated_at_ms: Date.now(),
         messages: storedMessages,
       });
-      if (!destroyed) {
+      if (!destroyed && saved.id === currentThreadId) {
+        currentThreadMcpPrivate ||= restoredMcpPrivacy(saved);
         currentThreadTitle = saved.title;
         currentThreadFolder = saved.folder ?? null;
         currentThreadPinned = Boolean(saved.pinned);
@@ -2502,12 +2547,14 @@
 
   async function openThread(threadId: string) {
     if (busy) return switchAfterMcpStop(() => void openThread(threadId));
+    dismissMcpPicker();
     const load = ++threadLoad;
     try {
       const loaded = await chatHistoryApi.loadThread(threadId);
       if (destroyed || busy || load !== threadLoad) return;
       clearComposerAttachments();
       currentThreadId = loaded.id;
+      currentThreadMcpPrivate = restoredMcpPrivacy(loaded);
       currentThreadTitle = loaded.title;
       currentThreadFolder = loaded.folder ?? null;
       currentThreadPinned = Boolean(loaded.pinned);
@@ -2607,6 +2654,7 @@
     lumenReference = null;
     error = null;
     currentThreadId = newUuid();
+    currentThreadMcpPrivate = false;
     currentThreadTitle = "";
     currentThreadFolder =
       selectedFolder !== "__all__" && selectedFolder !== "__unfiled__" ? selectedFolder : null;
@@ -2704,7 +2752,9 @@
   function activeToolDefinitions(pending: PendingInputs = {}): OfferedTools {
     // Public Pool chats never offer local tools, the image and mesh tools included.
     if (publicPoolChat) return { definitions: [], meshTools: [] };
-    const definitions: unknown[] = (toolsHub?.active_tool_definitions ?? []).map((t) => t.definition);
+    const definitions: unknown[] = (toolsHub?.active_tool_definitions ?? [])
+      .filter((t) => !effectiveTorLocked || !t.name.startsWith("mcp__"))
+      .map((t) => t.definition);
     if (imageToolAvailable()) definitions.push(imageToolDefinition().definition);
     let meshTools: MeshToolSpec[] = [];
     if (!effectiveTorLocked) {
@@ -2775,7 +2825,7 @@
       (t) => t.name === "web_search" || t.name === "web_fetch",
     );
 
-    const hasChromeDevTools = (hub?.state.mcp_servers ?? []).some(
+    const hasChromeDevTools = !effectiveTorLocked && (hub?.state.mcp_servers ?? []).some(
       (s) =>
         s.enabled &&
         (s.id === "preset-chrome-devtools" ||
@@ -2803,19 +2853,13 @@
     const skillBlocks = activeSkills.map(
       (s) => `[Skill: ${s.name}]\n${s.instructions.trim()}`,
     );
-    const mcpInstructionBlocks = (hub?.state.mcp_servers ?? [])
-      .filter((s) => s.enabled && (s.server_instructions ?? "").trim().length > 0)
-      .map(
-        (s) =>
-          `[MCP Server Instructions: ${s.name}]\n${(s.server_instructions ?? "").trim()}`,
-      );
     const systemPrompt = [
       temporalGrounding,
       uiRenderingHint,
       activeAgent ? formatAgencySystemBlock(activeAgent) : "",
       customSystemPrompt ? `[User System Instructions]\n${customSystemPrompt}` : "",
       ...skillBlocks,
-      ...mcpInstructionBlocks,
+      ...mcpInstructionBlocks(hub?.state.mcp_servers ?? [], effectiveTorLocked),
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -2901,7 +2945,7 @@
       {
         maxOutputTokens: summaryOutputTokens,
         publicPool: publicPoolChat,
-        hasAttachments: chatHasFileAttachments(messages) || chatHasMcpContext(messages),
+        hasAttachments: chatHasFileAttachments(messages) || mcpPrivate,
       },
     );
     if (destroyed || reply.cancelled || signal.aborted) return false;
@@ -2929,7 +2973,7 @@
 
   /** One-click Compact and `/compact`. */
   async function compactConversation(): Promise<boolean> {
-    if (busy || !selectedModel || !networkReadiness.ready) return false;
+    if (busy || mcpInProgress || mcpLoading !== null || !selectedModel || !networkReadiness.ready) return false;
     if (publicPoolLock) {
       error = publicPoolLock;
       return false;
@@ -2938,9 +2982,7 @@
       contextNotice = `Nothing to compact yet. The last ${KEEP_RECENT_TURNS} turns always stay verbatim.`;
       return false;
     }
-    const request = new AbortController();
-    activeRequest = request;
-    busy = true;
+    const request = beginTurn();
     compacting = true;
     error = null;
     contextNotice = null;
@@ -2969,6 +3011,7 @@
   }
 
   async function send() {
+    if (busy || mcpInProgress || mcpLoading !== null || readingAttachments > 0) return;
     if (imageCommand) {
       await sendImage(draft.trim().replace(/^\/image\s*/i, ""));
       return;
@@ -2977,12 +3020,12 @@
       if (await compactConversation()) draft = "";
       return;
     }
-    if (busy || readingAttachments > 0) return;
     const blockedReason = publicPoolLock ?? fileRefProblem;
     if (blockedReason) {
       error = blockedReason;
       return;
     }
+    const thread = currentThreadId;
     let attached: string[];
     try {
       attached = await Promise.all(
@@ -2992,6 +3035,7 @@
       error = convErr instanceof Error ? convErr.message : String(convErr);
       return;
     }
+    if (destroyed || thread !== currentThreadId || busy || mcpInProgress || mcpLoading !== null || publicPoolLock) return;
     // Refs continue the chat's numbering (`audio-2`, `pdf-1`, ...).
     const files = pendingFilesWithRefs();
     // Support direct leading `$slug ...` activation even without clicking the popover.
@@ -3041,9 +3085,7 @@
     const resolved = resolvePromptAndSkills(rawContent, pendingInputs);
     const { userContent, systemPrompt } = resolved;
     let { activeTools, meshTools } = resolved;
-    const request = new AbortController();
-    activeRequest = request;
-    busy = true;
+    const request = beginTurn();
     error = null;
     contextNotice = null;
     followReply = true;
@@ -3159,16 +3201,14 @@
   /** Continue: picks up a reply that stopped at the output length limit. */
   async function continueReply() {
     const assistant = messages.at(-1);
-    if (busy || !selectedModel || !networkReadiness.ready) return;
-    if (!assistant || assistant.role !== "assistant" || !assistant.truncated) return;
+    if (busy || mcpInProgress || mcpLoading !== null || !selectedModel || !networkReadiness.ready) return;
+    if (!assistant || !canContinueReply(assistant)) return;
     if (publicPoolLock) {
       error = publicPoolLock;
       return;
     }
     const { systemPrompt, activeTools, meshTools } = resolvePromptAndSkills("");
-    const request = new AbortController();
-    activeRequest = request;
-    busy = true;
+    const request = beginTurn();
     error = null;
     contextNotice = null;
     followReply = true;
@@ -3214,6 +3254,9 @@
 
   async function runAssistantTurn(turn: AssistantTurn) {
     const { assistant, wireMessages, activeTools, meshTools, request } = turn;
+    // Keep the lock even if Stop prevents committing this user message.
+    const newlyPrivate = !currentThreadMcpPrivate && chatHasMcpContext(turn.commit);
+    if (newlyPrivate) currentThreadMcpPrivate = true;
     const budgetTokens = contextBudget(contextSize, outputTokenLimit);
     let trimmedToolResults = 0;
     let droppedMessages = 0;
@@ -3295,7 +3338,7 @@
               estimatedInputTokens: fit.estimatedTokens,
             }),
             publicPool: publicRequest,
-            hasAttachments: chatHasFileAttachments(messages) || chatHasMcpContext(messages),
+            hasAttachments: chatHasFileAttachments(messages) || mcpPrivate,
           },
         );
         if (destroyed) return;
@@ -3448,18 +3491,9 @@
               allowed = false;
             } else if (isCapabilityTool && decision !== "deny") {
               allowed = true;
-            } else if (decision === "always") {
-              sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
-              allowed = true;
-              try {
-                const next = await toolsHubApi.updateToolApprovals({
-                  add_always_allowed_tool: call.function.name,
-                });
-                if (!destroyed) toolsHub = next;
-              } catch {
-                // Keep session approval if persisting preferences fails.
-              }
-            } else if (decision === "session") {
+            } else if (decision === "session" || decision === "always") {
+              // execute_chat_tool persists Always while authorizing this
+              // exact call, serialized with endpoint edits and sign-out.
               sessionApprovedTools = new Set([...sessionApprovedTools, call.function.name]);
               allowed = true;
             } else if (decision === "once") {
@@ -3532,6 +3566,9 @@
                   break;
                 }
                 execResult = finished;
+                if (approvalGrant === "always" || (!finished.ok && call.function.name.startsWith("mcp__"))) {
+                  await refreshToolsHub();
+                }
               }
               updateActivity({
                 status: execResult.ok ? "done" : execResult.denied ? "denied" : "error",
@@ -3548,6 +3585,7 @@
                 break;
               }
               const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+              if (call.function.name.startsWith("mcp__")) await refreshToolsHub();
               updateActivity({
                 status: "error",
                 output: errMsg,
@@ -3573,13 +3611,14 @@
       }
 
       // A continuation that was stopped is still cut off, so keep offering Continue.
-      assistant.truncated = doneReason === "length" || (turn.continuation && cancelled);
+      cancelled ||= request.signal.aborted;
+      assistant.truncated = replyTruncated(doneReason, cancelled, turn.continuation);
       assistant.status = cancelled ? "stopped" : "complete";
       if (!cancelled || turn.continuation) {
         for (const message of turn.commit) message.inHistory = true;
         assistant.inHistory = true;
-        await persistCurrentThread();
       }
+      if (assistant.inHistory || newlyPrivate) await persistCurrentThread();
     } catch (cause) {
       if (destroyed) return;
       if (turn.continuation) {
@@ -3597,6 +3636,7 @@
             : null;
       }
       error = cause instanceof Error ? cause.message : String(cause);
+      if (newlyPrivate) await persistCurrentThread();
     } finally {
       pendingApproval = null;
       pendingSpillover?.resolve(false);
@@ -3613,7 +3653,7 @@
   }
 
   async function regenerateLastReply() {
-    if (busy || readingAttachments > 0 || messages.length < 2) return;
+    if (busy || mcpInProgress || mcpLoading !== null || readingAttachments > 0 || messages.length < 2) return;
     const last = messages.at(-1);
     const prevUser = messages.at(-2);
     if (!last || last.role !== "assistant" || !prevUser || prevUser.role !== "user") return;
@@ -5640,7 +5680,7 @@
                 <div class="reply-status">Interrupted</div>
               {/if}
 
-              {#if message.role === "assistant" && message.truncated && message.status !== "streaming"}
+              {#if canContinueReply(message) && message.status !== "streaming"}
                 <div class="length-notice" role="status">
                   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="8" cy="8" r="6.25" />
@@ -5652,7 +5692,7 @@
                       type="button"
                       class="length-continue-btn"
                       onclick={() => void continueReply()}
-                      disabled={busy || !selectedModel || !networkReadiness.ready}
+                      disabled={busy || mcpInProgress || mcpLoading !== null || !selectedModel || !networkReadiness.ready}
                     >
                       <span>Continue</span>
                       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -5706,6 +5746,7 @@
                         type="button"
                         class="msg-action-btn"
                         onclick={() => void regenerateLastReply()}
+                        disabled={mcpInProgress || mcpLoading !== null}
                         aria-label="Regenerate reply"
                         title="Regenerate reply"
                       >
@@ -5912,8 +5953,8 @@
                           {#if field.enum}
                             <select bind:value={field.value} required={field.required}>
                               <option value={undefined}>Choose an option…</option>
-                              {#each field.enum as option}
-                                <option value={option}>{option}</option>
+                              {#each field.enum as option, index}
+                                <option value={option}>{field.enumNames?.[index] ? `${field.enumNames[index]} (${option})` : option}</option>
                               {/each}
                             </select>
                           {:else if field.type === "boolean"}
@@ -6592,7 +6633,7 @@
   <ToolsHubModal
     snapshot={toolsHub}
     initialTab={toolsModalTab}
-    onUpdate={(next) => (toolsHub = next)}
+    onUpdate={applyToolsHub}
     onClose={() => (showToolsModal = false)}
   />
 {/if}

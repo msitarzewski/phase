@@ -1079,9 +1079,11 @@
     clearFeedback();
     busy = true;
     try {
-      if (server.oauth_connected) {
+      if (server.oauth_store_unreadable || server.oauth_connected) {
         onUpdate(await toolsHubApi.disconnectMcpOAuth(server.id));
-        statusNotice = `Disconnected OAuth for ${server.name} on this device.`;
+        statusNotice = server.oauth_store_unreadable
+          ? "Moved the unreadable OAuth store aside. Sign in again on each HTTP MCP server."
+          : `Disconnected OAuth for ${server.name} on this device.`;
         return;
       }
       signingInServerId = server.id;
@@ -2246,11 +2248,13 @@
                   <div class="tool-info">
                     <div class="tool-title" role="status">
                       <span class="mini-pill" class:connected={server.oauth_connected}>
-                        OAuth · {signingIn ? "Waiting for browser" : server.oauth_connected
+                        OAuth · {server.oauth_store_unreadable ? "Store unreadable" : signingIn ? "Waiting for browser" : server.oauth_connected
                           ? "Connected" : server.oauth_requires_auth ? "Sign-in required" : "Not connected"}
                       </span>
                     </div>
-                    {#if signingIn}
+                    {#if server.oauth_store_unreadable}
+                      <span class="tool-desc">Reset moves the unreadable file aside and clears discovery for all HTTP MCP servers. You’ll need to sign in again and rediscover their tools.</span>
+                    {:else if signingIn}
                       <span class="tool-desc">Complete sign-in in your browser.</span>
                     {:else if server.oauth_connected && server.oauth_scope}
                       <span class="tool-desc">Granted scopes · {server.oauth_scope}</span>
@@ -2263,9 +2267,9 @@
                     class="ghost small"
                     onclick={() => toggleMcpOAuth(server)}
                     disabled={busy || testingServerId === server.id ||
-                      (!server.oauth_connected && (snapshot.mcp_locked_by_tor || manualAuth))}
+                      (!server.oauth_store_unreadable && !server.oauth_connected && (snapshot.mcp_locked_by_tor || manualAuth))}
                   >
-                    {server.oauth_connected ? "Disconnect" : signingIn ? "Signing in…" : "Sign in"}
+                    {server.oauth_store_unreadable ? "Reset OAuth store" : server.oauth_connected ? "Disconnect" : signingIn ? "Signing in…" : "Sign in"}
                   </button>
                 </div>
               {/if}

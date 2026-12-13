@@ -19,11 +19,12 @@ use uuid::Uuid;
 use super::{
     format_mcp_tool_result, is_browser_navigation_or_script_tool, is_http_mcp_approved,
     is_modern_mcp_version, is_stdio_mcp_approved, load_tools_state, mcp_http_exec_fingerprint,
-    mcp_jsonrpc_exchange, mcp_stdio_exec_fingerprint, permitted_tool_route, tor_proxy_addr,
-    truncate_output, truncate_output_for_context, validate_approved_folder,
+    mcp_jsonrpc_exchange_bound, mcp_oauth, mcp_stdio_exec_fingerprint, permitted_tool_route,
+    tor_proxy_addr, truncate_output, truncate_output_for_context, validate_approved_folder,
     validate_browser_tool_urls, McpServerConfig, McpTransport, ToolExecutionResult, ToolsHubState,
     MCP_CALL_TIMEOUT,
 };
+use crate::mcp_extensions::{clean_label, sanitize_context_text};
 use crate::{require_main_window, AppController};
 
 const MAX_ROUNDS: u8 = 3;
@@ -34,12 +35,18 @@ const MAX_FIELDS: usize = 16;
 const MAX_REQUESTS: usize = 16;
 const MAX_OPTIONS: usize = 64;
 const MAX_TEXT: usize = 8192;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_DESCRIPTION_CHARS: usize = 1000;
 const JS_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+pub(super) fn is_submission(params: &Value) -> bool {
+    params.get("inputResponses").is_some() || params.get("requestState").is_some()
+}
 
 /// Ordinary transport retries can reconnect or negotiate an older protocol.
 /// Never forward a submitted answer twice or downgrade it to a legacy RPC.
 pub(super) fn check_submission(params: &Value, version: &str, attempt: usize) -> Result<()> {
-    if params.get("inputResponses").is_some() || params.get("requestState").is_some() {
+    if is_submission(params) {
         ensure!(
             attempt == 0 && is_modern_mcp_version(version),
             "Cannot replay MCP input or send it to a legacy server."
@@ -53,6 +60,7 @@ fn safe_key(key: &str) -> bool {
     !key.trim().is_empty()
         && key.len() <= 256
         && !key.chars().any(char::is_control)
+        && sanitize_context_text(key) == key
         && !matches!(key, "__proto__" | "prototype" | "constructor")
 }
 
@@ -69,7 +77,9 @@ impl FieldType {
     fn accepts(self, value: &Value) -> bool {
         match self {
             Self::String => value.as_str().is_some_and(|s| {
-                s.encode_utf16().count() <= MAX_TEXT && !s.chars().any(char::is_control)
+                s.encode_utf16().count() <= MAX_TEXT
+                    && !s.chars().any(char::is_control)
+                    && sanitize_context_text(s) == s
             }),
             Self::Number => value.as_f64().is_some_and(f64::is_finite),
             Self::Integer => value
@@ -90,8 +100,15 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+fn clean_optional_label(value: &mut Option<String>, limit: usize) {
+    *value = value
+        .as_deref()
+        .map(|s| clean_label(s, limit))
+        .filter(|s| !s.is_empty());
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Field {
     #[serde(rename = "type")]
     kind: FieldType,
@@ -120,6 +137,42 @@ struct Field {
         skip_serializing_if = "Option::is_none"
     )]
     choices: Option<Vec<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    enum_names: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    min_length: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_length: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    minimum: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    maximum: Option<f64>,
+    // Leave format and ECMA-262 pattern checks to the server. In particular,
+    // never evaluate a server-provided regular expression in the WebView.
+    #[serde(default, deserialize_with = "present", skip_serializing)]
+    pattern: Option<String>,
+    #[serde(default, deserialize_with = "present", skip_serializing)]
+    format: Option<String>,
 }
 
 fn same_scalar(a: &Value, b: &Value) -> bool {
@@ -133,13 +186,40 @@ fn same_scalar(a: &Value, b: &Value) -> bool {
 impl Field {
     fn accepts(&self, value: &Value) -> bool {
         self.kind.accepts(value)
+            && value.as_str().is_none_or(|text| {
+                // JSON Schema counts Unicode code points, not UTF-16 units.
+                let len = text.chars().count();
+                self.min_length.is_none_or(|min| len >= min)
+                    && self.max_length.is_none_or(|max| len <= max)
+            })
+            && value.as_f64().is_none_or(|n| {
+                self.minimum.is_none_or(|min| n >= min) && self.maximum.is_none_or(|max| n <= max)
+            })
             && self
                 .choices
                 .as_ref()
                 .is_none_or(|items| items.iter().any(|item| same_scalar(item, value)))
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&mut self) -> Result<()> {
+        clean_optional_label(&mut self.title, MAX_TITLE_CHARS);
+        clean_optional_label(&mut self.description, MAX_DESCRIPTION_CHARS);
+        ensure!(
+            self.pattern.as_ref().is_none_or(|v| v.len() <= MAX_TEXT)
+                && self.format.as_ref().is_none_or(|v| v.len() <= MAX_TEXT),
+            "MCP schema annotation is too long."
+        );
+        if let Some(names) = &mut self.enum_names {
+            ensure!(
+                self.choices
+                    .as_ref()
+                    .is_some_and(|items| items.len() == names.len() && items.len() <= MAX_OPTIONS),
+                "Invalid MCP enum labels."
+            );
+            for name in names {
+                *name = clean_label(name, MAX_TITLE_CHARS);
+            }
+        }
         if let Some(choices) = &self.choices {
             ensure!(
                 (1..=MAX_OPTIONS).contains(&choices.len()),
@@ -194,9 +274,11 @@ impl FormSchema {
             ),
             "MCP form requires an object with at most 16 primitive fields."
         );
-        let schema: Self = Self::deserialize(value)
+        let mut schema: Self = Self::deserialize(value)
             .context("Unsupported MCP form schema. Only flat primitive fields are supported.")?;
         ensure!(schema.kind == "object", "MCP form must be an object.");
+        clean_optional_label(&mut schema.title, MAX_TITLE_CHARS);
+        clean_optional_label(&mut schema.description, MAX_DESCRIPTION_CHARS);
         let mut required = HashSet::new();
         for key in &schema.required {
             ensure!(
@@ -204,7 +286,7 @@ impl FormSchema {
                 "Invalid MCP required field."
             );
         }
-        for (key, field) in &schema.properties {
+        for (key, field) in &mut schema.properties {
             ensure!(safe_key(key), "Invalid MCP form field name.");
             field.validate()?;
         }
@@ -253,13 +335,12 @@ impl Form {
         let message = params["message"]
             .as_str()
             .context("Missing MCP form message.")?;
-        ensure!(
-            !message.trim().is_empty() && message.len() <= MAX_TEXT,
-            "Invalid MCP form message."
-        );
+        ensure!(message.len() <= MAX_TEXT, "Invalid MCP form message.");
+        let message = clean_label(message, MAX_TEXT);
+        ensure!(!message.is_empty(), "Invalid MCP form message.");
         Ok(Self {
             id: id.to_owned(),
-            message: message.to_owned(),
+            message,
             schema: FormSchema::parse(&params["requestedSchema"])?,
         })
     }
@@ -338,6 +419,9 @@ impl InputRequests {
 struct BoundCall {
     server_id: String,
     fingerprint: String,
+    // A fresh sign-in changes this binding even at the same approved URL.
+    // A token refresh within that login leaves it unchanged.
+    login_generation: Option<String>,
     raw_tool_name: String,
     original_arguments: Value,
     route: &'static str,
@@ -356,6 +440,13 @@ pub(crate) struct PendingMrtrStore {
 }
 
 impl PendingMrtrStore {
+    pub(crate) fn clear_server(&self, server_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, item| item.call.server_id != server_id);
+    }
+
     fn park(&self, mut call: BoundCall, result: &Value, now: Instant) -> Result<McpInputRequired> {
         ensure!(
             call.round_trip_count < MAX_ROUNDS,
@@ -493,6 +584,13 @@ fn destination(server: &McpServerConfig) -> String {
     }
 }
 
+fn login_generation(state_dir: &Path, server: &McpServerConfig) -> Result<Option<String>> {
+    match server.transport {
+        McpTransport::Stdio => Ok(None),
+        McpTransport::Http => mcp_oauth::login_generation(state_dir, server).map(Some),
+    }
+}
+
 impl BoundCall {
     fn approved_server<'a>(
         &self,
@@ -531,20 +629,30 @@ impl BoundCall {
     }
 
     async fn exchange(
-        self,
+        mut self,
         store: &PendingMrtrStore,
         state_dir: &Path,
         server: &McpServerConfig,
         mut params: Value,
     ) -> Result<ToolExecutionResult> {
+        let login = login_generation(state_dir, server)?;
+        if self.round_trip_count == 0 {
+            self.login_generation = login;
+        } else {
+            ensure!(
+                self.login_generation == login,
+                "MCP login changed. Start the tool call again."
+            );
+        }
         params["name"] = Value::String(self.raw_tool_name.clone());
         params["arguments"] = self.original_arguments.clone();
-        let exchange = mcp_jsonrpc_exchange(
+        let exchange = mcp_jsonrpc_exchange_bound(
             server,
             Some(state_dir),
             "tools/call",
             params,
             MCP_CALL_TIMEOUT,
+            self.login_generation.as_deref(),
         )
         .await;
         // Transport errors can include raw server text or subprocess stderr,
@@ -559,6 +667,15 @@ impl BoundCall {
             ensure!(
                 is_modern_mcp_version(&protocol),
                 "Legacy MCP server requested unsupported interactive input."
+            );
+            // Serialize this last check and insertion with server edits and
+            // sign-out, so a late response cannot recreate a revoked handle.
+            let _guard = super::tools_state_lock().lock().await;
+            let state = load_tools_state(state_dir);
+            let current = self.approved_server(&state, tor_proxy_addr()?.is_some())?;
+            ensure!(
+                self.login_generation == login_generation(state_dir, current)?,
+                "MCP login changed while awaiting input."
             );
             let pending = store.park(self, &result, Instant::now())?;
             return Ok(ToolExecutionResult {
@@ -589,6 +706,7 @@ pub(super) async fn call_mcp_server_tool(
     let call = BoundCall {
         server_id: server.id.clone(),
         fingerprint: destination(server),
+        login_generation: None,
         raw_tool_name: tool_name.to_owned(),
         original_arguments: if arguments.is_object() {
             arguments.clone()
@@ -724,6 +842,7 @@ mod tests {
         BoundCall {
             server_id: server.id.clone(),
             fingerprint: destination(server),
+            login_generation: None,
             raw_tool_name: "color.choose".into(),
             original_arguments: json!({"line":3}),
             route: "trusted-circle",
@@ -799,6 +918,61 @@ mod tests {
     }
 
     #[test]
+    fn optional_schema_keywords_keep_native_bounds_and_clean_presentation() {
+        let mut request = form_request();
+        let params = &mut request["inputRequests"]["choice"]["params"];
+        params["message"] = json!("Pick\u{202e} a\u{e0061} color");
+        let schema = &mut params["requestedSchema"];
+        schema["title"] = json!("Safe\u{2066} title");
+        schema["description"] = json!("例".repeat(MAX_DESCRIPTION_CHARS + 1));
+        let fields = &mut schema["properties"];
+        fields["color"]["enumNames"] = json!(["R\u{202a}ed", "Blue"]);
+        fields["color"]["title"] = json!("é".repeat(MAX_TITLE_CHARS + 1));
+        fields["color"]["description"] = json!("Color\u{200b}\tchoice");
+        fields["note"] = json!({
+            "type":"string","minLength":2,"maxLength":3,"pattern":".*","format":"custom"
+        });
+        fields["count"] = json!({"type":"integer","minimum":0,"maximum":3});
+        fields["size"] = json!({"type":"number","minimum":0.5,"maximum":1.25});
+        let inputs = InputRequests::parse(&request).unwrap();
+        let form = json!(inputs.forms[0]);
+        assert_eq!(form["message"], "Pick a color");
+        let schema = &form["requestedSchema"];
+        assert_eq!(schema["title"], "Safe title");
+        assert_eq!(schema["description"], "例".repeat(MAX_DESCRIPTION_CHARS));
+        let color = &schema["properties"]["color"];
+        assert_eq!(color["title"], "é".repeat(MAX_TITLE_CHARS));
+        assert_eq!(color["description"], "Color choice");
+        assert_eq!(color["enumNames"], json!(["Red", "Blue"]));
+        assert_eq!(color["enum"], json!(["red", "blue"]));
+        assert!(schema["properties"]["note"].get("pattern").is_none());
+        let mut answers = accept();
+        answers["forms"]["choice"]["content"]["note"] = json!("😀😀😀");
+        assert!(inputs.validate_responses(answers).is_ok());
+        for (key, value) in [
+            ("note", json!("😀")),
+            ("note", json!("abcd")),
+            ("count", json!(-1)),
+            ("count", json!(4)),
+            ("size", json!(0.49)),
+            ("size", json!(1.26)),
+        ] {
+            let mut answers = accept();
+            answers["forms"]["choice"]["content"][key] = value;
+            assert!(inputs.validate_responses(answers).is_err());
+        }
+    }
+
+    #[test]
+    fn form_message_must_be_visible_and_bounded() {
+        for message in ["\u{202e}\u{e0061}".to_owned(), "a".repeat(MAX_TEXT + 1)] {
+            let mut request = form_request();
+            request["inputRequests"]["choice"]["params"]["message"] = json!(message);
+            assert!(InputRequests::parse(&request).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_unknown_methods_malformed_requests_and_unsupported_schemas() {
         for invalid in [
             json!({}),
@@ -821,7 +995,13 @@ mod tests {
         for field in [
             json!({"type":"object","properties":{"deep":{"type":"object"}}}),
             json!({"type":"array"}),
-            json!({"type":"string","pattern":".*"}),
+            json!({"type":"string","pattern":null}),
+            json!({"type":"string","format":false}),
+            json!({"type":"string","minLength":-1}),
+            json!({"type":"number","maximum":"3"}),
+            json!({"type":"string","enum":["a"],"enumNames":["A","B"]}),
+            json!({"type":"string","enum":["a\u{202e}"]}),
+            json!({"type":"string","$ref":"#"}),
             json!({"type":"integer","default":1.5}),
             json!({"type":"boolean","default":null}),
             json!({"type":"string","enum":null}),
@@ -974,6 +1154,45 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_server_invalidates_only_its_own_continuations() {
+        let store = PendingMrtrStore::default();
+        let first = http_server("https://first.example/mcp");
+        let second = http_server("https://second.example/mcp");
+        let now = Instant::now();
+        let park = |server| {
+            store
+                .park(bound_call(server), &form_request(), now)
+                .unwrap()
+                .continuation_id
+        };
+        let a = park(&first);
+        let b = park(&second);
+        let c = park(&first);
+        store.clear_server(&first.id);
+        assert!(store.take(&a, now).is_err());
+        assert!(store.take(&c, now).is_err());
+        assert!(store.take(&b, now).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stale_login_burns_handle_even_when_server_approval_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = http_server("https://example.com/mcp");
+        let mut call = bound_call(&server);
+        call.login_generation = Some("previous-login".into());
+        let mut state = ToolsHubState::default();
+        state.mcp_servers.push(server);
+        save_tools_state(dir.path(), &state).unwrap();
+        let store = PendingMrtrStore::default();
+        let payload = store.park(call, &form_request(), Instant::now()).unwrap();
+        assert!(!json!(payload).to_string().contains("previous-login"));
+        let id = &payload.continuation_id;
+        let err = resume(&store, dir.path(), id, accept()).await.unwrap_err();
+        assert!(err.to_string().contains("login changed"));
+        assert!(store.take(id, Instant::now()).is_err());
+    }
+
+    #[test]
     fn three_round_limit_and_private_call_binding_survive_rotation() {
         let server = http_server("https://example.com/mcp");
         let store = PendingMrtrStore::default();
@@ -1053,7 +1272,9 @@ mod tests {
         state.mcp_servers[0].enabled = true;
         state.mcp_servers[0].approved_stdio_fingerprint = None;
         assert!(call.approved_server(&state, false).is_err());
+        assert!(!is_submission(&json!({"arguments":{"requestState":"s"}})));
         for params in [json!({"inputResponses":{}}), json!({"requestState":"s"})] {
+            assert!(is_submission(&params));
             assert!(check_submission(&params, MCP_PROTOCOL_VERSION_LATEST, 0).is_ok());
             assert!(check_submission(&params, MCP_PROTOCOL_VERSION_LATEST, 1).is_err());
             assert!(check_submission(&params, MCP_PROTOCOL_VERSION_LEGACY_DEFAULT, 0).is_err());
@@ -1089,6 +1310,31 @@ mod tests {
             .await
             .unwrap();
         request
+    }
+
+    #[tokio::test]
+    async fn a_late_input_request_cannot_repark_after_server_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = http_server(&format!("http://{}/mcp", listener.local_addr().unwrap()));
+        let mut state = ToolsHubState::default();
+        state.mcp_servers.push(server.clone());
+        save_tools_state(dir.path(), &state).unwrap();
+        let store = PendingMrtrStore::default();
+        let respond = async {
+            reply(&listener, json!({"supportedVersions":["2026-07-28"]})).await;
+            state.mcp_servers.clear();
+            save_tools_state(dir.path(), &state).unwrap();
+            store.clear_server(&server.id);
+            reply(&listener, form_request()).await;
+        };
+        let args = json!({});
+        let call =
+            call_mcp_server_tool(&store, dir.path(), &server, "color.choose", &args, "local");
+        let (result, _) = tokio::join!(call, respond);
+        assert!(result.input_required.is_none());
+        assert!(result.output.contains("removed"));
+        assert!(store.entries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

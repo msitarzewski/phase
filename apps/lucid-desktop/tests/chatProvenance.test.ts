@@ -16,6 +16,8 @@ import {
   normalizeEvidence,
   parseRouteClass,
   parseVerificationState,
+  canContinueReply,
+  replyTruncated,
   restoreStoredEvidence,
   routeLabel,
   routePermitsLocalTools,
@@ -38,6 +40,18 @@ const VERIFICATIONS: VerificationState[] = [
 function evidence(route: RouteClass, verification: VerificationState, receipt: boolean | null = null): ChatEvidence {
   return { routed_via: null, receipt_verified: receipt, trust_label: null, route, verification };
 }
+
+test("Stop suppresses a fresh length-limited tool round but preserves an existing continuation", () => {
+  assert.equal(replyTruncated("length", true, false), false);
+  assert.equal(replyTruncated("length", false, false), true);
+  assert.equal(replyTruncated("stop", false, false), false);
+  assert.equal(replyTruncated(null, true, true), true);
+  assert.equal(replyTruncated("stop", false, true), false);
+  const partial = { role: "assistant", inHistory: false, truncated: true };
+  assert.equal(canContinueReply(partial), false);
+  assert.equal(canContinueReply({ ...partial, inHistory: true }), true);
+  assert.equal(canContinueReply({ ...partial, role: "user", inHistory: true }), false);
+});
 
 describe("route and verification parsing", () => {
   test("allowlisted values round-trip", () => {

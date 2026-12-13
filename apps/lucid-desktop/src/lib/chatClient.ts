@@ -532,7 +532,19 @@ export interface StoredChatThread {
   pinned?: boolean;
   created_at_ms: number;
   updated_at_ms: number;
+  /** Sticky even if an interrupted turn or compaction leaves no visible MCP chips. */
+  mcp_private?: boolean;
   messages: StoredChatMessage[];
+}
+
+/** Only a previously committed continuation survives Stop as a cut-off reply. */
+export function replyTruncated(doneReason: string | null, cancelled: boolean, continuation: boolean): boolean {
+  return cancelled ? continuation : doneReason === "length";
+}
+
+/** A partial, uncommitted reply must never become history through Continue. */
+export function canContinueReply(message: { role: string; inHistory: boolean; truncated?: boolean }): boolean {
+  return message.role === "assistant" && message.inHistory && message.truncated === true;
 }
 
 export interface ChatThreadSummary {
@@ -592,6 +604,7 @@ export interface McpDiscoveredTool {
 export interface McpServerConfig extends McpContextCatalog {
   id: string;
   name: string;
+  readonly mcp_revision?: string;
   transport?: McpTransport;
   command: string;
   args: string[];
@@ -600,6 +613,7 @@ export interface McpServerConfig extends McpContextCatalog {
   headers?: Record<string, string>;
   oauth_client_id?: string | null;
   // Only connection status crosses IPC. Rust owns OAuth credentials.
+  readonly oauth_store_unreadable?: boolean;
   readonly oauth_connected?: boolean;
   readonly oauth_requires_auth?: boolean;
   readonly oauth_scope?: string | null;
@@ -826,11 +840,11 @@ export const toolsHubApi = {
   disconnectMcpOAuth: (serverId: string) =>
     invoke<ToolsHubSnapshot>("disconnect_mcp_oauth", { serverId }),
   /** Reads one resource from an enabled, approved MCP server (refused in Tor mode). */
-  readMcpResource: (serverId: string, uri: string) =>
-    invoke<McpResourceReadResult>("read_mcp_resource", { serverId, uri }),
+  readMcpResource: (serverId: string, uri: string, revision: string) =>
+    invoke<McpResourceReadResult>("read_mcp_resource", { serverId, uri, revision }),
   /** Gets one prompt from an enabled, approved MCP server (refused in Tor mode). */
-  getMcpPrompt: (serverId: string, name: string, args: Record<string, string>) =>
-    invoke<McpPromptGetResult>("get_mcp_prompt", { serverId, name, arguments: args }),
+  getMcpPrompt: (serverId: string, name: string, args: Record<string, string>, revision: string) =>
+    invoke<McpPromptGetResult>("get_mcp_prompt", { serverId, name, arguments: args, revision }),
   detectChromiumBrowsers: () => invoke<ChromiumBrowsersInfo>("detect_chromium_browsers"),
   launchChromiumBrowser: (executablePath?: string | null, cdpUrl?: string | null) =>
     invoke<BrowserLaunchOutcome>("launch_chromium_browser", {

@@ -319,6 +319,10 @@ pub struct McpServerConfig {
     pub oauth_client_id: Option<String>,
     #[serde(flatten, skip_deserializing)]
     pub oauth: Option<mcp_oauth::Status>,
+    /// Process-local binding for composer selections and discovery. Neither
+    /// persisted nor accepted as part of a renderer-authored server config.
+    #[serde(skip_deserializing, skip_serializing_if = "String::is_empty")]
+    pub mcp_revision: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -908,8 +912,13 @@ fn restore_redacted_mcp_secrets(
 fn snapshot_for(state_dir: &Path) -> Result<ToolsHubSnapshot> {
     let tor_active = tor_proxy_addr()?.is_some();
     let mut state = load_tools_state(state_dir);
+    mcp_oauth::populate_status(state_dir, &mut state.mcp_servers);
     let active_tool_definitions = build_active_tool_specs(&state, tor_active);
-    mcp_oauth::populate_status(state_dir, &mut state.mcp_servers)?;
+    if tor_active {
+        for server in &mut state.mcp_servers {
+            server.server_instructions = None;
+        }
+    }
     redact_mcp_secrets(&mut state);
     let node_runtime = detect_node_runtime_status(state_dir);
     Ok(ToolsHubSnapshot {
@@ -2031,7 +2040,7 @@ struct HttpMcpNegotiation {
     next_id: u64,
 }
 
-struct McpProbeResult {
+pub(crate) struct McpProbeResult {
     tools: Vec<McpDiscoveredTool>,
     protocol_version: String,
     server_instructions: Option<String>,
@@ -2153,6 +2162,29 @@ pub(crate) fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
         "preferred_browser_executable": server.preferred_browser_executable.as_deref().map(str::trim),
     })
     .to_string()
+}
+
+/// Opaque, process-local binding for composer forms and negotiated HTTP
+/// sessions. The raw fingerprint includes credentials and must stay native.
+fn mcp_revision(server: &McpServerConfig, login: &str) -> String {
+    static KEY: std::sync::OnceLock<ring::hmac::Key> = std::sync::OnceLock::new();
+    let key = KEY
+        .get_or_init(|| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, Uuid::new_v4().as_bytes()));
+    let binding = serde_json::json!([
+        server.id,
+        server.name,
+        server.enabled,
+        mcp_server_fingerprint(server),
+        login
+    ]);
+    hex::encode(ring::hmac::sign(key, binding.to_string().as_bytes()).as_ref())
+}
+
+fn check_mcp_revision(server: &McpServerConfig, login: &str, revision: &str) -> Result<()> {
+    if revision != mcp_revision(server, login) {
+        bail!("MCP server or login changed. Reopen the MCP picker and try again.");
+    }
+    Ok(())
 }
 
 /// Canonical SHA-256 fingerprint of a stdio MCP server's executable surface
@@ -2574,9 +2606,17 @@ async fn confirm_http_mcp_native(
     action: &str,
 ) -> Result<bool> {
     validate_mcp_http_server(server)?;
+    confirm_mcp_native(
+        app,
+        "Confirm HTTP MCP Endpoint",
+        format_http_mcp_confirmation_message(server, action),
+    )
+    .await
+}
+
+async fn confirm_mcp_native(app: &AppHandle, title: &str, message: String) -> Result<bool> {
     let app = app.clone();
-    let message = format_http_mcp_confirmation_message(server, action);
-    let title = "Confirm HTTP MCP Endpoint".to_string();
+    let title = title.to_owned();
     tokio::task::spawn_blocking(move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         app.dialog()
@@ -2590,7 +2630,7 @@ async fn confirm_http_mcp_native(
             .blocking_show()
     })
     .await
-    .context("native HTTP MCP confirmation dialog failed")
+    .context("native MCP confirmation dialog failed")
 }
 
 fn reconcile_http_mcp_approval<F>(
@@ -3596,6 +3636,7 @@ struct McpHttpRequest<'a> {
     url: &'a Url,
     server: &'a McpServerConfig,
     state_dir: Option<&'a Path>,
+    expected_login: Option<&'a str>,
     protocol_version: &'a str,
     session_id: Option<&'a str>,
     method: &'a str,
@@ -3612,6 +3653,7 @@ async fn send_mcp_http_post(
         url,
         server,
         state_dir,
+        expected_login,
         protocol_version,
         session_id,
         method,
@@ -3662,7 +3704,16 @@ async fn send_mcp_http_post(
         req = req.header(key, v.trim());
     }
 
-    let (status, headers, text) = mcp_oauth::send(req.json(&body), server, state_dir).await?;
+    // The transport's single-submission rule also covers retries inside OAuth.
+    let allow_replay = !mcp_mrtr::is_submission(params);
+    let (status, headers, text) = mcp_oauth::send(
+        req.json(&body),
+        server,
+        state_dir,
+        allow_replay,
+        expected_login,
+    )
+    .await?;
     let returned_session = headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
@@ -3715,8 +3766,9 @@ async fn negotiate_mcp_http(
     server: &McpServerConfig,
     state_dir: Option<&Path>,
     request_timeout: Duration,
+    expected_login: Option<&str>,
 ) -> Result<HttpMcpNegotiation> {
-    let fingerprint = mcp_server_fingerprint(server);
+    let fingerprint = mcp_revision(server, expected_login.unwrap_or(mcp_oauth::ANONYMOUS_LOGIN));
     let discover_params = attach_mcp_meta(serde_json::json!({}), MCP_PROTOCOL_VERSION_LATEST);
     match send_mcp_http_post(
         client,
@@ -3724,6 +3776,7 @@ async fn negotiate_mcp_http(
             url,
             server,
             state_dir,
+            expected_login,
             protocol_version: MCP_PROTOCOL_VERSION_LATEST,
             session_id: None,
             method: "server/discover",
@@ -3794,6 +3847,7 @@ async fn negotiate_mcp_http(
                     url,
                     server,
                     state_dir,
+                    expected_login,
                     protocol_version: &legacy_version,
                     session_id: None,
                     method: "initialize",
@@ -3816,12 +3870,13 @@ async fn negotiate_mcp_http(
                     .and_then(|v| v.get("instructions"))
                     .and_then(serde_json::Value::as_str),
             );
-            let _ = send_mcp_http_post(
+            let initialized = send_mcp_http_post(
                 client,
                 McpHttpRequest {
                     url,
                     server,
                     state_dir,
+                    expected_login,
                     protocol_version: &negotiated,
                     session_id: session_id.as_deref(),
                     method: "notifications/initialized",
@@ -3831,6 +3886,11 @@ async fn negotiate_mcp_http(
                 },
             )
             .await;
+            if let Err(err) = initialized {
+                if mcp_oauth::is_terminal_error(&err) {
+                    return Err(err);
+                }
+            }
 
             Ok(HttpMcpNegotiation {
                 fingerprint,
@@ -3849,6 +3909,7 @@ async fn mcp_http_exchange(
     method: &str,
     params: serde_json::Value,
     request_timeout: Duration,
+    expected_login: Option<&str>,
 ) -> Result<(serde_json::Value, String, Option<String>)> {
     let url = validate_mcp_http_server(server)?;
     if !is_http_mcp_approved(server) {
@@ -3867,7 +3928,7 @@ async fn mcp_http_exchange(
     } else {
         server.id.clone()
     };
-    let fingerprint = mcp_server_fingerprint(server);
+    let fingerprint = mcp_revision(server, expected_login.unwrap_or(mcp_oauth::ANONYMOUS_LOGIN));
 
     for attempt in 0..2 {
         let cached = {
@@ -3876,7 +3937,17 @@ async fn mcp_http_exchange(
         };
         let mut state = match cached {
             Some(s) if s.fingerprint == fingerprint => s,
-            _ => negotiate_mcp_http(&client, &url, server, state_dir, request_timeout).await?,
+            _ => {
+                negotiate_mcp_http(
+                    &client,
+                    &url,
+                    server,
+                    state_dir,
+                    request_timeout,
+                    expected_login,
+                )
+                .await?
+            }
         };
 
         mcp_mrtr::check_submission(&params, &state.protocol_version, attempt)?;
@@ -3890,6 +3961,7 @@ async fn mcp_http_exchange(
                 url: &url,
                 server,
                 state_dir,
+                expected_login,
                 protocol_version: &state.protocol_version,
                 session_id: state.session_id.as_deref(),
                 method,
@@ -3954,12 +4026,52 @@ pub(crate) async fn mcp_jsonrpc_exchange(
     params: serde_json::Value,
     request_timeout: Duration,
 ) -> Result<(serde_json::Value, String, Option<String>)> {
+    mcp_jsonrpc_exchange_bound(server, state_dir, method, params, request_timeout, None).await
+}
+
+pub(crate) async fn mcp_jsonrpc_exchange_bound(
+    server: &McpServerConfig,
+    state_dir: Option<&Path>,
+    method: &str,
+    params: serde_json::Value,
+    request_timeout: Duration,
+    expected_login: Option<&str>,
+) -> Result<(serde_json::Value, String, Option<String>)> {
+    let login = state_dir
+        .map(|dir| mcp_oauth::login_generation(dir, server))
+        .transpose()
+        .map_err(mcp_oauth::auth_error)?;
+    if !server.mcp_revision.is_empty() {
+        // An approval dialog, paginated discovery or browser check can outlive
+        // the server snapshot. Verify both the request and the saved target.
+        let generation = login.as_deref().unwrap_or(mcp_oauth::ANONYMOUS_LOGIN);
+        check_mcp_revision(server, generation, &server.mcp_revision)
+            .map_err(mcp_oauth::auth_error)?;
+        if let Some(dir) = state_dir {
+            let state = load_tools_state(dir);
+            let current = state
+                .mcp_servers
+                .iter()
+                .find(|s| s.id == server.id)
+                .ok_or_else(|| mcp_oauth::auth_error(anyhow!("MCP server removed.")))?;
+            check_mcp_revision(current, generation, &server.mcp_revision)
+                .map_err(mcp_oauth::auth_error)?;
+        }
+    }
     match server.transport {
         McpTransport::Stdio => {
             mcp_stdio_exchange(server, state_dir, method, params, request_timeout).await
         }
         McpTransport::Http => {
-            mcp_http_exchange(server, state_dir, method, params, request_timeout).await
+            mcp_http_exchange(
+                server,
+                state_dir,
+                method,
+                params,
+                request_timeout,
+                expected_login.or(login.as_deref()),
+            )
+            .await
         }
     }
 }
@@ -4776,7 +4888,7 @@ fn is_excluded_skill_path(canonical: &Path, state_dir: &Path) -> bool {
         if file_name == "control.token"
             || file_name == "identity.key"
             || file_name == "tools-hub.json"
-            || file_name == mcp_oauth::TOKEN_FILE
+            || file_name.starts_with(mcp_oauth::TOKEN_FILE)
             || file_name == "desktop-prefs.json"
             || file_name == "known_hosts"
             || file_name == "authorized_keys"
@@ -4927,8 +5039,30 @@ fn revoke_always_allowed_for_server(state: &mut ToolsHubState, server: &McpServe
 }
 
 fn mcp_always_allow_invalidated(prev: &McpServerConfig, next: &McpServerConfig) -> bool {
-    mcp_launch_fingerprint(prev) != mcp_launch_fingerprint(next)
+    mcp_server_fingerprint(prev) != mcp_server_fingerprint(next)
         || mcp_wire_prefix(prev) != mcp_wire_prefix(next)
+}
+
+/// Call under tools_state_lock while the previous wire prefix is still stored.
+fn invalidate_mcp_access(ctrl: &AppController, server_id: &str) {
+    ctrl.pending_mrtr.clear_server(server_id);
+    let state = load_tools_state(&ctrl.state_dir);
+    if let Some(server) = state.mcp_servers.iter().find(|s| s.id == server_id) {
+        ctrl.tool_calls.revoke_mcp_server(server);
+    }
+}
+
+/// A different login must discover its own tools, instructions and catalog.
+/// The caller holds tools_state_lock.
+fn clear_mcp_discovery(dir: &Path, server_id: &str) -> Result<()> {
+    let mut state = load_tools_state(dir);
+    if let Some(slot) = state.mcp_servers.iter_mut().find(|s| s.id == server_id) {
+        crate::mcp_extensions::keep_rust_owned_catalog(None, slot);
+        let server = slot.clone();
+        revoke_always_allowed_for_server(&mut state, &server);
+        save_tools_state(dir, &state)?;
+    }
+    Ok(())
 }
 
 /// True when the stored server is the one a save or test started from:
@@ -5064,6 +5198,13 @@ pub async fn save_mcp_server(
     mcp_oauth::clear_if_changed(&ctrl.state_dir, existing.as_ref(), &server)
         .map_err(|e| e.to_string())?;
     let should_close = !server.enabled || config_changed;
+    if should_close
+        || existing
+            .as_ref()
+            .is_some_and(|prev| prev.name != server.name)
+    {
+        invalidate_mcp_access(&ctrl, &server_id);
+    }
     if let Some(slot) = state.mcp_servers.iter_mut().find(|s| s.id == server_id) {
         *slot = server;
     } else {
@@ -5102,6 +5243,7 @@ pub async fn delete_mcp_server(
         let _guard = tools_state_lock().lock().await;
         let mut state = load_tools_state(&ctrl.state_dir);
         mcp_oauth::clear(&ctrl.state_dir, &server_id).map_err(|e| e.to_string())?;
+        invalidate_mcp_access(&ctrl, &server_id);
         remove_mcp_server_from_state(&mut state, &server_id);
         save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
     }
@@ -5137,6 +5279,29 @@ fn apply_mcp_probe_result(slot: &mut McpServerConfig, probe: McpProbeResult) {
     slot.server_instructions = probe.server_instructions;
     slot.tools_cache_ttl_ms = probe.cache_ttl_ms;
     slot.discovered_tools = merged;
+}
+
+/// A server can implement resources or prompts without tools. A terminal
+/// authentication error from any list fails the entire test immediately.
+pub(crate) async fn probe_mcp_server(
+    target: &McpServerConfig,
+    dir: Option<&Path>,
+) -> Result<(McpProbeResult, crate::mcp_extensions::McpCatalogProbe)> {
+    let tools = match probe_mcp_server_tools(target, dir).await {
+        Err(err) if !crate::mcp_extensions::is_method_not_found(&err) => return Err(err),
+        result => result,
+    };
+    let catalog = crate::mcp_extensions::probe_mcp_context_catalog(target, dir).await?;
+    let probe = match (tools, catalog.session.clone()) {
+        (Err(_), Some(session)) => McpProbeResult {
+            tools: Vec::new(),
+            protocol_version: session.protocol_version,
+            server_instructions: session.server_instructions,
+            cache_ttl_ms: None,
+        },
+        (result, _) => result?,
+    };
+    Ok((probe, catalog))
 }
 
 #[tauri::command]
@@ -5182,24 +5347,10 @@ pub async fn test_mcp_server(
         }
         _ => {}
     }
-    // The probe runs unlocked too.
-    let probe = probe_mcp_server_tools(&target, Some(&ctrl.state_dir)).await;
-    // A server may offer resources or prompts and no tools (-32601).
-    let no_tools = matches!(&probe, Err(err) if crate::mcp_extensions::is_method_not_found(err));
-    let catalog = if probe.is_ok() || no_tools {
-        Some(crate::mcp_extensions::probe_mcp_context_catalog(&target, Some(&ctrl.state_dir)).await)
-    } else {
-        None
-    };
-    let probe = match (probe, catalog.as_ref().and_then(|c| c.session.clone())) {
-        (Err(_), Some(session)) if no_tools => Ok(McpProbeResult {
-            tools: Vec::new(),
-            protocol_version: session.protocol_version,
-            server_instructions: session.server_instructions,
-            cache_ttl_ms: None,
-        }),
-        (probe, _) => probe,
-    };
+    // Bind every page and the final cache write to one login.
+    let login = mcp_oauth::login_generation(&ctrl.state_dir, &target).map_err(|e| e.to_string())?;
+    target.mcp_revision = mcp_revision(&target, &login);
+    let probe = probe_mcp_server(&target, Some(&ctrl.state_dir)).await;
 
     let guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
@@ -5214,11 +5365,12 @@ pub async fn test_mcp_server(
         );
     };
     match probe {
-        Ok(probe) => {
+        Ok((probe, catalog)) => {
+            let login =
+                mcp_oauth::login_generation(&ctrl.state_dir, slot).map_err(|e| e.to_string())?;
+            check_mcp_revision(slot, &login, &target.mcp_revision).map_err(|e| e.to_string())?;
             apply_mcp_probe_result(slot, probe);
-            if let Some(catalog) = catalog {
-                catalog.apply_to(slot);
-            }
+            catalog.apply_to(slot);
             save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
             drop(guard);
             snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
@@ -6792,6 +6944,21 @@ pub(crate) fn offered_tool_names(tools: &[serde_json::Value]) -> Vec<String> {
 }
 
 impl ToolCallAuthority {
+    fn revoke_mcp_server(&self, server: &McpServerConfig) {
+        let prefix = mcp_wire_prefix(server);
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        inner
+            .session
+            .tools
+            .retain(|name| !name.starts_with(&prefix));
+        inner
+            .calls
+            .retain(|_, call| !call.tool_name.starts_with(&prefix));
+        inner
+            .react_calls
+            .retain(|_, call| !call.tool_name.starts_with(&prefix));
+    }
+
     /// Record a finished reply. Public Pool and unverified replies record
     /// nothing, so no tool call from them can ever be authorized. Only calls
     /// naming a tool the request offered are recorded. `reply_text` is the
@@ -7112,7 +7279,10 @@ pub async fn execute_chat_tool(
     require_main_window(&window)?;
     let grant = ApprovalGrant::parse(approval_grant.as_deref())?;
     let tor_proxy = tor_proxy_addr().map_err(|e| e.to_string())?;
-    let state = load_tools_state(&ctrl.state_dir);
+    // Approval and persistence must refer to the same destination. A server
+    // edit revokes both the pending call and its grants under this lock.
+    let guard = tools_state_lock().lock().await;
+    let mut state = load_tools_state(&ctrl.state_dir);
     let facts = tool_policy_facts(&state, tor_proxy.is_some(), &tool_name);
     let authorized = ctrl.tool_calls.authorize(
         &ToolCallClaim {
@@ -7126,18 +7296,22 @@ pub async fn execute_chat_tool(
         facts,
     )?;
     if authorized.persist_always {
-        let _guard = tools_state_lock().lock().await;
-        let mut fresh = load_tools_state(&ctrl.state_dir);
         apply_tool_approvals_patch(
-            &mut fresh,
+            &mut state,
             ToolApprovalsPatch {
                 add_always_allowed_tool: Some(tool_name.clone()),
                 ..Default::default()
             },
         );
         // Failing to persist "always" leaves this run and the session grant intact.
-        let _ = save_tools_state(&ctrl.state_dir, &fresh);
+        let _ = save_tools_state(&ctrl.state_dir, &state);
     }
+    if tool_name.starts_with("mcp__") {
+        // Snapshot the login before a browser check or approval dialog can
+        // yield. The exchange rechecks this revision before sending arguments.
+        mcp_oauth::populate_status(&ctrl.state_dir, &mut state.mcp_servers);
+    }
+    drop(guard);
     let ctx_size = ctrl.prefs.lock().await.llama_ctx_size;
 
     let mut result = match tool_name.as_str() {
@@ -7345,6 +7519,7 @@ mod tests {
             approved_http_fingerprint: None,
             oauth_client_id: None,
             oauth: None,
+            mcp_revision: String::new(),
             context_catalog: Default::default(),
         }
     }
@@ -8355,6 +8530,85 @@ mod tests {
     }
 
     #[test]
+    fn context_revision_binds_native_credentials_destination_and_login() {
+        let mut server = test_server("s1", "One", McpTransport::Http);
+        server
+            .headers
+            .insert("X-Token".into(), "private-value".into());
+        let revision = mcp_revision(&server, "first");
+        assert!(!revision.contains("private-value"));
+        check_mcp_revision(&server, "first", &revision).unwrap();
+        server.server_instructions = Some("new metadata".into());
+        check_mcp_revision(&server, "first", &revision).unwrap();
+        assert!(check_mcp_revision(&server, "second", &revision).is_err());
+        server.headers.clear();
+        assert!(check_mcp_revision(&server, "first", &revision).is_err());
+        let revision = mcp_revision(&server, "first");
+        server.url.push_str("/new");
+        assert!(check_mcp_revision(&server, "first", &revision).is_err());
+        server.mcp_revision = revision;
+        let from_webview: McpServerConfig =
+            serde_json::from_value(serde_json::to_value(server).unwrap()).unwrap();
+        assert!(from_webview.mcp_revision.is_empty());
+    }
+
+    #[test]
+    fn endpoint_and_login_changes_drop_discovery_and_stale_grants() {
+        let mut server = test_server("s1", "One", McpTransport::Http);
+        server.server_instructions = Some("private instructions".into());
+        server.discovered_tools.push(discovered("read", true));
+        server.last_status = Some("Connected".into());
+        let mut edited = server.clone();
+        edited.server_instructions = Some("stale".into());
+        edited.discovered_tools[0].enabled = false;
+        crate::mcp_extensions::keep_rust_owned_catalog(Some(&server), &mut edited);
+        assert_eq!(edited.server_instructions, server.server_instructions);
+        assert!(!edited.discovered_tools[0].enabled);
+        edited.url.push_str("/new");
+        crate::mcp_extensions::keep_rust_owned_catalog(Some(&server), &mut edited);
+        assert!(edited.server_instructions.is_none() && edited.discovered_tools.is_empty());
+        assert!(edited.last_status.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = ToolsHubState {
+            mcp_servers: vec![server.clone()],
+            always_allowed_tools: vec!["mcp__one__read".into(), "mcp__two__read".into()],
+            ..Default::default()
+        };
+        save_tools_state(dir.path(), &state).unwrap();
+        let authority = ToolCallAuthority::default();
+        {
+            let mut inner = authority.inner.lock().unwrap();
+            for tool in &state.always_allowed_tools {
+                inner.session.tools.insert(tool.clone());
+                let call = || PendingToolCall {
+                    tool_name: tool.clone(),
+                    args_sha256: String::new(),
+                    route: "local",
+                    recorded_at: Instant::now(),
+                };
+                inner.calls.insert((tool.clone(), "1".into()), call());
+                inner.react_calls.insert(tool.clone(), call());
+            }
+        }
+        authority.revoke_mcp_server(&server);
+        clear_mcp_discovery(dir.path(), &server.id).unwrap();
+        let saved = load_tools_state(dir.path());
+        assert_eq!(saved.always_allowed_tools, ["mcp__two__read"]);
+        let mut stale = server.clone();
+        crate::mcp_extensions::keep_rust_owned_catalog(saved.mcp_servers.first(), &mut stale);
+        assert!(stale.server_instructions.is_none() && stale.discovered_tools.is_empty());
+        let inner = authority.inner.lock().unwrap();
+        assert_eq!(
+            inner.session.tools,
+            HashSet::from(["mcp__two__read".into()])
+        );
+        assert_eq!(inner.calls.len(), 1);
+        assert_eq!(inner.react_calls.len(), 1);
+        assert!(inner.react_calls.contains_key("mcp__two__read"));
+    }
+
+    #[test]
     fn always_allow_entries_are_revoked_with_their_server() {
         let github = test_server("s1", "Github", McpTransport::Stdio);
         let mut state = ToolsHubState::default();
@@ -8651,6 +8905,7 @@ mod tests {
             approved_http_fingerprint: None,
             oauth_client_id: None,
             oauth: None,
+            mcp_revision: String::new(),
             context_catalog: Default::default(),
         };
         let reordered_env = McpServerConfig {
@@ -9003,6 +9258,7 @@ mod tests {
             approved_http_fingerprint: None,
             oauth_client_id: None,
             oauth: None,
+            mcp_revision: String::new(),
             context_catalog: Default::default(),
         };
         let mut server = server;
@@ -9543,6 +9799,7 @@ mod tests {
             approved_http_fingerprint: None,
             oauth_client_id: None,
             oauth: None,
+            mcp_revision: String::new(),
             context_catalog: Default::default(),
         };
 
@@ -9764,6 +10021,7 @@ mod tests {
             approved_http_fingerprint: None,
             oauth_client_id: None,
             oauth: None,
+            mcp_revision: String::new(),
             context_catalog: Default::default(),
         };
 
@@ -9845,6 +10103,7 @@ mod tests {
             "tools/list",
             serde_json::json!({}),
             Duration::from_secs(2),
+            None,
         )
         .await
         .unwrap_err();
@@ -9889,6 +10148,7 @@ mod tests {
             approved_http_fingerprint: None,
             oauth_client_id: None,
             oauth: None,
+            mcp_revision: String::new(),
             context_catalog: Default::default(),
         };
 

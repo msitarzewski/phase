@@ -20,11 +20,14 @@ import {
   mcpContextAddProblem,
   mcpContextAllowed,
   mcpContextPublicPoolBlocked,
+  mcpInstructionBlocks,
+  mcpServersChanged,
   promptArgumentFields,
   rankSlashCommands,
   regenerateMcpContextProblem,
   resolvePromptArguments,
   restoreMcpContext,
+  restoredMcpPrivacy,
   slashCommandQuery,
   slashEnterSends,
   storeMcpContext,
@@ -48,6 +51,7 @@ function servers(): McpContextServer[] {
   return [
     {
       id: "notes",
+      mcp_revision: "notes-v1",
       name: `Notes${RLO} server`,
       enabled: true,
       discovered_resources: [
@@ -73,6 +77,7 @@ function servers(): McpContextServer[] {
     },
     {
       id: "off",
+      mcp_revision: "off-v1",
       name: "Disabled",
       enabled: false,
       discovered_resources: [{ uri: "file:///secret", name: "secret" }],
@@ -80,6 +85,7 @@ function servers(): McpContextServer[] {
     },
     {
       id: "tools-only",
+      mcp_revision: "tools-v1",
       name: "Tools only",
       enabled: true,
     },
@@ -155,12 +161,36 @@ describe("listMcpContextSources", () => {
     for (const gate of [
       { torLocked: true, publicPoolChat: false },
       { torLocked: false, publicPoolChat: true },
+      { ...OPEN, busy: true },
+      { ...OPEN, mcpInProgress: true },
     ]) {
       assert.equal(mcpContextAllowed(gate), false);
       const sources = listMcpContextSources(servers(), gate);
       assert.equal(sources.resources.length + sources.templates.length + sources.prompts.length, 0);
     }
     assert.deepEqual(listMcpContextSources(null, OPEN).resources, []);
+  });
+
+  test("all options bind to the native revision, and edits invalidate old picker state", () => {
+    const original = servers();
+    const sources = listMcpContextSources(original, OPEN);
+    for (const option of [...sources.resources, ...sources.templates, ...sources.prompts]) {
+      assert.equal(option.revision, "notes-v1");
+    }
+    assert.equal(mcpServersChanged(original, servers().reverse()), false);
+    const edited = servers();
+    edited[0] = { ...edited[0]!, mcp_revision: "notes-v2" };
+    assert.equal(mcpServersChanged(original, edited), true);
+    assert.equal(mcpServersChanged(original, original.slice(1)), true);
+    const unbound = [{ ...original[0]!, mcp_revision: undefined }];
+    assert.deepEqual(listMcpContextSources(unbound, OPEN), { resources: [], templates: [], prompts: [] });
+  });
+
+  test("Tor suppresses cached MCP instructions", () => {
+    const source = { ...servers()[0]!, name: "Notes", server_instructions: "  Private hint  " };
+    assert.deepEqual(mcpInstructionBlocks([source], false), ["[MCP Server Instructions: Notes]\nPrivate hint"]);
+    assert.deepEqual(mcpInstructionBlocks([source], true), []);
+    assert.deepEqual(mcpInstructionBlocks([{ ...source, enabled: false }], false), []);
   });
 
   test("counts what a server card shows", () => {
@@ -250,13 +280,27 @@ describe("prompt arguments", () => {
 
   test("trims values, drops empty optional and undeclared ones, and reports missing required ones", () => {
     assert.deepEqual(resolvePromptArguments(prompt, { lang: "  rust ", focus: " ", extra: "x" }), {
-      arguments: { lang: "rust" },
+      arguments: Object.assign(Object.create(null), { lang: "rust" }),
       missing: [],
     });
     assert.deepEqual(resolvePromptArguments(prompt, { focus: "perf" }), {
-      arguments: { focus: "perf" },
+      arguments: Object.assign(Object.create(null), { focus: "perf" }),
       missing: ["Language"],
     });
+  });
+
+  test("prototype names are ordinary fields and inherited values are never submitted", () => {
+    const keys = ["constructor", "toString", "__proto__"];
+    const spec = { arguments: keys.map((name) => ({ name, required: true })) };
+    const template = "repo://{constructor}/{toString}/{__proto__}";
+    assert.deepEqual(resolvePromptArguments(spec, {}).missing, keys);
+    assert.equal(expandUriTemplate(template, {}), null);
+    const input: Record<string, string> = Object.create(null);
+    for (const key of keys) input[key] = key;
+    const result = resolvePromptArguments(spec, input);
+    assert.deepEqual(result.missing, []);
+    assert.deepEqual(result.arguments, input);
+    assert.equal(expandUriTemplate(template, input), "repo://constructor/toString/__proto__");
   });
 });
 
@@ -384,6 +428,20 @@ describe("saving and reopening", () => {
 
 describe("Public Pool", () => {
   const resource = attachmentFromResource(resourceResult(), "r1");
+
+  test("a private lock survives cancellation, compaction and malformed legacy metadata", () => {
+    const prior = [{ mcpContext: [resource], inHistory: false }];
+    const mcp_private = chatHasMcpContext(prior);
+    const messages = prior.filter((m) => m.inHistory);
+    assert.equal(messages.length, 0);
+    const privateAfterStop = restoredMcpPrivacy({ mcp_private, messages: [] });
+    assert.equal(chatHasMcpContext(messages, privateAfterStop), true);
+    assert.ok(mcpContextPublicPoolBlocked({ publicPoolChat: true, mcpPrivate: privateAfterStop, messages }));
+    for (const mcp_context of [["bad"], null, "malformed", storeMcpContext([resource])]) {
+      assert.equal(restoredMcpPrivacy({ messages: [{ mcp_context }] }), true);
+    }
+    assert.equal(restoredMcpPrivacy({ messages: [{}, { mcp_context: [] }] }), false);
+  });
 
   test("a chat that holds MCP context, sent or reopened, stays private", () => {
     const withContext = [{ mcpContext: [resource] }, { mcpContext: undefined }];

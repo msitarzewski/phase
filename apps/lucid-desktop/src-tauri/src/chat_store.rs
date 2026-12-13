@@ -208,21 +208,25 @@ impl StoredMcpContextRef {
     }
 }
 
-/// Like attachments: invalid or excess entries drop instead of making the
-/// thread unreadable.
+/// A present but malformed field must still mark a legacy thread as private.
+/// Preserve that distinction from a missing field until the thread is loaded.
 fn deserialize_mcp_context<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Vec<StoredMcpContextRef>, D::Error> {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(serde_json::Value::Array(items)) = value else {
-        return Ok(Vec::new());
+) -> std::result::Result<Option<Vec<StoredMcpContextRef>>, D::Error> {
+    let serde_json::Value::Array(items) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(Some(Vec::new()));
     };
-    Ok(items
-        .into_iter()
-        .filter_map(|item| serde_json::from_value::<StoredMcpContextRef>(item).ok())
-        .filter(StoredMcpContextRef::is_valid)
-        .take(MAX_MESSAGE_MCP_CONTEXT)
-        .collect())
+    if items.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<StoredMcpContextRef>(item).ok())
+            .filter(StoredMcpContextRef::is_valid)
+            .take(MAX_MESSAGE_MCP_CONTEXT)
+            .collect(),
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,10 +245,10 @@ pub struct StoredChatMessage {
     /// MCP resource and prompt metadata; never their text.
     #[serde(
         default,
-        skip_serializing_if = "Vec::is_empty",
+        skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_mcp_context"
     )]
-    pub mcp_context: Vec<StoredMcpContextRef>,
+    pub mcp_context: Option<Vec<StoredMcpContextRef>>,
     #[serde(default)]
     pub in_history: bool,
     #[serde(default)]
@@ -295,7 +299,23 @@ pub struct StoredChatThread {
     pub pinned: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// Replies and summaries can quote MCP text long after the source is gone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mcp_private: bool,
     pub messages: Vec<StoredChatMessage>,
+}
+
+impl StoredChatThread {
+    fn inherit_mcp_privacy(&mut self) {
+        for message in &mut self.messages {
+            if let Some(refs) = &message.mcp_context {
+                self.mcp_private = true;
+                if refs.is_empty() {
+                    message.mcp_context = None;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,21 +533,6 @@ pub(crate) fn delete_folder_in_dir(state_dir: &Path, raw_name: &str) -> Result<V
     Ok(folders)
 }
 
-fn save_thread_preserving_timestamps(
-    state_dir: &Path,
-    thread: StoredChatThread,
-) -> Result<StoredChatThread> {
-    let path = thread_file_path(state_dir, &thread.id)?;
-    let dir = history_dir(state_dir);
-    ensure_private_dir(&dir)?;
-    let encoded = serde_json::to_vec_pretty(&thread).context("serialize chat thread")?;
-    if encoded.len() > MAX_THREAD_BYTES {
-        bail!("Chat thread exceeds the 4 MiB local storage limit.");
-    }
-    write_private_file(&path, &encoded)?;
-    Ok(thread)
-}
-
 /// Reads one thread file within the 4 MiB storage limit. A larger file is
 /// refused before it is read, and `take` stops a file that grows meanwhile:
 /// a load, rename or move never allocates for more than the limit.
@@ -548,7 +553,10 @@ fn read_thread_file(path: &Path) -> Result<StoredChatThread> {
     if raw.len() > MAX_THREAD_BYTES {
         bail!("Saved chat thread is larger than the 4 MiB local storage limit.");
     }
-    serde_json::from_slice(&raw).context("Saved chat thread could not be read.")
+    let mut thread: StoredChatThread =
+        serde_json::from_slice(&raw).context("Saved chat thread could not be read.")?;
+    thread.inherit_mcp_privacy();
+    Ok(thread)
 }
 
 pub(crate) fn load_thread_from_dir(state_dir: &Path, thread_id: &str) -> Result<StoredChatThread> {
@@ -644,10 +652,6 @@ pub(crate) fn save_thread_to_dir(
     state_dir: &Path,
     mut thread: StoredChatThread,
 ) -> Result<StoredChatThread> {
-    let path = thread_file_path(state_dir, &thread.id)?;
-    let dir = history_dir(state_dir);
-    ensure_private_dir(&dir)?;
-
     let now = now_ms();
     if thread.created_at_ms == 0 {
         thread.created_at_ms = now;
@@ -658,13 +662,33 @@ pub(crate) fn save_thread_to_dir(
         thread.folder = normalize_folder_name(folder).ok();
     }
 
+    save_thread_preserving_timestamps(state_dir, thread)
+}
+
+fn save_thread_preserving_timestamps(
+    state_dir: &Path,
+    mut thread: StoredChatThread,
+) -> Result<StoredChatThread> {
+    // Serialize the lock merge and replacement so a stale save or folder move
+    // cannot race a private turn and clear the persisted lock.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Chat history is unavailable."))?;
+    let path = thread_file_path(state_dir, &thread.id)?;
+    ensure_private_dir(&history_dir(state_dir))?;
+    let exists = path.try_exists()?;
+    thread.inherit_mcp_privacy();
+    if exists && !thread.mcp_private {
+        thread.mcp_private = read_thread_file(&path)?.mcp_private;
+    }
     let encoded = serde_json::to_vec_pretty(&thread).context("serialize chat thread")?;
     if encoded.len() > MAX_THREAD_BYTES {
         bail!("Chat thread exceeds the 4 MiB local storage limit.");
     }
 
     // Enforce bounded thread count by pruning oldest if adding a new thread.
-    if !path.exists() {
+    if !exists {
         let existing = read_all_threads(state_dir);
         if existing.len() >= MAX_THREADS {
             for old in existing.iter().skip(MAX_THREADS - 1) {
@@ -947,13 +971,14 @@ mod tests {
             pinned: false,
             created_at_ms: 0,
             updated_at_ms: 0,
+            mcp_private: false,
             messages: vec![
                 StoredChatMessage {
                     role: "user".to_string(),
                     content: content.to_string(),
                     images: Vec::new(),
                     attachments: Vec::new(),
-                    mcp_context: Vec::new(),
+                    mcp_context: None,
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -973,7 +998,7 @@ mod tests {
                     content: "Here is the Mermaid architecture diagram.".to_string(),
                     images: Vec::new(),
                     attachments: Vec::new(),
-                    mcp_context: Vec::new(),
+                    mcp_context: None,
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -1127,7 +1152,7 @@ mod tests {
               "ref": "review", "byte_len": 22 },
         ]))
         .unwrap();
-        thread.messages[0].mcp_context = refs.clone();
+        thread.messages[0].mcp_context = Some(refs.clone());
         let saved = save_thread_to_dir(dir.path(), thread).unwrap();
         let raw = fs::read_to_string(thread_file_path(dir.path(), &saved.id).unwrap()).unwrap();
         assert_eq!(
@@ -1141,8 +1166,9 @@ mod tests {
             "only truncated items record it"
         );
         let loaded: StoredChatThread = serde_json::from_str(&raw).unwrap();
-        assert_eq!(loaded.messages[0].mcp_context, refs);
-        assert!(loaded.messages[1].mcp_context.is_empty());
+        assert!(loaded.mcp_private);
+        assert_eq!(loaded.messages[0].mcp_context.as_ref(), Some(&refs));
+        assert!(loaded.messages[1].mcp_context.is_none());
 
         let ok = serde_json::json!({ "kind": "resource", "server_name": "S", "label": "L", "ref": "file:///a", "byte_len": 1 });
         let with = |key: &str, value: serde_json::Value| {
@@ -1168,6 +1194,8 @@ mod tests {
         .unwrap();
         let kept: Vec<&str> = message
             .mcp_context
+            .as_ref()
+            .unwrap()
             .iter()
             .map(|r| r.reference.as_str())
             .collect();
@@ -1178,12 +1206,39 @@ mod tests {
             serde_json::json!({ "role": "user", "content": "hi", "mcp_context": many }),
         )
         .unwrap();
-        assert_eq!(message.mcp_context.len(), MAX_MESSAGE_MCP_CONTEXT);
+        assert_eq!(message.mcp_context.unwrap().len(), MAX_MESSAGE_MCP_CONTEXT);
         let message: StoredChatMessage = serde_json::from_value(
             serde_json::json!({ "role": "user", "content": "hi", "mcp_context": "oops" }),
         )
         .unwrap();
-        assert!(message.mcp_context.is_empty());
+        assert!(message.mcp_context.unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_private_survives_legacy_metadata_loss_and_stale_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let initial = save_thread_to_dir(dir.path(), sample_thread(&id, "", "hello")).unwrap();
+        assert!(!initial.mcp_private);
+        let path = thread_file_path(dir.path(), &id).unwrap();
+        for metadata in [
+            serde_json::json!([{ "kind": "prompt", "server_name": "S", "label": "L", "ref": "r", "byte_len": 1 }]),
+            serde_json::json!([{ "ref": "rejected" }]),
+            serde_json::json!("rejected"),
+            serde_json::Value::Null,
+        ] {
+            let mut legacy = serde_json::to_value(&initial).unwrap();
+            legacy["messages"][0]["mcp_context"] = metadata;
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let loaded = load_thread_from_dir(dir.path(), &id).unwrap();
+            assert!(loaded.mcp_private);
+            assert!(!serde_json::to_string(&loaded).unwrap().contains("rejected"));
+            let stale = save_thread_to_dir(dir.path(), initial.clone()).unwrap();
+            assert!(stale.mcp_private);
+            assert!(stale.messages[0].mcp_context.is_none());
+            move_thread_in_dir(dir.path(), &id, None, Some(true)).unwrap();
+            assert!(load_thread_from_dir(dir.path(), &id).unwrap().mcp_private);
+        }
     }
 
     #[test]

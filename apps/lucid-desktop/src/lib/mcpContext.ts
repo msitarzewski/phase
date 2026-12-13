@@ -100,6 +100,9 @@ export interface McpContextServer extends McpContextCatalog {
   id: string;
   name: string;
   enabled: boolean;
+  /** Opaque native binding to the server's current destination and authorization. */
+  readonly mcp_revision?: string;
+  server_instructions?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -145,17 +148,39 @@ function utf8Length(text: string): number {
 export interface McpContextGate {
   torLocked: boolean;
   publicPoolChat: boolean;
+  busy?: boolean;
+  mcpInProgress?: boolean;
 }
 
 /** MCP context is never offered in Tor mode or on a Public Pool chat. */
 export function mcpContextAllowed(gate: McpContextGate): boolean {
-  return !gate.torLocked && !gate.publicPoolChat;
+  return !gate.torLocked && !gate.publicPoolChat && !gate.busy && !gate.mcpInProgress;
+}
+
+/** A server id can survive edits. Only its native revision identifies the destination. */
+export function mcpServersChanged(previous: readonly McpContextServer[], next: readonly McpContextServer[]): boolean {
+  if (previous.length !== next.length) return true;
+  const byId = new Map(next.map((server) => [server.id, server]));
+  return previous.some((server) => {
+    const current = byId.get(server.id);
+    return !current || !current.mcp_revision || current.mcp_revision !== server.mcp_revision ||
+      current.enabled !== server.enabled;
+  });
+}
+
+/** Instructions cached before Tor was enabled must not reach the system prompt. */
+export function mcpInstructionBlocks(servers: readonly McpContextServer[], torLocked: boolean): string[] {
+  if (torLocked) return [];
+  return servers
+    .filter((s) => s.enabled && s.mcp_revision && s.server_instructions?.trim())
+    .map((s) => `[MCP Server Instructions: ${s.name}]\n${s.server_instructions!.trim()}`);
 }
 
 interface McpOptionBase {
   /** Unique across servers; safe as a keyed-each key. */
   key: string;
   serverId: string;
+  revision: string;
   serverName: string;
   label: string;
   description: string;
@@ -205,7 +230,7 @@ export function listMcpContextSources(
   };
   const out: McpContextSources = { resources: [], templates: [], prompts: [] };
   for (const server of servers) {
-    if (!server.enabled) continue;
+    if (!server.enabled || !server.mcp_revision) continue;
     const serverName = cleanMcpLabel(server.name, MAX_STORED_SERVER_NAME_CHARS) || "MCP server";
     for (const resource of server.discovered_resources ?? []) {
       if (typeof resource?.uri !== "string" || !resource.uri) continue;
@@ -213,6 +238,7 @@ export function listMcpContextSources(
         ...unique({
           key: optionKey("resource", server.id, resource.uri),
           serverId: server.id,
+          revision: server.mcp_revision,
           serverName,
           uri: resource.uri,
           label: cleanMcpLabel(resource.title) || cleanMcpLabel(resource.name) || cleanMcpLabel(resource.uri),
@@ -229,6 +255,7 @@ export function listMcpContextSources(
         ...unique({
           key: optionKey("template", server.id, template.uri_template),
           serverId: server.id,
+          revision: server.mcp_revision,
           serverName,
           uriTemplate: template.uri_template,
           variables,
@@ -243,6 +270,7 @@ export function listMcpContextSources(
         ...unique({
           key: optionKey("prompt", server.id, prompt.name),
           serverId: server.id,
+          revision: server.mcp_revision,
           serverName,
           name: prompt.name,
           arguments: (prompt.arguments ?? []).filter(
@@ -389,6 +417,11 @@ export function promptArgumentFields(prompt: Pick<McpPromptOption, "arguments">)
   }));
 }
 
+function fieldValue(values: Readonly<Record<string, string | undefined>>, key: string): string {
+  const value = Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined;
+  return typeof value === "string" ? value.trim() : "";
+}
+
 /**
  * The `arguments` object for `prompts/get`: declared arguments only, values
  * trimmed, empty optional ones left out, and which required ones are missing.
@@ -397,10 +430,10 @@ export function resolvePromptArguments(
   prompt: Pick<McpPromptOption, "arguments">,
   values: Readonly<Record<string, string | undefined>>,
 ): { arguments: Record<string, string>; missing: string[] } {
-  const args: Record<string, string> = {};
+  const args: Record<string, string> = Object.create(null);
   const missing: string[] = [];
   for (const field of promptArgumentFields(prompt)) {
-    const value = (values[field.name] ?? "").trim();
+    const value = fieldValue(values, field.name);
     if (value) args[field.name] = value;
     else if (field.required) missing.push(field.label);
   }
@@ -446,7 +479,7 @@ export function expandUriTemplate(
   let missing = false;
   const expanded = template.replace(TEMPLATE_EXPRESSION, (_whole, body: string) => {
     const reserved = body.startsWith("+");
-    const value = (values[reserved ? body.slice(1) : body] ?? "").trim();
+    const value = fieldValue(values, reserved ? body.slice(1) : body);
     if (!value) {
       missing = true;
       return "";
@@ -645,8 +678,18 @@ export function restoreMcpContext(stored: unknown): McpContextAttachment[] | und
 
 export function chatHasMcpContext(
   messages: readonly { mcpContext?: readonly unknown[] | null }[],
+  mcpPrivate = false,
 ): boolean {
-  return messages.some((message) => (message.mcpContext?.length ?? 0) > 0);
+  return mcpPrivate || messages.some((message) => (message.mcpContext?.length ?? 0) > 0);
+}
+
+/** Inspect legacy metadata before display validation can discard the last item. */
+export function restoredMcpPrivacy(thread: {
+  mcp_private?: boolean;
+  messages: readonly { mcp_context?: unknown }[];
+}): boolean {
+  return thread.mcp_private === true || thread.messages.some(({ mcp_context }) =>
+    mcp_context !== undefined && (!Array.isArray(mcp_context) || mcp_context.length > 0));
 }
 
 /**
@@ -655,9 +698,10 @@ export function chatHasMcpContext(
  */
 export function mcpContextPublicPoolBlocked(state: {
   publicPoolChat: boolean;
+  mcpPrivate?: boolean;
   messages: readonly { mcpContext?: readonly unknown[] | null }[];
 }): string | null {
-  if (!state.publicPoolChat || !chatHasMcpContext(state.messages)) return null;
+  if (!state.publicPoolChat || !chatHasMcpContext(state.messages, state.mcpPrivate)) return null;
   return "This chat has MCP resources or prompts, so it stays private. Choose a private model, or start a new chat to use the Public Pool.";
 }
 

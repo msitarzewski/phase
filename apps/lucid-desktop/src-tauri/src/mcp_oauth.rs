@@ -4,6 +4,7 @@
 //! The tools state lock serializes short file transactions, never browser or network I/O.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,6 +37,7 @@ const MAX_BODY: usize = 256 * 1024;
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Status {
     oauth_connected: bool,
+    oauth_store_unreadable: bool,
     oauth_scope: Option<String>,
     oauth_expires_at_ms: Option<u64>,
     oauth_requires_auth: bool,
@@ -71,14 +73,44 @@ struct Entry {
     // Includes the entire approved URL, headers and optional client ID.
     binding: String,
     challenge: Option<Challenge>,
-    // Pre-registered IDs may be reused only with their original issuer.
+    // Keep the serialized name for compatibility with pre-registered clients.
     override_issuer: Option<String>,
     grant: Option<Grant>,
+    // Stable through refresh-token rotation. Never derived from a credential.
+    generation: Option<String>,
     // Invalidates late callbacks after edits, disconnects and overlapping sign-ins.
     login_id: Option<String>,
 }
 
 type Store = HashMap<String, Entry>;
+
+pub(super) const ANONYMOUS_LOGIN: &str = "anonymous";
+
+impl Entry {
+    fn issuer(&self) -> Option<&str> {
+        self.override_issuer
+            .as_deref()
+            .or_else(|| self.grant.as_ref().map(|g| g.issuer.as_str()))
+    }
+
+    fn generation(&self) -> &str {
+        self.generation
+            .as_deref()
+            .unwrap_or(if self.grant.is_some() {
+                "legacy"
+            } else {
+                ANONYMOUS_LOGIN
+            })
+    }
+
+    fn disconnect(&mut self, challenge: Option<Challenge>) {
+        self.override_issuer = self.issuer().map(str::to_owned);
+        self.grant = None;
+        self.challenge = challenge;
+        self.login_id = None;
+        self.generation = Some(uuid::Uuid::new_v4().to_string());
+    }
+}
 
 fn read_store(dir: &Path) -> Result<Store> {
     match std::fs::read(dir.join(TOKEN_FILE)) {
@@ -95,11 +127,48 @@ fn write_store(dir: &Path, store: &Store) -> Result<()> {
 
 /// Caller holds tools_state_lock. Clear before committing an endpoint change.
 pub(super) fn clear(dir: &Path, id: &str) -> Result<()> {
-    let mut store = read_store(dir)?;
+    // Removing one server cannot authorize a reset of every other account.
+    // Dispatch stays closed until the operator explicitly resets the store.
+    let Ok(mut store) = read_store(dir) else {
+        return Ok(());
+    };
     if store.remove(id).is_some() {
         write_store(dir, &store)?;
     }
     Ok(())
+}
+
+/// Return every affected server so the caller can invalidate in-memory access.
+fn disconnect(dir: &Path, id: &str) -> Result<Vec<String>> {
+    let server = saved_server(dir, id)?;
+    ensure!(
+        server.transport == McpTransport::Http,
+        "OAuth requires an HTTP MCP server."
+    );
+    let Ok(mut store) = read_store(dir) else {
+        let ids: Vec<_> = load_tools_state(dir)
+            .mcp_servers
+            .into_iter()
+            .filter(|s| s.transport == McpTransport::Http)
+            .map(|s| s.id)
+            .collect();
+        for id in &ids {
+            super::clear_mcp_discovery(dir, id)?;
+        }
+        // Preserve unreadable data in the private directory for recovery.
+        let backup = dir.join(format!("{TOKEN_FILE}.unreadable-{}", uuid::Uuid::new_v4()));
+        std::fs::rename(dir.join(TOKEN_FILE), backup)
+            .map_err(|_| anyhow!("Cannot move the unreadable MCP OAuth store aside."))?;
+        return Ok(ids);
+    };
+    super::clear_mcp_discovery(dir, id)?;
+    let entry = store.entry(id.to_owned()).or_insert_with(|| Entry {
+        binding: mcp_http_exec_fingerprint(&server),
+        ..Entry::default()
+    });
+    entry.disconnect(None);
+    write_store(dir, &store)?;
+    Ok(vec![id.to_owned()])
 }
 
 pub(super) fn clear_if_changed(
@@ -134,24 +203,79 @@ impl Grant {
         .any(|secret| !secret.is_empty() && text.contains(secret))
     }
 
+    fn exposes_json_secret(&self, value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(s) => self.exposes_secret(s),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.exposes_secret(k) || self.exposes_json_secret(v)),
+            Value::Array(list) => list.iter().any(|v| self.exposes_json_secret(v)),
+            _ => false,
+        }
+    }
+
+    fn exposes_body_secret(&self, text: &str) -> bool {
+        if self.exposes_secret(text) {
+            return true;
+        }
+        if !text.contains('\\') {
+            return false;
+        }
+        // JSON escapes are decoded before results, metadata or errors reach IPC.
+        // Check each complete JSON document, including multiline SSE events.
+        let exposed = |doc: &str| {
+            serde_json::from_str(doc).is_ok_and(|value| self.exposes_json_secret(&value))
+        };
+        if exposed(text) {
+            return true;
+        }
+        let mut event = String::new();
+        for line in text.lines().chain(std::iter::once("")) {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() && !event.is_empty() {
+                if exposed(&event) {
+                    return true;
+                }
+                event.clear();
+            } else if let Some(data) = line.strip_prefix("data:") {
+                event.push_str(data);
+                event.push('\n');
+            }
+        }
+        false
+    }
+
     fn expired(&self) -> bool {
         self.expires_at_ms.is_some_and(|t| t <= now_ms())
     }
 }
 
-pub(super) fn populate_status(dir: &Path, servers: &mut [McpServerConfig]) -> Result<()> {
-    let store = read_store(dir)?;
-    for server in servers
-        .iter_mut()
-        .filter(|s| s.transport == McpTransport::Http)
-    {
+/// Derive the public status and opaque revision from the same store snapshot.
+pub(crate) fn populate_status(dir: &Path, servers: &mut [McpServerConfig]) {
+    let store = read_store(dir);
+    for server in servers {
+        if server.transport != McpTransport::Http {
+            server.mcp_revision = super::mcp_revision(server, ANONYMOUS_LOGIN);
+            continue;
+        }
         let entry = store
-            .get(&server.id)
+            .as_ref()
+            .ok()
+            .and_then(|entries| entries.get(&server.id))
             .filter(|e| e.binding == mcp_http_exec_fingerprint(server));
+        server.mcp_revision = if store.is_ok() {
+            super::mcp_revision(server, entry.map_or(ANONYMOUS_LOGIN, Entry::generation))
+        } else {
+            // Allow repair via Tools Hub, but do not offer stale private context.
+            crate::mcp_extensions::keep_rust_owned_catalog(None, server);
+            String::new()
+        };
         let grant = entry.and_then(|e| e.grant.as_ref());
         let connected = grant.is_some_and(|g| !g.expired() || g.refresh_token.is_some());
         server.oauth = Some(Status {
             oauth_connected: connected,
+            oauth_store_unreadable: store.is_err(),
             oauth_scope: grant.and_then(|g| {
                 g.scope
                     .as_ref()
@@ -159,11 +283,10 @@ pub(super) fn populate_status(dir: &Path, servers: &mut [McpServerConfig]) -> Re
                     .cloned()
             }),
             oauth_expires_at_ms: grant.and_then(|g| g.expires_at_ms),
-            oauth_requires_auth: !connected
-                && entry.is_some_and(|e| e.challenge.is_some() || grant.is_some()),
+            oauth_requires_auth: store.is_err()
+                || (!connected && entry.is_some_and(|e| e.challenge.is_some() || grant.is_some())),
         });
     }
-    Ok(())
 }
 
 fn check_tor() -> Result<()> {
@@ -614,6 +737,15 @@ impl Attempt {
             .ok_or_else(|| anyhow!("Missing OAuth authorization code."))
     }
 
+    fn matches_state(&self, target: &str) -> bool {
+        let Some(query) = target.strip_prefix("/callback?") else {
+            return false;
+        };
+        let mut states =
+            url::form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key == "state");
+        states.next().is_some_and(|(_, value)| value == self.state) && states.next().is_none()
+    }
+
     async fn callback(&self, listener: TcpListener) -> Result<String> {
         let address = listener.local_addr()?.to_string();
         timeout(Duration::from_secs(180), async {
@@ -630,7 +762,8 @@ impl Attempt {
                 };
                 let reply = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len());
                 let _ = stream.write_all(reply.as_bytes()).await;
-                if target.starts_with("/callback?") { return result; }
+                // An unrelated local request must not consume the one login attempt.
+                if self.matches_state(&target) { return result; }
             }
         }).await.map_err(|_| anyhow!("MCP OAuth sign-in timed out."))?
     }
@@ -765,17 +898,35 @@ impl Tokens {
     }
 }
 
-async fn sign_in(
+fn confirmation_message(resource: &Url, issuer: &Url, authorize: &Url, scope: &str) -> String {
+    let scopes = if scope.trim().is_empty() {
+        "(provider default)"
+    } else {
+        scope
+    };
+    format!(
+        "Sign in to MCP at {}?\n\nAuthorization server: {}\nBrowser destination: {}\nRequested scopes: {scopes}\n\nContinue only if you trust these destinations and permissions.",
+        resource.origin().ascii_serialization(),
+        issuer.origin().ascii_serialization(),
+        authorize.origin().ascii_serialization(),
+    )
+}
+
+async fn sign_in<F: Future<Output = Result<bool>>>(
     dir: &Path,
     server: &McpServerConfig,
+    confirm: impl FnOnce(String) -> F,
     open: impl FnOnce(Url) -> Result<()>,
 ) -> Result<()> {
     let url = check_server(server)?;
     let resource = resource_id(&url);
     let login_id = random_string()?;
     let (challenge, previous_issuer) = edit_entry(dir, server, |entry| {
+        // Invalidate a call still in flight when sign-in started. A successful
+        // callback rotates again, excluding calls begun during browser consent.
+        entry.generation = Some(uuid::Uuid::new_v4().to_string());
         entry.login_id = Some(login_id.clone());
-        Ok((entry.challenge.clone(), entry.override_issuer.clone()))
+        Ok((entry.challenge.clone(), entry.issuer().map(str::to_owned)))
     })
     .await?;
     let challenge = match challenge {
@@ -787,22 +938,13 @@ async fn sign_in(
         previous_issuer
             .as_ref()
             .is_none_or(|issuer| issuer == &auth.issuer),
-        "The authorization server changed. Update the registered client ID before signing in."
+        "The authorization server changed. Verify the issuer and register the MCP server again."
     );
-    let allow_local = local(&url) && local(&Url::parse(&auth.issuer)?);
+    let issuer = Url::parse(&auth.issuer)?;
+    let allow_local = local(&url) && local(&issuer);
     let authorize = endpoint(&auth.authorization_endpoint, allow_local)?;
     pinned_client(&authorize).await?;
     let token = endpoint(&auth.token_endpoint, allow_local)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let redirect = format!("http://{}/callback", listener.local_addr()?);
-    let registration = register(
-        &auth,
-        server.oauth_client_id.as_deref(),
-        &redirect,
-        allow_local,
-    )
-    .await?;
-    let attempt = Attempt::new(&auth, redirect)?;
     let active = |e: &Entry| {
         e.login_id.as_ref() == Some(&login_id) && e.binding == mcp_http_exec_fingerprint(server)
     };
@@ -814,6 +956,22 @@ async fn sign_in(
         );
         Ok(())
     };
+    verify()?;
+    ensure!(
+        confirm(confirmation_message(&url, &issuer, &authorize, &scope)).await?,
+        "OAuth sign-in cancelled."
+    );
+    verify()?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let redirect = format!("http://{}/callback", listener.local_addr()?);
+    let registration = register(
+        &auth,
+        server.oauth_client_id.as_deref(),
+        &redirect,
+        allow_local,
+    )
+    .await?;
+    let attempt = Attempt::new(&auth, redirect)?;
     verify()?;
     open(attempt.authorize_url(authorize, &registration.client_id, &resource, &scope)?)?;
     let code = attempt.callback(listener).await?;
@@ -832,9 +990,9 @@ async fn sign_in(
     .await?;
     edit_entry(dir, server, |entry| {
         ensure!(active(entry), "OAuth sign-in cancelled.");
-        if server.oauth_client_id.is_some() {
-            entry.override_issuer = Some(auth.issuer.clone());
-        }
+        super::clear_mcp_discovery(dir, &server.id)?;
+        entry.override_issuer = Some(auth.issuer.clone());
+        entry.generation = Some(login_id.clone());
         entry.grant = Some(Grant {
             issuer: auth.issuer,
             resource,
@@ -885,14 +1043,28 @@ pub async fn start_mcp_oauth(
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
     let dir = &ctrl.state_dir;
-    let server = saved_server(dir, &server_id).map_err(|e| e.to_string())?;
-    sign_in(dir, &server, |url| {
-        app.opener()
-            .open_url(url.as_str(), None::<&str>)
-            .map_err(|_| anyhow!("Could not open the system browser."))
-    })
+    let server = {
+        let _lock = tools_state_lock().lock().await;
+        let server = saved_server(dir, &server_id).map_err(|e| e.to_string())?;
+        super::invalidate_mcp_access(&ctrl, &server_id);
+        server
+    };
+    sign_in(
+        dir,
+        &server,
+        |message| super::confirm_mcp_native(&app, "Confirm MCP OAuth Sign-In", message),
+        |url| {
+            app.opener()
+                .open_url(url.as_str(), None::<&str>)
+                .map_err(|_| anyhow!("Could not open the system browser."))
+        },
+    )
     .await
     .map_err(|e| e.to_string())?;
+    {
+        let _lock = tools_state_lock().lock().await;
+        super::invalidate_mcp_access(&ctrl, &server_id);
+    }
     close_mcp_session(&server_id).await;
     snapshot_for(dir).map_err(|e| e.to_string())
 }
@@ -904,32 +1076,88 @@ pub async fn disconnect_mcp_oauth(
     server_id: String,
 ) -> Result<ToolsHubSnapshot, String> {
     require_main_window(&window)?;
-    {
+    let affected = {
         let _lock = tools_state_lock().lock().await;
-        clear(&ctrl.state_dir, &server_id).map_err(|e| e.to_string())?;
+        let ids = disconnect(&ctrl.state_dir, &server_id).map_err(|e| e.to_string())?;
+        for id in &ids {
+            super::invalidate_mcp_access(&ctrl, id);
+        }
+        ids
+    };
+    for id in affected {
+        close_mcp_session(&id).await;
     }
-    close_mcp_session(&server_id).await;
     snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
 }
 
 // A typed error prevents protocol negotiation and stale-session recovery from
 // replaying an HTTP request after authentication has already failed.
 #[derive(Debug)]
-pub(super) struct AuthError(String);
+pub(super) struct AuthError {
+    message: String,
+    terminal: bool,
+}
+
+pub(crate) fn is_terminal_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<AuthError>()
+        .is_some_and(|err| err.terminal)
+}
+
+pub(super) fn auth_error(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<AuthError>() {
+        err
+    } else {
+        AuthError {
+            message: err.to_string(),
+            terminal: true,
+        }
+        .into()
+    }
+}
+
+fn network_error(message: &str) -> anyhow::Error {
+    AuthError {
+        message: message.to_owned(),
+        terminal: false,
+    }
+    .into()
+}
+
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for AuthError {}
 
-fn current_grant(dir: &Path, server: &McpServerConfig) -> Result<Option<Grant>> {
-    let Some(entry) = read_store(dir)?.remove(&server.id) else {
-        return Ok(None);
-    };
-    if entry.binding != mcp_http_exec_fingerprint(server) {
+fn bound_entry(dir: &Path, server: &McpServerConfig) -> Result<Option<Entry>> {
+    if server.transport != McpTransport::Http {
         return Ok(None);
     }
+    Ok(read_store(dir)?
+        .remove(&server.id)
+        .filter(|entry| entry.binding == mcp_http_exec_fingerprint(server)))
+}
+
+pub(crate) fn login_generation(dir: &Path, server: &McpServerConfig) -> Result<String> {
+    Ok(bound_entry(dir, server)?
+        .as_ref()
+        .map_or(ANONYMOUS_LOGIN, Entry::generation)
+        .to_owned())
+}
+
+fn check_login(dir: &Path, server: &McpServerConfig, expected: &str) -> Result<()> {
+    ensure!(
+        login_generation(dir, server)? == expected,
+        "MCP OAuth login changed. Start the request again."
+    );
+    Ok(())
+}
+
+fn current_grant(dir: &Path, server: &McpServerConfig) -> Result<Option<Grant>> {
+    let Some(entry) = bound_entry(dir, server)? else {
+        return Ok(None);
+    };
     if let Some(grant) = &entry.grant {
         let url = check_server(server)?;
         ensure!(
@@ -945,11 +1173,18 @@ async fn unauthorized(
     server: &McpServerConfig,
     challenge: Challenge,
     rejected: Option<&str>,
+    generation: &str,
 ) -> Result<()> {
     edit_entry(dir, server, |entry| {
-        if entry.grant.as_ref().map(|g| g.access_token.as_str()) == rejected {
-            entry.challenge = Some(challenge);
-            entry.grant = None;
+        if entry.generation() == generation
+            && entry.grant.as_ref().map(|g| g.access_token.as_str()) == rejected
+        {
+            if rejected.is_some() {
+                super::clear_mcp_discovery(dir, &server.id)?;
+                entry.disconnect(Some(challenge));
+            } else {
+                entry.challenge = Some(challenge);
+            }
         }
         Ok(())
     })
@@ -961,6 +1196,7 @@ async fn refresh(
     server: &McpServerConfig,
     stale: &Grant,
     challenge: Challenge,
+    generation: &str,
 ) -> Result<Grant> {
     // Never spend one rotating refresh token twice. Re-read after waiting, and
     // compare again on write so disconnect or a new login always wins.
@@ -972,11 +1208,19 @@ async fn refresh(
     let url = check_server(server)?;
     let mut grant =
         current_grant(dir, server)?.ok_or_else(|| anyhow!("MCP OAuth disconnected."))?;
+    check_login(dir, server, generation)?;
     if grant.access_token != stale.access_token || grant.refresh_token != stale.refresh_token {
         return Ok(grant);
     }
     let Some(refresh_token) = &grant.refresh_token else {
-        unauthorized(dir, server, challenge, Some(&grant.access_token)).await?;
+        unauthorized(
+            dir,
+            server,
+            challenge,
+            Some(&grant.access_token),
+            generation,
+        )
+        .await?;
         bail!("MCP OAuth session expired. Sign in again.");
     };
     let issuer = endpoint(&grant.issuer, local(&url))?;
@@ -992,7 +1236,14 @@ async fn refresh(
     .await;
     let tokens = match response {
         Err(e) if e.is::<GrantRejected>() => {
-            unauthorized(dir, server, challenge, Some(&grant.access_token)).await?;
+            unauthorized(
+                dir,
+                server,
+                challenge,
+                Some(&grant.access_token),
+                generation,
+            )
+            .await?;
             return Err(e);
         }
         other => other?,
@@ -1003,11 +1254,12 @@ async fn refresh(
     grant.scope = tokens.scope.or(grant.scope);
     edit_entry(dir, server, |entry| {
         ensure!(
-            entry
-                .grant
-                .as_ref()
-                .is_some_and(|g| g.access_token == stale.access_token
-                    && g.refresh_token == stale.refresh_token),
+            entry.generation() == generation
+                && entry
+                    .grant
+                    .as_ref()
+                    .is_some_and(|g| g.access_token == stale.access_token
+                        && g.refresh_token == stale.refresh_token),
             "MCP OAuth session changed during refresh."
         );
         entry.grant = Some(grant);
@@ -1015,31 +1267,52 @@ async fn refresh(
         Ok(())
     })
     .await?;
-    current_grant(dir, server)?.ok_or_else(|| anyhow!("MCP OAuth disconnected."))
+    let refreshed =
+        current_grant(dir, server)?.ok_or_else(|| anyhow!("MCP OAuth disconnected."))?;
+    check_login(dir, server, generation)?;
+    Ok(refreshed)
 }
 
 pub(super) async fn send(
     req: RequestBuilder,
     server: &McpServerConfig,
     dir: Option<&Path>,
+    allow_replay: bool,
+    expected_login: Option<&str>,
 ) -> Result<(StatusCode, header::HeaderMap, String)> {
-    send_inner(req, server, dir)
+    send_inner(req, server, dir, allow_replay, expected_login)
         .await
-        .map_err(|err| AuthError(err.to_string()).into())
+        .map_err(auth_error)
 }
 
 async fn send_inner(
     req: RequestBuilder,
     server: &McpServerConfig,
     dir: Option<&Path>,
+    allow_replay: bool,
+    expected_login: Option<&str>,
 ) -> Result<(StatusCode, header::HeaderMap, String)> {
     check_tor()?;
     let (client, request) = req.build_split();
     let request = request.map_err(|_| anyhow!("Invalid MCP HTTP request."))?;
+    let generation = match (dir, expected_login) {
+        (Some(dir), None) => login_generation(dir, server)?,
+        (Some(_), Some(id)) => id.to_owned(),
+        (None, None) => String::new(),
+        (None, Some(_)) => bail!("Cannot verify the MCP OAuth login."),
+    };
+    let verify = || -> Result<()> {
+        check_tor()?;
+        if let Some(dir) = dir {
+            check_login(dir, server, &generation)?;
+        }
+        Ok(())
+    };
     let mut grant = dir
         .map(|dir| current_grant(dir, server))
         .transpose()?
         .flatten();
+    verify()?;
     let client = if let (Some(dir), Some(g)) = (dir, &grant) {
         ensure!(
             request.url() == &check_server(server)?,
@@ -1047,7 +1320,7 @@ async fn send_inner(
         );
         let client = pinned_client(request.url()).await?;
         if g.expired() {
-            grant = Some(refresh(dir, server, g, Challenge::default()).await?);
+            grant = Some(refresh(dir, server, g, Challenge::default(), &generation).await?);
         }
         client
     } else {
@@ -1064,17 +1337,24 @@ async fn send_inner(
             bearer.set_sensitive(true);
             req.headers_mut().insert(header::AUTHORIZATION, bearer);
         }
+        // DNS and refresh can both outlive a disconnect or an account change.
+        verify()?;
         let response = client
             .execute(req)
             .await
-            .map_err(|_| anyhow!("Unable to reach MCP HTTP endpoint."))?;
+            .map_err(|_| network_error("Unable to reach MCP HTTP endpoint."))?;
+        verify()?;
         match response.status() {
             StatusCode::FORBIDDEN => bail!("MCP HTTP 403. Access denied by the server."),
             StatusCode::UNAUTHORIZED => {
                 let challenge = challenge_from(&response);
                 if let Some(dir) = dir {
                     if let (Some(stale), 0) = (&grant, attempt) {
-                        grant = Some(refresh(dir, server, stale, challenge).await?);
+                        grant = Some(refresh(dir, server, stale, challenge, &generation).await?);
+                        ensure!(
+                            allow_replay,
+                            "MCP HTTP 401. Credentials refreshed, but this request cannot be replayed. Start the call again."
+                        );
                         continue;
                     }
                     unauthorized(
@@ -1082,6 +1362,7 @@ async fn send_inner(
                         server,
                         challenge,
                         grant.as_ref().map(|g| g.access_token.as_str()),
+                        &generation,
                     )
                     .await?;
                 }
@@ -1089,13 +1370,15 @@ async fn send_inner(
             }
             status => {
                 let headers = response.headers().clone();
-                let text =
-                    read_bounded_http_body(response, super::MAX_MCP_HTTP_RESPONSE_BYTES).await?;
+                let text = read_bounded_http_body(response, super::MAX_MCP_HTTP_RESPONSE_BYTES)
+                    .await
+                    .map_err(|err| network_error(&err.to_string()))?;
+                verify()?;
                 // A gateway can echo Authorization in a diagnostic or HTTP error.
                 // Never persist that text as last_status or forward it to the WebView.
                 if let Some(g) = &grant {
                     ensure!(
-                        !g.exposes_secret(&text)
+                        !g.exposes_body_secret(&text)
                             && !headers
                                 .values()
                                 .filter_map(|v| v.to_str().ok())
@@ -1138,6 +1421,10 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    async fn approve(_: String) -> Result<bool> {
+        Ok(true)
     }
 
     fn auth_document(base: &str) -> Value {
@@ -1257,6 +1544,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrong_state_does_not_end_the_loopback_login() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
+        let auth = serde_json::from_value(auth_document("https://issuer.example")).unwrap();
+        let attempt = Attempt::new(&auth, redirect.clone()).unwrap();
+        let callback = async {
+            let client = Client::builder().no_proxy().build().unwrap();
+            for (state, status) in [
+                ("unrelated", StatusCode::BAD_REQUEST),
+                (attempt.state.as_str(), StatusCode::OK),
+            ] {
+                let reply = client
+                    .get(&redirect)
+                    .query(&[
+                        ("code", "accepted"),
+                        ("state", state),
+                        ("iss", &attempt.issuer),
+                    ])
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status(), status);
+            }
+        };
+        let (code, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(attempt.callback(listener), callback)
+        })
+        .await
+        .unwrap();
+        assert_eq!(code.unwrap(), "accepted");
+    }
+
+    #[tokio::test]
     async fn tor_blocks_login_and_refresh_before_io() {
         // Set Tor in a child process so unrelated parallel tests retain their environment.
         if std::env::var_os("LUCID_OAUTH_TOR_TEST").is_none() {
@@ -1273,16 +1593,24 @@ mod tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        let server = approved("https://example.org/mcp");
-        let err = sign_in(temp.path(), &server, |_| panic!("browser opened under Tor"))
-            .await
-            .unwrap_err();
+        let mut server = approved("https://example.org/mcp");
+        server.server_instructions = Some("Pre-Tor instructions".into());
+        save(temp.path(), &server);
+        let snapshot = snapshot_for(temp.path()).unwrap();
+        assert!(snapshot.mcp_locked_by_tor);
+        assert!(snapshot.state.mcp_servers[0].server_instructions.is_none());
+        let err = sign_in(temp.path(), &server, approve, |_| {
+            panic!("browser opened under Tor")
+        })
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("Tor"));
         let err = refresh(
             temp.path(),
             &server,
             &test_grant(&server),
             Challenge::default(),
+            "legacy",
         )
         .await
         .err()
@@ -1344,6 +1672,55 @@ mod tests {
             .unwrap()
             .contains("old-refresh"));
         assert!(current_grant(dir, &server).unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_store_does_not_lock_the_hub_or_enable_anonymous_dispatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut server = approved("https://example.org/mcp");
+        let mut other = approved("https://second.example.org/mcp");
+        server.server_instructions = Some("Private".into());
+        other.server_instructions = Some("Also private".into());
+        save_tools_state(
+            dir,
+            &ToolsHubState {
+                mcp_servers: vec![server.clone(), other.clone()],
+                ..ToolsHubState::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.join(TOKEN_FILE), b"{invalid").unwrap();
+        let snapshot = snapshot_for(dir).unwrap();
+        let status = snapshot.state.mcp_servers[0].oauth.as_ref().unwrap();
+        assert!(snapshot
+            .state
+            .mcp_servers
+            .iter()
+            .all(|s| s.mcp_revision.is_empty() && s.server_instructions.is_none()));
+        assert!(
+            status.oauth_store_unreadable && status.oauth_requires_auth && !status.oauth_connected
+        );
+        assert!(login_generation(dir, &server).is_err());
+        assert!(current_grant(dir, &server).is_err());
+        assert_eq!(std::fs::read(dir.join(TOKEN_FILE)).unwrap(), b"{invalid");
+        clear(dir, &server.id).unwrap();
+        assert_eq!(std::fs::read(dir.join(TOKEN_FILE)).unwrap(), b"{invalid");
+        assert_eq!(
+            disconnect(dir, &server.id).unwrap(),
+            vec![server.id, other.id]
+        );
+        assert!(load_tools_state(dir)
+            .mcp_servers
+            .iter()
+            .all(|s| s.server_instructions.is_none()));
+        assert!(read_store(dir).unwrap().is_empty());
+        assert!(std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{TOKEN_FILE}.unreadable-"))
+        }));
     }
 
     struct Request {
@@ -1550,6 +1927,37 @@ mod tests {
         (401,format!("WWW-Authenticate: Basic realm=\"test\"\r\nWWW-Authenticate: Bearer resource_metadata=\"{base}/protected\", scope=\"tools:read\", error_description=\"DO_NOT_EXPOSE\"\r\n"),Value::Null)
     }
 
+    #[tokio::test]
+    async fn native_approval_shows_scopes_and_origins_before_registration_or_browser() {
+        let mut mock =
+            Mock::start(|base| vec![challenge(base), ok(prm(base)), ok(auth_document(base))]).await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let server = approved(&format!("{}/mcp", mock.base));
+        save(dir, &server);
+        let prior_login = login_generation(dir, &server).unwrap();
+        let error = sign_in(
+            dir,
+            &server,
+            |message| {
+                assert!(message.contains(&format!("Authorization server: {}", mock.base)));
+                assert!(message.contains("Requested scopes: tools:read"));
+                assert!(!message.contains("DO_NOT_EXPOSE"));
+                std::future::ready(Ok(false))
+            },
+            |_| panic!("browser opened without approval"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_ne!(login_generation(dir, &server).unwrap(), prior_login);
+        mock.next("/mcp");
+        mock.next("/protected");
+        mock.next("/.well-known/oauth-authorization-server/tenant");
+        assert!(mock.requests.try_recv().is_err());
+        assert!(current_grant(dir, &server).unwrap().is_none());
+    }
+
     async fn exchange(dir: &Path, server: &McpServerConfig) -> Result<Value> {
         mcp_http_exchange(
             server,
@@ -1557,6 +1965,7 @@ mod tests {
             "tools/list",
             json!({}),
             Duration::from_secs(5),
+            None,
         )
         .await
         .map(|r| r.0)
@@ -1578,6 +1987,7 @@ mod tests {
         let resource = format!("{}/mcp", mock.base);
         let server = approved(&resource);
         save(dir, &server);
+        let anonymous = login_generation(dir, &server).unwrap();
         let error = exchange(dir, &server).await.unwrap_err();
         assert!(error.is::<AuthError>());
         assert!(error.to_string().contains("401"));
@@ -1595,7 +2005,7 @@ mod tests {
         let mut callback_task = None;
         timeout(
             Duration::from_secs(10),
-            sign_in(dir, &server, |url| {
+            sign_in(dir, &server, approve, |url| {
                 let callback = callback_for(&url, &format!("{}/tenant", mock.base));
                 authorization = Some(url);
                 callback_task = Some(tokio::spawn(async move {
@@ -1618,6 +2028,12 @@ mod tests {
         .unwrap()
         .unwrap();
         callback_task.unwrap().await.unwrap();
+        let login = login_generation(dir, &server).unwrap();
+        assert_ne!(login, anonymous);
+        assert_eq!(
+            read_store(dir).unwrap()[&server.id].override_issuer,
+            Some(format!("{}/tenant", mock.base))
+        );
         let authorization = authorization.unwrap();
         let params: HashMap<_, _> = authorization.query_pairs().into_owned().collect();
         assert_eq!(params["client_id"], "dcr-id");
@@ -1639,6 +2055,7 @@ mod tests {
         assert_eq!(exchange_form["client_secret"], "dcr-secret");
         assert_eq!(exchange_form["redirect_uri"], params["redirect_uri"]);
         assert_eq!(exchange(dir, &server).await.unwrap(), json!({"tools":[]}));
+        assert_eq!(login_generation(dir, &server).unwrap(), login);
         let first = mock.next("/mcp");
         assert!(first.headers.contains("Bearer first-access"));
         let refresh = mock.next("/token").form();
@@ -1683,6 +2100,17 @@ mod tests {
             assert!(!snapshot.to_string().contains(secret) && !hub_file.contains(secret));
         }
         close_mcp_session(&server.id).await;
+        disconnect(dir, &server.id).unwrap();
+        let logged_out = login_generation(dir, &server).unwrap();
+        assert_ne!(logged_out, login);
+        assert_ne!(logged_out, anonymous);
+        assert_eq!(
+            read_store(dir).unwrap()[&server.id].override_issuer,
+            Some(format!("{}/tenant", mock.base))
+        );
+        assert!(current_grant(dir, &server).unwrap().is_none());
+        clear(dir, &server.id).unwrap();
+        assert!(!read_store(dir).unwrap().contains_key(&server.id));
     }
 
     #[tokio::test]
@@ -1704,7 +2132,7 @@ mod tests {
             save(dir, &server);
             let result = timeout(
                 Duration::from_secs(10),
-                sign_in(dir, &server, |url| {
+                sign_in(dir, &server, approve, |url| {
                     let issuer = if disconnect {
                         clear(dir, &server.id)?;
                         format!("{}/tenant", mock.base)
@@ -1764,16 +2192,20 @@ mod tests {
         let mut grant = test_grant(&server);
         grant.expires_at_ms = Some(1);
         store_grant(dir, &server, grant).await;
+        let login = login_generation(dir, &server).unwrap();
         let client = Client::new();
         let request = || {
             send(
                 client.post(&server.url).json(&json!({})),
                 &server,
                 Some(dir),
+                false,
+                Some(&login),
             )
         };
         let (a, b) = tokio::join!(request(), request());
         assert!(a.unwrap().0.is_success() && b.unwrap().0.is_success());
+        assert_eq!(login_generation(dir, &server).unwrap(), login);
         assert_eq!(mock.next("/token").form()["refresh_token"], "old-refresh");
         for _ in 0..2 {
             assert!(mock.next("/mcp").headers.contains("Bearer fresh"));
@@ -1802,6 +2234,7 @@ mod tests {
         let dir = temp.path();
         let server = approved(&format!("{}/mcp", mock.base));
         store_grant(dir, &server, test_grant(&server)).await;
+        let login = login_generation(dir, &server).unwrap();
         assert!(exchange(dir, &server)
             .await
             .unwrap_err()
@@ -1811,6 +2244,7 @@ mod tests {
         mock.next("/token");
         mock.next("/mcp");
         assert!(current_grant(dir, &server).unwrap().is_none());
+        assert_ne!(login_generation(dir, &server).unwrap(), login);
         assert!(
             snapshot_for(dir).unwrap().state.mcp_servers[0]
                 .oauth
@@ -1818,6 +2252,119 @@ mod tests {
                 .unwrap()
                 .oauth_requires_auth
         );
+    }
+
+    #[tokio::test]
+    async fn catalog_401_retries_once_then_stops_discovery_and_revokes_the_login() {
+        let mut mock = Mock::start(|base| {
+            vec![
+                ok(json!({"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"]}})),
+                ok(json!({"jsonrpc":"2.0","id":2,"result":{"tools":[]}})),
+                challenge(base),
+                ok(json!({"access_token":"replacement","token_type":"Bearer"})),
+                challenge(base),
+                ok(json!({})),
+            ]
+        })
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut server = approved(&format!("{}/mcp", mock.base));
+        server.server_instructions = Some("Signed in".into());
+        store_grant(dir, &server, test_grant(&server)).await;
+        let snapshot = snapshot_for(dir).unwrap();
+        server
+            .mcp_revision
+            .clone_from(&snapshot.state.mcp_servers[0].mcp_revision);
+        assert!(!server.mcp_revision.is_empty());
+        let err = super::super::probe_mcp_server(&server, Some(dir))
+            .await
+            .err()
+            .expect("second 401 must fail the test");
+        assert!(
+            is_terminal_error(&err) && err.to_string().contains("401"),
+            "{err}"
+        );
+        for method in ["server/discover", "tools/list", "resources/list"] {
+            assert!(mock.next("/mcp").body.contains(method));
+        }
+        mock.next("/token");
+        let retry = mock.next("/mcp");
+        assert!(retry.headers.contains("Bearer replacement"));
+        assert!(retry.body.contains("resources/list"));
+        assert!(mock.requests.try_recv().is_err());
+        let after = snapshot_for(dir).unwrap();
+        assert!(after.state.mcp_servers[0].server_instructions.is_none());
+        assert_ne!(after.state.mcp_servers[0].mcp_revision, server.mcp_revision);
+        assert!(current_grant(dir, &server).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn interactive_401_never_replays_and_a_different_login_cannot_resume() {
+        let mut mock = Mock::start(|base| {
+            vec![
+                ok(json!({"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"]}})),
+                challenge(base),
+                ok(json!({"access_token":"next-access","token_type":"Bearer"})),
+                ok(json!({})),
+            ]
+        })
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let server = approved(&format!("{}/mcp", mock.base));
+        store_grant(dir, &server, test_grant(&server)).await;
+        let generation = login_generation(dir, &server).unwrap();
+        let submit = || {
+            mcp_http_exchange(
+                &server,
+                Some(dir),
+                "tools/call",
+                json!({"name":"review","requestState":"pending","inputResponses":{}}),
+                Duration::from_secs(5),
+                Some(&generation),
+            )
+        };
+        let err = submit().await.unwrap_err();
+        assert!(is_terminal_error(&err) && err.to_string().contains("401"));
+        assert!(mock.next("/mcp").body.contains("server/discover"));
+        assert!(mock.next("/mcp").body.contains("inputResponses"));
+        mock.next("/token");
+        assert!(mock.requests.try_recv().is_err());
+        assert_eq!(login_generation(dir, &server).unwrap(), generation);
+        let stale = current_grant(dir, &server).unwrap().unwrap();
+        disconnect(dir, &server.id).unwrap();
+        assert!(is_terminal_error(&submit().await.unwrap_err()));
+        edit_entry(dir, &server, |entry| {
+            entry.generation = Some(random_string()?);
+            entry.grant = Some(test_grant(&server));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(is_terminal_error(&submit().await.unwrap_err()));
+        assert!(
+            refresh(dir, &server, &stale, Challenge::default(), &generation)
+                .await
+                .is_err()
+        );
+        assert!(mock.requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn escaped_credentials_in_keys_nested_content_and_sse_are_detected() {
+        let grant = test_grant(&approved("https://example.org/mcp"));
+        for body in [
+            r#"{"result":{"contents":[{"text":"old\u002daccess"}]}}"#,
+            r#"{"error":{"message":"old-\u0072efresh"}}"#,
+            r#"{"old\u002daccess":false}"#,
+            "event: message\ndata: {\"result\":\ndata: \"old\\u002daccess\"}\n\n",
+        ] {
+            assert!(!grant.exposes_secret(body));
+            assert!(grant.exposes_body_secret(body));
+        }
+        assert!(!grant.exposes_body_secret(r#"{"result":"ordinary\u002dtext"}"#));
+        assert!(!is_terminal_error(&network_error("offline")));
     }
 
     #[tokio::test]
@@ -1844,6 +2391,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_client_rejects_issuer_change_even_after_local_disconnect() {
+        let mock = Mock::start(|base| {
+            let mut auth = auth_document(base);
+            auth["client_id_metadata_document_supported"] = json!(true);
+            vec![challenge(base), ok(prm(base)), ok(auth)]
+        })
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let server = approved(&format!("{}/mcp", mock.base));
+        let mut grant = test_grant(&server);
+        grant.registration.client_id = CIMD.into();
+        grant.issuer = "https://previous.example".to_owned();
+        store_grant(dir, &server, grant).await;
+        disconnect(dir, &server.id).unwrap();
+        let error = sign_in(dir, &server, approve, |_| panic!("issuer changed"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("authorization server changed"));
+    }
+
+    #[tokio::test]
     async fn resource_query_and_registered_client_are_bound_to_original_target() {
         let mut mock = Mock::start(|base| {
             let mut resource = prm(base);
@@ -1867,7 +2436,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let error = sign_in(dir, &server, |_| panic!("issuer changed"))
+        let error = sign_in(dir, &server, approve, |_| panic!("issuer changed"))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("authorization server changed"));
