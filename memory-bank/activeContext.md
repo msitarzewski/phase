@@ -1,12 +1,17 @@
 # Active Context: Current Sprint
 
 **Last Updated**: 2026-12-13
-**Sprint**: **`LUCID v0.3.8` Stable Release — Full MCP `2026-07-28` Client Parity (OAuth 2.1, Resources & Prompts, Interactive MRTR), Unified Local + Trusted Circle Tool Trust & Hot-Import Context-Length Fix**
-**Status**: **Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`, 12/12 assets + unified `SHA256SUMS.txt` including Apple Silicon `aarch64` + Intel `x86_64`) is live on GitHub Releases (`https://github.com/msitarzewski/phase/releases/tag/v0.3.8`) and `phasebased.net/releases.html` (with live CIMD document at `https://phasebased.net/oauth/lucid-client.json`), and SHA-256-verified `lucidd 0.3.7` (`f4173f57e0e4…`) is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.**
+**Sprint**: **Phase Boot Step 3 Live Dual-Arch UEFI `kexec` + Automatic DHT Discovery (`f135408`) & `LUCID v0.3.8` Stable Release**
+**Status**: **Phase Boot Step 3 (`f135408`, 0 new crates) is merged to `main` and live-verified under real EDK2 UEFI (`systemd-boot`) on both `x86_64` (45s) and `ARM64` (66s): seed → DHCP → automatic libp2p DHT discovery → Ed25519 + RTC verification → SHA-256 fetch → `kexec` → read-only Debian 13 SquashFS (`41.73 MiB` / `37.32 MiB`) + RAM overlay → `systemd` → unprivileged `lucidd 0.3.8` → verified local WASM (`17+25=42`) + live LUCID Public Pool chat (`answer=42`) with zero UEFI disk writes. Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`) is live on GitHub Releases and `phasebased.net/releases.html`.**
 
 ---
 
 ## Current Focus
+
+### Phase Boot Step 3 — Live Dual-Arch EDK2 UEFI, Automatic DHT Discovery, `kexec` → Debian 13 & `lucidd` (`b88818c` → `f135408`, 2026-12-13)
+
+- **Task Record:** [261213_phase-boot-step3-kexec-uefi-dht.md](tasks/2026-12/261213_phase-boot-step3-kexec-uefi-dht.md)
+- **Live Dual-Arch `x86_64` & `ARM64` Proof:** Built in 2 parallel Glass-tab lanes (`wave-phase-boot-step3`) and dual cross-model audited (Codex ↔ Claude; 0 Critical, all 3 High + key Medium/Low findings remediated in `f135408`, `Cargo.lock` untouched, Contract A 100% preserved). Verified `Demo 1` (direct target), `Demo 2` (signed local provider → `kexec`), `Demo 3` (automatic Kademlia DHT discovery → `kexec`), `Demo 3 EDK2 UEFI` (real UEFI firmware → `systemd-boot` → seed → DHT discovery → Ed25519 + RTC check → SHA-256 fetch → `kexec` → new kernel `boot_id` → `41.73 MiB`/`37.32 MiB` read-only Debian 13 SquashFS + RAM overlay → `systemd` → unprivileged `lucidd 0.3.8` → local WASM `17 + 25 = 42, Receipt verified: true` + live LUCID Public Pool chat `answer=42, gateway_reported=receipt_verified` → **0 writes to the UEFI boot disk**), and `check-rtc` pre-2025 rejection (**279+ Rust tests**, **22/22** `boot/tests/smoke-verify.sh`, `clippy -D warnings`, `cargo fmt --check` green).
 
 ### `v0.3.8` Stable Release: Full MCP `2026-07-28` Client Parity, Unified Tool Trust & Hot-Import Context Fix (`d827df8` → `cdb35b9`, 2026-12-13)
 
@@ -68,7 +73,7 @@
      - Keep warm-only (`is_warm_cluster_instance`) as the safe default for daily drivers so strangers can never cold-load or evict active work.
      - Add explicit operator-configured `pinned_cluster_models` (CLI/config + Desktop pin toggle in Models / Cluster): auto-hydrates pinned sharded models across the Trusted Circle on boot / quorum-ready, exempts them from `idle_unload_timeout` (with automatic re-warm on helper rejoin), and keeps them continuously advertised to the Public Pool (when `public_donate_cluster_models` + helper consent are enabled) with zero cold-start TTFT and zero thrashing attack surface.
      - *Optional follow-on:* Dedicated Farm On-Demand (`allow_public_cluster_cold_load`, default-OFF) with minimum residency cooldown (e.g. 15–30 min) and single-flight admission so unattended multi-GPU mini-farms can serve multiple large models safely.
-  2. **Phase Boot Step 3:** Live signed network kexec end-to-end qualification, physical hardware testing, and production trust provisioning.
+  2. **Phase Boot Step 4/5:** Physical USB hardware qualification (generic Debian kernels with USB drivers), production root-key provisioning, and signed DHT records / record filtering in `phase-net`.
   3. **Cross-Gateway Load & Hardening:** Optional cross-gateway 2-bit load heartbeat (`idle / busy / full` in public offers) for multi-gateway proactive coordination.
   4. **Cross-Platform & Verification Tracks:** Native Windows/Linux LUMEN ACL qualification; independent correctness-evidence validator seam; Linux ARM64 VM qualification; `help/install.html` Intel Mac section; optional Tor v3 `.onion` + `Onion-Location` gateway mirror (on hold per user); QR pairing code parked until mobile exists.
 

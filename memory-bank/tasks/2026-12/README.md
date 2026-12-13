@@ -2,6 +2,15 @@
 
 ## Tasks Completed
 
+### 2026-12-13: Phase Boot Step 3 — Live Dual-Arch EDK2 UEFI, Automatic DHT Discovery, `kexec` → Debian 13 & Verified `lucidd` Compute (`b88818c` → `f135408`)
+
+- **Wave `wave-phase-boot-step3` (2 Parallel Glass Tabs + Agent Room + Dual Cross-Model Codex ↔ Claude Adversarial Audit, 0 new crates):**
+  - **Lane A — Seed, Compact Debian 13 Target OS, `kexec` & `lucidd` (`boot/**`, `b88818c`):** Built pinned Linux Docker pipelines producing **41.73 MiB** (`x86_64`) and **37.32 MiB** (`ARM64`) read-only Debian 13 SquashFS targets (well under the 120 MiB cap) embedded inside signed target initramfs images (`8.4 MiB` / `8.0 MiB` static musl seeds), bundled VirtIO net + SquashFS/OverlayFS/loop modules in both kernels, replaced obsolete `plasmd.service` with supervised unprivileged `lucidd.service` (RAM-only `/run/lucid`, loopback `127.0.0.1:11434`, DHCP DNS), added fail-closed guest RTC checks (`floor >= 1735689600`, `now >= floor`), and served signed Contract B `boot.json` alongside untouched Contract A endpoints.
+  - **Lane B — Automatic DHT Discovery (`crates/phase-artifact-server/**`, `crates/plasm/**`, `ac273d5`):** Wired `phase-discover` (`--bootstrap`, `--local-provider`, independent pinned `tokio::select!` deadline, `ManifestRecord` JSON + legacy decoding) and `plasmd serve` real Kademlia `publish_kad_record` + half-TTL refresh + honest mDNS reporting with 6 real two-binary loopback DHT tests and 100% Contract A / PHP compatibility.
+  - **Integration, UEFI & Cross-Model Audit Remediation (`e6b9452`, `f135408`):** Wired Demo 3 + real EDK2 UEFI (`systemd-boot`) + opt-in live LUCID Public Pool chat; remediated all 3 High + key Medium/Low audit findings (`LocalOnlyTransport` blocking public-IP dials before `connect(2)` in `--local-provider` mode, `create_new(true)` `0600` atomic `--dht-addr-file`, `--dht-identity` artifact-tree/symlink/permission checks, `found.record.key` check, strict `--dht-bootstrap` parser, wildcard `--bind` guard, `console=` sanitization, `PHASE_BOOTSTRAP_PEERS` unset).
+- **Live QEMU Proof (Both `x86_64` & `ARM64`):** Real EDK2 UEFI → `systemd-boot` → seed → DHCP → automatic DHT discovery → Ed25519 `VERIFIED` → SHA-256 kernel + initramfs → `kexec` → new kernel `boot_id` → read-only Debian 13 + RAM overlay → `systemd` → `lucidd 0.3.8` → verified local WASM (`17 + 25 = 42, Receipt verified: true`) + live LUCID Public Pool chat (`answer=42, gateway_reported=receipt_verified`) + **0 writes to the UEFI boot disk** (`x86_64` 45s, `ARM64` 66s), plus pre-2025 RTC fail-closed rejection, **279+ Rust tests**, **22/22** `boot/tests/smoke-verify.sh`, `clippy -D warnings`, and `cargo fmt --check` green.
+- **See:** [261213_phase-boot-step3-kexec-uefi-dht.md](./261213_phase-boot-step3-kexec-uefi-dht.md).
+
 ### 2026-12-12: `LUCID v0.3.6` Four-Lane Wave — Opt-in WebGPU Co-Pilot, APFS CoW Imports, Intel Mac Builds, iOS Keyboard Polish & Phase Boot Step 2 (`519852e` → `fd35745`)
 
 - **Wave `wave-v036-webgpu-apfs-intel-boot2` (4 Parallel Glass Tabs + Cross-Model Codex ↔ Claude Adversarial Gate + Agent Room):**
