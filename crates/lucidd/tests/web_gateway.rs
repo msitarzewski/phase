@@ -1062,11 +1062,51 @@ async fn web_gateway_byok_search_key_reaches_grounder_never_peers_or_sse() {
         let cfg = seen[0].as_ref().expect("byok passed to grounder");
         assert_eq!(cfg.provider, SearchProvider::Brave);
         assert_eq!(cfg.api_key, "BSA-super-secret-tab-key");
+        assert!(!cfg.deep, "normal turns keep standard search depth");
 
         let recorded = mock.requests.lock().unwrap();
         assert_eq!(recorded.len(), 1);
         for m in &recorded[0].messages {
             assert!(!m.content.contains("BSA-super-secret-tab-key"));
+        }
+    }
+
+    // Verify turns with Tavily BYOK enable deep/advanced search depth and still
+    // never leak the key to SSE or peer inference requests.
+    let verify_payload = json!({
+        "model": "public-model",
+        "messages": [
+            {"role": "user", "content": "Why are UPS trucks brown?"},
+            {"role": "assistant", "content": "UPS was founded in 1947."}
+        ],
+        "web_search": true,
+        "verify_claims": true
+    });
+    let verify_req = Request::builder()
+        .method("POST")
+        .uri("/api/gateway/chat")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-lucid-search-provider", "tavily")
+        .header("x-lucid-search-key", "tvly-super-secret-verify-key")
+        .extension(ConnectInfo(client_ip(2).parse::<SocketAddr>().unwrap()))
+        .body(Body::from(verify_payload.to_string()))
+        .unwrap();
+    let verify_resp = router.clone().oneshot(verify_req).await.unwrap();
+    assert_eq!(verify_resp.status(), StatusCode::OK);
+    let verify_sse = body(verify_resp).await;
+    assert!(!verify_sse.contains("tvly-super-secret-verify-key"));
+    {
+        let seen = grounder.seen_byok.lock().unwrap();
+        assert!(seen.len() >= 2);
+        for entry in seen.iter().skip(1) {
+            let cfg = entry.as_ref().expect("tavily byok passed on verify turn");
+            assert_eq!(cfg.provider, SearchProvider::Tavily);
+            assert_eq!(cfg.api_key, "tvly-super-secret-verify-key");
+            assert!(cfg.deep, "verify turns must request Tavily advanced depth");
+        }
+        let recorded = mock.requests.lock().unwrap();
+        for m in &recorded.last().unwrap().messages {
+            assert!(!m.content.contains("tvly-super-secret-verify-key"));
         }
     }
 

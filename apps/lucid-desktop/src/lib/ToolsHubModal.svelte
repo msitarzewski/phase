@@ -97,6 +97,8 @@
   type ChromeBrowserMode = "visible" | "persistent" | "attach" | "headless";
 
   const CHROME_DEVTOOLS_PRESET_ID = "preset-chrome-devtools";
+  const TAVILY_MCP_PRESET_ID = "preset-tavily-mcp";
+  const TAVILY_MCP_URL = "https://mcp.tavily.com/mcp/";
   // Pinned, never @latest: npx would otherwise run whatever was published last.
   // 1.16.0 accepts every flag below; check them before moving the pin.
   const CHROME_DEVTOOLS_MCP_PACKAGE = "chrome-devtools-mcp@1.16.0";
@@ -1059,6 +1061,58 @@
     }
   }
 
+  let hasTavilyMcp = $derived(
+    snapshot.state.mcp_servers.some(
+      (s) =>
+        s.id === TAVILY_MCP_PRESET_ID ||
+        (s.url ?? "").trim().toLowerCase().startsWith("https://mcp.tavily.com/"),
+    ),
+  );
+
+  async function addTavilyMcpPreset() {
+    if (busy || snapshot.mcp_locked_by_tor || hasTavilyMcp) return;
+    clearFeedback();
+    busy = true;
+    try {
+      const next = await toolsHubApi.saveMcpServer({
+        id: TAVILY_MCP_PRESET_ID,
+        name: "Tavily",
+        transport: "http",
+        command: "",
+        args: [],
+        env: {},
+        url: TAVILY_MCP_URL,
+        headers: {},
+        oauth_client_id: null,
+        enabled: true,
+        discovered_tools: [],
+        last_status: null,
+        protocol_version: null,
+        server_instructions: null,
+        tools_cache_ttl_ms: null,
+      });
+      onUpdate(next);
+      testingServerId = TAVILY_MCP_PRESET_ID;
+      try {
+        const probed = await toolsHubApi.testMcpServer(TAVILY_MCP_PRESET_ID);
+        onUpdate(probed);
+        statusNotice = "Tavily MCP connected (Search, Extract, Crawl, Map, Research).";
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await refreshAfterMcpError();
+        statusNotice = msg.toLowerCase().includes("sign in") || msg.includes("401")
+          ? "Tavily MCP added — click Sign in (OAuth) or Edit to add your Tavily API key."
+          : `Tavily MCP added. ${msg}`;
+      } finally {
+        testingServerId = null;
+      }
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function testMcpServer(serverId: string, signedIn = false) {
     clearFeedback();
     testingServerId = serverId;
@@ -1981,6 +2035,16 @@
             MCP 2026-07-28 engine (local stdio &amp; Streamable HTTP, automatic fallback to legacy MCP servers).
           </span>
           <div class="bar-actions">
+            {#if !hasTavilyMcp}
+              <button
+                class="ghost small"
+                onclick={() => void addTavilyMcpPreset()}
+                disabled={busy || snapshot.mcp_locked_by_tor}
+                title="Add Tavily remote MCP (Search, Extract, Crawl, Map, Research) via OAuth or API key"
+              >
+                + Tavily MCP
+              </button>
+            {/if}
             <button
               class="ghost small"
               onclick={scanExternalMcp}

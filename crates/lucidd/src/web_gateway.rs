@@ -113,6 +113,7 @@ const MAX_EXPLICIT_FETCH_URLS: usize = 2;
 const DDG_HTML_SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 const BRAVE_WEB_SEARCH_API_URL: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_SEARCH_API_URL: &str = "https://api.tavily.com/search";
+const TAVILY_EXTRACT_API_URL: &str = "https://api.tavily.com/extract";
 const MAX_BYOK_KEY_BYTES: usize = 256;
 const WIKIPEDIA_SEARCH_API_URL: &str = "https://en.wikipedia.org/w/api.php";
 const HN_ALGOLIA_SEARCH_API_URL: &str = "https://hn.algolia.com/api/v1/search";
@@ -344,6 +345,8 @@ pub enum SearchProvider {
 pub struct ByokSearchConfig {
     pub provider: SearchProvider,
     pub api_key: String,
+    /// True on fact-check / verification turns (requests deeper search/extract).
+    pub deep: bool,
 }
 
 impl std::fmt::Debug for ByokSearchConfig {
@@ -351,6 +354,7 @@ impl std::fmt::Debug for ByokSearchConfig {
         f.debug_struct("ByokSearchConfig")
             .field("provider", &self.provider)
             .field("api_key", &"<redacted>")
+            .field("deep", &self.deep)
             .finish()
     }
 }
@@ -1416,7 +1420,7 @@ async fn chat(
         Ok(query) => query.flatten(),
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search query."),
     };
-    let byok_search = match extract_byok_search_config(&headers) {
+    let mut byok_search = match extract_byok_search_config(&headers) {
         Ok(cfg) => cfg,
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid search API key header."),
     };
@@ -1494,6 +1498,9 @@ async fn chat(
         || web_grounding_plan
             .as_ref()
             .is_some_and(|p| p.is_verification);
+    if let Some(cfg) = byok_search.as_mut() {
+        cfg.deep = is_verification_turn;
+    }
     if let Some(plan) = web_grounding_plan.as_ref() {
         let web_deadline = deadline.min(Instant::now() + WEB_GROUNDING_BUDGET);
         match timeout_at(web_deadline, state.web_lookup_slots.acquire()).await {
@@ -4805,6 +4812,7 @@ fn extract_byok_search_config(
     Ok(Some(ByokSearchConfig {
         provider,
         api_key: key,
+        deep: false,
     }))
 }
 
@@ -4899,7 +4907,61 @@ async fn search_brave_with_key(query: &str, api_key: &str) -> ByokSearchOutcome 
     }
 }
 
-async fn search_tavily_with_key(query: &str, api_key: &str) -> ByokSearchOutcome {
+fn tavily_search_request_body(query: &str, deep: bool) -> Value {
+    json!({
+        "query": query,
+        "max_results": if deep { 6 } else { 4 },
+        "search_depth": if deep { "advanced" } else { "basic" },
+        "include_answer": false
+    })
+}
+
+fn tavily_extract_request_body(urls: &[String], deep: bool) -> Value {
+    json!({
+        "urls": urls,
+        "extract_depth": if deep { "advanced" } else { "basic" },
+        "format": "text",
+        "include_images": false
+    })
+}
+
+fn extract_tavily_extract_results(
+    raw_json: &str,
+    max_results: usize,
+) -> Vec<(String, String, String)> {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(items) = val.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(url_str) = item.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(parsed) = validate_gateway_web_url(url_str) else {
+            continue;
+        };
+        let raw_content = item
+            .get("raw_content")
+            .and_then(Value::as_str)
+            .map(|d| strip_html_to_text(d, 1_600))
+            .unwrap_or_default();
+        if raw_content.is_empty() {
+            continue;
+        }
+        let host = parsed.host_str().unwrap_or("Extracted page");
+        let title = sanitize_plain_line(host, 120);
+        out.push((title, parsed.as_str().to_owned(), raw_content));
+        if out.len() >= max_results {
+            break;
+        }
+    }
+    out
+}
+
+async fn search_tavily_with_key(query: &str, api_key: &str, deep: bool) -> ByokSearchOutcome {
     let key = api_key.trim();
     if key.is_empty() {
         return ByokSearchOutcome::Empty;
@@ -4913,16 +4975,12 @@ async fn search_tavily_with_key(query: &str, api_key: &str) -> ByokSearchOutcome
     let Ok(client) = build_pinned_gateway_web_client("api.tavily.com", &addrs) else {
         return ByokSearchOutcome::Unavailable;
     };
+    let max_results = if deep { 6 } else { 4 };
     let Ok(resp) = client
         .post(url)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
         .header(reqwest::header::ACCEPT, "application/json")
-        .json(&json!({
-            "query": query,
-            "max_results": 4,
-            "search_depth": "basic",
-            "include_answer": false
-        }))
+        .json(&tavily_search_request_body(query, deep))
         .send()
         .await
     else {
@@ -4933,7 +4991,72 @@ async fn search_tavily_with_key(query: &str, api_key: &str) -> ByokSearchOutcome
             let Ok(body) = read_bounded_web_text(resp).await else {
                 return ByokSearchOutcome::Unavailable;
             };
-            let hits = extract_tavily_results(&body, 4);
+            let hits = extract_tavily_results(&body, max_results);
+            if hits.is_empty() {
+                ByokSearchOutcome::Empty
+            } else {
+                ByokSearchOutcome::Hits(hits)
+            }
+        }
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            ByokSearchOutcome::InvalidKey
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => ByokSearchOutcome::RateLimited,
+        _ => ByokSearchOutcome::Unavailable,
+    }
+}
+
+async fn extract_tavily_with_key(
+    urls: &[reqwest::Url],
+    api_key: &str,
+    deep: bool,
+) -> ByokSearchOutcome {
+    let key = api_key.trim();
+    if key.is_empty() || urls.is_empty() {
+        return ByokSearchOutcome::Empty;
+    }
+    // Never forward private/LAN/metadata URLs to Tavily: every target host must
+    // resolve exclusively to public IPs before leaving this gateway.
+    let mut public_urls = Vec::new();
+    for target in urls.iter().take(2) {
+        let Some(host) = target.host_str() else {
+            continue;
+        };
+        if resolve_gateway_public_host(host.to_owned(), 443)
+            .await
+            .is_ok()
+        {
+            public_urls.push(target.as_str().to_owned());
+        }
+    }
+    if public_urls.is_empty() {
+        return ByokSearchOutcome::Empty;
+    }
+    let Ok(endpoint) = reqwest::Url::parse(TAVILY_EXTRACT_API_URL) else {
+        return ByokSearchOutcome::Unavailable;
+    };
+    let Ok(addrs) = resolve_gateway_public_host("api.tavily.com".to_owned(), 443).await else {
+        return ByokSearchOutcome::Unavailable;
+    };
+    let Ok(client) = build_pinned_gateway_web_client("api.tavily.com", &addrs) else {
+        return ByokSearchOutcome::Unavailable;
+    };
+    let Ok(resp) = client
+        .post(endpoint)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(&tavily_extract_request_body(&public_urls, deep))
+        .send()
+        .await
+    else {
+        return ByokSearchOutcome::Unavailable;
+    };
+    match resp.status() {
+        reqwest::StatusCode::OK => {
+            let Ok(body) = read_bounded_web_text(resp).await else {
+                return ByokSearchOutcome::Unavailable;
+            };
+            let hits = extract_tavily_extract_results(&body, public_urls.len());
             if hits.is_empty() {
                 ByokSearchOutcome::Empty
             } else {
@@ -4971,6 +5094,7 @@ impl WebGrounder for LiveWebGrounder {
         let mut provider_label: Option<String> = None;
         let explicit_urls = extract_explicit_https_urls(user_prompt);
 
+        let mut failed_urls = Vec::new();
         for url in &explicit_urls {
             if let Ok((title, final_url, text)) =
                 timeout(Duration::from_millis(3_500), fetch_public_page(url.clone()))
@@ -4990,10 +5114,57 @@ impl WebGrounder for LiveWebGrounder {
                 context.push_str(&format!(
                     "[Fetched Page] {title}\nURL: {final_url}\nExcerpt: {text}\n\n"
                 ));
+            } else {
+                failed_urls.push(url.clone());
             }
         }
         if !sources.is_empty() {
             provider_label = Some("Fetched".to_owned());
+        }
+        // When direct HTML fetch fails (e.g. JS-rendered SPA or bot wall) and the
+        // user supplied a Tavily BYOK key, fall back to Tavily /extract cleanly.
+        if !failed_urls.is_empty() {
+            if let Some(cfg) = byok.filter(|c| c.provider == SearchProvider::Tavily) {
+                match timeout(
+                    Duration::from_millis(4_500),
+                    extract_tavily_with_key(&failed_urls, &cfg.api_key, cfg.deep),
+                )
+                .await
+                .unwrap_or(ByokSearchOutcome::Unavailable)
+                {
+                    ByokSearchOutcome::Hits(extracted) => {
+                        for (title, url_str, text) in extracted {
+                            let host = reqwest::Url::parse(&url_str)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                                .unwrap_or_default();
+                            sources.push(WebSource {
+                                title: title.clone(),
+                                url: url_str.clone(),
+                                host,
+                                kind: "fetch".to_owned(),
+                            });
+                            context.push_str(&format!(
+                                "[Extracted via Tavily] {title}\nURL: {url_str}\nExcerpt: {text}\n\n"
+                            ));
+                        }
+                        provider_label = Some("Tavily".to_owned());
+                    }
+                    ByokSearchOutcome::InvalidKey => {
+                        notice = Some(
+                            "Tavily rejected your API key (check Key) — fell back to built-in public search."
+                                .to_owned(),
+                        );
+                    }
+                    ByokSearchOutcome::RateLimited => {
+                        notice = Some(
+                            "Your Tavily key hit its rate limit — fell back to built-in public search."
+                                .to_owned(),
+                        );
+                    }
+                    ByokSearchOutcome::Unavailable | ByokSearchOutcome::Empty => {}
+                }
+            }
         }
 
         // If the user explicitly supplied HTTPS URL(s) and we fetched them cleanly,
@@ -5019,7 +5190,9 @@ impl WebGrounder for LiveWebGrounder {
                 };
                 let outcome = match cfg.provider {
                     SearchProvider::Brave => search_brave_with_key(&query, &cfg.api_key).await,
-                    SearchProvider::Tavily => search_tavily_with_key(&query, &cfg.api_key).await,
+                    SearchProvider::Tavily => {
+                        search_tavily_with_key(&query, &cfg.api_key, cfg.deep).await
+                    }
                 };
                 match outcome {
                     ByokSearchOutcome::Hits(h) => {
@@ -5821,5 +5994,40 @@ mod tests {
             decode_html_entities("&#8216;test&#8217; &amp; &#8220;ok&#8221;"),
             "\u{2018}test\u{2019} & \u{201C}ok\u{201D}"
         );
+    }
+
+    #[test]
+    fn web_gateway_tavily_advanced_verify_and_extract_parser() {
+        let basic = tavily_search_request_body("test query", false);
+        assert_eq!(basic["search_depth"], "basic");
+        assert_eq!(basic["max_results"], 4);
+
+        let deep = tavily_search_request_body("test query", true);
+        assert_eq!(deep["search_depth"], "advanced");
+        assert_eq!(deep["max_results"], 6);
+
+        let extract_body =
+            tavily_extract_request_body(&["https://phasebased.net/".to_owned()], true);
+        assert_eq!(extract_body["extract_depth"], "advanced");
+        assert_eq!(extract_body["format"], "text");
+        assert_eq!(extract_body["include_images"], false);
+
+        let payload = json!({
+            "results": [
+                {"url": "https://169.254.169.254/latest/meta-data", "raw_content": "secret"},
+                {"url": "http://insecure.example/page", "raw_content": "http only"},
+                {"url": "https://phasebased.net/docs", "raw_content": "Phase LUCID runs verified distributed AI."},
+                {"url": "https://empty.example/page", "raw_content": "   "}
+            ],
+            "failed_results": [
+                {"url": "https://blocked.example/", "error": "403"}
+            ]
+        })
+        .to_string();
+        let hits = extract_tavily_extract_results(&payload, 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "phasebased.net");
+        assert_eq!(hits[0].1, "https://phasebased.net/docs");
+        assert!(hits[0].2.contains("verified distributed AI"));
     }
 }
