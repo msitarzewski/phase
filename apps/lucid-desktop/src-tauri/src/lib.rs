@@ -21,6 +21,7 @@ mod chat_store;
 mod lumen;
 mod mcp_extensions;
 mod tools_hub;
+use tools_hub::mcp_mrtr;
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -472,6 +473,7 @@ struct AppController {
     /// Rust-side record of model tool calls and approvals that gates every
     /// `execute_chat_tool` IPC call.
     tool_calls: tools_hub::ToolCallAuthority,
+    pending_mrtr: mcp_mrtr::PendingMrtrStore,
     lumen_job: lumen::JobSlot,
     capability_job: lumen::JobSlot,
     capability_cancels: capabilities::EarlyCancels,
@@ -761,6 +763,7 @@ impl AppController {
             http,
             active_chat: Mutex::new(None),
             tool_calls: tools_hub::ToolCallAuthority::default(),
+            pending_mrtr: mcp_mrtr::PendingMrtrStore::default(),
             lumen_job: lumen::JobSlot::default(),
             capability_job: lumen::JobSlot::default(),
             capability_cancels: capabilities::EarlyCancels::default(),
@@ -5455,6 +5458,8 @@ pub fn run() {
             tools_hub::execute_chat_tool,
             mcp_extensions::read_mcp_resource,
             mcp_extensions::get_mcp_prompt,
+            mcp_mrtr::resume_mcp_tool_call,
+            mcp_mrtr::discard_mcp_tool_call,
             restart_daemon,
             get_cluster_status,
             preview_cluster_plan,

@@ -41,6 +41,7 @@
     displayProviderName,
     evidenceVerificationLabel,
     extractLeakedReActToolCall,
+    finishMcpToolCall,
     formatProvenanceToolsBadge,
     formatToolArguments,
     heldChatFileBytes,
@@ -91,6 +92,15 @@
     type ToolArgsPreview,
     type ToolsHubSnapshot,
   } from "./chatClient";
+  import {
+    MCP_TEXT_LIMIT,
+    buildMcpResponses,
+    normalizeMcpForms,
+    type McpAction,
+    type McpForm,
+    type McpInputRequired,
+    type McpResponses,
+  } from "./mcpElicitation";
   import { generateImage, lumenApi, type LumenStatus, type LumenResult } from "./lumenClient";
   import { encodeBase64 } from "./capabilityArtifacts";
   import { formatBytes } from "./format";
@@ -708,6 +718,17 @@
   let toolsModalTab = $state<"prompt" | "builtins" | "skills" | "mcp">("builtins");
   let expandedToolOutputs = $state<Record<string, boolean>>({});
   let pendingApproval = $state<PendingApproval | null>(null);
+  let pendingMcp = $state<{
+    source: string;
+    round: number;
+    forms: McpForm[];
+    requestsRoots: boolean;
+    error?: string;
+    resolve: (answer: McpResponses | null) => void;
+  } | null>(null);
+  let mcpInProgress = $state(false);
+  let threadSwitchBlocked = $derived(busy && (!mcpInProgress || stopping));
+  let afterMcpStop: (() => void) | undefined;
   let confirmingAlways = $state(false);
   let sessionApprovedTools = $state<Set<string>>(new Set());
 
@@ -2332,6 +2353,7 @@
       pendingApproval = null;
     }
     pendingSpillover?.resolve(false);
+    pendingMcp?.resolve(null);
     activeRequest?.abort();
   });
 
@@ -2374,6 +2396,7 @@
     void lastMessage?.toolActivities?.length;
     void lastMessage?.capabilityArtifacts?.length;
     void pendingApproval;
+    void pendingMcp;
     void pendingSpillover;
     if (!messageList || !followReply) return;
 
@@ -2469,8 +2492,16 @@
   /** Bumped by every thread switch; a load that finishes after another switch is dropped. */
   let threadLoad = 0;
 
+  // Wait for the old turn's cleanup (including any history write) before
+  // changing currentThreadId. A late continuation never belongs to the new chat.
+  function switchAfterMcpStop(next: () => void) {
+    if (!mcpInProgress || stopping) return;
+    afterMcpStop = next;
+    stop();
+  }
+
   async function openThread(threadId: string) {
-    if (busy) return;
+    if (busy) return switchAfterMcpStop(() => void openThread(threadId));
     const load = ++threadLoad;
     try {
       const loaded = await chatHistoryApi.loadThread(threadId);
@@ -2569,7 +2600,7 @@
   }
 
   function startNewChat() {
-    if (busy) return;
+    if (busy) return switchAfterMcpStop(startNewChat);
     threadLoad += 1;
     messages = [];
     clearComposerAttachments();
@@ -2596,9 +2627,37 @@
       pendingApproval = null;
     }
     pendingSpillover?.resolve(false);
+    pendingMcp?.resolve(null);
     if (!activeRequest) return;
     stopping = true;
     activeRequest.abort();
+  }
+
+  function requestMcpInput(input: McpInputRequired, source: string): Promise<McpResponses | null> {
+    const forms = normalizeMcpForms(input);
+    followReply = true;
+    return new Promise((resolve) => {
+      pendingMcp = {
+        source,
+        round: input.round_trip_count,
+        forms,
+        requestsRoots: input.requests_roots,
+        resolve: (answer) => {
+          pendingMcp = null;
+          resolve(answer);
+        },
+      };
+    });
+  }
+
+  function answerMcpInput(action: McpAction) {
+    const card = pendingMcp;
+    if (!card) return;
+    try {
+      card.resolve(buildMcpResponses(card.forms, card.requestsRoots, action));
+    } catch (err) {
+      card.error = err instanceof Error ? err.message : "Check the input values.";
+    }
   }
 
   /** Why the card asks, after its source. */
@@ -3458,12 +3517,21 @@
                   }) };
                 }
               } else {
-                execResult = await toolsHubApi.executeTool(call.function.name, runArgs ?? {}, {
+                const result = await toolsHubApi.executeTool(call.function.name, runArgs ?? {}, {
                   requestId: reply.request_id,
                   callId: call.id || null,
                   approvalGrant,
                   threadId: currentThreadId,
                 });
+                mcpInProgress = Boolean(result.input_required);
+                const finished = await finishMcpToolCall(result, request.signal, requestMcpInput)
+                  .finally(() => { mcpInProgress = false; });
+                if (!finished) {
+                  updateActivity({ status: "denied", output: "Cancelled." });
+                  cancelled = true;
+                  break;
+                }
+                execResult = finished;
               }
               updateActivity({
                 status: execResult.ok ? "done" : execResult.denied ? "denied" : "error",
@@ -3474,6 +3542,11 @@
                 ? execResult.output
                 : `Tool error: ${execResult.output}`;
             } catch (toolErr) {
+              if (request.signal.aborted) {
+                updateActivity({ status: "denied", output: "Cancelled." });
+                cancelled = true;
+                break;
+              }
               const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
               updateActivity({
                 status: "error",
@@ -3532,6 +3605,9 @@
         busy = false;
         stopping = false;
         void refreshCapabilities();
+        const next = afterMcpStop;
+        afterMcpStop = undefined;
+        next?.();
       }
     }
   }
@@ -4090,7 +4166,7 @@
     {#if publicPoolLock}
       <div class="vision-switch-banner" role="status">
         <span>{publicPoolLock}</span>
-        <button type="button" class="primary small" onclick={startNewChat} disabled={busy}>New chat</button>
+        <button type="button" class="primary small" onclick={startNewChat} disabled={threadSwitchBlocked}>New chat</button>
       </div>
     {/if}
     {#if compacting || contextNotice}
@@ -4655,7 +4731,7 @@
                   type="button"
                   class="sidebar-menu-item"
                   role="menuitem"
-                  disabled={busy}
+                  disabled={threadSwitchBlocked}
                   onclick={() => {
                     showSidebarMenu = false;
                     startNewChat();
@@ -4935,7 +5011,7 @@
                     type="button"
                     class="thread-main"
                     onclick={() => openThread(thread.id)}
-                    disabled={busy}
+                    disabled={threadSwitchBlocked}
                     title={thread.title}
                   >
                     <span class="thread-title truncate">{thread.title}</span>
@@ -5072,7 +5148,7 @@
               startNewChat();
               requestAnimationFrame(() => textareaEl?.focus());
             }}
-            disabled={busy || (messages.length === 0 && !draft)}
+            disabled={threadSwitchBlocked || (messages.length === 0 && !draft)}
             title="New chat (Cmd+N)"
             aria-label="New chat"
           >
@@ -5551,7 +5627,7 @@
                 {/if}
               {/if}
 
-              {#if message.status === "streaming" && (!message.content || message.statusMessage)}
+              {#if message.status === "streaming" && !pendingMcp && (!message.content || message.statusMessage)}
                 <div class="thinking-row" role="status">
                   <span class="thinking-dots" aria-hidden="true">
                     <span></span><span></span><span></span>
@@ -5799,6 +5875,86 @@
                 </div>
               {/if}
             </div>
+          {/if}
+
+          {#if pendingMcp}
+            <form
+              class="approval-card mcp-input-card"
+              aria-labelledby="mcp-input-title"
+              autocomplete="off"
+              onsubmit={(event) => {
+                event.preventDefault();
+                answerMcpInput("accept");
+              }}
+            >
+              <div class="approval-head" role="status">
+                <div>
+                  <strong id="mcp-input-title">MCP input requested</strong>
+                  <span class="tool-src"><bdi>{pendingMcp.source}</bdi> · Round {pendingMcp.round} of 3 · 5-minute limit</span>
+                </div>
+              </div>
+              {#if pendingMcp.forms.length}
+                <span class="tool-src">Your answers go to this server. Never enter passwords or API keys.</span>
+                <div class="mcp-fields">
+                  {#each pendingMcp.forms as form (form.id)}
+                    <fieldset>
+                      <legend><bdi>{form.message}</bdi></legend>
+                      {#if form.title}<strong><bdi>{form.title}</bdi></strong>{/if}
+                      {#if form.description}<div class="tool-src"><bdi>{form.description}</bdi></div>{/if}
+                      {#each form.fields as field (field.key)}
+                        <label>
+                          <span class="mcp-label">
+                            <bdi>{field.label}</bdi>
+                            {#if field.label.toLowerCase() !== field.key.toLowerCase()}<code>(<bdi>{field.key}</bdi>)</code>{/if}
+                            {#if field.required}<span class="tool-src">Required</span>{/if}
+                          </span>
+                          {#if field.description}<span class="tool-src"><bdi>{field.description}</bdi></span>{/if}
+                          {#if field.enum}
+                            <select bind:value={field.value} required={field.required}>
+                              <option value={undefined}>Choose an option…</option>
+                              {#each field.enum as option}
+                                <option value={option}>{option}</option>
+                              {/each}
+                            </select>
+                          {:else if field.type === "boolean"}
+                            <input
+                              type="checkbox"
+                              checked={field.value === true}
+                              onchange={(event) => (field.value = event.currentTarget.checked)}
+                            />
+                          {:else if field.type === "string"}
+                            <input type="text" maxlength={MCP_TEXT_LIMIT} bind:value={field.value} required={field.required} />
+                          {:else}
+                            <input
+                              type="number"
+                              step={field.type === "integer" ? 1 : "any"}
+                              bind:value={field.value}
+                              required={field.required}
+                            />
+                          {/if}
+                        </label>
+                      {/each}
+                    </fieldset>
+                  {/each}
+                </div>
+              {/if}
+              {#if pendingMcp.requestsRoots}
+                <div class="approval-warning-box">
+                  <p class="approval-warning-text">
+                    Submit shares the paths of your approved folders with this server.
+                    Decline or Cancel shares no paths.
+                  </p>
+                </div>
+              {/if}
+              {#if pendingMcp.error}
+                <span class="danger-text" role="alert">{pendingMcp.error}</span>
+              {/if}
+              <div class="approval-actions">
+                <button type="submit" class="primary small">Submit</button>
+                <button type="button" class="ghost small" onclick={() => answerMcpInput("decline")}>Decline</button>
+                <button type="button" class="ghost small" onclick={() => answerMcpInput("cancel")}>Cancel</button>
+              </div>
+            </form>
           {/if}
 
           {#if pendingSpillover}
@@ -8848,6 +9004,69 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
+  }
+
+  .mcp-input-card {
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+
+  .mcp-fields {
+    max-height: min(42vh, 460px);
+    overflow-y: auto;
+    padding: 3px;
+  }
+
+  .mcp-label {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: baseline;
+  }
+
+  .mcp-input-card fieldset {
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+    border: 0;
+  }
+
+  .mcp-input-card fieldset + fieldset {
+    margin-top: 15px;
+  }
+
+  .mcp-input-card legend {
+    padding: 0;
+    white-space: pre-wrap;
+    font-weight: 560;
+  }
+
+  .mcp-input-card label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 10px;
+  }
+
+  .mcp-input-card label:has(input[type="checkbox"]) {
+    display: grid;
+    grid-template-columns: auto 1fr;
+  }
+
+  .mcp-input-card input[type="checkbox"] {
+    grid-area: 1 / 1 / span 2;
+    align-self: start;
+    accent-color: var(--accent);
+  }
+
+  .mcp-input-card select {
+    min-width: 0;
+    padding: 8px 11px;
+    font: inherit;
+    color: inherit;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
   }
 
   .spillover-card {
