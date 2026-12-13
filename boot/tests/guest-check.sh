@@ -36,3 +36,18 @@ printf 'Authorization: Bearer %s\n' "$(cat control)" |
 awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat
 echo "PHASE_BOOT: no failed systemd units, target disk writes=0"
 echo "PHASE_BOOT: local WASM 17 + 25 = 42, Receipt verified: true"
+if grep -qw 'phase\.livechat=1' /proc/cmdline && ! grep -qw 'phase\.mode=private' /proc/cmdline; then
+    chat_body='{"model":"auto","messages":[{"role":"user","content":"Reply with only the number 42."}],"max_tokens":32}'
+    sse=$(curl -fsS --max-time 60 -H 'Content-Type: application/json' \
+        --data "$chat_body" https://chat.phasebased.net/api/gateway/chat)
+    summary=$(printf '%s\n' "$sse" | sed -n 's/^data: //p' | jq -sr '
+        def text: [ .[] | .token // empty ] | join("");
+        (map(select(.done == true)) | last) as $done |
+        select($done != null and ($done.error // null) == null) |
+        select($done.verification == "receipt_verified") |
+        select((text | test("(^|[^0-9])42([^0-9]|$)"))) |
+        "model=\($done.model) verification=\($done.verification) latency_ms=\($done.latency_ms // 0) answer=42"
+    ')
+    [ -n "$summary" ]
+    echo "PHASE_BOOT: live LUCID public chat $summary"
+fi

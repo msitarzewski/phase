@@ -30,6 +30,7 @@ parse_cmdline() {
     PHASE_PROVIDER=
     PHASE_BOOTSTRAP=
     PHASE_DEMO=
+    PHASE_LIVECHAT=
     PHASE_CHANNEL=stable
     PHASE_CONSOLES=
     if [ "$#" -eq 0 ]; then
@@ -58,8 +59,10 @@ parse_cmdline() {
             phase.cache=false|phase.cache=disabled) cache=false ;;
             phase.channel=stable|phase.channel=testing|phase.channel=nightly)
                 PHASE_CHANNEL=${param#phase.channel=} ;;
-            phase.bootstrap=?*) PHASE_BOOTSTRAP=${param#phase.bootstrap=} ;;
+            phase.bootstrap=?*)
+                PHASE_BOOTSTRAP="${PHASE_BOOTSTRAP:+$PHASE_BOOTSTRAP }${param#phase.bootstrap=}" ;;
             phase.demo=1) PHASE_DEMO=1 ;;
+            phase.livechat=1) PHASE_LIVECHAT=1 ;;
             phase.provider=*) PHASE_PROVIDER=${param#phase.provider=} ;;
             phase.mode=*|phase.cache=*|phase.nowrite=*|phase.channel=*) return 1 ;;
             console=?*) PHASE_CONSOLES="${PHASE_CONSOLES:+$PHASE_CONSOLES }$param" ;;
@@ -69,6 +72,7 @@ parse_cmdline() {
     if [ "$PHASE_MODE" = private ]; then
         PHASE_PROVIDER=
         PHASE_BOOTSTRAP=
+        PHASE_LIVECHAT=
     else
         PHASE_NOWRITE=$nowrite
         [ "$nowrite" = true ] || PHASE_CACHE=$cache
@@ -135,12 +139,28 @@ setup_network() {
 }
 
 run_discovery() {
-    # The current discovery client is DHT-only. Never fall back to DHT on LAN.
-    [ "$PHASE_MODE" = internet ] || return 1
+    # Internet mode runs HTTPS-only DHT discovery. Local mode only uses DHT
+    # when an explicit local bootstrap peer is configured (never public DHT).
     set --
-    [ -z "$PHASE_BOOTSTRAP" ] || set -- --bootstrap "$PHASE_BOOTSTRAP"
+    case "$PHASE_MODE" in
+        internet) ;;
+        local)
+            [ -n "$PHASE_BOOTSTRAP" ] || return 1
+            set -- --local-provider
+            ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$PHASE_BOOTSTRAP" ]; then
+        set -f
+        # shellcheck disable=SC2086 # Multiaddrs contain no whitespace; split peers only.
+        for peer in $PHASE_BOOTSTRAP; do
+            set -- "$@" --bootstrap "$peer"
+        done
+        set +f
+    fi
     MANIFEST_URL=$(phase-discover --ephemeral "$@" --arch "$PHASE_ARCH" --channel "$PHASE_CHANNEL" \
-        --timeout 30 --quiet 2>/dev/null) && [ -n "$MANIFEST_URL" ]
+        --timeout 30 --quiet 2>/dev/null) && [ -n "$MANIFEST_URL" ] || return 1
+    echo "PHASE_BOOT: manifest discovered via DHT"
 }
 
 #------------------------------------------------------------------------------
@@ -191,6 +211,7 @@ fetch_and_boot() {
     append="$append phase.nowrite=$PHASE_NOWRITE phase.cache=$PHASE_CACHE"
     [ "$PHASE_NOWRITE" = false ] || append="$append ro"
     [ -z "$PHASE_DEMO" ] || append="$append phase.demo=1 quiet systemd.show_status=no"
+    [ -z "$PHASE_LIVECHAT" ] || append="$append phase.livechat=1"
     if [ "$PHASE_DEMO" = 1 ]; then
         awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || return 1
         echo "PHASE_BOOT: seed disk writes=0"

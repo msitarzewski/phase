@@ -47,14 +47,21 @@ SH
     chmod +x "$work/phase-discover"
     PATH=$work:$PATH
     parse_cmdline 'phase.mode=internet phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234'
-    run_discovery
+    run_discovery >/dev/null
     grep -qx -- '--bootstrap' "$work/phase-discover.args"
     grep -qx '/dns4/bootstrap.invalid/tcp/1234' "$work/phase-discover.args"
-    parse_cmdline 'phase.mode=local phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234'
-    if run_discovery; then exit 1; fi
-    parse_cmdline 'phase.mode=private phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234'
-    [ -z "$PHASE_BOOTSTRAP" ]
-    echo "PASS Internet bootstrap override and Private/Local discovery isolation"
+    if grep -qx -- '--local-provider' "$work/phase-discover.args"; then exit 1; fi
+    parse_cmdline 'phase.mode=local'
+    if run_discovery >/dev/null; then exit 1; fi
+    parse_cmdline 'phase.mode=local phase.bootstrap=/ip4/10.0.2.2/tcp/4001/p2p/12D3KooWTest'
+    run_discovery >/dev/null
+    grep -qx -- '--local-provider' "$work/phase-discover.args"
+    grep -qx -- '--bootstrap' "$work/phase-discover.args"
+    grep -qx '/ip4/10.0.2.2/tcp/4001/p2p/12D3KooWTest' "$work/phase-discover.args"
+    parse_cmdline 'phase.mode=private phase.bootstrap=/dns4/bootstrap.invalid/tcp/1234 phase.livechat=1'
+    [ -z "$PHASE_BOOTSTRAP" ] && [ -z "$PHASE_LIVECHAT" ]
+    if run_discovery >/dev/null; then exit 1; fi
+    echo "PASS Internet/Local DHT discovery policy and Private isolation"
 
     # Exercise main, replacing every system action with a log or a failure.
     read_cmdline() {

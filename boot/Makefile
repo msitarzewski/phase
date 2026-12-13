@@ -101,6 +101,7 @@ help:
 	@echo "  $(COLOR_BLUE)image$(COLOR_RESET)            - Assemble full USB image"
 	@echo "  lab              - Build pinned Linux seed, Debian 13 target and signed boot.json"
 	@echo "  demo1 / demo2    - Boot lab target directly / via local plasmd and kexec"
+	@echo "  demo3 / demo3-uefi - Automatic DHT discovery + kexec (direct / EDK2 UEFI)"
 	@echo "  check-rtc        - Require seed rejection with a pre-2025 RTC"
 	@echo "  make lab demo1 demo2 ARCH=x86_64   # or ARCH=arm64"
 	@echo "  Lab needs Docker, QEMU, mtools, Python 3, Cargo, ar and xz."
@@ -601,7 +602,7 @@ vm-pack:
 		-t phase-boot-pack:$(ARCH) - < scripts/Dockerfile.vm
 
 LAB_PORT ?= 18080
-.PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 check-rtc
+.PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 demo3 demo3-uefi check-rtc
 lab-kernel:
 	@scripts/download-kernel.sh --vm --arch $(ARCH) --output "$(LAB)/kernel"
 
@@ -617,6 +618,6 @@ lab-provider:
 	@CARGO_TARGET_DIR="$(abspath $(BUILD_DIR)/host)" cargo build --locked -p plasm --bin plasmd
 endif
 
-demo2 check-rtc: lab-provider
-demo1 demo2 check-rtc:
+demo2 demo3 demo3-uefi check-rtc: lab-provider
+demo1 demo2 demo3 demo3-uefi check-rtc:
 	@PLASMD="$(PLASMD)" LAB_PORT=$(LAB_PORT) tests/qemu-smoke.sh $@ $(ARCH) "$(LAB)"
