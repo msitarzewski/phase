@@ -33,6 +33,15 @@ OUTPUT=""
 SIZE="4G"
 ESP_SIZE="256M"
 SEED_SIZE="1G"
+ROOTLESS_ESP=false
+KERNEL_PATH=""
+INITRAMFS_PATH=""
+EFI_LOADER_PATH=""
+BOOTSTRAP_ADDR=""
+PROVIDER_URL=""
+DEMO_FLAG=false
+LIVE_CHAT_FLAG=false
+LOADER_TIMEOUT="5"
 
 # Build artifact paths (will be set based on ARCH)
 ESP_SOURCE=""
@@ -86,6 +95,15 @@ while [[ $# -gt 0 ]]; do
         -s|--size)      SIZE="$2"; shift 2 ;;
         --esp-size)     ESP_SIZE="$2"; shift 2 ;;
         --seed-size)    SEED_SIZE="$2"; shift 2 ;;
+        --rootless-esp) ROOTLESS_ESP=true; shift ;;
+        --kernel)       KERNEL_PATH="$2"; shift 2 ;;
+        --initramfs)    INITRAMFS_PATH="$2"; shift 2 ;;
+        --efi-loader)   EFI_LOADER_PATH="$2"; shift 2 ;;
+        --bootstrap)    BOOTSTRAP_ADDR="$2"; shift 2 ;;
+        --provider)     PROVIDER_URL="$2"; shift 2 ;;
+        --demo)         DEMO_FLAG=true; shift ;;
+        --live-chat)    LIVE_CHAT_FLAG=true; shift ;;
+        --timeout)      LOADER_TIMEOUT="$2"; shift 2 ;;
         -h|--help)      usage ;;
         *)              fail "Unknown option: $1" ;;
     esac
@@ -97,6 +115,169 @@ done
 
 # Set default output if not specified
 [[ -z "$OUTPUT" ]] && OUTPUT="${BOOT_DIR}/build/phase-boot-${ARCH}.img"
+
+# Rootless GPT + FAT32 UEFI ESP image mode (works on macOS and Linux with mtools + python3)
+if [[ "$ROOTLESS_ESP" == true ]]; then
+    set -eu
+    [[ -f "$KERNEL_PATH" && -s "$KERNEL_PATH" ]] || fail "Missing --kernel: $KERNEL_PATH"
+    [[ -f "$INITRAMFS_PATH" && -s "$INITRAMFS_PATH" ]] || fail "Missing --initramfs: $INITRAMFS_PATH"
+    [[ -f "$EFI_LOADER_PATH" && -s "$EFI_LOADER_PATH" ]] || fail "Missing --efi-loader: $EFI_LOADER_PATH"
+    command -v mformat &>/dev/null || fail "mformat (mtools) not found"
+    command -v mcopy &>/dev/null || fail "mcopy (mtools) not found"
+    command -v python3 &>/dev/null || fail "python3 not found"
+
+    if [[ "$ARCH" == "arm64" ]]; then
+        efi_name="BOOTAA64.EFI"
+        serial="ttyAMA0"
+    else
+        efi_name="BOOTX64.EFI"
+        serial="ttyS0"
+    fi
+
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/phase-usb-gpt.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+
+    # Build kernel options for local bare-metal/UEFI boot.
+    local_opts="console=tty0 console=${serial},115200 phase.mode=local phase.nowrite=true ro"
+    if [[ "$DEMO_FLAG" == true ]]; then
+        local_opts="$local_opts quiet systemd.show_status=no phase.demo=1"
+    fi
+    if [[ "$LIVE_CHAT_FLAG" == true ]]; then
+        local_opts="$local_opts phase.livechat=1"
+    fi
+    if [[ -n "$BOOTSTRAP_ADDR" ]]; then
+        local_opts="$local_opts phase.bootstrap=$BOOTSTRAP_ADDR"
+    elif [[ -n "$PROVIDER_URL" ]]; then
+        local_opts="$local_opts phase.provider=$PROVIDER_URL"
+    fi
+
+    cat > "$stage/loader.conf" <<EOF
+default local.conf
+timeout ${LOADER_TIMEOUT}
+console-mode max
+EOF
+    cat > "$stage/local.conf" <<EOF
+title Phase Boot — Local (No-Write RAM)
+linux /vmlinuz-${ARCH}
+initrd /initramfs-${ARCH}.img
+options ${local_opts}
+EOF
+    cat > "$stage/private.conf" <<EOF
+title Phase Boot — Private Mode (Offline Recovery)
+linux /vmlinuz-${ARCH}
+initrd /initramfs-${ARCH}.img
+options console=tty0 console=${serial},115200 phase.mode=private phase.cache=false phase.nowrite=true ro
+EOF
+
+    export TZ=UTC LC_ALL=C
+    esp_img="$stage/esp.fat32"
+    # 262144 sectors * 512 = 128 MiB FAT32 EFI System Partition
+    mformat -i "$esp_img" -C -F -T 262144 -N 50484153 -v PHASE_ESP ::
+    mmd -i "$esp_img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
+    mcopy -i "$esp_img" "$EFI_LOADER_PATH" "::/EFI/BOOT/${efi_name}"
+    mcopy -i "$esp_img" "$stage/loader.conf" ::/loader/
+    mcopy -i "$esp_img" "$stage/local.conf" "$stage/private.conf" ::/loader/entries/
+    mcopy -i "$esp_img" "$KERNEL_PATH" "::/vmlinuz-${ARCH}"
+    mcopy -i "$esp_img" "$INITRAMFS_PATH" "::/initramfs-${ARCH}.img"
+
+    mkdir -p "$(dirname "$OUTPUT")"
+    python3 - "$esp_img" "$OUTPUT" <<'PYTHON'
+import hashlib, os, struct, sys, uuid, zlib
+from pathlib import Path
+
+esp_path = Path(sys.argv[1])
+out_path = Path(sys.argv[2])
+
+SECTOR = 512
+FIRST_LBA = 2048
+ESP_SECTORS = esp_path.stat().st_size // SECTOR
+if esp_path.stat().st_size != ESP_SECTORS * SECTOR:
+    sys.exit("ESP image is not sector-aligned")
+LAST_LBA = FIRST_LBA + ESP_SECTORS - 1
+BACKUP_ENTRIES_LBA = LAST_LBA + 1
+BACKUP_HEADER_LBA = BACKUP_ENTRIES_LBA + 32
+TOTAL_SECTORS = BACKUP_HEADER_LBA + 1
+
+def guid_bytes(text):
+    return uuid.UUID(text).bytes_le
+
+epoch = os.environ.get("SOURCE_DATE_EPOCH", "0").encode()
+disk_guid = uuid.UUID(bytes=hashlib.sha256(b"phase-boot-disk-guid:" + epoch).digest()[:16]).bytes_le
+part_guid = uuid.UUID(bytes=hashlib.sha256(b"phase-boot-esp-guid:" + epoch).digest()[:16]).bytes_le
+esp_type_guid = guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+
+# Protective MBR (LBA 0)
+mbr = bytearray(SECTOR)
+mbr_sectors = min(TOTAL_SECTORS - 1, 0xFFFFFFFF)
+mbr[446:462] = struct.pack("<BBBBBBBBII", 0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF, 1, mbr_sectors)
+mbr[510:512] = b"\x55\xAA"
+
+# Partition Entry Array (128 entries * 128 bytes = 16384 bytes = 32 sectors)
+entries = bytearray(128 * 128)
+name_utf16 = "PHASE_ESP".encode("utf-16le").ljust(72, b"\x00")
+entries[0:128] = struct.pack(
+    "<16s16sQQQ72s",
+    esp_type_guid,
+    part_guid,
+    FIRST_LBA,
+    LAST_LBA,
+    0,
+    name_utf16,
+)
+entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
+
+def gpt_header(my_lba, alt_lba, entries_lba):
+    hdr = bytearray(SECTOR)
+    raw = struct.pack(
+        "<8sIIIIQQQQ16sQIII",
+        b"EFI PART",
+        0x00010000,
+        92,
+        0,
+        0,
+        my_lba,
+        alt_lba,
+        FIRST_LBA,
+        LAST_LBA,
+        disk_guid,
+        entries_lba,
+        128,
+        128,
+        entries_crc,
+    )
+    crc = zlib.crc32(raw) & 0xFFFFFFFF
+    hdr[0:92] = raw[:16] + struct.pack("<I", crc) + raw[20:]
+    return bytes(hdr)
+
+primary_hdr = gpt_header(1, BACKUP_HEADER_LBA, 2)
+backup_hdr = gpt_header(BACKUP_HEADER_LBA, 1, BACKUP_ENTRIES_LBA)
+
+tmp_out = out_path.with_name(out_path.name + ".tmp")
+try:
+    with tmp_out.open("wb") as out:
+        out.write(mbr)
+        out.write(primary_hdr)
+        out.write(entries)
+        out.seek(FIRST_LBA * SECTOR)
+        with esp_path.open("rb") as src:
+            while True:
+                buf = src.read(1024 * 1024)
+                if not buf:
+                    break
+                out.write(buf)
+        out.seek(BACKUP_ENTRIES_LBA * SECTOR)
+        out.write(entries)
+        out.write(backup_hdr)
+    os.replace(tmp_out, out_path)
+finally:
+    if tmp_out.exists():
+        tmp_out.unlink()
+digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+print(f"GPT UEFI USB image: {out_path} ({out_path.stat().st_size} bytes, sha256={digest})")
+PYTHON
+    ok "Rootless GPT UEFI USB image ready: $OUTPUT"
+    exit 0
+fi
 
 # Set build artifact paths
 ESP_SOURCE="${BOOT_DIR}/build/esp-${ARCH}"

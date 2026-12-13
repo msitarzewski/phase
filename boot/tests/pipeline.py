@@ -43,8 +43,13 @@ def publish(arch, port):
     if not 1 <= port <= 65535 or arch not in ("x86_64", "arm64"):
         sys.exit("Invalid lab port or architecture")
     directory = work / "provider" / "stable" / arch
-    # QEMU user networking maps this synthetic gateway to the host loopback.
-    base = f"http://10.0.2.2:{port}/stable/{arch}"
+    # Default to QEMU user networking's synthetic gateway; override LAB_HOST for LAN USB boots.
+    host = os.environ.get("LAB_HOST", "10.0.2.2").strip()
+    if not host or any(c.isspace() or c in "/?#" for c in host):
+        sys.exit("Invalid LAB_HOST")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    base = f"http://{host}:{port}/stable/{arch}"
     def utc(ts):
         return datetime.fromtimestamp(ts, timezone.utc).isoformat()
     payload = {"version": "0.1", "manifest_version": epoch, "arch": arch, "channel": "stable",

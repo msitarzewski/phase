@@ -3,7 +3,7 @@
 # reachable through /run after BusyBox frees the original initramfs.
 set -eu
 for mod in loop squashfs overlay; do
-    insmod "/lib/modules/$(uname -r)/$mod.ko"
+    [ -d "/sys/module/$mod" ] || insmod "/lib/modules/$(uname -r)/$mod.ko"
 done
 mkdir /run/lower
 losetup -r /dev/loop0 /target.squashfs

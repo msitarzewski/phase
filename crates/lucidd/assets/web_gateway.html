@@ -3529,11 +3529,22 @@ function turn(role, label, content) {
 }
 function markdownLink(str, start) {
   // Stop at the next opener even on malformed input. Runs of '[' must
-  // never cause repeated scans of the rest of the message.
-  let close = start + 1;
-  while (close < str.length && !/[\[\]\n]/.test(str[close])) close++;
-  if (close === start + 1 || !str.startsWith("](https://", close)) return null;
-  const urlStart = close + 2;
+  // never cause repeated scans of the rest of the message. Allow one
+  // balanced nested bracket pair for citation links like [[3]](https://...).
+  const labelStart = start + 1;
+  let close, urlStart;
+  if (str[labelStart] === "[") {
+    close = labelStart + 1;
+    while (close < str.length && !/[\[\]\n]/.test(str[close])) close++;
+    if (close === labelStart + 1 || !str.startsWith("]](https://", close)) return null;
+    urlStart = close + 3;
+    close += 1;
+  } else {
+    close = labelStart;
+    while (close < str.length && !/[\[\]\n]/.test(str[close])) close++;
+    if (close === labelStart || !str.startsWith("](https://", close)) return null;
+    urlStart = close + 2;
+  }
   const hostStart = urlStart + "https://".length;
   let end = hostStart;
   if (str[end] === "[") end++; // IPv6 literal
@@ -3541,7 +3552,7 @@ function markdownLink(str, start) {
   if (str[end] !== ")" || end === hostStart) return null;
   try {
     const url = new URL(str.slice(urlStart, end));
-    return {label: str.slice(start + 1, close), url, end: end + 1};
+    return {label: str.slice(labelStart, close), url, end: end + 1};
   } catch {
     return null;
   }
@@ -5799,13 +5810,24 @@ function createSpeakScanner() {
 // Links and images keep only their label. Linear: markdownLink() stops at the next '[' on
 // malformed input, so a run of '[' never rescans the rest of the line.
 function plainLinkTarget(str, start) {
-  // Non-https targets ([label](/path), [label](http://…)) with the same bounded scan.
-  let close = start + 1;
-  while (close < str.length && str[close] !== "[" && str[close] !== "]" && str[close] !== "\n") close++;
-  if (close === start + 1 || str[close] !== "]" || str[close + 1] !== "(") return null;
-  let end = close + 2;
+  // Non-https targets ([label](/path), [[1]](/path), [label](http://…)) with the same bounded scan.
+  const labelStart = start + 1;
+  let close, targetStart;
+  if (str[labelStart] === "[") {
+    close = labelStart + 1;
+    while (close < str.length && str[close] !== "[" && str[close] !== "]" && str[close] !== "\n") close++;
+    if (close === labelStart + 1 || !str.startsWith("]](", close)) return null;
+    targetStart = close + 3;
+    close += 1;
+  } else {
+    close = labelStart;
+    while (close < str.length && str[close] !== "[" && str[close] !== "]" && str[close] !== "\n") close++;
+    if (close === labelStart || str[close] !== "]" || str[close + 1] !== "(") return null;
+    targetStart = close + 2;
+  }
+  let end = targetStart;
   while (end < str.length && str[end] !== ")" && str[end] !== "[" && !/\s/.test(str[end])) end++;
-  return str[end] === ")" ? {label: str.slice(start + 1, close), end: end + 1} : null;
+  return str[end] === ")" ? {label: str.slice(labelStart, close), end: end + 1} : null;
 }
 function spokenLinkLabels(line) {
   let out = "", last = 0, i = line.indexOf("[");

@@ -102,6 +102,7 @@ help:
 	@echo "  lab              - Build pinned Linux seed, Debian 13 target and signed boot.json"
 	@echo "  demo1 / demo2    - Boot lab target directly / via local plasmd and kexec"
 	@echo "  demo3 / demo3-uefi - Automatic DHT discovery + kexec (direct / EDK2 UEFI)"
+	@echo "  usb-lab / burn-usb - Build bare-metal GPT UEFI USB image / burn directly to USB"
 	@echo "  check-rtc        - Require seed rejection with a pre-2025 RTC"
 	@echo "  make lab demo1 demo2 ARCH=x86_64   # or ARCH=arm64"
 	@echo "  Lab needs Docker, QEMU, mtools, Python 3, Cargo, ar and xz."
@@ -602,7 +603,12 @@ vm-pack:
 		-t phase-boot-pack:$(ARCH) - < scripts/Dockerfile.vm
 
 LAB_PORT ?= 18080
-.PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 demo3 demo3-uefi check-rtc
+LAB_HOST ?= 10.0.2.2
+USB_LAB = $(abspath $(BUILD_DIR)/x86_64-usb)
+USB_IMG = $(USB_LAB)/phase-boot-x86_64-usb.img
+USB_BOOTSTRAP ?=
+USB_PROVIDER ?=
+.PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 demo3 demo3-uefi check-rtc usb-lab usb-kernel burn-usb
 lab-kernel:
 	@scripts/download-kernel.sh --vm --arch $(ARCH) --output "$(LAB)/kernel"
 
@@ -610,7 +616,36 @@ lab: linux-bins vm-pack lab-kernel
 	$(MAKE) lab-images
 
 lab-images:
-	$(RUN_TOOLS) --network none -e LAB_PORT=$(LAB_PORT) phase-boot-pack:$(ARCH) boot/scripts/build-linux.sh pack
+	$(RUN_TOOLS) --network none -e LAB_PORT=$(LAB_PORT) -e LAB_HOST=$(LAB_HOST) phase-boot-pack:$(ARCH) boot/scripts/build-linux.sh pack
+
+# Bare-metal physical USB image (generic Debian 13 amd64 kernel + physical NIC/USB-HID + GPT UEFI ESP).
+usb-kernel:
+	@scripts/download-kernel.sh --usb --arch x86_64 --output "$(USB_LAB)/kernel"
+
+usb-lab: ARCH=x86_64
+usb-lab:
+	@mkdir -p "$(USB_LAB)"
+	$(MAKE) vm-tools ARCH=x86_64
+	docker run --rm -v "$(abspath ..):/src:ro" -v "$(USB_LAB):/out" \
+		-e CPU=x86_64 -e ARCH=x86_64 -e SOURCE_DATE_EPOCH \
+		-v phase-boot-cargo-x86_64:/cache phase-boot-tools:x86_64 boot/scripts/build-linux.sh
+	$(MAKE) vm-pack ARCH=x86_64
+	$(MAKE) usb-kernel
+	docker run --rm -v "$(abspath ..):/src:ro" -v "$(USB_LAB):/out" \
+		-e CPU=x86_64 -e ARCH=x86_64 -e SOURCE_DATE_EPOCH --network none \
+		-e LAB_PORT=$(LAB_PORT) -e LAB_HOST=$(LAB_HOST) \
+		phase-boot-pack:x86_64 boot/scripts/build-linux.sh pack
+	@scripts/build-usb-image.sh --rootless-esp --arch x86_64 \
+		--kernel "$(USB_LAB)/kernel/vmlinuz-x86_64" \
+		--initramfs "$(USB_LAB)/seed.img" \
+		--efi-loader "$(USB_LAB)/kernel/loader.efi" \
+		--output "$(USB_IMG)" \
+		$(if $(USB_BOOTSTRAP),--bootstrap "$(USB_BOOTSTRAP)",) \
+		$(if $(USB_PROVIDER),--provider "$(USB_PROVIDER)",)
+	@echo "Ready to burn: make -C boot burn-usb"
+
+burn-usb:
+	@scripts/write-usb.sh --image "$(or $(IMAGE),$(USB_IMG))" $(if $(DEVICE),--device "$(DEVICE)",)
 
 ifndef PLASMD
 PLASMD = $(abspath $(BUILD_DIR)/host/debug/plasmd)

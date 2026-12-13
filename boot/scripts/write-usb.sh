@@ -1,14 +1,11 @@
 #!/bin/bash
 #
-# Phase Boot - USB Writer
-# Writes Phase Boot image to physical USB device
+# Phase Boot - Cross-Platform Direct USB Burner (macOS + Linux)
+# Safely writes a Phase Boot GPT UEFI image directly to an external removable USB drive
+# and verifies the written bytes with a full SHA-256 readback check.
 #
 
-set -e
-
-#------------------------------------------------------------------------------
-# Color Output
-#------------------------------------------------------------------------------
+set -euo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -16,249 +13,378 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-ok()    { echo -e "${GREEN}[OK]${NC} $1"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
-fail()  { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
-info()  { echo -e "${BLUE}[INFO]${NC} $1"; }
-
-#------------------------------------------------------------------------------
-# Configuration
-#------------------------------------------------------------------------------
+ok()   { printf '%b[OK]%b %s\n' "$GREEN" "$NC" "$1"; }
+warn() { printf '%b[WARN]%b %s\n' "$YELLOW" "$NC" "$1"; }
+fail() { printf '%b[ERROR]%b %s\n' "$RED" "$NC" "$1" >&2; exit 1; }
+info() { printf '%b[INFO]%b %s\n' "$BLUE" "$NC" "$1"; }
 
 IMAGE=""
 DEVICE=""
 FORCE=false
-
-#------------------------------------------------------------------------------
-# Usage
-#------------------------------------------------------------------------------
+DRY_RUN=false
+LIST_ONLY=false
+ALLOW_LARGE=false
+NO_EJECT=false
+OS=$(uname -s)
 
 usage() {
     cat <<EOF
-Phase Boot - USB Writer
+Phase Boot - Direct USB Burner (macOS + Linux)
 
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-    -i, --image PATH      Source image file [required]
-    -d, --device PATH     Target USB device (e.g., /dev/sdX) [required]
-    -f, --force           Skip confirmation prompt
+    -i, --image PATH      Source Phase Boot .img file (required unless --list)
+    -d, --device PATH     Target external USB disk (e.g., /dev/disk4 or /dev/sdb)
+                          If omitted, lists eligible USB drives for interactive selection
+    -l, --list            List eligible external physical USB drives and exit
+    --dry-run             Run all safety checks and image hashing without writing
+    --allow-large         Allow drives larger than 2 TiB (default refuses >2 TiB backup drives)
+    --no-eject            Do not eject the drive after verification
+    -f, --force           Skip typed device confirmation prompt
     -h, --help            Show this help message
 
-WARNING: This will DESTROY ALL DATA on the target device!
+Safety guarantees:
+    - Refuses internal, virtual, disk-image, synthetic APFS, or system/root disks
+    - Requires typing the exact target disk name (e.g. 'disk4') before erasing
+    - Performs byte-exact post-write SHA-256 readback verification of the written image
 
-Example:
-    $(basename "$0") --image phase-boot.img --device /dev/sdb
+Examples:
+    $(basename "$0") --list
+    $(basename "$0") --image boot/build/x86_64-usb/phase-boot-x86_64-usb.img
+    $(basename "$0") --image boot/build/x86_64-usb/phase-boot-x86_64-usb.img --device /dev/disk4
 EOF
     exit 0
 }
 
-#------------------------------------------------------------------------------
-# Parse Arguments
-#------------------------------------------------------------------------------
-
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        -i|--image)   IMAGE="$2"; shift 2 ;;
-        -d|--device)  DEVICE="$2"; shift 2 ;;
-        -f|--force)   FORCE=true; shift ;;
-        -h|--help)    usage ;;
-        *)            fail "Unknown option: $1" ;;
+    case "$1" in
+        -i|--image)      IMAGE="${2:-}"; shift 2 ;;
+        -d|--device)     DEVICE="${2:-}"; shift 2 ;;
+        -l|--list)       LIST_ONLY=true; shift ;;
+        --dry-run)       DRY_RUN=true; shift ;;
+        --allow-large)   ALLOW_LARGE=true; shift ;;
+        --no-eject)      NO_EJECT=true; shift ;;
+        -f|--force)      FORCE=true; shift ;;
+        -h|--help)       usage ;;
+        *)               fail "Unknown option: $1" ;;
     esac
 done
 
-# Validate required arguments
-[[ -z "$IMAGE" ]] && fail "Image path required. Use --image PATH"
-[[ -z "$DEVICE" ]] && fail "Device path required. Use --device PATH"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
 #------------------------------------------------------------------------------
-# Safety Checks
+# Platform Device Discovery & Strict Safety Validation
 #------------------------------------------------------------------------------
 
-safety_checks() {
-    info "Performing safety checks..."
-
-    # Must be root
-    if [[ $EUID -ne 0 ]]; then
-        fail "This script must be run as root"
+list_eligible_drives() {
+    if [[ "$OS" == "Darwin" ]]; then
+        python3 - "$ALLOW_LARGE" <<'PYTHON'
+import plistlib, subprocess, sys
+allow_large = sys.argv[1] == "true"
+max_bytes = 2 * 1024**4
+raw = subprocess.check_output(["diskutil", "list", "-plist", "external", "physical"])
+data = plistlib.loads(raw)
+for disk_id in data.get("WholeDisks", []):
+    info_raw = subprocess.check_output(["diskutil", "info", "-plist", f"/dev/{disk_id}"])
+    info = plistlib.loads(info_raw)
+    if info.get("Internal", True):
+        continue
+    if not info.get("WholeDisk", False) or not info.get("WritableMedia", False):
+        continue
+    if info.get("VirtualOrPhysical") not in (None, "Physical"):
+        continue
+    proto = str(info.get("BusProtocol", "Unknown"))
+    if proto.lower() in ("disk image", "virtual", "apfs"):
+        continue
+    size = int(info.get("TotalSize", 0))
+    if size <= 0 or (not allow_large and size > max_bytes):
+        continue
+    name = str(info.get("MediaName") or info.get("IORegistryEntryName") or "USB Drive").strip()
+    print(f"/dev/{disk_id}\t{size}\t{proto}\t{name}")
+PYTHON
+    elif [[ "$OS" == "Linux" ]]; then
+        python3 - "$ALLOW_LARGE" <<'PYTHON'
+import json, subprocess, sys
+allow_large = sys.argv[1] == "true"
+max_bytes = 2 * 1024**4
+root_src = subprocess.check_output(["findmnt", "-no", "SOURCE", "/"], text=True).strip()
+root_pk = subprocess.check_output(["lsblk", "-no", "PKNAME", root_src], text=True).strip() if root_src.startswith("/dev/") else ""
+raw = subprocess.check_output(["lsblk", "-J", "-b", "-o", "NAME,SIZE,TYPE,RM,TRAN,MODEL,RO"], text=True)
+for dev in json.loads(raw).get("blockdevices", []):
+    if dev.get("type") != "disk":
+        continue
+    name = dev.get("name", "")
+    if name == root_pk:
+        continue
+    if dev.get("ro") in (True, 1, "1"):
+        continue
+    rm = dev.get("rm") in (True, 1, "1")
+    tran = str(dev.get("tran") or "").lower()
+    if not rm and tran != "usb":
+        continue
+    size = int(dev.get("size") or 0)
+    if size <= 0 or (not allow_large and size > max_bytes):
+        continue
+    model = str(dev.get("model") or "USB Drive").strip()
+    print(f"/dev/{name}\t{size}\t{tran or 'removable'}\t{model}")
+PYTHON
+    else
+        fail "Unsupported OS: $OS (supports macOS and Linux)"
     fi
+}
 
-    # Check image exists
-    if [[ ! -f "$IMAGE" ]]; then
-        fail "Image not found: $IMAGE"
+validate_device() {
+    local dev="$1" img_size="$2"
+    if [[ "$OS" == "Darwin" ]]; then
+        # Normalize /dev/rdiskN -> /dev/diskN
+        dev="${dev/\/dev\/rdisk/\/dev\/disk}"
+        [[ "$dev" =~ ^/dev/disk[0-9]+$ ]] || fail "macOS target must be a whole disk like /dev/disk4 (refused: $dev)"
+        python3 - "$dev" "$img_size" "$ALLOW_LARGE" <<'PYTHON'
+import plistlib, subprocess, sys
+dev, img_size, allow_large = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "true"
+max_bytes = 2 * 1024**4
+try:
+    info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", dev], stderr=subprocess.DEVNULL))
+except subprocess.CalledProcessError:
+    sys.exit(f"Device not found: {dev}")
+if info.get("Internal", True):
+    sys.exit(f"REFUSED: {dev} is an INTERNAL disk")
+if not info.get("WholeDisk", False):
+    sys.exit(f"REFUSED: {dev} is a partition, not a whole disk")
+if not info.get("WritableMedia", False):
+    sys.exit(f"REFUSED: {dev} is read-only media")
+if info.get("VirtualOrPhysical") not in (None, "Physical"):
+    sys.exit(f"REFUSED: {dev} is not physical media ({info.get('VirtualOrPhysical')})")
+proto = str(info.get("BusProtocol", "Unknown"))
+if proto.lower() in ("disk image", "virtual", "apfs"):
+    sys.exit(f"REFUSED: {dev} has non-USB bus protocol ({proto})")
+size = int(info.get("TotalSize", 0))
+if size < img_size:
+    sys.exit(f"REFUSED: {dev} ({size} B) is smaller than image ({img_size} B)")
+if not allow_large and size > max_bytes:
+    sys.exit(f"REFUSED: {dev} is larger than 2 TiB ({size / 1e12:.2f} TB); pass --allow-large if intentional")
+name = str(info.get("MediaName") or info.get("IORegistryEntryName") or "USB Drive").strip()
+print(f"{dev}\t{size}\t{proto}\t{name}")
+PYTHON
+    elif [[ "$OS" == "Linux" ]]; then
+        [[ "$dev" =~ ^/dev/[a-zA-Z0-9_-]+$ ]] || fail "Invalid Linux block device path: $dev"
+        [[ -b "$dev" ]] || fail "Not a block device: $dev"
+        python3 - "$dev" "$img_size" "$ALLOW_LARGE" <<'PYTHON'
+import json, subprocess, sys
+dev, img_size, allow_large = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "true"
+max_bytes = 2 * 1024**4
+root_src = subprocess.check_output(["findmnt", "-no", "SOURCE", "/"], text=True).strip()
+root_pk = subprocess.check_output(["lsblk", "-no", "PKNAME", root_src], text=True).strip() if root_src.startswith("/dev/") else ""
+raw = subprocess.check_output(["lsblk", "-J", "-b", "-d", "-o", "NAME,SIZE,TYPE,RM,TRAN,MODEL,RO", dev], text=True)
+devs = json.loads(raw).get("blockdevices", [])
+if not devs:
+    sys.exit(f"Device not found: {dev}")
+d = devs[0]
+if d.get("type") != "disk":
+    sys.exit(f"REFUSED: {dev} is not a whole disk ({d.get('type')})")
+if d.get("name") == root_pk:
+    sys.exit(f"REFUSED: {dev} is the system root disk")
+if d.get("ro") in (True, 1, "1"):
+    sys.exit(f"REFUSED: {dev} is read-only")
+rm = d.get("rm") in (True, 1, "1")
+tran = str(d.get("tran") or "").lower()
+if not rm and tran != "usb":
+    sys.exit(f"REFUSED: {dev} is not removable/USB media")
+size = int(d.get("size") or 0)
+if size < img_size:
+    sys.exit(f"REFUSED: {dev} ({size} B) is smaller than image ({img_size} B)")
+if not allow_large and size > max_bytes:
+    sys.exit(f"REFUSED: {dev} is larger than 2 TiB; pass --allow-large if intentional")
+model = str(d.get("model") or "USB Drive").strip()
+print(f"{dev}\t{size}\t{tran or 'removable'}\t{model}")
+PYTHON
+    else
+        fail "Unsupported OS: $OS"
     fi
-    ok "Image found: $IMAGE"
+}
 
-    # Check device exists
-    if [[ ! -b "$DEVICE" ]]; then
-        fail "Device not found or not a block device: $DEVICE"
+format_bytes() {
+    python3 -c 'import sys; n=int(sys.argv[1]); print(f"{n/1e9:.1f} GB" if n>=1e9 else f"{n/1048576:.1f} MiB")' "$1"
+}
+
+sha256_file() {
+    python3 - "$1" "$2" <<'PYTHON'
+import hashlib, sys
+path, limit = sys.argv[1], int(sys.argv[2])
+h = hashlib.sha256()
+remaining = limit
+with open(path, "rb") as f:
+    while remaining > 0:
+        chunk = f.read(min(4 * 1024 * 1024, remaining))
+        if not chunk:
+            sys.exit("Unexpected EOF while hashing")
+        h.update(chunk)
+        remaining -= len(chunk)
+print(h.hexdigest())
+PYTHON
+}
+
+if [[ "$LIST_ONLY" == true ]]; then
+    drives=$(list_eligible_drives || true)
+    if [[ -z "$drives" ]]; then
+        warn "No eligible external physical USB drives detected."
+        exit 0
     fi
-    ok "Device exists: $DEVICE"
+    info "Eligible external physical USB drives:"
+    while IFS=$'\t' read -r d sz proto model; do
+        printf '  %-14s %-10s [%-6s] %s\n' "$d" "$(format_bytes "$sz")" "$proto" "$model"
+    done <<< "$drives"
+    exit 0
+fi
 
-    # Prevent writing to mounted devices
-    if mount | grep -q "^$DEVICE"; then
-        fail "Device $DEVICE is mounted! Unmount it first."
+[[ -n "$IMAGE" ]] || fail "Image path required. Use --image PATH (or --list to see USB drives)"
+[[ -f "$IMAGE" && -s "$IMAGE" ]] || fail "Image not found or empty: $IMAGE"
+IMAGE_SIZE=$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "$IMAGE")
+
+# Verify image begins with valid Protective MBR + EFI PART GPT header
+python3 - "$IMAGE" <<'PYTHON'
+import sys
+with open(sys.argv[1], "rb") as f:
+    mbr = f.read(512)
+    gpt = f.read(512)
+if len(mbr) < 512 or mbr[510:512] != b"\x55\xAA":
+    sys.exit("Image does not have a valid MBR boot signature (0x55AA)")
+if len(gpt) < 512 or gpt[0:8] != b"EFI PART":
+    sys.exit("Image does not have a valid GPT header ('EFI PART') at LBA 1")
+PYTHON
+ok "Verified GPT UEFI image: $IMAGE ($(format_bytes "$IMAGE_SIZE"))"
+
+# Select device interactively if omitted
+if [[ -z "$DEVICE" ]]; then
+    drives=$(list_eligible_drives || true)
+    [[ -n "$drives" ]] || fail "No eligible external physical USB drives detected. Plug in a USB drive and try again."
+    echo ""
+    info "Select target external USB drive:"
+    idx=0
+    declare -a dev_list=()
+    while IFS=$'\t' read -r d sz proto model; do
+        idx=$((idx + 1))
+        dev_list+=("$d")
+        printf '  [%d] %-14s %-10s [%-6s] %s\n' "$idx" "$d" "$(format_bytes "$sz")" "$proto" "$model"
+    done <<< "$drives"
+    echo ""
+    read -r -p "Enter drive number (1-${idx}, or q to quit): " choice
+    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= idx )) || fail "Aborted"
+    DEVICE="${dev_list[$((choice - 1))]}"
+fi
+
+# Normalize & strictly validate the target device
+validated=$(validate_device "$DEVICE" "$IMAGE_SIZE") || fail "Target device failed safety validation"
+IFS=$'\t' read -r DEVICE DEV_SIZE DEV_PROTO DEV_MODEL <<< "$validated"
+ok "Safety checks passed: $DEVICE ($(format_bytes "$DEV_SIZE"), $DEV_PROTO, $DEV_MODEL)"
+
+info "Computing source image SHA-256..."
+IMAGE_SHA=$(sha256_file "$IMAGE" "$IMAGE_SIZE")
+ok "Source SHA-256: $IMAGE_SHA"
+
+if [[ "$OS" == "Darwin" ]]; then
+    RAW_DEVICE="${DEVICE/\/dev\/disk/\/dev\/rdisk}"
+else
+    RAW_DEVICE="$DEVICE"
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo ""
+    ok "DRY RUN PASSED — no bytes written."
+    info "Would unmount $DEVICE, write $IMAGE -> $RAW_DEVICE, verify SHA-256 ($IMAGE_SHA), and eject."
+    exit 0
+fi
+
+# Require explicit typed confirmation of the exact disk basename
+if [[ "$FORCE" != true ]]; then
+    dev_base=$(basename "$DEVICE")
+    echo ""
+    warn "===================================================="
+    warn "  WARNING: ALL DATA ON $DEVICE WILL BE DESTROYED"
+    warn "===================================================="
+    echo "  Image:  $IMAGE ($(format_bytes "$IMAGE_SIZE"))"
+    echo "  Device: $DEVICE — $DEV_MODEL ($(format_bytes "$DEV_SIZE"), $DEV_PROTO)"
+    echo ""
+    read -r -p "Type '${dev_base}' to confirm erasing $DEVICE: " confirm
+    [[ "$confirm" == "$dev_base" ]] || fail "Confirmation mismatch — aborted cleanly."
+fi
+
+# Unmount & Write
+if [[ "$OS" == "Darwin" ]]; then
+    info "Unmounting $DEVICE..."
+    diskutil unmountDisk "$DEVICE" >/dev/null
+    info "Writing image to $RAW_DEVICE (sudo required for raw disk write)..."
+    if command -v pv >/dev/null 2>&1; then
+        pv -s "$IMAGE_SIZE" -tpreb "$IMAGE" | sudo dd of="$RAW_DEVICE" bs=4m 2>/dev/null
+    else
+        sudo dd if="$IMAGE" of="$RAW_DEVICE" bs=4m status=progress
     fi
-
-    # Check for partitions
+    sync
+    ok "Write complete. Verifying written bytes via SHA-256 readback..."
+    # Re-unmount in case macOS automounted the freshly written FAT32 ESP
+    diskutil unmountDisk "$DEVICE" >/dev/null 2>&1 || true
+    DEVICE_SHA=$(sudo python3 - "$RAW_DEVICE" "$IMAGE_SIZE" <<'PYTHON'
+import hashlib, sys
+path, limit = sys.argv[1], int(sys.argv[2])
+h = hashlib.sha256()
+remaining = limit
+with open(path, "rb") as f:
+    while remaining > 0:
+        chunk = f.read(min(4 * 1024 * 1024, remaining))
+        if not chunk:
+            sys.exit("Unexpected EOF during readback verification")
+        h.update(chunk)
+        remaining -= len(chunk)
+print(h.hexdigest())
+PYTHON
+)
+else
+    info "Unmounting any mounted partitions on $DEVICE..."
     for part in "${DEVICE}"*[0-9]; do
-        if mount | grep -q "^$part"; then
-            fail "Partition $part is mounted! Unmount all partitions first."
-        fi
+        [[ -b "$part" ]] && sudo umount "$part" 2>/dev/null || true
     done
-    ok "Device is not mounted"
-
-    # Prevent writing to system disks
-    local root_dev
-    root_dev=$(df / | tail -1 | awk '{print $1}' | sed 's/[0-9]*$//')
-    if [[ "$DEVICE" == "$root_dev" ]]; then
-        fail "DANGER: $DEVICE appears to be your system disk!"
-    fi
-    ok "Not a system disk"
-
-    # Check device size
-    local image_size device_size
-    image_size=$(stat -c%s "$IMAGE")
-    device_size=$(blockdev --getsize64 "$DEVICE")
-
-    if [[ $device_size -lt $image_size ]]; then
-        fail "Device too small: $(numfmt --to=iec $device_size) < $(numfmt --to=iec $image_size)"
-    fi
-    ok "Device size OK: $(numfmt --to=iec $device_size)"
-
-    # Show device info
-    echo ""
-    info "Device information:"
-    lsblk -o NAME,SIZE,TYPE,MOUNTPOINT "$DEVICE" 2>/dev/null || true
-    echo ""
-}
-
-#------------------------------------------------------------------------------
-# Confirmation
-#------------------------------------------------------------------------------
-
-confirm_write() {
-    if [[ "$FORCE" == "true" ]]; then
-        return 0
-    fi
-
-    echo ""
-    warn "========================================"
-    warn "  WARNING: ALL DATA WILL BE DESTROYED  "
-    warn "========================================"
-    echo ""
-    echo "  Image:  $IMAGE"
-    echo "  Device: $DEVICE"
-    echo ""
-
-    read -p "Type 'yes' to confirm: " confirm
-
-    if [[ "$confirm" != "yes" ]]; then
-        fail "Aborted by user"
-    fi
-}
-
-#------------------------------------------------------------------------------
-# Write Image
-#------------------------------------------------------------------------------
-
-write_image() {
-    local image_size image_size_human
-    image_size=$(stat -c%s "$IMAGE")
-    image_size_human=$(numfmt --to=iec-i --suffix=B "$image_size" 2>/dev/null || echo "$((image_size / 1048576)) MiB")
-
-    info "Writing image to $DEVICE..."
-    info "Image size: $image_size_human"
-    info "Note: Sync will flush buffers after write (can be slow on USB drives)"
-    echo ""
-
-    # Use pv for progress (required dependency), fallback to dd status
-    if command -v pv &>/dev/null; then
-        pv -s "$image_size" -tpreb "$IMAGE" | dd of="$DEVICE" bs=4M conv=fsync 2>/dev/null
+    info "Writing image to $RAW_DEVICE (sudo required)..."
+    if command -v pv >/dev/null 2>&1; then
+        pv -s "$IMAGE_SIZE" -tpreb "$IMAGE" | sudo dd of="$RAW_DEVICE" bs=4M conv=fsync 2>/dev/null
     else
-        dd if="$IMAGE" of="$DEVICE" bs=4M status=progress conv=fsync
+        sudo dd if="$IMAGE" of="$RAW_DEVICE" bs=4M status=progress conv=fsync
     fi
+    sync
+    ok "Write complete. Verifying written bytes via SHA-256 readback..."
+    DEVICE_SHA=$(sudo python3 - "$RAW_DEVICE" "$IMAGE_SIZE" <<'PYTHON'
+import hashlib, sys
+path, limit = sys.argv[1], int(sys.argv[2])
+h = hashlib.sha256()
+remaining = limit
+with open(path, "rb") as f:
+    while remaining > 0:
+        chunk = f.read(min(4 * 1024 * 1024, remaining))
+        if not chunk:
+            sys.exit("Unexpected EOF during readback verification")
+        h.update(chunk)
+        remaining -= len(chunk)
+print(h.hexdigest())
+PYTHON
+)
+fi
 
-    echo ""
+info "Source SHA-256: $IMAGE_SHA"
+info "USB    SHA-256: $DEVICE_SHA"
+[[ "$IMAGE_SHA" == "$DEVICE_SHA" ]] || fail "SHA-256 verification MISMATCH! Do not boot this USB drive."
+ok "SHA-256 readback verification PASSED!"
 
-    # Sync with progress indicator
-    info "Syncing buffers to disk (this can take a while on slow drives)..."
-
-    # Run sync in background and show spinner
-    sync &
-    local sync_pid=$!
-    local spin=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-    local i=0
-    while kill -0 $sync_pid 2>/dev/null; do
-        printf "\r  %s Flushing write cache... " "${spin[$i]}"
-        i=$(( (i + 1) % ${#spin[@]} ))
-        sleep 0.1
-    done
-    printf "\r  ✓ Sync complete!            \n"
-
-    ok "Image written successfully!"
-}
-
-#------------------------------------------------------------------------------
-# Verify
-#------------------------------------------------------------------------------
-
-verify_write() {
-    info "Verifying write..."
-
-    local image_size image_size_human
-    image_size=$(stat -c%s "$IMAGE")
-    image_size_human=$(numfmt --to=iec-i --suffix=B "$image_size" 2>/dev/null || echo "$((image_size / 1048576)) MiB")
-
-    # Drop filesystem caches to ensure we read from disk, not memory
-    info "Dropping caches to ensure fresh read from device..."
-    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
-
-    # Re-read partition table
-    blockdev --rereadpt "$DEVICE" 2>/dev/null || true
-
-    # Calculate checksum of image
-    info "Hashing source image ($image_size_human)..."
-    local image_hash
-    image_hash=$(pv -s "$image_size" -tpreb "$IMAGE" | sha256sum | cut -d' ' -f1)
-
-    # Calculate checksum of written data
-    info "Hashing device ($image_size_human)..."
-    local device_hash
-    device_hash=$(dd if="$DEVICE" bs=4M count=$((image_size / 4194304 + 1)) status=none | head -c "$image_size" | pv -s "$image_size" -tpreb | sha256sum | cut -d' ' -f1)
-
-    echo ""
-    info "Image hash:  $image_hash"
-    info "Device hash: $device_hash"
-
-    if [[ "$image_hash" == "$device_hash" ]]; then
-        ok "Verification passed!"
+if [[ "$NO_EJECT" != true ]]; then
+    if [[ "$OS" == "Darwin" ]]; then
+        diskutil eject "$DEVICE" >/dev/null && ok "Safely ejected $DEVICE"
     else
-        warn "Checksums do not match!"
-        warn "This may indicate a write error or bad USB drive."
-        warn "Try writing again, or use a different USB drive."
-        fail "Verification FAILED!"
+        sudo eject "$DEVICE" 2>/dev/null || true
+        ok "Sync complete; safe to unplug $DEVICE"
     fi
-}
-
-#------------------------------------------------------------------------------
-# Main
-#------------------------------------------------------------------------------
-
-echo "Phase Boot - USB Writer"
-echo "========================"
-echo ""
-
-safety_checks
-confirm_write
-write_image
-verify_write
+fi
 
 echo ""
-ok "Done! You can now boot from $DEVICE"
-echo ""
-info "To boot:"
-echo "  1. Insert USB into target machine"
-echo "  2. Enter BIOS/UEFI setup"
-echo "  3. Disable Secure Boot (temporarily)"
-echo "  4. Select USB as boot device"
+ok "Phase Boot USB is ready to boot!"
+echo "  1. Plug into an x86_64 UEFI PC, laptop, or Intel Mac (wired Ethernet recommended)"
+echo "  2. Open BIOS/UEFI boot menu (F12 / F8 / Esc / Option) — ensure Secure Boot is disabled"
+echo "  3. Select the UEFI USB entry -> Phase Boot"

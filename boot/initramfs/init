@@ -110,14 +110,29 @@ load_modules() {
 
     modules=/lib/modules/$(uname -r)
     [ -d "$modules" ] || return 0
-    # AF_PACKET and virtio_pci are built into the pinned Debian kernels.
-    # Other initramfs layouts may supply them as separate modules.
-    for mod in af_packet virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev \
-               virtio_pci failover net_failover virtio_net virtio_blk; do
-        [ -d "/sys/module/$mod" ] && continue
-        path=$(find "$modules" -name "$mod.ko" | head -1)
-        [ -z "$path" ] || insmod "$path" || return 1
-    done
+    if [ -r "$modules/load.order" ]; then
+        # Bare-metal USB profile: load resolved physical NIC, USB-HID, and VirtIO
+        # drivers in topological order; ignore optional drivers that fail on absent hw.
+        while IFS= read -r mod; do
+            case "$mod" in ''|loop|squashfs|overlay) continue ;; esac
+            [ -d "/sys/module/$mod" ] && continue
+            path=$modules/$mod.ko
+            [ -f "$path" ] || continue
+            case "$mod" in
+                failover|net_failover|virtio_net|virtio_blk) insmod "$path" || return 1 ;;
+                *) insmod "$path" 2>/dev/null || true ;;
+            esac
+        done < "$modules/load.order"
+    else
+        # AF_PACKET and virtio_pci are built into the pinned Debian kernels.
+        # Other initramfs layouts may supply them as separate modules.
+        for mod in af_packet virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev \
+                   virtio_pci failover net_failover virtio_net virtio_blk; do
+            [ -d "/sys/module/$mod" ] && continue
+            path=$(find "$modules" -name "$mod.ko" | head -1)
+            [ -z "$path" ] || insmod "$path" || return 1
+        done
+    fi
     echo "PHASE_BOOT: VirtIO drivers loaded"
     if [ "$PHASE_DEMO" = 1 ]; then
         [ "$(cat /sys/class/block/vda/ro)" = 0 ] || return 1

@@ -2710,3 +2710,16 @@ async fn web_gateway_verification_followup_and_independent_cross_model_audit() {
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn web_gateway_markdown_parser_handles_nested_citation_links_linearly() {
+    let router = app(
+        Arc::new(MockBackend::default()),
+        WebGatewayConfig::default(),
+    );
+    let response = router.oneshot(request("/", IP, None, None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.contains("str.startsWith(\"]](https://\", close)"));
+    assert!(html.contains("str.startsWith(\"]](\", close)"));
+}

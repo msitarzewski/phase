@@ -16,12 +16,14 @@ ARCH="x86_64"
 OUTPUT_DIR="$(dirname "$0")/../build/kernel"
 VERSION="edge"
 VM=false
+USB=false
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
         --vm) VM=true; shift ;;
+        --usb) USB=true; shift ;;
         --arch)
             ARCH="$2"
             shift 2
@@ -42,7 +44,8 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --arch ARCH       Architecture: x86_64 or arm64 (default: x86_64)"
             echo "  --output DIR      Output directory (default: ../build/kernel)"
-            echo "  --vm              Pinned Debian kernel, BusyBox, VM modules and EFI loader"
+            echo "  --vm              Pinned Debian cloud kernel, BusyBox, VM modules and EFI loader"
+            echo "  --usb             Pinned Debian generic kernel + physical NIC/USB-HID/EFI modules (x86_64)"
             echo "                    PHASE_VM_PACKAGES can point to a local directory of .debs"
             echo "  --version VER     Alpine version: edge, v3.19, etc (default: edge)"
             echo "  -h, --help        Show this help message"
@@ -75,15 +78,23 @@ case "$ARCH" in
         ;;
 esac
 
-# The VM profile is independent of the old USB downloader below. Hashes are
-# from the authenticated Debian trixie and trixie-security package indexes.
-if [[ "$VM" == true ]]; then
+# The VM and USB profiles are independent of the old Alpine downloader below.
+# Hashes are from the authenticated Debian trixie and trixie-security package indexes.
+if [[ "$VM" == true || "$USB" == true ]]; then
     set -eu
+    if [[ "$USB" == true && "$ARCH" != "x86_64" ]]; then
+        echo "Error: --usb bare-metal profile currently supports ARCH=x86_64 only" >&2
+        exit 2
+    fi
     case "$ARCH" in
         x86_64)
             deb_arch=amd64
             efi=x64
-            kernel_sha=1f4a33ce7871990e4a02c01a2e2673e8d59168c49ef3769ee8c2bff6c47df3f6
+            if [[ "$USB" == true ]]; then
+                kernel_sha=6f8cdb223dd977ec59e38f39e35bd852cc1195c007e4f78e02f2c5bdb2ee788b
+            else
+                kernel_sha=1f4a33ce7871990e4a02c01a2e2673e8d59168c49ef3769ee8c2bff6c47df3f6
+            fi
             busybox_sha=598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53
             efi_sha=390ecdcef9bbb753f51bb6d8f696bdae2f1dbedde7239c49ccb2512f137a8933
             ;;
@@ -101,7 +112,7 @@ if [[ "$VM" == true ]]; then
     vm_package() {
         local path=$1 expected=$2 pkg
         pkg=${path##*/}
-        if [[ -n ${PHASE_VM_PACKAGES:-} ]]; then
+        if [[ -n ${PHASE_VM_PACKAGES:-} && ( -f "$PHASE_VM_PACKAGES/$pkg" || ( $pkg == busybox-static_* && -f "$PHASE_VM_PACKAGES/${pkg/busybox-static_/busybox-static_1%3a}" ) ) ]]; then
             # apt-get download includes the encoded epoch on busybox packages.
             if [[ ! -f "$PHASE_VM_PACKAGES/$pkg" && $pkg == busybox-static_* ]]; then
                 pkg=${pkg/busybox-static_/busybox-static_1%3a}
@@ -123,36 +134,87 @@ if [[ "$VM" == true ]]; then
         ar -p "$stage/package.deb" data.tar.xz > "$stage/data.tar.xz"
     }
 
-    kernel="6.12.121+deb13-cloud-$deb_arch"
+    if [[ "$USB" == true ]]; then
+        kernel="6.12.121+deb13-$deb_arch"
+    else
+        kernel="6.12.121+deb13-cloud-$deb_arch"
+    fi
     vm_package "debian-security/pool/updates/main/l/linux-signed-$deb_arch/linux-image-${kernel}_6.12.121-1_${deb_arch}.deb" "$kernel_sha"
-    # Extract only the drivers for this exact ABI. PCI transport (including
-    # modern/legacy helpers) and AF_PACKET are built into both cloud kernels.
     drivers="./usr/lib/modules/$kernel/kernel"
-    tar -xJf "$stage/data.tar.xz" -C "$stage" "./boot/vmlinuz-$kernel" "./boot/config-$kernel" \
-        "$drivers/drivers/block/virtio_blk.ko.xz" "$drivers/drivers/block/loop.ko.xz" \
-        "$drivers/net/core/failover.ko.xz" "$drivers/drivers/net/net_failover.ko.xz" \
-        "$drivers/drivers/net/virtio_net.ko.xz" "$drivers/fs/squashfs/squashfs.ko.xz" \
-        "$drivers/fs/overlayfs/overlay.ko.xz"
-    for config in PACKET VIRTIO VIRTIO_PCI VIRTIO_PCI_LIB VIRTIO_PCI_LIB_LEGACY KEXEC SQUASHFS_XZ; do
-        grep -qx "CONFIG_${config}=y" "$stage/boot/config-$kernel" ||
-            { echo "Missing built-in CONFIG_$config" >&2; exit 1; }
-    done
-    mv "$stage/boot/vmlinuz-$kernel" "$stage/$KERNEL_NAME"
-    cp "$stage/$drivers/drivers/block/virtio_blk.ko.xz" "$stage/virtio_blk.ko.xz"
-    mkdir -p "$stage/modules/$kernel"
-    for module in "$stage/$drivers"/*/*/*.ko.xz; do
-        name=${module##*/}
-        xz -dc "$module" > "$stage/modules/$kernel/${name%.xz}"
-    done
+    if [[ "$USB" == true ]]; then
+        tar -xJf "$stage/data.tar.xz" -C "$stage" "./boot/vmlinuz-$kernel" "./boot/config-$kernel" "./usr/lib/modules/$kernel/kernel"
+        for config in PACKET VIRTIO VIRTIO_PCI KEXEC SQUASHFS_XZ FB_EFI; do
+            grep -qx "CONFIG_${config}=y" "$stage/boot/config-$kernel" ||
+                { echo "Missing built-in CONFIG_$config" >&2; exit 1; }
+        done
+        mv "$stage/boot/vmlinuz-$kernel" "$stage/$KERNEL_NAME"
+        cp "$stage/$drivers/drivers/block/virtio_blk.ko.xz" "$stage/virtio_blk.ko.xz"
+        mkdir -p "$stage/modules/$kernel"
+        python3 - "$stage/usr/lib/modules/$kernel/kernel" "$stage/modules/$kernel" <<'PYTHON'
+import lzma, pathlib, re, sys
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+wanted = [
+    "virtio_blk", "virtio_net", "loop", "squashfs", "overlay",
+    "e1000e", "e1000", "igb", "igc", "realtek", "r8169", "tg3",
+    "r8152", "ax88179_178a", "cdc_ether",
+    "xhci_pci", "ehci_pci", "usbhid", "hid_generic",
+]
+def norm(n): return n.replace("-", "_")
+by_name = {norm(p.name[:-6]): p for p in src.rglob("*.ko.xz")}
+resolved, order, visiting = {}, [], set()
+def resolve(name):
+    name = norm(name)
+    if name in resolved or name in visiting:
+        return
+    p = by_name.get(name)
+    if not p:
+        return
+    visiting.add(name)
+    ko = lzma.decompress(p.read_bytes())
+    m = re.search(rb"\x00depends=([^\x00]*)\x00", ko)
+    deps = [norm(d) for d in m.group(1).decode().split(",") if d] if m else []
+    for d in deps:
+        resolve(d)
+    resolved[name] = ko
+    order.append(name)
+for w in wanted:
+    resolve(w)
+for name in order:
+    (dst / f"{name}.ko").write_bytes(resolved[name])
+(dst / "load.order").write_text("\n".join(order) + "\n")
+print(f"Resolved {len(order)} bare-metal + VirtIO modules ({sum(len(v) for v in resolved.values()) / 1048576:.2f} MiB)")
+PYTHON
+    else
+        # Extract only the drivers for this exact ABI. PCI transport (including
+        # modern/legacy helpers) and AF_PACKET are built into both cloud kernels.
+        tar -xJf "$stage/data.tar.xz" -C "$stage" "./boot/vmlinuz-$kernel" "./boot/config-$kernel" \
+            "$drivers/drivers/block/virtio_blk.ko.xz" "$drivers/drivers/block/loop.ko.xz" \
+            "$drivers/net/core/failover.ko.xz" "$drivers/drivers/net/net_failover.ko.xz" \
+            "$drivers/drivers/net/virtio_net.ko.xz" "$drivers/fs/squashfs/squashfs.ko.xz" \
+            "$drivers/fs/overlayfs/overlay.ko.xz"
+        for config in PACKET VIRTIO VIRTIO_PCI VIRTIO_PCI_LIB VIRTIO_PCI_LIB_LEGACY KEXEC SQUASHFS_XZ; do
+            grep -qx "CONFIG_${config}=y" "$stage/boot/config-$kernel" ||
+                { echo "Missing built-in CONFIG_$config" >&2; exit 1; }
+        done
+        mv "$stage/boot/vmlinuz-$kernel" "$stage/$KERNEL_NAME"
+        cp "$stage/$drivers/drivers/block/virtio_blk.ko.xz" "$stage/virtio_blk.ko.xz"
+        mkdir -p "$stage/modules/$kernel"
+        for module in "$stage/$drivers"/*/*/*.ko.xz; do
+            name=${module##*/}
+            xz -dc "$module" > "$stage/modules/$kernel/${name%.xz}"
+        done
+    fi
     vm_package "debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_${deb_arch}.deb" "$busybox_sha"
     tar -xJOf "$stage/data.tar.xz" ./usr/bin/busybox > "$stage/busybox"
     chmod +x "$stage/busybox"
     vm_package "debian/pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_${deb_arch}.deb" "$efi_sha"
     tar -xJOf "$stage/data.tar.xz" "./usr/lib/systemd/boot/efi/systemd-boot$efi.efi" > "$stage/loader.efi"
+    rm -rf "$OUTPUT_DIR/modules"
     mkdir -p "$OUTPUT_DIR/modules/$kernel"
-    mv "$stage/modules/$kernel/"*.ko "$OUTPUT_DIR/modules/$kernel/"
+    cp "$stage/modules/$kernel/"* "$OUTPUT_DIR/modules/$kernel/"
     mv "$stage/$KERNEL_NAME" "$stage/virtio_blk.ko.xz" "$stage/busybox" "$stage/loader.efi" "$OUTPUT_DIR/"
-    echo "Verified $kernel VM inputs in $OUTPUT_DIR"
+    echo "Verified $kernel inputs in $OUTPUT_DIR"
     exit 0
 fi
 
