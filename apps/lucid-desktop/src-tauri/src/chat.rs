@@ -463,7 +463,8 @@ fn strip_tool_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// Files attached on this device never leave it for a volunteer provider.
+/// Files attached on this device, and MCP resources and prompts read on it,
+/// never leave it for a volunteer provider.
 fn refuse_public_attachments(public_pool: bool, has_attachments: bool) -> ChatResult<()> {
     if public_pool && has_attachments {
         Err(PUBLIC_ATTACHMENTS_REFUSED)

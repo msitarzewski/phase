@@ -176,7 +176,7 @@ const STDIO_MCP_ALLOWED_INHERITED_ENV: &[&str] = &[
 /// Startup / `tools/list` timeout allows cold `npx -y` package download on
 /// first enable (e.g. Google's `chrome-devtools-mcp`).
 const MCP_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_PROTOCOL_VERSION_LATEST: &str = "2026-07-28";
 const MCP_PROTOCOL_VERSION_LEGACY_DEFAULT: &str = "2025-11-25";
 const MCP_SUPPORTED_VERSIONS: &[&str] = &[
@@ -191,7 +191,7 @@ const MCP_ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const MCP_CLIENT_NAME: &str = "LUCID Desktop";
 const MCP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MCP_MAX_DISCOVERED_TOOLS: usize = 128;
-const MCP_MAX_LIST_PAGES: usize = 16;
+pub(crate) const MCP_MAX_LIST_PAGES: usize = 16;
 const MCP_MAX_SERVER_INSTRUCTIONS_CHARS: usize = 2_048;
 const MCP_MAX_STDERR_CAPTURE_BYTES: usize = 2_048;
 const WEB_TIMEOUT: Duration = Duration::from_secs(20);
@@ -332,6 +332,10 @@ pub struct McpServerConfig {
     /// WebView IPC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_http_fingerprint: Option<String>,
+    /// Rust-owned resources, resource templates and prompts from the last
+    /// Test & Discover (see `mcp_extensions`).
+    #[serde(flatten)]
+    pub context_catalog: crate::mcp_extensions::McpContextCatalog,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,7 +519,7 @@ pub(crate) fn save_tools_state(state_dir: &Path, state: &ToolsHubState) -> Resul
     write_private_file(&state_path(state_dir), &encoded)
 }
 
-fn tor_proxy_addr() -> Result<Option<std::net::SocketAddr>> {
+pub(crate) fn tor_proxy_addr() -> Result<Option<std::net::SocketAddr>> {
     configured_tor_socks5_proxy()
 }
 
@@ -1943,8 +1947,8 @@ fn read_approved_file_bounded(canonical: &Path, max_bytes: u64) -> Result<Vec<u8
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct JsonRpcError {
-    code: i64,
+pub(crate) struct JsonRpcError {
+    pub(crate) code: i64,
     message: String,
     data: Option<serde_json::Value>,
 }
@@ -2095,7 +2099,7 @@ fn bounded_instructions(raw: Option<&str>) -> Option<String> {
     Some(truncated)
 }
 
-fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
+pub(crate) fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
     let mut env_pairs: Vec<(&String, &String)> = server.env.iter().collect();
     env_pairs.sort_by(|a, b| a.0.cmp(b.0));
     let mut header_pairs: Vec<(&String, &String)> = server.headers.iter().collect();
@@ -2115,7 +2119,7 @@ fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
 /// Canonical SHA-256 fingerprint of a stdio MCP server's executable surface
 /// (`command`, `args`, `env`, and `preferred_browser_executable`). Metadata-only
 /// edits (server name, tool toggles, status) do not alter this fingerprint.
-fn mcp_stdio_exec_fingerprint(server: &McpServerConfig) -> String {
+pub(crate) fn mcp_stdio_exec_fingerprint(server: &McpServerConfig) -> String {
     let mut env_pairs: Vec<(&str, &str)> = server
         .env
         .iter()
@@ -2136,7 +2140,7 @@ fn mcp_stdio_exec_fingerprint(server: &McpServerConfig) -> String {
     hex::encode(Sha256::digest(payload.as_bytes()))
 }
 
-fn is_stdio_mcp_approved(server: &McpServerConfig) -> bool {
+pub(crate) fn is_stdio_mcp_approved(server: &McpServerConfig) -> bool {
     if server.transport != McpTransport::Stdio {
         return true;
     }
@@ -2443,7 +2447,7 @@ where
 /// Canonical SHA-256 fingerprint of a Streamable HTTP MCP server's endpoint
 /// (`url` and sorted `headers`). Changing either the URL or any header name or
 /// value invalidates operator approval.
-fn mcp_http_exec_fingerprint(server: &McpServerConfig) -> String {
+pub(crate) fn mcp_http_exec_fingerprint(server: &McpServerConfig) -> String {
     let mut header_pairs: Vec<(&str, &str)> = server
         .headers
         .iter()
@@ -2459,7 +2463,7 @@ fn mcp_http_exec_fingerprint(server: &McpServerConfig) -> String {
     hex::encode(Sha256::digest(payload.as_bytes()))
 }
 
-fn is_http_mcp_approved(server: &McpServerConfig) -> bool {
+pub(crate) fn is_http_mcp_approved(server: &McpServerConfig) -> bool {
     if server.transport != McpTransport::Http {
         return true;
     }
@@ -3584,14 +3588,11 @@ async fn send_mcp_http_post(
         .header("MCP-Protocol-Version", protocol_version)
         .header("Mcp-Method", method);
 
-    // MCP 2026-07-28 Header Mirroring: mirror `params.name` into `Mcp-Name`
-    // whenever present (e.g. `tools/call`, `prompts/get`) so gateways can route
-    // without body parsing and servers validate strictly (-32020 HeaderMismatch).
-    if let Some(target_name) = params
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
+    // MCP 2026-07-28 Header Mirroring: mirror `params.name` (`tools/call`,
+    // `prompts/get`) or `params.uri` (`resources/read`) into `Mcp-Name`, Base64
+    // sentinel-encoded when not plain ASCII, so gateways can route without body
+    // parsing and servers validate strictly (-32020 HeaderMismatch).
+    if let Some(target_name) = crate::mcp_extensions::mcp_name_header_value(method, params) {
         req = req.header("Mcp-Name", target_name);
     }
     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
@@ -3909,7 +3910,7 @@ async fn mcp_http_exchange(
     bail!("MCP HTTP server '{}' failed after retry.", server.name)
 }
 
-async fn mcp_jsonrpc_exchange(
+pub(crate) async fn mcp_jsonrpc_exchange(
     server: &McpServerConfig,
     state_dir: Option<&Path>,
     method: &str,
@@ -5049,6 +5050,10 @@ pub async fn save_mcp_server(
     if mcp_wire_prefix_taken(&state, &server) {
         return Err(MCP_NAME_TAKEN.to_string());
     }
+    crate::mcp_extensions::keep_rust_owned_catalog(
+        state.mcp_servers.iter().find(|s| s.id == server_id),
+        &mut server,
+    );
     let config_changed = existing
         .as_ref()
         .map(|prev| mcp_server_fingerprint(prev) != new_fingerprint)
@@ -5179,6 +5184,22 @@ pub async fn test_mcp_server(
     }
     // The probe runs unlocked too.
     let probe = probe_mcp_server_tools(&target, Some(&ctrl.state_dir)).await;
+    // A server may offer resources or prompts and no tools (-32601).
+    let no_tools = matches!(&probe, Err(err) if crate::mcp_extensions::is_method_not_found(err));
+    let catalog = if probe.is_ok() || no_tools {
+        Some(crate::mcp_extensions::probe_mcp_context_catalog(&target, Some(&ctrl.state_dir)).await)
+    } else {
+        None
+    };
+    let probe = match (probe, catalog.as_ref().and_then(|c| c.session.clone())) {
+        (Err(_), Some(session)) if no_tools => Ok(McpProbeResult {
+            tools: Vec::new(),
+            protocol_version: session.protocol_version,
+            server_instructions: session.server_instructions,
+            cache_ttl_ms: None,
+        }),
+        (probe, _) => probe,
+    };
 
     let guard = tools_state_lock().lock().await;
     let mut state = load_tools_state(&ctrl.state_dir);
@@ -5195,6 +5216,9 @@ pub async fn test_mcp_server(
     match probe {
         Ok(probe) => {
             apply_mcp_probe_result(slot, probe);
+            if let Some(catalog) = catalog {
+                catalog.apply_to(slot);
+            }
             save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
             drop(guard);
             snapshot_for(&ctrl.state_dir).map_err(|e| e.to_string())
@@ -7311,6 +7335,7 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            context_catalog: Default::default(),
         }
     }
 
@@ -8614,6 +8639,7 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            context_catalog: Default::default(),
         };
         let reordered_env = McpServerConfig {
             env: env_b,
@@ -8972,6 +8998,7 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            context_catalog: Default::default(),
         };
         let mut server = server;
         server.approved_http_fingerprint = Some(mcp_http_exec_fingerprint(&server));
@@ -9501,6 +9528,7 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            context_catalog: Default::default(),
         };
 
         // 1. Incoming WebView forgery of approved_stdio_fingerprint is stripped and still requires confirmation.
@@ -9719,6 +9747,7 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            context_catalog: Default::default(),
         };
 
         // Confirmation message displays exact URL, transport, and header names only — never secret values.
@@ -9840,6 +9869,7 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            context_catalog: Default::default(),
         };
 
         // Confirmation displays 100% of arguments verbatim without truncation, and hides env values.

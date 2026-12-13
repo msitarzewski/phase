@@ -170,6 +170,61 @@ fn deserialize_attachments<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
+/// Most MCP resources and prompts one message carries (`mcpContext.ts`).
+const MAX_MESSAGE_MCP_CONTEXT: usize = 4;
+const MAX_MCP_CONTEXT_SERVER_NAME_CHARS: usize = 64;
+const MAX_MCP_CONTEXT_LABEL_CHARS: usize = 200;
+const MAX_MCP_CONTEXT_REF_BYTES: usize = 2_048;
+const MAX_MCP_CONTEXT_BYTES: u64 = 64 * 1024;
+
+/// An MCP resource or prompt attached to a user message, as Desktop Chat
+/// shows it after a reload: kind, server, label, URI or prompt name and size.
+/// Never its text, which stays in memory for the session only. Its presence
+/// keeps the chat off the Public Pool after a reload too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMcpContextRef {
+    pub kind: String,
+    pub server_name: String,
+    pub label: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl StoredMcpContextRef {
+    fn is_valid(&self) -> bool {
+        let visible_line = |text: &str, max_chars: usize| {
+            (1..=max_chars).contains(&text.chars().count())
+                && !text.chars().any(|ch| ch.is_control() || is_format_char(ch))
+        };
+        matches!(self.kind.as_str(), "resource" | "prompt")
+            && visible_line(&self.server_name, MAX_MCP_CONTEXT_SERVER_NAME_CHARS)
+            && visible_line(&self.label, MAX_MCP_CONTEXT_LABEL_CHARS)
+            && self.reference.len() <= MAX_MCP_CONTEXT_REF_BYTES
+            && visible_line(&self.reference, MAX_MCP_CONTEXT_REF_BYTES)
+            && self.byte_len <= MAX_MCP_CONTEXT_BYTES
+    }
+}
+
+/// Like attachments: invalid or excess entries drop instead of making the
+/// thread unreadable.
+fn deserialize_mcp_context<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<StoredMcpContextRef>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<StoredMcpContextRef>(item).ok())
+        .filter(StoredMcpContextRef::is_valid)
+        .take(MAX_MESSAGE_MCP_CONTEXT)
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredChatMessage {
     pub role: String,
@@ -183,6 +238,13 @@ pub struct StoredChatMessage {
         deserialize_with = "deserialize_attachments"
     )]
     pub attachments: Vec<StoredAttachment>,
+    /// MCP resource and prompt metadata; never their text.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_mcp_context"
+    )]
+    pub mcp_context: Vec<StoredMcpContextRef>,
     #[serde(default)]
     pub in_history: bool,
     #[serde(default)]
@@ -891,6 +953,7 @@ mod tests {
                     content: content.to_string(),
                     images: Vec::new(),
                     attachments: Vec::new(),
+                    mcp_context: Vec::new(),
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -910,6 +973,7 @@ mod tests {
                     content: "Here is the Mermaid architecture diagram.".to_string(),
                     images: Vec::new(),
                     attachments: Vec::new(),
+                    mcp_context: Vec::new(),
                     in_history: true,
                     evidence: None,
                     shard_summary: None,
@@ -1050,6 +1114,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(message.attachments.len(), MAX_MESSAGE_ATTACHMENTS);
+    }
+
+    #[test]
+    fn mcp_context_metadata_round_trips_without_text_and_invalid_entries_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = sample_thread(&Uuid::new_v4().to_string(), "", "Summarize the notes");
+        let refs: Vec<StoredMcpContextRef> = serde_json::from_value(serde_json::json!([
+            { "kind": "resource", "server_name": "Notes", "label": "Todo",
+              "ref": "file:///notes/todo.md", "byte_len": 10, "truncated": true },
+            { "kind": "prompt", "server_name": "Notes", "label": "Code review",
+              "ref": "review", "byte_len": 22 },
+        ]))
+        .unwrap();
+        thread.messages[0].mcp_context = refs.clone();
+        let saved = save_thread_to_dir(dir.path(), thread).unwrap();
+        let raw = fs::read_to_string(thread_file_path(dir.path(), &saved.id).unwrap()).unwrap();
+        assert_eq!(
+            raw.matches("\"mcp_context\"").count(),
+            1,
+            "messages without MCP context omit the field"
+        );
+        assert_eq!(
+            raw.matches("\"truncated\": true").count(),
+            1,
+            "only truncated items record it"
+        );
+        let loaded: StoredChatThread = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.messages[0].mcp_context, refs);
+        assert!(loaded.messages[1].mcp_context.is_empty());
+
+        let ok = serde_json::json!({ "kind": "resource", "server_name": "S", "label": "L", "ref": "file:///a", "byte_len": 1 });
+        let with = |key: &str, value: serde_json::Value| {
+            let mut item = ok.clone();
+            item[key] = value;
+            item
+        };
+        let message: StoredChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "hi",
+            "mcp_context": [
+                with("kind", serde_json::json!("tool")),
+                with("server_name", serde_json::json!("")),
+                with("label", serde_json::json!("evil\u{202e}txt")),
+                with("ref", serde_json::json!("file:///a\nb")),
+                with("ref", serde_json::json!(format!("file:///{}", "a".repeat(MAX_MCP_CONTEXT_REF_BYTES)))),
+                with("byte_len", serde_json::json!(MAX_MCP_CONTEXT_BYTES + 1)),
+                with("byte_len", serde_json::json!(-1)),
+                "not an object",
+                with("ref", serde_json::json!("file:///kept")),
+            ],
+        }))
+        .unwrap();
+        let kept: Vec<&str> = message
+            .mcp_context
+            .iter()
+            .map(|r| r.reference.as_str())
+            .collect();
+        assert_eq!(kept, ["file:///kept"]);
+
+        let many: Vec<serde_json::Value> = (0..10).map(|_| ok.clone()).collect();
+        let message: StoredChatMessage = serde_json::from_value(
+            serde_json::json!({ "role": "user", "content": "hi", "mcp_context": many }),
+        )
+        .unwrap();
+        assert_eq!(message.mcp_context.len(), MAX_MESSAGE_MCP_CONTEXT);
+        let message: StoredChatMessage = serde_json::from_value(
+            serde_json::json!({ "role": "user", "content": "hi", "mcp_context": "oops" }),
+        )
+        .unwrap();
+        assert!(message.mcp_context.is_empty());
     }
 
     #[test]

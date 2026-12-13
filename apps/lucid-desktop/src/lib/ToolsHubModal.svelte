@@ -19,6 +19,7 @@
     type ToolApprovalsPatch,
     type ToolsHubSnapshot,
   } from "./chatClient";
+  import { formatMcpCatalogCounts } from "./mcpContext";
 
   interface Props {
     snapshot: ToolsHubSnapshot;
@@ -2141,6 +2142,7 @@
 
         <div class="card-list">
           {#each snapshot.state.mcp_servers as server (server.id)}
+            {@const contextCounts = formatMcpCatalogCounts(server)}
             <div class="tool-card column">
               <div class="tool-row">
                 <div class="tool-info">
@@ -2152,6 +2154,14 @@
                     {/if}
                     {#if server.last_status}
                       <span class="mini-pill">{server.last_status}</span>
+                    {/if}
+                    {#if contextCounts}
+                      <span
+                        class="mini-pill"
+                        title="Found at the last Test & Discover. Attach them from the chat composer, or type / for prompts."
+                      >
+                        {contextCounts}
+                      </span>
                     {/if}
                   </div>
                   <span class="tool-desc mono">
