@@ -5444,6 +5444,8 @@ pub fn run() {
             tools_hub::save_mcp_server,
             tools_hub::delete_mcp_server,
             tools_hub::test_mcp_server,
+            tools_hub::mcp_oauth::start_mcp_oauth,
+            tools_hub::mcp_oauth::disconnect_mcp_oauth,
             tools_hub::detect_chromium_browsers,
             tools_hub::launch_chromium_browser,
             tools_hub::install_or_update_managed_node_runtime,

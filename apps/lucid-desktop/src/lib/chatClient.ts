@@ -588,6 +588,12 @@ export interface McpServerConfig {
   env: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
+  oauth_client_id?: string | null;
+  // Only connection status crosses IPC. Rust owns OAuth credentials.
+  readonly oauth_connected?: boolean;
+  readonly oauth_requires_auth?: boolean;
+  readonly oauth_scope?: string | null;
+  readonly oauth_expires_at_ms?: number | null;
   enabled: boolean;
   discovered_tools: McpDiscoveredTool[];
   last_status: string | null;
@@ -805,6 +811,9 @@ export const toolsHubApi = {
     invoke<ToolsHubSnapshot>("save_mcp_server", { server }),
   deleteMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("delete_mcp_server", { serverId }),
   testMcpServer: (serverId: string) => invoke<ToolsHubSnapshot>("test_mcp_server", { serverId }),
+  startMcpOAuth: (serverId: string) => invoke<ToolsHubSnapshot>("start_mcp_oauth", { serverId }),
+  disconnectMcpOAuth: (serverId: string) =>
+    invoke<ToolsHubSnapshot>("disconnect_mcp_oauth", { serverId }),
   detectChromiumBrowsers: () => invoke<ChromiumBrowsersInfo>("detect_chromium_browsers"),
   launchChromiumBrowser: (executablePath?: string | null, cdpUrl?: string | null) =>
     invoke<BrowserLaunchOutcome>("launch_chromium_browser", {

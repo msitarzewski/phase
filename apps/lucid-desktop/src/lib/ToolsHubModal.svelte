@@ -85,10 +85,12 @@
     envLines: string;
     url: string;
     headersLines: string;
+    oauthClientId: string;
     enabled: boolean;
   } | null>(null);
   let discoveredExternal = $state<ExternalMcpCandidate[] | null>(null);
   let testingServerId = $state<string | null>(null);
+  let signingInServerId = $state<string | null>(null);
 
   type ChromeDevToolsLevel = "slim" | "basic" | "all" | "custom";
   type ChromeBrowserMode = "visible" | "persistent" | "attach" | "headless";
@@ -923,6 +925,7 @@
       envLines: "",
       url: "",
       headersLines: "",
+      oauthClientId: "",
       enabled: true,
     };
   }
@@ -943,6 +946,7 @@
         .map(([k, v]) => `${k}=${v}`)
         .join("\n"),
       url: server.url ?? "",
+      oauthClientId: server.oauth_client_id ?? "",
       headersLines: Object.entries(maskRedactedSecrets(server.headers))
         .map(([k, v]) => `${k}: ${v}`)
         .join("\n"),
@@ -1028,6 +1032,7 @@
         env: env.values,
         url: isHttp ? editingServer.url.trim() : "",
         headers: headers.values,
+        oauth_client_id: isHttp ? editingServer.oauthClientId.trim() || null : null,
         enabled: editingServer.enabled,
         discovered_tools: existing?.discovered_tools ?? [],
         last_status: existing?.last_status ?? null,
@@ -1045,7 +1050,15 @@
     }
   }
 
-  async function testMcpServer(serverId: string) {
+  async function refreshAfterMcpError() {
+    try {
+      onUpdate(await toolsHubApi.get());
+    } catch {
+      // Keep the original error if the snapshot refresh also fails.
+    }
+  }
+
+  async function testMcpServer(serverId: string, signedIn = false) {
     clearFeedback();
     testingServerId = serverId;
     try {
@@ -1053,14 +1066,33 @@
       onUpdate(next);
       statusNotice = "Connected and updated available tools.";
     } catch (err) {
-      statusError = err instanceof Error ? err.message : String(err);
-      try {
-        onUpdate(await toolsHubApi.get());
-      } catch {
-        // ignore refresh error
-      }
+      const message = err instanceof Error ? err.message : String(err);
+      statusError = signedIn ? `Sign-in succeeded, but tool discovery failed. ${message}` : message;
+      await refreshAfterMcpError();
     } finally {
       testingServerId = null;
+    }
+  }
+
+  async function toggleMcpOAuth(server: McpServerConfig) {
+    clearFeedback();
+    busy = true;
+    try {
+      if (server.oauth_connected) {
+        onUpdate(await toolsHubApi.disconnectMcpOAuth(server.id));
+        statusNotice = `Disconnected OAuth for ${server.name} on this device.`;
+        return;
+      }
+      signingInServerId = server.id;
+      onUpdate(await toolsHubApi.startMcpOAuth(server.id));
+      signingInServerId = null;
+      await testMcpServer(server.id, true);
+    } catch (err) {
+      statusError = err instanceof Error ? err.message : String(err);
+      await refreshAfterMcpError();
+    } finally {
+      signingInServerId = null;
+      busy = false;
     }
   }
 
@@ -1935,8 +1967,8 @@
       {:else}
         {#if snapshot.mcp_locked_by_tor}
           <div class="hub-banner tor">
-            External MCP subprocesses are disabled in Tor / TailsOS mode so third-party binaries
-            cannot bypass your SOCKS5h proxy. Use Built-In Tools (Tor DuckDuckGo .onion Search &amp;
+            External MCP connections, OAuth sign-in and token refresh are disabled in Tor / TailsOS
+            mode to prevent proxy bypass. Use Built-In Tools (Tor DuckDuckGo .onion Search &amp;
             Web Fetch) instead.
           </div>
         {/if}
@@ -2098,6 +2130,16 @@
                 />
               </label>
               <label>
+                <span>OAuth Client ID (optional)</span>
+                <input
+                  bind:value={editingServer.oauthClientId}
+                  placeholder="Leave blank for automatic registration"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <span class="tool-desc">Use the public ID supplied by your provider. Never enter a client secret.</span>
+              </label>
+              <label>
                 <span>HTTP Headers (optional, Header-Name: value per line)</span>
                 <textarea
                   rows="3"
@@ -2184,6 +2226,39 @@
                   />
                 </div>
               </div>
+
+              {#if server.transport === "http"}
+                {@const signingIn = signingInServerId === server.id}
+                {@const manualAuth = Object.keys(server.headers ?? {}).some((key) =>
+                  /^(authorization|host)$/i.test(key.trim()),
+                )}
+                <div class="tool-row oauth-row">
+                  <div class="tool-info">
+                    <div class="tool-title" role="status">
+                      <span class="mini-pill" class:connected={server.oauth_connected}>
+                        OAuth · {signingIn ? "Waiting for browser" : server.oauth_connected
+                          ? "Connected" : server.oauth_requires_auth ? "Sign-in required" : "Not connected"}
+                      </span>
+                    </div>
+                    {#if signingIn}
+                      <span class="tool-desc">Complete sign-in in your browser.</span>
+                    {:else if server.oauth_connected && server.oauth_scope}
+                      <span class="tool-desc">Granted scopes · {server.oauth_scope}</span>
+                    {:else if manualAuth}
+                      <span class="tool-desc">Remove custom Authorization or Host headers to sign in with OAuth.</span>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="ghost small"
+                    onclick={() => toggleMcpOAuth(server)}
+                    disabled={busy || testingServerId === server.id ||
+                      (!server.oauth_connected && (snapshot.mcp_locked_by_tor || manualAuth))}
+                  >
+                    {server.oauth_connected ? "Disconnect" : signingIn ? "Signing in…" : "Sign in"}
+                  </button>
+                </div>
+              {/if}
 
               {#if server.discovered_tools.length > 0}
                 <div class="mcp-tool-list">
@@ -2447,6 +2522,19 @@
     background: var(--pop-tor-bg);
     border-color: var(--pop-tor-border);
     color: var(--pop-tor-text);
+  }
+
+  .oauth-row {
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+  }
+
+  .oauth-row button {
+    flex-shrink: 0;
+  }
+
+  .mini-pill.connected {
+    color: var(--green);
   }
 
   .folder-chips,

@@ -1,0 +1,11 @@
+{
+  "client_id": "https://phasebased.net/oauth/lucid-client.json",
+  "client_name": "LUCID Desktop",
+  "client_uri": "https://phasebased.net/",
+  "application_type": "native",
+  "redirect_uris": ["http://127.0.0.1/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_methods_supported": ["none"],
+  "token_endpoint_auth_method": "none"
+}

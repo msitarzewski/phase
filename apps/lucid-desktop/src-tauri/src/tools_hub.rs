@@ -38,6 +38,9 @@ use uuid::Uuid;
 use super::CREATE_NO_WINDOW;
 use super::{configured_tor_socks5_proxy, require_main_window, write_private_file, AppController};
 
+#[path = "mcp_oauth.rs"]
+pub(crate) mod mcp_oauth;
+
 const TOOLS_STATE_FILE: &str = "tools-hub.json";
 const MANAGED_RUNTIMES_JSON: &str = include_str!("../managed-runtimes.json");
 const MAX_MANAGED_NODE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -308,6 +311,10 @@ pub struct McpServerConfig {
     pub url: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(flatten, skip_deserializing)]
+    pub oauth: Option<mcp_oauth::Status>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -328,7 +335,7 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_stdio_fingerprint: Option<String>,
     /// Rust-owned SHA-256 fingerprint of the natively confirmed Streamable HTTP
-    /// endpoint configuration (`url` and sorted `headers`). Never trusted from
+    /// endpoint configuration (URL, headers and OAuth client ID). Never trusted from
     /// WebView IPC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_http_fingerprint: Option<String>,
@@ -892,6 +899,7 @@ fn snapshot_for(state_dir: &Path) -> Result<ToolsHubSnapshot> {
     let tor_active = tor_proxy_addr()?.is_some();
     let mut state = load_tools_state(state_dir);
     let active_tool_definitions = build_active_tool_specs(&state, tor_active);
+    mcp_oauth::populate_status(state_dir, &mut state.mcp_servers)?;
     redact_mcp_secrets(&mut state);
     let node_runtime = detect_node_runtime_status(state_dir);
     Ok(ToolsHubSnapshot {
@@ -2107,6 +2115,7 @@ fn mcp_server_fingerprint(server: &McpServerConfig) -> String {
         "env": env_pairs,
         "url": server.url.trim(),
         "headers": header_pairs,
+        "oauth_client_id": server.oauth_client_id,
         "preferred_browser_executable": server.preferred_browser_executable.as_deref().map(str::trim),
     })
     .to_string()
@@ -2441,8 +2450,8 @@ where
 }
 
 /// Canonical SHA-256 fingerprint of a Streamable HTTP MCP server's endpoint
-/// (`url` and sorted `headers`). Changing either the URL or any header name or
-/// value invalidates operator approval.
+/// including the URL, sorted headers and optional OAuth client ID. Changing
+/// any of these invalidates operator approval.
 fn mcp_http_exec_fingerprint(server: &McpServerConfig) -> String {
     let mut header_pairs: Vec<(&str, &str)> = server
         .headers
@@ -2450,13 +2459,16 @@ fn mcp_http_exec_fingerprint(server: &McpServerConfig) -> String {
         .map(|(k, v)| (k.trim(), v.trim()))
         .collect();
     header_pairs.sort_by(|a, b| a.0.cmp(b.0));
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "transport": "http",
         "url": server.url.trim(),
         "headers": header_pairs,
-    })
-    .to_string();
-    hex::encode(Sha256::digest(payload.as_bytes()))
+    });
+    // Preserve existing approvals when there is no client ID override.
+    if let Some(id) = &server.oauth_client_id {
+        payload["oauth_client_id"] = serde_json::json!(id);
+    }
+    hex::encode(Sha256::digest(payload.to_string().as_bytes()))
 }
 
 fn is_http_mcp_approved(server: &McpServerConfig) -> bool {
@@ -2470,6 +2482,9 @@ fn is_http_mcp_approved(server: &McpServerConfig) -> bool {
 fn validate_mcp_http_server(server: &McpServerConfig) -> Result<Url> {
     validate_mcp_server_name(&server.name)?;
     let url = validate_mcp_http_url(&server.url)?;
+    if let Some(id) = &server.oauth_client_id {
+        mcp_oauth::validate_client_id(id)?;
+    }
     if server.headers.len() > MAX_HTTP_MCP_HEADERS {
         bail!("MCP HTTP server exceeds maximum of {MAX_HTTP_MCP_HEADERS} headers.");
     }
@@ -2510,10 +2525,12 @@ fn format_http_mcp_confirmation_message(server: &McpServerConfig, action: &str) 
          Server: {}\n\
          Transport: Streamable HTTP\n\
          URL: {}\n\
+         OAuth client ID: {}\n\
          Header names: {headers_display}\n\n\
          Only allow endpoints you trust.",
         server.name.trim(),
         server.url.trim(),
+        server.oauth_client_id.as_deref().unwrap_or("automatic"),
     )
 }
 
@@ -3542,7 +3559,8 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 
 struct McpHttpRequest<'a> {
     url: &'a Url,
-    server_headers: &'a HashMap<String, String>,
+    server: &'a McpServerConfig,
+    state_dir: Option<&'a Path>,
     protocol_version: &'a str,
     session_id: Option<&'a str>,
     method: &'a str,
@@ -3557,7 +3575,8 @@ async fn send_mcp_http_post(
 ) -> Result<(Option<serde_json::Value>, Option<String>)> {
     let McpHttpRequest {
         url,
-        server_headers,
+        server,
+        state_dir,
         protocol_version,
         session_id,
         method,
@@ -3597,7 +3616,7 @@ async fn send_mcp_http_post(
     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
         req = req.header("Mcp-Session-Id", sid);
     }
-    for (k, v) in server_headers {
+    for (k, v) in &server.headers {
         let key = k.trim();
         if key.is_empty()
             || key.eq_ignore_ascii_case("content-type")
@@ -3611,43 +3630,19 @@ async fn send_mcp_http_post(
         req = req.header(key, v.trim());
     }
 
-    let resp = req.json(&body).send().await.with_context(|| {
-        format!(
-            "Failed to reach MCP Streamable HTTP endpoint '{}'",
-            url.as_str()
-        )
-    })?;
-
-    let status = resp.status();
-    let returned_session = resp
-        .headers()
+    let (status, headers, text) = mcp_oauth::send(req.json(&body), server, state_dir).await?;
+    let returned_session = headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let content_type = resp
-        .headers()
+    let content_type = headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let www_auth = resp
-        .headers()
-        .get(reqwest::header::WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-
-    let text = read_bounded_http_body(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
 
     if status == reqwest::StatusCode::ACCEPTED || (req_id.is_none() && status.is_success()) {
         return Ok((None, returned_session));
-    }
-
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        let hint = www_auth.map(|h| format!(" ({h})")).unwrap_or_default();
-        bail!(
-            "MCP HTTP server returned {} — add an Authorization header in server settings{hint}.",
-            status
-        );
     }
 
     // Even on HTTP 400 (e.g. -32020 HeaderMismatch or -32022 UnsupportedProtocolVersion),
@@ -3686,6 +3681,7 @@ async fn negotiate_mcp_http(
     client: &reqwest::Client,
     url: &Url,
     server: &McpServerConfig,
+    state_dir: Option<&Path>,
     request_timeout: Duration,
 ) -> Result<HttpMcpNegotiation> {
     let fingerprint = mcp_server_fingerprint(server);
@@ -3694,7 +3690,8 @@ async fn negotiate_mcp_http(
         client,
         McpHttpRequest {
             url,
-            server_headers: &server.headers,
+            server,
+            state_dir,
             protocol_version: MCP_PROTOCOL_VERSION_LATEST,
             session_id: None,
             method: "server/discover",
@@ -3738,6 +3735,7 @@ async fn negotiate_mcp_http(
             instructions: None,
             next_id: 2,
         }),
+        Err(err) if err.is::<mcp_oauth::AuthError>() => Err(err),
         Err(err) => {
             // Fall back to legacy Streamable HTTP `initialize` (`<= 2025-11-25`)
             // when the server returns -32022 or doesn't implement `server/discover`.
@@ -3762,7 +3760,8 @@ async fn negotiate_mcp_http(
                 client,
                 McpHttpRequest {
                     url,
-                    server_headers: &server.headers,
+                    server,
+                    state_dir,
                     protocol_version: &legacy_version,
                     session_id: None,
                     method: "initialize",
@@ -3789,7 +3788,8 @@ async fn negotiate_mcp_http(
                 client,
                 McpHttpRequest {
                     url,
-                    server_headers: &server.headers,
+                    server,
+                    state_dir,
                     protocol_version: &negotiated,
                     session_id: session_id.as_deref(),
                     method: "notifications/initialized",
@@ -3813,6 +3813,7 @@ async fn negotiate_mcp_http(
 
 async fn mcp_http_exchange(
     server: &McpServerConfig,
+    state_dir: Option<&Path>,
     method: &str,
     params: serde_json::Value,
     request_timeout: Duration,
@@ -3843,7 +3844,7 @@ async fn mcp_http_exchange(
         };
         let mut state = match cached {
             Some(s) if s.fingerprint == fingerprint => s,
-            _ => negotiate_mcp_http(&client, &url, server, request_timeout).await?,
+            _ => negotiate_mcp_http(&client, &url, server, state_dir, request_timeout).await?,
         };
 
         let id = state.next_id;
@@ -3854,7 +3855,8 @@ async fn mcp_http_exchange(
             &client,
             McpHttpRequest {
                 url: &url,
-                server_headers: &server.headers,
+                server,
+                state_dir,
                 protocol_version: &state.protocol_version,
                 session_id: state.session_id.as_deref(),
                 method,
@@ -3897,6 +3899,9 @@ async fn mcp_http_exchange(
                         }
                     }
                 }
+                if err.is::<mcp_oauth::AuthError>() {
+                    return Err(err);
+                }
                 // If a legacy session expired on the server (HTTP 404/410), re-negotiate once.
                 if attempt == 0 && state.session_id.is_some() {
                     continue;
@@ -3920,7 +3925,9 @@ async fn mcp_jsonrpc_exchange(
         McpTransport::Stdio => {
             mcp_stdio_exchange(server, state_dir, method, params, request_timeout).await
         }
-        McpTransport::Http => mcp_http_exchange(server, method, params, request_timeout).await,
+        McpTransport::Http => {
+            mcp_http_exchange(server, state_dir, method, params, request_timeout).await
+        }
     }
 }
 
@@ -4779,6 +4786,7 @@ fn is_excluded_skill_path(canonical: &Path, state_dir: &Path) -> bool {
         if file_name == "control.token"
             || file_name == "identity.key"
             || file_name == "tools-hub.json"
+            || file_name == mcp_oauth::TOKEN_FILE
             || file_name == "desktop-prefs.json"
             || file_name == "known_hosts"
             || file_name == "authorized_keys"
@@ -5059,6 +5067,8 @@ pub async fn save_mcp_server(
     {
         revoke_always_allowed_for_server(&mut state, prev);
     }
+    mcp_oauth::clear_if_changed(&ctrl.state_dir, existing.as_ref(), &server)
+        .map_err(|e| e.to_string())?;
     let should_close = !server.enabled || config_changed;
     if let Some(slot) = state.mcp_servers.iter_mut().find(|s| s.id == server_id) {
         *slot = server;
@@ -5097,6 +5107,7 @@ pub async fn delete_mcp_server(
     {
         let _guard = tools_state_lock().lock().await;
         let mut state = load_tools_state(&ctrl.state_dir);
+        mcp_oauth::clear(&ctrl.state_dir, &server_id).map_err(|e| e.to_string())?;
         remove_mcp_server_from_state(&mut state, &server_id);
         save_tools_state(&ctrl.state_dir, &state).map_err(|e| e.to_string())?;
     }
@@ -7311,6 +7322,8 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            oauth_client_id: None,
+            oauth: None,
         }
     }
 
@@ -8614,6 +8627,8 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            oauth_client_id: None,
+            oauth: None,
         };
         let reordered_env = McpServerConfig {
             env: env_b,
@@ -8972,6 +8987,8 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            oauth_client_id: None,
+            oauth: None,
         };
         let mut server = server;
         server.approved_http_fingerprint = Some(mcp_http_exec_fingerprint(&server));
@@ -9501,6 +9518,8 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            oauth_client_id: None,
+            oauth: None,
         };
 
         // 1. Incoming WebView forgery of approved_stdio_fingerprint is stripped and still requires confirmation.
@@ -9719,6 +9738,8 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            oauth_client_id: None,
+            oauth: None,
         };
 
         // Confirmation message displays exact URL, transport, and header names only — never secret values.
@@ -9795,6 +9816,7 @@ mod tests {
 
         let err = mcp_http_exchange(
             &legacy,
+            Some(dir.path()),
             "tools/list",
             serde_json::json!({}),
             Duration::from_secs(2),
@@ -9840,6 +9862,8 @@ mod tests {
             preferred_browser_executable: None,
             approved_stdio_fingerprint: None,
             approved_http_fingerprint: None,
+            oauth_client_id: None,
+            oauth: None,
         };
 
         // Confirmation displays 100% of arguments verbatim without truncation, and hides env values.

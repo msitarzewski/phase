@@ -609,6 +609,9 @@ def main() -> None:
         shutil.rmtree(OUT)
     OUT.mkdir()
     shutil.copytree(SITE / "static", OUT / "static")
+    # The OAuth client ID is the document's exact public URL, outside /static/.
+    (OUT / "oauth").mkdir()
+    shutil.copyfile(SITE / "static/oauth/lucid-client.json", OUT / "oauth/lucid-client.json")
     (OUT / ".nojekyll").write_text("")
     layout = (SITE / "layout.html").read_text()
 
