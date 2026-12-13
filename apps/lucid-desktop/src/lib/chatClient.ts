@@ -3,6 +3,12 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
 import { artifactKind, bytesMatchMime, isBase64 } from "./capabilityArtifacts.ts";
+import type {
+  McpContextCatalog,
+  McpPromptGetResult,
+  McpResourceReadResult,
+  StoredMcpContextRef,
+} from "./mcpContext.ts";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -494,6 +500,8 @@ export interface StoredChatMessage {
   images?: string[];
   /** Audio and PDF attachment metadata on user messages. */
   attachments?: StoredChatAttachment[];
+  /** MCP resources and prompts attached to a user message: metadata only, never their text. */
+  mcp_context?: StoredMcpContextRef[];
   in_history: boolean;
   evidence?: {
     routed_via?: string | null;
@@ -579,7 +587,8 @@ export interface McpDiscoveredTool {
   enabled: boolean;
 }
 
-export interface McpServerConfig {
+/** The discovered resources and prompts (`McpContextCatalog`) are Rust-owned: a save never changes them. */
+export interface McpServerConfig extends McpContextCatalog {
   id: string;
   name: string;
   transport?: McpTransport;
@@ -814,6 +823,12 @@ export const toolsHubApi = {
   startMcpOAuth: (serverId: string) => invoke<ToolsHubSnapshot>("start_mcp_oauth", { serverId }),
   disconnectMcpOAuth: (serverId: string) =>
     invoke<ToolsHubSnapshot>("disconnect_mcp_oauth", { serverId }),
+  /** Reads one resource from an enabled, approved MCP server (refused in Tor mode). */
+  readMcpResource: (serverId: string, uri: string) =>
+    invoke<McpResourceReadResult>("read_mcp_resource", { serverId, uri }),
+  /** Gets one prompt from an enabled, approved MCP server (refused in Tor mode). */
+  getMcpPrompt: (serverId: string, name: string, args: Record<string, string>) =>
+    invoke<McpPromptGetResult>("get_mcp_prompt", { serverId, name, arguments: args }),
   detectChromiumBrowsers: () => invoke<ChromiumBrowsersInfo>("detect_chromium_browsers"),
   launchChromiumBrowser: (executablePath?: string | null, cdpUrl?: string | null) =>
     invoke<BrowserLaunchOutcome>("launch_chromium_browser", {

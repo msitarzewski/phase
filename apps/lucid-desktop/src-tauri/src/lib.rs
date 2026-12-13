@@ -19,6 +19,7 @@ mod capabilities;
 mod chat;
 mod chat_store;
 mod lumen;
+mod mcp_extensions;
 mod tools_hub;
 
 use std::fs::{self, File, OpenOptions};
@@ -5452,6 +5453,8 @@ pub fn run() {
             tools_hub::remove_managed_node_runtime,
             tools_hub::discover_external_mcp_servers,
             tools_hub::execute_chat_tool,
+            mcp_extensions::read_mcp_resource,
+            mcp_extensions::get_mcp_prompt,
             restart_daemon,
             get_cluster_status,
             preview_cluster_plan,
@@ -7123,6 +7126,13 @@ mod tests {
             "actively locked identity.key.lock must report held"
         );
         drop(holder);
+        // A child another test forks at this moment shares the lock's open
+        // file description until it execs, so release can lag the drop by a
+        // moment; production waits the same way (`wait_for_identity_lock_release`).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_identity_lock_held(dir.path()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             !is_identity_lock_held(dir.path()),
             "released lock must no longer report held"

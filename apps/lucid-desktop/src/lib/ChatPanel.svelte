@@ -95,6 +95,32 @@
   import { encodeBase64 } from "./capabilityArtifacts";
   import { formatBytes } from "./format";
   import {
+    attachmentFromPrompt,
+    attachmentFromResource,
+    chatHasMcpContext,
+    defaultMcpContextPrompt,
+    expandUriTemplate,
+    listMcpContextSources,
+    mcpContextAddProblem,
+    mcpContextAllowed,
+    mcpContextPublicPoolBlocked,
+    promptArgumentFields,
+    rankSlashCommands,
+    regenerateMcpContextProblem,
+    resolvePromptArguments,
+    restoreMcpContext,
+    slashCommandQuery,
+    slashEnterSends,
+    storeMcpContext,
+    withMcpContext,
+    type McpContextAttachment,
+    type McpInputField,
+    type McpPromptOption,
+    type McpResourceOption,
+    type McpTemplateOption,
+    type SlashCommandItem,
+  } from "./mcpContext";
+  import {
     DEFAULT_IMAGE_TOKENS,
     DEFAULT_OUTPUT_TOKENS,
     KEEP_RECENT_TURNS,
@@ -190,6 +216,16 @@
     ref: string;
   }
 
+  /** Inputs asked for before an MCP prompt or resource template is fetched. */
+  type McpForm = {
+    fields: McpInputField[];
+    values: Record<string, string>;
+    problem: string | null;
+  } & (
+    | { kind: "prompt"; prompt: McpPromptOption }
+    | { kind: "template"; template: McpTemplateOption }
+  );
+
   interface ChatMessage extends ChatRequestMessage {
     inHistory: boolean;
     evidence?: ChatEvidence | null;
@@ -204,6 +240,8 @@
     generatedImages?: LumenResult[];
     /** Audio and PDF attachments on a user message (bytes kept in memory only). */
     files?: ChatFileAttachment[];
+    /** MCP resources and prompts on a user message (text kept in memory only). */
+    mcpContext?: McpContextAttachment[];
     /** Verified capability mesh artifacts shown inline in this reply (not persisted). */
     capabilityArtifacts?: MeshArtifactItem[];
     /** `compaction`: a summary that stands in for earlier turns on the wire. */
@@ -443,6 +481,8 @@
     }
     const label = capabilityLabel(call.capability_id);
     assistant.statusMessage = `Running ${label}…`;
+    /** Set when MCP context ruled out Public Pool spillover without asking. */
+    let mcpKeptPrivate = false;
     try {
       const result = await runCapabilityWithConsent(
         {
@@ -454,6 +494,12 @@
         },
         (offer) => {
           assistant.statusMessage = null;
+          // MCP data never reaches the Public Pool, not even copied into a
+          // capability's arguments.
+          if (chatHasMcpContext(messages)) {
+            mcpKeptPrivate = true;
+            return Promise.resolve(false);
+          }
           return requestPublicSpillover(offer, displayArgs, call.input);
         },
         (request) => {
@@ -467,7 +513,9 @@
           ok: false,
           denied: true,
           source: MESH_TOOL_SOURCE,
-          output: `The user declined running ${label} on the Public Pool. No device on this computer or in the Trusted Circle offers it.`,
+          output: mcpKeptPrivate
+            ? `${label} is only offered on the Public Pool, and this chat has MCP resources or prompts, which never go there. No device on this computer or in the Trusted Circle offers it.`
+            : `The user declined running ${label} on the Public Pool. No device on this computer or in the Trusted Circle offers it.`,
         };
       }
       const ref = nextArtifactRef();
@@ -726,6 +774,16 @@
   let pendingImages = $state<PendingImage[]>([]);
   // WAV and PDF files for capability tools (transcription, OCR).
   let pendingFiles = $state<PendingFile[]>([]);
+  /** MCP resources and prompts waiting in the composer (text in memory only). */
+  let pendingMcpContext = $state<McpContextAttachment[]>([]);
+  /** The MCP resources & prompts picker in the composer. */
+  let mcpMenuOpen = $state(false);
+  let mcpForm = $state<McpForm | null>(null);
+  /** Label of the MCP resource or prompt being fetched, or null. */
+  let mcpLoading = $state<string | null>(null);
+  let slashMenuIndex = $state(0);
+  /** The draft whose `/` menu Escape closed; typing reopens it. */
+  let slashMenuDismissedFor = $state<string | null>(null);
   /** Files still being read; Send waits for them. */
   let readingAttachments = $state(0);
   const syncReadingAttachments = () => {
@@ -1248,6 +1306,7 @@
       content: m.content,
       images: m.images && m.images.length > 0 ? m.images : undefined,
       attachments: storeChatFiles(m.files),
+      mcp_context: storeMcpContext(m.mcpContext),
       in_history: m.inHistory,
       evidence: m.evidence ? storeEvidence(m.evidence) : null,
       shard_summary: m.shardSummary ?? null,
@@ -1589,6 +1648,7 @@
 
   function openAgentPickerFromTray() {
     if (busy) return;
+    closeMcpPicker();
     if (agentMenuOpen && !agentTokenSpan) {
       closeAgentMenu();
       return;
@@ -1619,6 +1679,180 @@
   function handleComposerInput() {
     resizeComposer();
     syncAgentTypeahead();
+    slashMenuIndex = 0;
+    slashMenuDismissedFor = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // MCP resources and prompts: a picker in the composer tray and prompts in
+  // the `/` menu. Both are gated by `mcpGate` (never Tor, never Public Pool);
+  // Rust re-checks approval, Tor and size limits on every read.
+
+  let mcpFormEl = $state<HTMLFormElement | null>(null);
+
+  /** Bumped when a read is abandoned; a read whose token is stale is dropped. */
+  let mcpReadToken = 0;
+
+  function closeMcpPicker() {
+    mcpMenuOpen = false;
+    mcpForm = null;
+  }
+
+  /** Drops the read in flight, if any: its result is discarded when it lands. */
+  function abandonMcpRead() {
+    mcpReadToken += 1;
+    mcpLoading = null;
+  }
+
+  /** Cancel, Esc or the tray button: closing the picker also abandons its read. */
+  function dismissMcpPicker() {
+    abandonMcpRead();
+    closeMcpPicker();
+  }
+
+  function toggleMcpPicker() {
+    if (busy) return;
+    if (mcpMenuOpen || mcpForm) {
+      dismissMcpPicker();
+      return;
+    }
+    closeAgentMenu();
+    mcpMenuOpen = true;
+  }
+
+  function selectSlashItem(item: SlashCommandItem) {
+    slashMenuIndex = 0;
+    if (item.kind === "skill") {
+      draft = `${item.command} `;
+      queueMicrotask(() => {
+        if (textareaEl) {
+          textareaEl.setSelectionRange(draft.length, draft.length);
+          resizeComposer();
+        }
+      });
+      textareaEl?.focus();
+      return;
+    }
+    draft = "";
+    resizeComposer();
+    startMcpPrompt(item.prompt);
+  }
+
+  function openMcpForm(form: McpForm) {
+    mcpMenuOpen = false;
+    mcpForm = form;
+    requestAnimationFrame(() => mcpFormEl?.querySelector("input")?.focus());
+  }
+
+  function startMcpPrompt(prompt: McpPromptOption) {
+    if (prompt.arguments.length === 0) {
+      mcpMenuOpen = false;
+      void fetchMcpPrompt(prompt, {});
+      return;
+    }
+    openMcpForm({ kind: "prompt", prompt, fields: promptArgumentFields(prompt), values: {}, problem: null });
+  }
+
+  function startMcpTemplate(template: McpTemplateOption) {
+    if (template.variables.length === 0) {
+      mcpMenuOpen = false;
+      void fetchMcpResource(template.serverId, template.uriTemplate, template.label);
+      return;
+    }
+    openMcpForm({
+      kind: "template",
+      template,
+      fields: template.variables.map((name) => ({ name, label: name, description: "", required: true })),
+      values: {},
+      problem: null,
+    });
+  }
+
+  function attachMcpResource(resource: McpResourceOption) {
+    void fetchMcpResource(resource.serverId, resource.uri, resource.label);
+  }
+
+  async function submitMcpForm() {
+    const form = mcpForm;
+    if (!form || mcpLoading) return;
+    if (form.kind === "prompt") {
+      const { arguments: args, missing } = resolvePromptArguments(form.prompt, form.values);
+      if (missing.length > 0) {
+        form.problem = `Fill in ${missing.join(", ")}.`;
+        return;
+      }
+      await fetchMcpPrompt(form.prompt, args);
+      return;
+    }
+    const uri = expandUriTemplate(form.template.uriTemplate, form.values);
+    if (!uri) {
+      form.problem = "Fill in every field.";
+      return;
+    }
+    await fetchMcpResource(form.template.serverId, uri, form.template.label);
+  }
+
+  function mcpErrorText(cause: unknown): string {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+
+  /** Shown in the open form, else in the chat's error banner. */
+  function reportMcpProblem(message: string) {
+    if (mcpForm) mcpForm.problem = message;
+    else error = message;
+  }
+
+  /** Runs one MCP read for the current chat; a result that lands after a chat switch is dropped. */
+  /**
+   * Runs one MCP read for the current chat. A read abandoned meanwhile
+   * (Cancel, Esc, the loading pill's ×, a chat switch) is dropped when it lands.
+   */
+  async function runMcpRead(label: string, read: () => Promise<McpContextAttachment>) {
+    if (mcpLoading || !mcpContextAllowed(mcpGate)) return;
+    const token = ++mcpReadToken;
+    const thread = currentThreadId;
+    const live = () => !destroyed && token === mcpReadToken && thread === currentThreadId;
+    mcpLoading = label;
+    try {
+      const item = await read();
+      if (live()) addMcpContext(item);
+    } catch (cause) {
+      if (live()) reportMcpProblem(mcpErrorText(cause));
+    } finally {
+      if (!destroyed && token === mcpReadToken) mcpLoading = null;
+    }
+  }
+
+  function fetchMcpResource(serverId: string, uri: string, label: string): Promise<void> {
+    return runMcpRead(label, async () =>
+      attachmentFromResource(await toolsHubApi.readMcpResource(serverId, uri), newUuid()),
+    );
+  }
+
+  function fetchMcpPrompt(prompt: McpPromptOption, args: Record<string, string>): Promise<void> {
+    return runMcpRead(prompt.label, async () =>
+      attachmentFromPrompt(await toolsHubApi.getMcpPrompt(prompt.serverId, prompt.name, args), newUuid()),
+    );
+  }
+
+  function addMcpContext(item: McpContextAttachment) {
+    // The chat may have moved to the Public Pool or Tor mode during the read.
+    if (!mcpContextAllowed(mcpGate)) {
+      reportMcpProblem("MCP resources and prompts aren’t available for this chat.");
+      return;
+    }
+    const problem = mcpContextAddProblem(pendingMcpContext, item);
+    if (problem) {
+      reportMcpProblem(problem);
+      return;
+    }
+    pendingMcpContext = [...pendingMcpContext, item];
+    closeMcpPicker();
+    textareaEl?.focus();
+  }
+
+  function removePendingMcpContext(id: string) {
+    pendingMcpContext = pendingMcpContext.filter((item) => item.id !== id);
   }
 
   function resizeComposer() {
@@ -1841,8 +2075,31 @@
   const fileAttachBlocked = $derived(
     chatFileAttachmentBlocked({ torLocked: effectiveTorLocked, publicPoolChat }),
   );
-  /** A chat with audio or PDF attachments never sends or compacts on the Public Pool. */
-  const publicPoolLock = $derived(publicPoolChatBlocked({ publicPoolChat, messages }));
+  /**
+   * A chat with audio or PDF attachments, or with MCP resources or prompts
+   * (sent, reopened or waiting in the composer), never sends or compacts on
+   * the Public Pool.
+   */
+  const publicPoolLock = $derived(
+    publicPoolChatBlocked({ publicPoolChat, messages }) ??
+      mcpContextPublicPoolBlocked({
+        publicPoolChat,
+        messages: [...messages, { mcpContext: pendingMcpContext }],
+      }),
+  );
+  /** MCP context is never offered in Tor mode or on a Public Pool chat. */
+  const mcpGate = $derived({ torLocked: effectiveTorLocked, publicPoolChat });
+  const mcpSources = $derived(listMcpContextSources(toolsHub?.state.mcp_servers, mcpGate));
+  const mcpSourceCount = $derived(
+    mcpSources.resources.length + mcpSources.templates.length + mcpSources.prompts.length,
+  );
+  /** Skills and (gated) MCP prompts for a lone `/word` in the composer. */
+  const slashItems = $derived.by((): SlashCommandItem[] => {
+    const query = slashCommandQuery(draft);
+    if (query === null || slashMenuDismissedFor === draft || agentMenuOpen || imageCommand) return [];
+    return rankSlashCommands(query, toolsHub?.state.skills ?? [], mcpSources.prompts);
+  });
+  const slashMenuOpen = $derived(slashItems.length > 0 && !busy && mcpForm === null);
   /** Why the pending files can't be numbered (refs ran out), or null. */
   const fileRefProblem = $derived(chatFileRefProblem(messages, pendingFiles));
   /** The Mesh pill: live capabilities this chat can use, by route; paused on the Public Pool. */
@@ -1925,8 +2182,8 @@
   }
 
   let canSend = $derived(readingAttachments === 0 && (imageCommand
-    ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && !imageCommandAttachmentProblem({ images: pendingImages.length, files: pendingFiles.length }) && (!lumenReference || lumenCanEdit)
-    : networkReadiness.ready && Boolean(selectedModel) && !publicPoolLock && !fileRefProblem && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked)));
+    ? !effectiveTorLocked && lumenReady && /^\/image\s+\S/i.test(draft.trim()) && !imageCommandAttachmentProblem({ images: pendingImages.length, files: pendingFiles.length }) && pendingMcpContext.length === 0 && (!lumenReference || lumenCanEdit)
+    : networkReadiness.ready && Boolean(selectedModel) && !publicPoolLock && !fileRefProblem && mcpLoading === null && (draft.trim().length > 0 || pendingImages.length > 0 || pendingFiles.length > 0 || pendingMcpContext.length > 0) && (pendingImages.length === 0 || selectedSupportsVision) && (pendingFiles.length === 0 || !fileAttachBlocked) && (pendingMcpContext.length === 0 || mcpContextAllowed(mcpGate))));
 
   // Live context gauge: the next request as the context manager would build it.
   let compactCommand = $derived(!imageCommand && COMPACT_COMMAND.test(draft.trim()));
@@ -1940,11 +2197,15 @@
     const { systemPrompt } = resolvePromptAndSkills(draftText);
     let estimated = estimateRequestTokens(contextHistory.messages, null) + contextToolTokens;
     if (systemPrompt) estimated += estimateMessageTokens({ role: "system", content: systemPrompt });
-    if (draftText || (!imageCommand && (pendingImages.length > 0 || pendingFiles.length > 0))) {
+    if (draftText || (!imageCommand && (pendingImages.length > 0 || pendingFiles.length > 0 || pendingMcpContext.length > 0))) {
       estimated += estimateMessageTokens({
         role: "user",
         // Files cost only their manifest: their bytes never enter the prompt.
-        content: fileRefProblem ? draftText : withAttachmentManifest(draftText, pendingFilesWithRefs()),
+        // MCP context enters in full.
+        content: withMcpContext(
+          fileRefProblem ? draftText : withAttachmentManifest(draftText, pendingFilesWithRefs()),
+          imageCommand ? [] : pendingMcpContext,
+        ),
         images: pendingImages.map((image) => image.dataUrl),
       });
       // New attachments replace the newest earlier images on the wire.
@@ -2148,6 +2409,7 @@
       content: m.content,
       images: m.images && m.images.length > 0 ? m.images : undefined,
       attachments: storeChatFiles(m.files),
+      mcp_context: storeMcpContext(m.mcpContext),
       in_history: true,
       evidence: m.evidence ? storeEvidence(m.evidence) : null,
       shard_summary: m.shardSummary ?? null,
@@ -2199,6 +2461,9 @@
     fileIntake.reset();
     pendingImages = [];
     pendingFiles = [];
+    pendingMcpContext = [];
+    abandonMcpRead();
+    closeMcpPicker();
   }
 
   /** Bumped by every thread switch; a load that finishes after another switch is dropped. */
@@ -2230,6 +2495,8 @@
         images: m.images && m.images.length > 0 ? m.images : undefined,
         // Metadata only: the files' bytes were never stored.
         files: restoreChatFiles(m.attachments),
+        // Metadata only: the MCP text was never stored.
+        mcpContext: restoreMcpContext(m.mcp_context),
         inHistory: true,
         status: "complete",
         evidence: restoreStoredEvidence(m.evidence),
@@ -2575,7 +2842,7 @@
       {
         maxOutputTokens: summaryOutputTokens,
         publicPool: publicPoolChat,
-        hasAttachments: chatHasFileAttachments(messages),
+        hasAttachments: chatHasFileAttachments(messages) || chatHasMcpContext(messages),
       },
     );
     if (destroyed || reply.cancelled || signal.aborted) return false;
@@ -2675,7 +2942,7 @@
       activeAgent = leadingAgent.agent;
       closeAgentMenu();
       effectiveDraft = leadingAgent.remainder;
-      if (!effectiveDraft && attached.length === 0 && files.length === 0) {
+      if (!effectiveDraft && attached.length === 0 && files.length === 0 && pendingMcpContext.length === 0) {
         draft = "";
         resizeComposer();
         textareaEl?.focus();
@@ -2684,7 +2951,13 @@
     }
     const rawContent =
       effectiveDraft ||
-      (attached.length > 0 ? "Analyze this image." : files.length > 0 ? defaultFilePrompt(files) : "");
+      (attached.length > 0
+        ? "Analyze this image."
+        : files.length > 0
+          ? defaultFilePrompt(files)
+          : pendingMcpContext.length > 0
+            ? defaultMcpContextPrompt(pendingMcpContext)
+            : "");
     if (!rawContent || !selectedModel || busy || !networkReadiness.ready) return;
     if (attached.length > 0 && !selectedSupportsVision) {
       error = firstVisionModel
@@ -2694,6 +2967,14 @@
     }
     if (files.length > 0 && fileAttachBlocked) {
       error = fileAttachBlocked;
+      return;
+    }
+    // MCP context never leaves on the Public Pool and is never read in Tor mode.
+    const mcpItems = pendingMcpContext;
+    if (mcpItems.length > 0 && !mcpContextAllowed(mcpGate)) {
+      error = effectiveTorLocked
+        ? "MCP resources and prompts are unavailable in Tor mode. Remove them to send."
+        : (publicPoolLock ?? "MCP resources and prompts need a private model.");
       return;
     }
 
@@ -2711,6 +2992,7 @@
     const sentDraft = draft;
     const sentImages = pendingImages;
     const sentFiles = pendingFiles;
+    const sentMcp = pendingMcpContext;
     const turn = messages.length;
     messages.push(
       {
@@ -2718,6 +3000,7 @@
         content: rawContent,
         images: attached.length > 0 ? attached : undefined,
         files: files.length > 0 ? files : undefined,
+        mcpContext: mcpItems.length > 0 ? mcpItems : undefined,
         inHistory: false,
       },
       {
@@ -2733,6 +3016,7 @@
     draft = "";
     pendingImages = [];
     pendingFiles = [];
+    pendingMcpContext = [];
     /** Nothing was sent: the message goes back to the composer, files included. */
     const handBack = (message: string | null) => {
       const index = messages.indexOf(userMessage);
@@ -2740,6 +3024,7 @@
       draft = sentDraft;
       pendingImages = sentImages;
       pendingFiles = sentFiles;
+      pendingMcpContext = sentMcp;
       error = message;
       activeRequest = undefined;
       busy = false;
@@ -2748,8 +3033,9 @@
 
     const userTurn: ChatRequestMessage = {
       role: "user",
-      // The model learns each file's ref, name, type and size, never its bytes.
-      content: withAttachmentManifest(userContent, files),
+      // The model learns each file's ref, name, type and size, never its bytes,
+      // and reads attached MCP context in full.
+      content: withMcpContext(withAttachmentManifest(userContent, files), mcpItems),
       images: attached.length > 0 ? attached : undefined,
     };
     let wireMessages: ChatRequestMessage[];
@@ -2950,7 +3236,7 @@
               estimatedInputTokens: fit.estimatedTokens,
             }),
             publicPool: publicRequest,
-            hasAttachments: chatHasFileAttachments(messages),
+            hasAttachments: chatHasFileAttachments(messages) || chatHasMcpContext(messages),
           },
         );
         if (destroyed) return;
@@ -3256,7 +3542,10 @@
     const prevUser = messages.at(-2);
     if (!last || last.role !== "assistant" || !prevUser || prevUser.role !== "user") return;
     // Refuse before anything is removed: files reopened from history have no bytes to re-send.
-    const problem = publicPoolLock ?? regenerateAttachmentProblem(prevUser.files);
+    const problem =
+      publicPoolLock ??
+      regenerateAttachmentProblem(prevUser.files) ??
+      regenerateMcpContextProblem(prevUser.mcpContext);
     if (problem) {
       error = problem;
       return;
@@ -3279,10 +3568,44 @@
         ? [{ id: newUuid(), name: file.name, mime: file.mime, byte_len: file.byte_len, base64: file.base64 }]
         : [],
     );
+    pendingMcpContext = (prevUser.mcpContext ?? []).filter((item) => item.text !== undefined);
     await send();
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (slashMenuOpen) {
+      const count = slashItems.length;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        slashMenuIndex = (slashMenuIndex + 1) % count;
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        slashMenuIndex = (slashMenuIndex - 1 + count) % count;
+        return;
+      }
+      const picked = slashItems[Math.min(slashMenuIndex, count - 1)];
+      if (
+        picked &&
+        !event.shiftKey &&
+        (event.key === "Tab" || (event.key === "Enter" && !slashEnterSends(draft, picked)))
+      ) {
+        event.preventDefault();
+        selectSlashItem(picked);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        slashMenuDismissedFor = draft;
+        return;
+      }
+    }
+    if ((mcpMenuOpen || mcpForm) && event.key === "Escape") {
+      event.preventDefault();
+      dismissMcpPicker();
+      return;
+    }
     if (agentMenuOpen) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -3361,8 +3684,188 @@
   {/if}
 {/snippet}
 
+{#snippet mcpIcon(kind: "resource" | "prompt")}
+  <svg class="file-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    {#if kind === "prompt"}
+      <path d="M2.75 3.25h10.5v7.5H8.5l-3 2.5v-2.5H2.75z" />
+      <path d="M5.25 6h5.5M5.25 8h3.5" />
+    {:else}
+      <path d="M8 1.75c3.04 0 5.5.9 5.5 2s-2.46 2-5.5 2-5.5-.9-5.5-2 2.46-2 5.5-2Z" />
+      <path d="M2.5 3.75v8.5c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2v-8.5M2.5 8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2" />
+    {/if}
+  </svg>
+{/snippet}
+
 {#snippet composerCard()}
   <div class="composer-card-anchor">
+    {#if slashMenuOpen}
+      <div class="agency-popover mcp-popover" role="listbox" aria-label="Skills and MCP prompts">
+        <div class="agency-popover-head">
+          <span>{mcpSources.prompts.length > 0 ? "Skills & MCP prompts" : "Skills"}</span>
+          <span>{slashItems.length}</span>
+        </div>
+        <div class="agency-popover-list">
+          {#each slashItems as item, idx (item.key)}
+            <button
+              type="button"
+              class="agency-opt"
+              class:selected={idx === slashMenuIndex}
+              role="option"
+              aria-selected={idx === slashMenuIndex}
+              onmouseenter={() => (slashMenuIndex = idx)}
+              onmousedown={(e) => {
+                e.preventDefault();
+                selectSlashItem(item);
+              }}
+            >
+              <div class="agency-opt-top">
+                <span class="agency-opt-slug">{item.command}</span>
+                <span class="agency-opt-name">{item.label}</span>
+                <span class="agency-opt-div">{item.kind === "skill" ? "Skill" : `MCP · ${item.prompt.serverName}`}</span>
+              </div>
+              {#if item.detail}
+                <div class="agency-opt-vibe">{item.detail}</div>
+              {/if}
+            </button>
+          {/each}
+        </div>
+        <div class="agency-popover-foot">
+          <span>{publicPoolChat ? "MCP prompts are off for Public Pool chats" : "Enter to choose"}</span>
+          <span>Esc to close</span>
+        </div>
+      </div>
+    {/if}
+    {#if mcpMenuOpen && mcpContextAllowed(mcpGate)}
+      <div class="agency-popover mcp-popover" role="dialog" aria-label="MCP resources and prompts">
+        <div class="agency-popover-head">
+          <span>MCP resources & prompts</span>
+          <span>{mcpSourceCount}</span>
+        </div>
+        <div class="agency-popover-list">
+          {#if mcpSourceCount === 0}
+            <div class="agency-popover-empty">No MCP resources or prompts yet. Use Test & Discover in Tools Hub.</div>
+          {/if}
+          {#if mcpSources.resources.length > 0}
+            <div class="mcp-group-label">Resources</div>
+            {#each mcpSources.resources as resource (resource.key)}
+              <button
+                type="button"
+                class="agency-opt"
+                disabled={mcpLoading !== null}
+                title={resource.uri}
+                onclick={() => attachMcpResource(resource)}
+              >
+                <div class="agency-opt-top">
+                  <span class="agency-opt-name">{resource.label}</span>
+                  <span class="agency-opt-div">{resource.serverName}</span>
+                </div>
+                <div class="agency-opt-vibe">{resource.description || resource.uri}</div>
+              </button>
+            {/each}
+          {/if}
+          {#if mcpSources.templates.length > 0}
+            <div class="mcp-group-label">Resource templates</div>
+            {#each mcpSources.templates as template (template.key)}
+              <button
+                type="button"
+                class="agency-opt"
+                disabled={mcpLoading !== null}
+                title={template.uriTemplate}
+                onclick={() => startMcpTemplate(template)}
+              >
+                <div class="agency-opt-top">
+                  <span class="agency-opt-name">{template.label}</span>
+                  <span class="agency-opt-div">{template.serverName}</span>
+                </div>
+                <div class="agency-opt-vibe">{template.description || template.uriTemplate}</div>
+              </button>
+            {/each}
+          {/if}
+          {#if mcpSources.prompts.length > 0}
+            <div class="mcp-group-label">Prompts</div>
+            {#each mcpSources.prompts as prompt (prompt.key)}
+              <button
+                type="button"
+                class="agency-opt"
+                disabled={mcpLoading !== null}
+                onclick={() => startMcpPrompt(prompt)}
+              >
+                <div class="agency-opt-top">
+                  <span class="agency-opt-slug">/{prompt.name}</span>
+                  <span class="agency-opt-name">{prompt.label}</span>
+                  <span class="agency-opt-div">{prompt.serverName}</span>
+                </div>
+                {#if prompt.description}
+                  <div class="agency-opt-vibe">{prompt.description}</div>
+                {/if}
+              </button>
+            {/each}
+          {/if}
+        </div>
+        <div class="agency-popover-foot">
+          <span>{mcpLoading ? `Fetching ${mcpLoading}…` : "Attached as context to your next message"}</span>
+          <span>Esc to close</span>
+        </div>
+      </div>
+    {/if}
+    {#if mcpForm && mcpContextAllowed(mcpGate)}
+      <div
+        class="agency-popover mcp-popover"
+        role="dialog"
+        aria-label={mcpForm.kind === "prompt" ? `MCP prompt ${mcpForm.prompt.label}` : `MCP resource ${mcpForm.template.label}`}
+      >
+        <div class="agency-popover-head">
+          <span>{mcpForm.kind === "prompt" ? `MCP prompt · ${mcpForm.prompt.label}` : `MCP resource · ${mcpForm.template.label}`}</span>
+          <span>{mcpForm.kind === "prompt" ? mcpForm.prompt.serverName : mcpForm.template.serverName}</span>
+        </div>
+        <form
+          class="mcp-form"
+          bind:this={mcpFormEl}
+          onsubmit={(e) => {
+            e.preventDefault();
+            void submitMcpForm();
+          }}
+        >
+          {#each mcpForm.fields as field (field.name)}
+            <label class="mcp-field">
+              <span class="mcp-field-label">{field.label}{field.required ? " (required)" : ""}</span>
+              <input
+                type="text"
+                value={mcpForm.values[field.name] ?? ""}
+                placeholder={field.description || field.name}
+                maxlength={8192}
+                disabled={mcpLoading !== null}
+                oninput={(e) => {
+                  if (mcpForm) {
+                    mcpForm.values[field.name] = e.currentTarget.value;
+                    mcpForm.problem = null;
+                  }
+                }}
+                onkeydown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    dismissMcpPicker();
+                    textareaEl?.focus();
+                  }
+                }}
+              />
+            </label>
+          {/each}
+          {#if mcpForm.kind === "template"}
+            <div class="mcp-form-hint">{mcpForm.template.uriTemplate}</div>
+          {/if}
+          {#if mcpForm.problem}
+            <div class="mcp-form-problem" role="alert">{mcpForm.problem}</div>
+          {/if}
+          <div class="mcp-form-actions">
+            <button type="button" class="ghost small" onclick={dismissMcpPicker}>Cancel</button>
+            <button type="submit" class="primary small" disabled={mcpLoading !== null}>
+              {mcpLoading ? "Fetching…" : "Attach"}
+            </button>
+          </div>
+        </form>
+      </div>
+    {/if}
     {#if agentMenuOpen}
       <div class="agency-popover" role="listbox" aria-label="Specialists">
         <div class="agency-popover-head">
@@ -3695,6 +4198,48 @@
       </div>
     {/if}
 
+    {#if pendingMcpContext.length > 0 || mcpLoading}
+      <div class="pending-files" aria-label="MCP resources and prompts ready to send">
+        {#each pendingMcpContext as item (item.id)}
+          <div
+            class="file-pill"
+            title={`${item.kind === "prompt" ? "MCP prompt" : "MCP resource"} from ${item.serverName}${item.kind === "resource" ? ` · ${item.ref}` : ""}${item.truncated ? " · truncated to 64 KiB" : ""}`}
+          >
+            {@render mcpIcon(item.kind)}
+            <span class="file-pill-name truncate">{item.label}</span>
+            <span class="file-pill-size">{item.serverName} · {formatBytes(item.byteLen)}{item.truncated ? " · truncated" : ""}</span>
+            <button
+              type="button"
+              class="file-pill-remove"
+              onclick={() => removePendingMcpContext(item.id)}
+              aria-label={`Remove ${item.label}`}
+              disabled={busy}
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+          </div>
+        {/each}
+        {#if mcpLoading}
+          <div class="file-pill mcp-pill-loading" role="status">
+            {@render mcpIcon("resource")}
+            <span class="file-pill-name truncate">Fetching {mcpLoading}…</span>
+            <button
+              type="button"
+              class="file-pill-remove"
+              onclick={abandonMcpRead}
+              aria-label={`Stop fetching ${mcpLoading}`}
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#if activeAgent}
       {@const activeDiv = getDivisionMeta(activeAgent.division)}
       <div class="agency-chip-bar" aria-label="Active specialist">
@@ -3749,7 +4294,7 @@
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M6 12.5l4-4 4 4" />
         </svg>
-        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt || lumenOpen || imageCommand || activeAgent !== null)}
+        {#if !composerExpanded && (activeToolCount > 0 || enabledSkills.length > 0 || localOnly || hasCustomSystemPrompt || lumenOpen || imageCommand || activeAgent !== null || pendingMcpContext.length > 0)}
           <span class="tray-active-dot" aria-hidden="true"></span>
         {/if}
       </button>
@@ -3916,6 +4461,28 @@
           >
             <span class="tray-dollar-glyph" aria-hidden="true">$</span>
           </button>
+
+          {#if mcpContextAllowed(mcpGate) && mcpSourceCount > 0}
+            <button
+              type="button"
+              class="tray-icon-btn"
+              class:active={mcpMenuOpen || mcpForm !== null || pendingMcpContext.length > 0}
+              onclick={toggleMcpPicker}
+              disabled={busy}
+              aria-haspopup="dialog"
+              aria-expanded={mcpMenuOpen || mcpForm !== null}
+              title={`MCP resources & prompts (${mcpSourceCount}) · attach context or type / for prompts`}
+              aria-label="MCP resources and prompts"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <ellipse cx="12" cy="5.5" rx="7.5" ry="2.75" />
+                <path d="M4.5 5.5v13c0 1.52 3.36 2.75 7.5 2.75s7.5-1.23 7.5-2.75v-13M4.5 12c0 1.52 3.36 2.75 7.5 2.75s7.5-1.23 7.5-2.75" />
+              </svg>
+              {#if pendingMcpContext.length > 0}
+                <span class="tray-badge">{pendingMcpContext.length}</span>
+              {/if}
+            </button>
+          {/if}
 
           <button
             type="button"
@@ -4952,6 +5519,21 @@
                       {@render fileIcon(file.mime)}
                       <span class="file-chip-name truncate">{file.name}</span>
                       <span class="file-chip-ref">{file.ref}</span>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+              {#if message.mcpContext && message.mcpContext.length > 0}
+                <div class="message-files" aria-label="Attached MCP resources and prompts">
+                  {#each message.mcpContext as item, idx (idx)}
+                    <span
+                      class="file-chip"
+                      class:unavailable={item.text === undefined}
+                      title={`${item.kind === "prompt" ? "MCP prompt" : "MCP resource"} from ${item.serverName}${item.kind === "resource" ? ` · ${item.ref}` : ""}${item.text === undefined ? " · content not kept after the chat was closed" : ""}`}
+                    >
+                      {@render mcpIcon(item.kind)}
+                      <span class="file-chip-name truncate">{item.label}</span>
+                      <span class="file-chip-ref">{item.serverName}</span>
                     </span>
                   {/each}
                 </div>
@@ -9207,6 +9789,77 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* The new-chat hero centers its text; these lists and forms read left to right. */
+  .mcp-popover {
+    text-align: left;
+  }
+
+  .mcp-group-label {
+    padding: 6px 10px 2px;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .mcp-popover .agency-opt:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .mcp-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px 12px;
+  }
+
+  .mcp-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .mcp-field-label {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mcp-field input {
+    font: inherit;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+  }
+
+  .mcp-form-hint {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .mcp-form-problem {
+    font-size: 12px;
+    color: var(--red);
+  }
+
+  .mcp-form-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .mcp-pill-loading {
+    padding: 3px 9px;
+    color: var(--text-secondary);
+    border-style: dashed;
   }
 
   .agency-popover-empty {

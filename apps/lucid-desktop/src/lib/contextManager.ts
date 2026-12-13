@@ -11,6 +11,7 @@
  * is unit-tested in isolation; `ChatPanel.svelte` only calls into it.
  */
 import type { ChatFileAttachment, ChatRequestMessage, ChatRole } from "./chatClient";
+import { mcpContextSummaryNote, withMcpContext, type McpContextAttachment } from "./mcpContext.ts";
 
 /** Gauge turns amber at this share of the context window. */
 export const CONTEXT_ELEVATED_RATIO = 0.75;
@@ -97,6 +98,8 @@ export interface TranscriptMessage {
   images?: string[];
   /** Audio and PDF attachments: only their manifest reaches the model. */
   files?: readonly ChatFileAttachment[];
+  /** MCP resources and prompts attached to a user message (text in memory only). */
+  mcpContext?: readonly McpContextAttachment[];
   inHistory: boolean;
   kind?: TranscriptMessageKind;
 }
@@ -419,7 +422,9 @@ export function buildWireMessages(input: {
     if (!message.inHistory || message.kind === "compaction") continue;
     turns.push({
       role: message.role,
-      content: input.publicPool ? message.content : withAttachmentManifest(message.content, message.files),
+      content: input.publicPool
+        ? message.content
+        : withMcpContext(withAttachmentManifest(message.content, message.files), message.mcpContext),
       images: message.images && message.images.length > 0 ? [...message.images] : undefined,
     });
   }
@@ -537,7 +542,8 @@ export function renderTranscriptForSummary(
     const imageNote = imageCount > 0 ? ` [${imageCount} image${imageCount === 1 ? "" : "s"} attached]` : "";
     const files = options.publicPool ? [] : (message.files ?? []);
     const fileNote = files.map((file) => ` [${file.ref} attached: ${manifestName(file)}]`).join("");
-    entries.push(`${transcriptLabel(message.role)}:${imageNote}${fileNote}\n${message.content.trim()}`);
+    const mcpNote = options.publicPool ? "" : mcpContextSummaryNote(message.mcpContext);
+    entries.push(`${transcriptLabel(message.role)}:${imageNote}${fileNote}${mcpNote}\n${message.content.trim()}`);
   }
   const budget = Math.max(MIN_SUMMARY_ENTRY_CHARS, Math.floor(budgetChars));
   const total = () => entries.reduce((sum, entry) => sum + entry.length + 2, 0);
