@@ -68,7 +68,10 @@ pub mod server;
 
 pub use artifacts::{ArtifactMeta, ArtifactStore, BlobId};
 pub use config::ArtifactServerConfig;
-pub use dht::{ManifestRecord, DEFAULT_MANIFEST_TTL, MANIFEST_REFRESH_INTERVAL};
+pub use dht::{
+    canonical_arch, decode_manifest_record, validate_dht_label, DiscoveredManifest, ManifestRecord,
+    RecordRejection, DEFAULT_MANIFEST_TTL, MANIFEST_REFRESH_INTERVAL, MAX_MANIFEST_TTL,
+};
 pub use mdns::{MdnsAdvertiser, MdnsConfig, MDNS_SERVICE_TYPE};
 pub use metrics::{
     perform_health_check, HealthCheck, HealthChecks, MetricsSnapshot, ProviderMetrics,

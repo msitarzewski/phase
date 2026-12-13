@@ -1,31 +1,58 @@
 //! Phase Discover - Boot-time manifest discovery via libp2p DHT
 //!
-//! This is a minimal binary for Phase Boot that discovers boot manifests
-//! via the Phase network's Kademlia DHT. It reuses the plasm library's
-//! networking infrastructure.
+//! A minimal Kademlia client for Phase Boot. It asks the bootstrap peers for
+//! the record under `/phase/<channel>/<arch>/manifest`, validates what comes
+//! back and prints one manifest URL. The record is only a pointer: the boot
+//! client must still verify the signed manifest it fetches from that URL.
 //!
 //! Usage:
-//!   phase-discover --arch x86_64 --channel stable
-//!   phase-discover --arch arm64 --channel testing --ephemeral
+//!   phase-discover --arch x86_64 --channel stable --bootstrap /ip4/203.0.113.7/tcp/4001/p2p/12D3Koo...
+//!   PHASE_BOOTSTRAP_PEERS=/ip4/10.0.2.2/tcp/4001/p2p/12D3Koo... phase-discover --local-provider --quiet
+//!
+//! URL policy matches `phase-fetch`: by default (Internet mode) only
+//! `https://` URLs are accepted. `--local-provider` also accepts `http://`,
+//! but only for loopback, `localhost`, RFC 1918 IPv4 or IPv6 unique-local
+//! hosts, and then rejects every other host, HTTPS included.
+//!
+//! Exit status: 0 when a valid URL was printed, 1 when none was found before
+//! the timeout (including when every record found was rejected), 2 for
+//! invalid arguments or no bootstrap peers.
 
-// The event-loop `match` arms wrap their bodies in `if !args.quiet { ... }`
-// for legibility. Collapsing each into a match guard would scatter the
-// quiet-gating logic across pattern positions and hurt readability of an
-// already long state machine. Keep the explicit nested form.
-#![allow(clippy::collapsible_match, clippy::collapsible_if)]
-
-use clap::Parser;
-use std::time::Duration;
-use tracing::{error, info, warn, Level};
-use tracing_subscriber::FmtSubscriber;
-
+use chrono::Utc;
+use clap::{Parser, ValueEnum};
 use futures::StreamExt;
 use libp2p::{
-    kad::{self, store::MemoryStore, GetRecordOk, Mode, QueryResult, RecordKey},
+    kad::{self, store::MemoryStore, GetRecordOk, Mode, QueryId, QueryResult, RecordKey},
+    multiaddr::Protocol,
     noise,
     swarm::{NetworkBehaviour, SwarmEvent},
-    tcp, yamux, Multiaddr, PeerId,
+    tcp, yamux, Multiaddr, PeerId, Swarm,
 };
+use phase_artifact_server::{
+    canonical_arch, decode_manifest_record, validate_dht_label, DiscoveredManifest, ManifestRecord,
+};
+use reqwest::Url;
+use std::net::IpAddr;
+use std::process::ExitCode;
+use std::time::Duration;
+use tokio::time::Instant;
+use tracing::{info, warn, Level};
+use tracing_subscriber::FmtSubscriber;
+
+/// Environment fallback for `--bootstrap`: multiaddrs separated by commas or
+/// whitespace. Used only when no `--bootstrap` flag is given.
+const BOOTSTRAP_ENV: &str = "PHASE_BOOTSTRAP_PEERS";
+
+const EXIT_NOT_FOUND: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+
+/// Upper bound on one Kademlia lookup, so a stalled lookup is retried well
+/// inside a longer overall `--timeout`.
+const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_BACKOFF_MIN: Duration = Duration::from_millis(500);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(4);
+/// Distinct rejection reasons kept for the final error message.
+const MAX_REPORTED_REJECTIONS: usize = 8;
 
 /// Phase Discover - Boot-time manifest discovery
 #[derive(Parser, Debug)]
@@ -33,7 +60,7 @@ use libp2p::{
 #[command(about = "Discover Phase boot manifests via libp2p DHT")]
 #[command(version)]
 struct Args {
-    /// Target architecture (x86_64, arm64)
+    /// Target architecture (x86_64, arm64; aarch64 is treated as arm64)
     #[arg(short, long, default_value = "x86_64")]
     arch: String,
 
@@ -41,25 +68,62 @@ struct Args {
     #[arg(short, long, default_value = "stable")]
     channel: String,
 
-    /// Use ephemeral identity (Private Mode)
+    /// Use ephemeral identity (Private Mode). Every run currently uses a
+    /// fresh identity; the flag only states that intent in the log.
     #[arg(long)]
     ephemeral: bool,
 
-    /// Bootstrap nodes (multiaddr format)
-    #[arg(short, long)]
+    /// Bootstrap peer as /ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>. Repeatable.
+    /// Without this flag, PHASE_BOOTSTRAP_PEERS (comma or space separated) is used.
+    #[arg(short, long, value_name = "MULTIADDR")]
     bootstrap: Vec<String>,
 
+    /// Local mode: accept http:// and https:// manifest URLs, but only on
+    /// loopback, localhost or private LAN hosts. Without it only https:// is accepted.
+    #[arg(long)]
+    local_provider: bool,
+
     /// Discovery timeout in seconds
-    #[arg(short, long, default_value = "30")]
+    #[arg(short, long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=3600))]
     timeout: u64,
 
-    /// Output format (text, json)
-    #[arg(short, long, default_value = "text")]
-    format: String,
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t = Format::Text)]
+    format: Format,
 
-    /// Quiet mode (only output manifest URL)
+    /// Quiet mode: print only the manifest URL; errors are one line on stderr
     #[arg(short, long)]
     quiet: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Format {
+    Text,
+    Json,
+}
+
+/// Which manifest URLs a discovery result may point at. Mirrors
+/// `phase-fetch`'s `provider_url`, so a URL printed here is one `phase-fetch`
+/// accepts with the same `--local-provider` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlPolicy {
+    /// HTTPS only, any host.
+    Internet,
+    /// HTTP or HTTPS, loopback or private LAN hosts only.
+    Local,
+}
+
+/// Validated discovery request.
+#[derive(Debug, Clone)]
+struct DiscoverConfig {
+    channel: String,
+    /// Canonical architecture (see [`canonical_arch`]).
+    arch: String,
+    bootstrap: Vec<(PeerId, Multiaddr)>,
+    policy: UrlPolicy,
+    timeout: Duration,
+    ephemeral: bool,
+    log: bool,
 }
 
 /// Combined network behaviour for discovery
@@ -68,57 +132,248 @@ struct DiscoverBehaviour {
     kademlia: kad::Behaviour<MemoryStore>,
 }
 
-/// Manifest discovery result
-#[derive(Debug, serde::Serialize)]
-struct DiscoveryResult {
-    key: String,
-    manifest_url: String,
-    peer_id: String,
-    provider_count: usize,
+/// A validated manifest pointer.
+#[derive(Debug)]
+struct Found {
+    manifest: DiscoveredManifest,
+    source_peer: Option<PeerId>,
+    local_peer: PeerId,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+#[derive(Debug)]
+enum DiscoverError {
+    Setup(anyhow::Error),
+    Timeout { secs: u64, rejected: Vec<String> },
+}
+
+impl std::fmt::Display for DiscoverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(error) => write!(f, "{error:#}"),
+            Self::Timeout { secs, rejected } => f.write_str(&timeout_message(*secs, rejected)),
+        }
+    }
+}
+
+fn timeout_message(secs: u64, rejected: &[String]) -> String {
+    if rejected.is_empty() {
+        format!("no manifest record found within {secs}s")
+    } else {
+        format!(
+            "no valid manifest record within {secs}s; rejected: {}",
+            rejected.join("; ")
+        )
+    }
+}
+
+/// Manifest discovery result (`--format json`)
+#[derive(Debug, serde::Serialize)]
+struct DiscoveryResult<'a> {
+    key: String,
+    manifest_url: &'a str,
+    /// This discovery session's own peer ID.
+    peer_id: String,
+    provider_count: usize,
+    /// Peer that returned the record.
+    source_peer: Option<String>,
+    /// `manifest_record` (JSON) or `plain_url` (legacy).
+    record_format: &'static str,
+    channel: &'a str,
+    arch: &'a str,
+    local_provider: bool,
+}
+
+fn main() -> ExitCode {
     let args = Args::parse();
 
-    // Initialize logging (unless quiet mode)
+    // Logs go to stderr; stdout carries only the result.
     if !args.quiet {
         let subscriber = FmtSubscriber::builder()
             .with_max_level(Level::INFO)
             .with_target(false)
+            .with_writer(std::io::stderr)
             .compact()
             .finish();
-        tracing::subscriber::set_global_default(subscriber)?;
+        if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+            eprintln!("phase-discover: logging setup failed: {error}");
+        }
     }
 
-    // Generate identity (ephemeral or persistent)
-    let local_key = if args.ephemeral {
-        if !args.quiet {
-            info!("Using ephemeral identity (Private Mode)");
+    let env_bootstrap = std::env::var(BOOTSTRAP_ENV).ok();
+    let config = match DiscoverConfig::from_args(&args, env_bootstrap.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("phase-discover: {error:#}");
+            return ExitCode::from(EXIT_USAGE);
         }
-        libp2p::identity::Keypair::generate_ed25519()
-    } else {
-        // In non-ephemeral mode, we could load from disk
-        // For now, still generate (boot environment has no persistent storage yet)
-        if !args.quiet {
-            info!("Generating session identity");
-        }
-        libp2p::identity::Keypair::generate_ed25519()
     };
-    let local_peer_id = PeerId::from(local_key.public());
-
-    if !args.quiet {
-        info!("Local peer ID: {}", local_peer_id);
+    if config.bootstrap.is_empty() {
+        eprintln!(
+            "phase-discover: no bootstrap peers; pass --bootstrap <multiaddr> or set {BOOTSTRAP_ENV}"
+        );
+        return ExitCode::from(EXIT_USAGE);
     }
 
-    // Build DHT key for manifest lookup
-    let manifest_key = format!("/phase/{}/{}/manifest", args.channel, args.arch);
-    if !args.quiet {
-        info!("Looking up: {}", manifest_key);
-    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("phase-discover: tokio runtime: {error}");
+            return ExitCode::from(EXIT_NOT_FOUND);
+        }
+    };
 
-    // Build the swarm
-    let mut swarm = libp2p::SwarmBuilder::with_existing_identity(local_key)
+    match runtime.block_on(discover(&config)) {
+        Ok(found) => match print_found(&args, &config, &found) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("phase-discover: {error:#}");
+                ExitCode::from(EXIT_NOT_FOUND)
+            }
+        },
+        Err(error) => {
+            eprintln!("phase-discover: {error}");
+            ExitCode::from(EXIT_NOT_FOUND)
+        }
+    }
+}
+
+fn print_found(args: &Args, config: &DiscoverConfig, found: &Found) -> anyhow::Result<()> {
+    let url = found.manifest.manifest_url();
+    match args.format {
+        Format::Json => {
+            let result = DiscoveryResult {
+                key: manifest_key_string(&config.channel, &config.arch),
+                manifest_url: url,
+                peer_id: found.local_peer.to_string(),
+                provider_count: 1,
+                source_peer: found.source_peer.map(|peer| peer.to_string()),
+                record_format: found.manifest.format_name(),
+                channel: &config.channel,
+                arch: &config.arch,
+                local_provider: config.policy == UrlPolicy::Local,
+            };
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Format::Text if args.quiet => println!("{url}"),
+        Format::Text => {
+            info!("Found manifest ({})", found.manifest.format_name());
+            println!("MANIFEST_URL={url}");
+        }
+    }
+    Ok(())
+}
+
+impl DiscoverConfig {
+    fn from_args(args: &Args, env_bootstrap: Option<&str>) -> anyhow::Result<Self> {
+        validate_dht_label("channel", &args.channel)?;
+        validate_dht_label("arch", &args.arch)?;
+        let raw: Vec<String> = if args.bootstrap.is_empty() {
+            split_bootstrap_list(env_bootstrap.unwrap_or_default())
+        } else {
+            args.bootstrap.clone()
+        };
+        let bootstrap = raw
+            .iter()
+            .map(|addr| parse_bootstrap(addr))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            channel: args.channel.clone(),
+            arch: canonical_arch(&args.arch).to_string(),
+            bootstrap,
+            policy: if args.local_provider {
+                UrlPolicy::Local
+            } else {
+                UrlPolicy::Internet
+            },
+            timeout: Duration::from_secs(args.timeout),
+            ephemeral: args.ephemeral,
+            log: !args.quiet,
+        })
+    }
+}
+
+fn split_bootstrap_list(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse a dialable bootstrap peer. Only TCP over a literal IP address is
+/// supported, because this client has no DNS or QUIC transport; anything
+/// else is refused here rather than failing silently at dial time.
+fn parse_bootstrap(raw: &str) -> anyhow::Result<(PeerId, Multiaddr)> {
+    let addr: Multiaddr = raw
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid bootstrap multiaddr {raw:?}: {error}"))?;
+    let mut protocols = addr.iter();
+    anyhow::ensure!(
+        matches!(protocols.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))),
+        "bootstrap multiaddr {raw:?} must start with /ip4 or /ip6"
+    );
+    anyhow::ensure!(
+        matches!(protocols.next(), Some(Protocol::Tcp(_))),
+        "bootstrap multiaddr {raw:?} must use /tcp"
+    );
+    match (protocols.next(), protocols.next()) {
+        (Some(Protocol::P2p(peer)), None) => Ok((peer, addr)),
+        _ => anyhow::bail!("bootstrap multiaddr {raw:?} must end with /p2p/<peer-id>"),
+    }
+}
+
+/// Check a manifest URL against the transport policy (same rules as
+/// `phase-fetch`'s `provider_url`).
+fn check_manifest_url(value: &str, policy: UrlPolicy) -> Result<Url, String> {
+    let url = Url::parse(value).map_err(|error| format!("invalid manifest URL: {error}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("manifest URL must not carry credentials".to_string());
+    }
+    let local = policy == UrlPolicy::Local;
+    if !(url.scheme() == "https" || (local && url.scheme() == "http")) {
+        return Err(if local {
+            "manifest URL must be http:// or https://".to_string()
+        } else {
+            "manifest URL must be https:// (http:// requires --local-provider)".to_string()
+        });
+    }
+    if local {
+        let host = url.host_str().ok_or("manifest URL has no host")?;
+        let allowed = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+            Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Err(_) => host == "localhost",
+        };
+        if !allowed {
+            return Err(
+                "--local-provider accepts only loopback or private LAN manifest hosts".to_string(),
+            );
+        }
+    }
+    Ok(url)
+}
+
+/// Decode one DHT value and apply the URL policy.
+fn accept_record(
+    value: &[u8],
+    config: &DiscoverConfig,
+    now: chrono::DateTime<Utc>,
+) -> Result<DiscoveredManifest, String> {
+    let manifest = decode_manifest_record(value, &config.channel, &config.arch, now)
+        .map_err(|rejection| rejection.to_string())?;
+    check_manifest_url(manifest.manifest_url(), config.policy)?;
+    Ok(manifest)
+}
+
+fn manifest_key_string(channel: &str, arch: &str) -> String {
+    String::from_utf8_lossy(ManifestRecord::dht_key(channel, arch).as_ref()).into_owned()
+}
+
+fn build_swarm(query_timeout: Duration) -> anyhow::Result<Swarm<DiscoverBehaviour>> {
+    let local_key = libp2p::identity::Keypair::generate_ed25519();
+    let swarm = libp2p::SwarmBuilder::with_existing_identity(local_key)
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
@@ -127,156 +382,432 @@ async fn main() -> anyhow::Result<()> {
         )?
         .with_behaviour(|key| {
             let peer_id = PeerId::from(key.public());
-            let store = MemoryStore::new(peer_id);
-            let mut kademlia = kad::Behaviour::new(peer_id, store);
+            let mut config = kad::Config::new(kad::PROTOCOL_NAME);
+            config
+                .set_query_timeout(query_timeout)
+                .set_periodic_bootstrap_interval(None)
+                .set_caching(kad::Caching::Disabled);
+            let mut kademlia =
+                kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), config);
+            // A client only asks: it serves no records and needs no listener.
             kademlia.set_mode(Some(Mode::Client));
             DiscoverBehaviour { kademlia }
         })?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
         .build();
+    Ok(swarm)
+}
 
-    // Listen on random port
-    swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
+/// Re-seed the bootstrap routes (a failed dial removes them) and start a
+/// lookup for the manifest key.
+fn start_lookup(
+    swarm: &mut Swarm<DiscoverBehaviour>,
+    config: &DiscoverConfig,
+    key: &RecordKey,
+) -> QueryId {
+    let kademlia = &mut swarm.behaviour_mut().kademlia;
+    for (peer, addr) in &config.bootstrap {
+        kademlia.add_address(peer, addr.clone());
+    }
+    kademlia.get_record(key.clone())
+}
 
-    // Add bootstrap nodes
-    let bootstrap_nodes = if args.bootstrap.is_empty() {
-        default_bootstrap_nodes()
-    } else {
-        args.bootstrap.clone()
-    };
+/// Resolve at `at`, or never.
+async fn wait_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
 
-    for addr_str in &bootstrap_nodes {
-        if let Ok(addr) = addr_str.parse::<Multiaddr>() {
-            if let Some(peer_id) = extract_peer_id(&addr) {
-                swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .add_address(&peer_id, addr.clone());
-                if !args.quiet {
-                    info!("Added bootstrap node: {}", peer_id);
-                }
+/// Look up the manifest record until a valid one arrives or the timeout
+/// expires. The deadline is its own timer, so it fires even when the swarm
+/// produces no events at all (for example a peer that never answers).
+async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
+    let deadline = Instant::now() + config.timeout;
+    let mut swarm =
+        build_swarm(config.timeout.min(MAX_QUERY_TIMEOUT)).map_err(DiscoverError::Setup)?;
+    let local_peer = *swarm.local_peer_id();
+    let key = ManifestRecord::dht_key(&config.channel, &config.arch);
+
+    if config.log {
+        if config.ephemeral {
+            info!("Using ephemeral identity (Private Mode)");
+        } else {
+            info!("Using a fresh session identity");
+        }
+        info!("Local peer ID: {local_peer}");
+        info!(
+            "Looking up {} ({} mode)",
+            manifest_key_string(&config.channel, &config.arch),
+            match config.policy {
+                UrlPolicy::Internet => "Internet, https only",
+                UrlPolicy::Local => "local provider",
             }
+        );
+        for (peer, _) in &config.bootstrap {
+            info!("Bootstrap peer: {peer}");
         }
     }
 
-    // Bootstrap the DHT
-    if let Err(e) = swarm.behaviour_mut().kademlia.bootstrap() {
-        if !args.quiet {
-            warn!("Bootstrap failed (no nodes): {}", e);
-        }
-    }
+    let mut query = Some(start_lookup(&mut swarm, config, &key));
+    let _ = swarm.behaviour_mut().kademlia.bootstrap();
+    let mut retry_at: Option<Instant> = None;
+    let mut backoff = RETRY_BACKOFF_MIN;
+    let mut rejected: Vec<String> = Vec::new();
 
-    // Start the DHT query
-    let record_key = RecordKey::new(&manifest_key);
-    let query_id = swarm
-        .behaviour_mut()
-        .kademlia
-        .get_record(record_key.clone());
-
-    if !args.quiet {
-        info!("Started DHT query: {:?}", query_id);
-    }
-
-    // Run event loop with timeout
-    let timeout_duration = Duration::from_secs(args.timeout);
-    let start_time = std::time::Instant::now();
+    let timeout = tokio::time::sleep_until(deadline);
+    tokio::pin!(timeout);
 
     loop {
-        if start_time.elapsed() > timeout_duration {
-            if !args.quiet {
-                error!("Discovery timeout after {}s", args.timeout);
-            }
-            std::process::exit(1);
-        }
-
         tokio::select! {
+            biased;
+            () = &mut timeout => {
+                return Err(DiscoverError::Timeout {
+                    secs: config.timeout.as_secs(),
+                    rejected,
+                });
+            }
+            () = wait_until(retry_at) => {
+                retry_at = None;
+                query = Some(start_lookup(&mut swarm, config, &key));
+            }
             event = swarm.select_next_some() => {
-                match event {
-                    SwarmEvent::Behaviour(DiscoverBehaviourEvent::Kademlia(kad_event)) => {
-                        match kad_event {
-                            kad::Event::OutboundQueryProgressed { result, .. } => {
-                                match result {
-                                    QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(record))) => {
-                                        // Found the manifest!
-                                        let value = String::from_utf8_lossy(&record.record.value);
-
-                                        if args.format == "json" {
-                                            let result = DiscoveryResult {
-                                                key: manifest_key.clone(),
-                                                manifest_url: value.to_string(),
-                                                peer_id: local_peer_id.to_string(),
-                                                provider_count: 1,
-                                            };
-                                            println!("{}", serde_json::to_string(&result)?);
-                                        } else if args.quiet {
-                                            println!("{}", value);
-                                        } else {
-                                            info!("Found manifest!");
-                                            println!("MANIFEST_URL={}", value);
-                                        }
-
-                                        return Ok(());
-                                    }
-                                    QueryResult::GetRecord(Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })) => {
-                                        // Query finished, no more records
-                                    }
-                                    QueryResult::GetRecord(Err(err)) => {
-                                        if !args.quiet {
-                                            warn!("DHT query error: {:?}", err);
-                                        }
-                                    }
-                                    QueryResult::Bootstrap(Ok(_)) => {
-                                        if !args.quiet {
-                                            info!("Bootstrap successful");
-                                        }
-                                    }
-                                    QueryResult::Bootstrap(Err(e)) => {
-                                        if !args.quiet {
-                                            warn!("Bootstrap error: {:?}", e);
-                                        }
-                                    }
-                                    _ => {}
+                let event = match event {
+                    SwarmEvent::Behaviour(DiscoverBehaviourEvent::Kademlia(event)) => event,
+                    other => {
+                        if config.log {
+                            log_swarm_event(&other);
+                        }
+                        continue;
+                    }
+                };
+                let kad::Event::OutboundQueryProgressed { id, result, step, .. } = event else {
+                    continue;
+                };
+                if Some(id) != query {
+                    continue;
+                }
+                let finished = step.last || matches!(result, QueryResult::GetRecord(Err(_)));
+                match result {
+                    QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(found))) => {
+                        match accept_record(&found.record.value, config, Utc::now()) {
+                            Ok(manifest) => {
+                                return Ok(Found {
+                                    manifest,
+                                    source_peer: found.peer,
+                                    local_peer,
+                                });
+                            }
+                            Err(reason) => {
+                                if config.log {
+                                    warn!("Rejected manifest record: {reason}");
+                                }
+                                if !rejected.contains(&reason)
+                                    && rejected.len() < MAX_REPORTED_REJECTIONS
+                                {
+                                    rejected.push(reason);
                                 }
                             }
-                            kad::Event::RoutingUpdated { peer, .. } => {
-                                if !args.quiet {
-                                    info!("Discovered peer: {}", peer);
-                                }
-                            }
-                            _ => {}
                         }
                     }
-                    SwarmEvent::NewListenAddr { address, .. } => {
-                        if !args.quiet {
-                            info!("Listening on: {}", address);
-                        }
-                    }
-                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                        if !args.quiet {
-                            info!("Connected to: {}", peer_id);
-                        }
+                    QueryResult::GetRecord(Err(error)) if config.log => {
+                        warn!("DHT lookup: {error}");
                     }
                     _ => {}
                 }
+                if finished {
+                    query = None;
+                    retry_at = Some((Instant::now() + backoff).min(deadline));
+                    backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
+                }
             }
         }
     }
 }
 
-/// Default bootstrap nodes for the Phase network
-fn default_bootstrap_nodes() -> Vec<String> {
-    // TODO: Replace with actual Phase bootstrap nodes when deployed
-    // For now, return empty - local testing uses --bootstrap flag
-    vec![
-        // Example format:
-        // "/ip4/1.2.3.4/tcp/4001/p2p/12D3KooWABC..."
-    ]
+fn log_swarm_event(event: &SwarmEvent<DiscoverBehaviourEvent>) {
+    match event {
+        SwarmEvent::ConnectionEstablished { peer_id, .. } => info!("Connected to: {peer_id}"),
+        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+            warn!(
+                "Dial failed ({}): {error}",
+                peer_id.map(|p| p.to_string()).unwrap_or_default()
+            );
+        }
+        _ => {}
+    }
 }
 
-/// Extract PeerId from multiaddr if present
-fn extract_peer_id(addr: &Multiaddr) -> Option<PeerId> {
-    addr.iter().find_map(|p| match p {
-        libp2p::multiaddr::Protocol::P2p(peer_id) => Some(peer_id),
-        _ => None,
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phase_artifact_server::dht::MAX_RECORD_CLOCK_SKEW_SECS;
+    use phase_artifact_server::DEFAULT_MANIFEST_TTL;
+
+    fn peer() -> String {
+        PeerId::random().to_string()
+    }
+
+    fn args(extra: &[&str]) -> Args {
+        Args::try_parse_from(std::iter::once("phase-discover").chain(extra.iter().copied()))
+            .unwrap()
+    }
+
+    fn config(policy: UrlPolicy) -> DiscoverConfig {
+        DiscoverConfig {
+            channel: "stable".to_string(),
+            arch: "x86_64".to_string(),
+            bootstrap: Vec::new(),
+            policy,
+            timeout: Duration::from_secs(1),
+            ephemeral: true,
+            log: false,
+        }
+    }
+
+    fn json_record(channel: &str, arch: &str, url: &str) -> Vec<u8> {
+        ManifestRecord::for_manifest_url(
+            channel.to_string(),
+            arch.to_string(),
+            url.to_string(),
+            "unused:0".to_string(),
+            "0.1.0".to_string(),
+        )
+        .to_bytes()
+        .unwrap()
+    }
+
+    /// Same vectors as `phase_fetch::tests::https_is_default_and_lan_is_explicit`,
+    /// so discovery never hands phase-fetch a URL it would refuse.
+    #[test]
+    fn url_policy_matches_phase_fetch() {
+        let internet = UrlPolicy::Internet;
+        let local = UrlPolicy::Local;
+        assert!(check_manifest_url("https://example.org/linux", internet).is_ok());
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "http://[::1]",
+            "http://10.0.2.2",
+            "http://172.31.255.2",
+            "http://192.168.1.2",
+            "http://[fd00::1]",
+        ] {
+            assert!(check_manifest_url(url, internet).is_err(), "{url}");
+            assert!(check_manifest_url(url, local).is_ok(), "{url}");
+        }
+        for url in [
+            "http://example.org",
+            "http://172.32.0.1",
+            "http://localhost.example",
+            "http://127.0.0.1@public.example",
+            "http://[::ffff:8.8.8.8]",
+            "file:///etc/passwd",
+            "ftp://localhost",
+            "http://192.168.1.2.example",
+            "not a url",
+        ] {
+            assert!(check_manifest_url(url, internet).is_err(), "{url}");
+            assert!(check_manifest_url(url, local).is_err(), "{url}");
+        }
+        assert!(check_manifest_url("https://example.org", local).is_err());
+        assert!(check_manifest_url("https://user:pw@example.org", internet).is_err());
+    }
+
+    #[test]
+    fn internet_mode_requires_https_for_both_record_formats() {
+        let now = Utc::now();
+        let http = "http://127.0.0.1:8080/stable/x86_64/manifest.json";
+        let https = "https://boot.example.org/stable/x86_64/boot.json";
+        let internet = config(UrlPolicy::Internet);
+        let local = config(UrlPolicy::Local);
+
+        let record = json_record("stable", "x86_64", http);
+        let reason = accept_record(&record, &internet, now).unwrap_err();
+        assert!(reason.contains("https"), "{reason}");
+        assert_eq!(
+            accept_record(&record, &local, now).unwrap().manifest_url(),
+            http
+        );
+        assert!(accept_record(http.as_bytes(), &internet, now).is_err());
+        assert!(accept_record(http.as_bytes(), &local, now).is_ok());
+
+        let record = json_record("stable", "x86_64", https);
+        let found = accept_record(&record, &internet, now).unwrap();
+        assert_eq!(found.manifest_url(), https);
+        assert_eq!(found.format_name(), "manifest_record");
+        let plain = accept_record(https.as_bytes(), &internet, now).unwrap();
+        assert_eq!(plain.format_name(), "plain_url");
+        // A record cannot pull a local-mode boot out to the Internet.
+        assert!(accept_record(&record, &local, now).is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_malformed_and_stale_records() {
+        let now = Utc::now();
+        let url = "https://boot.example.org/boot.json";
+        let internet = config(UrlPolicy::Internet);
+        for value in [
+            json_record("testing", "x86_64", url),
+            json_record("stable", "arm64", url),
+            json_record("stable", "x86_64", "https://boot.example.org/a b"),
+            json_record("stable", "x86_64", "https//boot.example.org"),
+            b"{\"channel\":\"stable\"}".to_vec(),
+            b"ftp://boot.example.org/boot.json".to_vec(),
+            Vec::new(),
+        ] {
+            assert!(
+                accept_record(&value, &internet, now).is_err(),
+                "{}",
+                String::from_utf8_lossy(&value)
+            );
+        }
+        let later = now
+            + chrono::Duration::seconds(
+                (DEFAULT_MANIFEST_TTL + MAX_RECORD_CLOCK_SKEW_SECS) as i64 + 60,
+            );
+        let reason =
+            accept_record(&json_record("stable", "x86_64", url), &internet, later).unwrap_err();
+        assert!(reason.contains("expired"), "{reason}");
+    }
+
+    #[test]
+    fn bootstrap_flags_override_the_environment() {
+        let (a, b) = (peer(), peer());
+        let flag = format!("/ip4/127.0.0.1/tcp/4001/p2p/{a}");
+        let env = format!("/ip4/10.0.2.2/tcp/4001/p2p/{b}, /ip6/::1/tcp/4002/p2p/{a}\n");
+
+        let parsed = DiscoverConfig::from_args(&args(&["-b", &flag]), Some(env.as_str())).unwrap();
+        assert_eq!(parsed.bootstrap.len(), 1);
+        assert_eq!(parsed.bootstrap[0].1.to_string(), flag);
+
+        let parsed = DiscoverConfig::from_args(&args(&[]), Some(env.as_str())).unwrap();
+        assert_eq!(parsed.bootstrap.len(), 2);
+        assert_eq!(parsed.bootstrap[0].0.to_string(), b);
+        assert_eq!(parsed.bootstrap[1].0.to_string(), a);
+
+        let parsed = DiscoverConfig::from_args(&args(&[]), None).unwrap();
+        assert!(parsed.bootstrap.is_empty());
+        assert_eq!(parsed.policy, UrlPolicy::Internet);
+
+        let parsed = DiscoverConfig::from_args(
+            &args(&[
+                "--bootstrap",
+                &flag,
+                "--bootstrap",
+                &flag,
+                "--local-provider",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.bootstrap.len(), 2);
+        assert_eq!(parsed.policy, UrlPolicy::Local);
+    }
+
+    #[test]
+    fn rejects_undialable_bootstrap_addresses() {
+        let p = peer();
+        for bad in [
+            "garbage".to_string(),
+            "/ip4/127.0.0.1/tcp/4001".to_string(),
+            format!("/dns4/boot.example.org/tcp/4001/p2p/{p}"),
+            format!("/ip4/127.0.0.1/udp/4001/quic-v1/p2p/{p}"),
+            format!("/ip4/127.0.0.1/tcp/4001/p2p/{p}/p2p-circuit"),
+        ] {
+            assert!(parse_bootstrap(&bad).is_err(), "{bad}");
+            assert!(
+                DiscoverConfig::from_args(&args(&["--bootstrap", &bad]), None).is_err(),
+                "{bad}"
+            );
+            assert!(
+                DiscoverConfig::from_args(&args(&[]), Some(bad.as_str())).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn arch_is_canonical_and_labels_are_checked() {
+        let parsed = DiscoverConfig::from_args(&args(&["--arch", "aarch64"]), None).unwrap();
+        assert_eq!(parsed.arch, "arm64");
+        assert_eq!(
+            manifest_key_string("stable", &parsed.arch),
+            "/phase/stable/arm64/manifest"
+        );
+        assert!(DiscoverConfig::from_args(&args(&["--channel", "../x"]), None).is_err());
+        assert!(Args::try_parse_from(["phase-discover", "--timeout", "0"]).is_err());
+        assert!(Args::try_parse_from(["phase-discover", "--format", "yaml"]).is_err());
+    }
+
+    /// The deadline fires although the swarm goes silent: the only bootstrap
+    /// peer accepts TCP but never completes a handshake, so after the initial
+    /// dial no swarm event arrives. The old loop checked elapsed time only
+    /// when an event arrived, so it overran the deadline here.
+    #[tokio::test]
+    async fn timeout_fires_without_any_swarm_event() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let mut config = config(UrlPolicy::Local);
+        config.bootstrap =
+            vec![parse_bootstrap(&format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", peer())).unwrap()];
+        config.timeout = Duration::from_millis(400);
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(10), discover(&config))
+            .await
+            .expect("discover must return on its own deadline");
+        let elapsed = started.elapsed();
+        hold.abort();
+
+        assert!(
+            matches!(result, Err(DiscoverError::Timeout { .. })),
+            "{result:?}"
+        );
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// A peer that refuses connections makes every lookup fail fast; the
+    /// client keeps retrying and still stops at the deadline.
+    #[tokio::test]
+    async fn retries_until_the_deadline_when_peers_are_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut config = config(UrlPolicy::Local);
+        config.bootstrap =
+            vec![parse_bootstrap(&format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", peer())).unwrap()];
+        config.timeout = Duration::from_millis(1500);
+
+        let started = std::time::Instant::now();
+        let result = discover(&config).await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(DiscoverError::Timeout { .. })),
+            "{result:?}"
+        );
+        assert!(elapsed >= Duration::from_millis(1500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[test]
+    fn timeout_message_lists_rejections() {
+        assert_eq!(
+            timeout_message(5, &[]),
+            "no manifest record found within 5s"
+        );
+        let message = timeout_message(5, &["record expired 3s ago".to_string()]);
+        assert!(
+            message.contains("rejected: record expired 3s ago"),
+            "{message}"
+        );
+    }
 }
