@@ -38,6 +38,11 @@ use uuid::Uuid;
 use super::CREATE_NO_WINDOW;
 use super::{configured_tor_socks5_proxy, require_main_window, write_private_file, AppController};
 
+// Keep MRTR inside the Tools Hub security boundary so it can reuse private
+// transport, approval and folder checks without widening their visibility.
+#[path = "mcp_mrtr.rs"]
+pub(crate) mod mcp_mrtr;
+
 const TOOLS_STATE_FILE: &str = "tools-hub.json";
 const MANAGED_RUNTIMES_JSON: &str = include_str!("../managed-runtimes.json");
 const MAX_MANAGED_NODE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -415,6 +420,8 @@ pub struct ExternalMcpCandidate {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolExecutionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_required: Option<mcp_mrtr::McpInputRequired>,
     pub ok: bool,
     pub output: String,
     pub source: String,
@@ -935,6 +942,7 @@ fn run_date_time() -> ToolExecutionResult {
         .unwrap_or_default()
         .as_secs();
     ToolExecutionResult {
+        input_required: None,
         ok: true,
         output: format_utc_datetime(secs),
         source: "Built-in".to_string(),
@@ -1153,12 +1161,14 @@ fn run_calculate(args: &serde_json::Value) -> ToolExecutionResult {
                 format!("{val}")
             };
             ToolExecutionResult {
+                input_required: None,
                 ok: true,
                 output: formatted,
                 source: "Built-in".to_string(),
             }
         }
         Err(err) => ToolExecutionResult {
+            input_required: None,
             ok: false,
             output: err.to_string(),
             source: "Built-in".to_string(),
@@ -1601,6 +1611,7 @@ async fn run_web_search(
         .trim();
     if query.is_empty() {
         return ToolExecutionResult {
+            input_required: None,
             ok: false,
             output: "Search query cannot be empty.".to_string(),
             source,
@@ -1647,6 +1658,7 @@ async fn run_web_search(
                 let hits = extract_ddg_results(&html, max_results);
                 if hits.is_empty() {
                     return ToolExecutionResult {
+                        input_required: None,
                         ok: true,
                         output: format!("No search results found for '{query}'."),
                         source,
@@ -1660,6 +1672,7 @@ async fn run_web_search(
                     }
                 }
                 return ToolExecutionResult {
+                    input_required: None,
                     ok: true,
                     output: truncate_output(formatted.trim()),
                     source,
@@ -1678,6 +1691,7 @@ async fn run_web_search(
     }
 
     ToolExecutionResult {
+        input_required: None,
         ok: false,
         output: last_error,
         source,
@@ -1701,6 +1715,7 @@ async fn run_web_fetch(
         Ok(u) => u,
         Err(err) => {
             return ToolExecutionResult {
+                input_required: None,
                 ok: false,
                 output: err.to_string(),
                 source,
@@ -1723,12 +1738,14 @@ async fn run_web_fetch(
                         truncate_output(&body)
                     };
                     ToolExecutionResult {
+                        input_required: None,
                         ok: true,
                         output: format!("Source: {final_url}\n\n{extracted}"),
                         source,
                     }
                 }
                 Err(err) => ToolExecutionResult {
+                    input_required: None,
                     ok: false,
                     output: err.to_string(),
                     source,
@@ -1736,11 +1753,13 @@ async fn run_web_fetch(
             }
         }
         Ok((resp, _)) => ToolExecutionResult {
+            input_required: None,
             ok: false,
             output: format!("HTTP {} fetching {}", resp.status().as_u16(), url),
             source,
         },
         Err(err) => ToolExecutionResult {
+            input_required: None,
             ok: false,
             output: format!("Fetch failed: {err}"),
             source,
@@ -1786,12 +1805,14 @@ fn run_list_local_folder(
     let Some(path_str) = requested else {
         if allowed_folders.is_empty() {
             return ToolExecutionResult {
+                input_required: None,
                 ok: false,
                 output: "No local folders have been approved yet.".to_string(),
                 source,
             };
         }
         return ToolExecutionResult {
+            input_required: None,
             ok: true,
             output: format!("Approved folders:\n{}", allowed_folders.join("\n")),
             source,
@@ -1802,6 +1823,7 @@ fn run_list_local_folder(
         Ok(p) => p,
         Err(err) => {
             return ToolExecutionResult {
+                input_required: None,
                 ok: false,
                 output: err.to_string(),
                 source,
@@ -1810,6 +1832,7 @@ fn run_list_local_folder(
     };
     let Ok(entries) = fs::read_dir(&target) else {
         return ToolExecutionResult {
+            input_required: None,
             ok: false,
             output: "Could not read directory.".to_string(),
             source,
@@ -1827,6 +1850,7 @@ fn run_list_local_folder(
     }
     lines.sort();
     ToolExecutionResult {
+        input_required: None,
         ok: true,
         output: truncate_output(&format!(
             "Directory: {}\n{}",
@@ -1851,6 +1875,7 @@ fn run_read_local_file(
         Ok(p) => p,
         Err(err) => {
             return ToolExecutionResult {
+                input_required: None,
                 ok: false,
                 output: err.to_string(),
                 source,
@@ -1861,6 +1886,7 @@ fn run_read_local_file(
         Ok(bytes) => bytes,
         Err(err) => {
             return ToolExecutionResult {
+                input_required: None,
                 ok: false,
                 output: err.to_string(),
                 source,
@@ -1869,11 +1895,13 @@ fn run_read_local_file(
     };
     match String::from_utf8(bytes) {
         Ok(text) => ToolExecutionResult {
+            input_required: None,
             ok: true,
             output: truncate_output(&text),
             source,
         },
         Err(_) => ToolExecutionResult {
+            input_required: None,
             ok: false,
             output: "File is binary (only UTF-8 text files can be read).".to_string(),
             source,
@@ -2022,7 +2050,10 @@ fn mcp_meta_envelope(protocol_version: &str) -> serde_json::Value {
             "name": MCP_CLIENT_NAME,
             "version": MCP_CLIENT_VERSION,
         },
-        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": { "form": {} },
+            "roots": {}
+        },
     })
 }
 
@@ -3349,6 +3380,7 @@ async fn mcp_stdio_exchange(
             spawn_mcp_session(server, state_dir).await?
         };
 
+        mcp_mrtr::check_submission(&params, &session.protocol_version, attempt)?;
         let id = session.next_id;
         session.next_id = session.next_id.saturating_add(1);
         let req_params = attach_mcp_meta(params.clone(), &session.protocol_version);
@@ -3846,6 +3878,7 @@ async fn mcp_http_exchange(
             _ => negotiate_mcp_http(&client, &url, server, request_timeout).await?,
         };
 
+        mcp_mrtr::check_submission(&params, &state.protocol_version, attempt)?;
         let id = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
         let req_params = attach_mcp_meta(params.clone(), &state.protocol_version);
@@ -4064,24 +4097,13 @@ async fn probe_mcp_server_tools(
 
 /// Format an MCP `2026-07-28` / legacy `CallToolResult` into concise text for
 /// the chat model across all spec content block types (`text`, `image`,
-/// `audio`, `resource_link`, embedded `resource`), `structuredContent`, and
-/// `2026-07-28` MRTR `resultType: "input_required"`.
+/// `audio`, `resource_link`, embedded `resource`) and `structuredContent`.
+/// Interactive requests are handled by `mcp_mrtr` before formatting.
 fn format_mcp_tool_result(result: &serde_json::Value) -> (bool, String) {
     let is_error = result
         .get("isError")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-
-    if result.get("resultType").and_then(serde_json::Value::as_str) == Some("input_required") {
-        let reqs = result
-            .get("inputRequests")
-            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-            .unwrap_or_else(|| "{}".to_string());
-        return (
-            false,
-            format!("[MCP server requested additional user input (input_required)]\n{reqs}"),
-        );
-    }
 
     let mut parts = Vec::new();
     if let Some(items) = result.get("content").and_then(serde_json::Value::as_array) {
@@ -4191,38 +4213,6 @@ fn format_mcp_tool_result(result: &serde_json::Value) -> (bool, String) {
         serde_json::to_string_pretty(result).unwrap_or_default()
     };
     (!is_error, output)
-}
-
-async fn call_mcp_server_tool(
-    server: &McpServerConfig,
-    state_dir: Option<&Path>,
-    tool_name: &str,
-    arguments: &serde_json::Value,
-) -> ToolExecutionResult {
-    let source = format!("MCP · {}", server.name);
-    let params = serde_json::json!({
-        "name": tool_name,
-        "arguments": if arguments.is_object() {
-            arguments.clone()
-        } else {
-            serde_json::json!({})
-        }
-    });
-    match mcp_jsonrpc_exchange(server, state_dir, "tools/call", params, MCP_CALL_TIMEOUT).await {
-        Ok((result, _, _)) => {
-            let (ok, output) = format_mcp_tool_result(&result);
-            ToolExecutionResult {
-                ok,
-                output: truncate_output(&output),
-                source,
-            }
-        }
-        Err(err) => ToolExecutionResult {
-            ok: false,
-            output: err.to_string(),
-            source,
-        },
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7130,6 +7120,7 @@ pub async fn execute_chat_tool(
         _ => {
             if tor_proxy.is_some() {
                 ToolExecutionResult {
+                    input_required: None,
                     ok: false,
                     output: "External MCP tools are disabled in Tor / TailsOS mode.".to_string(),
                     source: "Security Gate".to_string(),
@@ -7146,6 +7137,7 @@ pub async fn execute_chat_tool(
                             if is_browser_navigation_or_script_tool(&tool.name) {
                                 if let Err(err) = validate_browser_tool_urls(&arguments).await {
                                     matched = Some(ToolExecutionResult {
+                                        input_required: None,
                                         ok: false,
                                         output: format!("{err:#}"),
                                         source: "Security Gate".to_string(),
@@ -7170,6 +7162,7 @@ pub async fn execute_chat_tool(
                                     };
                                     if let Err(err) = gate {
                                         matched = Some(ToolExecutionResult {
+                                            input_required: None,
                                             ok: false,
                                             output: err.to_string(),
                                             source: format!("MCP · {}", server.name),
@@ -7192,6 +7185,7 @@ pub async fn execute_chat_tool(
                                     };
                                     if let Err(err) = gate {
                                         matched = Some(ToolExecutionResult {
+                                            input_required: None,
                                             ok: false,
                                             output: err.to_string(),
                                             source: format!("MCP · {}", server.name),
@@ -7242,6 +7236,7 @@ pub async fn execute_chat_tool(
                                         }
                                         Err(err) => {
                                             matched = Some(ToolExecutionResult {
+                                                input_required: None,
                                                 ok: false,
                                                 output: err.to_string(),
                                                 source: format!("MCP · {}", server.name),
@@ -7252,11 +7247,13 @@ pub async fn execute_chat_tool(
                                 }
                             }
                             matched = Some(
-                                call_mcp_server_tool(
+                                mcp_mrtr::call_mcp_server_tool(
+                                    &ctrl.pending_mrtr,
+                                    &ctrl.state_dir,
                                     &server,
-                                    Some(&ctrl.state_dir),
                                     &tool.name,
                                     &arguments,
+                                    authorized.route,
                                 )
                                 .await,
                             );
@@ -7268,6 +7265,7 @@ pub async fn execute_chat_tool(
                     }
                 }
                 matched.unwrap_or_else(|| ToolExecutionResult {
+                    input_required: None,
                     ok: false,
                     output: format!("Tool '{tool_name}' is not enabled."),
                     source: "Tools Hub".to_string(),
@@ -7284,7 +7282,7 @@ pub async fn execute_chat_tool(
 mod tests {
     use super::*;
 
-    fn test_server(id: &str, name: &str, transport: McpTransport) -> McpServerConfig {
+    pub(super) fn test_server(id: &str, name: &str, transport: McpTransport) -> McpServerConfig {
         McpServerConfig {
             id: id.to_string(),
             name: name.to_string(),
@@ -7314,7 +7312,7 @@ mod tests {
         }
     }
 
-    fn discovered(name: &str, enabled: bool) -> McpDiscoveredTool {
+    pub(super) fn discovered(name: &str, enabled: bool) -> McpDiscoveredTool {
         McpDiscoveredTool {
             name: name.to_string(),
             title: None,
@@ -8672,7 +8670,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_2026_call_tool_result_formats_all_content_types_and_mrtr() {
+    fn mcp_2026_call_tool_result_formats_all_content_types() {
         let res = serde_json::json!({
             "resultType": "complete",
             "isError": false,
@@ -8694,15 +8692,6 @@ mod tests {
         assert!(output.contains("[resource: memo://notes]\nInline text"));
         assert!(output.contains("[structuredContent]"));
         assert!(output.contains("\"status\": 200"));
-
-        let mrtr = serde_json::json!({
-            "resultType": "input_required",
-            "inputRequests": { "confirm": { "type": "boolean" } }
-        });
-        let (mrtr_ok, mrtr_out) = format_mcp_tool_result(&mrtr);
-        assert!(!mrtr_ok);
-        assert!(mrtr_out.contains("input_required"));
-        assert!(mrtr_out.contains("confirm"));
     }
 
     #[test]
@@ -8997,7 +8986,15 @@ mod tests {
         );
         assert_eq!(probe.tools[1].name, "ping_tool");
 
-        let call_res = call_mcp_server_tool(&server, None, "echo", &serde_json::json!({})).await;
+        let call_res = mcp_mrtr::call_mcp_server_tool(
+            &mcp_mrtr::PendingMrtrStore::default(),
+            tempfile::tempdir().unwrap().path(),
+            &server,
+            "echo",
+            &serde_json::json!({}),
+            "local",
+        )
+        .await;
         assert!(call_res.ok, "call failed: {}", call_res.output);
         assert!(call_res.output.contains("hello-2026"));
         assert!(call_res.output.contains("\"echoed\": true"));

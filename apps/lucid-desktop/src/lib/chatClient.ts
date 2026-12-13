@@ -3,6 +3,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { TrustLabel } from "./api";
 import { artifactKind, bytesMatchMime, isBase64 } from "./capabilityArtifacts.ts";
+import type { McpInputRequired, McpResponses } from "./mcpElicitation.ts";
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
@@ -675,6 +676,7 @@ export interface ToolExecutionResult {
   ok: boolean;
   output: string;
   source: string;
+  input_required?: McpInputRequired;
 }
 
 export function newUuid(): string {
@@ -825,7 +827,64 @@ export const toolsHubApi = {
       approvalGrant: grant.approvalGrant,
       threadId: grant.threadId,
     }),
+  resumeMcpToolCall: (continuationId: string, responses: McpResponses) =>
+    invoke<ToolExecutionResult>("resume_mcp_tool_call", { continuationId, responses }),
+  discardMcpToolCall: (continuationId: string) =>
+    invoke<void>("discard_mcp_tool_call", { continuationId }),
 };
+
+/** Intermediate results stay out of both the model transcript and local history.
+ * Stop discards the continuation locally. The card's Cancel is an MCP response. */
+export async function finishMcpToolCall(
+  result: ToolExecutionResult,
+  signal: AbortSignal,
+  ask: (input: McpInputRequired, source: string) => Promise<McpResponses | null>,
+  api: Pick<typeof toolsHubApi, "resumeMcpToolCall" | "discardMcpToolCall"> = toolsHubApi,
+): Promise<ToolExecutionResult | null> {
+  // An expired or already-consumed handle needs no further cleanup.
+  const discard = (input: McpInputRequired) =>
+    api.discardMcpToolCall(input.continuation_id).catch(() => {});
+  let rounds = 0;
+  while (result.input_required) {
+    const input = result.input_required;
+    let responses: McpResponses | null = null;
+    try {
+      if (signal.aborted) return null;
+      if (++rounds > 3 || input.round_trip_count !== rounds) {
+        throw new Error("Invalid MCP input round.");
+      }
+      responses = input.forms.length || input.requests_roots
+        ? await ask(input, result.source)
+        : { forms: {}, share_roots: false };
+      if (!responses || signal.aborted) return null;
+    } finally {
+      // Includes late input_required results arriving after the turn stopped.
+      if (!responses || signal.aborted) await discard(input);
+    }
+
+    // IPC cannot retract an already dispatched call. Let the chat finish
+    // immediately on Stop, and dispose of any subsequent handle out of band.
+    let stop!: () => void;
+    const stopped = new Promise<null>((resolve) => {
+      stop = () => resolve(null);
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      const reply = api.resumeMcpToolCall(input.continuation_id, responses);
+      const next = await Promise.race([reply, stopped]);
+      if (!next) {
+        void reply.then((late) => {
+          if (late.input_required) return discard(late.input_required);
+        }, () => {});
+        return null;
+      }
+      result = next;
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  }
+  return signal.aborted ? null : result;
+}
 
 // ---------------------------------------------------------------------------
 // Tool approval: the operator approves the complete arguments, and exactly
