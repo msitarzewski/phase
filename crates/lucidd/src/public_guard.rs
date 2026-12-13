@@ -2076,7 +2076,11 @@ mod tests {
             (R::TrustedCircle, V::CanaryQualified, V::Unknown),
             (R::TrustedCircle, V::SpotChecked, V::SpotChecked),
             (R::TrustedCircleSharded, V::Local, V::Local),
-            (R::TrustedCircleSharded, V::ReceiptVerified, V::ReceiptVerified),
+            (
+                R::TrustedCircleSharded,
+                V::ReceiptVerified,
+                V::ReceiptVerified,
+            ),
             (R::TrustedCircleSharded, V::CanaryQualified, V::Unknown),
             (R::TrustedCircleSharded, V::SpotChecked, V::Unknown),
             (R::Unknown, V::ReceiptVerified, V::Unknown),

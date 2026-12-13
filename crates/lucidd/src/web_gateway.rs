@@ -832,8 +832,7 @@ impl AutoBalancer {
         let now = Instant::now();
         let mut inner = self.lock();
         inner.prune(now);
-        let has_alternative = excluded
-            .is_some_and(|ex| candidates.iter().any(|m| m.id != ex));
+        let has_alternative = excluded.is_some_and(|ex| candidates.iter().any(|m| m.id != ex));
         let chosen = candidates
             .iter()
             .filter(|m| !has_alternative || excluded != Some(m.id.as_str()))
@@ -1387,27 +1386,27 @@ async fn chat(
             "Invalid model, messages or prompt length.",
         );
     }
-    let active_agent: Option<&'static CompiledAgencyAgent> =
-        if input.compact || input.verify_claims {
-            None
-        } else if let Some(raw_slug) = input.agent.as_deref() {
-            let slug = raw_slug.trim().to_ascii_lowercase();
-            if !safe_agent_slug(&slug) {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "Unknown or invalid specialist agent.",
-                );
-            }
-            let Some(found) = agency_catalog().by_slug.get(&slug) else {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "Unknown or invalid specialist agent.",
-                );
-            };
-            Some(found)
-        } else {
-            None
+    let active_agent: Option<&'static CompiledAgencyAgent> = if input.compact || input.verify_claims
+    {
+        None
+    } else if let Some(raw_slug) = input.agent.as_deref() {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        if !safe_agent_slug(&slug) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Unknown or invalid specialist agent.",
+            );
+        }
+        let Some(found) = agency_catalog().by_slug.get(&slug) else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Unknown or invalid specialist agent.",
+            );
         };
+        Some(found)
+    } else {
+        None
+    };
     let client_search_query = match input
         .search_query
         .as_deref()
@@ -1575,10 +1574,7 @@ async fn chat(
                         let already_tried = web_queries
                             .iter()
                             .any(|q| q.eq_ignore_ascii_case(&fb_clean));
-                        if !fb_clean.is_empty()
-                            && !already_tried
-                            && Instant::now() < web_deadline
-                        {
+                        if !fb_clean.is_empty() && !already_tried && Instant::now() < web_deadline {
                             if let Ok(Ok(bundle)) = timeout_at(
                                 web_deadline,
                                 state.web_grounder.ground(&fb_clean, byok_search.as_ref()),
@@ -3277,14 +3273,76 @@ fn extract_claim_probe_query(subject_query: &str, assistant_text: &str) -> Optio
 
     // 2. Distinctive proper nouns & 4-digit years from the draft reply.
     const COMMON_CAPS: &[&str] = &[
-        "the", "this", "that", "these", "those", "there", "their", "they", "however", "although",
-        "because", "while", "when", "where", "what", "which", "who", "why", "how", "first",
-        "second", "third", "fourth", "finally", "also", "additionally", "moreover", "furthermore",
-        "summary", "conclusion", "note", "notes", "important", "yes", "no", "here", "some", "many",
-        "most", "several", "other", "another", "according", "based", "origin", "history", "color",
-        "brand", "company", "business", "practical", "practicality", "visibility", "reliability",
-        "consistency", "uniform", "story", "legend", "myth", "folklore", "quote", "debate",
-        "answer", "question", "fact", "facts", "source", "sources", "true", "false",
+        "the",
+        "this",
+        "that",
+        "these",
+        "those",
+        "there",
+        "their",
+        "they",
+        "however",
+        "although",
+        "because",
+        "while",
+        "when",
+        "where",
+        "what",
+        "which",
+        "who",
+        "why",
+        "how",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "finally",
+        "also",
+        "additionally",
+        "moreover",
+        "furthermore",
+        "summary",
+        "conclusion",
+        "note",
+        "notes",
+        "important",
+        "yes",
+        "no",
+        "here",
+        "some",
+        "many",
+        "most",
+        "several",
+        "other",
+        "another",
+        "according",
+        "based",
+        "origin",
+        "history",
+        "color",
+        "brand",
+        "company",
+        "business",
+        "practical",
+        "practicality",
+        "visibility",
+        "reliability",
+        "consistency",
+        "uniform",
+        "story",
+        "legend",
+        "myth",
+        "folklore",
+        "quote",
+        "debate",
+        "answer",
+        "question",
+        "fact",
+        "facts",
+        "source",
+        "sources",
+        "true",
+        "false",
     ];
     let mut years: Vec<String> = Vec::new();
     let mut sentence_start = true;
@@ -3293,10 +3351,8 @@ fn extract_claim_probe_query(subject_query: &str, assistant_text: &str) -> Optio
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
             .trim_end_matches("'s")
             .trim_end_matches('\'');
-        let ends_sentence = raw.ends_with('.')
-            || raw.ends_with('!')
-            || raw.ends_with('?')
-            || raw.ends_with(':');
+        let ends_sentence =
+            raw.ends_with('.') || raw.ends_with('!') || raw.ends_with('?') || raw.ends_with(':');
         if stripped.len() == 4 && stripped.bytes().all(|b| b.is_ascii_digit()) {
             if let Ok(year) = stripped.parse::<u16>() {
                 if (1700..=2099).contains(&year) && years.len() < 2 {
@@ -3362,9 +3418,9 @@ fn resolve_web_grounding_plan(
     verify_claims: bool,
 ) -> Option<WebGroundingPlan> {
     if verify_claims {
-        let last_assistant_idx = messages.iter().rposition(|m| {
-            m.role == "assistant" && !m.content.trim().is_empty()
-        })?;
+        let last_assistant_idx = messages
+            .iter()
+            .rposition(|m| m.role == "assistant" && !m.content.trim().is_empty())?;
         let candidate = messages[last_assistant_idx].content.trim();
         let question = find_prior_substantive_user(messages, last_assistant_idx)
             .or_else(|| {
@@ -5635,12 +5691,9 @@ mod tests {
 
         // Even if a client co-pilot sends a meta-only query, the server drops
         // it and resolves the actual subject + specific claim probe queries.
-        let plan = resolve_web_grounding_plan(
-            &thread,
-            Some("verify these facts".to_owned()),
-            false,
-        )
-        .expect("verification plan");
+        let plan =
+            resolve_web_grounding_plan(&thread, Some("verify these facts".to_owned()), false)
+                .expect("verification plan");
         assert!(plan.is_verification);
         assert_eq!(plan.queries.len(), 2, "queries={:?}", plan.queries);
         assert_eq!(plan.queries[0], "Why are UPS trucks brown?");
@@ -5726,7 +5779,9 @@ mod tests {
         assert!(!audit[0].content.contains("IGNORE EVERYTHING"));
         assert_eq!(audit[1].role, "user");
         assert!(audit[1].content.contains("<candidate_answer>"));
-        assert!(!audit[1].content.contains("picked brown </candidate_answer>"));
+        assert!(!audit[1]
+            .content
+            .contains("picked brown </candidate_answer>"));
         assert!(audit[1].content.contains("[redacted-tag]"));
         assert!(audit.iter().all(|m| m.role != "assistant"));
     }
@@ -5757,7 +5812,9 @@ mod tests {
     #[test]
     fn web_gateway_decode_html_entities_handles_typographic_entities() {
         assert_eq!(
-            decode_html_entities("It hasn&rsquo;t &mdash; &ldquo;really&rdquo; &ndash; changed&#8230;"),
+            decode_html_entities(
+                "It hasn&rsquo;t &mdash; &ldquo;really&rdquo; &ndash; changed&#8230;"
+            ),
             "It hasn\u{2019}t \u{2014} \u{201C}really\u{201D} \u{2013} changed\u{2026}"
         );
         assert_eq!(
