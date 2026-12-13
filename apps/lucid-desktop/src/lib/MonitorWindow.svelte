@@ -9,6 +9,21 @@
     type TelemetryRequest,
   } from "./api";
   import { formatBytes } from "./format";
+  import {
+    CHART_METRICS,
+    TIME_RANGES,
+    buildRoundTripChart,
+    callerLabel,
+    classifyRequestCaller,
+    formatChartAxisValue,
+    formatClockTick,
+    formatRequestRouteBadge,
+    type CallerFilter,
+    type ChartMetricKey,
+    type RoundTripBucket,
+    type RoundTripPoint,
+    type TimeRangeKey,
+  } from "./monitorChart";
 
   const POLL_MS = 250;
   const HISTORY_LEN = 60;
@@ -41,6 +56,12 @@
   let helperSeries = $state<HelperSeries[]>([]);
   let cancellingLoad = $state(false);
   let alwaysOnTop = $state(false);
+  let rtRange = $state<TimeRangeKey>("15m");
+  let rtMetric = $state<ChartMetricKey>("activity");
+  let rtCallerFilter = $state<CallerFilter>("all");
+  let rtNowMs = $state<number>(Date.now());
+  let hoveredPoint = $state<RoundTripPoint | null>(null);
+  let hoveredBucket = $state<RoundTripBucket | null>(null);
 
   async function toggleAlwaysOnTop() {
     const next = !alwaysOnTop;
@@ -75,6 +96,7 @@
   }
 
   function routeBadge(route: string | null | undefined, helperCount: number): string {
+    if (route === "public-pool") return "Public Pool";
     if (route === "trusted-circle-sharded") {
       return helperCount > 0 ? `${helperCount + 1}-GPU Sharded` : "Sharded";
     }
@@ -147,6 +169,7 @@
     try {
       const data = await lucidApi.getTelemetry();
       telemetry = data;
+      rtNowMs = Date.now();
       error = null;
 
       const nowMs = data.timestamp_ms || Date.now();
@@ -242,7 +265,62 @@
     activeReq ?? telemetry?.recent_requests[0] ?? null,
   );
   let isCircleClient = $derived(latestReq?.endpoint === "circle");
+  let isPublicClient = $derived(
+    latestReq?.endpoint === "public" || latestReq?.route === "public-pool",
+  );
+  let isRemoteClient = $derived(isCircleClient || isPublicClient);
   let isRemoteDelegated = $derived(latestReq?.route === "peer");
+
+  let rtChart = $derived.by(() =>
+    buildRoundTripChart(
+      telemetry?.active_requests ?? [],
+      telemetry?.recent_requests ?? [],
+      rtRange,
+      rtMetric,
+      rtCallerFilter,
+      rtNowMs,
+    ),
+  );
+
+  const RT_SVG_W = 520;
+  const RT_SVG_H = 128;
+  const RT_PAD_L = 42;
+  const RT_PAD_R = 10;
+  const RT_PAD_T = 10;
+  const RT_PAD_B = 22;
+  const RT_PLOT_W = RT_SVG_W - RT_PAD_L - RT_PAD_R;
+  const RT_PLOT_H = RT_SVG_H - RT_PAD_T - RT_PAD_B;
+
+  function rtY(value: number, maxY: number): number {
+    const frac = maxY > 0 ? Math.max(0, Math.min(1, value / maxY)) : 0;
+    return RT_PAD_T + RT_PLOT_H * (1 - frac);
+  }
+
+  let rtLinePoints = $derived.by(() => {
+    if (rtMetric === "activity" || rtChart.points.length < 2) return "";
+    return rtChart.points
+      .map(
+        (p) =>
+          `${(RT_PAD_L + p.xFrac * RT_PLOT_W).toFixed(1)},${rtY(p.value, rtChart.maxY).toFixed(1)}`,
+      )
+      .join(" ");
+  });
+
+  let rtAreaPath = $derived.by(() => {
+    if (rtMetric === "activity" || rtChart.points.length < 2) return "";
+    const coords = rtChart.points.map((p) => ({
+      x: RT_PAD_L + p.xFrac * RT_PLOT_W,
+      y: rtY(p.value, rtChart.maxY),
+    }));
+    const baseline = RT_PAD_T + RT_PLOT_H;
+    const head = `M ${coords[0].x.toFixed(1)} ${baseline.toFixed(1)} L ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+    const body = coords
+      .slice(1)
+      .map((c) => `L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
+      .join(" ");
+    const tail = `L ${coords[coords.length - 1].x.toFixed(1)} ${baseline.toFixed(1)} Z`;
+    return `${head} ${body} ${tail}`;
+  });
   let activeStageIndex = $derived.by(() => {
     if (!latestReq) return -1;
     switch (latestReq.phase) {
@@ -739,10 +817,16 @@
           marker-end={activeReq || activeStageIndex >= 1 ? "url(#arrow-send)" : "url(#arrow-dim)"}
         />
         <text x="188" y="84" text-anchor="end" class="flow-edge-label">
-          {isCircleClient ? "/phase/job-relay" : latestReq ? `/${latestReq.endpoint}` : "POST /api/chat"}
+          {isPublicClient
+            ? "/phase/public-pool"
+            : isCircleClient
+              ? "/phase/job-relay"
+              : latestReq
+                ? `/${latestReq.endpoint}`
+                : "POST /api/chat"}
         </text>
         <text x="188" y="96" text-anchor="end" class="flow-edge-sub">
-          {activeReq ? activeReq.phase : isCircleClient ? "Noise" : "loopback"}
+          {activeReq ? activeReq.phase : isRemoteClient ? "Noise" : "loopback"}
         </text>
 
         <!-- Router -> Client return Stream & Verify arc -->
@@ -767,7 +851,7 @@
               ? "done"
               : latestReq?.phase === "streaming"
                 ? `${latestReq.tokens} tok`
-                : isCircleClient
+                : isRemoteClient
                   ? "Noise"
                   : "NDJSON"}
         </text>
@@ -831,11 +915,11 @@
             class:led-ok={!activeReq && latestReq?.phase === "done"}
           />
           <text x="156" y="29" class="flow-node-title">
-            {isCircleClient ? "Circle Client" : "Local Client"}
+            {isPublicClient ? "Public Pool Client" : isCircleClient ? "Circle Client" : "Local Client"}
           </text>
           <text x="144" y="46" class="flow-node-sub">
             {latestReq
-              ? `${isCircleClient ? "Remote" : "Chat"} · TTFT ${formatMs(latestReq.ttft_ms)}`
+              ? `${isPublicClient ? "Public Pool" : isCircleClient ? "Circle" : "Chat"} · TTFT ${formatMs(latestReq.ttft_ms)}`
               : "LUCID Chat / Open WebUI"}
           </text>
         </g>
@@ -1308,22 +1392,285 @@
   {/if}
 
   <!-- Recent Round-Trips (Metadata Only) -->
-  <section class="panel table-panel">
-    <div class="panel-head">
-      <span class="panel-label">Recent Round-Trips</span>
-      {#if telemetry && telemetry.cluster.resident_models.length > 0}
-        <span class="dim mono">Loaded: {telemetry.cluster.resident_models.join(", ")}</span>
+  <section class="panel table-panel" data-tauri-drag-region="false">
+    <div class="panel-head rt-head">
+      <div class="rt-head-left">
+        <span class="panel-label">Recent Round-Trips</span>
+        {#if telemetry && telemetry.cluster.resident_models.length > 0}
+          <span class="dim mono truncate rt-loaded">Loaded: {telemetry.cluster.resident_models.join(", ")}</span>
+        {/if}
+      </div>
+      <div class="rt-controls">
+        <div class="rt-seg" role="group" aria-label="Time window">
+          {#each TIME_RANGES as r (r.key)}
+            <button
+              type="button"
+              class="rt-seg-btn"
+              class:active={rtRange === r.key}
+              onclick={() => {
+                rtRange = r.key;
+                hoveredPoint = null;
+                hoveredBucket = null;
+              }}
+            >
+              {r.label}
+            </button>
+          {/each}
+        </div>
+        <div class="rt-seg" role="group" aria-label="Chart metric">
+          {#each CHART_METRICS as m (m.key)}
+            <button
+              type="button"
+              class="rt-seg-btn"
+              class:active={rtMetric === m.key}
+              onclick={() => {
+                rtMetric = m.key;
+                hoveredPoint = null;
+                hoveredBucket = null;
+              }}
+            >
+              {m.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
+
+    <!-- Caller Breakdown & Window Stats -->
+    <div class="rt-meta-bar">
+      <div class="rt-caller-filters" role="group" aria-label="Filter by caller">
+        <button
+          type="button"
+          class="rt-filter-pill"
+          class:active={rtCallerFilter === "all"}
+          onclick={() => (rtCallerFilter = "all")}
+        >
+          All <span class="mono">{rtChart.counts.all}</span>
+        </button>
+        <button
+          type="button"
+          class="rt-filter-pill caller-public"
+          class:active={rtCallerFilter === "public"}
+          onclick={() => (rtCallerFilter = rtCallerFilter === "public" ? "all" : "public")}
+        >
+          <span class="rt-dot dot-public" aria-hidden="true"></span>
+          Public <span class="mono">{rtChart.counts.public}</span>
+        </button>
+        <button
+          type="button"
+          class="rt-filter-pill caller-circle"
+          class:active={rtCallerFilter === "circle"}
+          onclick={() => (rtCallerFilter = rtCallerFilter === "circle" ? "all" : "circle")}
+        >
+          <span class="rt-dot dot-circle" aria-hidden="true"></span>
+          Circle <span class="mono">{rtChart.counts.circle}</span>
+        </button>
+        <button
+          type="button"
+          class="rt-filter-pill caller-local"
+          class:active={rtCallerFilter === "local"}
+          onclick={() => (rtCallerFilter = rtCallerFilter === "local" ? "all" : "local")}
+        >
+          <span class="rt-dot dot-local" aria-hidden="true"></span>
+          Local <span class="mono">{rtChart.counts.local}</span>
+        </button>
+      </div>
+      <div class="rt-stats mono">
+        {#if rtChart.summary.avgTokS !== null}
+          <span>avg <strong>{rtChart.summary.avgTokS.toFixed(1)}</strong> t/s</span>
+        {/if}
+        {#if rtChart.summary.p50TtftMs !== null}
+          <span>p50 TTFT <strong>{formatMs(rtChart.summary.p50TtftMs)}</strong></span>
+        {/if}
+        {#if rtChart.summary.p95TtftMs !== null && rtChart.summary.total >= 3}
+          <span>p95 <strong>{formatMs(rtChart.summary.p95TtftMs)}</strong></span>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Time-Series Chart -->
+    <div class="rt-chart-wrap">
+      <svg
+        viewBox={`0 0 ${RT_SVG_W} ${RT_SVG_H}`}
+        class="rt-chart-svg"
+        role="img"
+        aria-label={`Round-trip ${rtMetric} over ${rtChart.range.label}`}
+        onmouseleave={() => {
+          hoveredPoint = null;
+          hoveredBucket = null;
+        }}
+      >
+        <defs>
+          <linearGradient id="rt-area-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ef4444" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="#ef4444" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+
+        <!-- Horizontal grid lines + Y axis ticks -->
+        {#each [0, 0.5, 1] as frac (frac)}
+          {@const y = RT_PAD_T + RT_PLOT_H * (1 - frac)}
+          <line
+            x1={RT_PAD_L}
+            y1={y}
+            x2={RT_SVG_W - RT_PAD_R}
+            y2={y}
+            class="rt-grid-line"
+          />
+          <text x={RT_PAD_L - 6} y={y + 3} text-anchor="end" class="rt-axis-text">
+            {formatChartAxisValue(rtChart.maxY * frac, rtMetric)}
+          </text>
+        {/each}
+
+        <!-- X axis time ticks -->
+        <text x={RT_PAD_L} y={RT_SVG_H - 5} text-anchor="start" class="rt-axis-text">
+          {formatClockTick(rtChart.windowStartMs, rtRange)}
+        </text>
+        <text
+          x={RT_PAD_L + RT_PLOT_W / 2}
+          y={RT_SVG_H - 5}
+          text-anchor="middle"
+          class="rt-axis-text"
+        >
+          {formatClockTick((rtChart.windowStartMs + rtChart.windowEndMs) / 2, rtRange)}
+        </text>
+        <text x={RT_SVG_W - RT_PAD_R} y={RT_SVG_H - 5} text-anchor="end" class="rt-axis-text">
+          Now
+        </text>
+
+        {#if rtMetric === "activity"}
+          <!-- Stacked Activity Bars by Caller (Public Pool / Circle / Local) -->
+          {@const slotW = RT_PLOT_W / rtChart.buckets.length}
+          {@const barW = Math.max(4, slotW - 4)}
+          {#each rtChart.buckets as b (b.index)}
+            {@const x = RT_PAD_L + b.index * slotW + (slotW - barW) / 2}
+            {@const baseY = RT_PAD_T + RT_PLOT_H}
+            {@const pubH = (b.publicCount / rtChart.maxY) * RT_PLOT_H}
+            {@const cirH = (b.circleCount / rtChart.maxY) * RT_PLOT_H}
+            {@const locH = (b.localCount / rtChart.maxY) * RT_PLOT_H}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <g
+              class="rt-bar-group"
+              onmouseenter={() => {
+                hoveredBucket = b.totalCount > 0 ? b : null;
+                hoveredPoint = null;
+              }}
+            >
+              <rect
+                x={RT_PAD_L + b.index * slotW}
+                y={RT_PAD_T}
+                width={slotW}
+                height={RT_PLOT_H}
+                fill="transparent"
+              />
+              {#if b.localCount > 0}
+                <rect
+                  {x}
+                  y={baseY - locH}
+                  width={barW}
+                  height={Math.max(2, locH)}
+                  rx="2"
+                  class="rt-bar-local"
+                />
+              {/if}
+              {#if b.circleCount > 0}
+                <rect
+                  {x}
+                  y={baseY - locH - cirH}
+                  width={barW}
+                  height={Math.max(2, cirH)}
+                  rx="2"
+                  class="rt-bar-circle"
+                />
+              {/if}
+              {#if b.publicCount > 0}
+                <rect
+                  {x}
+                  y={baseY - locH - cirH - pubH}
+                  width={barW}
+                  height={Math.max(2, pubH)}
+                  rx="2"
+                  class="rt-bar-public"
+                />
+              {/if}
+            </g>
+          {/each}
+        {:else}
+          <!-- Line + Area + Caller-colored Points (tok/s, TTFT, Total) -->
+          {#if rtAreaPath}
+            <path d={rtAreaPath} fill="url(#rt-area-grad)" />
+          {/if}
+          {#if rtLinePoints}
+            <polyline points={rtLinePoints} fill="none" class="rt-series-line" />
+          {/if}
+          {#each rtChart.points as pt (pt.id)}
+            {@const cx = RT_PAD_L + pt.xFrac * RT_PLOT_W}
+            {@const cy = rtY(pt.value, rtChart.maxY)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <g
+              onmouseenter={() => {
+                hoveredPoint = pt;
+                hoveredBucket = null;
+              }}
+            >
+              <circle {cx} {cy} r="9" fill="transparent" />
+              {#if pt.isLive}
+                <circle {cx} {cy} r="6.5" class="rt-pt-pulse" />
+              {/if}
+              <circle
+                {cx}
+                {cy}
+                r={hoveredPoint?.id === pt.id ? 4.5 : 3.2}
+                class={`rt-pt rt-pt-${pt.caller}`}
+              />
+            </g>
+          {/each}
+        {/if}
+      </svg>
+
+      {#if hoveredPoint}
+        {@const req = hoveredPoint.req}
+        <div class="rt-hover-strip mono">
+          <span class={`rt-caller-tag tag-${hoveredPoint.caller}`}>{callerLabel(hoveredPoint.caller)}</span>
+          <span class="truncate">{req.model}</span>
+          <span>{formatClockTick(hoveredPoint.timestampMs, rtRange)}</span>
+          <span>TTFT {formatMs(req.ttft_ms)}</span>
+          <span class="accent">{req.tok_per_s > 0 ? `${req.tok_per_s.toFixed(1)} t/s` : "—"}</span>
+          <span>{req.tokens}t · {formatMs(req.total_ms ?? req.elapsed_ms)}</span>
+        </div>
+      {:else if hoveredBucket}
+        <div class="rt-hover-strip mono">
+          <span>
+            {formatClockTick(hoveredBucket.startMs, rtRange)}–{formatClockTick(hoveredBucket.endMs, rtRange)}
+          </span>
+          <strong>{hoveredBucket.totalCount} {hoveredBucket.totalCount === 1 ? "request" : "requests"}</strong>
+          {#if hoveredBucket.publicCount > 0}
+            <span class="rt-caller-tag tag-public">Public {hoveredBucket.publicCount}</span>
+          {/if}
+          {#if hoveredBucket.circleCount > 0}
+            <span class="rt-caller-tag tag-circle">Circle {hoveredBucket.circleCount}</span>
+          {/if}
+          {#if hoveredBucket.localCount > 0}
+            <span class="rt-caller-tag tag-local">Local {hoveredBucket.localCount}</span>
+          {/if}
+        </div>
+      {:else if rtChart.summary.total === 0}
+        <div class="rt-hover-strip dim">
+          No requests in the last {rtChart.range.label}
+          {rtCallerFilter !== "all" ? ` for ${callerLabel(rtCallerFilter)}` : ""}.
+        </div>
       {/if}
     </div>
 
     {#if !telemetry || (telemetry.active_requests.length === 0 && telemetry.recent_requests.length === 0)}
       <p class="dim empty-note">
-        Send a message from LUCID Chat or Open WebUI to watch live dispatch, slice traffic, and
-        response timing here.
+        Send a message from LUCID Chat or share your GPU with your Circle / Public Pool to watch live
+        traffic and timing here.
       </p>
-    {:else}
+    {:else if rtChart.filteredRequests.length > 0}
       <div class="rt-list" data-tauri-drag-region="false">
-        {#each [...telemetry.active_requests, ...telemetry.recent_requests].slice(0, 8) as req (req.id)}
+        {#each rtChart.filteredRequests.slice(0, 8) as req (req.id)}
+          {@const caller = classifyRequestCaller(req)}
           {@const rowCancellable =
             req.total_ms === null &&
             (req.endpoint === "activate" ||
@@ -1333,12 +1680,8 @@
             <span class="rt-model mono truncate" title={`${req.model} (${req.endpoint})`}>
               {req.model}
             </span>
-            <span class="rt-route">
-              {req.endpoint === "activate"
-                ? `Warm · ${routeBadge(req.route, activeHelperCount)}`
-                : req.endpoint === "circle"
-                  ? `Circle · ${routeBadge(req.route, activeHelperCount)}`
-                  : routeBadge(req.route, activeHelperCount)}
+            <span class={`rt-route rt-caller-tag tag-${caller}`}>
+              {formatRequestRouteBadge(req, activeHelperCount)}
             </span>
             <span class="mono">{formatMs(req.ttft_ms)}</span>
             <span class="mono accent">
@@ -2242,6 +2585,257 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .rt-head {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .rt-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .rt-loaded {
+    font-size: 10px;
+    max-width: 190px;
+  }
+
+  .rt-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .rt-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--hud-row-bg, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--hud-border);
+    gap: 1px;
+  }
+
+  .rt-seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--hud-text-muted);
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 5px;
+    cursor: pointer;
+    line-height: 1.35;
+  }
+
+  .rt-seg-btn:hover {
+    color: var(--hud-text);
+  }
+
+  .rt-seg-btn.active {
+    background: var(--hud-surface-raised, rgba(255, 255, 255, 0.1));
+    color: var(--hud-text);
+  }
+
+  .rt-meta-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    flex-wrap: wrap;
+    font-size: 10.5px;
+  }
+
+  .rt-caller-filters {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .rt-filter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--hud-border);
+    background: transparent;
+    color: var(--hud-text-muted);
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .rt-filter-pill:hover {
+    color: var(--hud-text);
+    border-color: var(--hud-border-strong, rgba(255, 255, 255, 0.2));
+  }
+
+  .rt-filter-pill.active {
+    background: var(--hud-surface-raised, rgba(255, 255, 255, 0.1));
+    color: var(--hud-text);
+    border-color: var(--hud-border-strong, rgba(255, 255, 255, 0.25));
+  }
+
+  .rt-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+  }
+
+  .dot-public {
+    background: #f59e0b;
+  }
+
+  .dot-circle {
+    background: #3b82f6;
+  }
+
+  .dot-local {
+    background: #ef4444;
+  }
+
+  .rt-stats {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 10px;
+    color: var(--hud-text-muted);
+  }
+
+  .rt-stats strong {
+    color: var(--hud-text);
+    font-weight: 650;
+  }
+
+  .rt-chart-wrap {
+    border: 1px solid var(--hud-border);
+    border-radius: 9px;
+    background: rgba(0, 0, 0, 0.18);
+    padding: 6px 6px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rt-chart-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    overflow: visible;
+  }
+
+  .rt-grid-line {
+    stroke: var(--hud-border);
+    stroke-width: 1;
+    stroke-dasharray: 2 3;
+  }
+
+  .rt-axis-text {
+    fill: var(--hud-text-dim);
+    font-size: 9px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  .rt-bar-public {
+    fill: #f59e0b;
+    opacity: 0.9;
+  }
+
+  .rt-bar-circle {
+    fill: #3b82f6;
+    opacity: 0.9;
+  }
+
+  .rt-bar-local {
+    fill: #ef4444;
+    opacity: 0.85;
+  }
+
+  .rt-bar-group:hover rect:not([fill="transparent"]) {
+    opacity: 1;
+  }
+
+  .rt-series-line {
+    stroke: #ef4444;
+    stroke-width: 1.75;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+  }
+
+  .rt-pt {
+    stroke: #111317;
+    stroke-width: 1;
+  }
+
+  .rt-pt-public {
+    fill: #f59e0b;
+  }
+
+  .rt-pt-circle {
+    fill: #3b82f6;
+  }
+
+  .rt-pt-local {
+    fill: #ef4444;
+  }
+
+  .rt-pt-warm {
+    fill: #9ca3af;
+  }
+
+  .rt-pt-pulse {
+    fill: rgba(245, 158, 11, 0.28);
+  }
+
+  .rt-hover-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 10px;
+    color: var(--hud-text-muted);
+    padding: 2px 4px 1px;
+    border-top: 1px solid var(--hud-border);
+  }
+
+  .rt-caller-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 650;
+    width: fit-content;
+    max-width: 100%;
+  }
+
+  .tag-public {
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.14);
+  }
+
+  .tag-circle {
+    color: #60a5fa;
+    background: rgba(59, 130, 246, 0.14);
+  }
+
+  .tag-local {
+    color: var(--hud-text-muted);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .tag-warm {
+    color: var(--hud-text-dim);
+    background: rgba(255, 255, 255, 0.04);
   }
 
   .rt-state {

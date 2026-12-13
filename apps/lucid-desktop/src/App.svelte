@@ -57,6 +57,10 @@
     sourceLabel,
     statusPillText,
   } from "./lib/format";
+  import {
+    summarizeServingActivity,
+    type ServingActivitySummary,
+  } from "./lib/monitorChart";
   import ChatPanel from "./lib/ChatPanel.svelte";
   import LumenControls from "./lib/LumenControls.svelte";
   import { lumenApi, type LumenProfile, type LumenStatus } from "./lib/lumenClient";
@@ -985,6 +989,22 @@
     }
   }
 
+  let servingActivity = $state<ServingActivitySummary | null>(null);
+  let servingPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  async function refreshServingActivity() {
+    if (!overview || overview.status.state !== "connected" || bootError) return;
+    try {
+      const data = await lucidApi.getTelemetry();
+      servingActivity = summarizeServingActivity(
+        data.active_requests,
+        data.recent_requests,
+      );
+    } catch {
+      // Non-fatal ambient telemetry poll.
+    }
+  }
+
   async function handleRetryBoot() {
     bootError = null;
     errorBanner = null;
@@ -1074,6 +1094,7 @@
       bootSyncExpired = true;
     }, 18000);
     await refresh();
+    void refreshServingActivity();
     if (!overview?.status.tor_socks5_active) {
       void handleCheckForUpdate(true);
     }
@@ -1082,6 +1103,10 @@
       void refresh(true);
       if (showClusterModal || showSettingsModal) void loadClusterStatus(true);
     }, 10000);
+    servingPollTimer = setInterval(() => {
+      if (document.hidden || bootError) return;
+      void refreshServingActivity();
+    }, 3000);
 
     unlistenDeepLink = await listen<string>("lucid-invitation", (event) => {
       if (typeof event.payload === "string" && event.payload.trim().length > 0) {
@@ -1130,6 +1155,7 @@
 
   onDestroy(() => {
     if (pollTimer) clearInterval(pollTimer);
+    if (servingPollTimer) clearInterval(servingPollTimer);
     if (bootPollTimer) clearInterval(bootPollTimer);
     if (bootGraceTimer) clearTimeout(bootGraceTimer);
     if (joinToastTimer) clearTimeout(joinToastTimer);
@@ -3846,6 +3872,23 @@
           title={`Fail-closed Tor SOCKS5 via ${overview.status.tor_socks5_proxy ?? "127.0.0.1:9050"}`}
         >
           Tor SOCKS5
+        </button>
+      {/if}
+      {#if servingActivity?.badgeText}
+        <button
+          type="button"
+          class="footer-serving-chip"
+          class:live-public={servingActivity.liveCaller === "public"}
+          class:live-circle={servingActivity.liveCaller === "circle"}
+          onclick={handleOpenMonitor}
+          title={servingActivity.tooltip ?? "Open Activity Monitor"}
+        >
+          <span
+            class="serving-dot"
+            class:pulsing={servingActivity.liveCaller !== null}
+            aria-hidden="true"
+          ></span>
+          <span>{servingActivity.badgeText}</span>
         </button>
       {/if}
     </div>
@@ -7571,6 +7614,61 @@
     color: #e9d5ff;
     background: rgba(147, 51, 234, 0.24);
     border: 1px solid rgba(192, 132, 252, 0.42);
+  }
+
+  .footer-serving-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .footer-serving-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong, var(--border));
+  }
+
+  .footer-serving-chip.live-public {
+    color: #b45309;
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.4);
+  }
+
+  .footer-serving-chip.live-circle {
+    color: #1d4ed8;
+    background: rgba(59, 130, 246, 0.14);
+    border-color: rgba(59, 130, 246, 0.4);
+  }
+
+  :global([data-theme="dark"]) .footer-serving-chip.live-public {
+    color: #fbbf24;
+  }
+
+  :global([data-theme="dark"]) .footer-serving-chip.live-circle {
+    color: #60a5fa;
+  }
+
+  .serving-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex: 0 0 auto;
+  }
+
+  .footer-serving-chip.live-circle .serving-dot {
+    background: #3b82f6;
+  }
+
+  .serving-dot.pulsing {
+    animation: pool-pulse 1.3s ease-in-out infinite;
   }
 
   .footer-meta {

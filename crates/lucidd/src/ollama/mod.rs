@@ -543,7 +543,7 @@ struct MonitorState {
     in_flight_activation: Arc<tokio::sync::Mutex<Option<InFlightActivation>>>,
 }
 
-const MAX_RECENT_TELEMETRY_REQUESTS: usize = 16;
+const MAX_RECENT_TELEMETRY_REQUESTS: usize = 512;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RequestTelemetrySnapshot {
