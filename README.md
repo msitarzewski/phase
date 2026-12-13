@@ -4,16 +4,16 @@
 
 Phase is a workload-neutral, Apache-2.0 peer-to-peer substrate (`libp2p 0.57`, persistent Ed25519 identities, signed job manifests, streaming execution receipts, and content-addressed blob transfer) built with `#![deny(unsafe_code)]`, zero accounts, zero billing, and zero vendor lock-in.
 
-- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.7` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.7)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
+- **Website & Docs:** [phasebased.net](https://phasebased.net/) · **[Try Web Chat (US)](https://chat.phasebased.net/)** · **[EU Mirror](https://eu.chat.phasebased.net/)** · **[Get LUCID `v0.3.8` (Releases)](https://github.com/msitarzewski/phase/releases/tag/v0.3.8)** · **[Security Policy](SECURITY.md)** · **[60-Second Quickstart](docs/friends-and-family-quickstart.md)**
 - **AI Crawler & Agent Discovery:** [`llms.txt`](https://phasebased.net/llms.txt) · [`llms-full.txt`](https://phasebased.net/llms-full.txt) · **[HTTP API](site/help/http-api.md)** · **[Network Protocols](site/help/protocols.md)** · **[Receipt Spec](docs/RECEIPT-SPEC.md)** · **[Run a Relay or Web Gateway](docs/community-infrastructure.md)**
 
 ---
 
 ## Start with LUCID in 60 seconds
 
-Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.3.7`** — zero accounts, zero billing, zero lock-in.
+Every GitHub Release ships a unified `SHA256SUMS.txt` verified fail-closed before unpacking, with signed OS installers and verified in-app (**Settings -> Software Updates**) and CLI (`lucidd update`) updates. Latest stable release: **`v0.3.8`** — zero accounts, zero billing, zero lock-in.
 
-- **macOS (Apple Silicon + Intel Consumer-First, Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.3.7_aarch64.dmg` (M1–M5) or `LUCID_0.3.7_x64.dmg` (Intel Consumer-First) from [Releases](https://github.com/msitarzewski/phase/releases), or run (auto-detects architecture):
+- **macOS (Apple Silicon + Intel Consumer-First, Desktop `.dmg` + CLI):** Download the Apple Developer ID notarized & stapled `LUCID_0.3.8_aarch64.dmg` (M1–M5) or `LUCID_0.3.8_x64.dmg` (Intel Consumer-First) from [Releases](https://github.com/msitarzewski/phase/releases), or run (auto-detects architecture):
   ```bash
   curl -fsSL https://raw.githubusercontent.com/msitarzewski/phase/main/scripts/install-lucid.sh | bash -s -- --app
   ```
