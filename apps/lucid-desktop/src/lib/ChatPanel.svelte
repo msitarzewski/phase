@@ -227,7 +227,7 @@
   }
 
   /** Inputs asked for before an MCP prompt or resource template is fetched. */
-  type McpForm = {
+  type McpContextForm = {
     fields: McpInputField[];
     values: Record<string, string>;
     problem: string | null;
@@ -799,7 +799,7 @@
   let pendingMcpContext = $state<McpContextAttachment[]>([]);
   /** The MCP resources & prompts picker in the composer. */
   let mcpMenuOpen = $state(false);
-  let mcpForm = $state<McpForm | null>(null);
+  let mcpForm = $state<McpContextForm | null>(null);
   /** Label of the MCP resource or prompt being fetched, or null. */
   let mcpLoading = $state<string | null>(null);
   let slashMenuIndex = $state(0);
@@ -1759,7 +1759,7 @@
     startMcpPrompt(item.prompt);
   }
 
-  function openMcpForm(form: McpForm) {
+  function openMcpForm(form: McpContextForm) {
     mcpMenuOpen = false;
     mcpForm = form;
     requestAnimationFrame(() => mcpFormEl?.querySelector("input")?.focus());
