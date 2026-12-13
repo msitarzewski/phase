@@ -133,9 +133,33 @@ enum Commands {
         #[arg(long)]
         no_dht: bool,
 
-        /// Disable mDNS advertisement
+        /// Disable mDNS (DNS-SD) advertisement
         #[arg(long)]
         no_mdns: bool,
+
+        /// Manifest URL to publish in the DHT record, such as a signed boot manifest.
+        /// Default: http://<bind>:<port>/<channel>/<arch>/manifest.json, which needs a
+        /// --bind address peers can reach (not 0.0.0.0 or ::)
+        #[arg(long, value_name = "URL", conflicts_with = "no_dht")]
+        manifest_url: Option<String>,
+
+        /// libp2p listen multiaddr for the DHT node [default: /ip4/<bind>/tcp/0]
+        #[arg(long, value_name = "MULTIADDR", conflicts_with = "no_dht")]
+        dht_listen: Option<String>,
+
+        /// DHT peer to join, /ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>. Repeatable
+        #[arg(long, value_name = "MULTIADDR", conflicts_with = "no_dht")]
+        dht_bootstrap: Vec<String>,
+
+        /// Once the record is published, write the DHT node's dialable multiaddrs
+        /// (for phase-discover --bootstrap) to this file, one per line
+        #[arg(long, value_name = "PATH", conflicts_with = "no_dht")]
+        dht_addr_file: Option<PathBuf>,
+
+        /// DHT node identity file, created if missing, for a stable peer ID
+        /// [default: a new identity each run]
+        #[arg(long, value_name = "PATH", conflicts_with = "no_dht")]
+        dht_identity: Option<PathBuf>,
     },
     /// Provider management commands
     Provider {
@@ -974,17 +998,370 @@ async fn run_circle(command: CircleCommands) -> Result<()> {
     }
 }
 
+/// What `plasmd serve` advertises on the Kademlia DHT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServeDhtPlan {
+    /// `--no-dht`.
+    Disabled,
+    /// There is no truthful record to publish (for example the HTTP bind is
+    /// 0.0.0.0 or port 0, or the channel cannot be a DHT key). HTTP still
+    /// serves; the reason is shown to the operator.
+    NotPublished(String),
+    /// Publish a `ManifestRecord` pointing at `manifest_url`.
+    Publish {
+        manifest_url: String,
+        http_addr: String,
+    },
+}
+
+/// Decide what `plasmd serve` publishes. `--manifest-url` wins; otherwise the
+/// provider's own `/<channel>/<arch>/manifest.json` route is advertised when
+/// the bind address names a reachable host and the port is fixed. Only an
+/// invalid explicit `--manifest-url` is an error: the HTTP provider must keep
+/// starting for every invocation that worked before DHT publishing existed.
+fn plan_serve_dht(
+    no_dht: bool,
+    manifest_url: Option<&str>,
+    bind: &str,
+    port: u16,
+    channel: &str,
+    arch: &str,
+) -> Result<ServeDhtPlan> {
+    if no_dht {
+        return Ok(ServeDhtPlan::Disabled);
+    }
+    if let Err(error) = phase_artifact_server::validate_dht_label("channel", channel)
+        .and_then(|()| phase_artifact_server::validate_dht_label("arch", arch))
+    {
+        return Ok(ServeDhtPlan::NotPublished(format!("{error:#}")));
+    }
+    if let Some(url) = manifest_url {
+        return publishable_manifest_url(url);
+    }
+    if port == 0 {
+        return Ok(ServeDhtPlan::NotPublished(
+            "HTTP --port 0 is chosen at bind time, so there is no manifest URL to advertise; \
+             pass --manifest-url <URL> or a fixed --port"
+                .to_string(),
+        ));
+    }
+    let host = match bind.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => {
+            return Ok(ServeDhtPlan::NotPublished(format!(
+                "HTTP bind {bind} gives peers no address to reach; \
+                 pass --manifest-url <URL> or --bind <host>"
+            )));
+        }
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+        Ok(ip) => ip.to_string(),
+        Err(_) => bind.to_string(),
+    };
+    let raw = format!("http://{host}:{port}/{channel}/{arch}/manifest.json");
+    Ok(publishable_manifest_url(&raw).unwrap_or_else(|error| {
+        ServeDhtPlan::NotPublished(format!("default manifest URL is not usable: {error:#}"))
+    }))
+}
+
+/// Check a URL a provider may publish: http(s), a reachable host, no
+/// credentials or fragment, and short enough for discovery clients.
+fn publishable_manifest_url(raw: &str) -> Result<ServeDhtPlan> {
+    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid manifest URL {raw:?}"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "manifest URL must be http:// or https://"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "manifest URL must not carry credentials"
+    );
+    anyhow::ensure!(
+        url.fragment().is_none(),
+        "manifest URL must not have a fragment"
+    );
+    let host = url.host_str().context("manifest URL has no host")?;
+    anyhow::ensure!(
+        !host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified()),
+        "manifest URL host {host} is not an address peers can reach"
+    );
+    let http_port = url
+        .port_or_known_default()
+        .context("manifest URL has no port")?;
+    anyhow::ensure!(http_port != 0, "manifest URL port must not be 0");
+    let http_addr = format!("{host}:{http_port}");
+    let manifest_url = url.to_string();
+    anyhow::ensure!(
+        manifest_url.len() <= phase_artifact_server::dht::MAX_MANIFEST_URL_BYTES,
+        "manifest URL is longer than {} bytes",
+        phase_artifact_server::dht::MAX_MANIFEST_URL_BYTES
+    );
+    Ok(ServeDhtPlan::Publish {
+        manifest_url,
+        http_addr,
+    })
+}
+
+/// An operator who asked for DHT publishing (`--manifest-url` or any
+/// `--dht-*` flag) gets an error instead of a provider that silently
+/// publishes nothing, so a script waiting on `--dht-addr-file` cannot hang.
+fn require_requested_dht(plan: &ServeDhtPlan, requested: bool) -> Result<()> {
+    match plan {
+        ServeDhtPlan::NotPublished(reason) if requested => Err(anyhow::anyhow!(
+            "DHT publishing was requested (--manifest-url or a --dht-* flag) \
+             but cannot happen: {reason}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Default DHT listener: the address the HTTP listener binds, ephemeral port.
+/// A host name is resolved the way `TcpListener::bind` resolves it (first
+/// address), so `--bind localhost` keeps the DHT node on loopback.
+fn default_dht_listen(bind: &str) -> Result<String> {
+    let ip = match bind.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            use std::net::ToSocketAddrs;
+            (bind, 0u16)
+                .to_socket_addrs()
+                .with_context(|| format!("resolve --bind {bind:?} for the DHT listener"))?
+                .next()
+                .with_context(|| {
+                    format!("--bind {bind:?} resolves to no address; pass --dht-listen")
+                })?
+                .ip()
+        }
+    };
+    Ok(match ip {
+        std::net::IpAddr::V4(ip) => format!("/ip4/{ip}/tcp/0"),
+        std::net::IpAddr::V6(ip) => format!("/ip6/{ip}/tcp/0"),
+    })
+}
+
+/// phase-discover dials only TCP over a literal IP, so the provider listens
+/// only on such an address: every address it reports is one clients can use.
+fn validate_dht_listen(listen: &str) -> Result<()> {
+    let addr: Multiaddr = listen
+        .parse()
+        .with_context(|| format!("invalid --dht-listen multiaddr {listen:?}"))?;
+    let mut protocols = addr.iter();
+    anyhow::ensure!(
+        matches!(protocols.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_)))
+            && matches!(protocols.next(), Some(Protocol::Tcp(_)))
+            && protocols.next().is_none(),
+        "--dht-listen {listen:?} must be /ip4|ip6/<addr>/tcp/<port>"
+    );
+    Ok(())
+}
+
+fn is_loopback_multiaddr(addr: &Multiaddr) -> bool {
+    match addr.iter().next() {
+        Some(Protocol::Ip4(ip)) => ip.is_loopback(),
+        Some(Protocol::Ip6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+/// A running phase-net node that publishes the provider's manifest record.
+struct ServeDhtNode {
+    discovery: Arc<Discovery>,
+    /// Bound listen addresses with `/p2p/<peer-id>` appended, non-loopback
+    /// addresses first.
+    dialable: Vec<Multiaddr>,
+}
+
+/// How long the bound address list must stay unchanged before it is
+/// reported. A wildcard listener announces one address per interface, each
+/// in its own swarm event.
+const DHT_LISTEN_SETTLE: Duration = Duration::from_millis(250);
+
+async fn start_serve_dht_node(
+    listen: &str,
+    bootstrap: &[String],
+    identity: Option<&Path>,
+) -> Result<ServeDhtNode> {
+    validate_dht_listen(listen)?;
+    for peer in bootstrap {
+        let addr: Multiaddr = peer
+            .parse()
+            .with_context(|| format!("invalid --dht-bootstrap multiaddr {peer:?}"))?;
+        anyhow::ensure!(
+            matches!(
+                addr.iter().next(),
+                Some(Protocol::Ip4(_) | Protocol::Ip6(_))
+            ) && matches!(addr.iter().last(), Some(Protocol::P2p(_))),
+            "--dht-bootstrap {peer:?} must be /ip4|ip6/.../p2p/<peer-id>"
+        );
+    }
+    let identity = identity
+        .map(NodeIdentity::load_or_create)
+        .transpose()
+        .context("load --dht-identity")?;
+    // Extends the `plasmd start` pattern: a node with no registered execution
+    // handler never advertises a callable worker.
+    let discovery = Discovery::new(DiscoveryConfig {
+        listen_addr: listen.to_string(),
+        bootstrap_peers: bootstrap.to_vec(),
+        capabilities: PeerCapabilities {
+            supported_kinds: Vec::new(),
+            ..PeerCapabilities::default()
+        },
+        identity,
+    })?;
+    if let Err(error) = discovery.listen(listen).await {
+        discovery.shutdown().await;
+        return Err(error.context("start DHT listener"));
+    }
+    let peer = *discovery.local_peer_id();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut bound: Vec<Multiaddr> = Vec::new();
+    let mut unchanged_since = tokio::time::Instant::now();
+    loop {
+        let current = discovery.listen_addrs().await?;
+        let now = tokio::time::Instant::now();
+        if current != bound {
+            bound = current;
+            unchanged_since = now;
+        } else if !bound.is_empty() && now - unchanged_since >= DHT_LISTEN_SETTLE {
+            break;
+        }
+        if now >= deadline {
+            if bound.is_empty() {
+                discovery.shutdown().await;
+                anyhow::bail!("DHT node reported no listen address within 5s");
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // A script reading the first line should get an address other hosts can dial.
+    bound.sort_by_key(is_loopback_multiaddr);
+    if !bootstrap.is_empty() {
+        if let Err(error) = discovery.bootstrap().await {
+            warn!("DHT bootstrap failed: {error:#}");
+        }
+    }
+    let dialable = bound
+        .into_iter()
+        .map(|addr| addr.with(Protocol::P2p(peer)))
+        .collect();
+    Ok(ServeDhtNode {
+        discovery: Arc::new(discovery),
+        dialable,
+    })
+}
+
+/// Wait until the HTTP server accepts TCP connections, or report why it exited.
+/// With port 0 the bound port is unknown, so only an early exit is detected.
+async fn wait_for_http(
+    bind: &str,
+    port: u16,
+    server: &mut tokio::task::JoinHandle<Result<()>>,
+) -> Result<()> {
+    let probes = if port == 0 { 4 } else { 200 };
+    let host = match bind.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => "::1".to_string(),
+        _ => bind.to_string(),
+    };
+    for _ in 0..probes {
+        if server.is_finished() {
+            return Err(match server.await {
+                Ok(Ok(())) => anyhow::anyhow!("HTTP server exited before it was ready"),
+                Ok(Err(error)) => error,
+                Err(error) => anyhow::anyhow!("HTTP server task failed: {error}"),
+            });
+        }
+        if port != 0
+            && tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if port == 0 {
+        return Ok(());
+    }
+    anyhow::bail!("HTTP server did not accept connections within 5s")
+}
+
+/// Publish a fresh `ManifestRecord` under `/phase/<channel>/<arch>/manifest`.
+async fn publish_serve_manifest(
+    discovery: &Discovery,
+    channel: &str,
+    arch: &str,
+    manifest_url: &str,
+    http_addr: &str,
+) -> Result<phase_artifact_server::ManifestRecord> {
+    let record = phase_artifact_server::ManifestRecord::for_manifest_url(
+        channel.to_string(),
+        arch.to_string(),
+        manifest_url.to_string(),
+        http_addr.to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    discovery
+        .publish_kad_record(record.key().to_vec(), record.to_bytes()?)
+        .await
+        .context("publish DHT manifest record")?;
+    Ok(record)
+}
+
+/// Re-publish with a new timestamp every half TTL, so discovery clients that
+/// enforce freshness keep accepting the record.
+fn spawn_manifest_refresh(
+    discovery: Arc<Discovery>,
+    channel: String,
+    arch: String,
+    manifest_url: String,
+    http_addr: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let period = Duration::from_secs(phase_artifact_server::MANIFEST_REFRESH_INTERVAL);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        loop {
+            interval.tick().await;
+            if let Err(error) =
+                publish_serve_manifest(&discovery, &channel, &arch, &manifest_url, &http_addr).await
+            {
+                warn!("DHT manifest refresh failed: {error:#}");
+            }
+        }
+    })
+}
+
+/// Write one dialable multiaddr per line, atomically, so a reader never sees
+/// a partial file.
+fn write_dht_addr_file(path: &Path, addrs: &[Multiaddr]) -> Result<()> {
+    let body: String = addrs.iter().map(|addr| format!("{addr}\n")).collect();
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    std::fs::write(&temp, body).context("write --dht-addr-file")?;
+    std::fs::rename(&temp, path).context("publish --dht-addr-file")?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let quiet = matches!(&cli.command, Commands::Run { quiet: true, .. });
     let circle = matches!(&cli.command, Commands::Circle { .. });
+    let serve = matches!(&cli.command, Commands::Serve { .. });
     let filter = if quiet {
         tracing_subscriber::EnvFilter::new("off")
     } else if circle && std::env::var_os("RUST_LOG").is_none() {
         // Trusted Circle logs are metadata only by default: transport-level
         // logs name PeerIds and addresses, so they need an explicit RUST_LOG.
         tracing_subscriber::EnvFilter::new("plasmd=info,plasm=info")
+    } else if serve && std::env::var_os("RUST_LOG").is_none() {
+        // The provider's DHT node runs libp2p mDNS, which logs every local
+        // interface address at INFO. Keep those out of default serve logs.
+        tracing_subscriber::EnvFilter::new("info,libp2p_mdns=warn")
     } else {
         tracing_subscriber::EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into())
     };
@@ -1215,6 +1592,11 @@ async fn main() -> Result<()> {
             bind,
             no_dht,
             no_mdns,
+            manifest_url,
+            dht_listen,
+            dht_bootstrap,
+            dht_addr_file,
+            dht_identity,
         } => {
             // Build provider config
             let config = ProviderConfig {
@@ -1274,6 +1656,71 @@ async fn main() -> Result<()> {
                 }),
             };
 
+            let dht_plan = plan_serve_dht(
+                no_dht,
+                manifest_url.as_deref(),
+                &config.bind_addr,
+                config.port,
+                &config.channel,
+                &config.arch,
+            )?;
+            require_requested_dht(
+                &dht_plan,
+                manifest_url.is_some()
+                    || dht_listen.is_some()
+                    || !dht_bootstrap.is_empty()
+                    || dht_addr_file.is_some()
+                    || dht_identity.is_some(),
+            )?;
+            if let Some(path) = &dht_addr_file {
+                // A script waiting for this file must never read a previous run's peer.
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).context("remove stale --dht-addr-file");
+                    }
+                }
+            }
+            let dht_node = match &dht_plan {
+                ServeDhtPlan::Publish { .. } => {
+                    let listen = match &dht_listen {
+                        Some(listen) => listen.clone(),
+                        None => default_dht_listen(&config.bind_addr)?,
+                    };
+                    Some(
+                        start_serve_dht_node(&listen, &dht_bootstrap, dht_identity.as_deref())
+                            .await?,
+                    )
+                }
+                ServeDhtPlan::Disabled | ServeDhtPlan::NotPublished(_) => None,
+            };
+
+            // Report DNS-SD honestly: ask the advertiser instead of assuming it runs.
+            let mut dns_sd_advertiser = None;
+            let mdns_status = if no_mdns {
+                "disabled"
+            } else {
+                match phase_artifact_server::MdnsAdvertiser::new(
+                    phase_artifact_server::MdnsConfig::new(
+                        config.port,
+                        &config.channel,
+                        &config.arch,
+                    ),
+                ) {
+                    Ok(advertiser) => {
+                        dns_sd_advertiser = Some(advertiser);
+                        "advertising"
+                    }
+                    Err(_) => "unavailable (no DNS-SD support)",
+                }
+            };
+            let dht_status = match &dht_plan {
+                ServeDhtPlan::Disabled => "disabled",
+                ServeDhtPlan::NotPublished(_) => "off (not publishable)",
+                ServeDhtPlan::Publish { .. } => "publishing",
+            };
+
             // Display startup banner
             println!("╔══════════════════════════════════════════════╗");
             println!("║           Phase Boot Provider                ║");
@@ -1294,22 +1741,101 @@ async fn main() -> Result<()> {
             );
             println!("║ Channel:  {:<34} ║", config.channel);
             println!("║ Arch:     {:<34} ║", config.arch);
-            println!(
-                "║ DHT:      {:<34} ║",
-                if no_dht { "disabled" } else { "enabled" }
-            );
-            println!(
-                "║ mDNS:     {:<34} ║",
-                if no_mdns { "disabled" } else { "enabled" }
-            );
+            println!("║ DHT:      {:<34} ║", dht_status);
+            println!("║ mDNS:     {:<34} ║", mdns_status);
             println!("╚══════════════════════════════════════════════╝");
+            if let ServeDhtPlan::NotPublished(reason) = &dht_plan {
+                println!("DHT: not published: {reason}");
+            }
+            if !no_mdns && dns_sd_advertiser.is_none() {
+                println!(
+                    "mDNS: DNS-SD ({}) advertisement is not implemented; nothing is advertised",
+                    phase_artifact_server::MDNS_SERVICE_TYPE
+                );
+            }
+            if let Some(node) = &dht_node {
+                if node.discovery.mdns_enabled() {
+                    println!(
+                        "mDNS: the DHT node runs libp2p LAN peer discovery{}",
+                        if no_mdns {
+                            " (--no-mdns covers DNS-SD only; use --no-dht to stop it)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
             println!();
+
+            let probe = (config.bind_addr.clone(), config.port);
+            let (record_channel, record_arch) = (config.channel.clone(), config.arch.clone());
 
             // Create and run server
             let server = ProviderServer::new(config);
-            server.run().await?;
+            let mut http = tokio::spawn(server.run());
 
-            Ok(())
+            let mut refresh = None;
+            if let (
+                Some(node),
+                ServeDhtPlan::Publish {
+                    manifest_url,
+                    http_addr,
+                },
+            ) = (&dht_node, &dht_plan)
+            {
+                let published = async {
+                    // Publish only once the advertised server answers.
+                    wait_for_http(&probe.0, probe.1, &mut http).await?;
+                    let record = publish_serve_manifest(
+                        &node.discovery,
+                        &record_channel,
+                        &record_arch,
+                        manifest_url,
+                        http_addr,
+                    )
+                    .await?;
+                    println!(
+                        "DHT record: {} -> {}",
+                        String::from_utf8_lossy(record.key().as_ref()),
+                        record.manifest_url
+                    );
+                    if record.manifest_url.starts_with("http://") {
+                        println!(
+                            "DHT note: http:// URLs are accepted only by phase-discover \
+                             --local-provider, and only on loopback or private LAN hosts"
+                        );
+                    }
+                    for addr in &node.dialable {
+                        println!("DHT bootstrap: {addr}");
+                    }
+                    if let Some(path) = &dht_addr_file {
+                        write_dht_addr_file(path, &node.dialable)?;
+                    }
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(error) = published {
+                    http.abort();
+                    node.discovery.shutdown().await;
+                    return Err(error);
+                }
+                refresh = Some(spawn_manifest_refresh(
+                    Arc::clone(&node.discovery),
+                    record_channel,
+                    record_arch,
+                    manifest_url.clone(),
+                    http_addr.clone(),
+                ));
+            }
+
+            let result = (&mut http).await;
+            if let Some(refresh) = refresh {
+                refresh.abort();
+            }
+            if let Some(node) = &dht_node {
+                node.discovery.shutdown().await;
+            }
+            result.context("HTTP server task failed")?
         }
         Commands::Provider { command } => {
             match command {
@@ -1851,6 +2377,274 @@ mod tests {
             local_compute_identity(Some(&path)).unwrap().peer_id_bytes(),
             id.peer_id_bytes()
         );
+    }
+
+    fn plan(no_dht: bool, manifest_url: Option<&str>, bind: &str) -> Result<ServeDhtPlan> {
+        plan_serve_dht(no_dht, manifest_url, bind, 8080, "stable", "x86_64")
+    }
+
+    fn publish(url: &str, http_addr: &str) -> ServeDhtPlan {
+        ServeDhtPlan::Publish {
+            manifest_url: url.to_string(),
+            http_addr: http_addr.to_string(),
+        }
+    }
+
+    #[test]
+    fn serve_dht_default_url_follows_a_reachable_bind() {
+        assert_eq!(
+            plan(true, None, "127.0.0.1").unwrap(),
+            ServeDhtPlan::Disabled
+        );
+        // The default Contract A invocation binds 0.0.0.0: there is no URL to
+        // publish, so nothing is published and the banner says so.
+        for bind in ["0.0.0.0", "::"] {
+            assert!(matches!(
+                plan(false, None, bind).unwrap(),
+                ServeDhtPlan::NotPublished(reason) if reason.contains(bind)
+            ));
+        }
+        // An ephemeral HTTP port is unknown until bound: nothing to advertise.
+        assert!(matches!(
+            plan_serve_dht(false, None, "127.0.0.1", 0, "stable", "x86_64").unwrap(),
+            ServeDhtPlan::NotPublished(reason) if reason.contains("--port 0")
+        ));
+        let boot = "https://boot.example.org/boot.json";
+        assert_eq!(
+            plan_serve_dht(false, Some(boot), "127.0.0.1", 0, "stable", "x86_64").unwrap(),
+            publish(boot, "boot.example.org:443")
+        );
+        assert_eq!(
+            plan(false, None, "127.0.0.1").unwrap(),
+            publish(
+                "http://127.0.0.1:8080/stable/x86_64/manifest.json",
+                "127.0.0.1:8080"
+            )
+        );
+        assert_eq!(
+            plan(false, None, "::1").unwrap(),
+            publish(
+                "http://[::1]:8080/stable/x86_64/manifest.json",
+                "[::1]:8080"
+            )
+        );
+        assert_eq!(
+            plan(false, None, "provider.lan").unwrap(),
+            publish(
+                "http://provider.lan:8080/stable/x86_64/manifest.json",
+                "provider.lan:8080"
+            )
+        );
+    }
+
+    #[test]
+    fn serve_dht_explicit_manifest_url_wins_and_is_checked() {
+        let boot = "https://boot.example.org/stable/x86_64/boot.json";
+        assert_eq!(
+            plan(false, Some(boot), "0.0.0.0").unwrap(),
+            publish(boot, "boot.example.org:443")
+        );
+        assert_eq!(
+            plan(false, Some("http://10.0.2.2:9000/boot.json"), "0.0.0.0").unwrap(),
+            publish("http://10.0.2.2:9000/boot.json", "10.0.2.2:9000")
+        );
+        for bad in [
+            "boot.json",
+            "ftp://boot.example.org/boot.json",
+            "file:///srv/boot.json",
+            "https://user:pw@boot.example.org/boot.json",
+            "https://boot.example.org/boot.json#frag",
+            "http://0.0.0.0:8080/boot.json",
+            "http://[::]:8080/boot.json",
+        ] {
+            assert!(plan(false, Some(bad), "127.0.0.1").is_err(), "{bad}");
+        }
+        let long = format!("https://boot.example.org/{}", "a".repeat(2100));
+        assert!(plan(false, Some(&long), "127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn serve_keeps_starting_when_the_channel_cannot_be_a_dht_key() {
+        // Channels that worked for HTTP before DHT publishing existed still
+        // serve; only the DHT record is skipped, with the reason shown.
+        for (channel, arch) in [("Beta", "x86_64"), ("1.0", "x86_64"), ("stable", "X86")] {
+            let plan = plan_serve_dht(false, None, "127.0.0.1", 8080, channel, arch).unwrap();
+            assert!(matches!(plan, ServeDhtPlan::NotPublished(_)), "{plan:?}");
+            assert!(require_requested_dht(&plan, false).is_ok());
+            // ...but an operator who asked for DHT gets an error, not silence.
+            assert!(require_requested_dht(&plan, true).is_err());
+        }
+        let boot = "https://boot.example.org/boot.json";
+        let plan = plan_serve_dht(false, Some(boot), "0.0.0.0", 8080, "a/b", "x86_64").unwrap();
+        assert!(require_requested_dht(&plan, true).is_err());
+    }
+
+    #[test]
+    fn requested_dht_on_an_unadvertisable_bind_is_an_error() {
+        let plan = plan(false, None, "0.0.0.0").unwrap();
+        assert!(require_requested_dht(&plan, false).is_ok());
+        let error = require_requested_dht(&plan, true).unwrap_err().to_string();
+        assert!(error.contains("0.0.0.0"), "{error}");
+        for plan in [
+            ServeDhtPlan::Disabled,
+            publish("https://boot.example.org/boot.json", "boot.example.org:443"),
+        ] {
+            assert!(require_requested_dht(&plan, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn serve_dht_flags_require_dht() {
+        for flags in [
+            &["--manifest-url", "https://boot.example.org/boot.json"][..],
+            &["--dht-listen", "/ip4/127.0.0.1/tcp/0"],
+            &["--dht-addr-file", "addr"],
+            &["--dht-identity", "node.key"],
+        ] {
+            let mut argv = vec!["plasmd", "serve"];
+            argv.extend_from_slice(flags);
+            assert!(Cli::try_parse_from(argv.clone()).is_ok(), "{flags:?}");
+            argv.push("--no-dht");
+            assert!(Cli::try_parse_from(argv).is_err(), "{flags:?}");
+        }
+        // Contract A invocations still parse unchanged.
+        for argv in [
+            &["plasmd", "serve"][..],
+            &[
+                "plasmd",
+                "serve",
+                "--no-dht",
+                "--no-mdns",
+                "-b",
+                "127.0.0.1",
+                "-p",
+                "9000",
+            ],
+            &[
+                "plasmd", "serve", "-a", "art", "-c", "testing", "-A", "arm64",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn default_dht_listener_shares_the_http_interface() {
+        assert_eq!(
+            default_dht_listen("127.0.0.1").unwrap(),
+            "/ip4/127.0.0.1/tcp/0"
+        );
+        assert_eq!(default_dht_listen("0.0.0.0").unwrap(), "/ip4/0.0.0.0/tcp/0");
+        assert_eq!(default_dht_listen("::1").unwrap(), "/ip6/::1/tcp/0");
+        // A loopback host name keeps the DHT node on loopback.
+        let listen: Multiaddr = default_dht_listen("localhost").unwrap().parse().unwrap();
+        assert!(is_loopback_multiaddr(&listen), "{listen}");
+        assert!(default_dht_listen("no-such-host.invalid").is_err());
+    }
+
+    #[test]
+    fn dht_listener_must_be_tcp_on_an_ip() {
+        for ok in [
+            "/ip4/127.0.0.1/tcp/0",
+            "/ip6/::/tcp/4001",
+            "/ip4/0.0.0.0/tcp/4001",
+        ] {
+            validate_dht_listen(ok).unwrap();
+        }
+        for bad in [
+            "nope",
+            "/ip4/0.0.0.0/udp/0/quic-v1",
+            "/dns4/provider.lan/tcp/4001",
+            "/ip4/127.0.0.1/tcp/4001/ws",
+            "/ip4/127.0.0.1",
+        ] {
+            assert!(validate_dht_listen(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dialable_addresses_list_reachable_interfaces_first() {
+        let mut addrs: Vec<Multiaddr> = [
+            "/ip4/127.0.0.1/tcp/1",
+            "/ip4/10.0.0.5/tcp/1",
+            "/ip6/::1/tcp/1",
+            "/ip6/fd00::5/tcp/1",
+        ]
+        .iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+        addrs.sort_by_key(is_loopback_multiaddr);
+        let order: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            order,
+            [
+                "/ip4/10.0.0.5/tcp/1",
+                "/ip6/fd00::5/tcp/1",
+                "/ip4/127.0.0.1/tcp/1",
+                "/ip6/::1/tcp/1"
+            ]
+        );
+    }
+
+    #[test]
+    fn dht_addr_file_is_replaced_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("addr");
+        std::fs::write(&path, "stale\n").unwrap();
+        let peer = PeerId::random();
+        let addrs: Vec<Multiaddr> = vec![
+            format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}")
+                .parse()
+                .unwrap(),
+            format!("/ip6/::1/tcp/4001/p2p/{peer}").parse().unwrap(),
+        ];
+        write_dht_addr_file(&path, &addrs).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n{}\n", addrs[0], addrs[1])
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn serve_dht_node_rejects_bad_peers_and_reports_dialable_addresses() {
+        for bad in [
+            "nope",
+            "/ip4/127.0.0.1/tcp/4001",
+            "/dns4/x.example/tcp/1/p2p/12D3KooW",
+        ] {
+            assert!(
+                start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[bad.to_string()], None)
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        for listen in ["not-a-multiaddr", "/ip4/127.0.0.1/udp/0/quic-v1"] {
+            assert!(
+                start_serve_dht_node(listen, &[], None).await.is_err(),
+                "{listen}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("dht.key");
+        let node = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key))
+            .await
+            .unwrap();
+        let peer = *node.discovery.local_peer_id();
+        assert!(!node.dialable.is_empty());
+        for addr in &node.dialable {
+            assert!(matches!(addr.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_loopback()));
+            assert_eq!(addr.iter().last(), Some(Protocol::P2p(peer)));
+        }
+        // The identity file gives the node a stable peer ID across restarts.
+        node.discovery.shutdown().await;
+        let again = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(*again.discovery.local_peer_id(), peer);
+        again.discovery.shutdown().await;
     }
 
     #[cfg(unix)]
