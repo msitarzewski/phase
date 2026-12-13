@@ -984,6 +984,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("Intl.PluralRules"));
     assert!(html.contains("parseModelInfo"));
     assert!(html.contains("AUTO_MODEL"));
+    assert!(!html.contains("model: AUTO_MODEL"));
+    assert!(html.contains("model: \"auto\", messages: auditMessages"));
     assert!(html.contains("id=\"export-chat\""));
     assert!(html.contains("exportChatMarkdown"));
     assert!(html.contains("queuedStatus"));

@@ -5576,7 +5576,7 @@ async function verifyReplyClaims(ctx) {
     const auditMessages = [];
     if (question) auditMessages.push({role: "user", content: question});
     auditMessages.push({role: "assistant", content: answer});
-    const chatPayload = {model: AUTO_MODEL, messages: auditMessages, web_search: true, verify_claims: true};
+    const chatPayload = {model: "auto", messages: auditMessages, web_search: true, verify_claims: true};
     if (authorModel) chatPayload.exclude_model = authorModel;
     if (voicePrefs.spokenStyle) chatPayload.spoken_style = true;
     const res = await fetch("/api/gateway/chat", {
