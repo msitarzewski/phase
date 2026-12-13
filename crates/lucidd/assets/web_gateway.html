@@ -7027,6 +7027,23 @@ function exportChatMarkdown() {
     if (turnItem.role === "assistant" && servedModel) {
       lines.push("_" + t("provServedModel") + ":_ `" + servedModel.replace(/`/g, "") + "`", "");
     }
+    const prov = turnItem.role === "assistant" ? provFromTurn(turnItem) : null;
+    if (prov) {
+      const metaLines = [];
+      if (prov.verifyMode) {
+        metaLines.push("_" + t("provAuditMode") + ":_ " + (prov.independentAuditor ? t("provAuditCrossModel") : t("provAuditFreshContext")));
+      }
+      if (prov.evidenceRelevance) {
+        metaLines.push("_" + t("provEvidenceMatch") + ":_ " + evidenceRelevanceText(prov.evidenceRelevance));
+      }
+      if (prov.webProvider || (prov.webQueries && prov.webQueries.length)) {
+        const parts = [];
+        if (prov.webProvider) parts.push(prov.webProvider);
+        if (prov.webQueries && prov.webQueries.length) parts.push(prov.webQueries.map(q => "\u201c" + q + "\u201d").join(" + "));
+        metaLines.push("_" + t("provWebRetrieval") + ":_ " + parts.join(" · "));
+      }
+      if (metaLines.length) lines.push(metaLines.join("  \n"), "");
+    }
     lines.push("---", "");
   }
   const blob = new Blob([lines.join("\n")], {type: "text/markdown;charset=utf-8"});
