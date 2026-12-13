@@ -1319,53 +1319,89 @@
             />
           </label>
 
-          <label class="tool-card">
-            <div class="tool-info">
-              <div class="tool-title">
-                <strong>Web Search (DuckDuckGo)</strong>
-                {#if snapshot.tor_active}
-                  <span class="mini-pill tor">Tor .onion · socks5h</span>
-                {:else}
-                  <span class="mini-pill">No API key</span>
-                {/if}
+          <div class="tool-card column">
+            <label class="tool-row">
+              <div class="tool-info">
+                <div class="tool-title">
+                  <strong>Web Search (DuckDuckGo)</strong>
+                  {#if snapshot.tor_active}
+                    <span class="mini-pill tor">Tor .onion · socks5h</span>
+                  {:else}
+                    <span class="mini-pill">No API key</span>
+                  {/if}
+                </div>
+                <span class="tool-desc">
+                  {#if snapshot.tor_active}
+                    Fail-closed over your Tor SOCKS5h proxy using DuckDuckGo’s official .onion service.
+                  {:else}
+                    Searches DuckDuckGo HTML directly from this device.
+                  {/if}
+                </span>
               </div>
-              <span class="tool-desc">
-                {#if snapshot.tor_active}
-                  Fail-closed over your Tor SOCKS5h proxy using DuckDuckGo’s official .onion service.
-                {:else}
-                  Searches DuckDuckGo HTML directly from this device; asks approval before running.
-                {/if}
-              </span>
-            </div>
-            <input
-              type="checkbox"
-              checked={snapshot.state.builtins.web_search}
-              disabled={busy}
-              onchange={(e) => saveBuiltins({ web_search: e.currentTarget.checked })}
-            />
-          </label>
+              <input
+                type="checkbox"
+                checked={snapshot.state.builtins.web_search}
+                disabled={busy}
+                onchange={(e) => saveBuiltins({ web_search: e.currentTarget.checked })}
+              />
+            </label>
+            {#if snapshot.state.builtins.web_search}
+              <label class="tool-sub-toggle">
+                <span>Always allow without asking (Local &amp; Trusted Circle)</span>
+                <input
+                  type="checkbox"
+                  checked={alwaysAllowedList.includes("web_search")}
+                  disabled={busy}
+                  onchange={(e) =>
+                    saveToolApprovals(
+                      e.currentTarget.checked
+                        ? { add_always_allowed_tool: "web_search" }
+                        : { remove_always_allowed_tool: "web_search" },
+                    )}
+                />
+              </label>
+            {/if}
+          </div>
 
-          <label class="tool-card">
-            <div class="tool-info">
-              <div class="tool-title">
-                <strong>Web Fetch</strong>
-                {#if snapshot.tor_active}
-                  <span class="mini-pill tor">Tor · .onion ready</span>
-                {:else}
-                  <span class="mini-pill">SSRF-protected</span>
-                {/if}
+          <div class="tool-card column">
+            <label class="tool-row">
+              <div class="tool-info">
+                <div class="tool-title">
+                  <strong>Web Fetch</strong>
+                  {#if snapshot.tor_active}
+                    <span class="mini-pill tor">Tor · .onion ready</span>
+                  {:else}
+                    <span class="mini-pill">SSRF-protected</span>
+                  {/if}
+                </div>
+                <span class="tool-desc">
+                  Reads public web pages (and .onion pages in Tor mode); blocks loopback and LAN IPs.
+                </span>
               </div>
-              <span class="tool-desc">
-                Reads public web pages (and .onion pages in Tor mode); blocks loopback and LAN IPs.
-              </span>
-            </div>
-            <input
-              type="checkbox"
-              checked={snapshot.state.builtins.web_fetch}
-              disabled={busy}
-              onchange={(e) => saveBuiltins({ web_fetch: e.currentTarget.checked })}
-            />
-          </label>
+              <input
+                type="checkbox"
+                checked={snapshot.state.builtins.web_fetch}
+                disabled={busy}
+                onchange={(e) => saveBuiltins({ web_fetch: e.currentTarget.checked })}
+              />
+            </label>
+            {#if snapshot.state.builtins.web_fetch}
+              <label class="tool-sub-toggle">
+                <span>Always allow without asking (Local &amp; Trusted Circle)</span>
+                <input
+                  type="checkbox"
+                  checked={alwaysAllowedList.includes("web_fetch")}
+                  disabled={busy}
+                  onchange={(e) =>
+                    saveToolApprovals(
+                      e.currentTarget.checked
+                        ? { add_always_allowed_tool: "web_fetch" }
+                        : { remove_always_allowed_tool: "web_fetch" },
+                    )}
+                />
+              </label>
+            {/if}
+          </div>
 
           <div class="tool-card column">
             <div class="tool-row">
@@ -1772,8 +1808,8 @@
                   {/if}
                 </div>
                 <span class="tool-desc">
-                  Tools you chose <strong>Always</strong> for in chat run automatically across all chats.
-                  Other tools still ask before running.
+                  Tools you chose <strong>Always</strong> for run automatically across local and Trusted Circle chats.
+                  Public Pool chats never run tools.
                 </span>
               </div>
               {#if alwaysAllowedList.length > 0}
@@ -1812,7 +1848,7 @@
               </div>
             {:else}
               <span class="tool-desc">
-                None yet. Click <strong>Always</strong> on a tool approval prompt in chat to allow that specific tool across all chats.
+                None yet. Click <strong>Always</strong> on a tool approval prompt in chat (or toggle above) to allow a tool across local and Trusted Circle chats.
               </span>
             {/if}
           </div>
@@ -2361,6 +2397,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+  }
+
+  .tool-sub-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 2px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-secondary);
+    cursor: pointer;
   }
 
   .tool-info {

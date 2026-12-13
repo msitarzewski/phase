@@ -6438,8 +6438,6 @@ const TOOL_CALL_UNKNOWN: &str =
 const TOOL_CALL_TAMPERED: &str =
     "This tool call doesn't match what the model asked for, so LUCID refused to run it.";
 const TOOL_CALL_NEEDS_APPROVAL: &str = "This tool needs your approval before it can run.";
-const TOOL_CALL_REMOTE_NEEDS_APPROVAL: &str =
-    "A tool requested by a Trusted Circle device needs your approval every time.";
 const TOOL_CALL_ROUTE_REFUSED: &str = "Tools never run for Public Pool or unverified replies.";
 
 /// The operator's answer on the approval card.
@@ -6562,10 +6560,11 @@ enum ToolPolicyDecision {
     Deny(&'static str),
 }
 
-/// Approval policy, mirroring the chat UI: on this device a tool runs when it
-/// is safe-auto-approved, always-allowed, session-approved, or explicitly
-/// approved; a Trusted Circle request needs explicit approval every time and
-/// never persists; any other route never runs tools.
+/// Approval policy, mirroring the chat UI: on this device and the operator's
+/// Trusted Circle (`local`, `trusted-circle`, `trusted-circle-sharded`), a tool
+/// runs when it is safe-auto-approved, always-allowed, session-approved, or
+/// explicitly approved (browser navigation/script tools never persist as
+/// always-allowed); any other route (Public Pool / unknown) never runs tools.
 fn decide_tool_policy(
     route: &str,
     facts: ToolPolicyFacts,
@@ -6578,7 +6577,7 @@ fn decide_tool_policy(
         persist_always,
     };
     match route {
-        "local" => match grant {
+        "local" | "trusted-circle" | "trusted-circle-sharded" => match grant {
             Some(ApprovalGrant::Once) => run(false, false),
             Some(ApprovalGrant::Session) => run(true, false),
             // Browser navigation and script tools are never saved as "always":
@@ -6592,10 +6591,6 @@ fn decide_tool_policy(
                 run(false, false)
             }
             None => ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL),
-        },
-        "trusted-circle" | "trusted-circle-sharded" => match grant {
-            Some(_) => run(false, false),
-            None => ToolPolicyDecision::Deny(TOOL_CALL_REMOTE_NEEDS_APPROVAL),
         },
         _ => ToolPolicyDecision::Deny(TOOL_CALL_ROUTE_REFUSED),
     }
@@ -7612,57 +7607,46 @@ mod tests {
             grant_session,
             persist_always,
         };
-        // Local: auto-approval or an explicit grant.
-        assert_eq!(
-            decide_tool_policy("local", safe, false, None, false),
-            run(false, false)
-        );
-        assert_eq!(
-            decide_tool_policy("local", always, false, None, false),
-            run(false, false)
-        );
-        assert_eq!(
-            decide_tool_policy("local", none, true, None, false),
-            run(false, false)
-        );
-        assert_eq!(
-            decide_tool_policy("local", none, false, None, false),
-            ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
-        );
-        assert_eq!(
-            decide_tool_policy("local", none, false, Some(ApprovalGrant::Session), false),
-            run(true, false)
-        );
-        assert_eq!(
-            decide_tool_policy("local", none, false, Some(ApprovalGrant::Always), false),
-            run(true, true)
-        );
-        // Browser navigation / script tools: a saved Always is ignored and never persisted.
-        assert_eq!(
-            decide_tool_policy("local", always, false, None, true),
-            ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
-        );
-        // "Always" on them lasts for this thread only.
-        assert_eq!(
-            decide_tool_policy("local", none, false, Some(ApprovalGrant::Always), true),
-            run(true, false)
-        );
-        // Trusted Circle: explicit approval every time, never remembered.
-        for route in ["trusted-circle", "trusted-circle-sharded"] {
+        // Local and Trusted Circle share the same operator approval rules.
+        for route in ["local", "trusted-circle", "trusted-circle-sharded"] {
             assert_eq!(
-                decide_tool_policy(route, safe, true, None, false),
-                ToolPolicyDecision::Deny(TOOL_CALL_REMOTE_NEEDS_APPROVAL)
+                decide_tool_policy(route, safe, false, None, false),
+                run(false, false)
             );
-            for grant in [
-                ApprovalGrant::Once,
-                ApprovalGrant::Session,
-                ApprovalGrant::Always,
-            ] {
-                assert_eq!(
-                    decide_tool_policy(route, none, false, Some(grant), false),
-                    run(false, false)
-                );
-            }
+            assert_eq!(
+                decide_tool_policy(route, always, false, None, false),
+                run(false, false)
+            );
+            assert_eq!(
+                decide_tool_policy(route, none, true, None, false),
+                run(false, false)
+            );
+            assert_eq!(
+                decide_tool_policy(route, none, false, None, false),
+                ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
+            );
+            assert_eq!(
+                decide_tool_policy(route, none, false, Some(ApprovalGrant::Once), false),
+                run(false, false)
+            );
+            assert_eq!(
+                decide_tool_policy(route, none, false, Some(ApprovalGrant::Session), false),
+                run(true, false)
+            );
+            assert_eq!(
+                decide_tool_policy(route, none, false, Some(ApprovalGrant::Always), false),
+                run(true, true)
+            );
+            // Browser navigation / script tools: a saved Always is ignored and never persisted.
+            assert_eq!(
+                decide_tool_policy(route, always, false, None, true),
+                ToolPolicyDecision::Deny(TOOL_CALL_NEEDS_APPROVAL)
+            );
+            // "Always" on them lasts for this thread only.
+            assert_eq!(
+                decide_tool_policy(route, none, false, Some(ApprovalGrant::Always), true),
+                run(true, false)
+            );
         }
         // Everything else: never.
         for route in ["public-pool", "unknown"] {
@@ -7816,11 +7800,11 @@ mod tests {
             fx.run("react-web_search-0", "web_search", &args, None, once, none),
             Err(TOOL_CALL_UNKNOWN)
         );
-        // Trusted Circle ReAct calls still need explicit approval.
+        // Trusted Circle ReAct calls follow the same approval rules (ask unless granted).
         let fx = AuthorityFixture::with_text("trusted-circle", &[], &offered, Some(envelope));
         assert_eq!(
             fx.run("react-web_search-0", "web_search", &args, None, None, none),
-            Err(TOOL_CALL_REMOTE_NEEDS_APPROVAL)
+            Err(TOOL_CALL_NEEDS_APPROVAL)
         );
         assert_eq!(
             fx.run("react-web_search-0", "web_search", &args, None, once, none)

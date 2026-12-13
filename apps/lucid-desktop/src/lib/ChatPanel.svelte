@@ -2337,7 +2337,6 @@
   /** Why the card asks, after its source. */
   function approvalScopeNote(approval: PendingApproval): string {
     const name = approval.call.function.name;
-    if (approval.isRemote) return "Explicit one-time approval required for remote peer";
     if (name === IMAGE_TOOL_NAME) return "Approval required for this image";
     if (capabilityIdForTool(name)) return "Runs on this device or your Trusted Circle; approval required each time";
     if (approval.neverAlways) return "Opens pages or runs scripts in your browser. Requires approval each session";
@@ -3078,12 +3077,13 @@
           ];
 
           const turnIsLocal = reply.evidence?.route === "local";
+          const routeAllowsTrust = routePermitsLocalTools(replyRoute);
           const safeAutoApprove = Boolean(spec && "safe_auto_approve" in spec && spec.safe_auto_approve);
           // A browser tool saved as Always before that was refused still asks.
           const savedAlways =
             (toolsHub?.state.always_allowed_tools ?? []).includes(call.function.name) &&
             !isNeverAlwaysAllowTool(call.function.name);
-          const autoApproved = turnIsLocal && !isCapabilityTool && (
+          const autoApproved = routeAllowsTrust && !isCapabilityTool && (
             safeAutoApprove || savedAlways || sessionApprovedTools.has(call.function.name));
           /** The operator's answer on the card; null when none was shown. */
           let approvalGrant: ToolApprovalGrant | null = null;
@@ -3092,16 +3092,15 @@
 
           let allowed = autoApproved;
           if (!autoApproved && (!isCapabilityTool || spec)) {
-            const approvalSource = turnIsLocal ? source : `${source} · Requested by Remote Peer`;
+            const approvalSource = turnIsLocal ? source : `${source} · Requested by Trusted Circle`;
             const preview = toolArgsPreview(call.function.arguments);
             const decision = await requestToolApproval(call, preview, displayName, approvalSource, !turnIsLocal);
             if (decision !== "deny") {
               runArgs = JSON.parse(preview.json);
               approvalGrant = decision;
             }
-            if (!turnIsLocal) {
-              // Remote-requested tool calls are never persisted to session or always-allow lists.
-              allowed = decision !== "deny";
+            if (!routeAllowsTrust) {
+              allowed = false;
             } else if (isCapabilityTool && decision !== "deny") {
               allowed = true;
             } else if (decision === "always") {
@@ -5157,8 +5156,8 @@
                 <div class="approval-warning-box" role="alert">
                   <p class="approval-warning-text">
                     <strong>Always allow {pendingApproval.displayName}?</strong>
-                    Future chats will run <strong>{pendingApproval.displayName}</strong> automatically
-                    without asking. Other tools will still require approval. You can revoke this anytime
+                    Future local and Trusted Circle chats will run <strong>{pendingApproval.displayName}</strong> automatically
+                    without asking. Public Pool chats never run tools. You can revoke this anytime
                     in Tools &amp; Skills.
                   </p>
                   <div class="approval-actions">
@@ -5188,7 +5187,7 @@
                   >
                     Allow
                   </button>
-                  {#if !pendingApproval.isRemote && capabilityIdForTool(pendingApproval.call.function.name) === null}
+                  {#if capabilityIdForTool(pendingApproval.call.function.name) === null}
                   <button
                     type="button"
                     class="ghost small"
@@ -5202,7 +5201,7 @@
                     type="button"
                     class="ghost small warning-text"
                     onclick={() => (confirmingAlways = true)}
-                    title={`Always allow ${pendingApproval.displayName} across all chats`}
+                    title={`Always allow ${pendingApproval.displayName} across local and Trusted Circle chats`}
                   >
                     Always
                   </button>
