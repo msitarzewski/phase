@@ -1,14 +1,17 @@
 # Active Context: Current Sprint
 
 **Last Updated**: 2026-12-13
-**Sprint**: **`LUCID v0.3.7` Stable Release — Activity Monitor Round-Trip Time Chart & Serving Pill, Independent Cross-Model Fact-Check Audit, Mobile Web Chat Redesign, Phonon 31M Voice & Sharded Local Verification**
-**Status**: **Signed & dual-arch Apple-notarized `LUCID v0.3.7` (`b66155d`, 12/12 assets + unified `SHA256SUMS.txt` including Apple Silicon `aarch64` + Intel `x86_64`) is live on GitHub Releases and `phasebased.net/releases.html`, and SHA-256-verified `lucidd 0.3.7` (`f4173f57e0e4…`) is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways (both relays' `identity.key` preserved unchanged).**
+**Sprint**: **`LUCID v0.3.8` Stable Release — Full MCP `2026-07-28` Client Parity (OAuth 2.1, Resources & Prompts, Interactive MRTR), Unified Local + Trusted Circle Tool Trust & Hot-Import Context-Length Fix**
+**Status**: **Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`, 12/12 assets + unified `SHA256SUMS.txt` including Apple Silicon `aarch64` + Intel `x86_64`) is live on GitHub Releases (`https://github.com/msitarzewski/phase/releases/tag/v0.3.8`) and `phasebased.net/releases.html` (with live CIMD document at `https://phasebased.net/oauth/lucid-client.json`), and SHA-256-verified `lucidd 0.3.7` (`f4173f57e0e4…`) is live on both US East (`https://chat.phasebased.net/`) and EU Frankfurt (`https://eu.chat.phasebased.net/`) Web Chat Gateways.**
 
 ---
 
 ## Current Focus
 
-### Post-`v0.3.7` Desktop Wave: Unified Tool Trust & Full MCP `2026-07-28` Client Parity (`d827df8` → `743e38a`, 2026-12-13)
+### `v0.3.8` Stable Release: Full MCP `2026-07-28` Client Parity, Unified Tool Trust & Hot-Import Context Fix (`d827df8` → `cdb35b9`, 2026-12-13)
+
+- **Hot-Import & Starter GGUF Context-Length Fix (`5fd4c2a`):** Exposed `ContentPlane::local_context_length()` (`content/mod.rs`) and wired it into `handle_control_provide` (`ollama/mod.rs`) and `starter_models.rs` so newly provided/downloaded models inherit the daemon's configured `--llama-ctx-size` immediately in `/v1/models` and `lucidd opencode` without a restart (**23/23** `content::tests`).
+- **Signed Dual-Arch `v0.3.8` (`cdb35b9`):** `Release Bundles` (`49102417962`), `CI`, and `Website` all green; 6/6 Apple notarizations + 4/4 `Notarized Developer ID` staples across `aarch64` & `x86_64`, 12/12 assets + unified `SHA256SUMS.txt` published live (`https://github.com/msitarzewski/phase/releases/tag/v0.3.8`). Also verified live OpenCode `v2.5.1` (`lucidd opencode`), Open WebUI `v0.14.0` (`localhost:3031`), and live `qwen4-35b-a3b-uncensored-q4_k_m` (`receipt_verified`) in the Public Pool.
 
 - **Unified Local + Trusted Circle Tool Approval Trust (`d827df8`):** Unified `"local" | "trusted-circle" | "trusted-circle-sharded"` in `decide_tool_policy` (`tools_hub.rs`) and `ChatPanel.svelte` so `Allow`, `Allow Chat`, `Always`, saved `always_allowed_tools`, and `auto_approve_safe_tools` work consistently across local and Trusted Circle chats (keeping browser navigation/script tools session-only and Public Pool 100% tool-free); added direct `Always allow without asking` toggles on **Web Search (DuckDuckGo)** and **Web Fetch** in `ToolsHubModal.svelte`.
 - **Full MCP `2026-07-28` Client Parity (`4beda3f`, `1cdfc9d`, `be8146b`, `743e38a` — 3 parallel Glass-tab lanes + Agent Room `wave-mcp-2026-full-parity` + dual cross-model Codex↔Claude adversarial audit, 0 new crates):**
