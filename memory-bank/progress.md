@@ -8,6 +8,11 @@
 
 ## Major Deliverables
 
+### Post-`v0.3.7` Desktop Wave: Unified Tool Trust & Full MCP `2026-07-28` Client Parity (`d827df8` → `743e38a`, 2026-12-13)
+
+- **Unified Local + Trusted Circle Tool Approval Trust (`d827df8`):** Unified `"local" | "trusted-circle" | "trusted-circle-sharded"` in `decide_tool_policy` (`tools_hub.rs`) and `ChatPanel.svelte`, keeping browser navigation/script tools session-only and Public Pool tool-free, plus direct `Always allow` toggles on DuckDuckGo Web Search & Web Fetch in `ToolsHubModal.svelte`.
+- **Full MCP `2026-07-28` Client Parity (`4beda3f`, `1cdfc9d`, `be8146b`, `743e38a`, 0 new crates):** Built in 3 parallel Glass-tab lanes (`wave-mcp-2026-full-parity`) and hardened via dual cross-model Codex↔Claude adversarial audits (0 CRITICAL; all High/Medium/key Low remediated): Remote OAuth 2.1 (`mcp_oauth.rs`, PKCE `S256`, RFC 9728 PRM, CIMD `/oauth/lucid-client.json` + RFC 7591 DCR, RFC 8707 `resource`, RFC 9207 `iss`, native provider confirmation & issuer pinning, `0600` Rust-only token store), MCP Resources & Prompts (`mcp_extensions.rs`, `mcpContext.ts`, composer attachment chips & `/` prompt picker with sticky Public Pool & Tor isolation), and Interactive MRTR (`mcp_mrtr.rs`, `mcpElicitation.ts`, single-use login-bound `PendingMrtrStore`, `elicitation/create` form card, `roots/list` approved-folders-only, no 401 replay). Verified **206/206** Desktop Rust tests, **249/249** Desktop frontend tests, `clippy -D warnings`, `rustfmt`, `svelte-check` 0/0, `vite build`, and `scripts/build_site.py`.
+
 ### `v0.3.7` Activity Monitor Charting, Cross-Model Fact-Check Verification, Mobile Web Chat & Sharded Provenance (`d890fb8` → `b66155d`, 2026-12-12 → 2026-12-13)
 
 - **Activity Monitor Round-Trip Time Chart & Ambient Serving Pill (`ollama/mod.rs`, `monitorChart.ts`, `MonitorWindow.svelte`, `App.svelte`):** Raised recent telemetry ring buffer to `512`; added interactive inline SVG time-series chart (`Live`/`15m`/`1h`/`24h`, `Activity`/`tok/s`/`TTFT`/`Total`), p50/p95 TTFT & avg tok/s strip, color-coded `Public Pool`/`Circle`/`Local`/`Warm` caller breakdown chips, `Public Pool Client` Topology label, and ambient Desktop footer Serving pill (`211/211` frontend tests, `svelte-check` 0/0, `vite build` clean).
