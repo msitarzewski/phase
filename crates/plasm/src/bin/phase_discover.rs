@@ -753,8 +753,11 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
                             }
                         }
                     }
-                    QueryResult::GetRecord(Err(_)) if config.log => {
-                        warn!("DHT lookup did not return a record");
+                    QueryResult::GetRecord(Err(error)) if config.log => {
+                        warn!(
+                            "DHT lookup did not return a record ({})",
+                            describe_get_record_error(&error)
+                        );
                     }
                     _ => {}
                 }
@@ -765,6 +768,13 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
                 }
             }
         }
+    }
+}
+
+fn describe_get_record_error(error: &kad::GetRecordError) -> &'static str {
+    match error {
+        kad::GetRecordError::NotFound { .. } => "not found",
+        kad::GetRecordError::Timeout { .. } => "timeout",
     }
 }
 

@@ -1324,16 +1324,32 @@ async fn start_serve_dht_node(
         .map(|path| load_or_create_serve_dht_identity(path, artifacts_dir))
         .transpose()?;
     // Extends the `plasmd start` pattern: a node with no registered execution
-    // handler never advertises a callable worker.
-    let discovery = Discovery::new(DiscoveryConfig {
-        listen_addr: listen.to_string(),
-        bootstrap_peers: bootstrap.to_vec(),
-        capabilities: PeerCapabilities {
-            supported_kinds: Vec::new(),
-            ..PeerCapabilities::default()
+    // handler never advertises a callable worker. When no `--dht-bootstrap`
+    // peers are configured (local LAN boot provider), disable public cloud
+    // relay/AutoNAT/rendezvous clients so the LAN provider stays local.
+    let reachability = if bootstrap.is_empty() {
+        phase_net::ReachabilityConfig {
+            relay_client: false,
+            dcutr: false,
+            autonat_client: false,
+            rendezvous_client: false,
+            ..phase_net::ReachabilityConfig::default()
+        }
+    } else {
+        phase_net::ReachabilityConfig::default()
+    };
+    let discovery = Discovery::new_with_reachability(
+        DiscoveryConfig {
+            listen_addr: listen.to_string(),
+            bootstrap_peers: bootstrap.to_vec(),
+            capabilities: PeerCapabilities {
+                supported_kinds: Vec::new(),
+                ..PeerCapabilities::default()
+            },
+            identity,
         },
-        identity,
-    })?;
+        reachability,
+    )?;
     if let Err(error) = discovery.listen(listen).await {
         discovery.shutdown().await;
         return Err(error.context("start DHT listener"));

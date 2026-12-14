@@ -32,7 +32,8 @@ use libp2p::{
     kad::{
         store::{MemoryStore, RecordStore},
         Behaviour as KademliaBehaviour, BucketInserts, Caching, Event as KademliaEvent,
-        GetProvidersOk, GetRecordOk, Mode as KademliaMode, QueryId, QueryResult,
+        GetProvidersOk, GetRecordOk, InboundRequest, Mode as KademliaMode, QueryId, QueryResult,
+        StoreInserts,
     },
     mdns,
     multiaddr::Protocol,
@@ -1899,6 +1900,10 @@ impl Discovery {
         let kad_behaviour = {
             let mut config = libp2p::kad::Config::default();
             config.set_kbucket_inserts(BucketInserts::Manual);
+            // Filter inbound writes so a remote peer replicating a stale or
+            // shorter-TTL copy of a key we locally published can never
+            // overwrite or expire our authoritative local record.
+            config.set_record_filtering(StoreInserts::FilterBoth);
             if reachability.public_consumer_only {
                 config
                     .set_replication_interval(None)
@@ -6500,6 +6505,37 @@ impl Driver {
                 }
                 debug!("Kademlia routing table updated");
             }
+            KademliaEvent::InboundRequest { request } => match request {
+                InboundRequest::PutRecord {
+                    record: Some(record),
+                    ..
+                } if !self.reachability.public_consumer_only => {
+                    let kad = &mut self.swarm.behaviour_mut().kademlia;
+                    let local_owns_key = kad
+                        .store_mut()
+                        .get(&record.key)
+                        .is_some_and(|existing| existing.publisher == Some(self.local_peer_id));
+                    if local_owns_key {
+                        debug!("Ignoring inbound Kademlia PutRecord for locally published key");
+                    } else if let Err(error) = kad.store_mut().put(record) {
+                        debug!(?error, "Inbound Kademlia PutRecord not stored");
+                    }
+                }
+                InboundRequest::AddProvider {
+                    record: Some(record),
+                } if !self.reachability.public_consumer_only => {
+                    if let Err(error) = self
+                        .swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .store_mut()
+                        .add_provider(record)
+                    {
+                        debug!(?error, "Inbound Kademlia AddProvider not stored");
+                    }
+                }
+                _ => {}
+            },
             KademliaEvent::UnroutablePeer { peer } => {
                 warn!("Unroutable peer: {}", peer);
             }

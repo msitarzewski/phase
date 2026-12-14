@@ -3344,3 +3344,140 @@ async fn tor_socks5_swarm_connects_over_onion3_through_proxy_and_fails_closed() 
 
     proxy_task.abort();
 }
+
+#[tokio::test]
+async fn remote_put_record_cannot_overwrite_locally_published_record() {
+    let lan_only = ReachabilityConfig {
+        relay_client: false,
+        dcutr: false,
+        autonat_client: false,
+        rendezvous_client: false,
+        ..ReachabilityConfig::default()
+    };
+
+    let publisher =
+        Discovery::new_with_reachability(DiscoveryConfig::default(), lan_only.clone()).unwrap();
+
+    publisher.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+
+    let mut publisher_addrs = Vec::new();
+    for _ in 0..40 {
+        publisher_addrs = publisher.listen_addrs().await.unwrap();
+        if !publisher_addrs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let publisher_peer = *publisher.local_peer_id();
+    let publisher_addr = publisher_addrs[0]
+        .clone()
+        .with(Protocol::P2p(publisher_peer));
+
+    let own_key = b"/phase/stable/x86_64/manifest".to_vec();
+    let own_value =
+        b"{\"manifest_url\":\"http://127.0.0.1:18080/stable/x86_64/boot.json\"}".to_vec();
+    publisher
+        .publish_kad_record(own_key.clone(), own_value.clone())
+        .await
+        .unwrap();
+
+    let remote = Discovery::new_with_reachability(
+        DiscoveryConfig {
+            bootstrap_peers: vec![publisher_addr.to_string()],
+            ..DiscoveryConfig::default()
+        },
+        lan_only,
+    )
+    .unwrap();
+    remote.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
+    wait_for_peer_path(&remote, publisher_peer, &[ReachabilityPath::Direct]).await;
+
+    // Send real wire Kademlia PUT_VALUE RPCs directly to `publisher`:
+    // 1. A competing write for `own_key` with a short finite TTL must be
+    //    ignored so it can neither replace `own_value` nor attach an expiry.
+    // 2. A non-conflicting write for `other_key` must still be stored.
+    let stale_value = b"{\"manifest_url\":\"http://127.0.0.1:9999/stale.json\"}".to_vec();
+    let other_key = b"/phase/testing/x86_64/manifest".to_vec();
+    let other_value =
+        b"{\"manifest_url\":\"http://127.0.0.1:18081/testing/x86_64/boot.json\"}".to_vec();
+    inspect_kademlia(&remote, {
+        let own_key = own_key.clone();
+        let other_key = other_key.clone();
+        let other_value = other_value.clone();
+        move |driver| {
+            let kad = &mut driver.swarm.behaviour_mut().kademlia;
+            let mut competing =
+                libp2p::kad::Record::new(libp2p::kad::RecordKey::new(&own_key), stale_value);
+            competing.expires = Some(std::time::Instant::now() + Duration::from_secs(60));
+            kad.put_record_to(
+                competing,
+                std::iter::once(publisher_peer),
+                libp2p::kad::Quorum::One,
+            );
+            let unrelated =
+                libp2p::kad::Record::new(libp2p::kad::RecordKey::new(&other_key), other_value);
+            kad.put_record_to(
+                unrelated,
+                std::iter::once(publisher_peer),
+                libp2p::kad::Quorum::One,
+            );
+        }
+    })
+    .await;
+
+    // Wait until the unrelated key arrives on `publisher`, proving inbound
+    // Kademlia PutRecord requests from `remote` have been processed.
+    let mut replicated = false;
+    for _ in 0..40 {
+        let seen = inspect_kademlia(&publisher, {
+            let other_key = other_key.clone();
+            let other_value = other_value.clone();
+            move |driver| {
+                let key = libp2p::kad::RecordKey::new(&other_key);
+                driver
+                    .swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .store_mut()
+                    .get(&key)
+                    .is_some_and(|rec| rec.value == other_value)
+            }
+        })
+        .await;
+        if seen {
+            replicated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        replicated,
+        "non-conflicting remote PutRecord should still be stored on peer"
+    );
+
+    let (stored_value, stored_publisher, stored_expires) = inspect_kademlia(&publisher, {
+        let own_key = own_key.clone();
+        move |driver| {
+            let key = libp2p::kad::RecordKey::new(&own_key);
+            let rec = driver
+                .swarm
+                .behaviour_mut()
+                .kademlia
+                .store_mut()
+                .get(&key)
+                .expect("locally published record must remain in store")
+                .into_owned();
+            (rec.value, rec.publisher, rec.expires)
+        }
+    })
+    .await;
+    assert_eq!(stored_value, own_value);
+    assert_eq!(stored_publisher, Some(publisher_peer));
+    assert!(
+        stored_expires.is_none(),
+        "remote PutRecord must not attach an expiry to a locally published record"
+    );
+
+    remote.shutdown().await;
+    publisher.shutdown().await;
+}
