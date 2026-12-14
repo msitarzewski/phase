@@ -118,6 +118,7 @@ parse_cmdline() {
     PHASE_BOOTSTRAP=
     PHASE_DEMO=
     PHASE_LIVECHAT=
+    PHASE_DEV=
     PHASE_CHANNEL=stable
     PHASE_CONSOLES=
     PHASE_MIRRORS=
@@ -153,6 +154,7 @@ parse_cmdline() {
                 PHASE_BOOTSTRAP="${PHASE_BOOTSTRAP:+$PHASE_BOOTSTRAP }${param#phase.bootstrap=}" ;;
             phase.demo=1) PHASE_DEMO=1 ;;
             phase.livechat=1) PHASE_LIVECHAT=1 ;;
+            phase.dev=1) PHASE_DEV=1 ;;
             phase.provider=*) PHASE_PROVIDER=${param#phase.provider=} ;;
             phase.mirror=*)
                 val=${param#phase.mirror=}
@@ -518,7 +520,21 @@ fetch_and_boot() {
         (.not_before | type == "number" and . >= 0 and . == floor and . <= $now)
         else true end' "$manifest" >/dev/null; then
         # A signed clock is authoritative: never override it by hand.
-        [ "$TIME_SOURCE" = signed-2of2 ] || recover_clock "$floor" || :
+        if [ "$TIME_SOURCE" != signed-2of2 ] && recover_clock "$floor"; then
+            # Re-verify manifest & delegation expiry against the updated clock.
+            set -f
+            # shellcheck disable=SC2086 # Digits and a fixed seed path only.
+            phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
+                --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" $verify_extra \
+                > "$boot_dir/verify.out"
+            verify_status=$?
+            set +f
+            cat "$boot_dir/verify.out"
+            [ "$verify_status" -eq 0 ] || {
+                [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+            }
+            VERIFIED_KEYID=$(sed -n 's/^  Key: *//p' "$boot_dir/verify.out" | head -n 1)
+        fi
     fi
     jq -e --argjson now "$now" 'if has("not_before") then
         (.not_before | type == "number" and . >= 0 and . == floor and . <= $now)
@@ -543,6 +559,7 @@ fetch_and_boot() {
     [ "$PHASE_NOWRITE" = false ] || append="$append ro"
     [ -z "$PHASE_DEMO" ] || append="$append phase.demo=1 quiet systemd.show_status=no"
     [ -z "$PHASE_LIVECHAT" ] || append="$append phase.livechat=1"
+    [ -z "$PHASE_DEV" ] || append="$append phase.dev=1"
     if [ "$PHASE_DEMO" = 1 ]; then
         awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || {
             [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;

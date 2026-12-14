@@ -630,7 +630,7 @@ PHASE_TIME_KEY ?=
 PHASE_PUBLISHER_KEY ?=
 PHASE_OFFLINE_TARGET ?=
 .PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 demo3 demo3-uefi check-rtc usb-lab usb-kernel burn-usb
-.PHONY: usb-seed usb-internet
+.PHONY: usb-seed usb-internet uki
 lab-kernel:
 	@scripts/download-kernel.sh --vm --arch $(ARCH) --output "$(LAB)/kernel"
 
@@ -699,6 +699,18 @@ usb-internet: usb-seed
 
 burn-usb:
 	@scripts/write-usb.sh --image "$(or $(IMAGE),$(USB_IMG))" $(if $(DEVICE),--device "$(DEVICE)",)
+
+# Reproducible Unified Kernel Image (Secure Boot foundation via boot/scripts/build-uki.sh).
+uki: ARCH=x86_64
+uki:
+	@scripts/build-uki.sh --arch "$(ARCH)" \
+		--kernel "$(or $(UKI_KERNEL),$(USB_LAB)/kernel/vmlinuz-$(ARCH))" \
+		--initramfs "$(or $(UKI_INITRAMFS),$(USB_LAB)/seed.img)" \
+		--cmdline "$(or $(UKI_CMDLINE),console=ttyS0,115200 console=tty0 phase.mode=internet phase.nowrite=true ro)" \
+		--output "$(or $(UKI_OUTPUT),$(BUILD_DIR)/phase-boot-$(ARCH).efi)" \
+		$(if $(UKI_STUB),--stub "$(UKI_STUB)",) \
+		$(if $(UKI_SIGN_KEY),--sign-key "$(UKI_SIGN_KEY)",) \
+		$(if $(UKI_SIGN_CERT),--sign-cert "$(UKI_SIGN_CERT)",)
 
 ifndef PLASMD
 PLASMD = $(abspath $(BUILD_DIR)/host/debug/plasmd)
