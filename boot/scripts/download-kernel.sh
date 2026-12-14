@@ -161,6 +161,12 @@ wanted = [
     "thunderbolt", "typec", "typec_ucsi", "ucsi_acpi",
     "usbnet", "r8152", "r8153_ecm", "ax88179_178a", "asix", "aqc111",
     "cdc_ether", "cdc_ncm",
+    "rfkill", "aes_generic", "ccm", "ctr", "gcm", "cmac", "michael_mic",
+    "rtw89_8852be", "rtw89_8852ae", "rtw89_8852ce", "rtw89_8851be",
+    "rtw88_8822ce", "rtw88_8821ce", "rtw88_8822be",
+    "iwlwifi", "iwlmvm", "iwldvm",
+    "mt7921e", "mt7925e",
+    "ath10k_pci", "ath11k_pci",
     "xhci_pci", "ehci_pci", "usbhid", "hid_generic",
 ]
 def norm(n): return n.replace("-", "_")
@@ -188,6 +194,51 @@ for name in order:
 (dst / "load.order").write_text("\n".join(order) + "\n")
 print(f"Resolved {len(order)} bare-metal + VirtIO modules ({sum(len(v) for v in resolved.values()) / 1048576:.2f} MiB)")
 PYTHON
+        # Extract compact pinned Wi-Fi firmware blobs (Realtek rtw89/rtw88, MediaTek MT792x, Intel AX/BE)
+        # using Python tarfile so extraction works identically on macOS BSD tar and Linux GNU tar.
+        mkdir -p "$stage/firmware"
+        extract_fw() {
+            local deb_path=$1 deb_sha=$2 prefixes=$3
+            vm_package "$deb_path" "$deb_sha"
+            python3 - "$stage/data.tar.xz" "$stage/firmware" "$prefixes" <<'PYFW'
+import os, pathlib, sys, tarfile
+tar_path, out_dir, prefixes = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3].split(",")
+with tarfile.open(tar_path, "r:xz") as tf:
+    for m in tf.getmembers():
+        norm = m.name.lstrip("./")
+        if not norm.startswith("usr/lib/firmware/"):
+            continue
+        rel = norm[len("usr/lib/firmware/"):]
+        if not any(rel.startswith(p) for p in prefixes):
+            continue
+        if ".." in pathlib.PurePosixPath(rel).parts:
+            continue
+        target = out_dir / rel
+        if m.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif m.isfile():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(m) as src:
+                if src is not None:
+                    target.write_bytes(src.read())
+        elif m.issym():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.symlink(m.linkname, target)
+PYFW
+        }
+        extract_fw "debian/pool/non-free-firmware/f/firmware-nonfree/firmware-realtek_20250410-2_all.deb" \
+            "925755a9b0891c7dc39bbb73d28ab8f7193d37303b5022e8bc9d458b9b4aaa4e" \
+            "rtw89/,rtw88/"
+        extract_fw "debian/pool/non-free-firmware/f/firmware-nonfree/firmware-mediatek_20250410-2_all.deb" \
+            "957f82d72d413f4577f45bfad03237b1dd6f8693eddc226ac452f9c5d4187012" \
+            "mediatek/WIFI_MT792,mediatek/WIFI_RAM_CODE_MT792,mediatek/WIFI_RAM_CODE_MT7961,mediatek/WIFI_MT7961,mediatek/mt7925/"
+        extract_fw "debian/pool/non-free-firmware/f/firmware-nonfree/firmware-iwlwifi_20250410-2_all.deb" \
+            "ec0e18c0214abb1402b244c41e8f6769ffb3f4d75486536c007c5bef95f08cf5" \
+            "iwlwifi-cc-a0-,iwlwifi-QuZ-a0-hr-b0-,iwlwifi-ty-a0-gf-a0-,iwlwifi-so-a0-gf-a0-,iwlwifi-so-a0-hr-b0-,iwlwifi-ma-b0-gf-a0-"
+        fw_mib=$(du -sm "$stage/firmware" | awk '{print $1}')
+        echo "Staged pinned Wi-Fi firmware (${fw_mib} MiB)"
     else
         # Extract only the drivers for this exact ABI. PCI transport (including
         # modern/legacy helpers) and AF_PACKET are built into both cloud kernels.
@@ -213,9 +264,12 @@ PYTHON
     chmod +x "$stage/busybox"
     vm_package "debian/pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_${deb_arch}.deb" "$efi_sha"
     tar -xJOf "$stage/data.tar.xz" "./usr/lib/systemd/boot/efi/systemd-boot$efi.efi" > "$stage/loader.efi"
-    rm -rf "$OUTPUT_DIR/modules"
+    rm -rf "$OUTPUT_DIR/modules" "$OUTPUT_DIR/firmware"
     mkdir -p "$OUTPUT_DIR/modules/$kernel"
     cp "$stage/modules/$kernel/"* "$OUTPUT_DIR/modules/$kernel/"
+    if [[ -d "$stage/firmware" ]] && [[ -n "$(ls -A "$stage/firmware" 2>/dev/null)" ]]; then
+        cp -a "$stage/firmware" "$OUTPUT_DIR/firmware"
+    fi
     mv "$stage/$KERNEL_NAME" "$stage/virtio_blk.ko.xz" "$stage/busybox" "$stage/loader.efi" "$OUTPUT_DIR/"
     echo "Verified $kernel inputs in $OUTPUT_DIR"
     exit 0

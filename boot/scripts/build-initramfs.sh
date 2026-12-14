@@ -95,7 +95,7 @@ install_busybox_symlinks() {
         # System
         mount umount losetup sync chmod chown mknod switch_root stat mountpoint
         # Process
-        ps kill sleep
+        ps kill pkill sleep
         # Network
         ip ping route ifconfig hostname
         # Compression
@@ -103,7 +103,7 @@ install_busybox_symlinks() {
         # Archive
         tar cpio
         # Misc
-        true false test '[' env clear reset
+        true false test '[' env clear reset stty
         # DHCP
         udhcpc
     )

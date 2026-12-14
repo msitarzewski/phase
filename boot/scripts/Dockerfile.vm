@@ -19,7 +19,7 @@ RUN echo 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";' >/etc/ap
     apt-get -o Acquire::Retries=3 update --error-on=any
 
 FROM trixie AS target
-RUN apt-get install -y --no-install-recommends systemd-sysv libkmod2 curl jq openssl ca-certificates && \
+RUN apt-get install -y --no-install-recommends systemd-sysv libkmod2 curl jq openssl ca-certificates wpasupplicant iw && \
     groupadd --system lucid && useradd --system --gid lucid --home-dir /run/lucid --shell /usr/sbin/nologin lucid && \
     rm -rf /var/lib/apt/lists/* /var/cache/* /usr/share/doc /usr/share/man /usr/share/locale /usr/share/info \
       /var/log/* /etc/machine-id /var/lib/dbus/machine-id /var/lib/systemd/random-seed /etc/ld.so.cache \

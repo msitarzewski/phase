@@ -1,0 +1,21 @@
+[Unit]
+Description=Phase Node Live Console TUI (tty1)
+After=lucidd.service network.target
+Conflicts=getty@tty1.service
+ConditionKernelCommandLine=!phase.demo=1
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/phase/phase-console-tui.sh
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

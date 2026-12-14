@@ -301,6 +301,10 @@ initramfs: dirs
 	elif [ -n "$(PHASE_ROOT_KEY)" ]; then echo "Set JQ_BIN to static jq or use make lab"; exit 1; fi
 	@if [ -n "$(VM_MODULES)" ]; then mkdir -p $(INITRAMFS_BUILD)/work/lib && \
 		cp -a "$(VM_MODULES)" $(INITRAMFS_BUILD)/work/lib/modules; fi
+	@if [ -n "$(VM_FIRMWARE)" ] && [ -d "$(VM_FIRMWARE)" ]; then mkdir -p $(INITRAMFS_BUILD)/work/lib && \
+		cp -a "$(VM_FIRMWARE)" $(INITRAMFS_BUILD)/work/lib/firmware; fi
+	@if [ -n "$(WIFI_STAGE)" ] && [ -d "$(WIFI_STAGE)" ]; then \
+		cp -a "$(WIFI_STAGE)/." $(INITRAMFS_BUILD)/work/; fi
 
 	# Build and copy Phase binaries (if workspace crate is available)
 	@echo "  Building Phase binaries..."

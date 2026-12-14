@@ -90,7 +90,7 @@ parse_cmdline() {
         *) return 1 ;;
     esac
     PHASE_CONSOLES=${PHASE_CONSOLES:-console=$serial,115200}
-    export PHASE_MODE PHASE_NOWRITE PHASE_CACHE
+    export PHASE_MODE PHASE_NOWRITE PHASE_CACHE PHASE_DEMO
 }
 
 mount_essential() {
@@ -98,7 +98,11 @@ mount_essential() {
     mount -t sysfs sysfs /sys &&
     mount -t devtmpfs devtmpfs /dev &&
     mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run &&
-    mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+    mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp || return 1
+    if [ -s /etc/phase/wifi-handoff.conf ]; then
+        mv /etc/phase/wifi-handoff.conf /run/phase-wifi.conf &&
+        chmod 600 /run/phase-wifi.conf || return 1
+    fi
 }
 
 #------------------------------------------------------------------------------
@@ -258,7 +262,22 @@ fetch_and_boot() {
         awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || return 1
         echo "PHASE_BOOT: seed disk writes=0"
     fi
-    set -- "$BOOT_DIR/kernel" "--initrd=$BOOT_DIR/initramfs" "--append=$append"
+    initrd_path="$BOOT_DIR/initramfs"
+    # Seamless RAM-only Wi-Fi handoff across kexec: concatenate a private 0600
+    # cpio carrying only /etc/phase/wifi-handoff.conf (outside /run so target
+    # mount_essential() tmpfs on /run does not mask it; never written to disk).
+    if [ -s /run/phase-wifi.conf ] && command -v cpio >/dev/null 2>&1; then
+        mkdir -p /etc/phase
+        if cp /run/phase-wifi.conf /etc/phase/wifi-handoff.conf &&
+           chmod 600 /etc/phase/wifi-handoff.conf &&
+           (cd / && printf 'etc/phase/wifi-handoff.conf\n' | cpio -o -H newc 2>/dev/null | gzip -c > "$BOOT_DIR/wifi.cpio.gz") &&
+           cat "$BOOT_DIR/initramfs" "$BOOT_DIR/wifi.cpio.gz" > "$BOOT_DIR/kexec-initramfs"; then
+            chmod 600 "$BOOT_DIR/wifi.cpio.gz" "$BOOT_DIR/kexec-initramfs"
+            initrd_path="$BOOT_DIR/kexec-initramfs"
+        fi
+        rm -f /etc/phase/wifi-handoff.conf
+    fi
+    set -- "$BOOT_DIR/kernel" "--initrd=$initrd_path" "--append=$append"
     if [ "$PHASE_ARCH" = arm64 ] && [ -f /sys/firmware/fdt ]; then
         dtb=$BOOT_DIR/device.dtb
         cp /sys/firmware/fdt "$dtb" || return 1
