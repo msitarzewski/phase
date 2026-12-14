@@ -44,6 +44,11 @@ describe("monitorChart caller classification and route badges", () => {
     assert.equal(formatRequestRouteBadge(circle, 1), "Circle · 2-GPU");
     assert.equal(formatRequestRouteBadge(local, 1), "2-GPU Sharded");
     assert.equal(formatRequestRouteBadge(warm, 0), "Warm");
+
+    const peerDelegated = makeReq({ id: 5, endpoint: "chat", route: "peer" });
+    const resolving = makeReq({ id: 6, endpoint: "chat", route: null, phase: "resolving" });
+    assert.equal(formatRequestRouteBadge(peerDelegated, 1), "Circle Peer");
+    assert.equal(formatRequestRouteBadge(resolving, 1), "Routing");
   });
 });
 

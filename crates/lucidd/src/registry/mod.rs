@@ -2953,17 +2953,25 @@ impl ModelRegistry {
             return Ok(Some(cid));
         }
         let normalized = normalize_model_alias(model)?;
+        // Check cached exact and `:latest` aliases before issuing any live DHT
+        // lookup. Ollama-style HTTP routing strips `:latest`, whereas peers
+        // frequently advertise `<model>:latest`; checking both caches first
+        // avoids a ~4s WAN DHT miss on every repeat turn to a cached peer model
+        // while preserving exact-name precedence and signed alias verification.
+        if let Some(cid) = self.resolve_cached_normalized_alias_cid(&normalized).await {
+            return Ok(Some(cid));
+        }
+        let with_latest = (!normalized.contains(':')).then(|| format!("{normalized}:latest"));
+        if let Some(ref tagged) = with_latest {
+            if let Some(cid) = self.resolve_cached_normalized_alias_cid(tagged).await {
+                return Ok(Some(cid));
+            }
+        }
         if let Some(cid) = self.resolve_normalized_alias_cid(&normalized).await? {
             return Ok(Some(cid));
         }
-        // Ollama-imported models often carry an explicit `:latest` tag while
-        // Ollama HTTP routing normalizes `:latest` away. Try `<model>:latest`
-        // through the exact same verified local/signed-alias path so human
-        // model names route identically to raw CIDs without weakening alias
-        // conflict rejection.
-        if !normalized.contains(':') {
-            let with_latest = format!("{normalized}:latest");
-            if let Some(cid) = self.resolve_normalized_alias_cid(&with_latest).await? {
+        if let Some(ref tagged) = with_latest {
+            if let Some(cid) = self.resolve_normalized_alias_cid(tagged).await? {
                 return Ok(Some(cid));
             }
         }
@@ -5445,6 +5453,40 @@ mod public_catalog_tests {
         assert_eq!(candidates.len(), 16);
         assert_eq!(candidates.iter().copied().collect::<HashSet<_>>().len(), 16);
         assert!(candidates.iter().all(|peer| original.contains(peer)));
+    }
+
+    #[tokio::test]
+    async fn resolve_model_cid_hits_cached_latest_without_dht_lookup() {
+        #[derive(Default)]
+        struct FailOnQueryTransport(std::sync::atomic::AtomicUsize);
+
+        #[async_trait]
+        impl DhtTransport for FailOnQueryTransport {
+            async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> Result<()> {
+                Ok(())
+            }
+
+            async fn get_record(&self, _key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("unexpected live DHT query when :latest alias is cached")
+            }
+        }
+
+        let identity = NodeIdentity::generate();
+        let transport = Arc::new(FailOnQueryTransport::default());
+        let registry = ModelRegistry::new(identity, transport.clone());
+        let cid = ModelCid([7u8; 32]);
+        registry.alias_cid_cache.write().await.insert(
+            "qwen3.8-iq3xxs:latest".to_owned(),
+            (cid, tokio::time::Instant::now()),
+        );
+
+        let resolved = registry
+            .resolve_model_cid("qwen3.8-iq3xxs")
+            .await
+            .expect("bare alias should hit cached :latest without querying DHT");
+        assert_eq!(resolved, Some(cid));
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
 

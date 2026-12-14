@@ -100,9 +100,32 @@
     if (route === "trusted-circle-sharded") {
       return helperCount > 0 ? `${helperCount + 1}-GPU Sharded` : "Sharded";
     }
-    if (route === "peer") return "Remote Peer";
+    if (route === "peer") return "Circle Peer";
     if (route === "local") return "Local GPU";
     return "Routing";
+  }
+
+  function hubStatusLabel(req: TelemetryRequest): string {
+    if (req.phase === "resolving") return "Routing";
+    if (req.phase === "error") {
+      if (req.route === "peer") return "Circle Peer · Error";
+      if (req.route === "public-pool") return "Public Pool · Error";
+      return "Error";
+    }
+    switch (req.trust_label) {
+      case "remote-receipt-verified":
+        return req.route === "public-pool" ? "Public Pool · Verified" : "Circle Peer · Verified";
+      case "remote-spot-checked":
+        return req.route === "public-pool"
+          ? "Public Pool · Spot-checked"
+          : "Circle Peer · Spot-checked";
+      case "remote-pending":
+        return req.route === "public-pool"
+          ? "Public Pool · Streaming"
+          : "Circle Peer · Streaming";
+      default:
+        return req.trust_label ?? routeBadge(req.route, helperCount);
+    }
   }
 
   function formatBackendName(backend: string | null | undefined): string | null {
@@ -367,7 +390,12 @@
   );
   let localBackend = $derived((telemetry?.cluster.local_backend ?? "local").toUpperCase());
   let localExcluded = $derived(Boolean(telemetry?.cluster.local_excluded));
-  let localActive = $derived(Boolean(activeReq && activeReq.route !== "peer"));
+  let localActive = $derived(
+    Boolean(
+      activeReq &&
+        (activeReq.route === "local" || activeReq.route === "trusted-circle-sharded"),
+    ),
+  );
   let localReady = $derived(
     !isRemoteDelegated &&
       !localExcluded &&
@@ -440,7 +468,7 @@
       ? [
           {
             key: "delegated-remote-peer",
-            label: "Remote Peer",
+            label: "Circle Peer",
             isLocal: false,
             isCirclePeer: true,
             online: true,
@@ -635,7 +663,9 @@
       return "flow-link offline";
     }
     const participating = (node.slices ?? 0) > 0 || node.activeTunnels > 0;
-    const shardedActive = Boolean(activeReq && participating);
+    const shardedActive = Boolean(
+      activeReq && activeReq.route === "trusted-circle-sharded" && participating,
+    );
     if (node.path === "relayed") {
       return (dir === "tx" && node.txRate > 0) || shardedActive
         ? "flow-link relayed-live"
@@ -953,7 +983,7 @@
           </text>
           <text x="118" y="160" class="flow-node-sub" class:queued-fill={Boolean(queuedReq)}>
             {latestReq
-              ? `${queuedReq ? queuedLabel(queuedReq) : (latestReq.trust_label ?? routeBadge(latestReq.route, helperCount))} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
+              ? `${queuedReq ? queuedLabel(queuedReq) : hubStatusLabel(latestReq)} · ${formatMs(latestReq.total_ms ?? latestReq.elapsed_ms)}`
               : helperCount > 0
                 ? `${helperCount + 1} GPUs configured · loopback`
                 : circlePeers.length > 0

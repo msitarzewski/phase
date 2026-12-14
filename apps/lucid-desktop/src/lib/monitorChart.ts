@@ -63,8 +63,9 @@ export function formatRequestRouteBadge(
   if (caller === "circle") return sharded ? `Circle · ${sharded}` : "Circle";
   if (caller === "warm") return sharded ? `Warm · ${sharded}` : "Warm";
   if (sharded) return `${sharded} Sharded`;
-  if (req.route === "peer") return "Remote Peer";
+  if (req.route === "peer") return "Circle Peer";
   if (req.route === "local") return "Local GPU";
+  if (!req.route) return "Routing";
   return "Local";
 }
 
