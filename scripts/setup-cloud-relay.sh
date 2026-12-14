@@ -19,6 +19,13 @@
 #     copy of the binary (`lucidd-webgw`) with an in-memory ephemeral identity,
 #     a private HOME, and no access to the relay's identity.key. Relay-only
 #     installs are unchanged. Guide: docs/community-infrastructure.md
+#   - Optional `--enable-boot-mirror --boot-domain NAME` (root only, default OFF)
+#     serves signed Phase Boot artifacts read-only from
+#     /var/lib/phase-boot/artifacts over Caddy HTTPS (GET/HEAD, strict headers,
+#     no listings) and proxies /v1/time to a loopback signer, optionally a
+#     DynamicUser `plasmd-boot-mirror.service` that cannot see identity.key.
+#     It adds one site file plus one import line to Caddy, validates before
+#     reloading, and rolls back on failure. Relay and gateway are untouched.
 
 set -euo pipefail
 
@@ -38,6 +45,18 @@ SERVICE_USER="lucid"
 WEB_GATEWAY_LISTEN="127.0.0.1:8788"
 WEB_GATEWAY_API_PORT=11436
 WEB_GATEWAY_STATE_DIR="/var/lib/lucidd-webgw"
+# Signed Phase Boot mirror (only used with --enable-boot-mirror).
+ENABLE_BOOT_MIRROR=0
+BOOT_DOMAIN=""
+BOOT_TIME_UPSTREAM="127.0.0.1:18090"
+BOOT_TIME_UPSTREAM_SET=0
+BOOT_PLASMD=""
+BOOT_MIRROR_ROOT="/var/lib/phase-boot"
+BOOT_ARTIFACTS_DIR="${BOOT_MIRROR_ROOT}/artifacts"
+BOOT_MIRROR_ETC="/etc/phase-boot"
+BOOT_MIRROR_BIN="/usr/local/lib/phase-boot/plasmd"
+CADDYFILE="/etc/caddy/Caddyfile"
+BOOT_MIRROR_CADDY="/etc/caddy/phase-boot-mirror.caddy"
 
 usage() {
     cat <<'EOF'
@@ -58,6 +77,14 @@ Options:
   --reinit-identity     Allow minting a new relay identity when existing relay config/unit lacks identity.key
   --enable-web-gateway  Also install a separate sandboxed lucidd-web-gateway.service (consume-only,
                         ephemeral identity, 127.0.0.1:8788) behind your own HTTPS proxy (requires root)
+  --enable-boot-mirror  Also serve signed Phase Boot artifacts (boot.json, kernel, initramfs,
+                        phase-boot-*-usb.img + .sha256/.sig) over Caddy HTTPS from
+                        /var/lib/phase-boot/artifacts and proxy /v1/time to a loopback signer
+                        (requires root, caddy and --boot-domain)
+  --boot-domain NAME    Public DNS name of the boot mirror, e.g. boot.phasebased.net
+  --boot-time-upstream HOST:PORT
+                        Loopback /v1/time upstream (default 127.0.0.1:18090)
+  --boot-plasmd PATH    plasmd binary to run as sandboxed plasmd-boot-mirror.service on that port
   -h, --help            Show this help
 EOF
 }
@@ -74,6 +101,10 @@ while [[ $# -gt 0 ]]; do
         --enable-onion) ENABLE_ONION=1; shift ;;
         --reinit-identity) REINIT_IDENTITY=1; shift ;;
         --enable-web-gateway) ENABLE_WEB_GATEWAY=1; shift ;;
+        --enable-boot-mirror) ENABLE_BOOT_MIRROR=1; shift ;;
+        --boot-domain) BOOT_DOMAIN="$2"; shift 2 ;;
+        --boot-time-upstream) BOOT_TIME_UPSTREAM="$2"; BOOT_TIME_UPSTREAM_SET=1; shift 2 ;;
+        --boot-plasmd) BOOT_PLASMD="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -255,6 +286,255 @@ Guide: docs/community-infrastructure.md
 EOF
 }
 
+is_dns_name() {
+    local name="$1"
+    [[ ${#name} -le 253 && "$name" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]
+}
+
+# Loopback HOST:PORT for /v1/time, never a port of the relay, its local API or
+# the web gateway.
+is_loopback_upstream() {
+    local value="$1" port
+    [[ "$value" =~ ^(127\.0\.0\.1|\[::1\]|localhost):([1-9][0-9]{0,4})$ ]] || return 1
+    port="${BASH_REMATCH[2]}"
+    (( port <= 65535 )) || return 1
+    case "$port" in
+        "$RELAY_PORT"|11434|"$WEB_GATEWAY_API_PORT"|"${WEB_GATEWAY_LISTEN##*:}"|80|443) return 1 ;;
+    esac
+}
+
+# Caddy site for the boot mirror: only signed artifact names under
+# <channel>/<arch>/, GET/HEAD, no listings or access log; /v1/time is never cached.
+# The handle matchers are disjoint, so Caddy's directive ordering cannot let a
+# non-GET/HEAD request reach the files or the time upstream.
+boot_mirror_caddyfile() {
+    cat <<EOF
+# Managed by setup-cloud-relay.sh (--enable-boot-mirror). Re-running rewrites
+# this file only. Artifacts are signed offline; this host never holds keys.
+${BOOT_DOMAIN} {
+	@unsupported not method GET HEAD
+	handle @unsupported {
+		header Allow "GET, HEAD"
+		respond "Method Not Allowed" 405
+	}
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; sandbox"
+		Cross-Origin-Resource-Policy "cross-origin"
+		-Server
+	}
+
+	@time {
+		method GET HEAD
+		path /v1/time
+	}
+	handle @time {
+		reverse_proxy ${BOOT_TIME_UPSTREAM} {
+			header_down Cache-Control "no-store"
+			header_down -Server
+		}
+	}
+
+	@artifact {
+		method GET HEAD
+		path_regexp "^/(stable|testing|nightly)/(x86_64|arm64)/(boot[.]json|dht-record[.]json|delegation[.]json|kernel|initramfs|rootfs|phase-boot-(x86_64|arm64)-usb[.]img([.]sha256|[.]sig)?)$"
+	}
+	handle @artifact {
+		@metadata path *.json *.sha256 *.sig
+		@blob not path *.json *.sha256 *.sig
+		header @metadata Cache-Control "no-cache"
+		header @blob Cache-Control "public, max-age=300"
+		root * ${BOOT_ARTIFACTS_DIR}
+		file_server
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}
+EOF
+}
+
+# Optional loopback helper: plasmd serve for /v1/time (and opt-in DHT
+# publishing) as a DynamicUser with read-only artifacts and no view of /home.
+boot_mirror_unit() {
+    local bind="${BOOT_TIME_UPSTREAM%:*}" port="${BOOT_TIME_UPSTREAM##*:}"
+    bind="${bind#[}"; bind="${bind%]}"
+    [[ "$bind" != "localhost" ]] || bind="127.0.0.1"
+    cat <<EOF
+[Unit]
+Description=Phase Boot mirror helper (plasmd serve on loopback: /v1/time, read-only artifacts)
+Documentation=https://github.com/msitarzewski/phase/blob/main/boot/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=20
+
+[Service]
+Type=simple
+DynamicUser=yes
+UMask=0077
+StateDirectory=phase-boot-mirror
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/phase-boot-mirror
+Environment=RUST_LOG=warn
+Environment=PLASMD_BOOT_MIRROR_ARGS=--no-dht
+# Extra plasmd serve flags (time signing key option, DHT publishing). A
+# root-only key at ${BOOT_MIRROR_ETC}/time.pem is passed as a systemd credential:
+# /run/credentials/plasmd-boot-mirror.service/time-signing-key
+EnvironmentFile=-${BOOT_MIRROR_ETC}/mirror.env
+LoadCredential=time-signing-key:${BOOT_MIRROR_ETC}/time.pem
+ExecStart=${BOOT_MIRROR_BIN} serve --bind ${bind} --port ${port} --artifacts ${BOOT_ARTIFACTS_DIR} --no-mdns \$PLASMD_BOOT_MIRROR_ARGS
+Restart=on-failure
+RestartSec=5
+SyslogIdentifier=plasmd-boot-mirror
+LimitNOFILE=65536
+TasksMax=256
+MemoryMax=512M
+CPUQuota=100%
+CapabilityBoundingSet=
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=${BOOT_MIRROR_ROOT}
+# Never the relay's config or identity.key.
+InaccessiblePaths=-${SVC_HOME:-/home/${SERVICE_USER}}/.config
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# Validate a Caddyfile as the caddy service user when it exists.
+caddy_validate() {
+    if id -u caddy >/dev/null 2>&1; then
+        runuser -u caddy -- caddy validate --adapter caddyfile --config "$1"
+    else
+        caddy validate --adapter caddyfile --config "$1"
+    fi
+}
+
+install_boot_mirror() {
+    echo ""
+    echo "==> Configuring signed Phase Boot mirror https://${BOOT_DOMAIN} (${BOOT_ARTIFACTS_DIR})..."
+    local dir
+    for dir in "$BOOT_MIRROR_ROOT" "$BOOT_ARTIFACTS_DIR" "$BOOT_MIRROR_ETC" "$BOOT_MIRROR_CADDY"; do
+        if [[ -L "$dir" ]]; then
+            echo "ERROR: ${dir} must not be a symlink." >&2
+            exit 1
+        fi
+    done
+    # Root-owned and world-readable: only the operator publishes (rsync of
+    # boot/scripts/release.sh output); Caddy and the helper only read.
+    install -d -m 0755 -o root -g root "$BOOT_MIRROR_ROOT" "$BOOT_ARTIFACTS_DIR"
+    for dir in stable/x86_64 stable/arm64; do
+        install -d -m 0755 -o root -g root "${BOOT_ARTIFACTS_DIR}/${dir}"
+    done
+    install -d -m 0755 -o root -g root "$BOOT_MIRROR_ETC"
+
+    if [[ -n "$BOOT_PLASMD" ]]; then
+        echo "==> Installing root-owned ${BOOT_MIRROR_BIN} and plasmd-boot-mirror.service (DynamicUser)..."
+        install -d -m 0755 -o root -g root "$(dirname "$BOOT_MIRROR_BIN")"
+        install -m 0755 -o root -g root "$BOOT_PLASMD" "${BOOT_MIRROR_BIN}.new"
+        mv -f "${BOOT_MIRROR_BIN}.new" "$BOOT_MIRROR_BIN"
+        if [[ ! -e "${BOOT_MIRROR_ETC}/mirror.env" ]]; then
+            cat > "${BOOT_MIRROR_ETC}/mirror.env" <<'EOF'
+# Extra `plasmd serve` flags for plasmd-boot-mirror.service (operator edits are
+# kept). Add the /v1/time signing key flag pointing at
+# /run/credentials/plasmd-boot-mirror.service/time-signing-key, and DHT flags
+# to publish the signed dht-record.json. Restart the service after editing.
+PLASMD_BOOT_MIRROR_ARGS=--no-dht
+EOF
+            chmod 0644 "${BOOT_MIRROR_ETC}/mirror.env"
+        fi
+        if [[ -e "${BOOT_MIRROR_ETC}/time.pem" ]]; then
+            chown root:root "${BOOT_MIRROR_ETC}/time.pem"
+            chmod 0600 "${BOOT_MIRROR_ETC}/time.pem"
+        fi
+        local unit_body
+        unit_body="$(boot_mirror_unit)"
+        if [[ ! -e "${BOOT_MIRROR_ETC}/time.pem" ]]; then
+            unit_body="$(printf '%s\n' "$unit_body" | grep -v '^LoadCredential=')"
+        fi
+        printf '%s\n' "$unit_body" > /etc/systemd/system/plasmd-boot-mirror.service
+        chmod 0644 /etc/systemd/system/plasmd-boot-mirror.service
+        systemctl daemon-reload
+        systemctl enable --now plasmd-boot-mirror.service
+        systemctl restart plasmd-boot-mirror.service
+    fi
+
+    # One site file plus one import line. Validate, else restore both.
+    local caddy_backup snippet_backup="" status=0
+    caddy_backup="$(mktemp /etc/caddy/.Caddyfile.phase-boot.XXXXXX)"
+    cp -p "$CADDYFILE" "$caddy_backup"
+    if [[ -f "$BOOT_MIRROR_CADDY" ]]; then
+        snippet_backup="$(mktemp /etc/caddy/.phase-boot-mirror.XXXXXX)"
+        cp -p "$BOOT_MIRROR_CADDY" "$snippet_backup"
+    fi
+    boot_mirror_caddyfile > "${BOOT_MIRROR_CADDY}.new"
+    chmod 0644 "${BOOT_MIRROR_CADDY}.new"
+    mv -f "${BOOT_MIRROR_CADDY}.new" "$BOOT_MIRROR_CADDY"
+    if ! grep -Fxq "import ${BOOT_MIRROR_CADDY}" "$CADDYFILE"; then
+        printf '\n# Phase Boot mirror (setup-cloud-relay.sh --enable-boot-mirror)\nimport %s\n' \
+            "$BOOT_MIRROR_CADDY" >> "$CADDYFILE"
+    fi
+    caddy_validate "$CADDYFILE" >/dev/null 2>"${caddy_backup}.err" || status=$?
+    if [[ "$status" -ne 0 ]]; then
+        cp -p "$caddy_backup" "$CADDYFILE"
+        if [[ -n "$snippet_backup" ]]; then
+            cp -p "$snippet_backup" "$BOOT_MIRROR_CADDY"
+        else
+            rm -f "$BOOT_MIRROR_CADDY"
+        fi
+        echo "ERROR: Caddy rejected the boot mirror config; restored the previous Caddy files:" >&2
+        tail -n 5 "${caddy_backup}.err" >&2 || true
+        rm -f "$caddy_backup" "${caddy_backup}.err" ${snippet_backup:+"$snippet_backup"}
+        exit 1
+    fi
+    rm -f "$caddy_backup" "${caddy_backup}.err" ${snippet_backup:+"$snippet_backup"}
+    systemctl reload-or-restart caddy
+
+    local helper_note="Run a /v1/time signer on ${BOOT_TIME_UPSTREAM} (or re-run with --boot-plasmd PATH)."
+    if [[ -n "$BOOT_PLASMD" ]]; then
+        helper_note="plasmd-boot-mirror.service answers /v1/time on ${BOOT_TIME_UPSTREAM}; set its time key in ${BOOT_MIRROR_ETC}/mirror.env."
+    fi
+    cat <<EOF
+
+================================================================
+Phase Boot mirror configured: https://${BOOT_DOMAIN}/
+  Artifacts:  ${BOOT_ARTIFACTS_DIR}/<channel>/<arch>/ (root-owned, read-only to services)
+  Caddy site: ${BOOT_MIRROR_CADDY} (imported by ${CADDYFILE})
+  /v1/time:   proxied to ${BOOT_TIME_UPSTREAM}, Cache-Control: no-store
+  ${helper_note}
+
+Publish a release signed offline with boot/scripts/sign-release.py:
+  rsync -a --delete build/release/stable/ root@<this-host>:${BOOT_ARTIFACTS_DIR}/stable/
+Check it from anywhere:
+  curl -fsS https://${BOOT_DOMAIN}/stable/x86_64/boot.json | head -c 200
+
+Point ${BOOT_DOMAIN} (A/AAAA) at ${PUBLIC_IP} and open 80/tcp and 443/tcp for Caddy
+yourself (this script never does). The relay identity.key and any web gateway
+site are not touched.
+================================================================
+EOF
+}
+
 case "$RELAY_PORT" in
     4001|443) ;;
     *)
@@ -286,6 +566,38 @@ fi
 
 if [[ "$ENABLE_WEB_GATEWAY" -eq 1 && "$(id -u)" -ne 0 ]]; then
     echo "ERROR: --enable-web-gateway requires root setup so the gateway runs as a separate sandboxed system service under the unprivileged '${SERVICE_USER}' user." >&2
+    exit 1
+fi
+
+if [[ "$ENABLE_BOOT_MIRROR" -eq 1 ]]; then
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo "ERROR: --enable-boot-mirror requires root setup to configure Caddy and /var/lib/phase-boot." >&2
+        exit 1
+    fi
+    if ! is_dns_name "$BOOT_DOMAIN"; then
+        echo "ERROR: --enable-boot-mirror needs --boot-domain <lowercase DNS name>, e.g. boot.phasebased.net." >&2
+        exit 1
+    fi
+    if ! is_loopback_upstream "$BOOT_TIME_UPSTREAM"; then
+        echo "ERROR: --boot-time-upstream must be a free loopback HOST:PORT (127.0.0.1, [::1] or localhost)." >&2
+        exit 1
+    fi
+    if ! command -v caddy >/dev/null 2>&1 || [[ ! -f "$CADDYFILE" ]]; then
+        echo "ERROR: --enable-boot-mirror requires Caddy with ${CADDYFILE} (e.g. 'apt update && apt install -y caddy')." >&2
+        exit 1
+    fi
+    if [[ -n "$BOOT_PLASMD" && ! -x "$BOOT_PLASMD" ]]; then
+        echo "ERROR: --boot-plasmd must name an executable plasmd binary." >&2
+        exit 1
+    fi
+    # Any non-comment mention as a site address (first or later in a list).
+    if grep -Eq "(^|[[:space:],])(https?://)?${BOOT_DOMAIN//./\\.}(:[0-9]+)?([[:space:]]|,|\{|$)" \
+        < <(grep -v '^[[:space:]]*#' "$CADDYFILE"); then
+        echo "ERROR: ${CADDYFILE} already defines ${BOOT_DOMAIN}; remove that site or pick another --boot-domain." >&2
+        exit 1
+    fi
+elif [[ -n "$BOOT_DOMAIN$BOOT_PLASMD" || "$BOOT_TIME_UPSTREAM_SET" -eq 1 ]]; then
+    echo "ERROR: --boot-domain, --boot-time-upstream and --boot-plasmd require --enable-boot-mirror." >&2
     exit 1
 fi
 
@@ -452,7 +764,7 @@ EOF
     chmod 0644 "$UNIT_FILE"
 
     if [[ "$SKIP_FIREWALL" -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
-        if ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        if grep -qi '^Status: active' < <(ufw status 2>/dev/null); then
             echo "==> Allowing inbound TCP ${RELAY_PORT} in ufw (leaving other services, SSH, Caddy, and Tailscale untouched)..."
             ufw allow "${RELAY_PORT}/tcp" comment "LUCID libp2p relay"
         fi
@@ -476,7 +788,7 @@ else
     fi
 
     if [[ "$SKIP_FIREWALL" -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
-        if sudo ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        if grep -qi '^Status: active' < <(sudo ufw status 2>/dev/null); then
             echo "==> Allowing inbound TCP ${RELAY_PORT} in ufw (leaving other services, SSH, Caddy, and Tailscale untouched)..."
             sudo ufw allow "${RELAY_PORT}/tcp" comment "LUCID libp2p relay"
         fi
@@ -565,4 +877,8 @@ fi
 
 if [[ "$ENABLE_WEB_GATEWAY" -eq 1 ]]; then
     install_web_gateway
+fi
+
+if [[ "$ENABLE_BOOT_MIRROR" -eq 1 ]]; then
+    install_boot_mirror
 fi

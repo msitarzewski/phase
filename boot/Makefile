@@ -103,6 +103,10 @@ help:
 	@echo "  demo1 / demo2    - Boot lab target directly / via local plasmd and kexec"
 	@echo "  demo3 / demo3-uefi - Automatic DHT discovery + kexec (direct / EDK2 UEFI)"
 	@echo "  usb-lab / burn-usb - Build bare-metal GPT UEFI USB image / burn directly to USB"
+	@echo "  usb-internet     - Internet-default verified USB (mirrors + signed UTC; see below)"
+	@echo "    PHASE_ROOT_KEY=root.pub PHASE_DELEGATION=delegation.json PHASE_TIME_KEY=time.pub"
+	@echo "    PHASE_MIN_GENERATION=N PHASE_MIRRORS='https://...' PHASE_TIME_MIRRORS='https://.../v1/time'"
+	@echo "    PHASE_OFFLINE_TARGET=1 (LUCID target in Private Offline). Keys: scripts/sign-release.py"
 	@echo "  check-rtc        - Require seed rejection with a pre-2025 RTC"
 	@echo "  make lab demo1 demo2 ARCH=x86_64   # or ARCH=arm64"
 	@echo "  Lab needs Docker, QEMU, mtools, Python 3, Cargo, ar and xz."
@@ -612,7 +616,21 @@ USB_LAB = $(abspath $(BUILD_DIR)/x86_64-usb)
 USB_IMG = $(USB_LAB)/phase-boot-x86_64-usb.img
 USB_BOOTSTRAP ?=
 USB_PROVIDER ?=
+# Internet-default USB (usb-internet). Public HTTPS mirrors and /v1/time
+# signers; every key is optional and embedded in the seed, never the cmdline.
+USB_INTERNET_IMG = $(USB_LAB)/internet/phase-boot-x86_64-usb.img
+# Defaults come from configs/bootstrap-nodes.toml (boot_mirror, time_url).
+BOOTSTRAP_NODES = configs/bootstrap-nodes.toml
+bootstrap_field = $(shell python3 -c 'import sys, tomllib; print(" ".join(n[sys.argv[2]] for n in tomllib.load(open(sys.argv[1], "rb")).get("bootstrap", []) if n.get(sys.argv[2])))' $(BOOTSTRAP_NODES) $(1))
+PHASE_MIRRORS ?= $(call bootstrap_field,boot_mirror)
+PHASE_TIME_MIRRORS ?= $(call bootstrap_field,time_url)
+PHASE_MIN_GENERATION ?=
+PHASE_DELEGATION ?=
+PHASE_TIME_KEY ?=
+PHASE_PUBLISHER_KEY ?=
+PHASE_OFFLINE_TARGET ?=
 .PHONY: lab lab-kernel lab-images lab-provider demo1 demo2 demo3 demo3-uefi check-rtc usb-lab usb-kernel burn-usb
+.PHONY: usb-seed usb-internet
 lab-kernel:
 	@scripts/download-kernel.sh --vm --arch $(ARCH) --output "$(LAB)/kernel"
 
@@ -626,8 +644,9 @@ lab-images:
 usb-kernel:
 	@scripts/download-kernel.sh --usb --arch x86_64 --output "$(USB_LAB)/kernel"
 
-usb-lab: ARCH=x86_64
-usb-lab:
+# Seed initramfs, physical kernel and signed lab target shared by usb-lab and usb-internet.
+usb-seed: ARCH=x86_64
+usb-seed:
 	@mkdir -p "$(USB_LAB)"
 	$(MAKE) vm-tools ARCH=x86_64
 	docker run --rm -v "$(abspath ..):/src:ro" -v "$(USB_LAB):/out" \
@@ -639,6 +658,9 @@ usb-lab:
 		-e CPU=x86_64 -e ARCH=x86_64 -e SOURCE_DATE_EPOCH -e SIGN_EPOCH="$${SIGN_EPOCH:-$$(date -u +%s)}" --network none \
 		-e LAB_PORT=$(LAB_PORT) -e LAB_HOST=$(LAB_HOST) \
 		phase-boot-pack:x86_64 boot/scripts/build-linux.sh pack
+
+usb-lab: ARCH=x86_64
+usb-lab: usb-seed
 	@scripts/build-usb-image.sh --rootless-esp --arch x86_64 \
 		--kernel "$(USB_LAB)/kernel/vmlinuz-x86_64" \
 		--initramfs "$(USB_LAB)/seed.img" \
@@ -647,6 +669,33 @@ usb-lab:
 		$(if $(USB_BOOTSTRAP),--bootstrap "$(USB_BOOTSTRAP)",) \
 		$(if $(USB_PROVIDER),--provider "$(USB_PROVIDER)",)
 	@echo "Ready to burn: make -C boot burn-usb"
+
+# Internet-default verified USB: default menu entry boots Internet (Verified),
+# plus Local LAN and Private Offline (the embedded LUCID target with
+# PHASE_OFFLINE_TARGET=1, else offline seed recovery). Without PHASE_ROOT_KEY
+# the seed keeps the lab key from usb-seed: development images only.
+usb-internet: ARCH=x86_64
+usb-internet: usb-seed
+	@mkdir -p "$(dir $(USB_INTERNET_IMG))"
+	@scripts/build-usb-image.sh --rootless-esp --internet-mode --arch x86_64 \
+		--kernel "$(USB_LAB)/kernel/vmlinuz-x86_64" \
+		--initramfs "$(USB_LAB)/seed.img" \
+		--efi-loader "$(USB_LAB)/kernel/loader.efi" \
+		--output "$(USB_INTERNET_IMG)" \
+		$(foreach url,$(PHASE_MIRRORS),--mirror '$(url)') \
+		$(foreach url,$(PHASE_TIME_MIRRORS),--time-mirror '$(url)') \
+		$(if $(PHASE_MIN_GENERATION),--min-generation '$(PHASE_MIN_GENERATION)',) \
+		$(if $(PHASE_ROOT_KEY),--root-key "$(PHASE_ROOT_KEY)",) \
+		$(if $(PHASE_DELEGATION),--delegation "$(PHASE_DELEGATION)",) \
+		$(if $(PHASE_TIME_KEY),--time-key "$(PHASE_TIME_KEY)",) \
+		$(if $(PHASE_PUBLISHER_KEY),--publisher-key "$(PHASE_PUBLISHER_KEY)",) \
+		$(if $(filter 1,$(PHASE_OFFLINE_TARGET)),--offline-target-kernel "$(USB_LAB)/provider/stable/x86_64/kernel" \
+			--offline-target-initramfs "$(USB_LAB)/provider/stable/x86_64/initramfs",) \
+		$(if $(USB_BOOTSTRAP),--bootstrap "$(USB_BOOTSTRAP)",) \
+		$(if $(USB_PROVIDER),--provider "$(USB_PROVIDER)",)
+	@echo "Internet USB image: $(USB_INTERNET_IMG)"
+	@echo "Burn: make -C boot burn-usb IMAGE=$(USB_INTERNET_IMG)"
+	@echo "Sign for download: scripts/sign-release.py sign-manifest ... --usb-image $(USB_INTERNET_IMG)"
 
 burn-usb:
 	@scripts/write-usb.sh --image "$(or $(IMAGE),$(USB_IMG))" $(if $(DEVICE),--device "$(DEVICE)",)
