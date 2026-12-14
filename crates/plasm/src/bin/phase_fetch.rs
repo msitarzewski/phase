@@ -255,7 +255,7 @@ fn fetch_manifest(client: &Client, args: &Args) -> Result<Vec<u8>> {
                 }
                 last_error = anyhow!("Invalid manifest JSON");
             }
-            Err(error) => last_error = error,
+            Err(error) => last_error = anyhow!("Manifest {error}"),
         }
     }
     Err(last_error.context("All manifest mirrors failed"))
