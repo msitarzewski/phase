@@ -913,6 +913,8 @@ export interface BootImageInspection {
   size_bytes: number;
   sha256: string;
   valid_gpt_uefi: boolean;
+  /** Set only on successful return from the native signed download command. */
+  releaseVerified?: boolean;
   partition_label: string | null;
   error: string | null;
 }
@@ -941,15 +943,15 @@ export interface BootUsbWriteResult {
 /**
  * Pure gate determining whether the Erase & Write action may be enabled.
  * Mirrors Rust-side safety checks: valid GPT UEFI image, selected drive large
- * enough for the image, exact short-ID confirmation, and not already writing.
+ * enough for the image, exact short-ID confirmation, and no active operation.
  */
 export function bootUsbCanFlash(
   image: BootImageInspection | null,
   drive: UsbDriveInfo | null,
   confirmInput: string,
-  writing: boolean,
+  busy: boolean,
 ): boolean {
-  if (writing || !image || !drive) return false;
+  if (busy || !image || !drive) return false;
   if (!image.valid_gpt_uefi) return false;
   if (drive.size_bytes < image.size_bytes) return false;
   return confirmInput.trim().toLowerCase() === drive.short_id.trim().toLowerCase();
@@ -1098,10 +1100,18 @@ export const lucidApi = {
   listBootUsbDrives: (allowLarge = false) =>
     invoke<UsbDriveInfo[]>("list_boot_usb_drives", { allowLarge }),
   pickBootUsbImage: () => invoke<BootImageInspection | null>("pick_boot_usb_image"),
+  downloadVerifiedBootImage: async (): Promise<BootImageInspection> => {
+    const image = await invoke<BootImageInspection>("download_verified_boot_image");
+    if (!image.valid_gpt_uefi || image.error || !/^[a-f0-9]{64}$/.test(image.sha256)) {
+      throw new Error("The downloaded image failed verification.");
+    }
+    return { ...image, releaseVerified: true };
+  },
   inspectBootUsbImage: (path: string) =>
     invoke<BootImageInspection>("inspect_boot_usb_image", { path }),
   writeBootUsbImage: (args: {
     imagePath: string;
+    expectedSha256: string;
     device: string;
     confirmShortId: string;
     allowLarge: boolean;
@@ -1109,6 +1119,7 @@ export const lucidApi = {
   }) =>
     invoke<BootUsbWriteResult>("write_boot_usb_image", {
       imagePath: args.imagePath,
+      expectedSha256: args.expectedSha256,
       device: args.device,
       confirmShortId: args.confirmShortId,
       allowLarge: args.allowLarge,

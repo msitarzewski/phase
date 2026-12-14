@@ -166,8 +166,8 @@ def exercise(server, case, expected):
     else:
         assert not handoff.exists() and not (output / "kernel").exists(), case
         assert not list(output.glob("*.tmp")), case
-        if case == "plaintext":
-            assert not requests
+        if case in ("plaintext", "clock"):
+            assert not requests, requests
         elif case == "redirect":
             assert requests == ["/redirect.json"]
         elif case != "tampered":

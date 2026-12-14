@@ -7,6 +7,11 @@ ConditionKernelCommandLine=!phase.demo=1
 [Service]
 Type=simple
 ExecStart=/usr/lib/phase/phase-console-tui.sh
+# Root: the console owns the RAM-only Connected session drop-in and restarts
+# lucidd. Every file it writes lives under /run (tmpfs).
+Environment=TERM=linux LANG=C.UTF-8
+# Ordinary shell pipe semantics for the streaming chat pipelines.
+IgnoreSIGPIPE=no
 StandardInput=tty
 StandardOutput=tty
 StandardError=tty

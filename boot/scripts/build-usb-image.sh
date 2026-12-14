@@ -42,6 +42,18 @@ PROVIDER_URL=""
 DEMO_FLAG=false
 LIVE_CHAT_FLAG=false
 LOADER_TIMEOUT="5"
+# Internet-default menu (--rootless-esp only). Any of these flags selects it.
+INTERNET_MODE=false
+MIRRORS=()
+TIME_MIRRORS=()
+MIN_GENERATION=""
+OFFLINE_TARGET_KERNEL=""
+OFFLINE_TARGET_INITRAMFS=""
+# Seed trust overlay: appended to the seed initramfs as a second newc archive.
+SEED_ROOT_KEY=""
+SEED_DELEGATION=""
+SEED_TIME_KEY=""
+SEED_PUBLISHER_KEY=""
 
 # Build artifact paths (will be set based on ARCH)
 ESP_SOURCE=""
@@ -70,6 +82,26 @@ Options:
     --esp-size SIZE       ESP partition size [default: 256M]
     --seed-size SIZE      Seed rootfs partition size [default: 1G]
     -h, --help            Show this help message
+
+Rootless GPT UEFI image (--rootless-esp, no root or loop devices):
+    --kernel PATH --initramfs PATH --efi-loader PATH   Seed kernel, seed initramfs, systemd-boot
+    --bootstrap MULTIADDR | --provider URL             Local LAN entry source
+    --demo, --live-chat, --timeout SECONDS             QEMU demo flags, menu timeout
+
+  Internet-default menu (any flag below selects it; legacy local/private menu otherwise):
+    --internet-mode               Default entry "Phase Boot (Internet — Verified)"
+    --mirror HTTPS_URL            Signed boot.json mirror root, repeatable, in priority order
+    --time-mirror HTTPS_URL       Signed UTC endpoint (.../v1/time), repeatable; 2-of-2 needs two
+    --min-generation N            Refuse manifests whose manifest_version is below N
+    --offline-target-kernel PATH --offline-target-initramfs PATH
+                                  Stage the LUCID target on a 256 MiB ESP; "Private Offline"
+                                  boots it directly with no network (else offline seed recovery)
+
+  Seed trust overlay (embedded in the initramfs, not on the editable command line):
+    --root-key root.pub           32-byte Ed25519 boot root (replaces the seed's root.pub)
+    --delegation delegation.json  Root-signed release key delegation (sign-release.py delegate)
+    --time-key time.pub           Ed25519 key of the /v1/time signers
+    --publisher-key publisher.pub Ed25519 key that must sign DHT pointer records
 
 Build Requirements:
     Must run after successful build of:
@@ -104,6 +136,16 @@ while [[ $# -gt 0 ]]; do
         --demo)         DEMO_FLAG=true; shift ;;
         --live-chat)    LIVE_CHAT_FLAG=true; shift ;;
         --timeout)      LOADER_TIMEOUT="$2"; shift 2 ;;
+        --internet-mode) INTERNET_MODE=true; shift ;;
+        --mirror)       MIRRORS+=("$2"); INTERNET_MODE=true; shift 2 ;;
+        --time-mirror)  TIME_MIRRORS+=("$2"); INTERNET_MODE=true; shift 2 ;;
+        --min-generation) MIN_GENERATION="$2"; INTERNET_MODE=true; shift 2 ;;
+        --offline-target-kernel) OFFLINE_TARGET_KERNEL="$2"; INTERNET_MODE=true; shift 2 ;;
+        --offline-target-initramfs) OFFLINE_TARGET_INITRAMFS="$2"; INTERNET_MODE=true; shift 2 ;;
+        --root-key)     SEED_ROOT_KEY="$2"; shift 2 ;;
+        --delegation)   SEED_DELEGATION="$2"; shift 2 ;;
+        --time-key)     SEED_TIME_KEY="$2"; shift 2 ;;
+        --publisher-key) SEED_PUBLISHER_KEY="$2"; shift 2 ;;
         -h|--help)      usage ;;
         *)              fail "Unknown option: $1" ;;
     esac
@@ -137,6 +179,102 @@ if [[ "$ROOTLESS_ESP" == true ]]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/phase-usb-gpt.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT
 
+    # Validate with the seed's own parser, so the image never embeds a value
+    # the seed would reject (it fails closed on invalid seed config).
+    seed_accepts() {
+        ( . "$BOOT_DIR/initramfs/init" && "$@" )
+    }
+    for url in ${MIRRORS[@]+"${MIRRORS[@]}"} ${TIME_MIRRORS[@]+"${TIME_MIRRORS[@]}"}; do
+        seed_accepts is_safe_https_url "$url" ||
+            fail "Not a plain https:// URL (DNS host, no credentials/query/metacharacters): $url"
+    done
+    (( ${#MIRRORS[@]} <= 8 && ${#TIME_MIRRORS[@]} <= 8 )) || fail "At most 8 mirrors and 8 time mirrors"
+    if [[ -n "$MIN_GENERATION" ]]; then
+        seed_accepts is_u64 "$MIN_GENERATION" && [[ "$MIN_GENERATION" != 0 ]] ||
+            fail "--min-generation must be a positive integer below 10^18"
+    fi
+    require_pub() {
+        [[ -f "$2" && $(wc -c < "$2" | tr -d ' ') -eq 32 ]] ||
+            fail "$1 must be a 32-byte raw Ed25519 public key: $2"
+    }
+    [[ -z "$SEED_ROOT_KEY" ]] || require_pub --root-key "$SEED_ROOT_KEY"
+    [[ -z "$SEED_TIME_KEY" ]] || require_pub --time-key "$SEED_TIME_KEY"
+    [[ -z "$SEED_PUBLISHER_KEY" ]] || require_pub --publisher-key "$SEED_PUBLISHER_KEY"
+    if [[ -n "$SEED_DELEGATION" ]]; then
+        [[ -f "$SEED_DELEGATION" ]] || fail "Missing --delegation: $SEED_DELEGATION"
+        # Reuse the signer's checks: shape, and the root signature when the
+        # root key being embedded is known here.
+        python3 - "$SCRIPT_DIR/sign-release.py" "$SEED_DELEGATION" "$SEED_ROOT_KEY" <<'PYTHON' ||
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("sign_release", sys.argv[1])
+signer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(signer)
+try:
+    document = json.loads(open(sys.argv[2], "rb").read())
+    if not isinstance(document, dict):
+        raise signer.SignError("not a JSON object")
+    root = signer.read_public(sys.argv[3]) if sys.argv[3] else None
+    signer.check_delegation(document, root)
+except (ValueError, signer.SignError) as error:
+    sys.exit(f"Invalid --delegation: {error}")
+if root is None:
+    print("WARNING: --delegation embedded without --root-key; chain not checked here", file=sys.stderr)
+PYTHON
+            fail "--delegation does not chain to the boot root"
+    fi
+    if [[ -n "$OFFLINE_TARGET_KERNEL$OFFLINE_TARGET_INITRAMFS" ]]; then
+        [[ -f "$OFFLINE_TARGET_KERNEL" && -s "$OFFLINE_TARGET_KERNEL" ]] ||
+            fail "--offline-target-kernel missing or empty: $OFFLINE_TARGET_KERNEL"
+        [[ -f "$OFFLINE_TARGET_INITRAMFS" && -s "$OFFLINE_TARGET_INITRAMFS" ]] ||
+            fail "--offline-target-initramfs missing or empty: $OFFLINE_TARGET_INITRAMFS"
+    fi
+    if [[ "$INTERNET_MODE" == true ]]; then
+        (( ${#MIRRORS[@]} > 0 )) || warn "No --mirror: Internet mode relies on DHT discovery alone"
+        if (( ${#TIME_MIRRORS[@]} > 0 )) && [[ -z "$SEED_TIME_KEY" ]]; then
+            warn "--time-mirror without --time-key: automatic signed UTC sync stays off"
+        fi
+        if [[ -n "$SEED_TIME_KEY" ]] && (( ${#TIME_MIRRORS[@]} < 2 )); then
+            warn "2-of-2 signed UTC sync needs two --time-mirror URLs"
+        fi
+        [[ -n "$SEED_ROOT_KEY" ]] || warn "No --root-key: the seed keeps the trust anchor it was built with"
+    fi
+
+    # Seed trust overlay: a second deterministic newc archive appended to the
+    # seed initramfs (the kernel unpacks both; later files replace earlier).
+    seed_initramfs="$INITRAMFS_PATH"
+    overlay="$stage/overlay"
+    mkdir -p "$overlay/etc/phase"
+    if (( ${#MIRRORS[@]} > 0 )); then printf '%s\n' "${MIRRORS[@]}" > "$overlay/etc/phase/mirrors.list"; fi
+    if (( ${#TIME_MIRRORS[@]} > 0 )); then printf '%s\n' "${TIME_MIRRORS[@]}" > "$overlay/etc/phase/time-mirrors.list"; fi
+    [[ -z "$MIN_GENERATION" ]] || printf '%s\n' "$MIN_GENERATION" > "$overlay/etc/phase/min-generation"
+    [[ -z "$SEED_ROOT_KEY" ]] || cp "$SEED_ROOT_KEY" "$overlay/etc/phase/root.pub"
+    [[ -z "$SEED_DELEGATION" ]] || cp "$SEED_DELEGATION" "$overlay/etc/phase/delegation.json"
+    [[ -z "$SEED_TIME_KEY" ]] || cp "$SEED_TIME_KEY" "$overlay/etc/phase/time.pub"
+    [[ -z "$SEED_PUBLISHER_KEY" ]] || cp "$SEED_PUBLISHER_KEY" "$overlay/etc/phase/publisher.pub"
+    if [[ -n "$(ls -A "$overlay/etc/phase")" ]]; then
+        python3 - "$overlay" "$stage/overlay.cpio.gz" <<'PYTHON'
+import gzip, os, sys
+from pathlib import Path
+root, output = Path(sys.argv[1]), Path(sys.argv[2])
+epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
+if not 0 <= epoch <= 0xFFFFFFFF:
+    sys.exit("SOURCE_DATE_EPOCH outside newc range")
+def entry(out, ino, name, mode, data=b""):
+    path = name.encode() + b"\0"
+    fields = (ino, mode, 0, 0, 1, epoch, len(data), 0, 0, 0, 0, len(path), 0)
+    out.write(b"070701" + b"".join(b"%08X" % field for field in fields) + path)
+    out.write(b"\0" * (-(110 + len(path)) % 4) + data + b"\0" * (-len(data) % 4))
+# Only regular files under etc/phase, which every Phase initramfs already has.
+with output.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as out:
+    for ino, path in enumerate(sorted((root / "etc/phase").iterdir()), start=1):
+        entry(out, ino, path.relative_to(root).as_posix(), 0o100644, path.read_bytes())
+    entry(out, 0, "TRAILER!!!", 0)
+PYTHON
+        seed_initramfs="$stage/seed-initramfs.img"
+        cat "$INITRAMFS_PATH" "$stage/overlay.cpio.gz" > "$seed_initramfs"
+        info "Seed trust overlay: $(cd "$overlay" && find etc -type f | sort | tr '\n' ' ')"
+    fi
+
     # Build kernel options for local bare-metal/UEFI boot.
     # Linux attaches /dev/console (where /init prints stdout/stderr) to the LAST
     # console= argument. Put tty0 last for physical screens, and keep serial last
@@ -159,34 +297,106 @@ if [[ "$ROOTLESS_ESP" == true ]]; then
         local_opts="$local_opts phase.provider=$PROVIDER_URL"
     fi
 
-    cat > "$stage/loader.conf" <<EOF
+    private_opts="${console_opts} phase.mode=private phase.cache=false phase.nowrite=true ro"
+    esp_sectors=262144
+    if [[ "$INTERNET_MODE" == true ]]; then
+        internet_opts="${console_opts} phase.mode=internet phase.nowrite=true ro"
+        if [[ "$DEMO_FLAG" == true ]]; then
+            internet_opts="$internet_opts quiet systemd.show_status=no phase.demo=1"
+        fi
+        if [[ "$LIVE_CHAT_FLAG" == true ]]; then
+            internet_opts="$internet_opts phase.livechat=1"
+        fi
+        if [[ -n "$BOOTSTRAP_ADDR" ]]; then
+            internet_opts="$internet_opts phase.bootstrap=$BOOTSTRAP_ADDR"
+        fi
+        entries=(phase-internet.conf phase-local.conf phase-private.conf)
+        cat > "$stage/loader.conf" <<EOF
+default phase-internet.conf
+timeout ${LOADER_TIMEOUT}
+console-mode max
+EOF
+        cat > "$stage/phase-internet.conf" <<EOF
+title Phase Boot (Internet — Verified)
+linux /vmlinuz-${ARCH}
+initrd /initramfs-${ARCH}.img
+options ${internet_opts}
+EOF
+        cat > "$stage/phase-local.conf" <<EOF
+title Phase Boot (Local LAN)
+linux /vmlinuz-${ARCH}
+initrd /initramfs-${ARCH}.img
+options ${local_opts}
+EOF
+        if [[ -n "$OFFLINE_TARGET_KERNEL" ]]; then
+            # The LUCID target boots straight into its RAM overlay, never online.
+            esp_sectors=524288
+            cat > "$stage/phase-private.conf" <<EOF
+title Phase Boot (Private Offline — LUCID on this USB)
+linux /phase-target/vmlinuz-${ARCH}
+initrd /phase-target/initramfs-${ARCH}.img
+options ${private_opts}
+EOF
+        else
+            cat > "$stage/phase-private.conf" <<EOF
+title Phase Boot (Private Offline — Recovery)
+linux /vmlinuz-${ARCH}
+initrd /initramfs-${ARCH}.img
+options ${private_opts}
+EOF
+        fi
+        payload=0
+        for file in "$EFI_LOADER_PATH" "$KERNEL_PATH" "$seed_initramfs" \
+                    ${OFFLINE_TARGET_KERNEL:+"$OFFLINE_TARGET_KERNEL"} \
+                    ${OFFLINE_TARGET_INITRAMFS:+"$OFFLINE_TARGET_INITRAMFS"}; do
+            payload=$((payload + $(wc -c < "$file" | tr -d ' ')))
+        done
+        # Keep 8 MiB for FAT32 metadata and cluster slack.
+        if (( payload + 8 * 1024 * 1024 > esp_sectors * 512 )); then
+            fail "ESP payload ${payload} bytes exceeds the $((esp_sectors / 2048)) MiB FAT32 ESP"
+        fi
+    else
+        entries=(local.conf private.conf)
+        cat > "$stage/loader.conf" <<EOF
 default local.conf
 timeout ${LOADER_TIMEOUT}
 console-mode max
 EOF
-    cat > "$stage/local.conf" <<EOF
+        cat > "$stage/local.conf" <<EOF
 title Phase Boot — Local (No-Write RAM)
 linux /vmlinuz-${ARCH}
 initrd /initramfs-${ARCH}.img
 options ${local_opts}
 EOF
-    cat > "$stage/private.conf" <<EOF
+        cat > "$stage/private.conf" <<EOF
 title Phase Boot — Private Mode (Offline Recovery)
 linux /vmlinuz-${ARCH}
 initrd /initramfs-${ARCH}.img
-options ${console_opts} phase.mode=private phase.cache=false phase.nowrite=true ro
+options ${private_opts}
 EOF
+    fi
 
     export TZ=UTC LC_ALL=C
     esp_img="$stage/esp.fat32"
-    # 262144 sectors * 512 = 128 MiB FAT32 EFI System Partition
-    mformat -i "$esp_img" -C -F -T 262144 -N 50484153 -v PHASE_ESP ::
+    # 262144 sectors * 512 = 128 MiB FAT32 EFI System Partition (256 MiB with
+    # an embedded offline target).
+    mformat -i "$esp_img" -C -F -T "$esp_sectors" -N 50484153 -v PHASE_ESP ::
     mmd -i "$esp_img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
     mcopy -i "$esp_img" "$EFI_LOADER_PATH" "::/EFI/BOOT/${efi_name}"
     mcopy -i "$esp_img" "$stage/loader.conf" ::/loader/
-    mcopy -i "$esp_img" "$stage/local.conf" "$stage/private.conf" ::/loader/entries/
+    for entry in "${entries[@]}"; do
+        mcopy -i "$esp_img" "$stage/$entry" ::/loader/entries/
+    done
     mcopy -i "$esp_img" "$KERNEL_PATH" "::/vmlinuz-${ARCH}"
-    mcopy -i "$esp_img" "$INITRAMFS_PATH" "::/initramfs-${ARCH}.img"
+    mcopy -i "$esp_img" "$seed_initramfs" "::/initramfs-${ARCH}.img"
+    if [[ -n "$OFFLINE_TARGET_KERNEL" ]]; then
+        mmd -i "$esp_img" ::/phase-target
+        mcopy -i "$esp_img" "$OFFLINE_TARGET_KERNEL" "::/phase-target/vmlinuz-${ARCH}"
+        mcopy -i "$esp_img" "$OFFLINE_TARGET_INITRAMFS" "::/phase-target/initramfs-${ARCH}.img"
+        for file in "$OFFLINE_TARGET_KERNEL" "$OFFLINE_TARGET_INITRAMFS"; do
+            info "Offline target $(basename "$file") sha256=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$file")"
+        done
+    fi
 
     mkdir -p "$(dirname "$OUTPUT")"
     python3 - "$esp_img" "$OUTPUT" <<'PYTHON'

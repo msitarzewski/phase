@@ -1,38 +1,69 @@
 # Phase Boot - Bootstrap Nodes Configuration
 #
-# These nodes are used for initial DHT discovery when booting.
-# The phase-discover binary connects to these nodes to join the
-# Phase network and query for boot manifests.
+# Public entry points for Internet-mode boots: DHT bootstrap relays and the
+# signed boot mirrors served from the same relay hosts. `make usb-internet`
+# reads `boot_mirror` and `time_url` from here for its default
+# PHASE_MIRRORS and PHASE_TIME_MIRRORS.
+#
+# Nothing listed here is trusted by itself:
+#   - DHT pointer records must be signed by the release key
+#     (phase-discover --require-signed-dht --publisher-key).
+#   - boot.json must verify against the seed's root.pub, directly or through a
+#     root-signed delegation (phase-verify --delegation), and meet the seed's
+#     minimum generation (--min-generation).
+#   - /v1/time answers must be Ed25519-signed by the seed's time.pub and agree
+#     across two mirrors (phase-fetch --sync-time, 2-of-2).
+# A hostile or stale mirror can only fail a boot, never redirect it.
+#
+# No IP addresses or PeerIds are pinned in this file. Each `dns_txt` name
+# publishes a TXT record holding the relay's current multiaddr
+# (/ip4/<public-ip>/tcp/<port>/p2p/<peer-id>), which
+# `scripts/setup-cloud-relay.sh` prints after setup. Relays can move or rotate
+# without re-imaging USB sticks, and the libp2p Noise handshake still
+# authenticates the PeerId named in the record. DNS answers are not DNSSEC
+# validated; see SECURITY.md.
 #
 # Format:
 #   [[bootstrap]]
-#   peer_id = "12D3KooW..."
-#   address = "/ip4/<ip>/tcp/<port>/p2p/<peer_id>"
-#
-# Multiple addresses per peer are supported.
+#   name        = "relay DNS name"
+#   region      = "operator region label"
+#   dns_txt     = "TXT record resolved for the relay multiaddr"
+#   boot_mirror = "HTTPS root serving <channel>/<arch>/boot.json"
+#                 (setup-cloud-relay.sh --enable-boot-mirror --boot-domain ...)
+#   time_url    = "Ed25519-signed UTC endpoint (GET /v1/time) on that mirror"
 
 # ============================================================
-# PLACEHOLDER BOOTSTRAP NODES
+# PUBLIC PHASE NETWORK
 # ============================================================
-# TODO: Replace with actual Phase network bootstrap nodes
-# when the network is deployed.
 
-# Example node (not active):
-# [[bootstrap]]
-# peer_id = "12D3KooWExample1..."
-# address = "/ip4/1.2.3.4/tcp/4001/p2p/12D3KooWExample1..."
+[[bootstrap]]
+name = "bootstrap.phasebased.net"
+region = "us"
+dns_txt = "bootstrap.phasebased.net"
+boot_mirror = "https://boot.phasebased.net"
+time_url = "https://boot.phasebased.net/v1/time"
+
+[[bootstrap]]
+name = "eu.bootstrap.phasebased.net"
+region = "eu"
+dns_txt = "eu.bootstrap.phasebased.net"
+boot_mirror = "https://eu.boot.phasebased.net"
+time_url = "https://eu.boot.phasebased.net/v1/time"
 
 # ============================================================
 # LOCAL DEVELOPMENT
 # ============================================================
-# For local testing, run a plasmd node and add it here:
+# Local-mode boots never use the public network. Point a seed at a LAN
+# plasmd instead (`make demo3` prints its dialable DHT multiaddr):
 #
-# [[bootstrap]]
-# peer_id = "12D3KooWLocalTest..."
-# address = "/ip4/192.168.1.100/tcp/4001/p2p/12D3KooWLocalTest..."
+#   make -C boot usb-lab USB_BOOTSTRAP=/ip4/<lan-ip>/tcp/<port>/p2p/<peer-id>
+#
+# Do not commit LAN addresses or development PeerIds to this file.
 
 # ============================================================
 # COMMUNITY NODES
 # ============================================================
-# Community-operated bootstrap nodes can be added here.
-# Please verify the operator's identity before adding.
+# Community-operated relays can be added as further [[bootstrap]] tables
+# once their operator is verified. Publish the multiaddr in DNS TXT (never
+# pin an IP or PeerId here) and serve only artifacts signed by the Phase
+# release key.

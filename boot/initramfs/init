@@ -12,6 +12,19 @@ SCRIPTS_DIR=/scripts
 ROOT_KEY=/etc/phase/root.pub
 NOT_BEFORE_FILE=/etc/phase/not-before
 BOOT_DIR=/run/phase-boot
+# Optional seed-embedded network trust config (inside the initramfs, so Internet
+# USB command lines stay short). Absent files leave the existing behavior.
+MIRRORS_FILE=/etc/phase/mirrors.list
+TIME_MIRRORS_FILE=/etc/phase/time-mirrors.list
+MIN_GEN_FILE=/etc/phase/min-generation
+DELEGATION_FILE=/etc/phase/delegation.json
+TIME_KEY=/etc/phase/time.pub
+PUBLISHER_KEY=/etc/phase/publisher.pub
+# Verified boot proof: the seed packs it into the kexec handoff archive, the
+# target moves it onto its own /run. Metadata only, never secrets.
+BOOT_PROOF_HANDOFF=/etc/phase/boot-proof.json
+BOOT_PROOF=/run/phase-boot-proof.json
+MAX_MIRRORS=8
 
 # This is the first PID 1 action. A fresh initramfs has no procfs, so
 # bootstrap only the read-only kernel API needed to read the command line.
@@ -23,6 +36,80 @@ read_cmdline() {
     IFS= read -r cmdline < /proc/cmdline
 }
 
+# Plain https:// URL: DNS host, optional port and path. No credentials, query,
+# fragment, whitespace, quotes, globs or other shell metacharacters.
+is_safe_https_url() {
+    [ "${#1}" -le 512 ] || return 1
+    url_rest=${1#https://}
+    [ "$url_rest" != "$1" ] && [ -n "$url_rest" ] || return 1
+    case "$url_rest" in
+        *[!A-Za-z0-9._~:/-]*|*..*) return 1 ;;
+    esac
+    url_hostport=${url_rest%%/*}
+    url_host=${url_hostport%%:*}
+    case "$url_host" in
+        *[!A-Za-z0-9.-]*) return 1 ;;
+        [A-Za-z0-9]*.*[A-Za-z0-9]) ;;
+        *) return 1 ;;
+    esac
+    [ "$url_host" = "$url_hostport" ] && return 0
+    url_port=${url_hostport#*:}
+    case "$url_port" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#url_port}" -le 5 ] && [ "$url_port" -le 65535 ]
+}
+
+# Unsigned decimal without leading zeros, small enough for shell arithmetic.
+is_u64() {
+    case "$1" in
+        0) return 0 ;;
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 18 ]
+}
+
+# Print FILE's validated URLs followed by the (already validated) extra URLs,
+# without duplicates. Fails on any invalid line or more than MAX_MIRRORS.
+merge_urls() {
+    merged=
+    count=0
+    if [ -e "$1" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in ''|'#'*) continue ;; esac
+            is_safe_https_url "$line" || return 1
+            case " $merged " in *" $line "*) continue ;; esac
+            merged="${merged:+$merged }$line"
+            count=$((count + 1))
+        done < "$1" || return 1
+    fi
+    set -f
+    # shellcheck disable=SC2086 # Validated URLs contain no whitespace or globs.
+    for line in $2; do
+        case " $merged " in *" $line "*) continue ;; esac
+        merged="${merged:+$merged }$line"
+        count=$((count + 1))
+    done
+    set +f
+    [ "$count" -le "$MAX_MIRRORS" ] || return 1
+    printf '%s\n' "$merged"
+}
+
+# Merge seed-embedded mirrors, time mirrors and generation floor with the
+# command line. The command line may add mirrors and may raise, never lower,
+# the generation floor.
+load_seed_config() {
+    PHASE_MIRRORS=$(merge_urls "$MIRRORS_FILE" "$PHASE_MIRRORS") || return 1
+    PHASE_TIME_MIRRORS=$(merge_urls "$TIME_MIRRORS_FILE" "$PHASE_TIME_MIRRORS") || return 1
+    if [ -e "$MIN_GEN_FILE" ]; then
+        seed_gen=
+        IFS= read -r seed_gen < "$MIN_GEN_FILE" || [ -n "$seed_gen" ] || return 1
+        is_u64 "$seed_gen" || return 1
+        [ "$seed_gen" -le "${PHASE_MIN_GEN:-0}" ] || PHASE_MIN_GEN=$seed_gen
+    fi
+    [ "$PHASE_MIN_GEN" != 0 ] || PHASE_MIN_GEN=
+}
+
 parse_cmdline() {
     PHASE_MODE=private
     PHASE_NOWRITE=true
@@ -31,8 +118,12 @@ parse_cmdline() {
     PHASE_BOOTSTRAP=
     PHASE_DEMO=
     PHASE_LIVECHAT=
+    PHASE_DEV=
     PHASE_CHANNEL=stable
     PHASE_CONSOLES=
+    PHASE_MIRRORS=
+    PHASE_TIME_MIRRORS=
+    PHASE_MIN_GEN=
     if [ "$#" -eq 0 ]; then
         read_cmdline || return 1
     else
@@ -63,7 +154,23 @@ parse_cmdline() {
                 PHASE_BOOTSTRAP="${PHASE_BOOTSTRAP:+$PHASE_BOOTSTRAP }${param#phase.bootstrap=}" ;;
             phase.demo=1) PHASE_DEMO=1 ;;
             phase.livechat=1) PHASE_LIVECHAT=1 ;;
+            phase.dev=1) PHASE_DEV=1 ;;
             phase.provider=*) PHASE_PROVIDER=${param#phase.provider=} ;;
+            phase.mirror=*)
+                val=${param#phase.mirror=}
+                is_safe_https_url "$val" || return 1
+                PHASE_MIRRORS="${PHASE_MIRRORS:+$PHASE_MIRRORS }$val"
+                ;;
+            phase.time_mirror=*)
+                val=${param#phase.time_mirror=}
+                is_safe_https_url "$val" || return 1
+                PHASE_TIME_MIRRORS="${PHASE_TIME_MIRRORS:+$PHASE_TIME_MIRRORS }$val"
+                ;;
+            phase.min_gen=*)
+                val=${param#phase.min_gen=}
+                is_u64 "$val" || return 1
+                [ "$val" -le "${PHASE_MIN_GEN:-0}" ] || PHASE_MIN_GEN=$val
+                ;;
             phase.mode=*|phase.cache=*|phase.nowrite=*|phase.channel=*) return 1 ;;
             console=?*)
                 val=${param#console=}
@@ -79,6 +186,9 @@ parse_cmdline() {
         PHASE_PROVIDER=
         PHASE_BOOTSTRAP=
         PHASE_LIVECHAT=
+        PHASE_MIRRORS=
+        PHASE_TIME_MIRRORS=
+        PHASE_MIN_GEN=
     else
         PHASE_NOWRITE=$nowrite
         [ "$nowrite" = true ] || PHASE_CACHE=$cache
@@ -90,6 +200,9 @@ parse_cmdline() {
         *) return 1 ;;
     esac
     PHASE_CONSOLES=${PHASE_CONSOLES:-console=$serial,115200}
+    if [ "$PHASE_MODE" != private ]; then
+        load_seed_config || return 1
+    fi
     export PHASE_MODE PHASE_NOWRITE PHASE_CACHE PHASE_DEMO
 }
 
@@ -103,6 +216,11 @@ mount_essential() {
         mkdir -m 700 -p /run/phase-wifi &&
         mv /etc/phase/wifi-handoff.conf /run/phase-wifi/wpa.conf &&
         chmod 600 /run/phase-wifi/wpa.conf || return 1
+    fi
+    # Verified boot proof from the seed's kexec handoff (public metadata only).
+    if [ -s "$BOOT_PROOF_HANDOFF" ]; then
+        mv "$BOOT_PROOF_HANDOFF" "$BOOT_PROOF" && chmod 644 "$BOOT_PROOF" ||
+            rm -f "$BOOT_PROOF_HANDOFF"
     fi
 }
 
@@ -174,12 +292,34 @@ is_local_bootstrap_addr() {
     esac
 }
 
+# Signed boot.json URL on a mirror given as a host root, a <channel>/<arch>
+# base, or a full .json URL.
+mirror_manifest_url() {
+    mirror=${1%/}
+    case "$mirror" in
+        *.json) printf '%s\n' "$mirror" ;;
+        */"$PHASE_CHANNEL/$PHASE_ARCH") printf '%s/boot.json\n' "$mirror" ;;
+        *) printf '%s/%s/%s/boot.json\n' "$mirror" "$PHASE_CHANNEL" "$PHASE_ARCH" ;;
+    esac
+}
+
 run_discovery() {
     # Internet mode runs HTTPS-only DHT discovery. Local mode only uses DHT
     # when an explicit local bootstrap peer is configured (never public DHT).
     set --
     case "$PHASE_MODE" in
-        internet) ;;
+        internet)
+            set -f
+            # shellcheck disable=SC2086 # Validated URLs contain no whitespace or globs.
+            for mirror_url in $PHASE_MIRRORS; do
+                set -- "$@" --https-fallback "$(mirror_manifest_url "$mirror_url")"
+            done
+            set +f
+            if [ -s "$PUBLISHER_KEY" ]; then
+                set -- "$@" --require-signed-dht --publisher-key "$PUBLISHER_KEY"
+                [ -z "$PHASE_MIN_GEN" ] || set -- "$@" --min-generation "$PHASE_MIN_GEN"
+            fi
+            ;;
         local)
             [ -n "$PHASE_BOOTSTRAP" ] || return 1
             set -- --local-provider
@@ -233,6 +373,80 @@ prompt_utc_clock_fix() {
     return 0
 }
 
+time_sync_url() {
+    case "$1" in
+        */v1/time) printf '%s\n' "$1" ;;
+        *) printf '%s/v1/time\n' "${1%/}" ;;
+    esac
+}
+
+# Automatic clock recovery: 2-of-2 Ed25519-signed UTC from two independent time
+# mirrors, checked against the seed's time key and floor. RAM clock only.
+sync_signed_utc() {
+    min_epoch=$1
+    [ "$PHASE_MODE" = internet ] && [ -s "$TIME_KEY" ] || return 1
+    command -v phase-fetch >/dev/null 2>&1 || return 1
+    set -f
+    # shellcheck disable=SC2086 # Validated URLs contain no whitespace or globs.
+    set -- $PHASE_TIME_MIRRORS
+    set +f
+    [ "$#" -ge 2 ] || return 1
+    time_url1=$(time_sync_url "$1")
+    time_url2=$(time_sync_url "$2")
+    [ "$time_url1" != "$time_url2" ] || return 1
+    echo "PHASE_BOOT: requesting 2-of-2 signed UTC from time mirrors"
+    synced_epoch=$(phase-fetch --sync-time "$time_url1" --sync-time "$time_url2" \
+        --time-key "$TIME_KEY" --min-epoch "$min_epoch" --quiet) || return 1
+    case "$synced_epoch" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#synced_epoch}" -le 12 ] && [ "$synced_epoch" -ge "$min_epoch" ] || return 1
+    date -u -s "@$synced_epoch" >/dev/null 2>&1 || return 1
+    echo "PHASE_BOOT: guest UTC set from 2-of-2 signed time mirrors $(date -u)"
+}
+
+# Bring a clock that is behind $1 forward: signed time first, then (bare-metal
+# PID 1 only) the interactive prompt. Records TIME_SOURCE for the boot proof.
+recover_clock() {
+    if sync_signed_utc "$1"; then
+        TIME_SOURCE=signed-2of2
+    elif prompt_utc_clock_fix; then
+        TIME_SOURCE=manual
+    else
+        return 1
+    fi
+    now=$(date -u +%s) || now=
+}
+
+# Write the public boot proof for the target: what was verified, never secrets.
+write_boot_proof() {
+    proof_dir=$1 proof_manifest=$2 proof_out=$3
+    kernel_sha=$(cat "$proof_dir/kernel.sha256") &&
+        initramfs_sha=$(cat "$proof_dir/initramfs.sha256") || return 1
+    for digest in "$kernel_sha" "$initramfs_sha"; do
+        case "$digest" in *[!0-9a-f]*) return 1 ;; esac
+        [ "${#digest}" -eq 64 ] || return 1
+    done
+    proof_version=$(jq -er '.manifest_version | select(type == "number" and . >= 1 and . == floor)' \
+        "$proof_manifest") || return 1
+    case "$proof_version" in ''|*[!0-9]*) return 1 ;; esac
+    proof_keyid=$VERIFIED_KEYID
+    case "$proof_keyid" in
+        sha256:*[!0-9a-f]*|sha256:) proof_keyid= ;;
+        sha256:*) ;;
+        *) proof_keyid= ;;
+    esac
+    if [ -z "$proof_keyid" ]; then
+        proof_keyid=$(sha256sum < "$ROOT_KEY") || return 1
+        proof_keyid=sha256:${proof_keyid%% *}
+    fi
+    jq -cn --arg mode "$PHASE_MODE" --arg channel "$PHASE_CHANNEL" --arg arch "$PHASE_ARCH" \
+        --argjson version "$proof_version" --arg keyid "$proof_keyid" \
+        --arg kernel "$kernel_sha" --arg initramfs "$initramfs_sha" --arg time "$TIME_SOURCE" \
+        '{verified: true, mode: $mode, channel: $channel, arch: $arch,
+          manifest_version: $version, keyid: $keyid, kernel_sha256: $kernel,
+          initramfs_sha256: $initramfs, time_source: $time}' > "$proof_out" &&
+        chmod 644 "$proof_out"
+}
+
 fetch_and_boot() {
     url=$1
     case "$PHASE_MODE" in
@@ -251,6 +465,27 @@ fetch_and_boot() {
         mkdir -m 700 "$boot_dir" || return 1
     fi
     manifest=$boot_dir/manifest.json
+    floor=$(cat "$NOT_BEFORE_FILE") || { [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1; }
+    case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1 ;; esac
+    if ! [ "$floor" -ge 1735689600 ] 2>/dev/null; then
+        echo "Invalid seed time floor (pre-2025)"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
+        return 1
+    fi
+    TIME_SOURCE=rtc
+    VERIFIED_KEYID=
+    now=$(date -u +%s) || now=
+    echo "PHASE_BOOT: guest UTC $(date -u)"
+    # Check/recover clock BEFORE HTTPS manifest fetch so a stale BIOS RTC does
+    # not break TLS certificate date validation before clock recovery runs.
+    if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
+        recover_clock "$floor" || :
+    fi
+    if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
+        echo "PHASE_BOOT: RTC clock skew (invalid or before seed time floor), refusing verification"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
+        return 1
+    fi
 
     # The same transport policy applies to discovery results and signed URLs.
     phase-fetch --quiet --manifest-url "$url" --output "$boot_dir" "$@" || {
@@ -260,36 +495,47 @@ fetch_and_boot() {
         */boot.json) echo "PHASE_BOOT: boot.json fetched" ;;
         *) echo "PHASE_BOOT: manifest fetched" ;;
     esac
-    floor=$(cat "$NOT_BEFORE_FILE") || { [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1; }
-    case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1 ;; esac
-    if ! [ "$floor" -ge 1735689600 ] 2>/dev/null; then
-        echo "Invalid seed time floor (pre-2025)"
-        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
-        return 1
-    fi
-    now=$(date -u +%s) || now=
-    echo "PHASE_BOOT: guest UTC $(date -u)"
-    if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
-        if prompt_utc_clock_fix; then
-            now=$(date -u +%s) || now=
-        fi
-    fi
-    if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
-        echo "PHASE_BOOT: RTC clock skew (invalid or before seed time floor), refusing verification"
-        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
-        return 1
-    fi
+    verify_extra=
+    [ -z "$PHASE_MIN_GEN" ] || verify_extra="--min-generation $PHASE_MIN_GEN"
+    [ ! -s "$DELEGATION_FILE" ] || verify_extra="$verify_extra --delegation $DELEGATION_FILE"
+    set -f
+    # shellcheck disable=SC2086 # Digits and a fixed seed path only.
     phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
-        --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || {
+        --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" $verify_extra \
+        > "$boot_dir/verify.out"
+    verify_status=$?
+    set +f
+    cat "$boot_dir/verify.out"
+    [ "$verify_status" -eq 0 ] || {
         [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
     }
+    VERIFIED_KEYID=$(sed -n 's/^  Key: *//p' "$boot_dir/verify.out" | head -n 1)
+    if [ -n "$PHASE_MIN_GEN" ] && ! jq -e --argjson min "$PHASE_MIN_GEN" \
+        '.manifest_version | type == "number" and . >= $min' "$manifest" >/dev/null; then
+        echo "PHASE_BOOT: manifest generation below seed minimum, refusing rollback"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
+        return 1
+    fi
     # The verifier binds extension fields but uses --not-before only as an
     # expiry floor. Enforce the signed start time independently after binding.
     if ! jq -e --argjson now "$now" 'if has("not_before") then
         (.not_before | type == "number" and . >= 0 and . == floor and . <= $now)
         else true end' "$manifest" >/dev/null; then
-        if prompt_utc_clock_fix; then
-            now=$(date -u +%s) || now=
+        # A signed clock is authoritative: never override it by hand.
+        if [ "$TIME_SOURCE" != signed-2of2 ] && recover_clock "$floor"; then
+            # Re-verify manifest & delegation expiry against the updated clock.
+            set -f
+            # shellcheck disable=SC2086 # Digits and a fixed seed path only.
+            phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
+                --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" $verify_extra \
+                > "$boot_dir/verify.out"
+            verify_status=$?
+            set +f
+            cat "$boot_dir/verify.out"
+            [ "$verify_status" -eq 0 ] || {
+                [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+            }
+            VERIFIED_KEYID=$(sed -n 's/^  Key: *//p' "$boot_dir/verify.out" | head -n 1)
         fi
     fi
     jq -e --argjson now "$now" 'if has("not_before") then
@@ -315,6 +561,7 @@ fetch_and_boot() {
     [ "$PHASE_NOWRITE" = false ] || append="$append ro"
     [ -z "$PHASE_DEMO" ] || append="$append phase.demo=1 quiet systemd.show_status=no"
     [ -z "$PHASE_LIVECHAT" ] || append="$append phase.livechat=1"
+    [ -z "$PHASE_DEV" ] || append="$append phase.dev=1"
     if [ "$PHASE_DEMO" = 1 ]; then
         awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || {
             [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
@@ -322,19 +569,38 @@ fetch_and_boot() {
         echo "PHASE_BOOT: seed disk writes=0"
     fi
     initrd_path="$boot_dir/initramfs"
-    # Seamless RAM-only Wi-Fi handoff across kexec: concatenate a private 0600
-    # cpio carrying only /etc/phase/wifi-handoff.conf (outside /run so target
-    # mount_essential() tmpfs on /run does not mask it; never written to disk).
-    if [ -s /run/phase-wifi/wpa.conf ] && command -v cpio >/dev/null 2>&1; then
-        mkdir -p /etc/phase
-        if cp /run/phase-wifi/wpa.conf /etc/phase/wifi-handoff.conf &&
-           chmod 600 /etc/phase/wifi-handoff.conf &&
-           (cd / && printf 'etc/phase/wifi-handoff.conf\n' | cpio -o -H newc 2>/dev/null | gzip -c > "$boot_dir/wifi.cpio.gz") &&
-           cat "$boot_dir/initramfs" "$boot_dir/wifi.cpio.gz" > "$boot_dir/kexec-initramfs"; then
-            chmod 600 "$boot_dir/wifi.cpio.gz" "$boot_dir/kexec-initramfs"
-            initrd_path="$boot_dir/kexec-initramfs"
+    # RAM-only kexec handoff: concatenate a cpio carrying the public boot proof
+    # (0644) and, after a Wi-Fi boot, the private 0600 wifi-handoff.conf. Both
+    # land in /etc/phase (outside /run, which the target's mount_essential()
+    # covers with tmpfs before moving them there). Staged in the 0700 boot dir
+    # on tmpfs; never written to disk.
+    if command -v cpio >/dev/null 2>&1; then
+        handoff=$boot_dir/handoff
+        handoff_files=
+        if mkdir -p "$handoff/etc/phase" &&
+           write_boot_proof "$boot_dir" "$manifest" "$handoff/etc/phase/boot-proof.json"; then
+            handoff_files=etc/phase/boot-proof.json
         fi
-        rm -f /etc/phase/wifi-handoff.conf
+        if [ -s /run/phase-wifi/wpa.conf ] && [ -d "$handoff/etc/phase" ] &&
+           cp /run/phase-wifi/wpa.conf "$handoff/etc/phase/wifi-handoff.conf" &&
+           chmod 600 "$handoff/etc/phase/wifi-handoff.conf"; then
+            handoff_files="$handoff_files etc/phase/wifi-handoff.conf"
+        fi
+        # shellcheck disable=SC2086 # Fixed relative paths.
+        if [ -n "$handoff_files" ] &&
+           (cd "$handoff" && printf '%s\n' $handoff_files | cpio -o -H newc 2>/dev/null |
+               gzip -c > "$boot_dir/handoff.cpio.gz") &&
+           [ -s "$boot_dir/handoff.cpio.gz" ] &&
+           cat "$boot_dir/initramfs" "$boot_dir/handoff.cpio.gz" > "$boot_dir/kexec-initramfs"; then
+            chmod 600 "$boot_dir/handoff.cpio.gz" "$boot_dir/kexec-initramfs"
+            initrd_path="$boot_dir/kexec-initramfs"
+            case " $handoff_files " in
+                *" etc/phase/boot-proof.json "*) echo "PHASE_BOOT: verified boot proof handed off" ;;
+            esac
+        else
+            echo "PHASE_BOOT: boot proof handoff unavailable"
+        fi
+        rm -rf "$handoff"
     fi
     set -- "$boot_dir/kernel" "--initrd=$initrd_path" "--append=$append"
     if [ "$PHASE_ARCH" = arm64 ] && [ -f /sys/firmware/fdt ]; then
@@ -352,6 +618,7 @@ fetch_and_boot() {
         return 1
     }
     echo "PHASE_BOOT: kexec loaded, executing"
+    KEXEC_EXECUTED=1
     kexec -e
     # Successful execution never returns.
     [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
@@ -365,10 +632,33 @@ boot_from_provider() {
             *.json) MANIFEST_URL=$PHASE_PROVIDER ;;
             *) MANIFEST_URL=${PHASE_PROVIDER%/}/manifest.json ;;
         esac
-    else
-        run_discovery || return 1
+        fetch_and_boot "$MANIFEST_URL"
+        return 1
     fi
-    fetch_and_boot "$MANIFEST_URL"
+    MANIFEST_URL=
+    KEXEC_EXECUTED=
+    if run_discovery; then
+        # Returns only when the discovered manifest failed.
+        fetch_and_boot "$MANIFEST_URL"
+    fi
+    [ "$PHASE_MODE" = internet ] || return 1
+    # A verified kernel that kexec could not execute will not fare better
+    # from another mirror carrying the same signed artifacts.
+    [ "$KEXEC_EXECUTED" != 1 ] || return 1
+    # Internet fallback: the same signed boot.json straight from each HTTPS
+    # mirror, in order. Trust still comes only from root.pub and the floor.
+    set -f
+    # shellcheck disable=SC2086 # Validated URLs contain no whitespace or globs.
+    set -- $PHASE_MIRRORS
+    set +f
+    for mirror_url do
+        fallback_url=$(mirror_manifest_url "$mirror_url")
+        [ "$fallback_url" != "$MANIFEST_URL" ] || continue
+        echo "PHASE_BOOT: trying HTTPS mirror fallback"
+        fetch_and_boot "$fallback_url"
+        [ "$KEXEC_EXECUTED" != 1 ] || return 1
+    done
+    return 1
 }
 
 #------------------------------------------------------------------------------
