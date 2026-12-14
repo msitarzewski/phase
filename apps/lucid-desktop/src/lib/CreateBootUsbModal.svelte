@@ -29,8 +29,11 @@
   let loadingDrives = $state(false);
   let inspectingImage = $state(false);
   let writing = $state(false);
+  let downloading = $state(false);
+  let busy = $derived(writing || inspectingImage || downloading);
   let progress = $state<BootUsbProgressEvent | null>(null);
   let writeResult = $state<BootUsbWriteResult | null>(null);
+  let imageError = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
   let unlistenProgress: (() => void) | null = null;
@@ -43,11 +46,11 @@
     Boolean(image && selectedDrive && selectedDrive.size_bytes < image.size_bytes),
   );
   let canFlash = $derived(
-    bootUsbCanFlash(image, selectedDrive, confirmInput, writing),
+    bootUsbCanFlash(image, selectedDrive, confirmInput, busy),
   );
 
   async function refreshDrives(silent = false) {
-    if (writing) return;
+    if (busy) return;
     if (!silent) loadingDrives = true;
     try {
       const list = await lucidApi.listBootUsbDrives(allowLarge);
@@ -75,46 +78,39 @@
     }
   }
 
-  async function handlePickImage() {
-    if (writing || inspectingImage) return;
+  async function loadImage(source: "choose" | "download" | LocalBootImageCandidate) {
+    if (busy) return;
+    imageError = null;
     errorMsg = null;
     writeResult = null;
-    inspectingImage = true;
+    confirmInput = "";
+    downloading = source === "download";
+    inspectingImage = !downloading;
+    progress = downloading
+      ? { stage: "download", message: "Contacting Phase Boot…", percent: 0 }
+      : null;
+    if (downloading) image = null;
     try {
-      const picked = await lucidApi.pickBootUsbImage();
-      if (picked) {
-        image = picked;
-        if (!picked.valid_gpt_uefi && picked.error) {
-          errorMsg = picked.error;
-        }
+      const selected = source === "download"
+        ? await lucidApi.downloadVerifiedBootImage()
+        : source === "choose"
+          ? await lucidApi.pickBootUsbImage()
+          : await lucidApi.inspectBootUsbImage(source.path);
+      if (selected) {
+        image = selected;
+        imageError = selected.error;
       }
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
+      image = null;
+      imageError = err instanceof Error ? err.message : String(err);
     } finally {
       inspectingImage = false;
-    }
-  }
-
-  async function handleSelectCandidate(path: string) {
-    if (writing || inspectingImage) return;
-    errorMsg = null;
-    writeResult = null;
-    inspectingImage = true;
-    try {
-      const inspected = await lucidApi.inspectBootUsbImage(path);
-      image = inspected;
-      if (!inspected.valid_gpt_uefi && inspected.error) {
-        errorMsg = inspected.error;
-      }
-    } catch (err) {
-      errorMsg = err instanceof Error ? err.message : String(err);
-    } finally {
-      inspectingImage = false;
+      downloading = false;
     }
   }
 
   function handleSelectDrive(device: string) {
-    if (writing) return;
+    if (busy) return;
     if (selectedDevice !== device) {
       selectedDevice = device;
       confirmInput = "";
@@ -136,6 +132,7 @@
     try {
       const res = await lucidApi.writeBootUsbImage({
         imagePath: image.path,
+        expectedSha256: image.sha256,
         device: selectedDrive.device,
         confirmShortId: confirmInput.trim(),
         allowLarge,
@@ -143,23 +140,23 @@
       });
       writeResult = res;
       confirmInput = "";
-      await refreshDrives(true);
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
       writing = false;
     }
+    if (writeResult) await refreshDrives(true);
   }
 
   function handleBackdropClick(event: MouseEvent) {
-    if (writing) return;
+    if (busy) return;
     if (event.target === event.currentTarget) {
       onClose();
     }
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && !writing) {
+    if (event.key === "Escape" && !busy) {
       event.stopPropagation();
       onClose();
     }
@@ -167,14 +164,14 @@
 
   onMount(async () => {
     unlistenProgress = await listen<BootUsbProgressEvent>(
-      "lucid-boot-usb-progress",
+      "usb-boot-progress",
       (event) => {
-        progress = event.payload;
+        if (downloading || writing) progress = event.payload;
       },
     );
     await Promise.all([refreshDrives(false), loadCandidates()]);
     pollTimer = setInterval(() => {
-      if (!writing) void refreshDrives(true);
+      if (!busy) void refreshDrives(true);
     }, 3500);
   });
 
@@ -183,6 +180,25 @@
     if (unlistenProgress) unlistenProgress();
   });
 </script>
+
+{#snippet progressBar()}
+  {#if progress}
+    <div class="usb-progress" role="status">
+      <div class="usb-progress-row">
+        <span>{progress.message}</span>
+        {#if progress.percent !== null}
+          <span>{progress.percent}%</span>
+        {/if}
+      </div>
+      <div class="usb-progress-track">
+        <div
+          class="usb-progress-fill"
+          style={`width: ${progress.percent ?? 40}%`}
+        ></div>
+      </div>
+    </div>
+  {/if}
+{/snippet}
 
 <svelte:window onkeydown={handleKeydown} />
 
@@ -197,16 +213,16 @@
       <div>
         <h3 id="usb-modal-title">Create Phase Boot USB</h3>
         <p class="usb-sub">
-          Write a verified GPT UEFI Phase Boot image to an external USB stick. Internal and system drives are always hidden.
+          Download a signed x86_64 release or choose a trusted local image. Only external USB drives are listed.
         </p>
       </div>
       <button
         type="button"
         class="usb-close"
         onclick={onClose}
-        disabled={writing}
+        disabled={busy}
         aria-label="Close"
-        title={writing ? "Wait for USB write to finish" : "Close"}
+        title={busy ? "Wait for the current operation to finish" : "Close"}
       >
         ✕
       </button>
@@ -228,7 +244,7 @@
           </div>
           <ol class="usb-next-steps">
             <li>Unplug the USB stick and insert it into the target UEFI PC (64-bit x86_64 or ARM64 matching the image).</li>
-            <li>Open the BIOS/UEFI boot menu (typically <strong>F12</strong>, <strong>F11</strong>, <strong>F8</strong>, or <strong>Del</strong>) and select the USB UEFI entry (disable Secure Boot if prompted).</li>
+            <li>Open the BIOS/UEFI boot menu (typically <strong>F12</strong>, <strong>F11</strong>, <strong>F8</strong>, or <strong>Del</strong>) and select the USB UEFI entry that matches your Secure Boot configuration.</li>
             <li>Phase Boot starts in RAM-only no-write mode — the host's internal disk is never modified.</li>
           </ol>
           <div class="usb-success-actions">
@@ -253,17 +269,33 @@
             <button
               type="button"
               class="ghost small"
-              onclick={() => void handlePickImage()}
-              disabled={writing || inspectingImage}
+              onclick={() => void loadImage("choose")}
+              disabled={busy}
             >
-              {inspectingImage ? "Checking…" : image ? "Change Image…" : "Choose .img File…"}
+              {inspectingImage ? "Checking…" : image ? "Change Image…" : "Choose Image…"}
+            </button>
+            <button
+              type="button"
+              class="primary small"
+              onclick={() => void loadImage("download")}
+              disabled={busy}
+            >
+              {downloading ? "Downloading & Verifying…" : "Download Latest Verified Image"}
             </button>
           </div>
 
-          {#if image}
+          {#if imageError}
+            <div class="usb-error-banner" role="alert">{imageError}</div>
+          {/if}
+          {#if downloading}
+            {@render progressBar()}
+          {:else if image}
             <div class="usb-image-card" class:invalid={!image.valid_gpt_uefi}>
               <div class="usb-image-row">
                 <strong class="usb-filename">{image.file_name}</strong>
+                {#if image.releaseVerified}
+                  <span class="usb-badge ok">✓ SHA-256 + Ed25519 verified</span>
+                {/if}
                 <span class="usb-badge" class:ok={image.valid_gpt_uefi} class:err={!image.valid_gpt_uefi}>
                   {image.valid_gpt_uefi ? "Valid GPT UEFI" : "Invalid Image"}
                 </span>
@@ -283,7 +315,7 @@
             </div>
           {:else}
             <p class="usb-hint">
-              Select a Phase Boot GPT UEFI <code>.img</code> file (for example, built via <code>make -C boot usb-lab</code> or downloaded from Phase Releases).
+              Local files are checked for GPT and EFI structure only. Verify their source before writing.
             </p>
             {#if candidates.length > 0}
               <div class="usb-candidates">
@@ -292,8 +324,8 @@
                   <button
                     type="button"
                     class="usb-cand-chip"
-                    onclick={() => void handleSelectCandidate(cand.path)}
-                    disabled={writing || inspectingImage}
+                    onclick={() => void loadImage(cand)}
+                    disabled={busy}
                   >
                     <span>{cand.file_name}</span>
                     <span class="muted">{formatBytes(cand.size_bytes)}</span>
@@ -312,7 +344,7 @@
               type="button"
               class="ghost small"
               onclick={() => void refreshDrives(false)}
-              disabled={writing || loadingDrives}
+              disabled={busy || loadingDrives}
             >
               {loadingDrives ? "Scanning…" : "Refresh"}
             </button>
@@ -330,7 +362,7 @@
                   class="usb-drive-card"
                   class:selected={selectedDevice === d.device}
                   onclick={() => handleSelectDrive(d.device)}
-                  disabled={writing}
+                  disabled={busy}
                   role="radio"
                   aria-checked={selectedDevice === d.device}
                 >
@@ -356,7 +388,7 @@
               <input
                 type="checkbox"
                 bind:checked={ejectAfter}
-                disabled={writing}
+                disabled={busy}
               />
               <span>Safely eject drive after SHA-256 verification</span>
             </label>
@@ -365,7 +397,7 @@
                 type="checkbox"
                 bind:checked={allowLarge}
                 onchange={() => void refreshDrives(false)}
-                disabled={writing}
+                disabled={busy}
               />
               <span>Show drives larger than 2 TiB</span>
             </label>
@@ -393,27 +425,14 @@
                 placeholder={selectedDrive.short_id}
                 autocomplete="off"
                 spellcheck="false"
-                disabled={writing}
+                disabled={busy}
               />
             {/if}
           </section>
         {/if}
 
-        {#if writing && progress}
-          <div class="usb-progress">
-            <div class="usb-progress-row">
-              <span>{progress.message}</span>
-              {#if progress.percent !== null}
-                <span>{progress.percent}%</span>
-              {/if}
-            </div>
-            <div class="usb-progress-track">
-              <div
-                class="usb-progress-fill"
-                style={`width: ${progress.percent ?? 40}%`}
-              ></div>
-            </div>
-          </div>
+        {#if writing}
+          {@render progressBar()}
         {/if}
 
         {#if errorMsg}
@@ -432,7 +451,7 @@
             type="button"
             class="ghost"
             onclick={onClose}
-            disabled={writing}
+            disabled={busy}
           >
             Cancel
           </button>
@@ -526,6 +545,11 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .usb-section-head,
+  .usb-image-row {
+    flex-wrap: wrap;
   }
 
   .usb-section-head {
