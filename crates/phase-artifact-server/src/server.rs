@@ -20,10 +20,11 @@
 //! * `GET /` — server info JSON.
 //! * `GET /health` — health probe (200 / 503).
 //! * `GET /status` — metrics + health.
+//! * `GET /v1/time?nonce=...` — optional nonce-bound signed UTC time.
 
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -41,6 +42,35 @@ use tracing::{info, warn};
 use crate::artifacts::{ArtifactMeta, ArtifactStore, BlobId};
 use crate::config::ArtifactServerConfig;
 use crate::metrics::{perform_health_check, ProviderMetrics};
+
+type SignTime = dyn Fn(&[u8]) -> String + Send + Sync;
+
+#[derive(Clone)]
+struct TimeSigner {
+    keyid: String,
+    sign: Arc<SignTime>,
+}
+
+// The legacy ProviderServer owns its ArtifactServer privately. Scope the
+// signer to that server's run future and capture it once in the router.
+// Concurrent providers cannot inherit each other's signing authority.
+tokio::task_local! {
+    static TIME_SIGNER: TimeSigner;
+}
+
+/// Enable signed time for a provider that builds its router in `run`.
+/// The signer returns a standard Base64 Ed25519 signature.
+pub async fn with_time_signer<F: std::future::Future>(
+    public_key: &[u8; 32],
+    sign: impl Fn(&[u8]) -> String + Send + Sync + 'static,
+    run: F,
+) -> F::Output {
+    let signer = TimeSigner {
+        keyid: crate::dht::key_fingerprint(public_key),
+        sign: Arc::new(sign),
+    };
+    TIME_SIGNER.scope(signer, run).await
+}
 
 /// Pluggable manifest provider. The daemon side of the artifact-server crate
 /// implements this with its `BootManifest`-specific `ManifestGenerator`;
@@ -189,6 +219,7 @@ impl ArtifactServer {
     /// `tokio::net::TcpListener` can drive `axum::serve` themselves.
     pub fn build_router(&self) -> Router {
         let state = AppState {
+            time_signer: TIME_SIGNER.try_with(Clone::clone).ok(),
             info_name: self.info_name.clone(),
             info_version: self.info_version.clone(),
             start_time: self.start_time,
@@ -212,6 +243,7 @@ impl ArtifactServer {
             .route("/", get(info_handler))
             .route("/health", get(health_handler))
             .route("/status", get(status_handler))
+            .route("/v1/time", get(time_handler))
             .route("/manifest.json", get(default_manifest_handler))
             .route("/blobs/:prefix/:filename", get(blob_handler))
             .route("/:channel/:arch/manifest.json", get(manifest_handler))
@@ -255,6 +287,7 @@ impl ArtifactServer {
 /// Shared application state for axum handlers.
 #[derive(Clone)]
 struct AppState {
+    time_signer: Option<TimeSigner>,
     info_name: String,
     info_version: String,
     start_time: Instant,
@@ -276,6 +309,37 @@ impl std::fmt::Debug for AppState {
             .field("default_arch", &self.default_arch)
             .finish()
     }
+}
+
+async fn time_handler(State(state): State<Arc<AppState>>, RawQuery(query): RawQuery) -> Response {
+    let Some(signer) = &state.time_signer else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    let Some(nonce) = query
+        .as_deref()
+        .and_then(|q| q.strip_prefix("nonce="))
+        .filter(|n| {
+            (32..=64).contains(&n.len())
+                && n.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    else {
+        return (StatusCode::BAD_REQUEST, headers).into_response();
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, headers).into_response();
+    };
+    let utc_epoch = now.as_secs();
+    let signature = (signer.sign)(format!("phase-time-v1\n{utc_epoch}\n{nonce}").as_bytes());
+    (
+        headers,
+        Json(json!({
+            "version": "1", "utc_epoch": utc_epoch, "nonce": nonce,
+            "keyid": signer.keyid, "signature": signature,
+        })),
+    )
+        .into_response()
 }
 
 async fn info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -598,6 +662,75 @@ async fn manifest_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn time_is_opt_in_and_accepts_only_one_unescaped_lowercase_nonce() {
+        use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+        let temp = tempfile::TempDir::new().unwrap();
+        let server = || {
+            ArtifactServer::new(ArtifactServerConfig {
+                bind_addr: "127.0.0.1".into(),
+                port: 0,
+                artifacts_dir: temp.path().to_owned(),
+            })
+            .unwrap()
+            .serve_on(([127, 0, 0, 1], 0).into())
+        };
+        let rng = ring::rand::SystemRandom::new();
+        let key =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let enabled =
+            with_time_signer(&public, move |bytes| hex::encode(key.sign(bytes)), server())
+                .await
+                .unwrap();
+        let disabled = server().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = |handle: &ServerHandle| format!("http://{}/v1/time", handle.local_addr());
+        assert_eq!(
+            client.get(url(&disabled)).send().await.unwrap().status(),
+            404
+        );
+        for bad in [
+            String::new(),
+            "a".repeat(31),
+            "a".repeat(65),
+            "F".repeat(32),
+            "g".repeat(32),
+            format!("{}&nonce=b", "a".repeat(32)),
+            format!("%61{}", "b".repeat(31)),
+        ] {
+            let response = client
+                .get(format!("{}?nonce={bad}", url(&enabled)))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        for len in [32, 33, 64] {
+            let nonce = "a".repeat(len);
+            let response = client
+                .get(format!("{}?nonce={nonce}", url(&enabled)))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["version"], "1");
+            assert_eq!(body["keyid"], crate::dht::key_fingerprint(&public));
+            assert_eq!(body["nonce"], nonce);
+            let epoch = body["utc_epoch"].as_u64().unwrap();
+            UnparsedPublicKey::new(&ED25519, public)
+                .verify(
+                    format!("phase-time-v1\n{epoch}\n{nonce}").as_bytes(),
+                    &hex::decode(body["signature"].as_str().unwrap()).unwrap(),
+                )
+                .unwrap();
+        }
+    }
 
     #[test]
     fn test_server_creation() {

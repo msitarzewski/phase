@@ -30,9 +30,9 @@ use libp2p::{
     dcutr, identify,
     identity::Keypair,
     kad::{
-        store::MemoryStore, Behaviour as KademliaBehaviour, BucketInserts, Caching,
-        Event as KademliaEvent, GetProvidersOk, GetRecordOk, Mode as KademliaMode, QueryId,
-        QueryResult,
+        store::{MemoryStore, RecordStore},
+        Behaviour as KademliaBehaviour, BucketInserts, Caching, Event as KademliaEvent,
+        GetProvidersOk, GetRecordOk, Mode as KademliaMode, QueryId, QueryResult,
     },
     mdns,
     multiaddr::Protocol,
@@ -4804,6 +4804,9 @@ struct Driver {
     /// running accumulation of unique record payloads (the same peer can
     /// report a record more than once; we de-dupe before replying).
     pending_get_records: HashMap<QueryId, PendingGetRecord>,
+    /// Locally published before we had a route. Keep only keys so a refresh
+    /// replaces the pending value and an inbound record is never republished.
+    cold_publications: HashSet<libp2p::kad::RecordKey>,
     /// Outstanding outbound JobRelay requests.
     pending_relays: HashMap<OutboundRequestId, oneshot::Sender<Result<JobRelayResponse>>>,
     /// Inbound JobRelay handler. `None` → refuse every inbound request.
@@ -5208,6 +5211,7 @@ impl Driver {
             public_discovery_cursors: HashMap::new(),
             pending_offers: HashMap::new(),
             pending_get_records: HashMap::new(),
+            cold_publications: HashSet::new(),
             pending_relays: HashMap::new(),
             job_relay_handler: None,
             relay_reply_tx,
@@ -5612,13 +5616,28 @@ impl Driver {
                 use libp2p::kad::{Quorum, Record, RecordKey};
                 let res = (|| -> Result<()> {
                     let record_key = RecordKey::new(&key);
-                    self.swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .put_record(Record::new(record_key, value), Quorum::One)
-                        .map_err(|e| anyhow!("Failed to publish record: {:?}", e))?;
+                    let kad = &mut self.swarm.behaviour_mut().kademlia;
+                    // put_record inserts synchronously, even with zero peers.
+                    // Remote quorum is a separate, asynchronous result.
+                    let query = kad
+                        .put_record(Record::new(record_key.clone(), value.clone()), Quorum::One)?;
+                    anyhow::ensure!(
+                        kad.store_mut()
+                            .get(&record_key)
+                            .is_some_and(|stored| stored.publisher == Some(self.local_peer_id)
+                                && stored.value == value),
+                        "Kademlia local record insertion failed"
+                    );
+                    let cold = kad.kbuckets().next().is_none();
+                    if cold {
+                        self.cold_publications.insert(record_key);
+                    }
+                    info!(target: "phase_net::publication", ?query, cold, "Kademlia put_record verified in local store");
                     Ok(())
                 })();
+                if res.is_err() {
+                    info!(target: "phase_net::publication", "Kademlia put_record failed locally");
+                }
                 let _ = reply.send(res);
             }
             Command::GetKadRecord { key, reply } => {
@@ -6336,6 +6355,25 @@ impl Driver {
         }
     }
 
+    fn republish_cold_records(&mut self) {
+        let kad = &mut self.swarm.behaviour_mut().kademlia;
+        for key in self.cold_publications.drain() {
+            let Some(record) = kad.store_mut().get(&key).map(|r| r.into_owned()) else {
+                continue;
+            };
+            if record.publisher == Some(self.local_peer_id) {
+                match kad.put_record(record, libp2p::kad::Quorum::One) {
+                    Ok(query) => {
+                        info!(target: "phase_net::publication", ?query, "Kademlia put_record retried after first route")
+                    }
+                    Err(_) => {
+                        info!(target: "phase_net::publication", "Kademlia put_record retry failed locally")
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_kad_event(&mut self, event: KademliaEvent) {
         match event {
             KademliaEvent::OutboundQueryProgressed {
@@ -6386,6 +6424,14 @@ impl Driver {
                     } else {
                         debug!("get_record event for unknown query id {:?}", id);
                     }
+                } else if let QueryResult::PutRecord(outcome)
+                | QueryResult::RepublishRecord(outcome) = result
+                {
+                    if outcome.is_ok() {
+                        info!(target: "phase_net::publication", query = ?id, "Kademlia put_record completed");
+                    } else {
+                        info!(target: "phase_net::publication", query = ?id, "Kademlia put_record failed to reach remote quorum");
+                    }
                 } else if let QueryResult::GetProviders(result) = result {
                     let mut error = None;
                     let mut complete = step.last;
@@ -6431,7 +6477,10 @@ impl Driver {
                 }
             }
             KademliaEvent::RoutingUpdated {
-                peer, addresses, ..
+                peer,
+                addresses,
+                is_new_peer,
+                ..
             } => {
                 // A known peer can acquire another address from the
                 // connection handler even in manual insertion mode.
@@ -6443,7 +6492,13 @@ impl Driver {
                         kad.remove_address(&peer, address);
                     }
                 }
-                debug!("Routing table updated with peer: {}", peer);
+                if is_new_peer
+                    && !self.cold_publications.is_empty()
+                    && kad.kbuckets().next().is_some()
+                {
+                    self.republish_cold_records();
+                }
+                debug!("Kademlia routing table updated");
             }
             KademliaEvent::UnroutablePeer { peer } => {
                 warn!("Unroutable peer: {}", peer);

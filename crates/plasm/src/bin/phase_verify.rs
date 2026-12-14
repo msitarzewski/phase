@@ -12,6 +12,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use ed25519_dalek::{Signature, VerifyingKey};
+use phase_artifact_server::dht::{canonical_arch, canonical_signed_bytes, key_fingerprint};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -32,6 +33,14 @@ struct Args {
     /// Path to targets public key (optional, uses embedded key if not provided)
     #[arg(short, long)]
     key: Option<PathBuf>,
+
+    /// Root-signed release delegation. With this option --key is the offline root.
+    #[arg(long, value_name = "PATH", requires = "key")]
+    delegation: Option<PathBuf>,
+
+    /// Require at least this signed manifest version in addition to any cached floor.
+    #[arg(long)]
+    min_generation: Option<u64>,
 
     /// Require the signed manifest to target this release channel
     #[arg(long)]
@@ -120,6 +129,68 @@ struct ManifestSignature {
 #[derive(Debug, Deserialize, Serialize)]
 struct SignedData {
     data: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Delegation {
+    version: String,
+    role: String,
+    key_hex: String,
+    keyid: String,
+    not_before: u64,
+    expires_at: String,
+    channels: Vec<String>,
+    arches: Vec<String>,
+    signature: String,
+    root_keyid: String,
+}
+
+impl Delegation {
+    fn release_key(&self, root: &VerifyingKey, now: DateTime<Utc>) -> anyhow::Result<VerifyingKey> {
+        ensure!(
+            self.version == "1" && self.role == "release",
+            "Invalid delegation role or version"
+        );
+        ensure!(
+            !root.is_weak() && self.root_keyid == key_fingerprint(root.as_bytes()),
+            "Invalid delegation root"
+        );
+        let signature = Signature::from_slice(&BASE64.decode(&self.signature)?)?;
+        root.verify_strict(
+            &canonical_signed_bytes(b"phase-delegation-v1\n", self)?,
+            &signature,
+        )
+        .context("Invalid delegation signature")?;
+        let deadline =
+            DateTime::parse_from_rfc3339(&self.expires_at).context("Invalid delegation expiry")?;
+        ensure!(
+            u64::try_from(now.timestamp()).is_ok_and(|ts| ts >= self.not_before),
+            "Delegation not yet valid"
+        );
+        ensure!(now < deadline, "Delegation expired");
+        let raw = hex::decode(&self.key_hex)?;
+        let key = VerifyingKey::from_bytes(raw.as_slice().try_into()?)?;
+        ensure!(
+            !key.is_weak() && self.keyid == key_fingerprint(key.as_bytes()),
+            "Invalid delegated release key"
+        );
+        Ok(key)
+    }
+
+    fn check_scope(&self, manifest: &Manifest) -> anyhow::Result<()> {
+        ensure!(
+            self.channels.contains(&manifest.channel),
+            "Delegation channel mismatch"
+        );
+        ensure!(
+            self.arches
+                .iter()
+                .any(|arch| canonical_arch(arch) == canonical_arch(&manifest.arch)),
+            "Delegation architecture mismatch"
+        );
+        Ok(())
+    }
 }
 
 /// Verification result
@@ -300,6 +371,20 @@ fn verify_manifest_at(
 ) -> anyhow::Result<String> {
     ensure!(!verifying_key.is_weak(), "Weak Ed25519 public key");
     let data = BASE64.decode(envelope.signed.data)?;
+    let effective_now = match args.not_before {
+        Some(ts) => now.max(DateTime::from_timestamp(ts, 0).context("Invalid not_before")?),
+        None => now,
+    };
+    let delegation = args
+        .delegation
+        .as_ref()
+        .map(|path| -> anyhow::Result<Delegation> { Ok(serde_json::from_slice(&fs::read(path)?)?) })
+        .transpose()?;
+    let delegated = delegation
+        .as_ref()
+        .map(|d| d.release_key(verifying_key, effective_now))
+        .transpose()?;
+    let verifying_key = delegated.as_ref().unwrap_or(verifying_key);
     let digest = Sha256::digest(&data);
     let _valid = envelope
         .signatures
@@ -320,27 +405,24 @@ fn verify_manifest_at(
         "Signed payload mismatch"
     );
     let manifest: Manifest = serde_json::from_slice(&data)?;
+    if let Some(delegation) = delegation {
+        // The root's scope applies even when the caller did not pin a target.
+        delegation.check_scope(&manifest)?;
+    }
     ensure!(manifest.manifest_version > 0, "Invalid manifest version");
+    ensure!(
+        manifest.manifest_version >= args.min_generation.unwrap_or_default(),
+        "Manifest version below minimum generation"
+    );
     if let Some(channel) = &args.channel {
         ensure!(channel == &manifest.channel, "Channel mismatch");
     }
     if let Some(arch) = &args.arch {
         ensure!(
-            arch == &manifest.arch
-                || matches!(
-                    (arch.as_str(), manifest.arch.as_str()),
-                    ("arm64", "aarch64") | ("aarch64", "arm64")
-                ),
+            canonical_arch(arch) == canonical_arch(&manifest.arch),
             "Architecture mismatch"
         );
     }
-    let effective_now = match args.not_before {
-        Some(ts) => {
-            let floor = DateTime::from_timestamp(ts, 0).context("Invalid not_before")?;
-            now.max(floor)
-        }
-        None => now,
-    };
     if let Some(expires) = &manifest.expires_at {
         let deadline = DateTime::parse_from_rfc3339(expires).context("Invalid expires_at")?;
         ensure!(effective_now < deadline, "Manifest expired");
@@ -385,7 +467,7 @@ mod tests {
     use serde_json::{json, Value};
 
     fn signed(expiry: &str) -> (Value, VerifyingKey) {
-        let key = SigningKey::from_bytes(&[17; 32]);
+        let key = SigningKey::from_bytes(&rand::random());
         let artifact = json!({"id":"linux", "hash":format!("sha256:{}", "a".repeat(64)),
             "size":14, "urls":["https://example.org/image"]});
         let mut object = json!({"version":"0.1","manifest_version":3,"channel":"stable","arch":"arm64",
@@ -421,6 +503,90 @@ mod tests {
         let (object, key) = signed("2030-01-01T00:00:01Z");
         let fp = check(object, &key).unwrap();
         assert!(fp.starts_with("sha256:") && fp.len() == 7 + 16, "{fp}");
+    }
+
+    #[test]
+    fn generation_floor_is_inclusive_and_applies_to_signed_version() {
+        let (object, key) = signed("2031-01-01T00:00:00Z");
+        for (floor, valid) in [("2", true), ("3", true), ("4", false)] {
+            let args = Args::parse_from([
+                "phase-verify",
+                "--manifest",
+                "unused",
+                "--min-generation",
+                floor,
+            ]);
+            let result = verify_manifest_at(
+                serde_json::from_value(object.clone()).unwrap(),
+                &key,
+                "2030-01-01T00:00:00Z".parse().unwrap(),
+                &args,
+            );
+            assert_eq!(result.is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn release_delegation_enforces_signature_time_scope_and_key_binding() {
+        let (object, release) = signed("2031-01-01T00:00:00Z");
+        let root = SigningKey::from_bytes(&rand::random());
+        let now: DateTime<Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delegation.json");
+        let args = Args::parse_from([
+            "phase-verify",
+            "--manifest",
+            "unused",
+            "--key",
+            "root.pub",
+            "--delegation",
+            path.to_str().unwrap(),
+        ]);
+        let unsigned = json!({
+            "version":"1", "role":"release", "key_hex":hex::encode(release.as_bytes()),
+            "keyid":key_fingerprint(release.as_bytes()), "root_keyid":key_fingerprint(root.verifying_key().as_bytes()),
+            "not_before":now.timestamp(), "expires_at":"2030-01-02T00:00:00Z",
+            "channels":["stable"], "arches":["aarch64"]
+        });
+        let sign = |mut doc: Value| {
+            doc.sort_all_objects();
+            let bytes = format!("phase-delegation-v1\n{doc}");
+            doc["signature"] = json!(BASE64.encode(root.sign(bytes.as_bytes()).to_bytes()));
+            doc
+        };
+        let verify = |doc: &Value, payload: &Value| {
+            fs::write(&path, serde_json::to_vec(doc).unwrap()).unwrap();
+            verify_manifest_at(
+                serde_json::from_value(payload.clone()).unwrap(),
+                &root.verifying_key(),
+                now,
+                &args,
+            )
+        };
+        let valid = sign(unsigned.clone());
+        assert_eq!(
+            verify(&valid, &object).unwrap(),
+            check(object.clone(), &release).unwrap()
+        );
+        let (untrusted, _) = signed("2031-01-01T00:00:00Z");
+        assert!(verify(&valid, &untrusted).is_err());
+        let mut tampered = valid;
+        tampered["channels"] = json!(["stable", "dev"]);
+        assert!(verify(&tampered, &object).is_err());
+        for (field, value) in [
+            ("expires_at", json!("2030-01-01T00:00:00Z")),
+            ("not_before", json!(now.timestamp() + 1)),
+            ("channels", json!(["dev"])),
+            ("arches", json!(["x86_64"])),
+            ("role", json!("root")),
+            ("version", json!("2")),
+            ("keyid", unsigned["root_keyid"].clone()),
+            ("root_keyid", unsigned["keyid"].clone()),
+        ] {
+            let mut changed = unsigned.clone();
+            changed[field] = value;
+            assert!(verify(&sign(changed), &object).is_err(), "{field}");
+        }
     }
 
     #[test]
@@ -512,7 +678,7 @@ mod tests {
     #[test]
     fn invalid_signature() {
         let (object, _) = signed("2031-01-01T00:00:00Z");
-        let other = SigningKey::from_bytes(&[19; 32]).verifying_key();
+        let other = SigningKey::from_bytes(&rand::random()).verifying_key();
         assert_eq!(
             check(object, &other).unwrap_err().to_string(),
             "No valid signature found"

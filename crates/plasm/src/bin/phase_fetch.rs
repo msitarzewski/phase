@@ -8,7 +8,11 @@
 //!   phase-fetch --manifest manifest.json --output /boot --artifact kernel --retry 5
 
 use anyhow::{anyhow, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::Parser;
+use ed25519_dalek::{Signature, VerifyingKey};
+use phase_artifact_server::dht::key_fingerprint;
+use rand::{rngs::OsRng, RngCore};
 use reqwest::{blocking::Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,12 +31,24 @@ use tracing_subscriber::FmtSubscriber;
 #[command(version)]
 struct Args {
     /// Path to verified manifest JSON file
-    #[arg(short, long, required_unless_present = "manifest_url")]
+    #[arg(short, long, required_unless_present_any = ["manifest_url", "sync_time"])]
     manifest: Option<PathBuf>,
 
-    /// Retrieve only an untrusted manifest to OUTPUT/manifest.json for phase-verify
-    #[arg(long, conflicts_with_all = ["manifest", "artifact"])]
-    manifest_url: Option<String>,
+    /// Retrieve an untrusted manifest for phase-verify. Repeat in mirror order.
+    #[arg(long, conflicts_with_all = ["manifest", "artifact"], value_name = "URL")]
+    manifest_url: Vec<String>,
+
+    /// Print verified Unix time from a signed time endpoint. Repeat for a quorum.
+    #[arg(long, value_name = "URL", requires = "time_key", conflicts_with_all = ["manifest", "manifest_url", "artifact"])]
+    sync_time: Vec<String>,
+
+    /// Raw 32-byte Ed25519 public key for signed time. Repeatable.
+    #[arg(long, value_name = "PATH", requires = "sync_time")]
+    time_key: Vec<PathBuf>,
+
+    /// Additional lower bound on acceptable signed UTC time.
+    #[arg(long, requires = "sync_time")]
+    min_epoch: Option<u64>,
 
     /// Local mode only: restrict all requests to loopback or private LAN addresses,
     /// allowing HTTP as well as HTTPS. No external DNS, redirects or proxies.
@@ -40,8 +56,8 @@ struct Args {
     local_provider: bool,
 
     /// Output directory for artifacts
-    #[arg(short, long)]
-    output: PathBuf,
+    #[arg(short, long, required_unless_present = "sync_time")]
+    output: Option<PathBuf>,
 
     /// Specific artifact to fetch (kernel, initramfs, rootfs, or all)
     #[arg(short, long, default_value = "all")]
@@ -52,7 +68,7 @@ struct Args {
     retry: u32,
 
     /// Per-download timeout in seconds
-    #[arg(short, long, default_value = "300")]
+    #[arg(short, long, default_value = "300", value_parser = clap::value_parser!(u64).range(1..=86400))]
     timeout: u64,
 
     /// Quiet mode (minimal output)
@@ -101,6 +117,7 @@ fn main() -> Result<()> {
         let subscriber = FmtSubscriber::builder()
             .with_max_level(Level::INFO)
             .with_target(false)
+            .with_writer(std::io::stderr)
             .compact()
             .finish();
         let _ = tracing::subscriber::set_global_default(subscriber);
@@ -108,27 +125,20 @@ fn main() -> Result<()> {
 
     let client = Client::builder()
         .timeout(Duration::from_secs(args.timeout))
+        .connect_timeout(Duration::from_secs(args.timeout.min(10)))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .resolve("localhost", ([127, 0, 0, 1], 0).into())
         .build()?;
-    if let Some(url) = &args.manifest_url {
-        let url = provider_url(url, args.local_provider)?;
-        let response = client.get(url).send().context("Manifest request failed")?;
-        ensure!(
-            response.status().is_success(),
-            "Manifest HTTP error: {}",
-            response.status()
-        );
-        const MAX_MANIFEST: u64 = 1024 * 1024;
-        let mut bytes = Vec::new();
-        response.take(MAX_MANIFEST + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            !bytes.is_empty() && bytes.len() as u64 <= MAX_MANIFEST,
-            "Invalid manifest size"
-        );
-        fs::create_dir_all(&args.output)?;
-        File::create_new(args.output.join("manifest.json"))?.write_all(&bytes)?;
+    if !args.sync_time.is_empty() {
+        println!("{}", sync_time(&client, &args)?);
+        return Ok(());
+    }
+    let output = args.output.as_deref().context("Missing output directory")?;
+    if !args.manifest_url.is_empty() {
+        let bytes = fetch_manifest(&client, &args)?;
+        fs::create_dir_all(output)?;
+        File::create_new(output.join("manifest.json"))?.write_all(&bytes)?;
         return Ok(());
     }
 
@@ -147,7 +157,7 @@ fn main() -> Result<()> {
     }
 
     // Create output directory
-    fs::create_dir_all(&args.output).context("Failed to create output directory")?;
+    fs::create_dir_all(output).context("Failed to create output directory")?;
 
     // Determine which artifacts to fetch
     let artifacts_to_fetch = match args.artifact.to_lowercase().as_str() {
@@ -209,6 +219,148 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn bounded_get(client: &Client, url: Url, limit: u64, timeout: u64) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(timeout))
+        .send()
+        .map_err(reqwest::Error::without_url)?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "HTTP error: {}",
+        response.status()
+    );
+    let mut bytes = Vec::new();
+    response.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= limit,
+        "Invalid response size"
+    );
+    Ok(bytes)
+}
+
+fn fetch_manifest(client: &Client, args: &Args) -> Result<Vec<u8>> {
+    let mut last_error = anyhow!("No manifest URL");
+    for raw in &args.manifest_url {
+        let request = provider_url(raw, args.local_provider)
+            .and_then(|url| bounded_get(client, url, 1024 * 1024, args.timeout.min(30)));
+        match request {
+            Ok(bytes) => {
+                // Both boot formats have these fields. Skip JSON error
+                // pages, but leave authentication of the bytes to phase-verify.
+                if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|doc| {
+                    doc["manifest_version"].is_u64() && doc["artifacts"].is_object()
+                }) {
+                    return Ok(bytes);
+                }
+                last_error = anyhow!("Invalid manifest JSON");
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error.context("All manifest mirrors failed"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedTime {
+    version: String,
+    utc_epoch: u64,
+    nonce: String,
+    keyid: String,
+    signature: String,
+}
+
+fn verify_time(bytes: &[u8], nonce: &str, keys: &[VerifyingKey], floor: u64) -> Result<u64> {
+    let reply: SignedTime = serde_json::from_slice(bytes)?;
+    ensure!(
+        reply.version == "1" && reply.nonce == nonce,
+        "Invalid time version or nonce"
+    );
+    let epoch = reply.utc_epoch;
+    ensure!(
+        epoch >= floor.max(1_735_689_600),
+        "Signed time below minimum"
+    );
+    let key = keys
+        .iter()
+        .find(|key| key_fingerprint(key.as_bytes()) == reply.keyid)
+        .context("Untrusted time key")?;
+    ensure!(!key.is_weak(), "Weak time key");
+    let signature = Signature::from_slice(&BASE64.decode(reply.signature)?)?;
+    key.verify_strict(
+        format!("phase-time-v1\n{epoch}\n{nonce}").as_bytes(),
+        &signature,
+    )?;
+    Ok(epoch)
+}
+
+fn request_time(client: &Client, mut url: Url, keys: &[VerifyingKey], args: &Args) -> Result<u64> {
+    let mut random = [0; 16];
+    OsRng.try_fill_bytes(&mut random)?;
+    let nonce = hex::encode(random);
+    url.query_pairs_mut().append_pair("nonce", &nonce);
+    let bytes = bounded_get(client, url, 4096, args.timeout.min(10))?;
+    verify_time(&bytes, &nonce, keys, args.min_epoch.unwrap_or_default())
+}
+
+fn time_consensus(mut samples: Vec<(String, u64)>, requested: usize) -> Result<u64> {
+    // Pick the lower median of the largest agreeing window, counting each
+    // host once even if the same host was requested on multiple ports.
+    samples.sort_unstable_by_key(|(_, epoch)| *epoch);
+    let mut best = Vec::new();
+    for (index, (_, start)) in samples.iter().enumerate() {
+        let mut hosts = std::collections::HashSet::new();
+        let mut window = Vec::new();
+        for (host, epoch) in &samples[index..] {
+            if epoch - start > 60 {
+                break;
+            }
+            if hosts.insert(host) {
+                window.push(*epoch);
+            }
+        }
+        if window.len() > best.len() {
+            best = window;
+        }
+    }
+    ensure!(
+        best.len() >= requested.clamp(1, 2),
+        "Insufficient distinct signed time sources agreeing within 60 seconds"
+    );
+    Ok(best[(best.len() - 1) / 2])
+}
+
+fn sync_time(client: &Client, args: &Args) -> Result<u64> {
+    let mut keys = Vec::new();
+    for path in &args.time_key {
+        let raw = fs::read(path)?;
+        let key = VerifyingKey::from_bytes(raw.as_slice().try_into()?)?;
+        ensure!(!key.is_weak(), "Weak time key");
+        keys.push(key);
+    }
+    let mut samples = Vec::new();
+    for raw in &args.sync_time {
+        let url = provider_url(raw, args.local_provider)?;
+        ensure!(
+            url.query().is_none() && url.fragment().is_none(),
+            "Expected a bare time endpoint"
+        );
+        let host = url
+            .host_str()
+            .context("Missing time host")?
+            .trim_end_matches('.');
+        let host = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(ip) => ip.to_canonical().to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        };
+        if let Ok(epoch) = request_time(client, url, &keys, args) {
+            samples.push((host, epoch));
+        }
+    }
+    time_consensus(samples, args.sync_time.len())
+}
+
 fn normalize_hash(value: &str) -> Result<String> {
     let hex = value.strip_prefix("sha256:").unwrap_or(value);
     ensure!(
@@ -219,6 +371,10 @@ fn normalize_hash(value: &str) -> Result<String> {
 }
 
 fn provider_url(value: &str, local: bool) -> Result<Url> {
+    ensure!(
+        !value.contains('\\') && !value.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid provider URL"
+    );
     let url = Url::parse(value)?;
     ensure!(
         url.username().is_empty() && url.password().is_none(),
@@ -253,8 +409,9 @@ fn fetch_artifact(
 ) -> Result<DownloadResult> {
     let hash = normalize_hash(&artifact.hash)?;
     ensure!(artifact.size > 0, "Empty boot artifact");
-    let output_path = args.output.join(name);
-    let hash_path = args.output.join(format!("{}.sha256", name));
+    let output = args.output.as_deref().context("Missing output directory")?;
+    let output_path = output.join(name);
+    let hash_path = output.join(format!("{}.sha256", name));
     let retry_count = args.retry;
     let quiet = args.quiet;
     if !quiet {
@@ -264,65 +421,45 @@ fn fetch_artifact(
         );
     }
 
-    // Try each URL with retry logic
+    // Try every mirror before backing off. A corrupt or unreachable first
+    // mirror must not consume the entire retry budget before failover.
     let mut last_error = None;
-
-    for (url_idx, url) in artifact.urls.iter().enumerate() {
-        let url = match provider_url(url, args.local_provider) {
-            Ok(url) => url,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
+    let mut mirrors = Vec::new();
+    for raw in &artifact.urls {
+        match provider_url(raw, args.local_provider) {
+            Ok(url) => mirrors.push(url),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    ensure!(!mirrors.is_empty(), "No permitted artifact mirror");
+    for attempt in 0..retry_count.max(1) {
+        if attempt > 0 {
+            let delay = 1_u64 << (attempt - 1).min(6);
+            if !quiet {
+                warn!("All mirrors failed, retrying in {delay} seconds");
             }
-        };
-        for attempt in 0..retry_count {
-            if !quiet && attempt > 0 {
-                info!(
-                    "  Retry {}/{} for URL {}",
-                    attempt + 1,
-                    retry_count,
-                    url_idx + 1
-                );
-            }
-
+            std::thread::sleep(Duration::from_secs(delay));
+        }
+        for url in &mirrors {
             match download_and_verify(
-                client,
-                url.clone(),
+                client
+                    .get(url.clone())
+                    .timeout(Duration::from_secs(args.timeout)),
                 &hash,
                 artifact.size,
                 &output_path,
                 quiet,
             ) {
-                Ok(_) => {
-                    // Write hash file
+                Ok(()) => {
                     fs::write(&hash_path, &hash).context("Failed to write .sha256 file")?;
-
                     return Ok(DownloadResult {
                         artifact_name: name.to_string(),
                         size: artifact.size,
                         output_path,
                     });
                 }
-                Err(e) => {
-                    last_error = Some(e);
-                    if attempt < retry_count - 1 {
-                        // Exponential backoff: 2^attempt seconds
-                        let backoff_secs = 2_u64.pow(attempt.min(6));
-                        if !quiet {
-                            warn!("  Download failed, retrying in {} seconds...", backoff_secs);
-                        }
-                        std::thread::sleep(Duration::from_secs(backoff_secs));
-                    }
-                }
+                Err(error) => last_error = Some(error),
             }
-        }
-
-        // If we get here, all retries for this URL failed
-        if !quiet && url_idx < artifact.urls.len() - 1 {
-            warn!(
-                "  All retries failed for URL {}, trying next URL",
-                url_idx + 1
-            );
         }
     }
 
@@ -332,14 +469,16 @@ fn fetch_artifact(
 
 /// Download file and verify hash
 fn download_and_verify(
-    client: &Client,
-    url: Url,
+    request: reqwest::blocking::RequestBuilder,
     expected_hash: &str,
     expected_size: u64,
     output_path: &Path,
     quiet: bool,
 ) -> Result<()> {
-    let mut response = client.get(url).send().context("HTTP request failed")?;
+    let mut response = request
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("HTTP request failed")?;
 
     if !response.status().is_success() {
         return Err(anyhow!("HTTP error: {}", response.status()));
@@ -436,6 +575,76 @@ fn copy_verified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_time_binds_exact_nonce_epoch_and_pinned_key() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signer = SigningKey::from_bytes(&rand::random());
+        let keys = [signer.verifying_key()];
+        let nonce = "ab".repeat(16);
+        let signed = |epoch: u64| {
+            let message = format!("phase-time-v1\n{epoch}\n{nonce}");
+            serde_json::json!({
+                "version":"1", "nonce":nonce, "utc_epoch":epoch,
+                "keyid":key_fingerprint(keys[0].as_bytes()),
+                "signature":BASE64.encode(signer.sign(message.as_bytes()).to_bytes())
+            })
+        };
+        let epoch = 1_735_689_600;
+        let bytes = serde_json::to_vec(&signed(epoch)).unwrap();
+        assert_eq!(verify_time(&bytes, &nonce, &keys, epoch).unwrap(), epoch);
+        assert!(verify_time(&bytes, &"cd".repeat(16), &keys, 0).is_err());
+        assert!(verify_time(&bytes, &nonce, &keys, epoch + 1).is_err());
+        assert!(verify_time(
+            &serde_json::to_vec(&signed(epoch - 1)).unwrap(),
+            &nonce,
+            &keys,
+            0
+        )
+        .is_err());
+        assert!(verify_time(&bytes, &nonce, &[], 0).is_err());
+        let mut changed = signed(epoch);
+        changed["utc_epoch"] = (epoch + 1).into();
+        assert!(verify_time(&serde_json::to_vec(&changed).unwrap(), &nonce, &keys, 0).is_err());
+    }
+
+    #[test]
+    fn time_quorum_requires_two_distinct_hosts_within_sixty_seconds() {
+        let a = ("a.example".to_owned(), 500);
+        let b = ("b.example".to_owned(), 560);
+        assert_eq!(time_consensus(vec![a.clone()], 1).unwrap(), 500);
+        assert!(time_consensus(vec![a.clone()], 2).is_err());
+        assert!(time_consensus(vec![a.clone(), a.clone()], 2).is_err());
+        assert!(time_consensus(vec![a.clone(), ("b.example".into(), 561)], 2).is_err());
+        assert_eq!(time_consensus(vec![b.clone(), a.clone()], 2).unwrap(), 500);
+        assert_eq!(
+            time_consensus(
+                vec![b, a, ("c.example".into(), 530), ("d.example".into(), 900)],
+                4
+            )
+            .unwrap(),
+            530
+        );
+    }
+
+    #[test]
+    fn time_mode_has_no_output_directory_and_requires_pinned_keys() {
+        assert!(
+            Args::try_parse_from(["phase-fetch", "--sync-time", "https://time.example/"]).is_err()
+        );
+        let args = Args::try_parse_from([
+            "phase-fetch",
+            "--sync-time",
+            "https://time.example/",
+            "--time-key",
+            "clock.pub",
+            "--min-epoch",
+            "1800000000",
+        ])
+        .unwrap();
+        assert!(args.output.is_none());
+        assert_eq!(args.min_epoch, Some(1_800_000_000));
+    }
 
     #[test]
     fn bare_and_prefixed_hashes_have_one_representation() {

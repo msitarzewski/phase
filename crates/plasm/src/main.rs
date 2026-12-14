@@ -1,7 +1,9 @@
 #![deny(unsafe_code)]
 
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use clap::{Parser, Subcommand};
+use ed25519_dalek::{Signer, SigningKey};
 use futures_util::StreamExt;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use plasm::{
     network::{
         Discovery, DiscoveryConfig, ExecutionHandler, JobRequest, JobRequirements, PeerCapabilities,
     },
-    provider::{ProviderConfig, ProviderServer},
+    provider::ProviderServer,
     wasm::runtime::{Wasm3Runtime, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MAX_WASM_BYTES},
     worker::{WasmtimeWorker, WorkerSecurityConfig},
 };
@@ -142,6 +144,22 @@ enum Commands {
         /// --bind address peers can reach (not 0.0.0.0 or ::)
         #[arg(long, value_name = "URL", conflicts_with = "no_dht")]
         manifest_url: Option<String>,
+
+        /// Raw 32-byte Ed25519 seed for the nonce-bound /v1/time endpoint.
+        #[arg(long, value_name = "PATH")]
+        time_signing_key: Option<PathBuf>,
+
+        /// Raw 32-byte Ed25519 seed for signing manifest pointers.
+        #[arg(long, value_name = "PATH", conflicts_with = "no_dht")]
+        dht_signing_key: Option<PathBuf>,
+
+        /// Minimum release generation advertised in the signed pointer.
+        #[arg(long, requires = "dht_signing_key", alias = "min-generation")]
+        dht_min_generation: Option<u64>,
+
+        /// Optional sha256:<64 hex> digest of the advertised static manifest.
+        #[arg(long, requires = "dht_signing_key")]
+        dht_manifest_sha256: Option<String>,
 
         /// libp2p listen multiaddr for the DHT node [default: /ip4/<bind>/tcp/0]
         #[arg(long, value_name = "MULTIADDR", conflicts_with = "no_dht")]
@@ -1065,7 +1083,7 @@ fn plan_serve_dht(
 /// Check a URL a provider may publish: http(s), a reachable host, no
 /// credentials or fragment, and short enough for discovery clients.
 fn publishable_manifest_url(raw: &str) -> Result<ServeDhtPlan> {
-    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid manifest URL {raw:?}"))?;
+    let url = reqwest::Url::parse(raw).context("invalid manifest URL")?;
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https"),
         "manifest URL must be http:// or https://"
@@ -1149,16 +1167,14 @@ fn default_dht_listen(bind: &str) -> Result<String> {
 /// Strict bootstrap multiaddr check matching `phase-discover`:
 /// `/ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>` with no extra protocols.
 fn validate_dht_bootstrap(peer: &str) -> Result<()> {
-    let addr: Multiaddr = peer
-        .parse()
-        .with_context(|| format!("invalid --dht-bootstrap multiaddr {peer:?}"))?;
+    let addr: Multiaddr = peer.parse().context("invalid --dht-bootstrap multiaddr")?;
     let mut protocols = addr.iter();
     anyhow::ensure!(
         matches!(protocols.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_)))
             && matches!(protocols.next(), Some(Protocol::Tcp(_)))
             && matches!(protocols.next(), Some(Protocol::P2p(_)))
             && protocols.next().is_none(),
-        "--dht-bootstrap {peer:?} must be /ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>"
+        "--dht-bootstrap must be /ip4|ip6/<addr>/tcp/<port>/p2p/<peer-id>"
     );
     Ok(())
 }
@@ -1397,44 +1413,91 @@ async fn wait_for_http(
     anyhow::bail!("HTTP server did not accept connections within 5s")
 }
 
-/// Publish a fresh `ManifestRecord` under `/phase/<channel>/<arch>/manifest`.
+/// Runtime-only configuration. Never serialize or debug-print a signing seed
+/// as part of the legacy provider settings.
+struct ProviderConfig {
+    http: plasm::provider::ProviderConfig,
+    time_signing_key: Option<[u8; 32]>,
+}
+
+impl ProviderConfig {
+    async fn run(self) -> Result<()> {
+        let server = ProviderServer::new(self.http);
+        let Some(seed) = self.time_signing_key else {
+            return server.run().await;
+        };
+        let key = SigningKey::from_bytes(&seed);
+        phase_artifact_server::server::with_time_signer(
+            key.verifying_key().as_bytes(),
+            move |message| BASE64.encode(key.sign(message).to_bytes()),
+            server.run(),
+        )
+        .await
+    }
+}
+
+fn read_signing_seed(path: &Path, artifacts: &Path, addr_file: Option<&Path>) -> Result<[u8; 32]> {
+    let resolved = std::fs::canonicalize(path)?;
+    anyhow::ensure!(
+        !resolved.starts_with(resolve_existing_ancestor(artifacts)?),
+        "Signing keys must be outside the served artifacts directory"
+    );
+    if let Some(output) = addr_file {
+        anyhow::ensure!(
+            resolved != resolve_existing_ancestor(output)?,
+            "--dht-addr-file would overwrite a signing key"
+        );
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = [0; 32];
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() == 32,
+        "Expected a raw 32-byte Ed25519 signing seed"
+    );
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 async fn publish_serve_manifest(
     discovery: &Discovery,
-    channel: &str,
-    arch: &str,
-    manifest_url: &str,
-    http_addr: &str,
-) -> Result<phase_artifact_server::ManifestRecord> {
-    let record = phase_artifact_server::ManifestRecord::for_manifest_url(
-        channel.to_string(),
-        arch.to_string(),
-        manifest_url.to_string(),
-        http_addr.to_string(),
-        env!("CARGO_PKG_VERSION").to_string(),
-    );
+    record: &mut phase_artifact_server::ManifestRecord,
+    signing_key: Option<&SigningKey>,
+) -> Result<()> {
+    record.created_at = chrono::Utc::now().to_rfc3339();
+    if let Some(key) = signing_key {
+        phase_artifact_server::sign_manifest_record(
+            record,
+            key.verifying_key().as_bytes(),
+            |message| BASE64.encode(key.sign(message).to_bytes()),
+        )?;
+    }
     discovery
         .publish_kad_record(record.key().to_vec(), record.to_bytes()?)
         .await
-        .context("publish DHT manifest record")?;
-    Ok(record)
+        .context("publish DHT manifest record")
 }
 
-/// Re-publish with a new timestamp every half TTL, so discovery clients that
-/// enforce freshness keep accepting the record.
+/// Retry while the routing table warms up, then refresh every half TTL.
 fn spawn_manifest_refresh(
     discovery: Arc<Discovery>,
-    channel: String,
-    arch: String,
-    manifest_url: String,
-    http_addr: String,
+    mut record: phase_artifact_server::ManifestRecord,
+    signing_key: Option<SigningKey>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let start = tokio::time::Instant::now();
         let period = Duration::from_secs(phase_artifact_server::MANIFEST_REFRESH_INTERVAL);
-        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        let mut interval = tokio::time::interval_at(start + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut startup = [5, 30].into_iter();
         loop {
-            interval.tick().await;
+            if let Some(seconds) = startup.next() {
+                tokio::time::sleep_until(start + Duration::from_secs(seconds)).await;
+            } else {
+                interval.tick().await;
+            }
             if let Err(error) =
-                publish_serve_manifest(&discovery, &channel, &arch, &manifest_url, &http_addr).await
+                publish_serve_manifest(&discovery, &mut record, signing_key.as_ref()).await
             {
                 warn!("DHT manifest refresh failed: {error:#}");
             }
@@ -1510,9 +1573,9 @@ async fn main() -> Result<()> {
         // logs name PeerIds and addresses, so they need an explicit RUST_LOG.
         tracing_subscriber::EnvFilter::new("plasmd=info,plasm=info")
     } else if serve && std::env::var_os("RUST_LOG").is_none() {
-        // The provider's DHT node runs libp2p mDNS, which logs every local
-        // interface address at INFO. Keep those out of default serve logs.
-        tracing_subscriber::EnvFilter::new("info,libp2p_mdns=warn")
+        // The transport logs peer identities and interface addresses. Only
+        // enable the metadata-free publication events for boot providers.
+        tracing_subscriber::EnvFilter::new("plasmd=info,phase_net::publication=info")
     } else {
         tracing_subscriber::EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into())
     };
@@ -1744,13 +1807,17 @@ async fn main() -> Result<()> {
             no_dht,
             no_mdns,
             manifest_url,
+            time_signing_key,
+            dht_signing_key,
+            dht_min_generation,
+            dht_manifest_sha256,
             dht_listen,
             dht_bootstrap,
             dht_addr_file,
             dht_identity,
         } => {
             // Build provider config
-            let config = ProviderConfig {
+            let config = plasm::provider::ProviderConfig {
                 enabled: true,
                 bind_addr: bind,
                 port,
@@ -1807,6 +1874,26 @@ async fn main() -> Result<()> {
                 }),
             };
 
+            let load_seed = |path: &Path| {
+                read_signing_seed(path, &config.artifacts_dir, dht_addr_file.as_deref())
+            };
+            let time_signing_key = time_signing_key
+                .as_deref()
+                .map(load_seed)
+                .transpose()
+                .context("load --time-signing-key")?;
+            let dht_signing_key = dht_signing_key
+                .as_deref()
+                .map(load_seed)
+                .transpose()
+                .context("load --dht-signing-key")?
+                .map(|seed| SigningKey::from_bytes(&seed));
+            if let Some(hash) = &dht_manifest_sha256 {
+                anyhow::ensure!(
+                    phase_artifact_server::dht::valid_digest(hash),
+                    "Expected --dht-manifest-sha256 sha256:<64 hex>"
+                );
+            }
             let dht_plan = plan_serve_dht(
                 no_dht,
                 manifest_url.as_deref(),
@@ -1818,6 +1905,7 @@ async fn main() -> Result<()> {
             require_requested_dht(
                 &dht_plan,
                 manifest_url.is_some()
+                    || dht_signing_key.is_some()
                     || dht_listen.is_some()
                     || !dht_bootstrap.is_empty()
                     || dht_addr_file.is_some()
@@ -1941,7 +2029,10 @@ async fn main() -> Result<()> {
             let (record_channel, record_arch) = (config.channel.clone(), config.arch.clone());
 
             // Create and run server
-            let server = ProviderServer::new(config);
+            let server = ProviderConfig {
+                http: config,
+                time_signing_key,
+            };
             let mut http = tokio::spawn(server.run());
 
             let mut refresh = None;
@@ -1953,17 +2044,20 @@ async fn main() -> Result<()> {
                 },
             ) = (&dht_node, &dht_plan)
             {
+                let mut record = phase_artifact_server::ManifestRecord::for_manifest_url(
+                    record_channel,
+                    record_arch,
+                    manifest_url.clone(),
+                    http_addr.clone(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                );
+                record.min_generation = dht_min_generation;
+                record.manifest_sha256 = dht_manifest_sha256;
                 let published = async {
                     // Publish only once the advertised server answers.
                     wait_for_http(&probe.0, probe.1, &mut http).await?;
-                    let record = publish_serve_manifest(
-                        &node.discovery,
-                        &record_channel,
-                        &record_arch,
-                        manifest_url,
-                        http_addr,
-                    )
-                    .await?;
+                    publish_serve_manifest(&node.discovery, &mut record, dht_signing_key.as_ref())
+                        .await?;
                     println!(
                         "DHT record: {} -> {}",
                         String::from_utf8_lossy(record.key().as_ref()),
@@ -1991,10 +2085,8 @@ async fn main() -> Result<()> {
                 }
                 refresh = Some(spawn_manifest_refresh(
                     Arc::clone(&node.discovery),
-                    record_channel,
-                    record_arch,
-                    manifest_url.clone(),
-                    http_addr.clone(),
+                    record,
+                    dht_signing_key,
                 ));
             }
 
@@ -2551,6 +2643,28 @@ mod tests {
 
     fn plan(no_dht: bool, manifest_url: Option<&str>, bind: &str) -> Result<ServeDhtPlan> {
         plan_serve_dht(no_dht, manifest_url, bind, 8080, "stable", "x86_64")
+    }
+
+    #[test]
+    fn signing_seed_is_exactly_32_bytes_and_outside_the_http_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        let outside = dir.path().join("signing.key");
+        let inside = artifacts.join("signing.key");
+        let mut bytes = [0; 33];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        for length in [31, 32, 33] {
+            std::fs::write(&outside, &bytes[..length]).unwrap();
+            assert_eq!(
+                read_signing_seed(&outside, &artifacts, None).is_ok(),
+                length == 32
+            );
+        }
+        std::fs::write(&inside, &bytes[..32]).unwrap();
+        assert!(read_signing_seed(&inside, &artifacts, None).is_err());
+        std::fs::write(&outside, &bytes[..32]).unwrap();
+        assert!(read_signing_seed(&outside, &artifacts, Some(&outside)).is_err());
     }
 
     fn publish(url: &str, http_addr: &str) -> ServeDhtPlan {

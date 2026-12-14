@@ -7,6 +7,9 @@
 //! policy forbids. The provider's Contract A HTTP endpoints are checked on the
 //! same process.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -152,6 +155,272 @@ fn peer_of(multiaddr: &str) -> &str {
     multiaddr.rsplit("/p2p/").next().expect("p2p suffix")
 }
 
+fn key_files(dir: &TempDir, name: &str) -> (String, String) {
+    let key = SigningKey::from_bytes(&rand::random());
+    let seed = dir.path().join(name);
+    let public = seed.with_extension("pub");
+    std::fs::write(&seed, key.to_bytes()).unwrap();
+    std::fs::write(&public, key.verifying_key().to_bytes()).unwrap();
+    (
+        seed.to_str().unwrap().to_owned(),
+        public.to_str().unwrap().to_owned(),
+    )
+}
+
+fn fetch(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_phase-fetch"))
+        .args(["--local-provider", "--timeout", "3"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn signed_pointer_is_visible_on_cold_start_and_after_refresh() {
+    let dir = TempDir::new().unwrap();
+    let (seed, public) = key_files(&dir, "publisher");
+    let (_, wrong) = key_files(&dir, "other");
+    let (provider, bootstrap) =
+        Provider::start_publishing(&["--dht-signing-key", &seed, "--dht-min-generation", "7"]);
+    let probe = |key: &str, generation: &str, timeout: &str| {
+        discover(
+            Some(&bootstrap),
+            &[
+                "--local-provider",
+                "--quiet",
+                "--timeout",
+                timeout,
+                "--require-signed-dht",
+                "--publisher-key",
+                key,
+                "--min-generation",
+                generation,
+            ],
+        )
+    };
+    let expected = provider.url(&format!("/{CHANNEL}/{ARCH}/manifest.json\n"));
+    let first = probe(&public, "7", "5");
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(stdout(&first), expected);
+    for rejected in [probe(&wrong, "7", "3"), probe(&public, "8", "3")] {
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(rejected.stdout.is_empty());
+    }
+    // The two rejection deadlines span the first scheduled refresh.
+    let refreshed = probe(&public, "7", "5");
+    assert!(refreshed.status.success(), "{}", stderr(&refreshed));
+    assert_eq!(stdout(&refreshed), expected);
+    let events = provider.stderr();
+    assert!(events.matches("verified in local store").count() >= 2);
+    assert!(!events.contains(peer_of(&bootstrap)));
+}
+
+#[test]
+fn unsigned_pointer_is_rejected_and_fallback_is_internet_only() {
+    let dir = TempDir::new().unwrap();
+    let (_, public) = key_files(&dir, "publisher");
+    let (_provider, bootstrap) = Provider::start_publishing(&[]);
+    let rejected = discover(
+        Some(&bootstrap),
+        &[
+            "--local-provider",
+            "--quiet",
+            "--timeout",
+            "2",
+            "--require-signed-dht",
+            "--publisher-key",
+            &public,
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    let fallback = "https://boot.example.org/release.json";
+    let start = Instant::now();
+    let result = discover(
+        Some(&bootstrap),
+        &[
+            "--quiet",
+            "--timeout",
+            "1",
+            "--https-fallback",
+            fallback,
+            "--https-fallback",
+            "https://mirror.example.org/release.json",
+        ],
+    );
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(stdout(&result), format!("{fallback}\n"));
+    let local = discover(
+        Some(&bootstrap),
+        &["--local-provider", "--https-fallback", fallback],
+    );
+    assert_eq!(local.status.code(), Some(2));
+    assert!(local.stdout.is_empty());
+}
+
+#[test]
+fn two_time_providers_require_distinct_hosts_and_trusted_responses() {
+    let dir = TempDir::new().unwrap();
+    let (seed_a, public_a) = key_files(&dir, "clock-a");
+    let (seed_b, public_b) = key_files(&dir, "clock-b");
+    let mut a = Provider::start(false, &["--no-dht", "--time-signing-key", &seed_a]);
+    a.wait_for_http();
+    let mut b = Provider::start(false, &["--no-dht", "--time-signing-key", &seed_b]);
+    b.wait_for_http();
+    let first = a.url("/v1/time");
+    let second = format!("http://localhost:{}/v1/time", b.port);
+    let sync = |url: &str, key: &str| {
+        fetch(&[
+            "--sync-time",
+            &first,
+            "--time-key",
+            &public_a,
+            "--sync-time",
+            url,
+            "--time-key",
+            key,
+        ])
+    };
+    let before = chrono::Utc::now().timestamp();
+    let result = sync(&second, &public_b);
+    assert!(result.status.success(), "{}", stderr(&result));
+    let epoch: i64 = stdout(&result).trim().parse().unwrap();
+    assert!((before..=chrono::Utc::now().timestamp()).contains(&epoch));
+    for failed in [
+        sync(&b.url("/v1/time"), &public_b),
+        sync(&second, &public_a),
+    ] {
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+    }
+}
+
+fn delegated_manifest(dir: &TempDir, mut manifest: serde_json::Value) -> Vec<u8> {
+    let root = SigningKey::from_bytes(&rand::random());
+    let release = SigningKey::from_bytes(&rand::random());
+    let id = |key: &SigningKey| {
+        format!(
+            "sha256:{:x}",
+            Sha256::digest(key.verifying_key().as_bytes())
+        )
+    };
+    let now = chrono::Utc::now();
+    let expires = (now + chrono::Duration::hours(1)).to_rfc3339();
+    let mut delegation = serde_json::json!({
+        "version":"1", "role":"release", "key_hex":hex::encode(release.verifying_key().as_bytes()),
+        "keyid":id(&release), "root_keyid":id(&root), "not_before":now.timestamp(),
+        "expires_at":expires, "channels":[CHANNEL], "arches":[ARCH]
+    });
+    delegation.sort_all_objects();
+    let message = format!("phase-delegation-v1\n{delegation}");
+    delegation["signature"] = BASE64
+        .encode(root.sign(message.as_bytes()).to_bytes())
+        .into();
+    std::fs::write(dir.path().join("root.pub"), root.verifying_key().as_bytes()).unwrap();
+    std::fs::write(dir.path().join("delegation.json"), delegation.to_string()).unwrap();
+    manifest["expires_at"] = expires.into();
+    let data = serde_json::to_vec(&manifest).unwrap();
+    let signature = release.sign(&Sha256::digest(&data));
+    manifest["signed"] = serde_json::json!({"data":BASE64.encode(data)});
+    manifest["signatures"] =
+        serde_json::json!([{"keyid":id(&release), "sig":BASE64.encode(signature.to_bytes())}]);
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+#[test]
+fn manifest_and_artifact_mirrors_fail_over_without_leaving_invalid_bytes() {
+    let mut provider = Provider::start(false, &["--no-dht"]);
+    provider.wait_for_http();
+    let dir = TempDir::new().unwrap();
+    let output = dir.path().to_str().unwrap();
+    let path = provider
+        .dir
+        .path()
+        .join("artifacts")
+        .join(CHANNEL)
+        .join(ARCH);
+    let url = |file: &str| provider.url(&format!("/{CHANNEL}/{ARCH}/{file}"));
+    let kernel = b"test kernel bytes";
+    let hash = hex::encode(Sha256::digest(kernel));
+    let artifact = serde_json::json!({
+        "hash":format!("sha256:{hash}"), "size":kernel.len(),
+        "urls":[url("short"), url("corrupt"), url("kernel")]
+    });
+    let manifest = delegated_manifest(
+        &dir,
+        serde_json::json!({
+            "version":"1", "manifest_version":7, "channel":CHANNEL, "arch":ARCH,
+            "artifacts":{"kernel":artifact, "initramfs":artifact}
+        }),
+    );
+    std::fs::write(path.join("short"), b"bad").unwrap();
+    std::fs::write(path.join("corrupt"), vec![b'x'; kernel.len()]).unwrap();
+    std::fs::write(path.join("error.json"), br#"{"error":"unavailable"}"#).unwrap();
+    std::fs::write(path.join("boot.json"), &manifest).unwrap();
+    let response = fetch(&[
+        "--manifest-url",
+        &url("missing.json"),
+        "--manifest-url",
+        &url("short"),
+        "--manifest-url",
+        &url("error.json"),
+        "--manifest-url",
+        &url("boot.json"),
+        "--output",
+        output,
+    ]);
+    assert!(response.status.success(), "{}", stderr(&response));
+    let downloaded = dir.path().join("manifest.json");
+    assert_eq!(std::fs::read(&downloaded).unwrap(), manifest);
+    let verify = |floor: &str| {
+        Command::new(env!("CARGO_BIN_EXE_phase-verify"))
+            .current_dir(dir.path())
+            .args([
+                "--quiet",
+                "--manifest",
+                "manifest.json",
+                "--key",
+                "root.pub",
+                "--delegation",
+                "delegation.json",
+                "--require-expiry",
+                "--min-generation",
+                floor,
+                "--check-version",
+                "cache/version",
+                "--update-version",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(!verify("8").status.success());
+    assert!(!dir.path().join("cache/version").exists());
+    assert!(verify("7").status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cache/version")).unwrap(),
+        "7"
+    );
+    let response = fetch(&[
+        "--manifest",
+        downloaded.to_str().unwrap(),
+        "--artifact",
+        "kernel",
+        "--retry",
+        "1",
+        "--output",
+        output,
+    ]);
+    assert!(response.status.success(), "{}", stderr(&response));
+    assert_eq!(std::fs::read(dir.path().join("kernel")).unwrap(), kernel);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("kernel.sha256")).unwrap(),
+        hash
+    );
+    assert!(!dir.path().join("kernel.tmp").exists());
+}
+
 #[test]
 fn serve_publishes_default_url_and_local_discovery_prints_it_exactly() {
     let (mut provider, bootstrap) = Provider::start_publishing(&[]);
@@ -245,6 +514,7 @@ fn serve_advertises_explicit_https_manifest_for_internet_discovery() {
     let json = discover(Some(&bootstrap), &["--format", "json", "--timeout", "20"]);
     assert!(json.status.success(), "stderr: {}", stderr(&json));
     let result: serde_json::Value = serde_json::from_str(&stdout(&json)).expect("JSON result");
+    assert!(!stderr(&json).contains(peer_of(&bootstrap)));
     assert_eq!(result["manifest_url"], boot_json.as_str());
     assert_eq!(result["key"], format!("/phase/{CHANNEL}/{ARCH}/manifest"));
     assert_eq!(result["record_format"], "manifest_record");
@@ -269,6 +539,12 @@ fn serve_advertises_explicit_https_manifest_for_internet_discovery() {
 fn serve_with_no_dht_keeps_contract_a_and_publishes_nothing() {
     let mut provider = Provider::start(false, &["--no-dht", "--no-mdns"]);
     provider.wait_for_http();
+    assert_eq!(
+        reqwest::blocking::get(provider.url("/v1/time"))
+            .unwrap()
+            .status(),
+        404
+    );
     let status: serde_json::Value = reqwest::blocking::get(provider.url("/status"))
         .expect("status")
         .json()

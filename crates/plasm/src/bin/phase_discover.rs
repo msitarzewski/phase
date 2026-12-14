@@ -18,8 +18,10 @@
 //! the timeout (including when every record found was rejected), 2 for
 //! invalid arguments or no bootstrap peers.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
+use ed25519_dalek::{Signature, VerifyingKey};
 use futures::StreamExt;
 use libp2p::{
     core::{
@@ -38,12 +40,13 @@ use phase_artifact_server::{
 };
 use reqwest::Url;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::Instant;
-use tracing::{info, warn, Level};
+use tracing::{info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 /// Environment fallback for `--bootstrap`: multiaddrs separated by commas or
@@ -90,6 +93,22 @@ struct Args {
     #[arg(long)]
     local_provider: bool,
 
+    /// Require a fresh, signed JSON pointer from the pinned publisher.
+    #[arg(long, requires = "publisher_key")]
+    require_signed_dht: bool,
+
+    /// Ed25519 publisher key (raw, SPKI DER or PEM). Implies --require-signed-dht.
+    #[arg(long, value_name = "PATH")]
+    publisher_key: Option<PathBuf>,
+
+    /// Reject signed pointers without at least this generation.
+    #[arg(long, requires = "publisher_key")]
+    min_generation: Option<u64>,
+
+    /// Internet only. On DHT timeout return the first HTTPS URL for independent verification.
+    #[arg(long, value_name = "URL", conflicts_with = "local_provider")]
+    https_fallback: Vec<String>,
+
     /// Discovery timeout in seconds
     #[arg(short, long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..=3600))]
     timeout: u64,
@@ -128,6 +147,9 @@ struct DiscoverConfig {
     arch: String,
     bootstrap: Vec<(PeerId, Multiaddr)>,
     policy: UrlPolicy,
+    publisher_key: Option<VerifyingKey>,
+    min_generation: Option<u64>,
+    fallback: Option<String>,
     timeout: Duration,
     ephemeral: bool,
     log: bool,
@@ -143,6 +165,7 @@ struct DiscoverBehaviour {
 #[derive(Debug)]
 struct Found {
     manifest: DiscoveredManifest,
+    fallback: bool,
     source_peer: Option<PeerId>,
     local_peer: PeerId,
 }
@@ -196,7 +219,7 @@ fn main() -> ExitCode {
     // Logs go to stderr; stdout carries only the result.
     if !args.quiet {
         let subscriber = FmtSubscriber::builder()
-            .with_max_level(Level::INFO)
+            .with_env_filter("phase_discover=info")
             .with_target(false)
             .with_writer(std::io::stderr)
             .compact()
@@ -255,9 +278,13 @@ fn print_found(args: &Args, config: &DiscoverConfig, found: &Found) -> anyhow::R
                 key: manifest_key_string(&config.channel, &config.arch),
                 manifest_url: url,
                 peer_id: found.local_peer.to_string(),
-                provider_count: 1,
+                provider_count: usize::from(!found.fallback),
                 source_peer: found.source_peer.map(|peer| peer.to_string()),
-                record_format: found.manifest.format_name(),
+                record_format: if found.fallback {
+                    "https_fallback"
+                } else {
+                    found.manifest.format_name()
+                },
                 channel: &config.channel,
                 arch: &config.arch,
                 local_provider: config.policy == UrlPolicy::Local,
@@ -287,6 +314,14 @@ impl DiscoverConfig {
         } else {
             UrlPolicy::Internet
         };
+        let publisher_key = args
+            .publisher_key
+            .as_ref()
+            .map(|path| parse_publisher_key(&std::fs::read(path)?))
+            .transpose()?;
+        for value in &args.https_fallback {
+            validate_fallback(value)?;
+        }
         let bootstrap = raw
             .iter()
             .map(|addr| parse_bootstrap(addr, policy))
@@ -296,11 +331,63 @@ impl DiscoverConfig {
             arch: canonical_arch(&args.arch).to_string(),
             bootstrap,
             policy,
+            publisher_key,
+            min_generation: args.min_generation,
+            fallback: args.https_fallback.first().cloned(),
             timeout: Duration::from_secs(args.timeout),
             ephemeral: args.ephemeral,
             log: !args.quiet,
         })
     }
+}
+
+// RFC 8410 SubjectPublicKeyInfo for Ed25519 has a fixed algorithm identifier
+// without parameters and a 32-byte BIT STRING with no unused bits.
+const ED25519_SPKI: &[u8] = &[0x30, 0x2a, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 0x21, 0];
+
+fn parse_publisher_key(bytes: &[u8]) -> anyhow::Result<VerifyingKey> {
+    let der;
+    let raw = if bytes.len() == 32 {
+        bytes
+    } else {
+        let spki = if bytes.starts_with(b"-----BEGIN") {
+            let body = std::str::from_utf8(bytes)?
+                .trim()
+                .strip_prefix("-----BEGIN PUBLIC KEY-----")
+                .and_then(|s| s.strip_suffix("-----END PUBLIC KEY-----"))
+                .ok_or_else(|| anyhow::anyhow!("Invalid public key PEM"))?;
+            der = BASE64.decode(body.split_ascii_whitespace().collect::<String>())?;
+            &der[..]
+        } else {
+            bytes
+        };
+        spki.strip_prefix(ED25519_SPKI)
+            .ok_or_else(|| anyhow::anyhow!("Expected Ed25519 SPKI"))?
+    };
+    let key = VerifyingKey::from_bytes(raw.try_into()?)?;
+    anyhow::ensure!(!key.is_weak(), "Weak Ed25519 publisher key");
+    Ok(key)
+}
+
+fn validate_fallback(value: &str) -> anyhow::Result<()> {
+    let authority = value
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        value.len() <= phase_artifact_server::dht::MAX_MANIFEST_URL_BYTES
+            && !authority.is_empty()
+            && !authority.contains('@')
+            && !value.contains(['\\', '#'])
+            && !value.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "Invalid HTTPS fallback URL"
+    );
+    let url = check_manifest_url(value, UrlPolicy::Internet).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        url.host().is_some() && url.port() != Some(0),
+        "Invalid fallback authority"
+    );
+    Ok(())
 }
 
 fn split_bootstrap_list(raw: &str) -> Vec<String> {
@@ -348,24 +435,24 @@ fn is_local_multiaddr(addr: &Multiaddr) -> bool {
 fn parse_bootstrap(raw: &str, policy: UrlPolicy) -> anyhow::Result<(PeerId, Multiaddr)> {
     let addr: Multiaddr = raw
         .parse()
-        .map_err(|error| anyhow::anyhow!("invalid bootstrap multiaddr {raw:?}: {error}"))?;
+        .map_err(|_| anyhow::anyhow!("invalid bootstrap multiaddr"))?;
     let mut protocols = addr.iter();
     anyhow::ensure!(
         matches!(protocols.next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))),
-        "bootstrap multiaddr {raw:?} must start with /ip4 or /ip6"
+        "bootstrap multiaddr must start with /ip4 or /ip6"
     );
     anyhow::ensure!(
         matches!(protocols.next(), Some(Protocol::Tcp(_))),
-        "bootstrap multiaddr {raw:?} must use /tcp"
+        "bootstrap multiaddr must use /tcp"
     );
     let peer = match (protocols.next(), protocols.next()) {
         (Some(Protocol::P2p(peer)), None) => peer,
-        _ => anyhow::bail!("bootstrap multiaddr {raw:?} must end with /p2p/<peer-id>"),
+        _ => anyhow::bail!("bootstrap multiaddr must end with /p2p/<peer-id>"),
     };
     if policy == UrlPolicy::Local {
         anyhow::ensure!(
             is_local_multiaddr(&addr),
-            "--local-provider requires loopback or private LAN bootstrap peers (refused {raw:?})"
+            "--local-provider requires loopback or private LAN bootstrap peers"
         );
     }
     Ok((peer, addr))
@@ -454,6 +541,27 @@ fn accept_record(
 ) -> Result<DiscoveredManifest, String> {
     let manifest = decode_manifest_record(value, &config.channel, &config.arch, now)
         .map_err(|rejection| rejection.to_string())?;
+    if let Some(key) = &config.publisher_key {
+        let DiscoveredManifest::Record(record) = &manifest else {
+            return Err("Unsigned plain URL".into());
+        };
+        phase_artifact_server::verify_manifest_record_signature(
+            record,
+            key.as_bytes(),
+            |message, encoded| {
+                let signature = Signature::from_slice(&BASE64.decode(encoded)?)?;
+                key.verify_strict(message, &signature)?;
+                Ok(())
+            },
+        )
+        .map_err(|_| "Invalid or missing DHT publisher signature")?;
+        if config
+            .min_generation
+            .is_some_and(|floor| record.min_generation.is_none_or(|g| g < floor))
+        {
+            return Err("DHT generation below minimum".into());
+        }
+    }
     check_manifest_url(manifest.manifest_url(), config.policy)?;
     Ok(manifest)
 }
@@ -535,7 +643,6 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
         } else {
             info!("Using a fresh session identity");
         }
-        info!("Local peer ID: {local_peer}");
         info!(
             "Looking up {} ({} mode)",
             manifest_key_string(&config.channel, &config.arch),
@@ -544,9 +651,7 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
                 UrlPolicy::Local => "local provider",
             }
         );
-        for (peer, _) in &config.bootstrap {
-            info!("Bootstrap peer: {peer}");
-        }
+        info!("Using {} bootstrap routes", config.bootstrap.len());
     }
 
     let mut query = Some(start_lookup(&mut swarm, config, &key));
@@ -564,6 +669,14 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
         tokio::select! {
             biased;
             () = &mut timeout => {
+                if let (UrlPolicy::Internet, Some(url)) = (config.policy, &config.fallback) {
+                    return Ok(Found {
+                        manifest: DiscoveredManifest::PlainUrl(url.clone()),
+                        fallback: true,
+                        source_peer: None,
+                        local_peer,
+                    });
+                }
                 return Err(DiscoverError::Timeout {
                     secs: config.timeout.as_secs(),
                     rejected,
@@ -607,6 +720,7 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
                                 Ok(manifest) => {
                                     return Ok(Found {
                                         manifest,
+                                        fallback: false,
                                         source_peer: found.peer,
                                         local_peer,
                                     });
@@ -624,8 +738,8 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
                             }
                         }
                     }
-                    QueryResult::GetRecord(Err(error)) if config.log => {
-                        warn!("DHT lookup: {error}");
+                    QueryResult::GetRecord(Err(_)) if config.log => {
+                        warn!("DHT lookup did not return a record");
                     }
                     _ => {}
                 }
@@ -641,13 +755,8 @@ async fn discover(config: &DiscoverConfig) -> Result<Found, DiscoverError> {
 
 fn log_swarm_event(event: &SwarmEvent<DiscoverBehaviourEvent>) {
     match event {
-        SwarmEvent::ConnectionEstablished { peer_id, .. } => info!("Connected to: {peer_id}"),
-        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-            warn!(
-                "Dial failed ({}): {error}",
-                peer_id.map(|p| p.to_string()).unwrap_or_default()
-            );
-        }
+        SwarmEvent::ConnectionEstablished { .. } => info!("Connected to discovery peer"),
+        SwarmEvent::OutgoingConnectionError { .. } => warn!("Discovery dial failed"),
         _ => {}
     }
 }
@@ -673,6 +782,9 @@ mod tests {
             arch: "x86_64".to_string(),
             bootstrap: Vec::new(),
             policy,
+            publisher_key: None,
+            min_generation: None,
+            fallback: None,
             timeout: Duration::from_secs(1),
             ephemeral: true,
             log: false,
@@ -689,6 +801,101 @@ mod tests {
         )
         .to_bytes()
         .unwrap()
+    }
+
+    #[test]
+    fn signed_pointers_bind_publisher_url_generation_and_expiry() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&rand::random());
+        let public = key.verifying_key();
+        let mut cfg = config(UrlPolicy::Internet);
+        cfg.publisher_key = Some(public);
+        cfg.min_generation = Some(3);
+        let url = "https://boot.example.org/boot.json";
+        let unsigned = json_record("stable", "x86_64", url);
+        let now = Utc::now();
+        assert!(accept_record(url.as_bytes(), &cfg, now).is_err());
+        assert!(accept_record(&unsigned, &cfg, now).is_err());
+        let mut record = ManifestRecord::from_bytes(&unsigned).unwrap();
+        let sign = |r: &mut ManifestRecord| {
+            phase_artifact_server::sign_manifest_record(r, public.as_bytes(), |bytes| {
+                BASE64.encode(key.sign(bytes).to_bytes())
+            })
+            .unwrap();
+        };
+        sign(&mut record);
+        assert!(accept_record(&record.to_bytes().unwrap(), &cfg, now).is_err());
+        record.min_generation = Some(3);
+        sign(&mut record);
+        let bytes = record.to_bytes().unwrap();
+        assert_eq!(
+            accept_record(&bytes, &cfg, now).unwrap().manifest_url(),
+            url
+        );
+        assert!(accept_record(&bytes, &cfg, now + chrono::Duration::hours(1)).is_err());
+        cfg.min_generation = Some(4);
+        assert!(accept_record(&bytes, &cfg, now).is_err());
+        cfg.min_generation = None;
+        record.manifest_url.push_str("/changed");
+        assert!(accept_record(&record.to_bytes().unwrap(), &cfg, now).is_err());
+        cfg.publisher_key = Some(SigningKey::from_bytes(&rand::random()).verifying_key());
+        assert!(accept_record(&bytes, &cfg, now).is_err());
+    }
+
+    #[test]
+    fn publisher_keys_accept_raw_der_pem_and_reject_weak_or_wrong_algorithm() {
+        let public = ed25519_dalek::SigningKey::from_bytes(&rand::random()).verifying_key();
+        let mut der = [ED25519_SPKI, public.as_bytes()].concat();
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            BASE64.encode(&der)
+        );
+        for bytes in [public.as_bytes().as_slice(), &der, pem.as_bytes()] {
+            assert_eq!(parse_publisher_key(bytes).unwrap(), public);
+        }
+        der[8] ^= 1;
+        assert!(parse_publisher_key(&der).is_err());
+        assert!(parse_publisher_key(&[0; 32]).is_err());
+        assert!(Args::try_parse_from(["phase-discover", "--require-signed-dht"]).is_err());
+    }
+
+    #[test]
+    fn fallback_validates_every_url_and_never_combines_with_local_mode() {
+        let ok = "https://boot.example.org/boot.json";
+        let parsed = args(&[
+            "--https-fallback",
+            ok,
+            "--https-fallback",
+            "https://other.example.org/",
+        ]);
+        assert_eq!(
+            DiscoverConfig::from_args(&parsed, None)
+                .unwrap()
+                .fallback
+                .as_deref(),
+            Some(ok)
+        );
+        assert!(Args::try_parse_from([
+            "phase-discover",
+            "--local-provider",
+            "--https-fallback",
+            ok
+        ])
+        .is_err());
+        for bad in [
+            "http://boot.example.org/",
+            "https:boot.example.org",
+            "https:///boot.example.org",
+            "https://@boot.example.org",
+            "https://user@boot.example.org",
+            "https://a\nb.example.org/",
+            "https://boot.example.org/a b",
+            "https://boot.example.org:0",
+            "https://boot.example.org/#x",
+        ] {
+            let parsed = args(&["--https-fallback", ok, "--https-fallback", bad]);
+            assert!(DiscoverConfig::from_args(&parsed, None).is_err());
+        }
     }
 
     /// Same vectors as `phase_fetch::tests::https_is_default_and_lan_is_explicit`,

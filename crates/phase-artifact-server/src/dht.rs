@@ -18,10 +18,11 @@
 //! policy. Trust comes from the signed manifest the URL serves, which the boot
 //! client verifies before it uses a single byte.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use libp2p::kad::RecordKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// DHT record advertising a Phase Boot manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,14 @@ pub struct ManifestRecord {
     pub created_at: String,
     /// Record TTL in seconds.
     pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_keyid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Default TTL for manifest records (1 hour).
@@ -94,6 +103,10 @@ impl ManifestRecord {
             manifest_version,
             created_at: Utc::now().to_rfc3339(),
             ttl_secs: DEFAULT_MANIFEST_TTL,
+            manifest_sha256: None,
+            min_generation: None,
+            publisher_keyid: None,
+            signature: None,
         }
     }
 
@@ -120,10 +133,10 @@ impl ManifestRecord {
         serde_json::from_slice(bytes).context("Failed to deserialize manifest record")
     }
 
-    /// Check that the record is fresh at `now`: a TTL within
-    /// `1..=MAX_MANIFEST_TTL` and an RFC 3339 `created_at` no more than
-    /// [`MAX_RECORD_CLOCK_SKEW_SECS`] in the future or older than the TTL
-    /// plus that skew.
+    /// Enforce a TTL within `1..=MAX_MANIFEST_TTL`. Signed pointers expire
+    /// exactly at the deadline and tolerate 60s of forward clock skew.
+    /// Legacy unsigned records retain [`MAX_RECORD_CLOCK_SKEW_SECS`] in
+    /// both directions for boot clients without a synchronized clock.
     pub fn check_fresh_at(&self, now: DateTime<Utc>) -> Result<(), RecordRejection> {
         if self.ttl_secs == 0 || self.ttl_secs > MAX_MANIFEST_TTL {
             return Err(RecordRejection::TtlOutOfRange {
@@ -134,6 +147,19 @@ impl ManifestRecord {
             .map_err(|_| RecordRejection::BadTimestamp)?
             .with_timezone(&Utc);
         let age = now.signed_duration_since(created).num_seconds();
+        // Signed pointers have a hard expiration. Keep the legacy RTC
+        // allowance only for peers that publish unsigned records.
+        if self.signature.is_some() {
+            if age < -60 {
+                return Err(RecordRejection::FromFuture { secs: -age });
+            }
+            if age >= self.ttl_secs as i64 {
+                return Err(RecordRejection::Expired {
+                    secs: age - self.ttl_secs as i64,
+                });
+            }
+            return Ok(());
+        }
         let skew = MAX_RECORD_CLOCK_SKEW_SECS as i64;
         if age < -skew {
             return Err(RecordRejection::FromFuture { secs: -age });
@@ -151,6 +177,66 @@ impl ManifestRecord {
     pub fn is_expired(&self) -> bool {
         self.check_fresh_at(Utc::now()).is_err()
     }
+}
+
+/// Full SHA-256 fingerprint of the raw Ed25519 public key.
+pub fn key_fingerprint(public_key: &[u8; 32]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(public_key)))
+}
+
+/// Domain-separated unsigned JSON. Sort explicitly even when another
+/// workspace member enables serde_json's preserve_order feature.
+pub fn canonical_signed_bytes(domain: &[u8], value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut value = serde_json::to_value(value)?;
+    value
+        .as_object_mut()
+        .context("Expected a signed object")?
+        .remove("signature");
+    value.sort_all_objects();
+    let mut bytes = domain.to_vec();
+    serde_json::to_writer(&mut bytes, &value)?;
+    Ok(bytes)
+}
+
+const MANIFEST_DOMAIN: &[u8] = b"phase-dht-manifest-v1\n";
+
+// DHT v1 specifies the literal sha256:<pub_hex> wire identifier. Always
+// derive it from the pinned public key, never use a record as a trust anchor.
+fn publisher_keyid(public_key: &[u8; 32]) -> String {
+    format!("sha256:{}", hex::encode(public_key))
+}
+
+/// The caller supplies an Ed25519 signer returning standard Base64. The
+/// provider retains its private key and can re-sign on every TTL refresh.
+pub fn sign_manifest_record(
+    record: &mut ManifestRecord,
+    public_key: &[u8; 32],
+    sign: impl FnOnce(&[u8]) -> String,
+) -> Result<()> {
+    record.publisher_keyid = Some(publisher_keyid(public_key));
+    record.signature = Some(sign(&canonical_signed_bytes(MANIFEST_DOMAIN, record)?));
+    Ok(())
+}
+
+/// Bind the key ID and all pointer fields before passing the exact signed
+/// bytes and Base64 signature to the caller's strict Ed25519 verifier.
+pub fn verify_manifest_record_signature(
+    record: &ManifestRecord,
+    public_key: &[u8; 32],
+    verify_strict: impl FnOnce(&[u8], &str) -> Result<()>,
+) -> Result<()> {
+    let signature = record.signature.as_deref().context("Unsigned DHT record")?;
+    ensure!(
+        record.publisher_keyid.as_deref() == Some(&publisher_keyid(public_key)),
+        "DHT publisher key mismatch"
+    );
+    verify_strict(&canonical_signed_bytes(MANIFEST_DOMAIN, record)?, signature)
+}
+
+/// Check a tagged SHA-256 digest before publishing or accepting a record.
+pub fn valid_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:")
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Canonical spelling of an architecture in DHT keys. Phase Boot calls
@@ -187,6 +273,10 @@ pub fn validate_dht_label(kind: &str, value: &str) -> Result<()> {
 
 /// A manifest pointer decoded from a `/phase/<channel>/<arch>/manifest` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the public Record(ManifestRecord) API and avoid a heap allocation for each decoded pointer"
+)]
 pub enum DiscoveredManifest {
     /// A JSON [`ManifestRecord`], as published by `plasmd serve`.
     Record(ManifestRecord),
@@ -299,6 +389,23 @@ pub fn decode_manifest_record(
         });
     }
     check_url_text(&record.manifest_url)?;
+    if record
+        .manifest_sha256
+        .iter()
+        .chain(&record.publisher_keyid)
+        .any(|s| !valid_digest(s))
+    {
+        return Err(RecordRejection::Malformed("invalid SHA-256 field".into()));
+    }
+    // Never silently discard extra, unauthenticated fields in a signed record.
+    if record.signature.is_some()
+        && serde_json::from_str::<serde_json::Value>(text).ok()
+            != serde_json::to_value(&record).ok()
+    {
+        return Err(RecordRejection::Malformed(
+            "unexpected signed fields".into(),
+        ));
+    }
     record.check_fresh_at(now)?;
     Ok(DiscoveredManifest::Record(record))
 }
@@ -399,11 +506,74 @@ mod tests {
             manifest_version: "0.1.0".to_string(),
             created_at: created_at.to_rfc3339(),
             ttl_secs,
+            manifest_sha256: None,
+            min_generation: None,
+            publisher_keyid: None,
+            signature: None,
         }
     }
 
     fn decode(bytes: &[u8]) -> Result<DiscoveredManifest, RecordRejection> {
         decode_manifest_record(bytes, "stable", "x86_64", Utc::now())
+    }
+
+    #[test]
+    fn signed_fields_are_canonical_and_expire_without_legacy_grace() {
+        use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+        let now = Utc::now();
+        let mut record = record_at(now, 60);
+        let unsigned = record.to_bytes().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&unsigned)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            7
+        );
+        let rng = ring::rand::SystemRandom::new();
+        let key =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let public: &[u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        // Exercise the signing hooks independently of the CLI's Base64 codec.
+        let check = |pointer: &ManifestRecord| {
+            verify_manifest_record_signature(pointer, public, |message, encoded| {
+                UnparsedPublicKey::new(&ED25519, public)
+                    .verify(message, &hex::decode(encoded)?)
+                    .map_err(|_| anyhow::anyhow!("Invalid signature"))
+            })
+        };
+        assert!(check(&record).is_err());
+        record.min_generation = Some(5);
+        record.manifest_sha256 = Some(format!("sha256:{}", "a".repeat(64)));
+        sign_manifest_record(&mut record, public, |bytes| {
+            assert!(bytes.starts_with(b"phase-dht-manifest-v1\n{\"arch\":"));
+            assert!(!String::from_utf8_lossy(bytes).contains("\"signature\""));
+            hex::encode(key.sign(bytes))
+        })
+        .unwrap();
+        check(&record).unwrap();
+        assert_eq!(
+            record.publisher_keyid,
+            Some(format!("sha256:{}", hex::encode(public)))
+        );
+        let bytes = record.to_bytes().unwrap();
+        assert!(decode(&bytes).is_ok());
+        assert!(decode_manifest_record(
+            &bytes,
+            "stable",
+            "x86_64",
+            now + chrono::Duration::seconds(60)
+        )
+        .is_err());
+        let mut changed = serde_json::to_value(&record).unwrap();
+        changed["extra"] = true.into();
+        assert!(decode(&serde_json::to_vec(&changed).unwrap()).is_err());
+        record.min_generation = Some(4);
+        assert!(check(&record).is_err());
+        record.manifest_sha256 = Some("bad".into());
+        assert!(decode(&record.to_bytes().unwrap()).is_err());
     }
 
     #[test]
