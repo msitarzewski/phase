@@ -5569,6 +5569,7 @@ pub fn run() {
             usb_boot::discover_local_boot_images,
             usb_boot::list_boot_usb_drives,
             usb_boot::pick_boot_usb_image,
+            usb_boot::download_verified_boot_image,
             usb_boot::inspect_boot_usb_image,
             usb_boot::write_boot_usb_image,
         ])

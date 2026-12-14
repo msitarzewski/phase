@@ -18,22 +18,38 @@
 //!   immediately before opening the raw block device (eliminating TOCTOU drive
 //!   swap races), then performs a byte-exact SHA-256 readback check.
 
+#![deny(unsafe_code)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::{require_main_window, AppController};
+use crate::{
+    decode_release_sums_signature, ensure_private_dir, read_bounded_reqwest_bytes,
+    require_main_window, AppController,
+};
 
 const SECTOR_SIZE: u64 = 512;
 const MIN_BOOT_IMAGE_BYTES: u64 = 1024 * 1024; // 1 MiB
 const MAX_BOOT_IMAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const IMAGE_NAME: &str = "phase-boot-x86_64-usb.img";
+const IMAGE_MIRRORS: [&str; 2] = [
+    "https://boot.phasebased.net/stable/x86_64/phase-boot-x86_64-usb.img",
+    "https://eu.boot.phasebased.net/stable/x86_64/phase-boot-x86_64-usb.img",
+];
+// A separate build-time trust anchor. Never learn a key from the mirror or the WebView.
+const PHASE_BOOT_RELEASE_PUBKEY_HEX: Option<&str> =
+    option_env!("PHASE_BOOT_RELEASE_ED25519_PUBKEY");
 const DEFAULT_MAX_USB_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 
 /// EFI System Partition Type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) in GPT mixed-endian layout.
@@ -49,7 +65,7 @@ impl WriteLockGuard {
     fn acquire() -> Result<Self> {
         USB_WRITE_IN_PROGRESS
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| anyhow!("A USB boot image write is already in progress."))?;
+            .map_err(|_| anyhow!("A USB image download or write is already in progress."))?;
         Ok(Self)
     }
 }
@@ -118,13 +134,260 @@ pub struct LocalBootImageCandidate {
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, percent: Option<u8>) {
     let _ = app.emit_to(
         "main",
-        "lucid-boot-usb-progress",
+        "usb-boot-progress",
         BootUsbProgressEvent {
             stage: stage.to_owned(),
             message: message.into(),
             percent,
         },
     );
+}
+
+fn release_key(pin: Option<&str>) -> Result<[u8; 32]> {
+    let pin = pin.context(
+        "Verified downloads are unavailable in this build. Use a release with a pinned Phase Boot key or choose a trusted local image.",
+    )?;
+    let mut key = [0; 32];
+    hex::decode_to_slice(pin.trim(), &mut key).context("Invalid Phase Boot release public key.")?;
+    if key[0] <= 1 && key[1..].iter().all(|&byte| byte == 0) {
+        bail!("Invalid Phase Boot release public key.");
+    }
+    Ok(key)
+}
+
+fn parse_image_checksum(bytes: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(bytes).context("Invalid SHA-256 checksum file.")?;
+    let mut fields = text.split_ascii_whitespace();
+    let digest = fields.next().context("Empty SHA-256 checksum file.")?;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || fields
+            .next()
+            .is_some_and(|name| name.strip_prefix('*').unwrap_or(name) != IMAGE_NAME)
+        || fields.next().is_some()
+    {
+        bail!("Expected one SHA-256 checksum for the Phase Boot image.");
+    }
+    Ok(digest.to_ascii_lowercase())
+}
+
+fn verify_image_signature(key: &[u8; 32], sha256_hex: &str, signature: &[u8]) -> Result<()> {
+    let signature = decode_release_sums_signature(signature)
+        .map_err(|_| anyhow!("Invalid Phase Boot Ed25519 signature format."))?;
+    let message = format!("phase-boot-usb-v1\n{sha256_hex}");
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(message.as_bytes(), &signature)
+        .map_err(|_| anyhow!("Phase Boot Ed25519 signature verification failed."))
+}
+
+fn mirror_url(image: &str, suffix: &str) -> Result<url::Url> {
+    if !image.starts_with("https://")
+        || !IMAGE_MIRRORS.contains(&image)
+        || !matches!(suffix, "" | ".sha256" | ".sig")
+    {
+        bail!("Only pinned Phase Boot HTTPS mirrors are allowed.");
+    }
+    Ok(url::Url::parse(&format!("{image}{suffix}"))?)
+}
+
+fn check_download_size(size: u64) -> Result<()> {
+    if size > MAX_DOWNLOAD_BYTES {
+        bail!("Phase Boot download exceeds the 512 MiB limit.");
+    }
+    Ok(())
+}
+
+async fn stream_image(
+    mut response: reqwest::Response,
+    path: PathBuf,
+    mut progress: impl FnMut(u64, Option<u8>),
+) -> Result<(TempPathGuard, String)> {
+    let length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .map(|value| value.to_str()?.parse::<u64>().map_err(anyhow::Error::from))
+        .transpose()
+        .context("Invalid boot image length.")?
+        .or_else(|| response.content_length());
+    if let Some(size) = length {
+        check_download_size(size)?;
+        if size < MIN_BOOT_IMAGE_BYTES {
+            bail!("Phase Boot image is too small.");
+        }
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options
+        .open(&path)
+        .await
+        .context("Cannot create a private boot image file.")?;
+    let guard = TempPathGuard(path);
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut total = 0;
+    let mut last_report = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("Image download interrupted.")?
+    {
+        total += chunk.len() as u64;
+        check_download_size(total)?;
+        writer
+            .write_all(&chunk)
+            .await
+            .context("Cannot save the boot image. Check available disk space.")?;
+        hasher.update(&chunk);
+        if total - last_report >= 1024 * 1024 {
+            progress(total, length.map(|n| (total * 90 / n).min(90) as u8));
+            last_report = total;
+        }
+    }
+    if length.is_some_and(|size| size != total) {
+        bail!("Downloaded image size does not match the advertised length.");
+    }
+    writer.flush().await?;
+    writer.get_ref().sync_all().await?;
+    Ok((guard, hex::encode(hasher.finish().as_ref())))
+}
+
+fn inspect_and_publish(
+    temp: TempPathGuard,
+    destination: &Path,
+    digest: &str,
+) -> Result<BootImageInspection> {
+    let mut image = inspect_boot_image_file(&temp.0)?;
+    if !image.valid_gpt_uefi {
+        bail!("Downloaded image failed GPT UEFI inspection.");
+    }
+    if image.sha256 != digest {
+        bail!("Boot image changed during verification.");
+    }
+    image.path = validate_image_path_chars(destination)?;
+    image.file_name = IMAGE_NAME.to_owned();
+    fs::rename(&temp.0, destination).context("Cannot save the verified boot image.")?;
+    Ok(image)
+}
+
+async fn download_from_mirror<
+    F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+>(
+    image: &str,
+    dir: &Path,
+    key: &[u8; 32],
+    get: &impl Fn(url::Url) -> F,
+    report: &impl Fn(&str, &str, Option<u8>),
+) -> Result<BootImageInspection> {
+    let fetch = async |suffix: &str| -> Result<reqwest::Response> {
+        let response = get(mirror_url(image, suffix)?)
+            .await
+            .context("Cannot reach the Phase Boot mirror. Check your connection.")?;
+        if response.status() != reqwest::StatusCode::OK {
+            bail!(
+                "The image or its verification files may not be published yet (HTTP {}).",
+                response.status().as_u16()
+            );
+        }
+        Ok(response)
+    };
+    let checksum = fetch(".sha256").await?;
+    let expected = parse_image_checksum(&read_bounded_reqwest_bytes(checksum, 1024).await?)?;
+    let sig = fetch(".sig").await?;
+    let signature = read_bounded_reqwest_bytes(sig, 1024).await?;
+    let response = fetch("").await?;
+    let path = dir.join(format!(".{}.part", uuid::Uuid::new_v4()));
+    let (temp, digest) = stream_image(response, path, |bytes, percent| {
+        report(
+            "download",
+            &format!("Downloading x86_64 image… {} MiB", bytes / (1024 * 1024)),
+            percent,
+        );
+    })
+    .await?;
+
+    report("sha256", "Checking SHA-256 checksum…", Some(92));
+    if digest != expected {
+        bail!("Phase Boot image SHA-256 checksum mismatch.");
+    }
+    report("ed25519", "Verifying Ed25519 release signature…", Some(95));
+    verify_image_signature(key, &digest, &signature)?;
+    report(
+        "inspect",
+        "Checking GPT, EFI partition and saved image…",
+        Some(97),
+    );
+    let destination = dir.join(IMAGE_NAME);
+    tokio::task::spawn_blocking(move || inspect_and_publish(temp, &destination, &digest))
+        .await
+        .context("Boot image inspection interrupted.")?
+}
+
+async fn try_image_mirrors<F: std::future::Future<Output = reqwest::Result<reqwest::Response>>>(
+    dir: &Path,
+    key: &[u8; 32],
+    get: impl Fn(url::Url) -> F,
+    report: impl Fn(&str, &str, Option<u8>),
+) -> Result<BootImageInspection> {
+    let mut failures = Vec::new();
+    for mirror in IMAGE_MIRRORS {
+        let message = if failures.is_empty() {
+            "Contacting Phase Boot…"
+        } else {
+            "Trying the second Phase Boot mirror…"
+        };
+        report("download", message, Some(0));
+        match download_from_mirror(mirror, dir, key, &get, &report).await {
+            Ok(result) => return Ok(result),
+            Err(err) => failures.push(err.to_string()),
+        }
+    }
+    failures.dedup();
+    bail!("No verified image available. {}", failures.join(" "))
+}
+
+async fn download_latest(app: &AppHandle, state_dir: &Path) -> Result<BootImageInspection> {
+    let key = release_key(PHASE_BOOT_RELEASE_PUBKEY_HEX)?;
+    let dir = state_dir.join("boot-images");
+    if dir.is_symlink() {
+        bail!("The private boot image directory must not be a symbolic link.");
+    }
+    ensure_private_dir(&dir)?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(15 * 60))
+        .build()?;
+    try_image_mirrors(
+        &dir,
+        &key,
+        |url| client.get(url).send(),
+        |stage, message, percent| emit_progress(app, stage, message, percent),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn download_verified_boot_image(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<BootImageInspection, String> {
+    require_main_window(&window)?;
+    let _guard = WriteLockGuard::acquire().map_err(|e| e.to_string())?;
+    let image = download_latest(&app, &ctrl.state_dir)
+        .await
+        .map_err(|err| {
+            let message = err.to_string();
+            emit_progress(&app, "error", &message, None);
+            message
+        })?;
+    emit_progress(&app, "verified", "Phase Boot image verified.", Some(100));
+    Ok(image)
 }
 
 /// Pure-Rust IEEE 802.3 CRC32 (matches GPT header and partition array checksums).
@@ -981,6 +1244,56 @@ fn format_macos_elevated_write_error(stderr: &str) -> String {
     )
 }
 
+// Probe only the selected disk's mounted volumes from the foreground app.
+// Raw device access normally requires root, even when TCC allows this app.
+#[cfg(any(target_os = "macos", test))]
+fn check_volume_access(
+    plist: &str,
+    mut probe: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let tag = "<key>MountPoint</key>";
+    for (pos, _) in plist.match_indices(tag) {
+        let Some(PlistValue::Str(mount)) = extract_plist_value(&plist[pos..], "MountPoint") else {
+            bail!("Could not determine the USB mount point. Reconnect the drive and retry.");
+        };
+        if mount.is_empty() {
+            continue;
+        }
+        let path = Path::new(&mount);
+        if !path.is_absolute() || path == Path::new("/") {
+            bail!("Refused unexpected USB mount point.");
+        }
+        if let Err(err) = probe(path) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                bail!("macOS blocked access to this USB drive. Allow LUCID under System Settings → Privacy & Security → Files and Folders → Removable Volumes, then reopen LUCID and retry. No data was written.");
+            }
+            return Err(err)
+                .context("Cannot read the mounted USB volume. Reconnect the drive and retry.");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn preflight_macos_volumes(drive: &UsbDriveInfo) -> Result<()> {
+    let output = Command::new("/usr/sbin/diskutil")
+        .args(["list", "-plist", &drive.device])
+        .output()
+        .await
+        .context("Cannot list the selected USB drive's volumes.")?;
+    if !output.status.success() {
+        bail!("Cannot inspect USB volumes. Reconnect the drive and retry.");
+    }
+    let plist = String::from_utf8(output.stdout)?;
+    tokio::task::spawn_blocking(move || {
+        check_volume_access(&plist, |path| {
+            fs::read_dir(path)?.next().transpose()?;
+            Ok(())
+        })
+    })
+    .await?
+}
+
 async fn run_elevated_write_platform(
     app: &AppHandle,
     state_dir: &Path,
@@ -990,6 +1303,13 @@ async fn run_elevated_write_platform(
 ) -> Result<(String, bool)> {
     #[cfg(target_os = "macos")]
     {
+        emit_progress(
+            app,
+            "preflight",
+            "Checking removable volume access…",
+            Some(15),
+        );
+        preflight_macos_volumes(drive).await?;
         // Stage the image inside LUCID's own private state directory so the
         // elevated osascript child never trips macOS TCC on ~/Downloads or ~/Desktop.
         let state_dir_owned = state_dir.to_path_buf();
@@ -1314,6 +1634,7 @@ pub async fn write_boot_usb_image(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
     image_path: String,
+    expected_sha256: String,
     device: String,
     confirm_short_id: String,
     allow_large: Option<bool>,
@@ -1342,6 +1663,12 @@ pub async fn write_boot_usb_image(
             .unwrap_or_else(|| "Selected image failed GPT UEFI validation.".to_owned());
         emit_progress(&app, "error", &msg, None);
         return Err(msg);
+    }
+
+    if image.sha256 != expected_sha256 {
+        let msg = "The selected image has changed. Choose or download it again before writing.";
+        emit_progress(&app, "error", msg, None);
+        return Err(msg.to_owned());
     }
 
     let drives = list_eligible_drives_platform(allow_large)
@@ -1425,6 +1752,201 @@ pub async fn write_boot_usb_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn new_signer() -> Ed25519KeyPair {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn image_signature_binds_domain_digest_and_release_key() {
+        let signer = new_signer();
+        let public = release_key(Some(&hex::encode(signer.public_key()))).unwrap();
+        let wrong_key = new_signer().public_key().as_ref().try_into().unwrap();
+        let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, b"release").as_ref());
+        let sig = signer.sign(format!("phase-boot-usb-v1\n{hash}").as_bytes());
+        verify_image_signature(&public, &hash, sig.as_ref()).unwrap();
+        verify_image_signature(&public, &hash, hex::encode(sig.as_ref()).as_bytes()).unwrap();
+        assert!(verify_image_signature(&public, &"0".repeat(64), sig.as_ref()).is_err());
+        assert!(verify_image_signature(&wrong_key, &hash, sig.as_ref()).is_err());
+        let unprefixed = signer.sign(hash.as_bytes());
+        assert!(verify_image_signature(&public, &hash, unprefixed.as_ref()).is_err());
+        assert!(release_key(None).is_err());
+        assert!(release_key(Some(&"0".repeat(64))).is_err());
+        assert!(release_key(Some("abcd")).is_err());
+    }
+
+    #[test]
+    fn image_checksum_rejects_ambiguous_or_unrelated_entries() {
+        let hash = "ab".repeat(32);
+        let sums = format!("{}  {IMAGE_NAME}\n", hash.to_ascii_uppercase());
+        assert_eq!(parse_image_checksum(sums.as_bytes()).unwrap(), hash);
+        assert_eq!(parse_image_checksum(hash.as_bytes()).unwrap(), hash);
+        for invalid in [
+            sums.repeat(2),
+            format!("{hash} other.img"),
+            "z".repeat(64),
+            "ab".to_owned(),
+        ] {
+            assert!(parse_image_checksum(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_pinned_https_image_and_sidecars_are_allowed() {
+        for mirror in IMAGE_MIRRORS {
+            for suffix in ["", ".sha256", ".sig"] {
+                assert_eq!(
+                    mirror_url(mirror, suffix).unwrap().as_str(),
+                    format!("{mirror}{suffix}")
+                );
+            }
+            assert!(mirror_url(&mirror.replace("https:", "http:"), "").is_err());
+            assert!(mirror_url(&mirror.replace("https://", "https://user@"), "").is_err());
+            assert!(mirror_url(mirror, "?extra").is_err());
+        }
+        assert!(mirror_url("https://example.org/image.img", "").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_caps_advertised_and_streamed_bytes() {
+        check_download_size(512 * 1024 * 1024).unwrap();
+        assert!(check_download_size(512 * 1024 * 1024 + 1).is_err());
+        let response = tauri::http::Response::builder()
+            .header("Content-Length", (MAX_DOWNLOAD_BYTES + 1).to_string())
+            .body(reqwest::Body::from(Vec::new()))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversize.part");
+        assert!(stream_image(response.into(), path.clone(), |_, _| {})
+            .await
+            .is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn bad_primary_digest_retries_all_sidecars_and_only_publishes_signed_image() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let signer = new_signer();
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        let image = build_synthetic_gpt_uefi_image(1024 * 1024, "PHASE_ESP");
+        let digest = hex::encode(sha2::Sha256::digest(&image));
+        let sig = signer.sign(format!("phase-boot-usb-v1\n{digest}").as_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+        let requests = RefCell::new(Vec::new());
+        let stages = RefCell::new(Vec::new());
+        let get = |url: url::Url| {
+            let url = url.as_str();
+            requests.borrow_mut().push(url.to_owned());
+            let body = if url.ends_with(".sha256") {
+                let sum = if url.starts_with(IMAGE_MIRRORS[0]) {
+                    "a".repeat(64)
+                } else {
+                    digest.clone()
+                };
+                format!("{sum}  {IMAGE_NAME}\n").into_bytes()
+            } else if url.ends_with(".sig") {
+                format!("{encoded}\n").into_bytes()
+            } else {
+                image.clone()
+            };
+            std::future::ready(Ok(tauri::http::Response::new(body).into()))
+        };
+        let saved = try_image_mirrors(dir.path(), &key, &get, |stage, _, _| {
+            stages.borrow_mut().push(stage.to_owned());
+        })
+        .await
+        .unwrap();
+        assert_eq!(saved.sha256, digest);
+        assert_eq!(saved.file_name, IMAGE_NAME);
+        let expected: Vec<_> = IMAGE_MIRRORS
+            .iter()
+            .flat_map(|base| [".sha256", ".sig", ""].map(|suffix| format!("{base}{suffix}")))
+            .collect();
+        assert_eq!(*requests.borrow(), expected);
+        assert!(stages.borrow().ends_with(&[
+            "sha256".to_owned(),
+            "ed25519".to_owned(),
+            "inspect".to_owned()
+        ]));
+
+        let wrong_key = new_signer().public_key().as_ref().try_into().unwrap();
+        let failure = try_image_mirrors(dir.path(), &wrong_key, get, |_, _, _| {})
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("SHA-256 checksum mismatch"));
+        assert!(failure
+            .to_string()
+            .contains("Ed25519 signature verification failed"));
+        assert_eq!(fs::read(&saved.path).unwrap(), image);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn verified_file_is_private_and_published_only_after_reinspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.part");
+        let dest = dir.path().join(IMAGE_NAME);
+        let bytes = build_synthetic_gpt_uefi_image(2 * 1024 * 1024, "PHASE_ESP");
+        let response = tauri::http::Response::new(bytes.clone());
+        let mut progress = 0;
+        let (temp, digest) = stream_image(response.into(), path.clone(), |n, _| progress = n)
+            .await
+            .unwrap();
+        assert_eq!(progress, bytes.len() as u64);
+        assert!(!dest.exists());
+        let image = inspect_and_publish(temp, &dest, &digest).unwrap();
+        assert_eq!(image.sha256, digest);
+        assert!(image.valid_gpt_uefi);
+        assert!(!path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let mut changed = bytes.clone();
+        changed[2048] ^= 1;
+        fs::write(&path, &changed).unwrap();
+        assert!(inspect_and_publish(TempPathGuard(path.clone()), &dest, &digest).is_err());
+        assert!(!path.exists());
+        changed[510] = 0;
+        let invalid_hash =
+            hex::encode(ring::digest::digest(&ring::digest::SHA256, &changed).as_ref());
+        fs::write(&path, &changed).unwrap();
+        assert!(inspect_and_publish(TempPathGuard(path.clone()), &dest, &invalid_hash).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(dest).unwrap(), bytes);
+    }
+
+    #[test]
+    fn volume_preflight_checks_all_mounted_volumes_before_elevation() {
+        let plist = "<key>MountPoint</key><string>/Volumes/A &amp; B</string>
+                     <key>MountPoint</key><string>/Volumes/C</string>";
+        let mut checked = Vec::new();
+        let err = check_volume_access(plist, |path| {
+            checked.push(path.to_owned());
+            if checked.len() == 2 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            checked,
+            [Path::new("/Volumes/A & B"), Path::new("/Volumes/C")]
+        );
+        assert!(err.to_string().contains("Removable Volumes"));
+        check_volume_access("<dict/>", |_| panic!("unmounted")).unwrap();
+    }
 
     fn build_synthetic_gpt_uefi_image(size_bytes: usize, label: &str) -> Vec<u8> {
         let mut img = vec![0u8; size_bytes];
