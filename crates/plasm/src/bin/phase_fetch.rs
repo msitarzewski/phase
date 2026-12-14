@@ -131,7 +131,19 @@ fn main() -> Result<()> {
         .resolve("localhost", ([127, 0, 0, 1], 0).into())
         .build()?;
     if !args.sync_time.is_empty() {
-        println!("{}", sync_time(&client, &args)?);
+        // Bootstrapping UTC when the hardware RTC is stale cannot rely on TLS
+        // certificate dates (which depend on the broken clock). Authenticity
+        // comes from the 128-bit client nonce + strict Ed25519 signature over
+        // `phase-time-v1\n<epoch>\n<nonce>` from pinned time keys.
+        let time_client = Client::builder()
+            .timeout(Duration::from_secs(args.timeout.min(10)))
+            .connect_timeout(Duration::from_secs(args.timeout.min(10)))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .resolve("localhost", ([127, 0, 0, 1], 0).into())
+            .build()?;
+        println!("{}", sync_time(&time_client, &args)?);
         return Ok(());
     }
     let output = args.output.as_deref().context("Missing output directory")?;
@@ -271,7 +283,12 @@ struct SignedTime {
     signature: String,
 }
 
-fn verify_time(bytes: &[u8], nonce: &str, keys: &[VerifyingKey], floor: u64) -> Result<u64> {
+fn verify_time(
+    bytes: &[u8],
+    nonce: &str,
+    keys: &[VerifyingKey],
+    floor: u64,
+) -> Result<(String, u64)> {
     let reply: SignedTime = serde_json::from_slice(bytes)?;
     ensure!(
         reply.version == "1" && reply.nonce == nonce,
@@ -292,10 +309,15 @@ fn verify_time(bytes: &[u8], nonce: &str, keys: &[VerifyingKey], floor: u64) -> 
         format!("phase-time-v1\n{epoch}\n{nonce}").as_bytes(),
         &signature,
     )?;
-    Ok(epoch)
+    Ok((reply.keyid, epoch))
 }
 
-fn request_time(client: &Client, mut url: Url, keys: &[VerifyingKey], args: &Args) -> Result<u64> {
+fn request_time(
+    client: &Client,
+    mut url: Url,
+    keys: &[VerifyingKey],
+    args: &Args,
+) -> Result<(String, u64)> {
     let mut random = [0; 16];
     OsRng.try_fill_bytes(&mut random)?;
     let nonce = hex::encode(random);
@@ -304,21 +326,29 @@ fn request_time(client: &Client, mut url: Url, keys: &[VerifyingKey], args: &Arg
     verify_time(&bytes, &nonce, keys, args.min_epoch.unwrap_or_default())
 }
 
-fn time_consensus(mut samples: Vec<(String, u64)>, requested: usize) -> Result<u64> {
+fn time_consensus(
+    mut samples: Vec<(String, String, u64)>,
+    requested: usize,
+    require_distinct_keys: bool,
+) -> Result<u64> {
     // Pick the lower median of the largest agreeing window, counting each
-    // host once even if the same host was requested on multiple ports.
-    samples.sort_unstable_by_key(|(_, epoch)| *epoch);
+    // host (and each signing key when multiple region keys are pinned) once.
+    samples.sort_unstable_by_key(|(_, _, epoch)| *epoch);
     let mut best = Vec::new();
-    for (index, (_, start)) in samples.iter().enumerate() {
+    for (index, (_, _, start)) in samples.iter().enumerate() {
         let mut hosts = std::collections::HashSet::new();
+        let mut keyids = std::collections::HashSet::new();
         let mut window = Vec::new();
-        for (host, epoch) in &samples[index..] {
+        for (host, keyid, epoch) in &samples[index..] {
             if epoch - start > 60 {
                 break;
             }
-            if hosts.insert(host) {
-                window.push(*epoch);
+            if hosts.contains(host) || (require_distinct_keys && keyids.contains(keyid)) {
+                continue;
             }
+            hosts.insert(host);
+            keyids.insert(keyid);
+            window.push(*epoch);
         }
         if window.len() > best.len() {
             best = window;
@@ -333,12 +363,15 @@ fn time_consensus(mut samples: Vec<(String, u64)>, requested: usize) -> Result<u
 
 fn sync_time(client: &Client, args: &Args) -> Result<u64> {
     let mut keys = Vec::new();
+    let mut unique_fps = std::collections::HashSet::new();
     for path in &args.time_key {
         let raw = fs::read(path)?;
         let key = VerifyingKey::from_bytes(raw.as_slice().try_into()?)?;
         ensure!(!key.is_weak(), "Weak time key");
+        unique_fps.insert(key_fingerprint(key.as_bytes()));
         keys.push(key);
     }
+    let require_distinct_keys = unique_fps.len() >= 2;
     let mut samples = Vec::new();
     for raw in &args.sync_time {
         let url = provider_url(raw, args.local_provider)?;
@@ -354,11 +387,11 @@ fn sync_time(client: &Client, args: &Args) -> Result<u64> {
             Ok(ip) => ip.to_canonical().to_string(),
             Err(_) => host.to_ascii_lowercase(),
         };
-        if let Ok(epoch) = request_time(client, url, &keys, args) {
-            samples.push((host, epoch));
+        if let Ok((keyid, epoch)) = request_time(client, url, &keys, args) {
+            samples.push((host, keyid, epoch));
         }
     }
-    time_consensus(samples, args.sync_time.len())
+    time_consensus(samples, args.sync_time.len(), require_distinct_keys)
 }
 
 fn normalize_hash(value: &str) -> Result<String> {
@@ -592,7 +625,7 @@ mod tests {
         };
         let epoch = 1_735_689_600;
         let bytes = serde_json::to_vec(&signed(epoch)).unwrap();
-        assert_eq!(verify_time(&bytes, &nonce, &keys, epoch).unwrap(), epoch);
+        assert_eq!(verify_time(&bytes, &nonce, &keys, epoch).unwrap().1, epoch);
         assert!(verify_time(&bytes, &"cd".repeat(16), &keys, 0).is_err());
         assert!(verify_time(&bytes, &nonce, &keys, epoch + 1).is_err());
         assert!(verify_time(
@@ -610,17 +643,38 @@ mod tests {
 
     #[test]
     fn time_quorum_requires_two_distinct_hosts_within_sixty_seconds() {
-        let a = ("a.example".to_owned(), 500);
-        let b = ("b.example".to_owned(), 560);
-        assert_eq!(time_consensus(vec![a.clone()], 1).unwrap(), 500);
-        assert!(time_consensus(vec![a.clone()], 2).is_err());
-        assert!(time_consensus(vec![a.clone(), a.clone()], 2).is_err());
-        assert!(time_consensus(vec![a.clone(), ("b.example".into(), 561)], 2).is_err());
-        assert_eq!(time_consensus(vec![b.clone(), a.clone()], 2).unwrap(), 500);
+        let a = ("a.example".to_owned(), "k1".to_owned(), 500);
+        let b = ("b.example".to_owned(), "k2".to_owned(), 560);
+        assert_eq!(time_consensus(vec![a.clone()], 1, false).unwrap(), 500);
+        assert!(time_consensus(vec![a.clone()], 2, false).is_err());
+        assert!(time_consensus(vec![a.clone(), a.clone()], 2, false).is_err());
+        assert!(time_consensus(
+            vec![a.clone(), ("b.example".into(), "k2".into(), 561)],
+            2,
+            false
+        )
+        .is_err());
+        assert_eq!(
+            time_consensus(vec![b.clone(), a.clone()], 2, true).unwrap(),
+            500
+        );
+        // With two pinned region keys, two hosts sharing one key cannot form a 2-of-2 quorum.
+        assert!(time_consensus(
+            vec![a.clone(), ("b.example".into(), "k1".into(), 510)],
+            2,
+            true
+        )
+        .is_err());
         assert_eq!(
             time_consensus(
-                vec![b, a, ("c.example".into(), 530), ("d.example".into(), 900)],
-                4
+                vec![
+                    b,
+                    a,
+                    ("c.example".into(), "k3".into(), 530),
+                    ("d.example".into(), "k4".into(), 900)
+                ],
+                4,
+                true
             )
             .unwrap(),
             530

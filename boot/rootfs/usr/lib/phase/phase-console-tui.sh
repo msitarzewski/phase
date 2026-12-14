@@ -297,7 +297,7 @@ EOF
         cat <<'EOF'
 # Local mode stays on this LAN: mDNS discovery for nearby (SAS) pairing and
 # LAN-reachable spoken codes, but no Internet bootstrap or relay circuits.
-Environment=LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays
+Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"
 EOF
     else
         cat <<'EOF'
@@ -1289,8 +1289,13 @@ contribution_disable() {
         systemctl restart lucidd.service
         wait_for_lucid 30
     fi
-    critical_end
-    LAST_ACTION="Contribution OFF: Trusted Circle WASM grants withdrawn"
+    if wasm_sharing_is false; then
+        critical_end
+        LAST_ACTION="Contribution OFF: Trusted Circle WASM grants withdrawn"
+    else
+        critical_end
+        LAST_ACTION="WARNING: Could not confirm WASM revocation; check [L] logs"
+    fi
 }
 
 contribution_enable() {
@@ -1427,8 +1432,10 @@ main() {
             j|J) join_screen ;;
             a|A) contribution_toggle ;;
             n|N)
-                if [ -x /usr/lib/phase/net-wifi.sh ]; then
-                    PHASE_MODE=local /usr/lib/phase/net-wifi.sh || true
+                if is_private_boot; then
+                    LAST_ACTION="Wi-Fi disabled in Private offline mode"
+                elif [ -x /usr/lib/phase/net-wifi.sh ]; then
+                    PHASE_MODE="$(boot_mode)" /usr/lib/phase/net-wifi.sh || true
                     LAST_ACTION="Wi-Fi configuration updated"
                 fi
                 ;;

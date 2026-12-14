@@ -190,6 +190,128 @@ fn mirror_url(image: &str, suffix: &str) -> Result<url::Url> {
     Ok(url::Url::parse(&format!("{image}{suffix}"))?)
 }
 
+fn mirror_delegation_url(image: &str) -> Result<url::Url> {
+    let base = mirror_url(image, "")?;
+    base.join("delegation.json")
+        .context("Invalid Phase Boot delegation URL.")
+}
+
+fn sha256_keyid(public_key: &[u8; 32]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, public_key);
+    format!("sha256:{}", hex::encode(digest.as_ref()))
+}
+
+fn parse_rfc3339_utc_epoch(text: &str) -> Result<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        bail!("Invalid delegation RFC 3339 UTC timestamp.");
+    }
+    let y: i64 = text[0..4].parse()?;
+    let m: u32 = text[5..7].parse()?;
+    let d: u32 = text[8..10].parse()?;
+    let hh: u64 = text[11..13].parse()?;
+    let mm: u64 = text[14..16].parse()?;
+    let ss: u64 = text[17..19].parse()?;
+    if !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || hh > 23
+        || mm > 59
+        || ss > 59
+    {
+        bail!("Out-of-range delegation timestamp.");
+    }
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = (y_adj - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let days_u64 = u64::try_from(days).context("Pre-epoch delegation timestamp.")?;
+    Ok(days_u64 * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn verify_usb_delegation(root_key: &[u8; 32], bytes: &[u8], now_epoch: u64) -> Result<[u8; 32]> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SigEntry {
+        keyid: String,
+        sig: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DelegationDoc {
+        #[serde(rename = "type")]
+        kind: String,
+        root_keyid: String,
+        delegate_key: String,
+        delegate_keyid: String,
+        channels: Vec<String>,
+        arches: Vec<String>,
+        usages: Vec<String>,
+        created_at: String,
+        not_before: u64,
+        expires_at: String,
+        signatures: Vec<SigEntry>,
+    }
+
+    let doc: DelegationDoc =
+        serde_json::from_slice(bytes).context("Invalid Phase Boot delegation JSON.")?;
+    if doc.kind != "phase-delegation-v1" {
+        bail!("Unsupported Phase Boot delegation type.");
+    }
+    let root_fp = sha256_keyid(root_key);
+    if doc.root_keyid != root_fp {
+        bail!("Delegation root key mismatch.");
+    }
+    if !doc.usages.iter().any(|u| u == "usb-image") {
+        bail!("Delegation does not authorize USB image signing.");
+    }
+    if !doc.channels.iter().any(|c| c == "stable") || !doc.arches.iter().any(|a| a == "x86_64") {
+        bail!("Delegation scope does not cover stable/x86_64.");
+    }
+    let _ = parse_rfc3339_utc_epoch(&doc.created_at)?;
+    let expires = parse_rfc3339_utc_epoch(&doc.expires_at)?;
+    if now_epoch < doc.not_before {
+        bail!("Phase Boot delegation is not yet valid.");
+    }
+    if now_epoch >= expires {
+        bail!("Phase Boot delegation has expired.");
+    }
+    let mut raw_val: serde_json::Value = serde_json::from_slice(bytes)?;
+    raw_val
+        .as_object_mut()
+        .context("Delegation must be a JSON object.")?
+        .remove("signatures");
+    raw_val.sort_all_objects();
+    let mut msg = b"phase-delegation-v1\n".to_vec();
+    serde_json::to_writer(&mut msg, &raw_val)?;
+    let verifier = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, root_key);
+    let sig_ok = doc.signatures.iter().any(|entry| {
+        entry.keyid == root_fp
+            && decode_release_sums_signature(entry.sig.as_bytes())
+                .is_ok_and(|sig| verifier.verify(&msg, &sig).is_ok())
+    });
+    if !sig_ok {
+        bail!("Phase Boot delegation signature verification failed.");
+    }
+    let mut delegate = [0u8; 32];
+    hex::decode_to_slice(&doc.delegate_key, &mut delegate)
+        .context("Invalid delegated Ed25519 public key.")?;
+    if doc.delegate_keyid != sha256_keyid(&delegate) {
+        bail!("Delegated key fingerprint mismatch.");
+    }
+    Ok(delegate)
+}
+
 fn check_download_size(size: u64) -> Result<()> {
     if size > MAX_DOWNLOAD_BYTES {
         bail!("Phase Boot download exceeds the 512 MiB limit.");
@@ -296,6 +418,25 @@ async fn download_from_mirror<
     let expected = parse_image_checksum(&read_bounded_reqwest_bytes(checksum, 1024).await?)?;
     let sig = fetch(".sig").await?;
     let signature = read_bounded_reqwest_bytes(sig, 1024).await?;
+    // If the mirror publishes a root-signed delegation.json alongside the USB
+    // image, verify the full root -> delegation (usb-image/stable/x86_64/window)
+    // chain before trusting the delegated release key.
+    let signing_key = match get(mirror_delegation_url(image)?).await {
+        Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
+            let del_bytes = read_bounded_reqwest_bytes(resp, 64 * 1024).await?;
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .context("System clock before Unix epoch.")?
+                .as_secs();
+            verify_usb_delegation(key, &del_bytes, now_epoch)?
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => *key,
+        Ok(resp) => bail!(
+            "Failed to fetch Phase Boot delegation (HTTP {}).",
+            resp.status().as_u16()
+        ),
+        Err(_) => *key,
+    };
     let response = fetch("").await?;
     let path = dir.join(format!(".{}.part", uuid::Uuid::new_v4()));
     let (temp, digest) = stream_image(response, path, |bytes, percent| {
@@ -312,7 +453,7 @@ async fn download_from_mirror<
         bail!("Phase Boot image SHA-256 checksum mismatch.");
     }
     report("ed25519", "Verifying Ed25519 release signature…", Some(95));
-    verify_image_signature(key, &digest, &signature)?;
+    verify_image_signature(&signing_key, &digest, &signature)?;
     report(
         "inspect",
         "Checking GPT, EFI partition and saved image…",
@@ -1844,6 +1985,13 @@ mod tests {
         let get = |url: url::Url| {
             let url = url.as_str();
             requests.borrow_mut().push(url.to_owned());
+            if url.ends_with("/delegation.json") {
+                return std::future::ready(Ok(tauri::http::Response::builder()
+                    .status(404)
+                    .body(Vec::<u8>::new())
+                    .unwrap()
+                    .into()));
+            }
             let body = if url.ends_with(".sha256") {
                 let sum = if url.starts_with(IMAGE_MIRRORS[0]) {
                     "a".repeat(64)
@@ -1867,7 +2015,15 @@ mod tests {
         assert_eq!(saved.file_name, IMAGE_NAME);
         let expected: Vec<_> = IMAGE_MIRRORS
             .iter()
-            .flat_map(|base| [".sha256", ".sig", ""].map(|suffix| format!("{base}{suffix}")))
+            .flat_map(|base| {
+                let del = mirror_delegation_url(base).unwrap().to_string();
+                [
+                    format!("{base}.sha256"),
+                    format!("{base}.sig"),
+                    del,
+                    (*base).to_owned(),
+                ]
+            })
             .collect();
         assert_eq!(*requests.borrow(), expected);
         assert!(stages.borrow().ends_with(&[
@@ -2149,5 +2305,58 @@ mod tests {
 
         let other = format_macos_elevated_write_error("SHA256_MISMATCH");
         assert_eq!(other, "USB write failed: SHA256_MISMATCH");
+    }
+
+    #[test]
+    fn usb_delegation_enforces_root_signature_usage_scope_and_expiry() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let root = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let release = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let root_pub: [u8; 32] = root.public_key().as_ref().try_into().unwrap();
+        let rel_pub: [u8; 32] = release.public_key().as_ref().try_into().unwrap();
+        let now = parse_rfc3339_utc_epoch("2030-01-01T12:00:00Z").unwrap();
+        let root_fp = sha256_keyid(&root_pub);
+
+        let sign_doc = |mut doc: serde_json::Value| -> Vec<u8> {
+            doc.sort_all_objects();
+            let mut msg = b"phase-delegation-v1\n".to_vec();
+            serde_json::to_writer(&mut msg, &doc).unwrap();
+            let sig = base64::engine::general_purpose::STANDARD.encode(root.sign(&msg).as_ref());
+            doc["signatures"] = serde_json::json!([{"keyid": root_fp, "sig": sig}]);
+            serde_json::to_vec(&doc).unwrap()
+        };
+
+        let base = serde_json::json!({
+            "type": "phase-delegation-v1",
+            "root_keyid": sha256_keyid(&root_pub),
+            "delegate_key": hex::encode(rel_pub),
+            "delegate_keyid": sha256_keyid(&rel_pub),
+            "channels": ["stable"],
+            "arches": ["x86_64"],
+            "usages": ["usb-image"],
+            "created_at": "2030-01-01T00:00:00Z",
+            "not_before": now - 60,
+            "expires_at": "2030-01-02T00:00:00Z"
+        });
+        assert_eq!(
+            verify_usb_delegation(&root_pub, &sign_doc(base.clone()), now).unwrap(),
+            rel_pub
+        );
+        // Reject boot-manifest-only delegation, wrong channel, wrong arch, and expired window.
+        for (field, val) in [
+            ("usages", serde_json::json!(["boot-manifest"])),
+            ("channels", serde_json::json!(["nightly"])),
+            ("arches", serde_json::json!(["arm64"])),
+            ("expires_at", serde_json::json!("2030-01-01T12:00:00Z")),
+        ] {
+            let mut bad = base.clone();
+            bad[field] = val;
+            assert!(
+                verify_usb_delegation(&root_pub, &sign_doc(bad), now).is_err(),
+                "expected rejection for {field}"
+            );
+        }
     }
 }

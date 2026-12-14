@@ -238,6 +238,21 @@ fn main() -> ExitCode {
         }
     };
     if config.bootstrap.is_empty() {
+        if let Some(url) = &config.fallback {
+            let found = Found {
+                manifest: DiscoveredManifest::PlainUrl(url.clone()),
+                source_peer: None,
+                local_peer: PeerId::random(),
+                fallback: true,
+            };
+            return match print_found(&args, &config, &found) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("phase-discover: {error:#}");
+                    ExitCode::from(EXIT_NOT_FOUND)
+                }
+            };
+        }
         eprintln!(
             "phase-discover: no bootstrap peers; pass --bootstrap <multiaddr> or set {BOOTSTRAP_ENV}"
         );

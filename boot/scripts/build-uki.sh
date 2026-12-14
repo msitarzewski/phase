@@ -54,10 +54,12 @@ generate_owner_keys() {
 kernel='' initrd='' cmdline='' osrel='' stub='' output='' key='' cert=''
 backend=auto
 check=no
+allow_unsafe_cmdline=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --check-deps) check=yes; shift; continue ;;
+        --allow-unsafe-cmdline) allow_unsafe_cmdline=yes; shift; continue ;;
         --generate-owner-keys)
             [ "$#" = 2 ] || die "expected a new owner key directory"
             generate_owner_keys "$2"
@@ -106,6 +108,16 @@ if [ "$check" = yes ]; then exit 0; fi
 
 case "$SOURCE_DATE_EPOCH" in *[!0-9]*) die "invalid SOURCE_DATE_EPOCH" ;; esac
 [ -n "$cmdline" ] && [ -n "$output" ] || die "provide --cmdline and --output (see --help)"
+if [ "$allow_unsafe_cmdline" != yes ]; then
+    case " $cmdline " in
+        *" phase.mode="* ) ;;
+        *) die "UKI --cmdline must set phase.mode= (pass --allow-unsafe-cmdline to override)" ;;
+    esac
+    case " $cmdline " in
+        *" phase.nowrite=true "* ) ;;
+        *) die "UKI --cmdline must set phase.nowrite=true (pass --allow-unsafe-cmdline to override)" ;;
+    esac
+fi
 [ ! -d "$output" ] || die "output must be an EFI file"
 for file in "$stub" "$kernel" "$initrd" "$osrel" ${key:+"$key"} ${cert:+"$cert"}; do
     input "$file"

@@ -1448,15 +1448,50 @@ fn read_signing_seed(path: &Path, artifacts: &Path, addr_file: Option<&Path>) ->
             "--dht-addr-file would overwrite a signing key"
         );
     }
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = [0; 32];
-    let meta = file.metadata()?;
+    let meta = std::fs::metadata(&resolved)?;
     anyhow::ensure!(
-        meta.is_file() && meta.len() == 32,
-        "Expected a raw 32-byte Ed25519 signing seed"
+        meta.is_file() && meta.len() <= 4096,
+        "Expected a 32-byte raw or PKCS#8 Ed25519 private key file"
     );
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "Signing key must not be readable by group or other (chmod 600)"
+        );
+    }
+    let raw = std::fs::read(&resolved)?;
+    if raw.len() == 32 {
+        return Ok(raw.try_into().expect("checked 32 bytes"));
+    }
+    // RFC 8410 Ed25519 PKCS#8 v1 PrivateKeyInfo (48 bytes: fixed 16-byte prefix + 32-byte seed).
+    const ED25519_PKCS8_PREFIX: &[u8] = &[
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let der = if let Ok(text) = std::str::from_utf8(&raw) {
+        if let Some(rest) = text.trim().strip_prefix("-----BEGIN PRIVATE KEY-----") {
+            let body: String = rest
+                .strip_suffix("-----END PRIVATE KEY-----")
+                .context("Malformed PEM private key")?
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            BASE64
+                .decode(body)
+                .context("Invalid Base64 in PEM private key")?
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    anyhow::ensure!(
+        der.len() == 48 && der.starts_with(ED25519_PKCS8_PREFIX),
+        "Expected a raw 32-byte seed or RFC 8410 Ed25519 PKCS#8 private key"
+    );
+    Ok(der[16..48].try_into().expect("checked 32-byte seed"))
 }
 
 async fn publish_serve_manifest(
@@ -2647,6 +2682,9 @@ mod tests {
 
     #[test]
     fn signing_seed_is_exactly_32_bytes_and_outside_the_http_tree() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let artifacts = dir.path().join("artifacts");
         std::fs::create_dir(&artifacts).unwrap();
@@ -2656,14 +2694,44 @@ mod tests {
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
         for length in [31, 32, 33] {
             std::fs::write(&outside, &bytes[..length]).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(
                 read_signing_seed(&outside, &artifacts, None).is_ok(),
                 length == 32
             );
         }
+        // RFC 8410 Ed25519 PKCS#8 PEM (as written by sign-release.py / openssl) is also accepted.
+        let mut pkcs8 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        pkcs8.extend_from_slice(&bytes[..32]);
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            BASE64.encode(&pkcs8)
+        );
+        let pem_path = dir.path().join("time.pem");
+        std::fs::write(&pem_path, pem).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&pem_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_signing_seed(&pem_path, &artifacts, None).unwrap(),
+            bytes[..32]
+        );
+        // World-readable keys are rejected on Unix.
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&pem_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_signing_seed(&pem_path, &artifacts, None).is_err());
+        }
         std::fs::write(&inside, &bytes[..32]).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_signing_seed(&inside, &artifacts, None).is_err());
         std::fs::write(&outside, &bytes[..32]).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_signing_seed(&outside, &artifacts, Some(&outside)).is_err());
     }
 

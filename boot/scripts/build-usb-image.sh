@@ -307,6 +307,9 @@ PYTHON
         if [[ "$LIVE_CHAT_FLAG" == true ]]; then
             internet_opts="$internet_opts phase.livechat=1"
         fi
+        if [[ -n "$BOOTSTRAP_ADDR" ]]; then
+            internet_opts="$internet_opts phase.bootstrap=$BOOTSTRAP_ADDR"
+        fi
         entries=(phase-internet.conf phase-local.conf phase-private.conf)
         cat > "$stage/loader.conf" <<EOF
 default phase-internet.conf

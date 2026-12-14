@@ -315,9 +315,9 @@ run_discovery() {
                 set -- "$@" --https-fallback "$(mirror_manifest_url "$mirror_url")"
             done
             set +f
-            [ -z "$PHASE_MIN_GEN" ] || set -- "$@" --min-generation "$PHASE_MIN_GEN"
             if [ -s "$PUBLISHER_KEY" ]; then
                 set -- "$@" --require-signed-dht --publisher-key "$PUBLISHER_KEY"
+                [ -z "$PHASE_MIN_GEN" ] || set -- "$@" --min-generation "$PHASE_MIN_GEN"
             fi
             ;;
         local)
@@ -384,7 +384,7 @@ time_sync_url() {
 # mirrors, checked against the seed's time key and floor. RAM clock only.
 sync_signed_utc() {
     min_epoch=$1
-    [ "$PHASE_MODE" != private ] && [ -s "$TIME_KEY" ] || return 1
+    [ "$PHASE_MODE" = internet ] && [ -s "$TIME_KEY" ] || return 1
     command -v phase-fetch >/dev/null 2>&1 || return 1
     set -f
     # shellcheck disable=SC2086 # Validated URLs contain no whitespace or globs.
@@ -465,15 +465,6 @@ fetch_and_boot() {
         mkdir -m 700 "$boot_dir" || return 1
     fi
     manifest=$boot_dir/manifest.json
-
-    # The same transport policy applies to discovery results and signed URLs.
-    phase-fetch --quiet --manifest-url "$url" --output "$boot_dir" "$@" || {
-        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
-    }
-    case "$url" in
-        */boot.json) echo "PHASE_BOOT: boot.json fetched" ;;
-        *) echo "PHASE_BOOT: manifest fetched" ;;
-    esac
     floor=$(cat "$NOT_BEFORE_FILE") || { [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1; }
     case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1 ;; esac
     if ! [ "$floor" -ge 1735689600 ] 2>/dev/null; then
@@ -485,6 +476,8 @@ fetch_and_boot() {
     VERIFIED_KEYID=
     now=$(date -u +%s) || now=
     echo "PHASE_BOOT: guest UTC $(date -u)"
+    # Check/recover clock BEFORE HTTPS manifest fetch so a stale BIOS RTC does
+    # not break TLS certificate date validation before clock recovery runs.
     if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
         recover_clock "$floor" || :
     fi
@@ -493,6 +486,15 @@ fetch_and_boot() {
         [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
         return 1
     fi
+
+    # The same transport policy applies to discovery results and signed URLs.
+    phase-fetch --quiet --manifest-url "$url" --output "$boot_dir" "$@" || {
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+    }
+    case "$url" in
+        */boot.json) echo "PHASE_BOOT: boot.json fetched" ;;
+        *) echo "PHASE_BOOT: manifest fetched" ;;
+    esac
     verify_extra=
     [ -z "$PHASE_MIN_GEN" ] || verify_extra="--min-generation $PHASE_MIN_GEN"
     [ ! -s "$DELEGATION_FILE" ] || verify_extra="$verify_extra --delegation $DELEGATION_FILE"

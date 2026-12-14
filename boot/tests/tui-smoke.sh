@@ -194,8 +194,8 @@ check "Internet drop-in only clears LUCID_NETWORK" "$(connected_dropin_text inte
 Environment=LUCID_NETWORK="
 check "direct-boot drop-in matches Internet" "$(connected_dropin_text '' | grep -v '^#')" "[Service]
 Environment=LUCID_NETWORK="
-check "Local drop-in stays on the LAN" "$(connected_dropin_text local | grep -v '^#')" "[Service]
-Environment=LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"
+check "Local drop-in stays on the LAN" "$(connected_dropin_text local | grep -v '^#')" '[Service]
+Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"'
 section "session mode, contribution gate and Connected drop-in"
 
 # --- Contracts with prepare-wasm.sh and lucidd.service -------------------------

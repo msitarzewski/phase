@@ -454,12 +454,14 @@ install_boot_mirror() {
         install -m 0755 -o root -g root "$BOOT_PLASMD" "${BOOT_MIRROR_BIN}.new"
         mv -f "${BOOT_MIRROR_BIN}.new" "$BOOT_MIRROR_BIN"
         if [[ ! -e "${BOOT_MIRROR_ETC}/mirror.env" ]]; then
-            cat > "${BOOT_MIRROR_ETC}/mirror.env" <<'EOF'
-# Extra `plasmd serve` flags for plasmd-boot-mirror.service (operator edits are
-# kept). Add the /v1/time signing key flag pointing at
-# /run/credentials/plasmd-boot-mirror.service/time-signing-key, and DHT flags
-# to publish the signed dht-record.json. Restart the service after editing.
-PLASMD_BOOT_MIRROR_ARGS=--no-dht
+            local extra_args="--no-dht"
+            if [[ -e "${BOOT_MIRROR_ETC}/time.pem" ]]; then
+                extra_args="--no-dht --time-signing-key /run/credentials/plasmd-boot-mirror.service/time-signing-key"
+            fi
+            cat > "${BOOT_MIRROR_ETC}/mirror.env" <<EOF
+# Extra \`plasmd serve\` flags for plasmd-boot-mirror.service (operator edits are
+# kept). Restart the service after editing.
+PLASMD_BOOT_MIRROR_ARGS=${extra_args}
 EOF
             chmod 0644 "${BOOT_MIRROR_ETC}/mirror.env"
         fi

@@ -233,7 +233,7 @@
         <section class="usb-success-card">
           <div class="usb-success-title">
             <span class="usb-check">✓</span>
-            <span>Bootable USB Verified &amp; Ready</span>
+            <span>Bootable USB Readback Verified &amp; Ready</span>
           </div>
           <p class="usb-success-sub">
             Wrote {formatBytes(writeResult.bytes_written)} to <code>{writeResult.device}</code> and verified byte-exact SHA-256 readback.{writeResult.ejected ? " The drive has been safely ejected." : ""}

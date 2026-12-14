@@ -279,10 +279,10 @@ target_source() {
     local arch=$1 dir
     if [[ -n "$TARGETS_DIR" ]]; then
         dir="$TARGETS_DIR/$CHANNEL/$arch"
-    elif [[ -f "${BOOT_DIR}/build/${arch}/provider/${CHANNEL}/${arch}/kernel" ]]; then
-        dir="${BOOT_DIR}/build/${arch}/provider/${CHANNEL}/${arch}"
-    else
+    elif [[ -f "${BOOT_DIR}/build/${arch}-usb/provider/${CHANNEL}/${arch}/kernel" ]]; then
         dir="${BOOT_DIR}/build/${arch}-usb/provider/${CHANNEL}/${arch}"
+    else
+        dir="${BOOT_DIR}/build/${arch}/provider/${CHANNEL}/${arch}"
     fi
     [[ -s "$dir/kernel" && -s "$dir/initramfs" ]] || return 1
     echo "$dir"

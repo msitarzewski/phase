@@ -291,6 +291,9 @@ interactive_wifi_tui() {
 }
 
 main() {
+    if grep -qw 'phase.mode=private' /proc/cmdline 2>/dev/null; then
+        return 1
+    fi
     case "${PHASE_MODE:-local}" in local|internet) ;; *) return 1 ;; esac
     [ -x /usr/sbin/wpa_supplicant ] && [ -x /usr/sbin/iw ] || return 1
     touch "$LOG_FILE" 2>/dev/null || true

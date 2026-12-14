@@ -188,10 +188,9 @@ pub fn key_fingerprint(public_key: &[u8; 32]) -> String {
 /// workspace member enables serde_json's preserve_order feature.
 pub fn canonical_signed_bytes(domain: &[u8], value: &impl Serialize) -> Result<Vec<u8>> {
     let mut value = serde_json::to_value(value)?;
-    value
-        .as_object_mut()
-        .context("Expected a signed object")?
-        .remove("signature");
+    let obj = value.as_object_mut().context("Expected a signed object")?;
+    obj.remove("signature");
+    obj.remove("signatures");
     value.sort_all_objects();
     let mut bytes = domain.to_vec();
     serde_json::to_writer(&mut bytes, &value)?;
@@ -200,10 +199,9 @@ pub fn canonical_signed_bytes(domain: &[u8], value: &impl Serialize) -> Result<V
 
 const MANIFEST_DOMAIN: &[u8] = b"phase-dht-manifest-v1\n";
 
-// DHT v1 specifies the literal sha256:<pub_hex> wire identifier. Always
-// derive it from the pinned public key, never use a record as a trust anchor.
+// Derive keyid as sha256(public_key) matching phase-verify and sign-release.py.
 fn publisher_keyid(public_key: &[u8; 32]) -> String {
-    format!("sha256:{}", hex::encode(public_key))
+    key_fingerprint(public_key)
 }
 
 /// The caller supplies an Ed25519 signer returning standard Base64. The
@@ -554,10 +552,7 @@ mod tests {
         })
         .unwrap();
         check(&record).unwrap();
-        assert_eq!(
-            record.publisher_keyid,
-            Some(format!("sha256:{}", hex::encode(public)))
-        );
+        assert_eq!(record.publisher_keyid, Some(key_fingerprint(public)));
         let bytes = record.to_bytes().unwrap();
         assert!(decode(&bytes).is_ok());
         assert!(decode_manifest_record(

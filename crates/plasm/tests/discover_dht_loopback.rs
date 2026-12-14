@@ -156,10 +156,15 @@ fn peer_of(multiaddr: &str) -> &str {
 }
 
 fn key_files(dir: &TempDir, name: &str) -> (String, String) {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     let key = SigningKey::from_bytes(&rand::random());
     let seed = dir.path().join(name);
     let public = seed.with_extension("pub");
     std::fs::write(&seed, key.to_bytes()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(&public, key.verifying_key().to_bytes()).unwrap();
     (
         seed.to_str().unwrap().to_owned(),
@@ -308,16 +313,24 @@ fn delegated_manifest(dir: &TempDir, mut manifest: serde_json::Value) -> Vec<u8>
     };
     let now = chrono::Utc::now();
     let expires = (now + chrono::Duration::hours(1)).to_rfc3339();
+    let root_id = id(&root);
+    let created_at = now.to_rfc3339();
     let mut delegation = serde_json::json!({
-        "version":"1", "role":"release", "key_hex":hex::encode(release.verifying_key().as_bytes()),
-        "keyid":id(&release), "root_keyid":id(&root), "not_before":now.timestamp(),
-        "expires_at":expires, "channels":[CHANNEL], "arches":[ARCH]
+        "type":"phase-delegation-v1",
+        "delegate_key":hex::encode(release.verifying_key().as_bytes()),
+        "delegate_keyid":id(&release),
+        "root_keyid":root_id,
+        "created_at":created_at,
+        "not_before":now.timestamp(),
+        "expires_at":expires,
+        "channels":[CHANNEL],
+        "arches":[ARCH],
+        "usages":["boot-manifest", "usb-image"]
     });
     delegation.sort_all_objects();
     let message = format!("phase-delegation-v1\n{delegation}");
-    delegation["signature"] = BASE64
-        .encode(root.sign(message.as_bytes()).to_bytes())
-        .into();
+    let sig = BASE64.encode(root.sign(message.as_bytes()).to_bytes());
+    delegation["signatures"] = serde_json::json!([{"keyid": root_id, "sig": sig}]);
     std::fs::write(dir.path().join("root.pub"), root.verifying_key().as_bytes()).unwrap();
     std::fs::write(dir.path().join("delegation.json"), delegation.to_string()).unwrap();
     manifest["expires_at"] = expires.into();

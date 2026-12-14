@@ -134,34 +134,47 @@ struct SignedData {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Delegation {
-    version: String,
-    role: String,
-    key_hex: String,
-    keyid: String,
-    not_before: u64,
-    expires_at: String,
+    #[serde(rename = "type")]
+    kind: String,
+    root_keyid: String,
+    delegate_key: String,
+    delegate_keyid: String,
     channels: Vec<String>,
     arches: Vec<String>,
-    signature: String,
-    root_keyid: String,
+    usages: Vec<String>,
+    created_at: String,
+    not_before: u64,
+    expires_at: String,
+    signatures: Vec<ManifestSignature>,
 }
 
 impl Delegation {
     fn release_key(&self, root: &VerifyingKey, now: DateTime<Utc>) -> anyhow::Result<VerifyingKey> {
         ensure!(
-            self.version == "1" && self.role == "release",
-            "Invalid delegation role or version"
+            self.kind == "phase-delegation-v1",
+            "Invalid delegation type"
         );
         ensure!(
-            !root.is_weak() && self.root_keyid == key_fingerprint(root.as_bytes()),
+            self.usages.iter().any(|u| u == "boot-manifest"),
+            "Delegation does not allow boot-manifest signing"
+        );
+        let root_fp = key_fingerprint(root.as_bytes());
+        ensure!(
+            !root.is_weak() && self.root_keyid == root_fp,
             "Invalid delegation root"
         );
-        let signature = Signature::from_slice(&BASE64.decode(&self.signature)?)?;
-        root.verify_strict(
-            &canonical_signed_bytes(b"phase-delegation-v1\n", self)?,
-            &signature,
-        )
-        .context("Invalid delegation signature")?;
+        let message = canonical_signed_bytes(b"phase-delegation-v1\n", self)?;
+        let sig_ok = self.signatures.iter().any(|entry| {
+            entry.keyid == root_fp
+                && BASE64
+                    .decode(&entry.sig)
+                    .ok()
+                    .and_then(|bytes| Signature::from_slice(&bytes).ok())
+                    .is_some_and(|sig| root.verify_strict(&message, &sig).is_ok())
+        });
+        ensure!(sig_ok, "Invalid delegation signature");
+        let _created = DateTime::parse_from_rfc3339(&self.created_at)
+            .context("Invalid delegation created_at")?;
         let deadline =
             DateTime::parse_from_rfc3339(&self.expires_at).context("Invalid delegation expiry")?;
         ensure!(
@@ -169,10 +182,10 @@ impl Delegation {
             "Delegation not yet valid"
         );
         ensure!(now < deadline, "Delegation expired");
-        let raw = hex::decode(&self.key_hex)?;
+        let raw = hex::decode(&self.delegate_key)?;
         let key = VerifyingKey::from_bytes(raw.as_slice().try_into()?)?;
         ensure!(
-            !key.is_weak() && self.keyid == key_fingerprint(key.as_bytes()),
+            !key.is_weak() && self.delegate_keyid == key_fingerprint(key.as_bytes()),
             "Invalid delegated release key"
         );
         Ok(key)
@@ -542,16 +555,24 @@ mod tests {
             "--delegation",
             path.to_str().unwrap(),
         ]);
+        let root_fp = key_fingerprint(root.verifying_key().as_bytes());
         let unsigned = json!({
-            "version":"1", "role":"release", "key_hex":hex::encode(release.as_bytes()),
-            "keyid":key_fingerprint(release.as_bytes()), "root_keyid":key_fingerprint(root.verifying_key().as_bytes()),
-            "not_before":now.timestamp(), "expires_at":"2030-01-02T00:00:00Z",
-            "channels":["stable"], "arches":["aarch64"]
+            "type":"phase-delegation-v1",
+            "delegate_key":hex::encode(release.as_bytes()),
+            "delegate_keyid":key_fingerprint(release.as_bytes()),
+            "root_keyid":root_fp,
+            "created_at":"2030-01-01T00:00:00Z",
+            "not_before":now.timestamp(),
+            "expires_at":"2030-01-02T00:00:00Z",
+            "channels":["stable"],
+            "arches":["aarch64"],
+            "usages":["boot-manifest", "usb-image"]
         });
         let sign = |mut doc: Value| {
             doc.sort_all_objects();
             let bytes = format!("phase-delegation-v1\n{doc}");
-            doc["signature"] = json!(BASE64.encode(root.sign(bytes.as_bytes()).to_bytes()));
+            let sig = BASE64.encode(root.sign(bytes.as_bytes()).to_bytes());
+            doc["signatures"] = json!([{"keyid": root_fp, "sig": sig}]);
             doc
         };
         let verify = |doc: &Value, payload: &Value| {
@@ -578,10 +599,10 @@ mod tests {
             ("not_before", json!(now.timestamp() + 1)),
             ("channels", json!(["dev"])),
             ("arches", json!(["x86_64"])),
-            ("role", json!("root")),
-            ("version", json!("2")),
-            ("keyid", unsigned["root_keyid"].clone()),
-            ("root_keyid", unsigned["keyid"].clone()),
+            ("usages", json!(["usb-image"])),
+            ("type", json!("phase-delegation-v2")),
+            ("delegate_keyid", unsigned["root_keyid"].clone()),
+            ("root_keyid", unsigned["delegate_keyid"].clone()),
         ] {
             let mut changed = unsigned.clone();
             changed[field] = value;

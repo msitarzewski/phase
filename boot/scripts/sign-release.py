@@ -548,22 +548,20 @@ def cmd_sign_manifest(args):
     write_public(artifacts / "boot.json", boot_json)
 
     record = {
-        "type": DHT_TYPE,
         "channel": channel,
         "arch": arch,
         "manifest_url": bases[0][0] + "/boot.json",
-        "manifest_urls": [base + "/boot.json" for base, _ in bases],
         "http_addr": bases[0][1],
         "manifest_version": str(generation),
-        "generation": generation,
-        "manifest_sha256": hashlib.sha256(boot_json).hexdigest(),
         "created_at": rfc3339(epoch),
-        "expires_at": rfc3339(expires),
         "ttl_secs": DHT_TTL_SECS,
+        "manifest_sha256": "sha256:" + hashlib.sha256(boot_json).hexdigest(),
+        "min_generation": generation,
+        "publisher_keyid": signer_id,
     }
     if allow_dht:
         record_sig = sign(args.signing_key, DHT_DOMAIN + canonical(record))
-        record["signatures"] = [{"keyid": signer_id, "sig": b64(record_sig)}]
+        record["signature"] = b64(record_sig)
         write_public(artifacts / "dht-record.json",
                      (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
         info(f"Signed {artifacts / 'dht-record.json'}: manifest_sha256={record['manifest_sha256']}")
@@ -629,26 +627,25 @@ def verify_tree(artifacts, root_public, now, delegation_path=None):
         die("boot.json is not valid at this time")
     for name, artifact in payload["artifacts"].items():
         path = artifacts / name
-        if path.is_file():
-            if artifact["hash"] != "sha256:" + file_sha256(path) or artifact["size"] != path.stat().st_size:
-                die(f"Artifact {name} does not match boot.json")
+        if not path.is_file():
+            die(f"Missing referenced artifact {name} from boot.json")
+        if artifact["hash"] != "sha256:" + file_sha256(path) or artifact["size"] != path.stat().st_size:
+            die(f"Artifact {name} does not match boot.json")
     summary = [f"boot.json {channel}/{arch} generation {generation} key {trusted_id}"]
 
     record_path = artifacts / "dht-record.json"
     if record_path.is_file():
         _, record = read_json(record_path, "dht-record.json")
-        if record.get("type") != DHT_TYPE:
-            die("Not a phase-dht-manifest-v1 record")
-        message = DHT_DOMAIN + canonical(unsigned_fields(record))
-        signatures = record.get("signatures")
-        if not isinstance(signatures, list) or not any(
-                isinstance(entry, dict) and isinstance(entry.get("sig"), str)
-                and verify(trusted, message, unb64(entry["sig"], "DHT record signature"))
-                for entry in signatures):
+        unsigned = {k: v for k, v in record.items() if k != "signature"}
+        message = DHT_DOMAIN + canonical(unsigned)
+        sig_str = record.get("signature")
+        if (record.get("publisher_keyid") != trusted_id
+                or not isinstance(sig_str, str)
+                or not verify(trusted, message, unb64(sig_str, "DHT record signature"))):
             die("dht-record.json has no valid signature from the trusted key")
-        if record.get("manifest_sha256") != hashlib.sha256(boot_raw).hexdigest():
+        if record.get("manifest_sha256") != "sha256:" + hashlib.sha256(boot_raw).hexdigest():
             die("dht-record.json points at different boot.json bytes")
-        if (record.get("generation") != generation or record.get("manifest_version") != str(generation)
+        if (record.get("min_generation") != generation or record.get("manifest_version") != str(generation)
                 or record.get("arch") != arch or record.get("channel") != channel):
             die("dht-record.json disagrees with boot.json")
         if scope is not None and "dht-record" not in scope["usages"]:
@@ -763,10 +760,12 @@ def self_test():
                           unb64(envelope["signatures"][0]["sig"], "sig"))
             info("PASS sign-manifest: Contract B boot.json, 2 mirrors, generation 7, SIGN_EPOCH")
             _, record = read_json(tree / "dht-record.json", "record")
-            assert verify(release_pub, DHT_DOMAIN + canonical(unsigned_fields(record)),
-                          unb64(record["signatures"][0]["sig"], "sig"))
-            assert record["manifest_sha256"] == hashlib.sha256(boot_raw).hexdigest()
-            assert record["manifest_urls"][1] == "https://eu.boot.phasebased.net/stable/x86_64/boot.json"
+            unsigned_record = {k: v for k, v in record.items() if k != "signature"}
+            assert verify(release_pub, DHT_DOMAIN + canonical(unsigned_record),
+                          unb64(record["signature"], "sig"))
+            assert record["manifest_sha256"] == "sha256:" + hashlib.sha256(boot_raw).hexdigest()
+            assert record["publisher_keyid"] == keyid(release_pub)
+            assert record["min_generation"] == 7
             info("PASS DHT record: phase-dht-manifest-v1 bound to boot.json bytes")
             usb_hex = file_sha256(tree / "phase-boot-x86_64-usb.img")
             assert (tree / "phase-boot-x86_64-usb.img.sha256").read_text() == \
@@ -780,11 +779,13 @@ def self_test():
             verifier = os.environ.get("PHASE_VERIFY") or shutil.which("phase-verify")
             if verifier:
                 result = subprocess.run([verifier, "--manifest", tree / "boot.json", "--key",
-                                         release_dir / "release.pub", "--require-expiry",
+                                         root_dir / "root.pub", "--delegation",
+                                         release_dir / "delegation.json", "--require-expiry",
+                                         "--min-generation", "7",
                                          "--channel", "stable", "--arch", "x86_64"],
                                         capture_output=True, text=True)
                 assert result.returncode == 0 and "VERIFIED" in result.stdout, result.stdout + result.stderr
-                info("PASS phase-verify accepts the signed boot.json")
+                info("PASS phase-verify accepts the delegated signed boot.json")
             else:
                 info("SKIP phase-verify cross-check (binary not on PATH; set PHASE_VERIFY)")
 

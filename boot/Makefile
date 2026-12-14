@@ -701,14 +701,17 @@ burn-usb:
 	@scripts/write-usb.sh --image "$(or $(IMAGE),$(USB_IMG))" $(if $(DEVICE),--device "$(DEVICE)",)
 
 # Reproducible Unified Kernel Image (Secure Boot foundation via boot/scripts/build-uki.sh).
+UKI_CMDLINE ?= console=ttyS0,115200 console=tty0 phase.mode=internet phase.nowrite=true phase.cache=false ro
+UKI_OS_RELEASE ?= /etc/os-release
 uki: ARCH=x86_64
 uki:
-	@scripts/build-uki.sh --arch "$(ARCH)" \
+	@scripts/build-uki.sh \
 		--kernel "$(or $(UKI_KERNEL),$(USB_LAB)/kernel/vmlinuz-$(ARCH))" \
 		--initramfs "$(or $(UKI_INITRAMFS),$(USB_LAB)/seed.img)" \
-		--cmdline "$(or $(UKI_CMDLINE),console=ttyS0,115200 console=tty0 phase.mode=internet phase.nowrite=true ro)" \
+		--cmdline "$(UKI_CMDLINE)" \
+		--os-release "$(UKI_OS_RELEASE)" \
+		--stub "$(or $(UKI_STUB),$(USB_LAB)/kernel/linux$(if $(filter arm64,$(ARCH)),aa64,x64).efi.stub)" \
 		--output "$(or $(UKI_OUTPUT),$(BUILD_DIR)/phase-boot-$(ARCH).efi)" \
-		$(if $(UKI_STUB),--stub "$(UKI_STUB)",) \
 		$(if $(UKI_SIGN_KEY),--sign-key "$(UKI_SIGN_KEY)",) \
 		$(if $(UKI_SIGN_CERT),--sign-cert "$(UKI_SIGN_CERT)",)
 
