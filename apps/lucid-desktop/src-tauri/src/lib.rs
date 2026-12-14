@@ -21,6 +21,7 @@ mod chat_store;
 mod lumen;
 mod mcp_extensions;
 mod tools_hub;
+mod usb_boot;
 use tools_hub::mcp_mrtr;
 
 use std::fs::{self, File, OpenOptions};
@@ -35,7 +36,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
@@ -5132,11 +5133,109 @@ pub fn run() {
                 .iter()
                 .find(|config| config.label == "main")
                 .context("Missing main window configuration")?;
-            secure_webview_builder(WebviewWindowBuilder::from_config(
+            let main_win_built = secure_webview_builder(WebviewWindowBuilder::from_config(
                 app.handle(),
                 main_config,
             )?)
             .build()?;
+
+            let create_boot_usb_item = MenuItem::with_id(
+                app,
+                "menu_create_boot_usb",
+                "Create Boot Image…",
+                true,
+                Some("CmdOrCtrl+Shift+B"),
+            )?;
+            let menu_settings_item =
+                MenuItem::with_id(app, "menu_settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+            let menu_about_item =
+                MenuItem::with_id(app, "menu_about", "About LUCID", true, None::<&str>)?;
+            let menu_monitor_item = MenuItem::with_id(
+                app,
+                "menu_monitor",
+                "Activity Monitor",
+                true,
+                Some("CmdOrCtrl+Shift+M"),
+            )?;
+            let file_menu = Submenu::with_items(
+                app,
+                "File",
+                true,
+                &[
+                    &create_boot_usb_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::close_window(app, None)?,
+                ],
+            )?;
+            let edit_menu = Submenu::with_items(
+                app,
+                "Edit",
+                true,
+                &[
+                    &PredefinedMenuItem::undo(app, None)?,
+                    &PredefinedMenuItem::redo(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::cut(app, None)?,
+                    &PredefinedMenuItem::copy(app, None)?,
+                    &PredefinedMenuItem::paste(app, None)?,
+                    &PredefinedMenuItem::select_all(app, None)?,
+                ],
+            )?;
+            let window_menu = Submenu::with_items(
+                app,
+                "Window",
+                true,
+                &[
+                    &PredefinedMenuItem::minimize(app, None)?,
+                    &PredefinedMenuItem::maximize(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &menu_monitor_item,
+                ],
+            )?;
+            #[cfg(target_os = "macos")]
+            {
+                let app_submenu = Submenu::with_items(
+                    app,
+                    "LUCID",
+                    true,
+                    &[
+                        &menu_about_item,
+                        &PredefinedMenuItem::separator(app)?,
+                        &menu_settings_item,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::hide(app, None)?,
+                        &PredefinedMenuItem::hide_others(app, None)?,
+                        &PredefinedMenuItem::show_all(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::quit(app, None)?,
+                    ],
+                )?;
+                let app_menu =
+                    Menu::with_items(app, &[&app_submenu, &file_menu, &edit_menu, &window_menu])?;
+                app.set_menu(app_menu)?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let help_menu = Submenu::with_items(
+                    app,
+                    "Help",
+                    true,
+                    &[&menu_settings_item, &menu_about_item],
+                )?;
+                let app_menu =
+                    Menu::with_items(app, &[&file_menu, &edit_menu, &window_menu, &help_menu])?;
+                main_win_built.set_menu(app_menu)?;
+            }
+            let _ = main_win_built;
+            app.on_menu_event(|app, event| match event.id().as_ref() {
+                "menu_create_boot_usb" => show_main_window(app, Some("create_boot_usb")),
+                "menu_settings" => show_main_window(app, Some("settings")),
+                "menu_about" => show_main_window(app, Some("about")),
+                "menu_monitor" => {
+                    let _ = show_or_create_monitor_window(app, true);
+                }
+                _ => {}
+            });
 
             let open_item = MenuItem::with_id(app, "open", "Open LUCID", true, None::<&str>)?;
             let chat_item = MenuItem::with_id(app, "chat", "Open Chat", true, None::<&str>)?;
@@ -5467,6 +5566,11 @@ pub fn run() {
             check_for_update,
             install_update,
             revoke_peer,
+            usb_boot::discover_local_boot_images,
+            usb_boot::list_boot_usb_drives,
+            usb_boot::pick_boot_usb_image,
+            usb_boot::inspect_boot_usb_image,
+            usb_boot::write_boot_usb_image,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LUCID desktop app");

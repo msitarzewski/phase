@@ -899,6 +899,62 @@ export interface DesktopUpdateInstall {
   detail: string;
 }
 
+export interface UsbDriveInfo {
+  device: string;
+  short_id: string;
+  name: string;
+  size_bytes: number;
+  protocol: string;
+}
+
+export interface BootImageInspection {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  valid_gpt_uefi: boolean;
+  partition_label: string | null;
+  error: string | null;
+}
+
+export interface LocalBootImageCandidate {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+}
+
+export interface BootUsbProgressEvent {
+  stage: string;
+  message: string;
+  percent: number | null;
+}
+
+export interface BootUsbWriteResult {
+  device: string;
+  short_id: string;
+  image_sha256: string;
+  readback_sha256: string;
+  bytes_written: number;
+  ejected: boolean;
+}
+
+/**
+ * Pure gate determining whether the Erase & Write action may be enabled.
+ * Mirrors Rust-side safety checks: valid GPT UEFI image, selected drive large
+ * enough for the image, exact short-ID confirmation, and not already writing.
+ */
+export function bootUsbCanFlash(
+  image: BootImageInspection | null,
+  drive: UsbDriveInfo | null,
+  confirmInput: string,
+  writing: boolean,
+): boolean {
+  if (writing || !image || !drive) return false;
+  if (!image.valid_gpt_uefi) return false;
+  if (drive.size_bytes < image.size_bytes) return false;
+  return confirmInput.trim().toLowerCase() === drive.short_id.trim().toLowerCase();
+}
+
 export const lucidApi = {
   getOverview: () => invoke<OverviewPayload>("get_overview"),
   takeoverExistingEngine: () => invoke<OverviewPayload>("takeover_existing_engine"),
@@ -1038,4 +1094,24 @@ export const lucidApi = {
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),
   getClusterStatus: () => invoke<ClusterStatusResponse>("get_cluster_status"),
   rebalanceCluster: () => invoke<ClusterStatus>("rebalance_cluster"),
+  discoverLocalBootImages: () => invoke<LocalBootImageCandidate[]>("discover_local_boot_images"),
+  listBootUsbDrives: (allowLarge = false) =>
+    invoke<UsbDriveInfo[]>("list_boot_usb_drives", { allowLarge }),
+  pickBootUsbImage: () => invoke<BootImageInspection | null>("pick_boot_usb_image"),
+  inspectBootUsbImage: (path: string) =>
+    invoke<BootImageInspection>("inspect_boot_usb_image", { path }),
+  writeBootUsbImage: (args: {
+    imagePath: string;
+    device: string;
+    confirmShortId: string;
+    allowLarge: boolean;
+    ejectAfter: boolean;
+  }) =>
+    invoke<BootUsbWriteResult>("write_boot_usb_image", {
+      imagePath: args.imagePath,
+      device: args.device,
+      confirmShortId: args.confirmShortId,
+      allowLarge: args.allowLarge,
+      ejectAfter: args.ejectAfter,
+    }),
 };

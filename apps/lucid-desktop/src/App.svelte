@@ -71,6 +71,7 @@
     type ChatHistoryConfig,
   } from "./lib/chatClient";
   import OnboardingSheet from "./lib/OnboardingSheet.svelte";
+  import CreateBootUsbModal from "./lib/CreateBootUsbModal.svelte";
 
   let imageWorkspace = $state(false);
   type SettingsTab = "general" | "sharing" | "resources" | "chat" | "images" | "about";
@@ -432,6 +433,7 @@
   let clusterMemory = $derived(formatBytes(clusterStatus?.local_node?.available_memory_bytes ?? 0, true));
   let deviceEnrollment = $derived(enrollmentLabel(overview?.status.enrollment?.state));
   let showSettingsModal = $state(false);
+  let showBootUsbModal = $state(false);
   // Bridged Local Studios (e.g. Racksworth) sharing capabilities with lucidd.
   let capabilityCatalog = $state<CapabilityCatalog | null>(null);
   let capabilityCatalogError = $state<string | null>(null);
@@ -1119,6 +1121,7 @@
       showAppMenu = false;
       if (action === "chat") {
         showSettingsModal = false;
+        showBootUsbModal = false;
         showModelsModal = false;
         showTourModal = false;
         showAboutModal = false;
@@ -1127,6 +1130,7 @@
         showClusterModal = false;
       } else if (action === "pair") {
         showSettingsModal = false;
+        showBootUsbModal = false;
         showModelsModal = false;
         showTourModal = false;
         showAboutModal = false;
@@ -1134,6 +1138,7 @@
         showClusterModal = false;
         openJoinModal();
       } else if (action === "onboarding") {
+        showBootUsbModal = false;
         showModelsModal = false;
         showTourModal = false;
         showAboutModal = false;
@@ -1142,6 +1147,7 @@
         showClusterModal = false;
         handleOpenSettings("resources");
       } else if (action === "settings") {
+        showBootUsbModal = false;
         showModelsModal = false;
         showTourModal = false;
         showAboutModal = false;
@@ -1149,6 +1155,27 @@
         showPeersModal = false;
         showClusterModal = false;
         handleOpenSettings("general");
+      } else if (action === "create_boot_usb") {
+        showSettingsModal = false;
+        showModelsModal = false;
+        showTourModal = false;
+        showAboutModal = false;
+        showJoinModal = false;
+        showPeersModal = false;
+        showClusterModal = false;
+        showBootUsbModal = true;
+      } else if (action === "about") {
+        showBootUsbModal = false;
+        showModelsModal = false;
+        showTourModal = false;
+        showJoinModal = false;
+        showPeersModal = false;
+        showClusterModal = false;
+        if (overview) {
+          handleOpenSettings("about");
+        } else {
+          showAboutModal = true;
+        }
       }
     });
   });
@@ -3431,6 +3458,21 @@
           }}
         >
           <span>Join Invite</span>
+        </button>
+
+        <div class="app-menu-sep" role="separator"></div>
+
+        <button
+          type="button"
+          class="app-menu-item"
+          role="menuitem"
+          onclick={() => {
+            showAppMenu = false;
+            showBootUsbModal = true;
+          }}
+        >
+          <span>Create Boot Image…</span>
+          <span class="menu-meta">USB</span>
         </button>
 
         <div class="app-menu-sep" role="separator"></div>
@@ -7364,6 +7406,10 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if showBootUsbModal}
+  <CreateBootUsbModal onClose={() => (showBootUsbModal = false)} />
 {/if}
 
 <!-- About LUCID Modal -->
