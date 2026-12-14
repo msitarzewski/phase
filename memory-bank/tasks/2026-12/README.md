@@ -2,6 +2,17 @@
 
 ## Tasks Completed
 
+### 2026-12-14: Phase Boot 2027 Wave & Bare-Metal Lenovo Wi-Fi Proof (`180b62e` → `993e3d2`)
+
+- **Bare-Metal Lenovo Wi-Fi Qualification & Polish (`180b62e`):** Live-verified full UEFI → Realtek Wi-Fi 6 (`rtw89_8852be`) TUI → DHCP → automatic DHT → Ed25519 + SHA-256 → RAM `kexec` → Debian 13 → `lucidd 0.3.8 ● ONLINE` → Phase Node Console TUI on physical Lenovo hardware with 0 internal disk writes; shipped interactive UTC clock recovery, per-attempt `mktemp -d`, `0700` Wi-Fi credential scrub, live `/sys/block/*/stat` write counters, decoupled `SIGN_EPOCH`, and actionable macOS Full Disk Access guidance.
+- **Wave `wave-phase-boot-2027` (`993e3d2` — 4 Parallel Glass-Tab Lanes + Agent Room + Dual Cross-Model Codex ↔ Claude Audit, 0 new crates / 0-byte `Cargo.lock` diff):**
+  - **Lane A (`cce4fae`):** Signed expiring `phase-dht-manifest-v1` DHT pointers (`sha256(pub)` publisher key IDs) + cold-start Kademlia re-publication, nonce-bound Ed25519 `GET /v1/time` (raw seed + RFC 8410 PKCS#8 PEM/DER, `0600`), `phase-discover` signed DHT + `--https-fallback`, `phase-verify` `phase-delegation-v1` + `--min-generation`, `phase-fetch` 2-of-2 distinct-signer `--sync-time` + multi-mirror failover, and loopback tests.
+  - **Lane B (`100c35f`):** Offline root + delegated Ed25519 signer (`boot/scripts/sign-release.py`), Internet-default USB seed builder (`usb-internet`) + optional Private Offline mode, PID 1 early RTC floor + Internet-only 2-of-2 signed UTC sync before HTTPS fetch + verified `/run/phase-boot-proof.json` handoff, and opt-in `--enable-boot-mirror` in `scripts/setup-cloud-relay.sh`.
+  - **Lane C (`f520fb1`):** Portable LUCID Console TUI (`phase-console-tui.sh`, `prepare-wasm.sh`, `lucidd.service`, `phase-tui.service`, `tui-smoke.sh`) with verified boot proof + live disk-write counters, `[C]` streaming chat (Public Pool + Trusted Circle), `[J]` Trusted Circle join (spoken code + Nearby 6-digit SAS, RAM-only Connected drop-in), opt-in `[A]` Trusted Circle WASM toggle (default OFF, AC/battery guard, Public Pool forbidden), and hardened `[S]` shell gate (`unlock-shell` unless `phase.dev=1`).
+  - **Lane D (`5d7a8ad`):** Desktop one-click HTTPS `"Download Latest Verified Boot Image"` (`usb_boot.rs`, `CreateBootUsbModal.svelte`) with SHA-256 + root → `phase-delegation-v1` Ed25519 verification + macOS TCC preflight (fail-closed when `PHASE_BOOT_RELEASE_ED25519_PUBKEY` unset), reproducible UKI Secure Boot builder (`boot/scripts/build-uki.sh` + `make -C boot uki`), and refreshed `boot/docs/ARCHITECTURE.md`, `boot/docs/THREAT-MODEL.md`, and `memory-bank/releases/boot/M7_docs_secureboot.md`.
+- **Audit & QA (`870aa57`):** Dual cross-model audit found 0 CRITICAL; all 7 unique HIGH + 5 MEDIUM findings remediated and verified (**300/300** `phase-artifact-server`/`plasm`, **84/84** `phase-net`, **220/220** Desktop Rust, **251/251** Desktop frontend, `svelte-check` 0/0, `clippy -D warnings` + `cargo fmt --check` clean, **22/22** `smoke-verify.sh`, **10/10** `tui-smoke.sh`, **24/24** `sign-release.py --self-test` cross-checked with real `phase-verify --delegation`).
+- **See:** [261214_phase-boot-2027-wave.md](./261214_phase-boot-2027-wave.md).
+
 ### 2026-12-13: Phase Boot Step 3 — Live Dual-Arch EDK2 UEFI, Automatic DHT Discovery, `kexec` → Debian 13 & Verified `lucidd` Compute (`b88818c` → `f135408`)
 
 - **Wave `wave-phase-boot-step3` (2 Parallel Glass Tabs + Agent Room + Dual Cross-Model Codex ↔ Claude Adversarial Audit, 0 new crates):**
