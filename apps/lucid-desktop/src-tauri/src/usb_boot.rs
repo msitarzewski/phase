@@ -756,6 +756,44 @@ fn write_private_script(state_dir: &Path, filename: &str, contents: &str) -> Res
     Ok(TempPathGuard(path))
 }
 
+#[cfg(target_os = "macos")]
+fn stage_image_for_elevated_write(
+    state_dir: &Path,
+    image: &BootImageInspection,
+) -> Result<(TempPathGuard, BootImageInspection)> {
+    let dir = state_dir.join("usb-boot-tmp");
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let staged_path = dir.join(format!("staged-{}.img", uuid::Uuid::new_v4()));
+    let guard = TempPathGuard(staged_path.clone());
+    let copied = fs::copy(&image.path, &staged_path).with_context(|| {
+        format!(
+            "Failed to stage boot image {} for elevated write",
+            image.file_name
+        )
+    })?;
+    if copied != image.size_bytes {
+        bail!(
+            "Staged boot image size mismatch (expected {} bytes, copied {} bytes).",
+            image.size_bytes,
+            copied
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o600))?;
+    }
+    let staged_str = validate_image_path_chars(&staged_path)?;
+    let mut staged_image = image.clone();
+    staged_image.path = staged_str;
+    Ok((guard, staged_image))
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn build_macos_elevated_writer_script(
     image: &BootImageInspection,
@@ -782,8 +820,13 @@ EJECT='{eject_flag}'
 
 # TOCTOU re-validation inside the elevated context immediately before writing.
 PLIST_TMP=$(mktemp /tmp/phase-usb-info.XXXXXX)
-trap 'rm -f "$PLIST_TMP"' EXIT
-/usr/sbin/diskutil info -plist "$DEV" > "$PLIST_TMP"
+ERR_TMP=$(mktemp /tmp/phase-usb-err.XXXXXX)
+trap 'rm -f "$PLIST_TMP" "$ERR_TMP"' EXIT
+
+if ! /usr/sbin/diskutil info -plist "$DEV" > "$PLIST_TMP" 2>"$ERR_TMP"; then
+  echo "diskutil info failed: $(cat "$ERR_TMP")" >&2
+  exit 1
+fi
 INTERNAL=$(/usr/bin/plutil -extract Internal raw -o - "$PLIST_TMP" 2>/dev/null || echo "true")
 WHOLE=$(/usr/bin/plutil -extract WholeDisk raw -o - "$PLIST_TMP" 2>/dev/null || echo "false")
 WRITABLE=$(/usr/bin/plutil -extract WritableMedia raw -o - "$PLIST_TMP" 2>/dev/null || echo "false")
@@ -798,13 +841,21 @@ if [ "$TOTAL_SIZE" != "$EXPECTED_DISK_SIZE" ]; then
   exit 3
 fi
 
-/usr/sbin/diskutil unmountDisk "$DEV" >/dev/null
-/bin/dd if="$IMG" of="$RAW_DEV" bs=4m 2>/dev/null
+if ! /usr/sbin/diskutil unmountDisk force "$DEV" >/dev/null 2>"$ERR_TMP"; then
+  echo "Failed to unmount $DEV: $(cat "$ERR_TMP")" >&2
+  exit 1
+fi
+/bin/sleep 1
+
+if ! /bin/dd if="$IMG" of="$RAW_DEV" bs=1m conv=sync >/dev/null 2>"$ERR_TMP"; then
+  echo "Failed to write $RAW_DEV: $(cat "$ERR_TMP")" >&2
+  exit 1
+fi
 /bin/sync
 
-READBACK_SHA=$(/bin/dd if="$RAW_DEV" bs=1048576 count="$READ_BLOCKS" 2>/dev/null | /usr/bin/head -c "$IMG_SIZE" | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')
+READBACK_SHA=$(/bin/dd if="$RAW_DEV" bs=1048576 count="$READ_BLOCKS" 2>"$ERR_TMP" | /usr/bin/head -c "$IMG_SIZE" | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')
 if [ "$READBACK_SHA" != "$EXPECTED_SHA" ]; then
-  echo "SHA256_MISMATCH expected=$EXPECTED_SHA actual=$READBACK_SHA" >&2
+  echo "SHA256_MISMATCH expected=$EXPECTED_SHA actual=$READBACK_SHA ($(head -n 2 "$ERR_TMP" | tr '\n' ' '))" >&2
   exit 4
 fi
 
@@ -918,7 +969,16 @@ async fn run_elevated_write_platform(
 ) -> Result<(String, bool)> {
     #[cfg(target_os = "macos")]
     {
-        let script = build_macos_elevated_writer_script(image, drive, eject_after)?;
+        // Stage the image inside LUCID's own private state directory so the
+        // elevated osascript child never trips macOS TCC on ~/Downloads or ~/Desktop.
+        let state_dir_owned = state_dir.to_path_buf();
+        let image_owned = image.clone();
+        let (_staged_guard, staged_image) = tokio::task::spawn_blocking(move || {
+            stage_image_for_elevated_write(&state_dir_owned, &image_owned)
+        })
+        .await
+        .context("Failed to stage boot image")??;
+        let script = build_macos_elevated_writer_script(&staged_image, drive, eject_after)?;
         let guard = write_private_script(
             state_dir,
             &format!("write-{}.sh", uuid::Uuid::new_v4()),
@@ -1521,6 +1581,8 @@ mod tests {
         assert!(mac_script.contains("EXPECTED_DISK_SIZE='32000000000'"));
         assert!(mac_script.contains("plutil -extract Internal"));
         assert!(mac_script.contains("RAW_DEV='/dev/rdisk4'"));
+        assert!(mac_script.contains("unmountDisk force"));
+        assert!(mac_script.contains("bs=1m conv=sync"));
 
         let lin_drive = UsbDriveInfo {
             device: "/dev/sdb".to_owned(),
