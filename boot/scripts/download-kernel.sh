@@ -156,8 +156,11 @@ src = pathlib.Path(sys.argv[1])
 dst = pathlib.Path(sys.argv[2])
 wanted = [
     "virtio_blk", "virtio_net", "loop", "squashfs", "overlay",
-    "e1000e", "e1000", "igb", "igc", "realtek", "r8169", "tg3",
-    "r8152", "ax88179_178a", "cdc_ether",
+    "e1000e", "e1000", "igb", "igc", "ixgbe", "ixgbevf",
+    "realtek", "r8169", "tg3", "atlantic",
+    "thunderbolt", "typec", "typec_ucsi", "ucsi_acpi",
+    "usbnet", "r8152", "r8153_ecm", "ax88179_178a", "asix", "aqc111",
+    "cdc_ether", "cdc_ncm",
     "xhci_pci", "ehci_pci", "usbhid", "hid_generic",
 ]
 def norm(n): return n.replace("-", "_")

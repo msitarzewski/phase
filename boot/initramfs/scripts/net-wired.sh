@@ -106,14 +106,35 @@ get_ip_address() {
     ip -4 addr show "$iface" 2>/dev/null | grep -o 'inet [0-9.]*' | cut -d' ' -f2
 }
 
+# Authorize any connected Thunderbolt/USB4 devices (e.g., 10GbE PCIe adapters)
+# when firmware security level is "user" and no boltd daemon runs in initramfs.
+authorize_thunderbolt() {
+    for auth in /sys/bus/thunderbolt/devices/*/authorized; do
+        [ -w "$auth" ] || continue
+        if [ "$(cat "$auth" 2>/dev/null || echo 1)" = "0" ]; then
+            echo 1 > "$auth" 2>/dev/null || true
+        fi
+    done
+}
+
 # Main function
 main() {
     case "${PHASE_MODE:-}" in local|internet) ;; *) return 1 ;; esac
     touch "$LOG_FILE"
     log "Starting wired network initialization"
 
-    # Find wired interfaces
-    interfaces=$(find_wired_interfaces)
+    # Wait up to 8s for USB-Ethernet / Thunderbolt / USB4 PCIe NICs to enumerate.
+    # Exits immediately on iteration 0 when a built-in or VirtIO NIC is already up.
+    interfaces=""
+    wait_i=0
+    while [ "$wait_i" -lt 8 ]; do
+        authorize_thunderbolt
+        interfaces=$(find_wired_interfaces)
+        [ -n "$interfaces" ] && break
+        [ "$wait_i" -eq 0 ] && log "Waiting for wired / USB / Thunderbolt network interfaces..."
+        sleep 1
+        wait_i=$((wait_i + 1))
+    done
 
     if [ -z "$interfaces" ]; then
         error "No wired network interfaces found"
