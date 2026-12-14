@@ -137,8 +137,10 @@ PYTHON
 validate_device() {
     local dev="$1" img_size="$2"
     if [[ "$OS" == "Darwin" ]]; then
-        # Normalize /dev/rdiskN -> /dev/diskN
-        dev="${dev/\/dev\/rdisk/\/dev\/disk}"
+        # Normalize /dev/rdiskN -> /dev/diskN (POSIX / macOS bash 3.2 safe)
+        case "$dev" in
+            /dev/rdisk*) dev="/dev/disk${dev#/dev/rdisk}" ;;
+        esac
         [[ "$dev" =~ ^/dev/disk[0-9]+$ ]] || fail "macOS target must be a whole disk like /dev/disk4 (refused: $dev)"
         python3 - "$dev" "$img_size" "$ALLOW_LARGE" <<'PYTHON'
 import plistlib, subprocess, sys
@@ -284,7 +286,7 @@ IMAGE_SHA=$(sha256_file "$IMAGE" "$IMAGE_SIZE")
 ok "Source SHA-256: $IMAGE_SHA"
 
 if [[ "$OS" == "Darwin" ]]; then
-    RAW_DEVICE="${DEVICE/\/dev\/disk/\/dev\/rdisk}"
+    RAW_DEVICE="/dev/rdisk${DEVICE#/dev/disk}"
 else
     RAW_DEVICE="$DEVICE"
 fi
@@ -313,29 +315,31 @@ fi
 # Unmount & Write
 if [[ "$OS" == "Darwin" ]]; then
     info "Unmounting $DEVICE..."
-    diskutil unmountDisk "$DEVICE" >/dev/null
+    diskutil unmountDisk force "$DEVICE" >/dev/null
     info "Writing image to $RAW_DEVICE (sudo required for raw disk write)..."
     if command -v pv >/dev/null 2>&1; then
-        pv -s "$IMAGE_SIZE" -tpreb "$IMAGE" | sudo dd of="$RAW_DEVICE" bs=4m 2>/dev/null
+        pv -s "$IMAGE_SIZE" -tpreb "$IMAGE" | sudo dd of="$RAW_DEVICE" bs=1m conv=sync 2>/dev/null
     else
-        sudo dd if="$IMAGE" of="$RAW_DEVICE" bs=4m status=progress
+        sudo dd if="$IMAGE" of="$RAW_DEVICE" bs=1m conv=sync status=progress
     fi
     sync
     ok "Write complete. Verifying written bytes via SHA-256 readback..."
     # Re-unmount in case macOS automounted the freshly written FAT32 ESP
-    diskutil unmountDisk "$DEVICE" >/dev/null 2>&1 || true
+    diskutil unmountDisk force "$DEVICE" >/dev/null 2>&1 || true
     DEVICE_SHA=$(sudo python3 - "$RAW_DEVICE" "$IMAGE_SIZE" <<'PYTHON'
 import hashlib, sys
 path, limit = sys.argv[1], int(sys.argv[2])
 h = hashlib.sha256()
 remaining = limit
-with open(path, "rb") as f:
+with open(path, "rb", buffering=0) as f:
     while remaining > 0:
-        chunk = f.read(min(4 * 1024 * 1024, remaining))
+        # Raw macOS /dev/rdiskN requires sector-aligned reads; slice the final chunk.
+        chunk = f.read(1024 * 1024)
         if not chunk:
             sys.exit("Unexpected EOF during readback verification")
-        h.update(chunk)
-        remaining -= len(chunk)
+        take = min(len(chunk), remaining)
+        h.update(chunk[:take])
+        remaining -= take
 print(h.hexdigest())
 PYTHON
 )
