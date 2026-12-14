@@ -2,12 +2,20 @@
 Description=LUCID local compute daemon
 After=network.target
 
+# Default boot: consume-only and loopback-only. No bootstrap DNS, relay
+# circuits, mDNS or libp2p listeners until the console user explicitly starts
+# a RAM-only Connected session ([J] in phase-console-tui.sh). That session is a
+# drop-in in /run/systemd/system/lucidd.service.d/ (tmpfs) which only clears
+# LUCID_NETWORK; disconnecting removes it, stops this unit and wipes /run/lucid.
 [Service]
 Type=exec
 User=lucid
 Group=lucid
 RuntimeDirectory=lucid
 RuntimeDirectoryMode=0700
+# Keep this boot's identity and pairings across a restart (Connected session,
+# contribution toggle). A stop still removes /run/lucid entirely.
+RuntimeDirectoryPreserve=restart
 WorkingDirectory=/run/lucid
 UMask=0077
 Environment=HOME=/run/lucid XDG_RUNTIME_DIR=/run/lucid XDG_CONFIG_HOME=/run/lucid/config
