@@ -138,7 +138,15 @@ if [[ "$ROOTLESS_ESP" == true ]]; then
     trap 'rm -rf "$stage"' EXIT
 
     # Build kernel options for local bare-metal/UEFI boot.
-    local_opts="console=tty0 console=${serial},115200 phase.mode=local phase.nowrite=true ro"
+    # Linux attaches /dev/console (where /init prints stdout/stderr) to the LAST
+    # console= argument. Put tty0 last for physical screens, and keep serial last
+    # only in headless --demo QEMU runs.
+    if [[ "$DEMO_FLAG" == true ]]; then
+        console_opts="console=tty0 console=${serial},115200"
+    else
+        console_opts="console=${serial},115200 console=tty0"
+    fi
+    local_opts="${console_opts} phase.mode=local phase.nowrite=true ro"
     if [[ "$DEMO_FLAG" == true ]]; then
         local_opts="$local_opts quiet systemd.show_status=no phase.demo=1"
     fi
@@ -166,7 +174,7 @@ EOF
 title Phase Boot — Private Mode (Offline Recovery)
 linux /vmlinuz-${ARCH}
 initrd /initramfs-${ARCH}.img
-options console=tty0 console=${serial},115200 phase.mode=private phase.cache=false phase.nowrite=true ro
+options ${console_opts} phase.mode=private phase.cache=false phase.nowrite=true ro
 EOF
 
     export TZ=UTC LC_ALL=C
