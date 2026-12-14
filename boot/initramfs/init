@@ -100,8 +100,9 @@ mount_essential() {
     mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run &&
     mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp || return 1
     if [ -s /etc/phase/wifi-handoff.conf ]; then
-        mv /etc/phase/wifi-handoff.conf /run/phase-wifi.conf &&
-        chmod 600 /run/phase-wifi.conf || return 1
+        mkdir -m 700 -p /run/phase-wifi &&
+        mv /etc/phase/wifi-handoff.conf /run/phase-wifi/wpa.conf &&
+        chmod 600 /run/phase-wifi/wpa.conf || return 1
     fi
 }
 
@@ -209,6 +210,29 @@ run_discovery() {
 # Fetch from Provider and kexec
 #------------------------------------------------------------------------------
 
+prompt_utc_clock_fix() {
+    # Interactive bare-metal recovery for hardware whose BIOS RTC is set to local
+    # time (e.g. Windows dual-boot). Runs only in real PID 1 bare-metal boots
+    # (or when PHASE_INTERACTIVE_RTC=1), never under phase.demo=1 or test harnesses.
+    [ "$$" -eq 1 ] || [ "${PHASE_INTERACTIVE_RTC:-0}" = "1" ] || return 1
+    [ "${PHASE_DEMO:-}" != "1" ] && [ -t 0 ] || return 1
+    echo ""
+    echo "================================================================"
+    echo "  BIOS/RTC Clock Appears Behind UTC (e.g. Windows Local Time)"
+    echo "================================================================"
+    echo "  Current guest UTC: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    echo "  This updates the Linux RAM clock only (0 disk/BIOS writes)."
+    printf "  Enter UTC time (YYYY-MM-DD HH:MM:SS) or press Enter to abort: "
+    IFS= read -r utc_input || return 1
+    case "$utc_input" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
+        *) return 1 ;;
+    esac
+    date -u -s "$utc_input" >/dev/null 2>&1 || return 1
+    echo "PHASE_BOOT: guest UTC updated to $(date -u)"
+    return 0
+}
+
 fetch_and_boot() {
     url=$1
     case "$PHASE_MODE" in
@@ -217,40 +241,73 @@ fetch_and_boot() {
         *) return 1 ;;
     esac
     [ -s "$ROOT_KEY" ] || { echo "Missing provisioned boot trust anchor"; return 1; }
-    mkdir -m 700 "$BOOT_DIR" || return 1
-    manifest=$BOOT_DIR/manifest.json
+    boot_dir=$BOOT_DIR
+    cleanup_boot_dir=0
+    if [ "$boot_dir" = /run/phase-boot ]; then
+        boot_dir=$(mktemp -d /run/phase-boot.XXXXXX) || return 1
+        chmod 700 "$boot_dir" || { rm -rf "$boot_dir"; return 1; }
+        cleanup_boot_dir=1
+    else
+        mkdir -m 700 "$boot_dir" || return 1
+    fi
+    manifest=$boot_dir/manifest.json
 
     # The same transport policy applies to discovery results and signed URLs.
-    phase-fetch --quiet --manifest-url "$url" --output "$BOOT_DIR" "$@" || return 1
+    phase-fetch --quiet --manifest-url "$url" --output "$boot_dir" "$@" || {
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+    }
     case "$url" in
         */boot.json) echo "PHASE_BOOT: boot.json fetched" ;;
         *) echo "PHASE_BOOT: manifest fetched" ;;
     esac
-    floor=$(cat "$NOT_BEFORE_FILE") || return 1
-    case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; return 1 ;; esac
+    floor=$(cat "$NOT_BEFORE_FILE") || { [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1; }
+    case "$floor" in ''|*[!0-9]*) echo "Invalid seed time floor"; [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1 ;; esac
     if ! [ "$floor" -ge 1735689600 ] 2>/dev/null; then
         echo "Invalid seed time floor (pre-2025)"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
         return 1
     fi
     now=$(date -u +%s) || now=
     echo "PHASE_BOOT: guest UTC $(date -u)"
     if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
+        if prompt_utc_clock_fix; then
+            now=$(date -u +%s) || now=
+        fi
+    fi
+    if ! [ "$now" -ge "$floor" ] 2>/dev/null; then
         echo "PHASE_BOOT: RTC clock skew (invalid or before seed time floor), refusing verification"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
         return 1
     fi
     phase-verify --manifest "$manifest" --key "$ROOT_KEY" --require-expiry \
-        --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || return 1
+        --not-before "$floor" --channel "$PHASE_CHANNEL" --arch "$PHASE_ARCH" || {
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+    }
     # The verifier binds extension fields but uses --not-before only as an
     # expiry floor. Enforce the signed start time independently after binding.
+    if ! jq -e --argjson now "$now" 'if has("not_before") then
+        (.not_before | type == "number" and . >= 0 and . == floor and . <= $now)
+        else true end' "$manifest" >/dev/null; then
+        if prompt_utc_clock_fix; then
+            now=$(date -u +%s) || now=
+        fi
+    fi
     jq -e --argjson now "$now" 'if has("not_before") then
         (.not_before | type == "number" and . >= 0 and . == floor and . <= $now)
-        else true end' "$manifest" >/dev/null ||
-        { echo "PHASE_BOOT: invalid or future not_before (check RTC clock skew)"; return 1; }
+        else true end' "$manifest" >/dev/null || {
+        echo "PHASE_BOOT: invalid or future not_before (check RTC clock skew)"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
+        return 1
+    }
     echo "PHASE_BOOT: phase-verify VERIFIED, time window valid"
-    phase-fetch --quiet --manifest "$manifest" --output "$BOOT_DIR" --artifact all "$@" || return 1
+    phase-fetch --quiet --manifest "$manifest" --output "$boot_dir" --artifact all "$@" || {
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+    }
     for name in kernel initramfs; do
-        [ -s "$BOOT_DIR/$name" ] && [ -s "$BOOT_DIR/$name.sha256" ] || return 1
-        echo "PHASE_BOOT: phase-fetch SHA-256 verified $name $(cat "$BOOT_DIR/$name.sha256")"
+        [ -s "$boot_dir/$name" ] && [ -s "$boot_dir/$name.sha256" ] || {
+            [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+        }
+        echo "PHASE_BOOT: phase-fetch SHA-256 verified $name $(cat "$boot_dir/$name.sha256")"
     done
 
     append="$PHASE_CONSOLES phase.mode=$PHASE_MODE phase.channel=$PHASE_CHANNEL"
@@ -259,39 +316,45 @@ fetch_and_boot() {
     [ -z "$PHASE_DEMO" ] || append="$append phase.demo=1 quiet systemd.show_status=no"
     [ -z "$PHASE_LIVECHAT" ] || append="$append phase.livechat=1"
     if [ "$PHASE_DEMO" = 1 ]; then
-        awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || return 1
+        awk '$5 != 0 || $7 != 0 {exit 1}' /sys/class/block/vda/stat || {
+            [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1;
+        }
         echo "PHASE_BOOT: seed disk writes=0"
     fi
-    initrd_path="$BOOT_DIR/initramfs"
+    initrd_path="$boot_dir/initramfs"
     # Seamless RAM-only Wi-Fi handoff across kexec: concatenate a private 0600
     # cpio carrying only /etc/phase/wifi-handoff.conf (outside /run so target
     # mount_essential() tmpfs on /run does not mask it; never written to disk).
-    if [ -s /run/phase-wifi.conf ] && command -v cpio >/dev/null 2>&1; then
+    if [ -s /run/phase-wifi/wpa.conf ] && command -v cpio >/dev/null 2>&1; then
         mkdir -p /etc/phase
-        if cp /run/phase-wifi.conf /etc/phase/wifi-handoff.conf &&
+        if cp /run/phase-wifi/wpa.conf /etc/phase/wifi-handoff.conf &&
            chmod 600 /etc/phase/wifi-handoff.conf &&
-           (cd / && printf 'etc/phase/wifi-handoff.conf\n' | cpio -o -H newc 2>/dev/null | gzip -c > "$BOOT_DIR/wifi.cpio.gz") &&
-           cat "$BOOT_DIR/initramfs" "$BOOT_DIR/wifi.cpio.gz" > "$BOOT_DIR/kexec-initramfs"; then
-            chmod 600 "$BOOT_DIR/wifi.cpio.gz" "$BOOT_DIR/kexec-initramfs"
-            initrd_path="$BOOT_DIR/kexec-initramfs"
+           (cd / && printf 'etc/phase/wifi-handoff.conf\n' | cpio -o -H newc 2>/dev/null | gzip -c > "$boot_dir/wifi.cpio.gz") &&
+           cat "$boot_dir/initramfs" "$boot_dir/wifi.cpio.gz" > "$boot_dir/kexec-initramfs"; then
+            chmod 600 "$boot_dir/wifi.cpio.gz" "$boot_dir/kexec-initramfs"
+            initrd_path="$boot_dir/kexec-initramfs"
         fi
         rm -f /etc/phase/wifi-handoff.conf
     fi
-    set -- "$BOOT_DIR/kernel" "--initrd=$initrd_path" "--append=$append"
+    set -- "$boot_dir/kernel" "--initrd=$initrd_path" "--append=$append"
     if [ "$PHASE_ARCH" = arm64 ] && [ -f /sys/firmware/fdt ]; then
-        dtb=$BOOT_DIR/device.dtb
-        cp /sys/firmware/fdt "$dtb" || return 1
+        dtb=$boot_dir/device.dtb
+        cp /sys/firmware/fdt "$dtb" || { [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1; }
         # kexec-tools 2.0.29 requires a wiped 64-bit slot. It fills that
         # slot itself with getrandom() when constructing the second FDT.
-        fdtput -t x "$dtb" /chosen kaslr-seed 0 0 || return 1
+        fdtput -t x "$dtb" /chosen kaslr-seed 0 0 || { [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"; return 1; }
         set -- "$@" "--dtb=$dtb"
     fi
 
-    kexec -l "$@" || kexec -s -l "$@" ||
-        { echo "PHASE_BOOT: kernel load failed"; return 1; }
+    kexec -l "$@" || kexec -s -l "$@" || {
+        echo "PHASE_BOOT: kernel load failed"
+        [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
+        return 1
+    }
     echo "PHASE_BOOT: kexec loaded, executing"
     kexec -e
     # Successful execution never returns.
+    [ "$cleanup_boot_dir" = 1 ] && rm -rf "$boot_dir"
     return 1
 }
 
@@ -377,7 +440,7 @@ main() {
     else
         load_modules || return 1
         if setup_network; then
-            boot_from_provider 2>/dev/null || echo "PHASE_BOOT: verified handoff unavailable"
+            boot_from_provider || echo "PHASE_BOOT: verified handoff unavailable"
         fi
     fi
     print_banner

@@ -115,14 +115,53 @@ get_uptime_summary() {
     awk '{s=int($1); printf "%dm %02ds", s/60, s%60}' /proc/uptime 2>/dev/null || echo "0m 00s"
 }
 
+get_storage_summary() {
+    local disks=0 sectors=0 dev stat_file w
+    for dev in /sys/block/*; do
+        [ -d "$dev" ] || continue
+        case "$(basename "$dev")" in
+            loop*|ram*|zram*|dm-*|sr*) continue ;;
+        esac
+        stat_file="$dev/stat"
+        [ -r "$stat_file" ] || continue
+        disks=$((disks + 1))
+        w=$(awk '{print $7 + 0}' "$stat_file" 2>/dev/null || echo 0)
+        sectors=$((sectors + w))
+    done
+    local ro_tag="Overlay"
+    if grep -q '^/dev/loop0 /run/lower squashfs ro,' /proc/mounts 2>/dev/null && \
+       grep -q '^overlay / overlay rw,' /proc/mounts 2>/dev/null; then
+        ro_tag="RO SquashFS + RAM Overlay"
+    fi
+    if [ "$sectors" -eq 0 ]; then
+        printf '%s%s · Measured disk writes: 0 sectors (%d disks)%s' "$C_GREEN" "$ro_tag" "$disks" "$C_RESET"
+    else
+        printf '%s%s · Measured disk writes: %d sectors (%d disks)%s' "$C_YELLOW" "$ro_tag" "$sectors" "$disks" "$C_RESET"
+    fi
+}
+
+get_boot_trust_summary() {
+    local mode="unknown" nowrite="unknown"
+    for param in $(cat /proc/cmdline 2>/dev/null || true); do
+        case "$param" in
+            phase.mode=*) mode="${param#phase.mode=}" ;;
+            phase.nowrite=*) nowrite="${param#phase.nowrite=}" ;;
+        esac
+    done
+    printf '%sMode: %s · No-Write policy: %s (Signed netboot handoff)%s' \
+        "$C_GREEN" "$mode" "$nowrite" "$C_RESET"
+}
+
 render_screen() {
-    local host kernel ram up net_line lucid_line
+    local host kernel ram up net_line lucid_line storage_line trust_line
     host=$(hostname 2>/dev/null || echo "phase-node")
     kernel=$(uname -r 2>/dev/null || echo "linux")
     ram=$(get_ram_summary)
     up=$(get_uptime_summary)
     net_line=$(get_net_summary)
     lucid_line=$(get_lucid_summary)
+    storage_line=$(get_storage_summary)
+    trust_line=$(get_boot_trust_summary)
 
     printf '%s[2J%s[H' "$ESC" "$ESC"
     printf '%s+------------------------------------------------------------------------+%s\n' "$C_RED" "$C_RESET"
@@ -134,14 +173,14 @@ render_screen() {
     printf '    Host:       %s%s%s   (Uptime %s)\n' "$C_WHITE" "$host" "$C_RESET" "$up"
     printf '    Kernel:     %s\n' "$kernel"
     printf '    Memory:     %s\n' "$ram"
-    printf '    Storage:    %sNo-Write RAM Mode (0 writes to internal disk)%s\n\n' "$C_GREEN" "$C_RESET"
+    printf '    Storage:    %s\n\n' "$storage_line"
 
     printf '  %sNETWORK%s\n' "$C_CYAN" "$C_RESET"
     printf '    Link:       %s\n\n' "$net_line"
 
     printf '  %sLUCID COMPUTE ENGINE%s\n' "$C_CYAN" "$C_RESET"
     printf '    Daemon:     %s\n' "$lucid_line"
-    printf '    Trust:      %sEd25519 Boot Verified%s\n' "$C_GREEN" "$C_RESET"
+    printf '    Boot:       %s\n' "$trust_line"
     printf '    Local WASM: %s\n' "$WASM_STATUS"
     printf '    Live Chat:  %s\n' "$CHAT_STATUS"
     if [ -n "$LAST_ACTION" ]; then

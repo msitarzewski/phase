@@ -40,6 +40,10 @@ def publish(arch, port):
     import jsonschema
 
     epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+    sign_epoch_raw = os.environ.get("SIGN_EPOCH", "").strip()
+    sign_epoch = int(sign_epoch_raw) if sign_epoch_raw else epoch
+    if sign_epoch < epoch:
+        sys.exit("SIGN_EPOCH must not be earlier than SOURCE_DATE_EPOCH")
     if not 1 <= port <= 65535 or arch not in ("x86_64", "arm64"):
         sys.exit("Invalid lab port or architecture")
     directory = work / "provider" / "stable" / arch
@@ -52,8 +56,9 @@ def publish(arch, port):
     base = f"http://{host}:{port}/stable/{arch}"
     def utc(ts):
         return datetime.fromtimestamp(ts, timezone.utc).isoformat()
-    payload = {"version": "0.1", "manifest_version": epoch, "arch": arch, "channel": "stable",
-               "created_at": utc(epoch), "not_before": epoch, "expires_at": utc(epoch + 7 * 86400),
+    payload = {"version": "0.1", "manifest_version": sign_epoch, "arch": arch, "channel": "stable",
+               "created_at": utc(sign_epoch), "not_before": sign_epoch,
+               "expires_at": utc(sign_epoch + 7 * 86400),
                "artifacts": {}}
     for name in ("kernel", "initramfs"):
         path = directory / name

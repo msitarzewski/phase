@@ -960,6 +960,27 @@ fn parse_writer_ok_line(stdout: &str) -> Option<(String, bool)> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_elevated_write_error(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.contains("User canceled") || trimmed.contains("-128") {
+        return "Administrator authorization was cancelled. No changes were made.".to_owned();
+    }
+    if trimmed.contains("Operation not permitted")
+        && (trimmed.contains("/dev/rdisk") || trimmed.contains("/dev/disk"))
+    {
+        return "macOS blocked raw USB write (Operation not permitted). Grant LUCID Full Disk Access in System Settings -> Privacy & Security -> Full Disk Access, relaunch LUCID, and retry — or burn from Terminal with `make -C boot burn-usb`.".to_owned();
+    }
+    format!(
+        "USB write failed: {}",
+        if trimmed.is_empty() {
+            "elevated helper exited with an error"
+        } else {
+            trimmed
+        }
+    )
+}
+
 async fn run_elevated_write_platform(
     app: &AppHandle,
     state_dir: &Path,
@@ -1016,17 +1037,7 @@ async fn run_elevated_write_platform(
             .context("Failed to launch macOS administrator prompt")?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            if stderr.contains("User canceled") || stderr.contains("-128") {
-                bail!("Administrator authorization was cancelled. No changes were made.");
-            }
-            bail!(
-                "USB write failed: {}",
-                if stderr.is_empty() {
-                    "elevated helper exited with an error".to_owned()
-                } else {
-                    stderr
-                }
-            );
+            bail!("{}", format_macos_elevated_write_error(&stderr));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         parse_writer_ok_line(&stdout)
@@ -1601,5 +1612,20 @@ mod tests {
         ));
         assert_eq!(ok, Some(("b".repeat(64), true)));
         assert!(parse_writer_ok_line("PHASE_USB_OK sha256=short ejected=1").is_none());
+    }
+
+    #[test]
+    fn macos_tcc_raw_disk_denial_gives_actionable_guidance() {
+        let msg = format_macos_elevated_write_error(
+            "7:199: execution error: Failed to write /dev/rdisk19: dd: /dev/rdisk19: Operation not permitted (1)",
+        );
+        assert!(msg.contains("Full Disk Access"));
+        assert!(msg.contains("burn-usb"));
+
+        let cancelled = format_macos_elevated_write_error("execution error: User canceled. (-128)");
+        assert!(cancelled.contains("cancelled"));
+
+        let other = format_macos_elevated_write_error("SHA256_MISMATCH");
+        assert_eq!(other, "USB write failed: SHA256_MISMATCH");
     }
 }

@@ -636,7 +636,7 @@ usb-lab:
 	$(MAKE) vm-pack ARCH=x86_64
 	$(MAKE) usb-kernel
 	docker run --rm -v "$(abspath ..):/src:ro" -v "$(USB_LAB):/out" \
-		-e CPU=x86_64 -e ARCH=x86_64 -e SOURCE_DATE_EPOCH --network none \
+		-e CPU=x86_64 -e ARCH=x86_64 -e SOURCE_DATE_EPOCH -e SIGN_EPOCH="$${SIGN_EPOCH:-$$(date -u +%s)}" --network none \
 		-e LAB_PORT=$(LAB_PORT) -e LAB_HOST=$(LAB_HOST) \
 		phase-boot-pack:x86_64 boot/scripts/build-linux.sh pack
 	@scripts/build-usb-image.sh --rootless-esp --arch x86_64 \

@@ -10,7 +10,8 @@ set -u
 
 NETWORK_DIR=/tmp
 LOG_FILE="$NETWORK_DIR/network.log"
-WIFI_CONF="/run/phase-wifi.conf"
+WIFI_DIR="/run/phase-wifi"
+WIFI_CONF="$WIFI_DIR/wpa.conf"
 WPA_PID="/run/wpa_supplicant.pid"
 
 # ANSI palette (Phase Sparkle Crimson + Graphite/Emerald)
@@ -88,8 +89,8 @@ escape_wpa_string() {
 write_wifi_conf() {
     ssid=$1
     psk=$2
-    mkdir -p /run
-    chmod 700 /run 2>/dev/null || true
+    mkdir -p "$WIFI_DIR"
+    chmod 700 "$WIFI_DIR" 2>/dev/null || true
     umask 077
     esc_ssid=$(escape_wpa_string "$ssid")
     if [ -z "$psk" ]; then
@@ -273,6 +274,11 @@ interactive_wifi_tui() {
         printf '\n  %sConnecting to %s and requesting DHCP...%s\n' "$C_YELLOW" "$chosen_ssid" "$C_RESET"
         write_wifi_conf "$chosen_ssid" "$chosen_psk"
         if connect_with_conf "$iface" "$chosen_ssid"; then
+            # In Debian 13 (post-switch_root) or target initramfs, no further kexec
+            # handoff is needed; scrub plaintext Wi-Fi credentials from RAM right away.
+            if [ -f /etc/debian_version ] || [ -f /target.squashfs ]; then
+                rm -f "$WIFI_CONF"
+            fi
             ip=$(cat "$NETWORK_DIR/network.ip" 2>/dev/null || echo "")
             printf '  %s✓ Connected to %s (%s)%s\n' "$C_GREEN" "$chosen_ssid" "$ip" "$C_RESET"
             sleep 1
