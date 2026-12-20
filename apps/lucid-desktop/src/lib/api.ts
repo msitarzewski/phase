@@ -334,6 +334,8 @@ export interface NearbyPeersResponse {
   reason?: string | null;
   /** Unix seconds this device stays discoverable until; null when it isn't. */
   discoverable_until?: number | null;
+  /** This device's own Nearby label (e.g. "LUCID · A1B2-C3D4"). */
+  local_label?: string | null;
   peers: NearbyPeer[];
 }
 

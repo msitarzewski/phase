@@ -1315,6 +1315,7 @@ async fn start_serve_dht_node(
     bootstrap: &[String],
     identity: Option<&Path>,
     artifacts_dir: Option<&Path>,
+    no_mdns: bool,
 ) -> Result<ServeDhtNode> {
     validate_dht_listen(listen)?;
     for peer in bootstrap {
@@ -1327,8 +1328,11 @@ async fn start_serve_dht_node(
     // handler never advertises a callable worker. When no `--dht-bootstrap`
     // peers are configured (local LAN boot provider), disable public cloud
     // relay/AutoNAT/rendezvous clients so the LAN provider stays local.
+    // Honor `--no-mdns` for libp2p mDNS too so boot providers do not show up as
+    // Nearby LUCID devices on the LAN.
     let reachability = if bootstrap.is_empty() {
         phase_net::ReachabilityConfig {
+            mdns_enabled: !no_mdns,
             relay_client: false,
             dcutr: false,
             autonat_client: false,
@@ -1336,7 +1340,10 @@ async fn start_serve_dht_node(
             ..phase_net::ReachabilityConfig::default()
         }
     } else {
-        phase_net::ReachabilityConfig::default()
+        phase_net::ReachabilityConfig {
+            mdns_enabled: !no_mdns,
+            ..phase_net::ReachabilityConfig::default()
+        }
     };
     let discovery = Discovery::new_with_reachability(
         DiscoveryConfig {
@@ -1985,6 +1992,7 @@ async fn main() -> Result<()> {
                         &dht_bootstrap,
                         dht_identity.as_deref(),
                         Some(config.artifacts_dir.as_path()),
+                        no_mdns,
                     )
                     .await?,
                 ),
@@ -2065,12 +2073,7 @@ async fn main() -> Result<()> {
             if let Some(node) = &dht_node {
                 if node.discovery.mdns_enabled() {
                     println!(
-                        "mDNS: the DHT node runs libp2p LAN peer discovery{}",
-                        if no_mdns {
-                            " (--no-mdns covers DNS-SD only; use --no-dht to stop it)"
-                        } else {
-                            ""
-                        }
+                        "mDNS: the DHT node runs libp2p LAN peer discovery (use --no-mdns to disable)"
                     );
                 }
             }
@@ -2986,7 +2989,7 @@ mod tests {
             "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN",
         ] {
             assert!(
-                start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[bad.to_string()], None, None)
+                start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[bad.to_string()], None, None, false)
                     .await
                     .is_err(),
                 "{bad}"
@@ -2994,7 +2997,9 @@ mod tests {
         }
         for listen in ["not-a-multiaddr", "/ip4/127.0.0.1/udp/0/quic-v1"] {
             assert!(
-                start_serve_dht_node(listen, &[], None, None).await.is_err(),
+                start_serve_dht_node(listen, &[], None, None, false)
+                    .await
+                    .is_err(),
                 "{listen}"
             );
         }
@@ -3009,27 +3014,43 @@ mod tests {
             &[],
             Some(&inside_artifacts),
             Some(&artifacts),
+            false,
         )
         .await
         .is_err());
         assert!(!inside_artifacts.exists());
 
         let key = dir.path().join("dht.key");
-        let node = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key), Some(&artifacts))
-            .await
-            .unwrap();
+        let node = start_serve_dht_node(
+            "/ip4/127.0.0.1/tcp/0",
+            &[],
+            Some(&key),
+            Some(&artifacts),
+            false,
+        )
+        .await
+        .unwrap();
         let peer = *node.discovery.local_peer_id();
+        assert!(node.discovery.mdns_enabled());
         assert!(!node.dialable.is_empty());
         for addr in &node.dialable {
             assert!(matches!(addr.iter().next(), Some(Protocol::Ip4(ip)) if ip.is_loopback()));
             assert_eq!(addr.iter().last(), Some(Protocol::P2p(peer)));
         }
-        // The identity file gives the node a stable peer ID across restarts.
+        // The identity file gives the node a stable peer ID across restarts,
+        // and `--no-mdns` disables libp2p mDNS on the DHT node.
         node.discovery.shutdown().await;
-        let again = start_serve_dht_node("/ip4/127.0.0.1/tcp/0", &[], Some(&key), Some(&artifacts))
-            .await
-            .unwrap();
+        let again = start_serve_dht_node(
+            "/ip4/127.0.0.1/tcp/0",
+            &[],
+            Some(&key),
+            Some(&artifacts),
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(*again.discovery.local_peer_id(), peer);
+        assert!(!again.discovery.mdns_enabled());
         again.discovery.shutdown().await;
     }
 

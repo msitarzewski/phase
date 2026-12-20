@@ -126,6 +126,7 @@ pub struct NearbyPeers {
     pub available: bool,
     pub reason: Option<&'static str>,
     pub discoverable_until: Option<u64>,
+    pub local_label: String,
     pub peers: Vec<NearbyPeer>,
 }
 
@@ -395,11 +396,13 @@ impl PairingControl {
         policy: &PolicyEngine,
         tor: bool,
     ) -> Result<NearbyPeers> {
+        let local_label = device_label(self.discovery.local_peer_id());
         if !self.discovery.mdns_enabled() {
             return Ok(NearbyPeers {
                 available: false,
                 reason: Some(if tor { "tor_mode" } else { "outbound_only" }),
                 discoverable_until: None,
+                local_label,
                 peers: Vec::new(),
             });
         }
@@ -442,6 +445,7 @@ impl PairingControl {
             available: true,
             reason: None,
             discoverable_until,
+            local_label,
             peers,
         })
     }
@@ -2750,5 +2754,31 @@ mod tests {
         assert_eq!(result.session_id, attempt.session_id);
         assert_eq!(result.state, PairState::Failed);
         assert!(!inviter.ledger.exists() && !joiner.ledger.exists());
+    }
+
+    #[tokio::test]
+    async fn list_nearby_reports_local_label_when_available_and_unavailable() {
+        let node = Node::new(ReachabilityConfig::default());
+        let expected = device_label(&node.peer());
+        let available = node
+            .control
+            .list_nearby(Some(false), &node.policy, false)
+            .await
+            .unwrap();
+        assert!(available.available);
+        assert_eq!(available.local_label, expected);
+
+        let isolated = Node::new(ReachabilityConfig {
+            outbound_only: true,
+            ..ReachabilityConfig::default()
+        });
+        let isolated_expected = device_label(&isolated.peer());
+        let unavailable = isolated
+            .control
+            .list_nearby(None, &isolated.policy, false)
+            .await
+            .unwrap();
+        assert!(!unavailable.available);
+        assert_eq!(unavailable.local_label, isolated_expected);
     }
 }

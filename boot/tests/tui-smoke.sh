@@ -194,8 +194,16 @@ check "Internet drop-in only clears LUCID_NETWORK" "$(connected_dropin_text inte
 Environment=LUCID_NETWORK="
 check "direct-boot drop-in matches Internet" "$(connected_dropin_text '' | grep -v '^#')" "[Service]
 Environment=LUCID_NETWORK="
-check "Local drop-in stays on the LAN" "$(connected_dropin_text local | grep -v '^#')" '[Service]
+check "Local drop-in defaults to full Circle networking for Spoken Codes" "$(connected_dropin_text local | grep -v '^#')" "[Service]
+Environment=LUCID_NETWORK="
+check "Local LAN-only drop-in stays on the LAN" "$(connected_dropin_text local lan | grep -v '^#')" '[Service]
 Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"'
+check_rc "Private drop-in fails closed" 1 connected_dropin_text private
+check "nearby local_label extracted" "$(nearby_local_label '{"available":true,"local_label":"LUCID · A1B2-C3D4","peers":[]}')" "LUCID · A1B2-C3D4"
+check "nearby local_label strips escapes" "$(nearby_local_label '{"local_label":"LUCID · \u001b[31mABCD-1234"}')" "LUCID · [31mABCD-1234"
+check "nearby local_label missing" "$(nearby_local_label '{"available":true,"peers":[]}')" ""
+header_dim=$(grep -F 'Debian 13 Read-Only SquashFS + RAM Overlay' "$tui" | grep -F '$C_DIM' || true)
+check "header subtitle is not dim" "$header_dim" ""
 section "session mode, contribution gate and Connected drop-in"
 
 # --- Contracts with prepare-wasm.sh and lucidd.service -------------------------

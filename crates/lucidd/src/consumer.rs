@@ -38,6 +38,10 @@ const MAX_GRANTS: usize = 1024;
 const MAX_STORE_BYTES: usize = 1024 * 1024;
 const MAX_INVITE_TTL_SECS: u64 = 3600;
 const GRANT_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Bounded clock-skew tolerance for interactive pairing grants so a freshly
+/// booted peer whose clock is slightly ahead of NTP does not fail post-SAS
+/// verification relative to the 30-day `GRANT_TTL_SECS`.
+const PAIR_GRANT_CLOCK_SKEW_SECS: u64 = 300;
 // Must exceed phase-net's 10s DISCOVERY_OPERATION_TIMEOUT so WAN Kademlia
 // PutRecord/GetRecord calls across NATted or --outbound-only fleets flush
 // collected records rather than timing out prematurely.
@@ -1317,7 +1321,10 @@ fn validate_pair_grant(
         || body.invitation_id != session_id
         || body.request_hash != hex(transcript)
         || body.expires_at <= now
-        || body.expires_at > now.saturating_add(GRANT_TTL_SECS)
+        || body.expires_at
+            > now
+                .saturating_add(GRANT_TTL_SECS)
+                .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
     {
         bail!("approval does not match pairing session");
     }
@@ -1354,7 +1361,10 @@ fn validate_ledger(ledger: &Ledger) -> Result<()> {
     for approval in &ledger.received {
         if approval.body.schema != SCHEMA
             || approval.body.requester != ledger.owner
-            || approval.body.expires_at > unix_seconds().saturating_add(GRANT_TTL_SECS)
+            || approval.body.expires_at
+                > unix_seconds()
+                    .saturating_add(GRANT_TTL_SECS)
+                    .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
         {
             bail!("invalid received enrollment grant");
         }
@@ -1664,7 +1674,10 @@ mod tests {
         assert!(joiner
             .verify_pair_grant(&issuer_peer, session, &transcript, &for_other)
             .is_err());
-        for expires_at in [unix_seconds(), unix_seconds() + GRANT_TTL_SECS + 60] {
+        for expires_at in [
+            unix_seconds(),
+            unix_seconds() + GRANT_TTL_SECS + PAIR_GRANT_CLOCK_SKEW_SECS + 60,
+        ] {
             let mut invalid = valid.clone();
             invalid.body.expires_at = expires_at;
             invalid.issuer_signature =
@@ -1686,6 +1699,68 @@ mod tests {
             .is_err());
         assert!(!directory.path().join("joiner/enrollment.json").exists());
         assert!(joiner.recent_joins().is_empty());
+    }
+
+    #[test]
+    fn validate_pair_grant_tolerates_bounded_clock_skew_and_survives_reload() {
+        let dht = Arc::new(MemoryDht::default());
+        let directory = tempfile::tempdir().unwrap();
+        let issuer_identity = NodeIdentity::generate();
+        let joiner_identity = NodeIdentity::generate();
+        let issuer_peer = peer_id_from_ed25519_pubkey(&issuer_identity.peer_id_bytes()).unwrap();
+        let joiner_peer = peer_id_from_ed25519_pubkey(&joiner_identity.peer_id_bytes()).unwrap();
+        let (issuer, _) = setup(
+            issuer_identity.clone(),
+            dht.clone(),
+            &directory.path().join("issuer"),
+        );
+        let joiner_dir = directory.path().join("joiner");
+        let (joiner, _) = setup(joiner_identity.clone(), dht.clone(), &joiner_dir);
+        let session = "sas-clock-skew-session";
+        let transcript = [17u8; 32];
+        let base = issuer
+            .sign_pair_grant(&joiner_peer, session, &transcript)
+            .unwrap();
+        let now = unix_seconds();
+
+        // A peer whose clock is +120s ahead (within PAIR_GRANT_CLOCK_SKEW_SECS)
+        // must pass verification and remain valid after reloading the ledger.
+        let mut skewed = base.clone();
+        skewed.body.expires_at = now.saturating_add(GRANT_TTL_SECS).saturating_add(120);
+        skewed.issuer_signature = sign(&issuer_identity, APPROVAL_DOMAIN, &skewed.body).unwrap();
+        assert!(joiner
+            .verify_pair_grant(&issuer_peer, session, &transcript, &skewed)
+            .is_ok());
+        joiner
+            .complete_pair_grants(&issuer_peer, session, &transcript, None, Some(skewed))
+            .unwrap();
+        let (reloaded, reloaded_policy) = setup(joiner_identity, dht, &joiner_dir);
+        assert_eq!(
+            reloaded.peer_enrollment_direction(&issuer_peer, &reloaded_policy),
+            "outbound_only"
+        );
+
+        // A grant exceeding GRANT_TTL_SECS + PAIR_GRANT_CLOCK_SKEW_SECS fails closed.
+        let mut too_far = base.clone();
+        too_far.body.expires_at = now
+            .saturating_add(GRANT_TTL_SECS)
+            .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
+            .saturating_add(10);
+        too_far.issuer_signature = sign(&issuer_identity, APPROVAL_DOMAIN, &too_far.body).unwrap();
+        assert!(reloaded
+            .verify_pair_grant(&issuer_peer, session, &transcript, &too_far)
+            .is_err());
+
+        // Expired grants (at or before now) still fail closed.
+        for expired_at in [now, now.saturating_sub(1)] {
+            let mut expired = base.clone();
+            expired.body.expires_at = expired_at;
+            expired.issuer_signature =
+                sign(&issuer_identity, APPROVAL_DOMAIN, &expired.body).unwrap();
+            assert!(reloaded
+                .verify_pair_grant(&issuer_peer, session, &transcript, &expired)
+                .is_err());
+        }
     }
 
     fn request_from(
