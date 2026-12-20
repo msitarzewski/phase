@@ -1553,6 +1553,10 @@ fn build_router(
             "/api/lucid/cluster/execute",
             post(handle_control_cluster_execute).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
+        .route(
+            "/api/lucid/cluster/pin",
+            post(handle_control_cluster_pin).layer(DefaultBodyLimit::max(1024)),
+        )
         // Health check for liveness probes.
         .route("/", get(|| async { "lucidd ready: see /api/version" }))
         // Log unsupported routes while preserving an honest 404 contract.
@@ -2924,6 +2928,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
+            "pinned_cluster_models": node_cfg.pinned_cluster_models,
             "paused_reason": paused_reason,
             "policy": {
                 "manual_pause": policy_cfg.manual_pause,
@@ -3596,6 +3601,8 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "on_device": true,
             "available_locally": is_loaded_locally,
             "providing": providing,
+            "pinned": node_cfg.is_cluster_model_pinned(&m.model_id)
+                || node_cfg.is_cluster_model_pinned(&cid_hex),
             "can_request": can_request,
             "supports_vision": supports_vision,
             "modalities": modalities,
@@ -3647,6 +3654,8 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "on_device": true,
             "available_locally": true,
             "providing": providing,
+            "pinned": node_cfg.is_cluster_model_pinned(&caps.model_id)
+                || node_cfg.is_cluster_model_pinned(&cid_hex),
             "can_request": true,
             "supports_vision": supports_vision,
             "modalities": modalities,
@@ -3706,6 +3715,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "on_device": false,
             "available_locally": can_request,
             "providing": false,
+            "pinned": false,
             "can_request": can_request,
             "supports_vision": supports_vision,
             "modalities": modalities,
@@ -3759,6 +3769,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "on_device": true,
             "available_locally": false,
             "providing": providing,
+            "pinned": node_cfg.is_cluster_model_pinned(&disc.name),
             "can_request": false,
             "needs_restart": needs_restart,
             "supports_vision": disc.supports_vision,
@@ -3817,6 +3828,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
                 "on_device": false,
                 "available_locally": false,
                 "providing": false,
+                "pinned": false,
                 "can_request": true,
                 "supports_vision": false,
                 "modalities": ["text"],
@@ -5160,6 +5172,86 @@ async fn handle_control_cluster_rebalance(
 
 /// Longest `POST /api/lucid/cluster/rebalance` waits for the replan.
 const CLUSTER_REBALANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClusterPinRequest {
+    model: String,
+    pinned: bool,
+}
+
+/// Pin a model warm (or unpin it): `{ "model": "<alias or CID>", "pinned": bool }`.
+/// Loopback control only; the body is parsed after authorization. The idle
+/// and keep-warm watchers observe the committed `node.toml` change at once.
+async fn handle_control_cluster_pin(
+    State(state): State<AppState>,
+    Extension(monitor): Extension<MonitorState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !monitor.loopback_bind {
+        return control_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "Keep Warm requires local control."}),
+        );
+    }
+    if let Some(response) = authorize_control(&state, &headers) {
+        return response;
+    }
+    let Ok(req) = serde_json::from_slice::<ClusterPinRequest>(&body) else {
+        return control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "Expected {\"model\": string, \"pinned\": boolean}."}),
+        );
+    };
+    if req.pinned && state.tor_socks5_proxy.is_some() {
+        return control_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "Keep Warm is unavailable while --tor-socks5 Join-Only mode is active."
+            }),
+        );
+    }
+    let _mutation_guard = state.node_config.lock_mutations().await;
+    let mut outcome = Ok(false);
+    let saved = state.node_config.update(|cfg| {
+        outcome = cfg.set_cluster_model_pinned(&req.model, req.pinned);
+        outcome.clone().map(|_| ()).map_err(anyhow::Error::from)
+    });
+    use crate::node_config::ClusterPinError;
+    match (outcome, saved) {
+        (Err(ClusterPinError::InvalidModel), _) => control_response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "Invalid model name."}),
+        ),
+        (Err(ClusterPinError::LimitReached), _) => control_response(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": format!(
+                    "At most {} models can be kept warm. Turn Keep Warm off for another model first.",
+                    crate::node_config::MAX_PINNED_CLUSTER_MODELS
+                )
+            }),
+        ),
+        (Ok(_), Err(error)) => {
+            tracing::warn!(%error, "failed to save keep-warm pin");
+            control_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({"error": "Could not save the Keep Warm setting."}),
+            )
+        }
+        (Ok(changed), Ok(cfg)) => control_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "model": req.model.trim().to_ascii_lowercase(),
+                "pinned": cfg.is_cluster_model_pinned(&req.model),
+                "changed": changed,
+                "pinned_cluster_models": cfg.pinned_cluster_models,
+                "keep_warm_active": state.tor_socks5_proxy.is_none() && cfg.cluster_keep_warm_active(),
+            }),
+        ),
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct ClusterQuery {

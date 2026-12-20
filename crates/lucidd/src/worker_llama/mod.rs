@@ -275,6 +275,13 @@ pub struct LlamaCppConfig {
     /// Coordinator context for zero-push trusted-source slice hydration
     /// (`/phase/shard-hydrate/1.0.0` + `/phase/shard-rpc/2.0.0`).
     pub slice_hydration: Option<SliceHydrationContext>,
+
+    /// Operator keep-warm pins (`pinned_cluster_models`). Loaded instances of
+    /// pinned models are exempt from `idle_unload_timeout` and from implicit
+    /// unloads on a model switch, are evicted last at the resident cap, and
+    /// are re-warmed by [`LlamaCppWorker::watch_pinned_cluster_models`].
+    /// `None` keeps every model on ordinary idle unload.
+    pub keep_warm: Option<keep_warm::KeepWarmPins>,
 }
 
 /// Coordinator-side inputs for zero-push trusted-source slice hydration.
@@ -455,6 +462,7 @@ impl Default for LlamaCppConfig {
             kv_cache_q8: false,
             cluster_quorum: None,
             slice_hydration: None,
+            keep_warm: None,
         }
     }
 }
@@ -794,7 +802,7 @@ fn retire_instance(inner: &Inner, key: &str, instance: u64) -> bool {
 /// Unload loaded models that have no active requests (`Arc::strong_count == 1`)
 /// and have been idle for at least `timeout`. Reaping the subprocess closes its
 /// loopback `--rpc` proxies too, immediately releasing Metal/CUDA buffers on
-/// cluster helpers.
+/// cluster helpers. Pinned keep-warm models stay loaded.
 async fn retire_idle_models(inner: &Inner, timeout: Duration) {
     let now = Instant::now();
     let candidates: Vec<(String, u64)> = inner
@@ -802,7 +810,8 @@ async fn retire_idle_models(inner: &Inner, timeout: Duration) {
         .iter()
         .filter(|entry| {
             let model = entry.value();
-            Arc::strong_count(model) == 1
+            !keep_warm::is_keep_warm(inner, entry.key())
+                && Arc::strong_count(model) == 1
                 && model
                     .last_used
                     .try_lock()
@@ -811,8 +820,9 @@ async fn retire_idle_models(inner: &Inner, timeout: Duration) {
         .map(|entry| (entry.key().clone(), entry.value().instance))
         .collect();
     for (key, instance) in candidates {
-        let Some((_, model)) = inner.loaded_models.remove_if(&key, |_, model| {
+        let Some((_, model)) = inner.loaded_models.remove_if(&key, |key, model| {
             model.instance == instance
+                && !keep_warm::is_keep_warm(inner, key)
                 && Arc::strong_count(model) == 1
                 && model
                     .last_used
@@ -1000,6 +1010,10 @@ struct Inner {
     /// Active cold-load cancellation handle (`(model_id, cancel_tx)`), cleared
     /// automatically when the cold load exits.
     active_load_cancel: std::sync::Mutex<Option<(String, watch::Sender<bool>)>>,
+    /// Model CIDs currently held warm by operator pins (see
+    /// [`LlamaCppConfig::keep_warm`]); refreshed by the idle and keep-warm
+    /// watchers. Empty without pins.
+    keep_warm_cids: std::sync::RwLock<std::collections::HashSet<String>>,
 }
 
 fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
@@ -1068,6 +1082,7 @@ impl LlamaCppWorker {
                 retiring: std::sync::Mutex::new(Vec::new()),
                 next_instance: std::sync::atomic::AtomicU64::new(1),
                 active_load_cancel: std::sync::Mutex::new(None),
+                keep_warm_cids: std::sync::RwLock::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -1202,8 +1217,11 @@ impl LlamaCppWorker {
 
     /// Periodically unload idle `llama-server` instances once they have had no
     /// active requests for `idle_unload_timeout`, releasing both local GPU
-    /// memory and remote helper RPC buffers. Returns `None` if idle unloading
-    /// is disabled (`None` or zero duration). Holds the worker weakly.
+    /// memory and remote helper RPC buffers. Models pinned through
+    /// [`LlamaCppConfig::keep_warm`] stay loaded while pinned; a settings
+    /// change re-checks at once, so an unpinned model follows idle unload
+    /// again right away. Returns `None` if idle unloading is disabled (`None`
+    /// or zero duration). Holds the worker weakly.
     pub fn watch_idle_models(&self) -> Option<tokio::task::JoinHandle<()>> {
         let timeout = self
             .inner
@@ -1211,6 +1229,8 @@ impl LlamaCppWorker {
             .idle_unload_timeout
             .filter(|d| !d.is_zero())?;
         let inner = Arc::downgrade(&self.inner);
+        let pins = self.inner.config.keep_warm.clone();
+        let mut changes = pins.as_ref().and_then(keep_warm::KeepWarmPins::changes);
         let poll = (timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(30));
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(poll);
@@ -1218,10 +1238,20 @@ impl LlamaCppWorker {
             // Skip immediate tick at t=0.
             interval.tick().await;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = keep_warm::changed_or_pending(&mut changes) => {}
+                }
+                let targets = match &pins {
+                    Some(pins) => Some(pins.targets().await),
+                    None => None,
+                };
                 let Some(inner) = inner.upgrade() else {
                     break;
                 };
+                if let Some(targets) = targets {
+                    keep_warm::record_keep_warm_cids(&inner, &targets.model_cids);
+                }
                 retire_idle_models(&inner, timeout).await;
             }
         }))
@@ -1822,8 +1852,9 @@ impl LlamaCppWorker {
 
     /// SEC-07: if the worker is already at `max_loaded_models`, evict the
     /// least-recently-used model (by `last_used`) to make room for a new
-    /// one. The model currently being (re)loaded — `incoming` — is never a
-    /// candidate. The evicted model's subprocess is killed and reaped via
+    /// one, taking unpinned models before pinned keep-warm ones. The model
+    /// currently being (re)loaded — `incoming` — is never a candidate. The
+    /// evicted model's subprocess is killed and reaped via
     /// [`LoadedModel::shutdown`], which also releases its port.
     async fn evict_lru_if_at_cap(&self, incoming: &str) {
         let cap = self.inner.config.max_loaded_models.max(1);
@@ -1836,7 +1867,7 @@ impl LlamaCppWorker {
             // Find the LRU victim. `last_used` is a `Mutex<Instant>`; read
             // each under its lock. We hold no DashMap shard lock across the
             // await by collecting candidates first.
-            let mut victim: Option<(String, Instant)> = None;
+            let mut victim: Option<(String, (bool, Instant))> = None;
             let candidates: Vec<(String, Arc<LoadedModel>)> = self
                 .inner
                 .loaded_models
@@ -1845,10 +1876,14 @@ impl LlamaCppWorker {
                 .map(|e| (e.key().clone(), e.value().clone()))
                 .collect();
             for (id, model) in &candidates {
-                let used = *model.last_used.lock().await;
+                // Unpinned (`false`) sorts first, then least recently used.
+                let rank = (
+                    keep_warm::is_keep_warm(&self.inner, id),
+                    *model.last_used.lock().await,
+                );
                 match &victim {
-                    Some((_, t)) if *t <= used => {}
-                    _ => victim = Some((id.clone(), used)),
+                    Some((_, best)) if *best <= rank => {}
+                    _ => victim = Some((id.clone(), rank)),
                 }
             }
             let Some((victim_id, _)) = victim else {
@@ -1879,6 +1914,8 @@ impl LlamaCppWorker {
     /// have no active requests (`Arc::strong_count == 1`). Reaping their
     /// subprocesses closes loopback `--rpc` proxies and immediately releases
     /// GPU memory on this machine and any trusted-circle cluster helpers.
+    /// Pinned keep-warm models stay: the keep-warm watcher would otherwise
+    /// load them straight back.
     pub async fn unload_idle_other_models(&self, keep_model_id: Option<&str>) -> usize {
         let _load_guard = self.inner.load_gate.lock().await;
         let candidates: Vec<(String, u64)> = self
@@ -1894,7 +1931,7 @@ impl LlamaCppWorker {
                 if keep_model_id.is_some_and(|keep| keep == key) {
                     return false;
                 }
-                Arc::strong_count(entry.value()) == 1
+                !keep_warm::is_keep_warm(&self.inner, key) && Arc::strong_count(entry.value()) == 1
             })
             .map(|entry| (entry.key().clone(), entry.value().instance))
             .collect();
@@ -5399,6 +5436,7 @@ impl Drop for Inner {
 // Tests
 // ---------------------------------------------------------------------------
 
+pub mod keep_warm;
 pub mod rpc_peers;
 
 #[cfg(test)]

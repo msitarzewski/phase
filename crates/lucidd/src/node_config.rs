@@ -17,7 +17,7 @@
 //!   credential directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/phase`)
 //!   before adding any model search folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -51,6 +51,56 @@ pub const MAX_DEVICE_NAME_LEN: usize = 64;
 pub const MAX_HARDWARE_SUMMARY_LEN: usize = 96;
 /// Maximum number of saved peer device labels in `node.toml`.
 pub const MAX_PEER_LABELS: usize = 64;
+/// Most models an operator may pin warm at once. Every pin can hold a whole
+/// model (and its helpers' slices) in memory indefinitely, so the list stays
+/// short; the worker's resident cap still bounds what is actually loaded.
+pub const MAX_PINNED_CLUSTER_MODELS: usize = 8;
+
+/// Why a keep-warm pin change was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClusterPinError {
+    #[error("model name must be 1..=128 ASCII letters, digits, '.', '_', '-' or ':'")]
+    InvalidModel,
+    #[error("at most {MAX_PINNED_CLUSTER_MODELS} models can be kept warm")]
+    LimitReached,
+}
+
+/// Canonical spelling of a pinned model: the normalized (lowercase) alias or
+/// CID hex. `None` for anything that is not a valid model name.
+fn canonical_pinned_model(model: &str) -> Option<String> {
+    crate::registry::normalize_model_alias(model.trim()).ok()
+}
+
+/// Identity of a pin: its canonical spelling with a trailing `:latest`
+/// dropped, so `Qwen3`, `qwen3` and `qwen3:latest` are one pin.
+fn cluster_pin_key(model: &str) -> Option<String> {
+    let canonical = canonical_pinned_model(model)?;
+    Some(match canonical.strip_suffix(":latest") {
+        Some(base) => base.to_string(),
+        None => canonical,
+    })
+}
+
+/// Trim, validate and case-insensitively deduplicate keep-warm pins, keeping
+/// the first spelling of each and at most [`MAX_PINNED_CLUSTER_MODELS`].
+/// Invalid entries (for example from a hand-edited `node.toml`) are dropped.
+pub fn normalize_pinned_cluster_models(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut pins = Vec::new();
+    for entry in raw {
+        let (Some(canonical), Some(key)) = (canonical_pinned_model(entry), cluster_pin_key(entry))
+        else {
+            continue;
+        };
+        if pins.len() == MAX_PINNED_CLUSTER_MODELS {
+            break;
+        }
+        if seen.insert(key) {
+            pins.push(canonical);
+        }
+    }
+    pins
+}
 
 /// Sanitize a human-friendly device name: collapse whitespace, reject control
 /// characters, and trim to `MAX_DEVICE_NAME_LEN`. Returns `None` if empty.
@@ -214,6 +264,13 @@ pub struct NodeConfig {
     /// so the UI displays `"M1 MacBook Pro"` instead of `"Helper 1"`.
     #[serde(default)]
     pub peer_labels: BTreeMap<String, String>,
+    /// Coordinator side: models (aliases or CID hex) the operator pinned warm.
+    /// While `providing_enabled && cluster_enabled`, a loaded pinned model is
+    /// exempt from the worker's idle unload and is re-warmed after a restart
+    /// or once its slice quorum is ready again. Canonical (lowercase), unique
+    /// ignoring a `:latest` tag, at most [`MAX_PINNED_CLUSTER_MODELS`].
+    #[serde(default)]
+    pub pinned_cluster_models: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -246,6 +303,7 @@ impl Default for NodeConfig {
             device_name: None,
             disk_budget_bytes: None,
             peer_labels: BTreeMap::new(),
+            pinned_cluster_models: Vec::new(),
         }
     }
 }
@@ -320,6 +378,60 @@ impl NodeConfig {
             self.cluster_tensor_split = None;
         }
     }
+
+    /// `true` when `model` (an alias or CID hex) is pinned warm, matching
+    /// case-insensitively and treating `name` and `name:latest` as one model.
+    /// This is the operator's preference; it takes effect only while
+    /// [`Self::cluster_keep_warm_active`].
+    pub fn is_cluster_model_pinned(&self, model: &str) -> bool {
+        let Some(key) = cluster_pin_key(model) else {
+            return false;
+        };
+        self.pinned_cluster_models
+            .iter()
+            .any(|pinned| cluster_pin_key(pinned).as_deref() == Some(key.as_str()))
+    }
+
+    /// Pins keep models warm only while this node both provides and runs the
+    /// trusted-circle cluster; otherwise every model follows idle unload.
+    pub fn cluster_keep_warm_active(&self) -> bool {
+        self.providing_enabled && self.cluster_enabled && !self.pinned_cluster_models.is_empty()
+    }
+
+    /// Pin or unpin `model`. Returns whether the list changed. Pinning an
+    /// already-pinned model (in any spelling) is a no-op, as is unpinning one
+    /// that is not pinned; a new pin past [`MAX_PINNED_CLUSTER_MODELS`] is
+    /// refused.
+    pub fn set_cluster_model_pinned(
+        &mut self,
+        model: &str,
+        pinned: bool,
+    ) -> std::result::Result<bool, ClusterPinError> {
+        let (Some(canonical), Some(key)) = (canonical_pinned_model(model), cluster_pin_key(model))
+        else {
+            return Err(ClusterPinError::InvalidModel);
+        };
+        let mut pins = normalize_pinned_cluster_models(&self.pinned_cluster_models);
+        let before = pins.len();
+        if pinned {
+            if pins
+                .iter()
+                .any(|existing| cluster_pin_key(existing).as_deref() == Some(key.as_str()))
+            {
+                self.pinned_cluster_models = pins;
+                return Ok(false);
+            }
+            if before >= MAX_PINNED_CLUSTER_MODELS {
+                return Err(ClusterPinError::LimitReached);
+            }
+            pins.push(canonical);
+        } else {
+            pins.retain(|existing| cluster_pin_key(existing).as_deref() != Some(key.as_str()));
+        }
+        let changed = pins.len() != before;
+        self.pinned_cluster_models = pins;
+        Ok(changed)
+    }
 }
 
 /// Resolve the default platform-native `node.toml` path
@@ -338,6 +450,9 @@ pub struct NodeConfigStore {
     /// Process-lifetime mode restriction; direct update closures cannot
     /// accidentally restore donation on a consume-only / Tor daemon.
     public_donate_locked_off: AtomicBool,
+    /// Bumped after every committed update, so background tasks (the
+    /// keep-warm reconciler) react to a settings change without polling.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl NodeConfigStore {
@@ -374,6 +489,11 @@ impl NodeConfigStore {
                     NODE_CONFIG_SCHEMA
                 );
             }
+            let mut parsed = parsed;
+            // A hand-edited pin list must not make every later update fail
+            // validation: keep its valid, unique entries up to the cap.
+            parsed.pinned_cluster_models =
+                normalize_pinned_cluster_models(&parsed.pinned_cluster_models);
             parsed
         } else {
             NodeConfig::default()
@@ -383,6 +503,7 @@ impl NodeConfigStore {
             config: RwLock::new(config),
             mutation_lock: tokio::sync::Mutex::new(()),
             public_donate_locked_off: AtomicBool::new(false),
+            changes: tokio::sync::watch::channel(0).0,
         }))
     }
 
@@ -393,11 +514,17 @@ impl NodeConfigStore {
             config: RwLock::new(config),
             mutation_lock: tokio::sync::Mutex::new(()),
             public_donate_locked_off: AtomicBool::new(false),
+            changes: tokio::sync::watch::channel(0).0,
         })
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Changes whenever an update commits (the value is a generation count).
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     pub fn snapshot(&self) -> NodeConfig {
@@ -486,6 +613,9 @@ impl NodeConfigStore {
             write_private_toml(path, &next)?;
         }
         *guard = next.clone();
+        drop(guard);
+        self.changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
         if self.public_donate_locked_off.load(Ordering::Acquire) {
             next.public_donate_enabled = false;
             next.public_donate_cluster_models = false;
@@ -653,6 +783,18 @@ fn validate_node_config(cfg: &NodeConfig) -> Result<()> {
     }
     if cfg.peer_labels.len() > MAX_PEER_LABELS {
         bail!("at most {MAX_PEER_LABELS} peer_labels may be configured");
+    }
+    if cfg.pinned_cluster_models.len() > MAX_PINNED_CLUSTER_MODELS {
+        bail!("at most {MAX_PINNED_CLUSTER_MODELS} pinned_cluster_models may be configured");
+    }
+    let mut pin_keys = HashSet::new();
+    for model in &cfg.pinned_cluster_models {
+        if canonical_pinned_model(model).as_deref() != Some(model.as_str()) {
+            bail!("pinned_cluster_models entries must be canonical lowercase model names");
+        }
+        if !cluster_pin_key(model).is_some_and(|key| pin_keys.insert(key)) {
+            bail!("pinned_cluster_models entries must be unique");
+        }
     }
     for (peer_id, label) in &cfg.peer_labels {
         if peer_id.trim().is_empty() || peer_id.len() > 128 {
@@ -976,6 +1118,187 @@ mod tests {
         assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Default);
         cfg.set_cluster_tensor_split(None);
         assert_eq!(cfg.cluster_split_mode(), ClusterSplitMode::Default);
+    }
+
+    #[test]
+    fn legacy_node_toml_loads_with_no_pinned_cluster_models() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        fs::write(
+            &path,
+            "schema = 1\nproviding_enabled = true\ncluster_enabled = true\n",
+        )
+        .unwrap();
+        let cfg = NodeConfigStore::load_or_default(Some(path))
+            .unwrap()
+            .snapshot();
+        assert!(cfg.pinned_cluster_models.is_empty());
+        assert!(!cfg.cluster_keep_warm_active());
+        assert!(!cfg.is_cluster_model_pinned("qwen3"));
+    }
+
+    #[test]
+    fn pinned_cluster_models_are_trimmed_deduplicated_and_capped_on_load() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        // A hand-edited list: mixed case, padding, `:latest` twins, an
+        // invalid name and more entries than the cap.
+        let mut pins = vec![
+            "  Qwen3:latest ".to_string(),
+            "qwen3".to_string(),
+            "QWEN3:LATEST".to_string(),
+            "bad model!".to_string(),
+            "".to_string(),
+        ];
+        pins.extend((0..10).map(|i| format!("model-{i}")));
+        let raw = toml::to_string(&NodeConfig {
+            pinned_cluster_models: pins,
+            ..NodeConfig::default()
+        })
+        .unwrap();
+        fs::write(&path, raw).unwrap();
+        let store = NodeConfigStore::load_or_default(Some(path)).unwrap();
+        let cfg = store.snapshot();
+        assert_eq!(cfg.pinned_cluster_models.len(), MAX_PINNED_CLUSTER_MODELS);
+        assert_eq!(cfg.pinned_cluster_models[0], "qwen3:latest");
+        assert_eq!(cfg.pinned_cluster_models[1], "model-0");
+        assert!(!cfg.pinned_cluster_models.iter().any(|p| p.contains(' ')));
+        // The sanitized list never blocks an unrelated later update.
+        store
+            .update(|cfg| {
+                cfg.device_name = Some("Studio".into());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cluster_model_pins_match_aliases_case_and_latest_tag() {
+        let cid = "ab".repeat(32);
+        let cfg = NodeConfig {
+            pinned_cluster_models: vec!["qwen3:latest".into(), "llama3:70b".into(), cid.clone()],
+            ..NodeConfig::default()
+        };
+        assert!(cfg.is_cluster_model_pinned("qwen3"));
+        assert!(cfg.is_cluster_model_pinned("Qwen3:Latest"));
+        assert!(cfg.is_cluster_model_pinned(" qwen3 "));
+        assert!(cfg.is_cluster_model_pinned("LLAMA3:70B"));
+        assert!(!cfg.is_cluster_model_pinned("llama3"));
+        assert!(!cfg.is_cluster_model_pinned("llama3:latest"));
+        assert!(!cfg.is_cluster_model_pinned("qwen3:8b"));
+        assert!(cfg.is_cluster_model_pinned(&cid.to_ascii_uppercase()));
+        assert!(!cfg.is_cluster_model_pinned(""));
+        assert!(!cfg.is_cluster_model_pinned("../qwen3"));
+    }
+
+    #[test]
+    fn set_cluster_model_pinned_enforces_cap_and_round_trips() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+        let pin = |model: &str, pinned: bool| {
+            let mut outcome = None;
+            let result = store.update(|cfg| {
+                outcome = Some(cfg.set_cluster_model_pinned(model, pinned));
+                outcome.clone().unwrap().map(|_| ()).map_err(Into::into)
+            });
+            (outcome.unwrap(), result.is_ok())
+        };
+        assert_eq!(pin(" Qwen3 ", true), (Ok(true), true));
+        assert_eq!(pin("qwen3:latest", true), (Ok(false), true));
+        assert_eq!(
+            pin("bad model!", true),
+            (Err(ClusterPinError::InvalidModel), false)
+        );
+        for i in 1..MAX_PINNED_CLUSTER_MODELS {
+            assert_eq!(pin(&format!("model-{i}"), true), (Ok(true), true));
+        }
+        assert_eq!(
+            pin("one-too-many", true),
+            (Err(ClusterPinError::LimitReached), false)
+        );
+        // Re-pinning an existing model at the cap is still a no-op success.
+        assert_eq!(pin("QWEN3", true), (Ok(false), true));
+
+        let reopened = NodeConfigStore::load_or_default(Some(path.clone()))
+            .unwrap()
+            .snapshot();
+        assert_eq!(
+            reopened.pinned_cluster_models.len(),
+            MAX_PINNED_CLUSTER_MODELS
+        );
+        assert_eq!(reopened.pinned_cluster_models[0], "qwen3");
+        assert!(reopened.is_cluster_model_pinned("qwen3:latest"));
+
+        // Unpinning by any spelling removes the pin and frees a slot.
+        assert_eq!(pin("Qwen3:latest", false), (Ok(true), true));
+        assert_eq!(pin("qwen3", false), (Ok(false), true));
+        assert_eq!(pin("one-more", true), (Ok(true), true));
+        let reopened = NodeConfigStore::load_or_default(Some(path))
+            .unwrap()
+            .snapshot();
+        assert!(!reopened.is_cluster_model_pinned("qwen3"));
+        assert!(reopened.is_cluster_model_pinned("one-more"));
+    }
+
+    #[test]
+    fn direct_updates_cannot_store_non_canonical_or_duplicate_pins() {
+        let store = NodeConfigStore::in_memory(NodeConfig::default());
+        for bad in [
+            vec!["Qwen3".to_string()],
+            vec![" qwen3".to_string()],
+            vec!["qwen3".to_string(), "qwen3:latest".to_string()],
+            (0..=MAX_PINNED_CLUSTER_MODELS)
+                .map(|i| format!("m{i}"))
+                .collect(),
+        ] {
+            assert!(store
+                .update(|cfg| {
+                    cfg.pinned_cluster_models = bad;
+                    Ok(())
+                })
+                .is_err());
+        }
+        assert!(store.snapshot().pinned_cluster_models.is_empty());
+    }
+
+    #[test]
+    fn keep_warm_needs_providing_cluster_and_a_pin() {
+        let mut cfg = NodeConfig {
+            pinned_cluster_models: vec!["qwen3".into()],
+            ..NodeConfig::default()
+        };
+        assert!(!cfg.cluster_keep_warm_active());
+        cfg.providing_enabled = true;
+        assert!(!cfg.cluster_keep_warm_active());
+        cfg.cluster_enabled = true;
+        assert!(cfg.cluster_keep_warm_active());
+        cfg.pinned_cluster_models.clear();
+        assert!(!cfg.cluster_keep_warm_active());
+    }
+
+    #[test]
+    fn committed_updates_notify_subscribers_and_refused_ones_do_not() {
+        let store = NodeConfigStore::in_memory(NodeConfig::default());
+        let mut changes = store.subscribe_changes();
+        assert!(!changes.has_changed().unwrap());
+        assert!(store
+            .update(|cfg| {
+                cfg.llama_server_sha256 = Some("not-a-sha".into());
+                Ok(())
+            })
+            .is_err());
+        assert!(!changes.has_changed().unwrap());
+        store
+            .update(|cfg| {
+                cfg.set_cluster_model_pinned("qwen3", true)
+                    .map(|_| ())
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[test]

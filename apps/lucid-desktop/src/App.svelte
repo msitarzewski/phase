@@ -12,6 +12,7 @@
     inviteLinkForDaemon,
     inviteShareLink,
     isPairSessionTerminal,
+    keepWarmControl,
     lucidApi,
     matchInviteJoin,
     nearbyDeviceName,
@@ -1478,6 +1479,24 @@
       errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
+    }
+  }
+
+  let savingKeepWarm = $state<string | null>(null);
+
+  async function handleToggleKeepWarm(model: ModelEntry, pinned: boolean) {
+    if (savingKeepWarm || busy) return;
+    savingKeepWarm = model.name;
+    errorBanner = null;
+    try {
+      // Pin by content address when known, so a renamed alias keeps its pin.
+      await lucidApi.setClusterModelPin(model.cid ?? model.name, pinned);
+      await refresh(true);
+      showToast(pinned ? `Keeping ${model.name} warm` : `${model.name} will unload when idle`);
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      savingKeepWarm = null;
     }
   }
 
@@ -4580,6 +4599,7 @@
     <main class="detail">
       {#if selectedModel}
         {@const selectedFitBadge = modelPoolBadge(selectedModel)}
+        {@const keepWarm = keepWarmControl(selectedModel, overview?.status)}
         {@const selectedCanRun =
           selectedModel.pool_mode !== "needs_memory" &&
           (selectedModel.can_request ||
@@ -4683,6 +4703,31 @@
                   {selectedModel.providing ? "Stop Providing" : "Provide…"}
                 </button>
               </div>
+              {#if keepWarm.visible}
+                <div class="divider"></div>
+                <div class="toggle-row">
+                  <div>
+                    <div class="row-label">
+                      Keep Warm
+                      {#if keepWarm.pinned}<span class="badge on keep-warm-badge">Pinned</span>{/if}
+                    </div>
+                    <div class="row-help">{keepWarm.help}</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={keepWarm.pinned}
+                    aria-label={`Keep ${selectedModel.name} warm`}
+                    title="Keeps this model loaded across idle timeouts and re-warms it after restarts, so it stays available while cluster sharing (and Public Pool cluster sharing, if on) is enabled."
+                    class="hig-switch"
+                    class:on={keepWarm.pinned}
+                    disabled={busy || savingKeepWarm !== null || (keepWarm.atLimit && !keepWarm.pinned)}
+                    onclick={() => selectedModel && void handleToggleKeepWarm(selectedModel, !keepWarm.pinned)}
+                  >
+                    <span class="hig-switch-knob"></span>
+                  </button>
+                </div>
+              {/if}
               {#if selectedModel.on_device && selectedModel.source === "local" && selectedModel.cid && !starterStatus?.models.some((s) => s.id.toLowerCase() === selectedModel?.name.toLowerCase())}
                 <div class="permission-row">
                   <div>
@@ -10202,6 +10247,11 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 10px;
+  }
+
+  .keep-warm-badge {
+    margin-left: 6px;
+    vertical-align: middle;
   }
 
   .badge.sharded {

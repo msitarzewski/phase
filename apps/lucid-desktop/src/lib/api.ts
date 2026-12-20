@@ -99,6 +99,12 @@ export interface DaemonStatus {
   } | null;
   providing_models: string[];
   /**
+   * Models pinned to stay warm (lucidd `pinned_cluster_models`). Pins take
+   * effect only while providing and cluster sharing are both on. Absent when
+   * the daemon predates Keep Warm.
+   */
+  pinned_cluster_models?: string[];
+  /**
    * Phase B4: Public Pool traffic runs on a per-session ephemeral libp2p
    * transport, isolated from this device's Trusted Circle PeerId. Absent
    * when the daemon predates it; only an explicit `true` is shown.
@@ -181,6 +187,8 @@ export interface ModelEntry {
   on_device: boolean;
   available_locally: boolean;
   providing: boolean;
+  /** Pinned to stay warm across idle timeouts (absent on older daemons). */
+  pinned?: boolean;
   can_request: boolean;
   supports_vision?: boolean;
   modalities?: string[];
@@ -193,6 +201,94 @@ export interface ModelEntry {
   online_slices?: number | null;
   shortfall_bytes?: number;
   local_path: string | null;
+}
+
+/** Most models lucidd keeps warm at once (`MAX_PINNED_CLUSTER_MODELS`). */
+export const MAX_PINNED_CLUSTER_MODELS = 8;
+
+/** Reply of `POST /api/lucid/cluster/pin`. */
+export interface ClusterPinResponse {
+  model: string;
+  pinned: boolean;
+  changed: boolean;
+  pinned_cluster_models: string[];
+  /** Pins are in effect: providing and cluster sharing are on. */
+  keep_warm_active: boolean;
+}
+
+/** How the Models sheet shows one model's Keep Warm switch. */
+export interface KeepWarmControl {
+  /** Shown for models this device provides while cluster sharing is on. */
+  visible: boolean;
+  pinned: boolean;
+  /** Turning it on is refused: the pin limit is reached. */
+  atLimit: boolean;
+  help: string;
+}
+
+/** lucidd's pin identity: case-insensitive, `name` and `name:latest` alike. */
+function keepWarmKey(name: string): string {
+  return name.trim().toLowerCase().replace(/:latest$/, "");
+}
+
+/** Whether `model` is pinned, by its daemon flag or the status pin list. */
+export function isModelPinned(
+  model: Pick<ModelEntry, "name" | "cid" | "pinned">,
+  pins?: readonly string[] | null,
+): boolean {
+  if (typeof model.pinned === "boolean") return model.pinned;
+  const keys = new Set((pins ?? []).map(keepWarmKey));
+  return keys.has(keepWarmKey(model.name)) || (!!model.cid && keys.has(keepWarmKey(model.cid)));
+}
+
+/**
+ * Keep Warm for one model. Only models stored on and provided by this device
+ * can be kept warm, and only while cluster sharing is on (never under Tor,
+ * never for Trusted Circle or Public Pool entries served elsewhere).
+ */
+export function keepWarmControl(
+  model: Pick<
+    ModelEntry,
+    "name" | "cid" | "pinned" | "on_device" | "providing" | "source" | "public_pool"
+  >,
+  status:
+    | Pick<
+        DaemonStatus,
+        | "cluster_enabled"
+        | "tor_socks5_active"
+        | "pinned_cluster_models"
+        | "public_donate_enabled"
+        | "public_donate_cluster_models"
+        | "paused_reason"
+      >
+    | null
+    | undefined,
+): KeepWarmControl {
+  const pins = status?.pinned_cluster_models ?? [];
+  const pinned = isModelPinned(model, pins);
+  const visible =
+    !!status?.cluster_enabled &&
+    !status.tor_socks5_active &&
+    model.on_device &&
+    model.providing &&
+    model.source !== "network" &&
+    !model.public_pool;
+  const atLimit = !pinned && pins.length >= MAX_PINNED_CLUSTER_MODELS;
+  const publicPool = !!status?.public_donate_enabled && !!status?.public_donate_cluster_models;
+  let help: string;
+  if (atLimit) {
+    help = `Up to ${MAX_PINNED_CLUSTER_MODELS} models can be kept warm. Turn Keep Warm off for another model first.`;
+  } else if (pinned && status?.paused_reason) {
+    help = "Stays loaded while sharing is paused, and re-warms once sharing resumes.";
+  } else if (pinned) {
+    help = publicPool
+      ? "Stays loaded across idle timeouts and re-warms after restarts, so your Trusted Circle and the Public Pool can always use it."
+      : "Stays loaded across idle timeouts and re-warms after restarts, so your Trusted Circle can always use it.";
+  } else {
+    help =
+      "Keep this model loaded across idle timeouts and re-warm it after restarts. It holds memory on this device and its cluster helpers while on.";
+  }
+  return { visible, pinned, atLimit, help };
 }
 
 export interface PeerEntry {
@@ -1096,6 +1192,8 @@ export const lucidApi = {
   restartDaemon: () => invoke<OverviewPayload>("restart_daemon"),
   getClusterStatus: () => invoke<ClusterStatusResponse>("get_cluster_status"),
   rebalanceCluster: () => invoke<ClusterStatus>("rebalance_cluster"),
+  setClusterModelPin: (model: string, pinned: boolean) =>
+    invoke<ClusterPinResponse>("set_cluster_model_pin", { model, pinned }),
   discoverLocalBootImages: () => invoke<LocalBootImageCandidate[]>("discover_local_boot_images"),
   listBootUsbDrives: (allowLarge = false) =>
     invoke<UsbDriveInfo[]>("list_boot_usb_drives", { allowLarge }),

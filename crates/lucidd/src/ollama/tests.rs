@@ -5894,3 +5894,221 @@ async fn control_provide_stop_matches_mixed_case_models_case_insensitively() {
     assert!(persisted.approved_provide_models.is_empty());
     assert_eq!(persisted.approved_local_models.len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Keep Warm: POST /api/lucid/cluster/pin
+// ---------------------------------------------------------------------------
+
+const CLUSTER_PIN: &str = "/api/lucid/cluster/pin";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_pin_requires_local_authorized_control_and_valid_bodies() {
+    let (_temp, app, token, _, _, _, _) = make_wasm_test_app(false, None, true).await;
+    let body = serde_json::json!({"model": "qwen3", "pinned": true});
+
+    let unauthorized =
+        send_with_bearer(&app, Method::POST, CLUSTER_PIN, None, Some(body.clone())).await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+    let wrong = send_with_bearer(
+        &app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some("nope"),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+
+    for bad in [
+        serde_json::json!({"model": "qwen3"}),
+        serde_json::json!({"model": "qwen3", "pinned": "yes"}),
+        serde_json::json!({"model": "qwen3", "pinned": true, "extra": 1}),
+    ] {
+        let response =
+            send_with_bearer(&app, Method::POST, CLUSTER_PIN, Some(&token), Some(bad)).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    }
+    for model in ["", "bad model!", "../escape", &"x".repeat(200)] {
+        let response = send_with_bearer(
+            &app,
+            Method::POST,
+            CLUSTER_PIN,
+            Some(&token),
+            Some(serde_json::json!({"model": model, "pinned": true})),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{model}");
+        assert_eq!(response.json()["error"], "Invalid model name.");
+    }
+
+    // A non-loopback listener never accepts the control mutation.
+    let (_remote_temp, remote_app, remote_token, _, _, _, _) =
+        make_wasm_test_app(false, None, false).await;
+    let remote = send_with_bearer(
+        &remote_app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some(&remote_token),
+        Some(body),
+    )
+    .await;
+    assert_eq!(remote.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_pin_persists_dedupes_enforces_the_cap_and_shows_in_status() {
+    let (temp, app, token, _, _, _, _) = make_wasm_test_app(false, None, true).await;
+    let pin = |model: &str, pinned: bool| {
+        let app = app.clone();
+        let token = token.clone();
+        let body = serde_json::json!({"model": model, "pinned": pinned});
+        async move { send_with_bearer(&app, Method::POST, CLUSTER_PIN, Some(&token), Some(body)).await }
+    };
+
+    let first = pin(" Qwen3:latest ", true).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let first = first.json();
+    assert_eq!(first["pinned"], true);
+    assert_eq!(first["changed"], true);
+    assert_eq!(
+        first["pinned_cluster_models"],
+        serde_json::json!(["qwen3:latest"])
+    );
+    // Providing and cluster are off: the pin is saved but not yet effective.
+    assert_eq!(first["keep_warm_active"], false);
+
+    // Another spelling of the same model is the same pin.
+    let again = pin("qwen3", true).await.json();
+    assert_eq!(again["changed"], false);
+    assert_eq!(
+        again["pinned_cluster_models"],
+        serde_json::json!(["qwen3:latest"])
+    );
+
+    let status = send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(
+        status.json()["pinned_cluster_models"],
+        serde_json::json!(["qwen3:latest"])
+    );
+
+    for i in 1..crate::node_config::MAX_PINNED_CLUSTER_MODELS {
+        assert_eq!(
+            pin(&format!("model-{i}"), true).await.status,
+            StatusCode::OK
+        );
+    }
+    let over = pin("one-too-many", true).await;
+    assert_eq!(over.status, StatusCode::CONFLICT);
+    assert!(over.json()["error"].as_str().unwrap().contains("kept warm"));
+
+    let persisted =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap()
+            .snapshot();
+    assert_eq!(
+        persisted.pinned_cluster_models.len(),
+        crate::node_config::MAX_PINNED_CLUSTER_MODELS
+    );
+    assert!(!persisted.is_cluster_model_pinned("one-too-many"));
+
+    // Unpinning by another spelling frees a slot and persists.
+    let unpinned = pin("QWEN3", false).await;
+    assert_eq!(unpinned.status, StatusCode::OK);
+    assert_eq!(unpinned.json()["pinned"], false);
+    assert_eq!(pin("one-too-many", true).await.status, StatusCode::OK);
+    let persisted =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap()
+            .snapshot();
+    assert!(!persisted.is_cluster_model_pinned("qwen3"));
+    assert!(persisted.is_cluster_model_pinned("one-too-many"));
+
+    // With providing and the cluster on, the pins take effect.
+    let settings = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"providing_enabled": true, "cluster_enabled": true})),
+    )
+    .await;
+    assert_eq!(settings.status, StatusCode::OK);
+    assert_eq!(pin("model-1", true).await.json()["keep_warm_active"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_pin_is_refused_under_tor_but_unpinning_still_works() {
+    let (_temp, app, token, _, _, _, _) =
+        make_wasm_test_app(false, Some("127.0.0.1:9050".to_string()), true).await;
+    let pin = send_with_bearer(
+        &app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some(&token),
+        Some(serde_json::json!({"model": "qwen3", "pinned": true})),
+    )
+    .await;
+    assert_eq!(pin.status, StatusCode::CONFLICT);
+    let unpin = send_with_bearer(
+        &app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some(&token),
+        Some(serde_json::json!({"model": "qwen3", "pinned": false})),
+    )
+    .await;
+    assert_eq!(unpin.status, StatusCode::OK);
+    assert_eq!(unpin.json()["keep_warm_active"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_models_report_the_keep_warm_pin_per_model() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+    let pinned_flag = |models: &serde_json::Value| {
+        models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == TOOL_MODEL)
+            .map(|m| m["pinned"].clone())
+            .expect("tool model listed")
+    };
+
+    let before = send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(before.status, StatusCode::OK);
+    assert_eq!(pinned_flag(&before.json()), false);
+
+    let pinned = send_with_bearer(
+        &app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some(&token),
+        Some(serde_json::json!({"model": TOOL_MODEL, "pinned": true})),
+    )
+    .await;
+    assert_eq!(pinned.status, StatusCode::OK);
+    let after = send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(pinned_flag(&after.json()), true);
+
+    // A pin by content address marks the same entry.
+    send_with_bearer(
+        &app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some(&token),
+        Some(serde_json::json!({"model": TOOL_MODEL, "pinned": false})),
+    )
+    .await;
+    let cid = crate::registry::ModelCid([42; 32]).to_hex();
+    send_with_bearer(
+        &app,
+        Method::POST,
+        CLUSTER_PIN,
+        Some(&token),
+        Some(serde_json::json!({"model": cid, "pinned": true})),
+    )
+    .await;
+    let by_cid = send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(pinned_flag(&by_cid.json()), true);
+}
