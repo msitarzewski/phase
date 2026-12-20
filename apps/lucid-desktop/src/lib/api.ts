@@ -140,6 +140,9 @@ export interface ExistingInferenceStatus {
 }
 
 export interface RuntimeBinaryStatus {
+  installed_tag?: string | null;
+  latest_tag?: string;
+  update_available?: boolean;
   status: "ready" | "detected_unpinned" | "not_installed" | "tampered" | string;
   pinned_path: string | null;
   pinned_sha256: string | null;
@@ -147,6 +150,21 @@ export interface RuntimeBinaryStatus {
   downloadable_tag: string | null;
   downloadable_backend: string | null;
   downloadable_size_bytes: number | null;
+}
+
+export function runtimeUpdateButton(
+  runtime: Pick<RuntimeBinaryStatus, "installed_tag" | "latest_tag" | "update_available">,
+  torActive: boolean,
+  busy: boolean,
+) {
+  if (!runtime.update_available) return null;
+  const { installed_tag, latest_tag } = runtime;
+  return {
+    label: installed_tag && latest_tag
+      ? `Update Runtime (${installed_tag} → ${latest_tag})`
+      : "Update Runtime",
+    disabled: torActive || busy,
+  };
 }
 
 export interface DiscoveredLocalModel {

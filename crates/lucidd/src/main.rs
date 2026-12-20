@@ -2913,14 +2913,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "armed auto-managed ggml-rpc-server: it runs on 127.0.0.1 only while cluster_enabled is on"
                 );
                 config.workload_gate = rpc_workload_gate.clone();
-                let offer_digest = if lucidd::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S
-                    .contains(&config.binary.sha256())
-                {
-                    lucidd::runtime_manager::rpc_runtime_tag_digest(config.binary.sha256())
-                } else {
-                    config.binary.sha256().to_string()
-                };
-                managed_rpc_sha256 = Some(offer_digest);
+                // Both capacity offers and the quorum coordinator use this fingerprint.
+                managed_rpc_sha256 = Some(lucidd::runtime_manager::rpc_runtime_tag_digest_for_tag(
+                    config.binary.tag(),
+                    config.binary.sha256(),
+                ));
                 Some(lucidd::shard_worker::ManagedShardRpcProvider::start(
                     discovery.clone(),
                     policy.clone(),
@@ -4619,7 +4616,7 @@ mod tests {
         ])
         .expect("flags parse");
         let reason = managed_shard_rpc_config(&cli, &node_cfg, owner).unwrap_err();
-        assert!(reason.contains("not the pinned b12977"), "{reason}");
+        assert!(reason.contains("not the pinned b13526"), "{reason}");
 
         // The trusted owner comes from the identity key.
         let identity = dir.path().join("identity.key");

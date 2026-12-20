@@ -23,6 +23,7 @@
     pairFailureMessage,
     pickSasSession,
     recentJoinKey,
+    runtimeUpdateButton,
     sasAcceptsMutual,
     sasShareBackDefault,
     sharingAudience,
@@ -1715,6 +1716,23 @@
       starterError = err instanceof Error ? err.message : String(err);
     } finally {
       starterBusy = null;
+    }
+  }
+
+  async function updateRuntime() {
+    if (busy || runtimeBusy || overview?.status.tor_socks5_active || !overview?.probe?.runtime.update_available) return;
+    busy = true;
+    runtimeBusy = true;
+    errorBanner = null;
+    try {
+      await lucidApi.setupRuntime("download_pinned", true);
+      await refresh();
+      showToast("Runtime updated. Restart the engine to use the new version.");
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      runtimeBusy = false;
+      busy = false;
     }
   }
 
@@ -4753,7 +4771,21 @@
                 {/if}
                 {#if overview?.probe}
                   <div><strong>This device:</strong> {overview.probe.hardware.summary}</div>
-                  <div><strong>Inference engine:</strong> {overview.probe.runtime.status}</div>
+                  {@const runtime = overview.probe.runtime}
+                  {@const update = runtimeUpdateButton(runtime, Boolean(overview.status.tor_socks5_active), busy || runtimeBusy)}
+                  <div>
+                    <strong>Inference engine:</strong> {runtime.status}
+                    {#if runtime.installed_tag} · llama.cpp {runtime.installed_tag}{/if}
+                    {#if update}
+                      <button
+                        disabled={update.disabled}
+                        title={overview.status.tor_socks5_active ? "Runtime downloads are disabled in Tor mode" : undefined}
+                        onclick={updateRuntime}
+                      >
+                        {runtimeBusy ? "Installing & verifying…" : update.label}
+                      </button>
+                    {/if}
+                  </div>
                 {/if}
               </div>
             {/if}

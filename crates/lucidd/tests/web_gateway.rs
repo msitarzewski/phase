@@ -968,6 +968,8 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("#e00000"));
     assert!(html.contains("/assets/icon-dark.png"));
     assert!(html.contains("id=\"model-menu\""));
+    assert!(html.contains(r#"nemochonk)/, "Mistral""#));
+    assert!(html.contains(r#"keep.push("Mistral 5 Nano")"#));
     assert!(html.contains("id=\"save-chats-toggle\""));
     assert!(html.contains("indexedDB"));
     assert!(html.contains("id=\"web-toggle\""));
@@ -1413,6 +1415,16 @@ fn client_ip(i: usize) -> String {
 async fn terminal(response: Response) -> Value {
     assert_eq!(response.status(), StatusCode::OK);
     frames(&body(response).await).pop().expect("terminal frame")
+}
+
+#[tokio::test]
+async fn web_gateway_auto_prefers_nemochonk_over_an_equal_size_unknown_model() {
+    let backend = RoutedBackend::new(&[("acme-7b", Route::Fast), ("nemochonk-7b", Route::Fast)]);
+    let (router, _) = routed_app(backend.clone());
+    let response = post(&router, &client_ip(0), auto_input()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(terminal(response).await["model"], "nemochonk-7b");
+    assert_eq!(backend.dispatched(), ["nemochonk-7b"]);
 }
 
 #[tokio::test]

@@ -4136,7 +4136,9 @@ let catalogModels = [];
 
 function parseModelInfo(rawId, displayName) {
   const raw = String(displayName || rawId || "").trim();
-  const baseNoTag = raw.replace(/:latest$/i, "");
+  const baseNoTag = raw.replace(/:latest$/i, "")
+    .replace(/^.*\/(?=nemochonk\b)/i, "")
+    .replace(/\.gguf$/i, "");
   const lower = baseNoTag.toLowerCase();
 
   // Detect lab / provider family cleanly from known open-weight families.
@@ -4145,7 +4147,7 @@ function parseModelInfo(rawId, displayName) {
     [/^qwen/, "Qwen", "Qwen"],
     [/^gemma/, "Google", "Gemma"],
     [/^(meta-)?llama/, "Meta", "Llama"],
-    [/^(mistral|mixtral|ministral|devstral|codestral)/, "Mistral", null],
+    [/^(mistral|mixtral|ministral|devstral|codestral|nemochonk)/, "Mistral", null],
     [/^phi[-_\s\d]/, "Microsoft", "Phi"],
     [/^nemotron/, "NVIDIA", "Nemotron"],
     [/^lfm/, "Liquid AI", "LFM"],
@@ -4193,6 +4195,7 @@ function parseModelInfo(rawId, displayName) {
     if (/^(i?q\d+.*|bf16|fp16|f16|fp8|int4|int8|imatrix|ud|it|instruct|qat|gguf|bench|latest|chat)$/.test(tl)) continue;
     if (/^\d+(?:\.\d+)?b$/.test(tl) || /^a\d+(?:\.\d+)?b$/.test(tl)) continue;
     if (tl === "deepseek") keep.push("DeepSeek");
+    else if (tl === "nemochonk") keep.push("Mistral 5 Nano");
     else if (tl === "qwen") keep.push("Qwen");
     else if (tl === "gemma") keep.push("Gemma");
     else if (tl === "llama") keep.push("Llama");

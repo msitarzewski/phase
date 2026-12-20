@@ -5651,11 +5651,11 @@ async fn handle_control_runtime_setup(
         }
     };
 
-    let updated = match state.node_config.update(|cfg| {
-        cfg.llama_server_binary = Some(binary_path.clone());
-        cfg.llama_server_sha256 = Some(sha256.clone());
-        Ok(())
-    }) {
+    let updated = match crate::runtime_manager::persist_runtime_pin(
+        &state.node_config,
+        binary_path,
+        sha256,
+    ) {
         Ok(cfg) => cfg,
         Err(err) => {
             return control_response(

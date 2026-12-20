@@ -25,6 +25,7 @@
 //! build that [`ManagedShardRpcProvider`] runs only while `cluster_enabled`
 //! is on.
 
+use crate::runtime_manager::{LEGACY_PINNED_LLAMA_CPP_TAG, PINNED_LLAMA_CPP_TAG};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -1863,7 +1864,10 @@ pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server";
 #[cfg(windows)]
 pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 
-/// SHA-256 of `ggml-rpc-server` inside each pinned `b12977` archive of
+const CUDA_RPC_WRAPPER_SHA256: &str =
+    "7f8f4a788f8c2fee8d2ead139d1a0d97e2336051dff0115f2847229da1dbb156";
+
+/// SHA-256 of `ggml-rpc-server` inside each pinned `b13526` archive of
 /// [`crate::runtime_manager::PINNED_LLAMA_ASSETS`], keyed by `platform_id`.
 /// Each digest was taken from an archive whose own pinned SHA-256 matched.
 ///
@@ -1875,12 +1879,34 @@ pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
     (
         "macos-arm64-metal",
-        "49328546e556f1e8700ef3b3434524ac5d3ae05dbbfde288bd4616c1ddc79a3e",
+        "41b6815b1af350fd2ff4ef177bbd9cdcdd0c27c44d46d500af65ddf1e624269b",
+    ),
+    ("linux-x86_64-cuda", CUDA_RPC_WRAPPER_SHA256),
+    (
+        "linux-x86_64-vulkan",
+        "6641b9fff7111cd9e622eda5db853df061888b2408a40b4cfae76e7640042850",
     ),
     (
-        "linux-x86_64-cuda",
-        "7f8f4a788f8c2fee8d2ead139d1a0d97e2336051dff0115f2847229da1dbb156",
+        "linux-x86_64-cpu",
+        "6641b9fff7111cd9e622eda5db853df061888b2408a40b4cfae76e7640042850",
     ),
+    (
+        "linux-aarch64-cpu",
+        "3e5899aff2f49fc08859b51b5bcf45c1caf06595004668d31652b07404c6b25f",
+    ),
+    (
+        "windows-x86_64-vulkan",
+        "8e3f1b7a1f0eef1600f97b0128a71697e3299e89ee7503993a71d5c5625b97f7",
+    ),
+];
+
+/// Previously verified b12977 executables for existing installs.
+pub const LEGACY_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
+    (
+        "macos-arm64-metal",
+        "49328546e556f1e8700ef3b3434524ac5d3ae05dbbfde288bd4616c1ddc79a3e",
+    ),
+    ("linux-x86_64-cuda", CUDA_RPC_WRAPPER_SHA256),
     (
         "linux-x86_64-vulkan",
         "a8a238a73da848562e08256364fe983b143e343beab89585981af2d56c8c9dde",
@@ -1955,6 +1981,7 @@ const MANAGED_RPC_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `ggml-rpc-server` executable verified to be a pinned build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedRpcServerBinary {
+    tag: &'static str,
     path: PathBuf,
     sha256: String,
     /// Account trusted (with root) to own the binary, its libraries, and
@@ -1963,6 +1990,10 @@ pub struct PinnedRpcServerBinary {
 }
 
 impl PinnedRpcServerBinary {
+    pub fn tag(&self) -> &'static str {
+        self.tag
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1974,16 +2005,21 @@ impl PinnedRpcServerBinary {
     /// Repeat the locate-time checks and require the very bytes located
     /// then, so a binary replaced while lucidd runs is never spawned.
     fn reverify(&self) -> Result<()> {
-        verify_rpc_server_binary(&self.path, &[self.sha256.as_str()], self.trusted_owner)
-            .map(|_| ())
+        let actual = verify_rpc_server_binary(&self.path, self.trusted_owner)?;
+        if actual != self.sha256
+            || (actual == CUDA_RPC_WRAPPER_SHA256 && cuda_rpc_tag(&self.path)? != self.tag)
+        {
+            bail!("pinned ggml-rpc-server or RPC library changed");
+        }
+        Ok(())
     }
 }
 
-/// Find the pinned `b12651` `ggml-rpc-server` beside the configured
+/// Find the pinned `ggml-rpc-server` beside the configured
 /// `llama-server` (no `PATH` lookup) and verify it:
 ///
 /// - a regular, executable, non-symlink file whose SHA-256 is one of
-///   [`PINNED_GGML_RPC_SERVER_SHA256`];
+///   [`PINNED_GGML_RPC_SERVER_SHA256`] or [`LEGACY_GGML_RPC_SERVER_SHA256`];
 /// - it, its directory, and the `libggml*` libraries it loads from that
 ///   directory are owned by root or `trusted_owner` (the account that owns
 ///   this node's identity) and writable by neither group nor others, and
@@ -1997,16 +2033,40 @@ pub fn locate_pinned_ggml_rpc_server(
     llama_server: &Path,
     trusted_owner: u32,
 ) -> Result<PinnedRpcServerBinary> {
-    let pinned: Vec<&str> = PINNED_GGML_RPC_SERVER_SHA256
-        .iter()
-        .map(|(_, sha256)| *sha256)
-        .collect();
-    locate_rpc_server_beside(llama_server, &pinned, trusted_owner)
+    locate_rpc_server_beside(
+        llama_server,
+        &[
+            (
+                PINNED_LLAMA_CPP_TAG,
+                crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S,
+            ),
+            (
+                LEGACY_PINNED_LLAMA_CPP_TAG,
+                crate::runtime_manager::LEGACY_GGML_RPC_SERVER_SHA256S,
+            ),
+        ],
+        trusted_owner,
+    )
+}
+
+// Both CUDA archives ship byte-identical wrappers. The wire protocol lives
+// in the adjacent library, so verify its archive-derived hash even on respawn.
+fn cuda_rpc_tag(path: &Path) -> Result<&'static str> {
+    let library = crate::runtime_manager::sha256_file_hex(&path.with_file_name("libggml-rpc.so"))?;
+    match library.as_str() {
+        "f0a20c32f8d88b6636eae34dee618e386223319f1a4001fc319a9f01fdef22b8" => {
+            Ok(PINNED_LLAMA_CPP_TAG)
+        }
+        "9e5020145d62b34ae3731d3ba14740cc7e99c42736b22290d2c75703c9b905f2" => {
+            Ok(LEGACY_PINNED_LLAMA_CPP_TAG)
+        }
+        _ => bail!("unrecognized CUDA RPC library"),
+    }
 }
 
 fn locate_rpc_server_beside(
     llama_server: &Path,
-    pinned: &[&str],
+    pinned: &[(&'static str, &[&str])],
     trusted_owner: u32,
 ) -> Result<PinnedRpcServerBinary> {
     if !llama_server.is_absolute() {
@@ -2019,15 +2079,25 @@ fn locate_rpc_server_beside(
         .parent()
         .context("llama-server path has no parent directory")?;
     let path = directory.join(GGML_RPC_SERVER_BINARY_NAME);
-    let sha256 = verify_rpc_server_binary(&path, pinned, trusted_owner)?;
+    let sha256 = verify_rpc_server_binary(&path, trusted_owner)?;
+    let tag = if sha256 == CUDA_RPC_WRAPPER_SHA256 {
+        cuda_rpc_tag(&path)?
+    } else {
+        pinned.iter().find_map(|(tag, hashes)| hashes.contains(&sha256.as_str()).then_some(*tag))
+            .with_context(|| format!(
+                "{} is not the pinned {PINNED_LLAMA_CPP_TAG} or {LEGACY_PINNED_LLAMA_CPP_TAG} ggml-rpc-server (SHA-256 {sha256})",
+                path.display()
+            ))?
+    };
     Ok(PinnedRpcServerBinary {
+        tag,
         path,
         sha256,
         trusted_owner,
     })
 }
 
-fn verify_rpc_server_binary(path: &Path, pinned: &[&str], trusted_owner: u32) -> Result<String> {
+fn verify_rpc_server_binary(path: &Path, trusted_owner: u32) -> Result<String> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("cannot inspect {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -2059,18 +2129,7 @@ fn verify_rpc_server_binary(path: &Path, pinned: &[&str], trusted_owner: u32) ->
     }
     #[cfg(not(unix))]
     let _ = trusted_owner;
-    let actual = crate::runtime_manager::sha256_file_hex(path)?;
-    if !pinned
-        .iter()
-        .any(|expected| expected.eq_ignore_ascii_case(&actual))
-    {
-        bail!(
-            "{} is not the pinned {} ggml-rpc-server (SHA-256 {actual})",
-            path.display(),
-            crate::runtime_manager::PINNED_LLAMA_CPP_TAG
-        );
-    }
-    Ok(actual)
+    crate::runtime_manager::sha256_file_hex(path)
 }
 
 /// `path` is owned by root or `trusted_owner` and neither group nor others
@@ -2528,7 +2587,7 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     // native cache keys by unverified FNV-1a-64 names across all coordinators
     // and writes non-atomically. Wire deduplication instead uses the helper's
     // SHA-256-verified `/phase/shard-rpc/2.0.0` `slice-cache`.
-    // No memory cap flag: the pinned b12977 `ggml-rpc-server` has no `-m/--mem`
+    // No memory cap flag: the pinned `ggml-rpc-server` has no `-m/--mem`
     // option; the helper's budget is signed into its capacity offer instead.
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::null());
@@ -3653,11 +3712,15 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             }
 
             /// The launcher, pinned to its own digest (production pins only
-            /// accept the real `b12651` bytes).
+            /// accept verified release binaries).
             fn pinned(&self) -> PinnedRpcServerBinary {
                 let sha256 = crate::runtime_manager::sha256_file_hex(&self.launcher).unwrap();
-                locate_rpc_server_beside(&self.llama_server, &[sha256.as_str()], self.owner())
-                    .unwrap()
+                locate_rpc_server_beside(
+                    &self.llama_server,
+                    &[(PINNED_LLAMA_CPP_TAG, &[sha256.as_str()])],
+                    self.owner(),
+                )
+                .unwrap()
             }
 
             /// The test's own account, as owner of everything it created.
@@ -3794,7 +3857,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         fn locate_requires_a_pinned_owner_only_executable_beside_llama_server() {
             let fixture = Fixture::new(None);
             let digest = crate::runtime_manager::sha256_file_hex(&fixture.launcher).unwrap();
-            let pinned = [digest.as_str()];
+            let pinned = [(PINNED_LLAMA_CPP_TAG, &[digest.as_str()][..])];
             let owner = fixture.owner();
             let located = locate_rpc_server_beside(&fixture.llama_server, &pinned, owner).unwrap();
             assert_eq!(
@@ -3808,10 +3871,10 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             );
             assert_eq!(located.sha256(), digest);
 
-            // Production pins accept only the real b12977 bytes.
+            // Production pins accept only verified upstream releases.
             let unpinned = locate_pinned_ggml_rpc_server(&fixture.llama_server, owner).unwrap_err();
             assert!(
-                format!("{unpinned:#}").contains("not the pinned b12977"),
+                format!("{unpinned:#}").contains("not the pinned b13526"),
                 "{unpinned:#}"
             );
             // Never resolved through PATH or a relative path.
@@ -3921,6 +3984,48 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                 .unwrap();
             file.write_all(b"# replaced\n").unwrap();
             assert!(located.reverify().is_err());
+        }
+
+        #[test]
+        fn locate_rpc_server_beside_records_the_matching_generation() {
+            let fixture = Fixture::new(None);
+            let digest = crate::runtime_manager::sha256_file_hex(&fixture.launcher).unwrap();
+            for tag in [PINNED_LLAMA_CPP_TAG, LEGACY_PINNED_LLAMA_CPP_TAG] {
+                let binary = locate_rpc_server_beside(
+                    &fixture.llama_server,
+                    &[(tag, &[&digest])],
+                    fixture.owner(),
+                )
+                .unwrap();
+                assert_eq!(binary.tag(), tag);
+                binary.reverify().unwrap();
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[ignore = "requires both verified Linux CUDA archives unpacked under LLAMA_RPC_FIXTURES"]
+        fn locate_pinned_ggml_rpc_server_accepts_both_cuda_releases() {
+            let root = PathBuf::from(std::env::var_os("LLAMA_RPC_FIXTURES").unwrap());
+            let temp = tempfile::tempdir().unwrap();
+            let server = temp.path().join("llama-server");
+            let mut previous: Option<PinnedRpcServerBinary> = None;
+            for tag in ["b12977", "b13526"] {
+                for file in ["llama-server", "ggml-rpc-server", "libggml-rpc.so"] {
+                    std::fs::copy(
+                        root.join(format!("llama-{tag}")).join(file),
+                        temp.path().join(file),
+                    )
+                    .unwrap();
+                }
+                let binary = locate_pinned_ggml_rpc_server(&server, owner_of(temp.path())).unwrap();
+                assert_eq!(binary.tag(), tag);
+                binary.reverify().unwrap();
+                if let Some(old) = previous {
+                    assert!(old.reverify().is_err());
+                }
+                previous = Some(binary);
+            }
         }
 
         #[test]

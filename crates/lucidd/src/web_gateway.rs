@@ -130,7 +130,15 @@ const AUTO_QUEUED_PENALTY_TTL: Duration = Duration::from_secs(15);
 const AUTO_BUSY_PENALTY: u32 = 140;
 const AUTO_BUSY_PENALTY_TTL: Duration = Duration::from_secs(30);
 const AUTO_FAMILY_BONUS: i32 = 30;
-const AUTO_STRONG_FAMILIES: &[&str] = &["gemma", "qwen", "deepseek", "llama", "mistral", "phi"];
+const AUTO_STRONG_FAMILIES: &[&str] = &[
+    "gemma",
+    "qwen",
+    "deepseek",
+    "llama",
+    "mistral",
+    "nemochonk",
+    "phi",
+];
 
 /// Normalize a client IP into a rate-limit bucket key: exact IPv4 (/32) or
 /// IPv6 /64 prefix so a single IPv6 host cannot spray /128 addresses to
@@ -5602,6 +5610,18 @@ mod tests {
                 assert!(a - AUTO_IN_FLIGHT_PENALTY > t, "{a} vs tiny {t}");
             }
         }
+    }
+
+    #[test]
+    fn auto_balancer_recognizes_nemochonk_as_a_strong_family() {
+        let models = catalog(&["acme-7b", "NemoChonk-7B"]);
+        let balancer = AutoBalancer::default();
+        let lease = balancer.select_and_acquire(&models, None).unwrap();
+        assert_eq!(lease.model(), "NemoChonk-7B");
+        assert_eq!(
+            capability_score("nemochonk-7b"),
+            capability_score("mistral-7b")
+        );
     }
 
     #[test]

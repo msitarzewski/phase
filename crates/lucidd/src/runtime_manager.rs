@@ -32,10 +32,11 @@ use crate::node_config::{ensure_private_dir, NodeConfig};
 
 /// Upstream `ggml-org/llama.cpp` release tag pinned for automatic runtime
 /// setup. Every downloadable archive below has its exact upstream SHA-256.
-pub const PINNED_LLAMA_CPP_TAG: &str = "b12977";
+pub const PINNED_LLAMA_CPP_TAG: &str = "b13526";
+pub const LEGACY_PINNED_LLAMA_CPP_TAG: &str = "b12977";
 
 /// Maximum download size for a pinned `llama.cpp` archive (320 MiB — covers
-/// the ~230 MiB CUDA Linux tarball while rejecting unbounded streams).
+/// the ~243 MiB CUDA Linux tarball while rejecting unbounded streams).
 const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 320 * 1024 * 1024;
 const MAX_DISCOVERED_MODELS: usize = 64;
 const MAX_SCAN_DEPTH: usize = 4;
@@ -60,47 +61,47 @@ impl PinnedLlamaAsset {
     }
 }
 
-/// Verified upstream `ggml-org/llama.cpp` `b12977` release assets.
+/// Verified upstream `ggml-org/llama.cpp` `b13526` release assets.
 pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "macos-arm64-metal",
         backend: "metal",
-        filename: "llama-b12977-bin-macos-arm64.tar.gz",
-        sha256: "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9",
-        size_bytes: 17_066_377,
+        filename: "llama-b13526-bin-macos-arm64.tar.gz",
+        sha256: "4e5908c1dcbea76e7465485be630e2799a56dab5015f1fbed447546a7f7c40d5",
+        size_bytes: 17_859_127,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-x86_64-cuda",
         backend: "cuda",
-        filename: "llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        sha256: "894a5a682bf6dd95782b2f3225da8eb042ec99dc1d934b0d6d8ac1088a2b9ef9",
-        size_bytes: 229_754_183,
+        filename: "llama-b13526-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        sha256: "8ff69f5864540791a836dc41f3ed9104b7f04abd744da8d9aa19af9cd59e8a8f",
+        size_bytes: 254_453_117,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-x86_64-vulkan",
         backend: "vulkan",
-        filename: "llama-b12977-bin-ubuntu-vulkan-x64.tar.gz",
-        sha256: "0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a",
-        size_bytes: 36_505_403,
+        filename: "llama-b13526-bin-ubuntu-vulkan-x64.tar.gz",
+        sha256: "74df2d5a31d1a462fb4da7dc9cdfcccdd42b8ad3fe2ac6deddd9c77b6f32f3e8",
+        size_bytes: 29_456_712,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-x86_64-cpu",
         backend: "cpu",
-        filename: "llama-b12977-bin-ubuntu-x64.tar.gz",
-        sha256: "59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b",
-        size_bytes: 23_770_604,
+        filename: "llama-b13526-bin-ubuntu-x64.tar.gz",
+        sha256: "517848f4ca9a4cee721bbfda48c410cc899716a2832d7dfb4edb7f57fdddde96",
+        size_bytes: 24_795_142,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "linux-aarch64-cpu",
         backend: "cpu",
-        filename: "llama-b12977-bin-ubuntu-arm64.tar.gz",
-        sha256: "529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d",
-        size_bytes: 19_314_037,
+        filename: "llama-b13526-bin-ubuntu-arm64.tar.gz",
+        sha256: "1c2bbfd50c50816ebc8e88f0639c0c8e45bf71399c29a9ffbb97a41476ef0bbb",
+        size_bytes: 20_202_897,
     },
     // Windows Vulkan covers AMD Radeon (discrete and APU, e.g. Strix Halo),
     // Intel Arc and NVIDIA GPUs through the GPU vendor's own Vulkan driver.
@@ -110,9 +111,9 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         tag: PINNED_LLAMA_CPP_TAG,
         platform_id: "windows-x86_64-vulkan",
         backend: "vulkan",
-        filename: "llama-b12977-bin-win-vulkan-x64.zip",
-        sha256: "7eb25d19b6279242eadcd6bca45a1ffb2660b7de7fe074014ae6e2dc739c511f",
-        size_bytes: 38_599_391,
+        filename: "llama-b13526-bin-win-vulkan-x64.zip",
+        sha256: "c33bd0cfc352f926aed876feee6648c48e95ca96c06e4bf4a2d8024ff1ceeb61",
+        size_bytes: 31_107_162,
     },
 ];
 
@@ -129,51 +130,60 @@ fn is_zip_archive(filename: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
-/// Verified SHA-256 digests of the `ggml-rpc-server` executable inside
-/// [`PINNED_LLAMA_CPP_TAG`] (`b12977`) upstream archives across macOS, Linux,
-/// and Windows backends. Heterogeneous cross-OS Slice Quorum pools share the
-/// same `llama.cpp` RPC wire protocol while each OS/arch executes its own
-/// native binary.
-pub const PINNED_GGML_RPC_SERVER_SHA256S: &[&str] = &[
-    // macos-arm64-metal (llama-b12977-bin-macos-arm64.tar.gz)
-    "49328546e556f1e8700ef3b3434524ac5d3ae05dbbfde288bd4616c1ddc79a3e",
-    // linux-x86_64-cuda (llama-b12977-bin-ubuntu-cuda-12.8-x64.tar.gz)
-    "7f8f4a788f8c2fee8d2ead139d1a0d97e2336051dff0115f2847229da1dbb156",
-    // linux-x86_64-vulkan & linux-x86_64-cpu
-    "a8a238a73da848562e08256364fe983b143e343beab89585981af2d56c8c9dde",
-    // linux-aarch64-cpu (llama-b12977-bin-ubuntu-arm64.tar.gz)
-    "c7b2129989bce69a5f55589a86715bbedcc65b134cbf100535708e90ce159fc9",
-    // windows-x86_64 (llama-b12977-bin-win-*-x64.zip ggml-rpc-server.exe)
-    "a98d828473998efac984bc7fbf510e9e6f5cf931ddde9a32fb04976ada6ca186",
-];
+/// Unique executable hashes, derived from the verified per-platform pins.
+/// The Linux Vulkan and CPU archives share one executable.
+const fn rpc_hashes(pins: &'static [(&'static str, &'static str)]) -> [&'static str; 5] {
+    let [mac, cuda, vulkan, _cpu, arm, windows] = pins else {
+        panic!("expected six pinned platforms");
+    };
+    [mac.1, vulkan.1, cuda.1, arm.1, windows.1]
+}
+
+pub const PINNED_GGML_RPC_SERVER_SHA256S: &[&str] =
+    &rpc_hashes(crate::shard_worker::PINNED_GGML_RPC_SERVER_SHA256);
+pub const LEGACY_GGML_RPC_SERVER_SHA256S: &[&str] =
+    &rpc_hashes(crate::shard_worker::LEGACY_GGML_RPC_SERVER_SHA256);
 
 /// Tag-scoped runtime fingerprint advertised in helper capacity offers so
 /// future `llama.cpp` protocol bumps (`libggml-rpc.so` changes where the tiny
 /// `ggml-rpc-server` wrapper binary stays byte-identical on Linux) always
 /// produce a distinct digest.
 pub fn rpc_runtime_tag_digest(binary_sha256: &str) -> String {
+    rpc_runtime_tag_digest_for_tag(PINNED_LLAMA_CPP_TAG, binary_sha256)
+}
+
+pub fn rpc_runtime_tag_digest_for_tag(tag: &str, binary_sha256: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(PINNED_LLAMA_CPP_TAG.as_bytes());
+    hasher.update(tag.as_bytes());
     hasher.update(b":");
     hasher.update(binary_sha256.as_bytes());
     hex::encode(hasher.finalize())
 }
 
-/// Returns true when `digest` matches any pinned [`PINNED_LLAMA_CPP_TAG`]
-/// platform binary (either its raw SHA-256 or its tag-scoped digest).
-fn is_pinned_rpc_runtime_digest(digest: &str) -> bool {
-    PINNED_GGML_RPC_SERVER_SHA256S
-        .iter()
-        .any(|pinned| *pinned == digest || rpc_runtime_tag_digest(pinned) == digest)
-}
-
-/// Returns true when two `ggml-rpc-server` digests represent the same
-/// wire-compatible `llama.cpp` runtime build: either an exact match (homogeneous
-/// OS/dev binaries) or two pinned [`PINNED_LLAMA_CPP_TAG`] platform binaries.
-pub fn rpc_runtimes_compatible(local_sha256: &str, helper_sha256: &str) -> bool {
-    local_sha256 == helper_sha256
-        || (is_pinned_rpc_runtime_digest(local_sha256)
-            && is_pinned_rpc_runtime_digest(helper_sha256))
+/// A raw CUDA wrapper hash is shared by both releases and cannot establish
+/// protocol compatibility. Only a tag-scoped fingerprint disambiguates it.
+pub fn rpc_runtimes_compatible(local: &str, helper: &str) -> bool {
+    let ambiguous = |digest: &str| {
+        PINNED_GGML_RPC_SERVER_SHA256S.contains(&digest)
+            && LEGACY_GGML_RPC_SERVER_SHA256S.contains(&digest)
+    };
+    if ambiguous(local) || ambiguous(helper) {
+        return false;
+    }
+    // Preserve exact matches for operator-provided builds.
+    local == helper
+        || [
+            (PINNED_LLAMA_CPP_TAG, PINNED_GGML_RPC_SERVER_SHA256S),
+            (LEGACY_PINNED_LLAMA_CPP_TAG, LEGACY_GGML_RPC_SERVER_SHA256S),
+        ]
+        .into_iter()
+        .any(|(tag, pins)| {
+            let matches = |digest: &str| {
+                pins.iter()
+                    .any(|pin| *pin == digest || rpc_runtime_tag_digest_for_tag(tag, pin) == digest)
+            };
+            matches(local) && matches(helper)
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +257,12 @@ pub struct RuntimeBinaryStatus {
     /// machine, waiting for user permission to pin), `"not_installed"`, or
     /// `"tampered"` (pinned hash mismatch — fails closed).
     pub status: String,
+    #[serde(default)]
+    pub installed_tag: Option<String>,
+    #[serde(default)]
+    pub latest_tag: String,
+    #[serde(default)]
+    pub update_available: bool,
     pub pinned_path: Option<String>,
     pub pinned_sha256: Option<String>,
     pub detected_path: Option<String>,
@@ -402,6 +418,11 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
 /// Run a strictly read-only probe of host hardware, existing inference tools
 /// (Ollama / LM Studio), local `.gguf` files, and `llama-server` status.
 pub async fn probe_system(node_cfg: &NodeConfig) -> SystemProbe {
+    probe_system_in(node_cfg, default_runtime_dir().ok()).await
+}
+
+async fn probe_system_in(node_cfg: &NodeConfig, runtime_dir: Option<PathBuf>) -> SystemProbe {
+    let root = runtime_dir.clone();
     let extra_dirs = node_cfg.model_dirs.clone();
     let cfg_clone = node_cfg.clone();
 
@@ -434,7 +455,7 @@ pub async fn probe_system(node_cfg: &NodeConfig) -> SystemProbe {
             }
             discovered.sort_by(|a, b| a.name.cmp(&b.name));
 
-            let runtime = inspect_runtime_status(&cfg_clone, &hardware);
+            let runtime = inspect_runtime_status(&cfg_clone, &hardware, root.as_deref());
             let existing = ExistingInferenceStatus {
                 ollama_running,
                 ollama_version,
@@ -446,7 +467,7 @@ pub async fn probe_system(node_cfg: &NodeConfig) -> SystemProbe {
         .await
         .unwrap_or_else(|_| {
             let hardware = fallback_hardware();
-            let runtime = inspect_runtime_status(node_cfg, &hardware);
+            let runtime = inspect_runtime_status(node_cfg, &hardware, runtime_dir.as_deref());
             (
                 hardware,
                 ExistingInferenceStatus {
@@ -468,6 +489,20 @@ pub async fn probe_system(node_cfg: &NodeConfig) -> SystemProbe {
         onboarding_completed: node_cfg.onboarding_completed,
         providing_enabled: node_cfg.providing_enabled,
     }
+}
+
+/// Publish the verified path and its digest together, leaving the previous
+/// runtime usable if the download, extraction or config write fails.
+pub(crate) fn persist_runtime_pin(
+    store: &crate::node_config::NodeConfigStore,
+    binary: PathBuf,
+    sha256: String,
+) -> Result<NodeConfig> {
+    store.update(|cfg| {
+        cfg.llama_server_binary = Some(binary);
+        cfg.llama_server_sha256 = Some(sha256);
+        Ok(())
+    })
 }
 
 /// Pin an already-installed `llama-server` executable after verifying it is an
@@ -595,13 +630,13 @@ pub async fn download_and_install_pinned_runtime(
     drop(file);
 
     let actual_sha256 = hex::encode(hasher.finalize());
-    if actual_sha256 != asset.sha256 {
+    if total != asset.size_bytes || actual_sha256 != asset.sha256 {
         let _ = fs::remove_file(&tmp_archive);
         bail!(
-            "SHA-256 verification failed for {}: expected {}, got {}",
+            "archive verification failed for {}: expected {} bytes and SHA-256 {}, got {total} bytes and SHA-256 {actual_sha256}",
             asset.filename,
-            asset.sha256,
-            actual_sha256
+            asset.size_bytes,
+            asset.sha256
         );
     }
 
@@ -1238,43 +1273,31 @@ fn find_file_named(dir: &Path, name: &str, max_depth: usize) -> Option<PathBuf> 
     None
 }
 
-/// True when `pinned` lives inside LUCID's managed `runtime/` directory under
-/// an older release tag than [`PINNED_LLAMA_CPP_TAG`]. User-supplied custom
-/// binaries outside `default_runtime_dir()` always return `false`.
-fn is_outdated_managed_runtime(pinned: &Path, rt_dir: &Path) -> bool {
-    let Ok(rel) = pinned.strip_prefix(rt_dir) else {
-        return false;
-    };
-    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
-        return false;
-    };
-    let expected_prefix = format!("{PINNED_LLAMA_CPP_TAG}-");
-    first.starts_with('b') && !first.starts_with(&expected_prefix)
+/// Managed directories are named `<release>-<platform>`. Custom paths
+/// outside the runtime root do not imply a version or consent to replace it.
+fn managed_runtime_tag<'a>(pinned: &'a Path, rt_dir: &Path) -> Option<(&'a str, u32)> {
+    let rel = pinned.strip_prefix(rt_dir).ok()?;
+    let dir = rel.components().next()?.as_os_str().to_str()?;
+    let (tag, _) = dir.split_once('-')?;
+    let build = tag.strip_prefix('b')?.parse().ok()?;
+    Some((tag, build))
 }
 
 fn inspect_runtime_status(
     node_cfg: &NodeConfig,
     hardware: &HardwareCapability,
+    runtime_dir: Option<&Path>,
 ) -> RuntimeBinaryStatus {
     let downloadable = select_pinned_asset(&hardware.os, &hardware.arch, &hardware.gpu_backend);
 
     if let Some(pinned) = &node_cfg.llama_server_binary {
+        let installed = runtime_dir.and_then(|root| managed_runtime_tag(pinned, root));
         let verified = match (
             verify_executable_file(pinned),
             &node_cfg.llama_server_sha256,
         ) {
             (Ok(()), Some(expected)) => match sha256_file_hex(pinned) {
-                Ok(actual) if actual.eq_ignore_ascii_case(expected) => {
-                    if downloadable.is_some()
-                        && default_runtime_dir()
-                            .ok()
-                            .is_some_and(|rt_dir| is_outdated_managed_runtime(pinned, &rt_dir))
-                    {
-                        "update_available"
-                    } else {
-                        "ready"
-                    }
-                }
+                Ok(actual) if actual.eq_ignore_ascii_case(expected) => "ready",
                 Ok(_) => "tampered",
                 Err(_) => "not_installed",
             },
@@ -1283,6 +1306,16 @@ fn inspect_runtime_status(
         };
         return RuntimeBinaryStatus {
             status: verified.to_string(),
+            update_available: verified == "ready"
+                && downloadable.is_some()
+                && installed.is_some_and(|(_, build)| {
+                    build
+                        < PINNED_LLAMA_CPP_TAG[1..]
+                            .parse::<u32>()
+                            .expect("numeric pinned build")
+                }),
+            installed_tag: installed.map(|(tag, _)| tag.to_owned()),
+            latest_tag: PINNED_LLAMA_CPP_TAG.to_owned(),
             pinned_path: Some(pinned.display().to_string()),
             pinned_sha256: node_cfg.llama_server_sha256.clone(),
             detected_path: None,
@@ -1299,6 +1332,9 @@ fn inspect_runtime_status(
         } else {
             "not_installed".to_string()
         },
+        installed_tag: None,
+        latest_tag: PINNED_LLAMA_CPP_TAG.to_owned(),
+        update_available: false,
         pinned_path: None,
         pinned_sha256: None,
         detected_path: detected.map(|p| p.display().to_string()),
@@ -1308,7 +1344,7 @@ fn inspect_runtime_status(
     }
 }
 
-/// Locate an already-installed pinned `b12651` `llama-server` executable inside
+/// Locate an already-installed pinned `llama-server` executable inside
 /// LUCID's own private runtime directory so zero-CLI helper/cluster mode works
 /// automatically even before `llama_server_binary` is manually written to `node.toml`.
 pub fn find_installed_pinned_llama_server() -> Option<PathBuf> {
@@ -1316,24 +1352,23 @@ pub fn find_installed_pinned_llama_server() -> Option<PathBuf> {
     find_installed_pinned_llama_server_in(&rt_dir)
 }
 
-/// Locate an already-installed pinned `b12651` `llama-server` executable inside
+/// Locate an already-installed pinned `llama-server` executable inside
 /// an explicit runtime directory.
 pub fn find_installed_pinned_llama_server_in(rt_dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(rt_dir).ok()?;
-    let tag_prefix = format!("{PINNED_LLAMA_CPP_TAG}-");
+    let tags = [PINNED_LLAMA_CPP_TAG, LEGACY_PINNED_LLAMA_CPP_TAG];
     let exe_name = llama_server_exe_name();
-    let mut dirs: Vec<PathBuf> = entries
+    let mut dirs: Vec<_> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| name.starts_with(&tag_prefix))
+        .filter_map(|path| {
+            let (tag, _) = managed_runtime_tag(&path, rt_dir)?;
+            let priority = tags.iter().position(|&known| known == tag)?;
+            path.is_dir().then_some((priority, path))
         })
         .collect();
     dirs.sort();
-    for dir in dirs {
+    for (_, dir) in dirs {
         if let Some(found) = find_file_named(&dir, &exe_name, 3) {
             if let Ok(canon) = found.canonicalize() {
                 if verify_executable_file(&canon).is_ok() {
@@ -2639,34 +2674,88 @@ mod tests {
     }
 
     #[test]
-    fn rpc_runtimes_compatible_accepts_cross_os_pinned_b12977_and_rejects_unknown() {
+    fn rpc_runtimes_compatible_accepts_cross_os_pins_and_rejects_unknown() {
         let mac_metal = PINNED_GGML_RPC_SERVER_SHA256S[0];
-        let linux_cuda = PINNED_GGML_RPC_SERVER_SHA256S[1];
+        let linux_cpu = PINNED_GGML_RPC_SERVER_SHA256S[1];
         let win_x64 = PINNED_GGML_RPC_SERVER_SHA256S[4];
         let unknown = "0".repeat(64);
         assert!(rpc_runtimes_compatible(mac_metal, mac_metal));
-        assert!(rpc_runtimes_compatible(mac_metal, linux_cuda));
+        assert!(rpc_runtimes_compatible(mac_metal, linux_cpu));
         assert!(rpc_runtimes_compatible(mac_metal, win_x64));
         assert!(rpc_runtimes_compatible(&unknown, &unknown));
         assert!(!rpc_runtimes_compatible(mac_metal, &unknown));
-        assert!(!rpc_runtimes_compatible(&unknown, linux_cuda));
+        assert!(!rpc_runtimes_compatible(&unknown, linux_cpu));
     }
 
     #[test]
-    fn outdated_managed_runtime_detects_older_tag_only_inside_runtime_dir() {
-        let rt_dir = Path::new("/tmp/lucid/runtime");
-        assert!(is_outdated_managed_runtime(
-            Path::new("/tmp/lucid/runtime/b12651-macos-arm64-metal/llama-b12651/llama-server"),
-            rt_dir
-        ));
-        assert!(!is_outdated_managed_runtime(
-            Path::new("/tmp/lucid/runtime/b12977-macos-arm64-metal/llama-b12977/llama-server"),
-            rt_dir
-        ));
-        assert!(!is_outdated_managed_runtime(
-            Path::new("/opt/homebrew/bin/llama-server"),
-            rt_dir
-        ));
+    fn rpc_runtimes_compatible_never_mixes_generations() {
+        for current in PINNED_GGML_RPC_SERVER_SHA256S {
+            let new = rpc_runtime_tag_digest(current);
+            assert!(rpc_runtimes_compatible(
+                &new,
+                PINNED_GGML_RPC_SERVER_SHA256S[0]
+            ));
+            for legacy in LEGACY_GGML_RPC_SERVER_SHA256S {
+                let old = rpc_runtime_tag_digest_for_tag("b12977", legacy);
+                assert!(rpc_runtimes_compatible(
+                    &old,
+                    LEGACY_GGML_RPC_SERVER_SHA256S[0]
+                ));
+                assert!(!rpc_runtimes_compatible(&new, &old));
+                assert!(!rpc_runtimes_compatible(&old, &new));
+                assert!(!rpc_runtimes_compatible(current, legacy));
+                assert!(!rpc_runtimes_compatible(&new, legacy));
+                assert!(!rpc_runtimes_compatible(&old, current));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_system_offers_upgrade_without_disabling_legacy_runtime() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("lucidd/runtime");
+        let config_path = temp.path().join("node.toml");
+        let store = crate::node_config::NodeConfigStore::load_or_default(Some(config_path.clone()))
+            .unwrap();
+        for tag in ["b12977", "b13526"] {
+            let dir = root.join(format!("{tag}-macos-arm64-metal"));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(llama_server_exe_name());
+            fs::write(&path, tag).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert_eq!(
+                find_installed_pinned_llama_server_in(&root),
+                Some(path.canonicalize().unwrap())
+            );
+            let sha = sha256_file_hex(&path).unwrap();
+            persist_runtime_pin(&store, path.clone(), sha.clone()).unwrap();
+            let cfg =
+                crate::node_config::NodeConfigStore::load_or_default(Some(config_path.clone()))
+                    .unwrap()
+                    .snapshot();
+            assert_eq!(cfg.llama_server_binary.as_ref(), Some(&path));
+            assert_eq!(cfg.llama_server_sha256.as_ref(), Some(&sha));
+            let runtime = probe_system_in(&cfg, Some(root.clone())).await.runtime;
+            assert_eq!(runtime.status, "ready");
+            assert_eq!(runtime.installed_tag.as_deref(), Some(tag));
+            assert_eq!(runtime.latest_tag, "b13526");
+            assert_eq!(
+                runtime.update_available,
+                tag == "b12977" && runtime.downloadable_tag.is_some()
+            );
+            let mut hardware = fallback_hardware();
+            hardware.os = "macos".into();
+            hardware.arch = "aarch64".into();
+            let managed = inspect_runtime_status(&cfg, &hardware, Some(&root));
+            assert_eq!(managed.update_available, tag == "b12977");
+            let custom = inspect_runtime_status(&cfg, &hardware, Some(&root.join("other")));
+            assert!(!custom.update_available);
+            assert!(custom.installed_tag.is_none());
+        }
     }
 
     #[test]
