@@ -3270,6 +3270,45 @@ async fn rebalance_cluster(
     .map_err(|e| e.to_string())
 }
 
+/// Longest model name lucidd accepts (`normalize_model_alias`).
+const MAX_PIN_MODEL_NAME_LEN: usize = 128;
+
+/// Body for `POST /api/lucid/cluster/pin`, checked before it leaves the app.
+/// lucidd validates again; this only keeps junk off the control socket.
+fn cluster_pin_payload(model: &str, pinned: bool) -> Result<serde_json::Value> {
+    let model = model.trim();
+    if model.is_empty()
+        || model.len() > MAX_PIN_MODEL_NAME_LEN
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        bail!("Invalid model name.");
+    }
+    Ok(serde_json::json!({ "model": model, "pinned": pinned }))
+}
+
+/// Keep a provided model warm in the cluster (or stop doing so).
+#[tauri::command]
+async fn set_cluster_model_pin(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    model: String,
+    pinned: bool,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let payload = cluster_pin_payload(&model, pinned).map_err(|e| e.to_string())?;
+    ctrl.api_post(
+        &app,
+        "/api/lucid/cluster/pin",
+        payload,
+        Duration::from_secs(15),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 const UPDATE_REPO: &str = "msitarzewski/phase";
 const MAX_UPDATE_META_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_SUMS_BYTES: usize = 128 * 1024;
@@ -5563,6 +5602,7 @@ pub fn run() {
             get_cluster_status,
             preview_cluster_plan,
             rebalance_cluster,
+            set_cluster_model_pin,
             check_for_update,
             install_update,
             revoke_peer,
@@ -6206,6 +6246,33 @@ mod tests {
             json!({"public_donate_cluster_models": "yes"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn cluster_pin_payload_trims_and_rejects_invalid_model_names() {
+        use serde_json::json;
+
+        assert_eq!(
+            cluster_pin_payload("  Qwen3:latest ", true).unwrap(),
+            json!({"model": "Qwen3:latest", "pinned": true})
+        );
+        let cid = "ab".repeat(32);
+        assert_eq!(
+            cluster_pin_payload(&cid, false).unwrap(),
+            json!({"model": cid, "pinned": false})
+        );
+        for bad in [
+            "",
+            "   ",
+            "bad model",
+            "../escape",
+            "a/b",
+            "naïve",
+            &"x".repeat(MAX_PIN_MODEL_NAME_LEN + 1),
+        ] {
+            assert!(cluster_pin_payload(bad, true).is_err(), "{bad:?}");
+        }
+        assert!(cluster_pin_payload(&"x".repeat(MAX_PIN_MODEL_NAME_LEN), true).is_ok());
     }
 
     #[test]

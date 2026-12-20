@@ -1610,6 +1610,10 @@ fn start_reachability_maintenance(
             tokio::select! {
                 _ = tokio::time::sleep(RELAY_RECONCILE_INTERVAL) => {},
                 _ = public.transport.wait_for_refresh() => {},
+                // A pinned model just became warm: republish now.
+                _ = public.registry.public_catalog_refresh_requested() => {
+                    public_catalog_due = tokio::time::Instant::now();
+                },
             }
         }
     })
@@ -2424,6 +2428,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut deferred_llama_hydration: Option<DeferredLlamaHydration> = None;
     let mut model_activator: Option<ModelActivator> = None;
+    // The llama.cpp worker whose pinned models are kept warm once the shared
+    // GPU queue exists (it gates each background warm load).
+    let mut keep_warm_worker: Option<Arc<LlamaCppWorker>> = None;
     let local_worker: Option<Arc<dyn DynWorker>> = if no_local_worker {
         tracing::info!(
             mode = ?effective_mode,
@@ -2663,6 +2670,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             store.snapshot().public_cluster_donation_enabled()
                         })
                     }),
+                    // Operator keep-warm pins: resolved live against verified
+                    // local models, never under Tor, never reloaded while paused.
+                    keep_warm: Some({
+                        use lucidd::worker_llama::keep_warm::{
+                            resolve_keep_warm_targets, KeepWarmPins,
+                        };
+                        let store = node_config_store.clone();
+                        let registry = registry.clone();
+                        let policy = policy.clone();
+                        let catalog = registry.clone();
+                        KeepWarmPins::new(move || {
+                            let config = store.snapshot();
+                            let registry = registry.clone();
+                            let paused = policy.remote_compute_paused();
+                            Box::pin(async move {
+                                let mut local = Vec::new();
+                                if !tor_socks5_active && config.cluster_keep_warm_active() {
+                                    for model in registry.local_installed_async().await {
+                                        local.push((model.model_id, model.model_cid.to_hex()));
+                                    }
+                                    for caps in registry.local_models_async().await {
+                                        local.push((caps.model_id, caps.model_cid.to_hex()));
+                                    }
+                                }
+                                resolve_keep_warm_targets(&config, local, paused, tor_socks5_active)
+                            })
+                        })
+                        .with_changes(node_config_store.subscribe_changes())
+                        .with_on_warm(move || catalog.request_public_catalog_refresh())
+                    }),
                     ..Default::default()
                 };
                 tracing::info!(?config, "worker: llama-cpp");
@@ -2708,6 +2745,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _cluster_plan_watcher = worker.watch_cluster_plans();
                 // Unload idle models to release local and helper GPU memory.
                 let _idle_model_watcher = worker.watch_idle_models();
+                keep_warm_worker = Some(worker.clone());
                 resident_models = worker.resident_models_handle();
                 local_worker_uses_rpc_offload = worker.uses_rpc_layer_offload();
                 if local_worker_uses_rpc_offload {
@@ -2807,6 +2845,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy.clone(),
             )
         });
+
+    // Re-warm pinned models. Each background load holds a local GPU slot,
+    // taken only while the queue is idle, so it never preempts or overlaps
+    // other work (including an exclusive image-generation lease).
+    let _pinned_model_watcher = keep_warm_worker.take().and_then(|worker| {
+        let queue = slot_queue.clone();
+        worker.watch_pinned_cluster_models(Some(Arc::new(move || {
+            let queue = queue.as_ref()?;
+            if queue.stats().active_slots != 0 {
+                return None;
+            }
+            queue
+                .try_acquire(lucidd::router::queue::QueueCaller::Local)
+                .map(|permit| Box::new(permit) as Box<dyn Send>)
+        })))
+    });
 
     // Metadata-only Activity Monitor telemetry shared across local HTTP calls
     // and inbound Trusted Circle relay jobs. Never records prompts or PeerIds.

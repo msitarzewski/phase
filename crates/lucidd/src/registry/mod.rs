@@ -1515,6 +1515,10 @@ pub struct ModelRegistry {
     // the authenticated capability catalog relay. Never used for text routing.
     public_capability_publishers: std::sync::RwLock<HashMap<PeerId, HashMap<PeerId, u64>>>,
     public_capability_presence: std::sync::RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Asks the reachability loop to republish the public catalog before its
+    /// periodic refresh (a pinned cluster model just became warm). A request
+    /// made while nobody waits is kept, so none is lost.
+    public_catalog_refresh: tokio::sync::Notify,
     /// Short-TTL, bounded cache of cryptographically verified, conflict-free
     /// alias→CID resolutions to avoid repeating WAN DHT lookups on every
     /// `/api/chat` request.
@@ -1726,6 +1730,18 @@ impl ModelRegistry {
             .put_record(public_catalog_publisher_key(&publisher), catalog.encode()?)
             .await?;
         Ok(has_models)
+    }
+
+    /// Ask for the public catalog to be republished now rather than at the
+    /// next periodic refresh. Publication itself keeps every consent and
+    /// placement check; this only moves it earlier.
+    pub fn request_public_catalog_refresh(&self) {
+        self.public_catalog_refresh.notify_one();
+    }
+
+    /// Resolves once [`Self::request_public_catalog_refresh`] was called.
+    pub async fn public_catalog_refresh_requested(&self) {
+        self.public_catalog_refresh.notified().await;
     }
 
     /// Withdrawal does not turn on private publication or content sharing.
@@ -2398,6 +2414,7 @@ impl ModelRegistry {
             public_pool_catalog: std::sync::RwLock::new(HashMap::new()),
             public_capability_publishers: std::sync::RwLock::new(HashMap::new()),
             public_capability_presence: std::sync::RwLock::new(None),
+            public_catalog_refresh: tokio::sync::Notify::new(),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2486,6 +2503,7 @@ impl ModelRegistry {
             public_pool_catalog: std::sync::RwLock::new(HashMap::new()),
             public_capability_publishers: std::sync::RwLock::new(HashMap::new()),
             public_capability_presence: std::sync::RwLock::new(None),
+            public_catalog_refresh: tokio::sync::Notify::new(),
             alias_cid_cache: RwLock::new(HashMap::new()),
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
