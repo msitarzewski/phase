@@ -2903,6 +2903,20 @@ async fn nearby_mdns_peers_is_disabled_for_outbound_only_and_tor() {
     }
 }
 
+#[tokio::test]
+async fn nearby_mdns_peers_is_disabled_when_mdns_enabled_is_false() {
+    let discovery = Discovery::new_with_reachability(
+        DiscoveryConfig::default(),
+        ReachabilityConfig {
+            mdns_enabled: false,
+            ..ReachabilityConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(!discovery.mdns_enabled());
+    assert!(discovery.nearby_mdns_peers().await.unwrap().is_empty());
+}
+
 // --- Point-to-point capacity offers ---------------------------------------
 
 /// Every `(authenticated caller, request)` a test responder saw.

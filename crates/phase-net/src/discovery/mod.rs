@@ -1390,6 +1390,9 @@ pub struct ReachabilityConfig {
     /// private/LAN/QUIC peer addresses are blocked at both address ingestion
     /// and transport dial.
     pub tor_socks5: Option<TorSocks5Config>,
+    /// Enable libp2p mDNS LAN peer discovery. Automatically suppressed when
+    /// `outbound_only` is true or `tor_socks5` is configured.
+    pub mdns_enabled: bool,
     pub relay_client: bool,
     pub dcutr: bool,
     pub identify: bool,
@@ -1408,6 +1411,7 @@ impl Default for ReachabilityConfig {
             public_consumer_only: false,
             public_consumer_excluded_peer: None,
             tor_socks5: None,
+            mdns_enabled: true,
             relay_client: true,
             dcutr: true,
             identify: true,
@@ -1928,7 +1932,9 @@ impl Discovery {
             Box<dyn std::error::Error + Send + Sync>,
         > {
             // Create mDNS behaviour for local network discovery.
-            let mdns_behaviour = if reachability.outbound_only || reachability.tor_socks5.is_some()
+            let mdns_behaviour = if !reachability.mdns_enabled
+                || reachability.outbound_only
+                || reachability.tor_socks5.is_some()
             {
                 None
             } else {

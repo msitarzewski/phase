@@ -284,7 +284,12 @@ contribute_request_json() { # HEX_KEY... -> contribution request for prepare-was
           else error("no Trusted Circle keys") end'
 }
 
-connected_dropin_text() { # PHASE_MODE -> drop-in for one Connected session
+connected_dropin_text() { # PHASE_MODE [SCOPE=full|lan] -> drop-in for one Connected session
+    local mode=${1:-} scope=${2:-full}
+    case $mode in
+        ''|internet|local) ;;
+        *) return 1 ;;
+    esac
     cat <<'EOF'
 # Written by phase-console-tui.sh ([J] Join Trusted Circle) for one RAM-only
 # Connected session. /run is tmpfs: this drop-in and the identity, pairings and
@@ -293,10 +298,10 @@ connected_dropin_text() { # PHASE_MODE -> drop-in for one Connected session
 # Trusted Circle WASM contribution stays OFF until [A].
 [Service]
 EOF
-    if [ "$1" = local ]; then
+    if [ "$mode" = local ] && [ "$scope" = lan ]; then
         cat <<'EOF'
-# Local mode stays on this LAN: mDNS discovery for nearby (SAS) pairing and
-# LAN-reachable spoken codes, but no Internet bootstrap or relay circuits.
+# LAN-only session: mDNS discovery for nearby (SAS) pairing on this network,
+# with Internet bootstrap and relay circuits disabled.
 Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"
 EOF
     else
@@ -306,6 +311,10 @@ EOF
 Environment=LUCID_NETWORK=
 EOF
     fi
+}
+
+nearby_local_label() { # NearbyPeers JSON -> sanitized local_label (empty if absent)
+    printf '%s' "$1" | jq -r '(.local_label // empty) | tostring | gsub("[^ -~·]"; "") | .[0:60]' 2>/dev/null
 }
 
 valid_spoken_code() { # lucidd normalizes and strictly parses; this only bounds input
@@ -751,7 +760,7 @@ render_screen() {
     clear_screen
     printf '%s+------------------------------------------------------------------------+%s\n' "$C_RED" "$C_RESET"
     printf '%s|%s  %sPHASE NODE%s  %s·  Debian 13 Read-Only SquashFS + RAM Overlay%s            %s|%s\n' \
-        "$C_RED" "$C_RESET" "$C_BOLD$C_WHITE" "$C_RESET" "$C_DIM" "$C_RESET" "$C_RED" "$C_RESET"
+        "$C_RED" "$C_RESET" "$C_BOLD$C_WHITE" "$C_RESET" "$C_WHITE" "$C_RESET" "$C_RED" "$C_RESET"
     printf '%s+------------------------------------------------------------------------+%s\n\n' "$C_RED" "$C_RESET"
 
     printf '  %sSYSTEM%s\n' "$C_CYAN" "$C_RESET"
@@ -943,12 +952,13 @@ chat_screen() {
 
 # --- [J] Join Trusted Circle -----------------------------------------------
 
-start_connected_session() {
-    local dir=${CONNECTED_DROPIN%/*} tmp=$CONNECTED_DROPIN.tmp.$$
+start_connected_session() { # [SCOPE=full|lan]
+    local scope=${1:-full} dir=${CONNECTED_DROPIN%/*} tmp=$CONNECTED_DROPIN.tmp.$$
+    is_private_boot && return 1
     critical_begin
     # restart keeps /run/lucid (RuntimeDirectoryPreserve=restart).
     if mkdir -p "$dir" && chmod 0755 "$dir" &&
-       connected_dropin_text "$(cmdline_value phase.mode)" > "$tmp" && chmod 0644 "$tmp" &&
+       connected_dropin_text "$(cmdline_value phase.mode)" "$scope" > "$tmp" && chmod 0644 "$tmp" &&
        mv -f "$tmp" "$CONNECTED_DROPIN" &&
        systemctl daemon-reload && systemctl restart lucidd.service && wait_for_lucid 30; then
         critical_end
@@ -967,25 +977,39 @@ start_connected_session() {
 }
 
 ensure_connected_session() {
+    local mode scope=full key
+    is_private_boot && return 1
     session_is_connected && return 0
+    mode=$(cmdline_value phase.mode)
     clear_screen
     screen_title "START A CONNECTED SESSION (RAM-ONLY)"
     printf '  Joining a Trusted Circle needs peer networking, which is off by default:\n\n'
-    if [ "$(cmdline_value phase.mode)" = local ]; then
-        printf '   • lucidd restarts with LAN discovery (mDNS) so nearby pairing and spoken\n'
-        printf '     codes reach devices on this network. Local mode keeps Internet\n'
-        printf '     bootstrap and relay circuits off.\n'
-    else
-        printf '   • lucidd restarts with Phase bootstrap, relay circuits and LAN discovery\n'
-        printf '     (mDNS) so spoken codes and nearby pairing can reach your devices.\n'
-    fi
     printf '   • It stays consume-only: no model runs here and nothing lists this node publicly.\n'
     printf '   • Identity, pairings and grants live in /run/lucid (tmpfs): 0 disk writes,\n'
     printf '     gone at power-off or with [J] → Disconnect.\n'
     printf '   • Trusted Circle WASM contribution stays OFF until you press [A].\n\n'
-    ask_yes_no "  Start the Connected session?" || return 1
+    if [ "$mode" = local ]; then
+        printf '  Choose peer networking scope for this local-boot session:\n'
+        printf '    %s[1]%s Full Circle (Spoken codes + Nearby, recommended)\n' "$C_CYAN" "$C_RESET"
+        printf '        Enables Phase bootstrap, relay circuits, and LAN mDNS.\n'
+        printf '    %s[2]%s LAN-only (Nearby Wi-Fi only)\n' "$C_CYAN" "$C_RESET"
+        printf '        Stays on this LAN with mDNS only; Spoken codes will not reach DHT.\n'
+        printf '    %s[B]%s Cancel\n\n' "$C_CYAN" "$C_RESET"
+        printf '  Select [1/2/B]: '
+        read -r -s -n 1 key || return 1
+        printf '\n'
+        case $key in
+            1|'') scope=full ;;
+            2) scope=lan ;;
+            *) return 1 ;;
+        esac
+    else
+        printf '   • lucidd restarts with Phase bootstrap, relay circuits and LAN discovery\n'
+        printf '     (mDNS) so spoken codes and nearby pairing can reach your devices.\n\n'
+        ask_yes_no "  Start the Connected session?" || return 1
+    fi
     printf '\n  Restarting lucidd with Trusted Circle networking...\n'
-    if start_connected_session; then
+    if start_connected_session "$scope"; then
         LAST_ACTION="Connected session started (RAM-only)"
         return 0
     fi
@@ -1133,7 +1157,7 @@ pair_with_code() {
 }
 
 pair_nearby() {
-    local resp err started=$SECONDS until now left key pid pending sid
+    local resp err started=$SECONDS until now left key pid pending sid self_label
     ask_mutual
     resp=$(lucid_api GET '/api/lucid/pair/nearby?discoverable=1')
     err=$(api_error "$resp")
@@ -1162,8 +1186,12 @@ pair_nearby() {
         case $until in ''|*[!0-9]*) until=0 ;; esac
         left=$((until - now))
         [ "$left" -ge 0 ] || left=0
+        self_label=$(nearby_local_label "$resp")
         clear_screen
         screen_title "NEARBY WI-FI PAIRING (6-DIGIT SAS)"
+        if [ -n "$self_label" ]; then
+            printf '  This device: %s%s%s\n\n' "$C_BOLD$C_WHITE" "$self_label" "$C_RESET"
+        fi
         printf '  This node is discoverable on this network for %ss. On LUCID Desktop open\n' "$left"
         printf '  Trusted Circle → Nearby, or pick a device below. Both screens then show\n'
         printf '  the same six digits before anything is approved.\n\n'

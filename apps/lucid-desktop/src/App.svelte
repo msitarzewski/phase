@@ -5144,6 +5144,9 @@
             <div class="nearby-head" id="join-nearby-title">
               {@render wifiIcon()}
               Nearby on Wi-Fi
+              {#if nearby.local_label}
+                <span class="nearby-self mono">This device: {nearby.local_label}</span>
+              {/if}
             </div>
             {@render nearbyPeerList(
               true,
@@ -5534,6 +5537,9 @@
         {/if}
         {#if nearby?.available}
           <p class="row-help invite-hint">
+            {#if nearby.local_label}
+              This device: <span class="mono">{nearby.local_label}</span> ·
+            {/if}
             Nearby LUCID devices can see this one while this tab is open.
           </p>
         {/if}
@@ -10846,6 +10852,13 @@
     width: 15px;
     height: 15px;
     color: var(--accent);
+  }
+
+  .nearby-self {
+    margin-left: auto;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
   }
 
   .nearby-note {

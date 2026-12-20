@@ -572,6 +572,27 @@ fn serve_with_no_dht_keeps_contract_a_and_publishes_nothing() {
 }
 
 #[test]
+fn serve_with_no_mdns_still_publishes_dht_without_libp2p_mdns() {
+    let (provider, bootstrap) = Provider::start_publishing(&["--no-mdns"]);
+    let expected = provider.url(&format!("/{CHANNEL}/{ARCH}/manifest.json"));
+
+    let found = discover(
+        Some(&bootstrap),
+        &["--local-provider", "--quiet", "--timeout", "20"],
+    );
+    assert!(found.status.success(), "stderr: {}", stderr(&found));
+    assert_eq!(stdout(&found), format!("{expected}\n"));
+
+    let banner = provider.banner();
+    assert!(banner.contains("║ DHT:      publishing"), "{banner}");
+    assert!(banner.contains("║ mDNS:     disabled"), "{banner}");
+    assert!(
+        !banner.contains("libp2p LAN peer discovery"),
+        "expected --no-mdns to suppress libp2p mDNS: {banner}"
+    );
+}
+
+#[test]
 fn serve_refuses_requested_dht_it_cannot_publish() {
     // Port 0 leaves no URL to advertise. Asking for an addr file anyway must
     // fail at startup, not leave a waiting script hanging.
