@@ -152,6 +152,10 @@ check_rc "phrase in capitals" 1 shell_unlock_phrase_ok UNLOCK-SHELL
 check_rc "empty phrase" 1 shell_unlock_phrase_ok ""
 cmdline 'phase.mode=private phase.nowrite=true'
 check_rc "private boot" 0 is_private_boot
+cmdline 'phase.mode=private phase.mode=internet'
+check_rc "conflicting private+internet fails closed to private" 0 is_private_boot
+check "cmdline value" "$(cmdline_value phase.nowrite)" ""
+cmdline 'phase.mode=private phase.nowrite=true'
 check "cmdline value" "$(cmdline_value phase.nowrite)" "true"
 cmdline 'phase.mode=internet'
 check_rc "internet boot not private" 1 is_private_boot
@@ -194,16 +198,24 @@ check "Internet drop-in only clears LUCID_NETWORK" "$(connected_dropin_text inte
 Environment=LUCID_NETWORK="
 check "direct-boot drop-in matches Internet" "$(connected_dropin_text '' | grep -v '^#')" "[Service]
 Environment=LUCID_NETWORK="
-check "Local drop-in defaults to full Circle networking for Spoken Codes" "$(connected_dropin_text local | grep -v '^#')" "[Service]
+check "Local drop-in defaults safely to LAN-focused" "$(connected_dropin_text local | grep -v '^#')" '[Service]
+Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"'
+check "Local explicit full drop-in enables Spoken Codes" "$(connected_dropin_text local full | grep -v '^#')" "[Service]
 Environment=LUCID_NETWORK="
 check "Local LAN-only drop-in stays on the LAN" "$(connected_dropin_text local lan | grep -v '^#')" '[Service]
 Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"'
 check_rc "Private drop-in fails closed" 1 connected_dropin_text private
+check_rc "Invalid scope fails closed" 1 connected_dropin_text local bogus
 check "nearby local_label extracted" "$(nearby_local_label '{"available":true,"local_label":"LUCID · A1B2-C3D4","peers":[]}')" "LUCID · A1B2-C3D4"
 check "nearby local_label strips escapes" "$(nearby_local_label '{"local_label":"LUCID · \u001b[31mABCD-1234"}')" "LUCID · [31mABCD-1234"
 check "nearby local_label missing" "$(nearby_local_label '{"available":true,"peers":[]}')" ""
-header_dim=$(grep -F 'Debian 13 Read-Only SquashFS + RAM Overlay' "$tui" | grep -F '$C_DIM' || true)
+header_block=$(grep -A1 -F 'Debian 13 Read-Only SquashFS + RAM Overlay' "$tui")
+header_dim=$(printf '%s\n' "$header_block" | grep -F '$C_DIM' || true)
+header_white=$(printf '%s\n' "$header_block" | grep -F '"$C_WHITE"' || true)
 check "header subtitle is not dim" "$header_dim" ""
+[ -n "$header_white" ] || check "header subtitle uses bright white" "missing" '$C_WHITE'
+consent_blank=$(grep -nE "1\|''\)[[:space:]]*scope=full" "$tui" || true)
+check "local consent never auto-accepts empty key" "$consent_blank" ""
 section "session mode, contribution gate and Connected drop-in"
 
 # --- Contracts with prepare-wasm.sh and lucidd.service -------------------------

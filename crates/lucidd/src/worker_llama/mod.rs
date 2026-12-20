@@ -1343,6 +1343,17 @@ impl LlamaCppWorker {
         embeddings: bool,
         local_only: bool,
     ) -> Result<Arc<LoadedModel>, WorkerError> {
+        self.ensure_loaded_inner(model_id, embeddings, local_only, None)
+            .await
+    }
+
+    async fn ensure_loaded_inner(
+        &self,
+        model_id: &str,
+        embeddings: bool,
+        local_only: bool,
+        keep_warm_cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<Arc<LoadedModel>, WorkerError> {
         // The DashMap key distinguishes chat vs embedding instances; the
         // path resolved below strips the suffix back off.
         let load_key = if embeddings {
@@ -1416,6 +1427,38 @@ impl LlamaCppWorker {
         // start can consume gigabytes of RAM.
         let _load_guard = self.inner.load_gate.lock().await;
 
+        if let Some(cancel) = &keep_warm_cancel {
+            if *cancel.borrow() {
+                return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+            }
+            // Re-validate non-displacement under `load_gate`: background
+            // keep-warm must never retire another RPC model or evict a warm
+            // model at the resident cap.
+            if offloads
+                && wanted_plan.is_some()
+                && self.inner.loaded_models.iter().any(|entry| {
+                    entry.key() != &load_key
+                        && entry.value().uses_rpc_offload
+                        && entry.value().plan_fingerprint.is_some()
+                })
+            {
+                return Err(WorkerError::Other(
+                    "keep-warm skipped: conflicting RPC model loaded".into(),
+                ));
+            }
+            let others = self
+                .inner
+                .loaded_models
+                .iter()
+                .filter(|entry| entry.key() != &load_key)
+                .count();
+            if others >= self.inner.config.max_loaded_models.max(1) {
+                return Err(WorkerError::Other(
+                    "keep-warm skipped: resident model cap reached".into(),
+                ));
+            }
+        }
+
         let stale = match self.inner.loaded_models.get(&load_key) {
             Some(existing) if !existing.is_failed() && existing.plan_fingerprint == wanted_plan => {
                 let model = existing.clone();
@@ -1476,6 +1519,25 @@ impl LlamaCppWorker {
         // releases the port (`PortGuard`). No warm model has been touched
         // yet — eviction is deferred until the new model is healthy.
         let (load_cancel_tx, load_cancel_rx) = watch::channel(false);
+        struct CancelForwarderGuard(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for CancelForwarderGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+        let _cancel_forwarder = CancelForwarderGuard(keep_warm_cancel.clone().map(|mut rx| {
+            let tx = load_cancel_tx.clone();
+            if *rx.borrow() {
+                let _ = tx.send(true);
+            }
+            tokio::spawn(async move {
+                if rx.wait_for(|cancelled| *cancelled).await.is_ok() {
+                    let _ = tx.send(true);
+                }
+            })
+        }));
         struct ActiveLoadCancelGuard<'a> {
             slot: &'a std::sync::Mutex<Option<(String, watch::Sender<bool>)>>,
         }
@@ -1694,6 +1756,28 @@ impl LlamaCppWorker {
         if !plan_still_active() {
             let _ = child.kill().await;
             return Err(slice_plan_changed_while_loading());
+        }
+        if let Some(cancel) = &keep_warm_cancel {
+            let others = self
+                .inner
+                .loaded_models
+                .iter()
+                .filter(|entry| entry.key() != &load_key)
+                .count();
+            let rpc_conflict = offloads
+                && wanted_plan.is_some()
+                && self.inner.loaded_models.iter().any(|entry| {
+                    entry.key() != &load_key
+                        && entry.value().uses_rpc_offload
+                        && entry.value().plan_fingerprint.is_some()
+                });
+            if *cancel.borrow()
+                || rpc_conflict
+                || others >= self.inner.config.max_loaded_models.max(1)
+            {
+                let _ = child.kill().await;
+                return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+            }
         }
 
         // Admission is committed: the replacement is spawned and healthy.
@@ -2029,6 +2113,37 @@ impl LlamaCppWorker {
         }
         let model = self.ensure_loaded(model_id, false, local_only).await?;
         require_local_instance(&model, local_only)?;
+        Ok(())
+    }
+
+    /// Background keep-warm hydration: never displaces loaded models, never
+    /// retires conflicting RPC models, and aborts immediately when `cancel_rx`
+    /// flips to `true` (unpin, pause, opt-out, or foreground GPU demand).
+    pub(crate) async fn activate_model_keep_warm(
+        &self,
+        model_id: &str,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(), WorkerError> {
+        if *cancel_rx.borrow() {
+            return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
+        }
+        self.require_rpc_offload_allowed()?;
+        if let Err(detail) = resolve_model_path(&self.inner.config.model_dir, model_id) {
+            tracing::warn!(
+                model = %model_id,
+                reason = %detail,
+                "keep-warm model path resolution rejected"
+            );
+            return Err(WorkerError::ArtifactUnavailable("model unavailable".into()));
+        }
+        if let Some(quorum) = &self.inner.config.cluster_quorum {
+            if let SpawnPlan::NotReady(reason) = quorum.spawn_plan(model_id) {
+                return Err(WorkerError::Other(reason));
+            }
+        }
+        let _ = self
+            .ensure_loaded_inner(model_id, false, false, Some(cancel_rx))
+            .await?;
         Ok(())
     }
 

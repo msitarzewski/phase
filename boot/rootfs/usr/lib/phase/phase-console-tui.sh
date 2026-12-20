@@ -76,9 +76,11 @@ cmdline_value() { # KEY -> last KEY=value on the kernel command line
         awk -v key="$1=" 'index($0, key) == 1 { value = substr($0, length(key) + 1) } END { print value }'
 }
 
-# Same rule as plasm's privacy detection: any phase.mode other than internet
-# or local is Private. A direct boot without phase.mode is not.
+# Same rule as plasm's privacy detection: any phase.mode=private anywhere on
+# the command line, or any phase.mode other than internet/local, fails closed
+# to Private. A direct boot without phase.mode is not.
 is_private_boot() {
+    cmdline_has phase.mode=private && return 0
     case $(cmdline_value phase.mode) in
         ''|internet|local) return 1 ;;
     esac
@@ -284,10 +286,17 @@ contribute_request_json() { # HEX_KEY... -> contribution request for prepare-was
           else error("no Trusted Circle keys") end'
 }
 
-connected_dropin_text() { # PHASE_MODE [SCOPE=full|lan] -> drop-in for one Connected session
-    local mode=${1:-} scope=${2:-full}
+connected_dropin_text() { # PHASE_MODE [SCOPE=lan|full] -> drop-in for one Connected session
+    local mode=${1:-} scope=${2:-}
     case $mode in
-        ''|internet|local) ;;
+        ''|internet)
+            [ -n "$scope" ] || scope=full ;;
+        local)
+            [ -n "$scope" ] || scope=lan ;;
+        *) return 1 ;;
+    esac
+    case $scope in
+        full|lan) ;;
         *) return 1 ;;
     esac
     cat <<'EOF'
@@ -298,10 +307,11 @@ connected_dropin_text() { # PHASE_MODE [SCOPE=full|lan] -> drop-in for one Conne
 # Trusted Circle WASM contribution stays OFF until [A].
 [Service]
 EOF
-    if [ "$mode" = local ] && [ "$scope" = lan ]; then
+    if [ "$scope" = lan ]; then
         cat <<'EOF'
-# LAN-only session: mDNS discovery for nearby (SAS) pairing on this network,
-# with Internet bootstrap and relay circuits disabled.
+# LAN-focused session: disables default Internet bootstrap and relay circuits
+# (mDNS discovery for nearby SAS pairing only; spoken codes will not reach the
+# public DHT).
 Environment="LUCID_NETWORK=--no-default-bootstrap --no-bootstrap-relays"
 EOF
     else
@@ -990,16 +1000,17 @@ ensure_connected_session() {
     printf '   • Trusted Circle WASM contribution stays OFF until you press [A].\n\n'
     if [ "$mode" = local ]; then
         printf '  Choose peer networking scope for this local-boot session:\n'
-        printf '    %s[1]%s Full Circle (Spoken codes + Nearby, recommended)\n' "$C_CYAN" "$C_RESET"
-        printf '        Enables Phase bootstrap, relay circuits, and LAN mDNS.\n'
-        printf '    %s[2]%s LAN-only (Nearby Wi-Fi only)\n' "$C_CYAN" "$C_RESET"
-        printf '        Stays on this LAN with mDNS only; Spoken codes will not reach DHT.\n'
+        printf '    %s[1]%s Full Circle (Spoken codes + Nearby)\n' "$C_CYAN" "$C_RESET"
+        printf '        Explicit opt-in: enables Phase Internet bootstrap, relays, and LAN mDNS.\n'
+        printf '    %s[2]%s LAN-focused (Nearby Wi-Fi only)\n' "$C_CYAN" "$C_RESET"
+        printf '        Disables default Internet bootstrap and relay circuits (Spoken codes will not reach public DHT).\n'
         printf '    %s[B]%s Cancel\n\n' "$C_CYAN" "$C_RESET"
-        printf '  Select [1/2/B]: '
+        drain_input
+        printf '  Press 1 or 2 to proceed (any other key cancels): '
         read -r -s -n 1 key || return 1
         printf '\n'
         case $key in
-            1|'') scope=full ;;
+            1) scope=full ;;
             2) scope=lan ;;
             *) return 1 ;;
         esac

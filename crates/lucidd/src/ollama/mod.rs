@@ -4231,6 +4231,29 @@ async fn handle_control_provide(
 
     let _mutation_guard = state.node_config.lock_mutations().await;
     let previous_cfg = state.node_config.snapshot();
+    let mut unpin_equivalents = Vec::new();
+    if !req.enable {
+        unpin_equivalents.push(model_name.clone());
+        for m in state.registry.local_installed_async().await {
+            let cid_hex = m.model_cid.to_hex();
+            if m.model_id.eq_ignore_ascii_case(&model_name)
+                || cid_hex.eq_ignore_ascii_case(&model_name)
+            {
+                unpin_equivalents.push(m.model_id);
+                unpin_equivalents.push(cid_hex);
+            }
+        }
+        for caps in state.registry.local_models_async().await {
+            let cid_hex = caps.model_cid.to_hex();
+            if caps.model_id.eq_ignore_ascii_case(&model_name)
+                || cid_hex.eq_ignore_ascii_case(&model_name)
+            {
+                unpin_equivalents.push(caps.model_id);
+                unpin_equivalents.push(cid_hex);
+            }
+        }
+    }
+
     let updated = match state.node_config.update(|cfg| {
         cfg.onboarding_completed = true;
         if req.enable {
@@ -4274,6 +4297,7 @@ async fn handle_control_provide(
         } else {
             cfg.approved_provide_models
                 .retain(|m| !m.eq_ignore_ascii_case(&model_name));
+            cfg.unpin_cluster_model_equivalents(&unpin_equivalents);
             // Downloaded starter models stay approved for local use after
             // sharing stops; only Starter Models → Remove withdraws them.
             cfg.approved_model_sources.retain(|s| {
@@ -5213,10 +5237,55 @@ async fn handle_control_cluster_pin(
         );
     }
     let _mutation_guard = state.node_config.lock_mutations().await;
+    let mut unpin_equivalents = Vec::new();
+    if !req.pinned {
+        let needle = req.model.trim();
+        let needle_base = needle
+            .strip_suffix(":latest")
+            .or_else(|| needle.strip_suffix(":LATEST"))
+            .unwrap_or(needle);
+        unpin_equivalents.push(needle.to_string());
+        for m in state.registry.local_installed_async().await {
+            let cid_hex = m.model_cid.to_hex();
+            let id_base = m
+                .model_id
+                .strip_suffix(":latest")
+                .or_else(|| m.model_id.strip_suffix(":LATEST"))
+                .unwrap_or(&m.model_id);
+            if id_base.eq_ignore_ascii_case(needle_base) || cid_hex.eq_ignore_ascii_case(needle) {
+                unpin_equivalents.push(m.model_id);
+                unpin_equivalents.push(cid_hex);
+            }
+        }
+        for caps in state.registry.local_models_async().await {
+            let cid_hex = caps.model_cid.to_hex();
+            let id_base = caps
+                .model_id
+                .strip_suffix(":latest")
+                .or_else(|| caps.model_id.strip_suffix(":LATEST"))
+                .unwrap_or(&caps.model_id);
+            if id_base.eq_ignore_ascii_case(needle_base) || cid_hex.eq_ignore_ascii_case(needle) {
+                unpin_equivalents.push(caps.model_id);
+                unpin_equivalents.push(cid_hex);
+            }
+        }
+    }
     let mut outcome = Ok(false);
     let saved = state.node_config.update(|cfg| {
-        outcome = cfg.set_cluster_model_pinned(&req.model, req.pinned);
-        outcome.clone().map(|_| ()).map_err(anyhow::Error::from)
+        if req.pinned {
+            outcome = cfg.set_cluster_model_pinned(&req.model, true);
+            outcome.clone().map(|_| ()).map_err(anyhow::Error::from)
+        } else {
+            // Validate the requested name first, then remove every equivalent
+            // spelling (alias, :latest, and CID hex) so unpinning from Desktop
+            // by CID always clears an alias pin written in node.toml.
+            outcome = cfg.set_cluster_model_pinned(&req.model, false);
+            if let Ok(removed) = outcome {
+                let extra = cfg.unpin_cluster_model_equivalents(&unpin_equivalents);
+                outcome = Ok(removed || extra);
+            }
+            outcome.clone().map(|_| ()).map_err(anyhow::Error::from)
+        }
     });
     use crate::node_config::ClusterPinError;
     match (outcome, saved) {

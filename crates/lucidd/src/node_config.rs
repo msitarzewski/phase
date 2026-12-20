@@ -398,6 +398,42 @@ impl NodeConfig {
         self.providing_enabled && self.cluster_enabled && !self.pinned_cluster_models.is_empty()
     }
 
+    /// Whether `alias` / `cid` is approved to be kept warm while providing.
+    /// When `approved_provide_models` is populated, only explicitly approved
+    /// models remain eligible so stopping providing a model immediately drops
+    /// its keep-warm protection even if other models stay shared.
+    pub fn is_model_approved_for_keep_warm(&self, alias: &str, cid: &str) -> bool {
+        if !self.providing_enabled {
+            return false;
+        }
+        self.approved_provide_models.is_empty()
+            || self.approved_provide_models.iter().any(|approved| {
+                approved.eq_ignore_ascii_case(alias) || approved.eq_ignore_ascii_case(cid)
+            })
+    }
+
+    /// Remove any pinned entries matching any of `identifiers` (e.g. both the
+    /// model's alias and its CID hex). Returns whether the pin list changed.
+    pub fn unpin_cluster_model_equivalents(&mut self, identifiers: &[String]) -> bool {
+        let keys: Vec<String> = identifiers
+            .iter()
+            .filter_map(|id| cluster_pin_key(id))
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut pins = normalize_pinned_cluster_models(&self.pinned_cluster_models);
+        let before = pins.len();
+        pins.retain(|existing| {
+            cluster_pin_key(existing)
+                .as_deref()
+                .is_none_or(|k| !keys.iter().any(|target| target == k))
+        });
+        let changed = pins.len() != before;
+        self.pinned_cluster_models = pins;
+        changed
+    }
+
     /// Pin or unpin `model`. Returns whether the list changed. Pinning an
     /// already-pinned model (in any spelling) is a no-op, as is unpinning one
     /// that is not pinned; a new pin past [`MAX_PINNED_CLUSTER_MODELS`] is

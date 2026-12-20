@@ -1491,9 +1491,13 @@
     errorBanner = null;
     try {
       // Pin by content address when known, so a renamed alias keeps its pin.
-      await lucidApi.setClusterModelPin(model.cid ?? model.name, pinned);
+      const res = await lucidApi.setClusterModelPin(model.cid ?? model.name, pinned);
       await refresh(true);
-      showToast(pinned ? `Keeping ${model.name} warm` : `${model.name} will unload when idle`);
+      if (res.pinned !== pinned) {
+        errorBanner = `Could not ${pinned ? "enable" : "disable"} Keep Warm for ${model.name}.`;
+      } else {
+        showToast(pinned ? `Keeping ${model.name} warm` : `${model.name} will unload when idle`);
+      }
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
@@ -1746,7 +1750,7 @@
     try {
       await lucidApi.setupRuntime("download_pinned", true);
       await refresh();
-      showToast("Runtime updated. Restart the engine to use the new version.");
+      showToast("Runtime updated. Restart the engine to use the new version (update cluster helpers too to keep sharding together).");
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
@@ -2137,6 +2141,7 @@
     inviteError = null;
     inviteBaselineKeys = null;
     retirePairCode();
+    nearby = null;
     nearbyError = null;
   }
 
@@ -4392,6 +4397,39 @@
             {/if}
           </div>
         </div>
+
+        {#if overview?.probe}
+          {@const rtUpdate = runtimeUpdateButton(
+            overview.probe.runtime,
+            Boolean(overview.status.tor_socks5_active),
+            busy || runtimeBusy,
+          )}
+          {#if rtUpdate}
+            <div class="card compact runtime-update-banner">
+              <div class="toggle-row">
+                <div>
+                  <div class="row-label">Inference Runtime Update Available</div>
+                  <div class="row-help">
+                    Optional upgrade to <span class="mono">llama.cpp {overview.probe.runtime.latest_tag}</span> for newer model architectures (such as Mistral 5 Nano). Existing <span class="mono">{overview.probe.runtime.installed_tag}</span> clusters keep working until updated; update helpers together to stay in the same sharding group.
+                  </div>
+                </div>
+                <div class="actions">
+                  <button
+                    type="button"
+                    class="primary"
+                    disabled={rtUpdate.disabled}
+                    title={overview.status.tor_socks5_active
+                      ? "Runtime downloads are disabled in Tor mode"
+                      : undefined}
+                    onclick={updateRuntime}
+                  >
+                    {runtimeBusy ? "Installing & verifying…" : rtUpdate.label}
+                  </button>
+                </div>
+              </div>
+            </div>
+          {/if}
+        {/if}
 
         {#if !clientOnlyMode && poolSegs.length > 0}
           <div class="pool-bar" role="img" aria-label={`GPU pool allocation: ${poolBreakdownText(poolSegs)}`}>

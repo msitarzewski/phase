@@ -1110,9 +1110,15 @@ fn validate_descriptor(descriptor: &InvitationDescriptor, now: u64) -> Result<()
     decode_key(&descriptor.issuer)?;
     decode_key(&descriptor.delegation_key)?;
     if descriptor.expires_at <= now
-        || descriptor.expires_at > now.saturating_add(MAX_INVITE_TTL_SECS)
+        || descriptor.expires_at
+            > now
+                .saturating_add(MAX_INVITE_TTL_SECS)
+                .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
         || descriptor.grant_expires_at < descriptor.expires_at
-        || descriptor.grant_expires_at > now.saturating_add(GRANT_TTL_SECS)
+        || descriptor.grant_expires_at
+            > now
+                .saturating_add(GRANT_TTL_SECS)
+                .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
     {
         bail!("invitation is expired or outside permitted time bounds");
     }
@@ -1263,7 +1269,10 @@ fn validate_reciprocal<'a>(
         || body.request_hash != base_request_hash(request)?
         || body.expires_at != descriptor.grant_expires_at
         || body.expires_at <= now
-        || body.expires_at > now.saturating_add(GRANT_TTL_SECS)
+        || body.expires_at
+            > now
+                .saturating_add(GRANT_TTL_SECS)
+                .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
     {
         bail!("reciprocal approval does not match the invitation");
     }
@@ -1351,7 +1360,10 @@ fn validate_ledger(ledger: &Ledger) -> Result<()> {
     for grant in &ledger.grants {
         if grant.schema != SCHEMA
             || grant.issuer != ledger.owner
-            || grant.expires_at > unix_seconds().saturating_add(GRANT_TTL_SECS)
+            || grant.expires_at
+                > unix_seconds()
+                    .saturating_add(GRANT_TTL_SECS)
+                    .saturating_add(PAIR_GRANT_CLOCK_SKEW_SECS)
         {
             bail!("invalid enrollment grant");
         }
@@ -1724,20 +1736,34 @@ mod tests {
         let now = unix_seconds();
 
         // A peer whose clock is +120s ahead (within PAIR_GRANT_CLOCK_SKEW_SECS)
-        // must pass verification and remain valid after reloading the ledger.
+        // must pass verification and remain valid after reloading the ledger,
+        // including when a small local NTP clock step makes an issued grant
+        // appear slightly ahead of local `now + GRANT_TTL_SECS`.
         let mut skewed = base.clone();
         skewed.body.expires_at = now.saturating_add(GRANT_TTL_SECS).saturating_add(120);
         skewed.issuer_signature = sign(&issuer_identity, APPROVAL_DOMAIN, &skewed.body).unwrap();
         assert!(joiner
             .verify_pair_grant(&issuer_peer, session, &transcript, &skewed)
             .is_ok());
+        let mut issued_skewed = joiner
+            .sign_pair_grant(&issuer_peer, session, &transcript)
+            .unwrap();
+        issued_skewed.body.expires_at = now.saturating_add(GRANT_TTL_SECS).saturating_add(120);
+        issued_skewed.issuer_signature =
+            sign(&joiner_identity, APPROVAL_DOMAIN, &issued_skewed.body).unwrap();
         joiner
-            .complete_pair_grants(&issuer_peer, session, &transcript, None, Some(skewed))
+            .complete_pair_grants(
+                &issuer_peer,
+                session,
+                &transcript,
+                Some(issued_skewed),
+                Some(skewed),
+            )
             .unwrap();
         let (reloaded, reloaded_policy) = setup(joiner_identity, dht, &joiner_dir);
         assert_eq!(
             reloaded.peer_enrollment_direction(&issuer_peer, &reloaded_policy),
-            "outbound_only"
+            "mutual"
         );
 
         // A grant exceeding GRANT_TTL_SECS + PAIR_GRANT_CLOCK_SKEW_SECS fails closed.

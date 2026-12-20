@@ -4196,6 +4196,7 @@ function parseModelInfo(rawId, displayName) {
     if (/^\d+(?:\.\d+)?b$/.test(tl) || /^a\d+(?:\.\d+)?b$/.test(tl)) continue;
     if (tl === "deepseek") keep.push("DeepSeek");
     else if (tl === "nemochonk") keep.push("Mistral 5 Nano");
+    else if (tl === "nano" && keep[keep.length - 1] === "Mistral 5 Nano") continue;
     else if (tl === "qwen") keep.push("Qwen");
     else if (tl === "gemma") keep.push("Gemma");
     else if (tl === "llama") keep.push("Llama");

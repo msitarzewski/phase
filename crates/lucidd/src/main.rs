@@ -2846,19 +2846,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         });
 
-    // Re-warm pinned models. Each background load holds a local GPU slot,
-    // taken only while the queue is idle, so it never preempts or overlaps
-    // other work (including an exclusive image-generation lease).
+    // Re-warm pinned models. Each background load takes an atomic,
+    // non-preempting idle GPU slot that immediately yields if foreground Local
+    // or Trusted Circle demand arrives.
     let _pinned_model_watcher = keep_warm_worker.take().and_then(|worker| {
         let queue = slot_queue.clone();
         worker.watch_pinned_cluster_models(Some(Arc::new(move || {
             let queue = queue.as_ref()?;
-            if queue.stats().active_slots != 0 {
-                return None;
-            }
-            queue
-                .try_acquire(lucidd::router::queue::QueueCaller::Local)
-                .map(|permit| Box::new(permit) as Box<dyn Send>)
+            let permit = queue.try_acquire_background_idle()?;
+            let preempt = permit.preemption_signal();
+            Some(lucidd::worker_llama::keep_warm::KeepWarmPermit::new(
+                Box::new(permit),
+                preempt,
+            ))
         })))
     });
 

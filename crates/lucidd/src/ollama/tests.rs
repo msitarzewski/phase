@@ -5691,10 +5691,13 @@ async fn pairing_http_shapes_and_discoverability_round_trip() {
     let response = request(Method::GET, nearby_path, None).await;
     assert_eq!(response.status, StatusCode::OK);
     let nearby = response.json();
-    assert_eq!(nearby.as_object().unwrap().len(), 4);
+    assert_eq!(nearby.as_object().unwrap().len(), 5);
     assert_eq!(nearby["available"], true);
     assert!(nearby["reason"].is_null());
     assert!(nearby["discoverable_until"].is_null());
+    assert!(nearby["local_label"]
+        .as_str()
+        .is_some_and(|label| label.starts_with("LUCID · ")));
     assert!(nearby["peers"].is_array());
     let response = request(Method::GET, "/api/lucid/pair/nearby?discoverable=1", None).await;
     assert_eq!(response.status, StatusCode::OK);

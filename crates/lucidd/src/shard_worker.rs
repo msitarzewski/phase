@@ -2081,7 +2081,17 @@ fn locate_rpc_server_beside(
     let path = directory.join(GGML_RPC_SERVER_BINARY_NAME);
     let sha256 = verify_rpc_server_binary(&path, trusted_owner)?;
     let tag = if sha256 == CUDA_RPC_WRAPPER_SHA256 {
-        cuda_rpc_tag(&path)?
+        let cuda_tag = cuda_rpc_tag(&path)?;
+        if !pinned
+            .iter()
+            .any(|(tag, hashes)| *tag == cuda_tag && hashes.contains(&sha256.as_str()))
+        {
+            bail!(
+                "{} ({cuda_tag}) is not in the permitted ggml-rpc-server pin set (SHA-256 {sha256})",
+                path.display()
+            );
+        }
+        cuda_tag
     } else {
         pinned.iter().find_map(|(tag, hashes)| hashes.contains(&sha256.as_str()).then_some(*tag))
             .with_context(|| format!(
@@ -4041,6 +4051,17 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                     .1
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                assert!(
+                    crate::runtime_manager::PINNED_GGML_RPC_SERVER_SHA256S.contains(&pinned.1),
+                    "PINNED_GGML_RPC_SERVER_SHA256S missing digest for {}",
+                    asset.platform_id
+                );
+            }
+            for (platform, digest) in LEGACY_GGML_RPC_SERVER_SHA256 {
+                assert!(
+                    crate::runtime_manager::LEGACY_GGML_RPC_SERVER_SHA256S.contains(digest),
+                    "LEGACY_GGML_RPC_SERVER_SHA256S missing legacy digest for {platform}"
+                );
             }
             assert_eq!(
                 PINNED_GGML_RPC_SERVER_SHA256.len(),

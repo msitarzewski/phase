@@ -373,6 +373,34 @@ impl SlotQueue {
         permit
     }
 
+    /// Take an idle slot for low-priority background work (such as keep-warm
+    /// hydration) atomically ONLY when no slots are active and no callers are
+    /// waiting. Never preempts existing work (including Public Pool jobs),
+    /// does not count against remote limits, and returns a preemptible permit
+    /// whose [`SlotPermit::preemption_signal`] fires as soon as a Local or
+    /// Trusted Circle caller needs the GPU.
+    pub fn try_acquire_background_idle(self: &Arc<Self>) -> Option<SlotPermit> {
+        let mut state = self.lock_state();
+        if state.exclusive
+            || state.active_total != 0
+            || !state.waiters.is_empty()
+            || self.config.max_active_slots == 0
+        {
+            return None;
+        }
+        state.active_total += 1;
+        state.next_lease_id = state.next_lease_id.wrapping_add(1);
+        let id = state.next_lease_id;
+        let (tx, rx) = watch::channel(false);
+        state.active_public.push((id, tx));
+        Some(SlotPermit {
+            queue: Some(self.clone()),
+            remote: false,
+            exclusive: false,
+            public_lease: Some((id, rx)),
+        })
+    }
+
     /// An exclusive device lease for another workload sharing this GPU.
     /// Public requests deliberately cannot take exclusive workload leases.
     /// Dropping the permit returns the queue to its usual concurrency.
@@ -688,8 +716,8 @@ impl SlotQueue {
             .collect::<Vec<_>>()
             .into_iter();
         let pending = state.active_public.len() - available.len();
-        let mut active_total = state.active_total - pending;
-        let mut active_remote = state.active_remote - pending;
+        let mut active_total = state.active_total.saturating_sub(pending);
+        let mut active_remote = state.active_remote.saturating_sub(pending);
         for priority in 0..=1 {
             let callers = state
                 .waiters
@@ -716,8 +744,9 @@ impl SlotQueue {
                 for signal in available.by_ref().take(needed) {
                     signal.send_replace(true);
                 }
-                active_total = active_total - needed + 1;
-                active_remote = active_remote - needed + usize::from(caller.is_remote());
+                active_total = active_total.saturating_sub(needed) + 1;
+                active_remote =
+                    active_remote.saturating_sub(needed) + usize::from(caller.is_remote());
             }
         }
     }
@@ -1693,5 +1722,29 @@ mod tests {
             assert_eq!(parse_queued_progress(&hostile), None, "{message}");
         }
         assert_eq!(parse_queued_progress(&dispatched_progress()), None);
+    }
+
+    #[test]
+    fn background_idle_slot_never_preempts_public_and_yields_to_local() {
+        let queue = one_slot();
+        // While a Public Pool job is active, background idle admission fails
+        // without signalling preemption on the public permit.
+        let public = ready(queue.admit(QueueCaller::PublicPool(PeerId::random())));
+        let public_preempt = public.preemption_signal().expect("public signal");
+        assert!(queue.try_acquire_background_idle().is_none());
+        assert!(!*public_preempt.borrow());
+        drop(public);
+
+        // When completely idle, background admission succeeds and exposes a
+        // preemption signal that fires immediately when a Local caller asks.
+        let bg = queue
+            .try_acquire_background_idle()
+            .expect("idle background slot");
+        let bg_preempt = bg.preemption_signal().expect("background signal");
+        assert!(!*bg_preempt.borrow());
+        assert!(queue.try_acquire(QueueCaller::Local).is_none());
+        assert!(*bg_preempt.borrow());
+        drop(bg);
+        assert_eq!(queue.stats().active_slots, 0);
     }
 }

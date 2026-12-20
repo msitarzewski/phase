@@ -12,10 +12,12 @@
 //!   ([`LlamaCppWorker::watch_pinned_cluster_models`]).
 //!
 //! Re-warming runs one load at a time, only while the shared GPU queue is
-//! idle, never displaces another loaded model, and backs off after a failed
-//! load, so a pin cannot thrash, starve local work or overcommit memory.
-//! Public dispatch is unchanged: it only borrows an instance that is already
-//! warm, so strangers still cannot cold-load or evict any model.
+//! idle, yields immediately to foreground demand, never displaces another
+//! loaded model, and backs off after failed loads or rapid post-warm crashes,
+//! so a pin cannot thrash, starve local work or overcommit memory.
+//! Public dispatch of sharded/cluster models is unchanged: it only borrows an
+//! instance that is already warm, so strangers still cannot cold-load or evict
+//! sharded cluster models.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -39,6 +41,11 @@ pub const KEEP_WARM_RETRY_BACKOFF: [Duration; 4] = [
 
 /// How often the reconciler re-checks pinned models without a wake-up.
 pub const KEEP_WARM_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long a newly warmed model must stay healthy before its failure backoff
+/// is cleared, preventing a chronically crashing model from bypassing the
+/// supervisor's 3-in-60s crash budget.
+pub const KEEP_WARM_STABLE_WINDOW: Duration = Duration::from_secs(60);
 
 /// What the operator's keep-warm pins ask of the worker right now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -71,12 +78,14 @@ pub fn resolve_keep_warm_targets(
     let mut model_cids: Vec<String> = local_models
         .into_iter()
         .filter(|(alias, cid)| {
-            config.is_cluster_model_pinned(alias) || config.is_cluster_model_pinned(cid)
+            config.is_model_approved_for_keep_warm(alias, cid)
+                && (config.is_cluster_model_pinned(alias) || config.is_cluster_model_pinned(cid))
         })
         .map(|(_, cid)| cid.to_ascii_lowercase())
         .collect();
     model_cids.sort();
     model_cids.dedup();
+    model_cids.truncate(crate::node_config::MAX_PINNED_CLUSTER_MODELS);
     KeepWarmTargets {
         pins,
         model_cids,
@@ -143,10 +152,27 @@ impl std::fmt::Debug for KeepWarmPins {
     }
 }
 
-/// Admission for one background warm load: a guard held for the whole load
-/// (for example a local slot of the shared GPU queue), or `None` when the
-/// device is busy and the load must wait.
-pub type KeepWarmAdmission = Arc<dyn Fn() -> Option<Box<dyn Send>> + Send + Sync>;
+/// Permit held for one background warm load, paired with an optional
+/// preemption signal (e.g. from [`crate::router::queue::SlotPermit`]) that
+/// flips to `true` when foreground Local or Trusted Circle work needs the GPU.
+pub struct KeepWarmPermit {
+    _guard: Box<dyn Send>,
+    preempt: Option<watch::Receiver<bool>>,
+}
+
+impl KeepWarmPermit {
+    pub fn new(guard: Box<dyn Send>, preempt: Option<watch::Receiver<bool>>) -> Self {
+        Self {
+            _guard: guard,
+            preempt,
+        }
+    }
+}
+
+/// Admission for one background warm load: a preemptible guard held for the
+/// whole load (for example an idle background slot of the shared GPU queue),
+/// or `None` when the device is busy and the load must wait.
+pub type KeepWarmAdmission = Arc<dyn Fn() -> Option<KeepWarmPermit> + Send + Sync>;
 
 /// Remember the current keep-warm CIDs for eviction ordering.
 pub(super) fn record_keep_warm_cids(inner: &Inner, cids: &[String]) {
@@ -236,45 +262,97 @@ fn pinned_status(inner: &Inner, cid: &str) -> PinnedStatus {
     PinnedStatus::Cold
 }
 
-/// Per-model retry state after failed warm loads.
+/// Per-model retry state after failed warm loads or rapid post-warm crashes.
 #[derive(Debug, Default)]
-pub(super) struct KeepWarmBackoff(HashMap<String, (usize, Instant)>);
+pub(super) struct KeepWarmBackoff {
+    failures: HashMap<String, (usize, Instant)>,
+    /// When a model last completed warm hydration; cleared once it stays
+    /// healthy for [`KEEP_WARM_STABLE_WINDOW`]. If it crashes before that
+    /// window elapses, the crash counts toward exponential backoff.
+    warmed_since: HashMap<String, Instant>,
+}
 
 impl KeepWarmBackoff {
     fn ready(&self, cid: &str, now: Instant) -> bool {
-        self.0.get(cid).is_none_or(|(_, retry_at)| now >= *retry_at)
+        self.failures
+            .get(cid)
+            .is_none_or(|(_, retry_at)| now >= *retry_at)
     }
 
-    /// Record a failed load at `now`; returns the delay before the next try.
+    /// Record a failed load (or rapid post-warm crash) at `now`; returns the
+    /// delay before the next try.
     fn record_failure(&mut self, cid: &str, now: Instant) -> Duration {
-        let failures = self.0.get(cid).map_or(0, |(failures, _)| *failures) + 1;
+        self.warmed_since.remove(cid);
+        let failures = self.failures.get(cid).map_or(0, |(failures, _)| *failures) + 1;
         let delay = KEEP_WARM_RETRY_BACKOFF[(failures - 1).min(KEEP_WARM_RETRY_BACKOFF.len() - 1)];
-        self.0.insert(cid.to_string(), (failures, now + delay));
+        self.failures
+            .insert(cid.to_string(), (failures, now + delay));
         delay
     }
 
-    fn clear(&mut self, cid: &str) {
-        self.0.remove(cid);
+    fn note_warmed(&mut self, cid: &str, now: Instant) {
+        self.warmed_since.insert(cid.to_string(), now);
+    }
+
+    fn observe_warm(&mut self, cid: &str, now: Instant) {
+        if self
+            .warmed_since
+            .get(cid)
+            .is_none_or(|since| now.saturating_duration_since(*since) >= KEEP_WARM_STABLE_WINDOW)
+        {
+            self.failures.remove(cid);
+            self.warmed_since.remove(cid);
+        }
+    }
+
+    /// If a model we recently warmed is already dead/cold before staying
+    /// healthy for [`KEEP_WARM_STABLE_WINDOW`], treat it as a crash failure
+    /// so crash-looping models back off instead of restarting forever.
+    fn observe_not_warm(&mut self, cid: &str, now: Instant) {
+        if let Some(since) = self.warmed_since.remove(cid) {
+            if now.saturating_duration_since(since) < KEEP_WARM_STABLE_WINDOW {
+                self.record_failure(cid, now);
+            }
+        }
     }
 
     fn reset(&mut self) {
-        self.0.clear();
+        self.failures.clear();
+        self.warmed_since.clear();
     }
 
     fn retain(&mut self, targets: &HashSet<&str>) {
-        self.0.retain(|cid, _| targets.contains(cid.as_str()));
+        self.failures
+            .retain(|cid, _| targets.contains(cid.as_str()));
+        self.warmed_since
+            .retain(|cid, _| targets.contains(cid.as_str()));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self, cid: &str) {
+        self.failures.remove(cid);
+        self.warmed_since.remove(cid);
     }
 
     #[cfg(test)]
     fn failures(&self, cid: &str) -> usize {
-        self.0.get(cid).map_or(0, |(failures, _)| *failures)
+        self.failures.get(cid).map_or(0, |(failures, _)| *failures)
     }
+}
+
+/// Outcome of one spawned keep-warm hydration task.
+enum WarmLoadOutcome {
+    Warmed,
+    /// Yielded cleanly to foreground demand or explicit cancellation (no backoff penalty).
+    Cancelled,
+    Failed(WorkerError),
 }
 
 /// A warm load the reconciler started and has not yet observed finishing.
 struct InFlightWarmLoad {
     cid: String,
-    result: oneshot::Receiver<Result<(), WorkerError>>,
+    cancel: watch::Sender<bool>,
+    result: oneshot::Receiver<WarmLoadOutcome>,
 }
 
 /// What one reconciler pass did.
@@ -348,26 +426,29 @@ impl KeepWarmReconciler {
                     if active && wanted.contains(load.cid.as_str()) {
                         return TickOutcome::Loading(load.cid.clone());
                     }
-                    // Unpinned, paused or opted out mid-load: stop hydrating.
-                    // A load still queued behind another one cannot be
-                    // cancelled here; it then idle-unloads as usual.
-                    if worker.loading_model_id().as_deref() == Some(load.cid.as_str()) {
-                        worker.cancel_current_load();
-                        tracing::info!(model = %load.cid, "cancelled keep-warm load of a model that is no longer pinned");
+                    // Unpinned, paused or opted out mid-load: signal the
+                    // per-load cancellation watch immediately (even before
+                    // `active_load_cancel` is registered) so the load aborts
+                    // without committing residency.
+                    if !*load.cancel.borrow() {
+                        let _ = load.cancel.send(true);
+                        tracing::info!(model = %load.cid, "cancelled keep-warm load of a model that is no longer pinned or active");
                     }
                     return TickOutcome::Loading(load.cid.clone());
                 }
                 Ok(result) => {
                     let cid = load.cid.clone();
                     self.in_flight = None;
-                    self.finish(&cid, result, now);
+                    let still_wanted = active && wanted.contains(cid.as_str());
+                    self.finish(&cid, result, still_wanted, now);
                 }
                 Err(oneshot::error::TryRecvError::Closed) => {
                     let cid = load.cid.clone();
                     self.in_flight = None;
                     self.finish(
                         &cid,
-                        Err(WorkerError::Other("keep-warm load ended".into())),
+                        WarmLoadOutcome::Failed(WorkerError::Other("keep-warm load ended".into())),
+                        false,
                         now,
                     );
                 }
@@ -386,13 +467,15 @@ impl KeepWarmReconciler {
         for cid in &targets.model_cids {
             match pinned_status(&inner, cid) {
                 PinnedStatus::Warm => {
-                    self.backoff.clear(cid);
+                    self.backoff.observe_warm(cid, now);
                     continue;
                 }
                 PinnedStatus::Unavailable | PinnedStatus::NotReady | PinnedStatus::Blocked => {
                     continue;
                 }
-                PinnedStatus::Cold => {}
+                PinnedStatus::Cold => {
+                    self.backoff.observe_not_warm(cid, now);
+                }
             }
             if !self.backoff.ready(cid, now) {
                 continue;
@@ -411,31 +494,66 @@ impl KeepWarmReconciler {
         TickOutcome::Idle
     }
 
-    fn start(&mut self, worker: LlamaCppWorker, cid: String, permit: Option<Box<dyn Send>>) {
+    fn start(&mut self, worker: LlamaCppWorker, cid: String, permit: Option<KeepWarmPermit>) {
         let (result_tx, result_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let finished = self.load_finished.clone();
         let model = cid.clone();
+        let preempt_cancel_tx = cancel_tx.clone();
         tracing::info!(model = %cid, "warming pinned model");
         tokio::spawn(async move {
-            let _permit = permit;
-            let result = worker.activate_model(&model, false, false).await;
-            let _ = result_tx.send(result);
+            let (guard, preempt_rx) = match permit {
+                Some(KeepWarmPermit { _guard, preempt }) => (Some(_guard), preempt),
+                None => (None, None),
+            };
+            let _guard = guard;
+            let preempt_task = preempt_rx.map(|mut rx| {
+                if *rx.borrow() {
+                    let _ = preempt_cancel_tx.send(true);
+                }
+                tokio::spawn(async move {
+                    if rx.wait_for(|preempted| *preempted).await.is_ok() {
+                        let _ = preempt_cancel_tx.send(true);
+                    }
+                })
+            });
+            let result = worker
+                .activate_model_keep_warm(&model, cancel_rx.clone())
+                .await;
+            if let Some(handle) = preempt_task {
+                handle.abort();
+            }
+            let outcome = match result {
+                Ok(()) => WarmLoadOutcome::Warmed,
+                Err(_) if *cancel_rx.borrow() => WarmLoadOutcome::Cancelled,
+                Err(error) => WarmLoadOutcome::Failed(error),
+            };
+            let _ = result_tx.send(outcome);
             finished.notify_one();
         });
         self.in_flight = Some(InFlightWarmLoad {
             cid,
+            cancel: cancel_tx,
             result: result_rx,
         });
     }
 
-    fn finish(&mut self, cid: &str, result: Result<(), WorkerError>, now: Instant) {
-        match result {
-            Ok(()) => {
-                self.backoff.clear(cid);
+    fn finish(&mut self, cid: &str, outcome: WarmLoadOutcome, still_wanted: bool, now: Instant) {
+        match outcome {
+            WarmLoadOutcome::Warmed => {
+                self.backoff.note_warmed(cid, now);
                 tracing::info!(model = %cid, "pinned model is warm");
-                self.pins.notify_warm();
+                if still_wanted {
+                    self.pins.notify_warm();
+                }
             }
-            Err(error) => {
+            WarmLoadOutcome::Cancelled => {
+                tracing::info!(
+                    model = %cid,
+                    "keep-warm load yielded to foreground demand or pin change"
+                );
+            }
+            WarmLoadOutcome::Failed(error) => {
                 let retry_in = self.backoff.record_failure(cid, now);
                 tracing::warn!(
                     model = %cid,
@@ -833,7 +951,7 @@ mod tests {
             worker.inner.config.keep_warm.clone().unwrap(),
             Some(Arc::new(move || {
                 gate.load(std::sync::atomic::Ordering::SeqCst)
-                    .then(|| Box::new(()) as Box<dyn Send>)
+                    .then(|| KeepWarmPermit::new(Box::new(()), None))
             })),
         );
         assert_eq!(gated.tick(now).await, TickOutcome::Idle);
@@ -881,5 +999,49 @@ mod tests {
         assert_eq!(reconciler.tick(now).await, TickOutcome::Idle);
         assert!(reconciler.in_flight.is_none());
         drop(current_stopped);
+    }
+
+    #[test]
+    fn resolve_targets_respects_per_model_provide_approval_and_caps_resolved_cids() {
+        let mut cfg = NodeConfig {
+            providing_enabled: true,
+            cluster_enabled: true,
+            approved_provide_models: vec!["model-b".into()],
+            pinned_cluster_models: vec!["model-a".into(), "model-b".into()],
+            ..NodeConfig::default()
+        };
+        let resolved = resolve_keep_warm_targets(
+            &cfg,
+            vec![
+                ("model-a".into(), PINNED.into()),
+                ("model-b".into(), OTHER.into()),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(resolved.model_cids, vec![OTHER.to_string()]);
+
+        // Unpinning by equivalent identifiers removes alias pins too.
+        assert!(cfg.unpin_cluster_model_equivalents(&["model-a".into(), PINNED.into()]));
+        assert!(!cfg.is_cluster_model_pinned("model-a"));
+        assert!(cfg.is_cluster_model_pinned("model-b"));
+    }
+
+    #[test]
+    fn rapid_post_warm_crash_accumulates_backoff_until_stable_window_elapses() {
+        let mut backoff = KeepWarmBackoff::default();
+        let t0 = Instant::now();
+        backoff.note_warmed(PINNED, t0);
+        // Crash 10s after warming (< KEEP_WARM_STABLE_WINDOW): counts as failure 1.
+        backoff.observe_not_warm(PINNED, t0 + Duration::from_secs(10));
+        assert_eq!(backoff.failures(PINNED), 1);
+        assert!(!backoff.ready(PINNED, t0 + Duration::from_secs(20)));
+        assert!(backoff.ready(PINNED, t0 + Duration::from_secs(25)));
+
+        // Staying healthy past KEEP_WARM_STABLE_WINDOW clears failure history.
+        let t1 = t0 + Duration::from_secs(30);
+        backoff.note_warmed(PINNED, t1);
+        backoff.observe_warm(PINNED, t1 + KEEP_WARM_STABLE_WINDOW);
+        assert_eq!(backoff.failures(PINNED), 0);
     }
 }

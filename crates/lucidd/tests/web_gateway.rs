@@ -970,6 +970,7 @@ async fn web_gateway_html_contains_cluster_verified_and_web_toggle_without_inner
     assert!(html.contains("id=\"model-menu\""));
     assert!(html.contains(r#"nemochonk)/, "Mistral""#));
     assert!(html.contains(r#"keep.push("Mistral 5 Nano")"#));
+    assert!(html.contains(r#"tl === "nano" && keep[keep.length - 1] === "Mistral 5 Nano""#));
     assert!(html.contains("id=\"save-chats-toggle\""));
     assert!(html.contains("indexedDB"));
     assert!(html.contains("id=\"web-toggle\""));
