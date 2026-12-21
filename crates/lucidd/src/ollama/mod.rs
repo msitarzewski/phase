@@ -3330,16 +3330,23 @@ async fn handle_control_telemetry(
 }
 
 async fn current_or_fresh_probe(state: &AppState) -> crate::runtime_manager::SystemProbe {
-    if let Some(existing) = state.cached_probe.read().await.clone() {
-        let cfg = state.node_config.snapshot();
+    current_or_fresh_probe_for(&state.cached_probe, &state.node_config).await
+}
+
+async fn current_or_fresh_probe_for(
+    cached_probe: &tokio::sync::RwLock<Option<crate::runtime_manager::SystemProbe>>,
+    node_config: &crate::node_config::NodeConfigStore,
+) -> crate::runtime_manager::SystemProbe {
+    if let Some(existing) = cached_probe.read().await.clone() {
+        let cfg = node_config.snapshot();
         let mut copy = existing;
         copy.onboarding_completed = cfg.onboarding_completed;
         copy.providing_enabled = cfg.providing_enabled;
         return copy;
     }
-    let cfg = state.node_config.snapshot();
+    let cfg = node_config.snapshot();
     let probe = crate::runtime_manager::probe_system(&cfg).await;
-    *state.cached_probe.write().await = Some(probe.clone());
+    *cached_probe.write().await = Some(probe.clone());
     probe
 }
 
@@ -3360,11 +3367,82 @@ pub async fn serve_with_deferred_import(
 }
 
 /// Apply the same offer rule used at startup to a model imported at runtime.
-async fn local_model_offer_for_path(state: &AppState, path: &std::path::Path) -> LocalModelOffer {
+async fn local_model_offer_for_path(
+    cached_probe: &tokio::sync::RwLock<Option<crate::runtime_manager::SystemProbe>>,
+    node_config: &crate::node_config::NodeConfigStore,
+    path: &std::path::Path,
+) -> LocalModelOffer {
     let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let cfg = state.node_config.snapshot();
-    let probe = current_or_fresh_probe(state).await;
+    let cfg = node_config.snapshot();
+    let probe = current_or_fresh_probe_for(cached_probe, node_config).await;
     local_model_offer(&probe.hardware, &cfg, size_bytes)
+}
+
+/// Verify and import one admin-approved model source, matching the startup
+/// import. Returns `true` when the model was imported, whether or not it was
+/// offered to the network.
+///
+/// The provide handler calls this so an approval behaves exactly like a
+/// restart-time import, log lines included.
+pub async fn import_approved_model_source(
+    registry: &crate::registry::ModelRegistry,
+    artifact_store: Arc<phase_artifact_server::ArtifactStore>,
+    verified_model_dir: &std::path::Path,
+    context_length: u32,
+    approved: &crate::node_config::ApprovedModelSource,
+    node_config: &crate::node_config::NodeConfigStore,
+    cached_probe: &tokio::sync::RwLock<Option<crate::runtime_manager::SystemProbe>>,
+) -> bool {
+    let Some(parent) = approved.path.parent().map(std::path::PathBuf::from) else {
+        return false;
+    };
+    let offer = local_model_offer_for_path(cached_probe, node_config, &approved.path).await;
+    match registry
+        .import_verified_gguf_file(
+            artifact_store,
+            parent,
+            approved.path.clone(),
+            approved.mmproj_path.clone(),
+            verified_model_dir.to_path_buf(),
+            &approved.name,
+            context_length,
+            1,
+            "llama.cpp",
+            offer.offer,
+        )
+        .await
+    {
+        Ok(caps) => {
+            if offer.offer {
+                tracing::info!(
+                    model = %sanitize_for_log(&approved.name),
+                    source = %approved.source,
+                    cid = %caps.model_cid.to_hex(),
+                    "verified and advertised approved local/Ollama model"
+                );
+            } else {
+                tracing::info!(
+                    model = %sanitize_for_log(&approved.name),
+                    "local model not offered: {} does not fit this computer",
+                    sanitize_for_log(&approved.name)
+                );
+                if let Some(reason) = &offer.reason {
+                    registry
+                        .mark_model_unoffered(&approved.name, reason.clone())
+                        .await;
+                }
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                model = %sanitize_for_log(&approved.name),
+                error = %error,
+                "failed to verify/import approved local/Ollama model"
+            );
+            false
+        }
+    }
 }
 
 async fn handle_control_probe(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -4305,6 +4383,42 @@ async fn handle_control_provide(
 
     let _mutation_guard = state.node_config.lock_mutations().await;
     let previous_cfg = state.node_config.snapshot();
+    let before_local = previous_cfg
+        .approved_local_models
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&model_name));
+    let before_provide = previous_cfg
+        .approved_provide_models
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&model_name));
+
+    // Persist the exact discovered file as an approved source, so it imports
+    // now (see below) and on every restart even with `--model-dir`.
+    let add_discovered_source = |cfg: &mut crate::node_config::NodeConfig| {
+        let Some(found) = discovered_match else {
+            return;
+        };
+        let path = std::path::PathBuf::from(&found.path);
+        let mmproj_path = found
+            .mmproj_path
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute());
+        if path.is_absolute()
+            && !cfg
+                .approved_model_sources
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&model_name))
+        {
+            cfg.approved_model_sources
+                .push(crate::node_config::ApprovedModelSource {
+                    name: model_name.clone(),
+                    path,
+                    source: found.source.clone(),
+                    mmproj_path,
+                });
+        }
+    };
     let mut unpin_equivalents = Vec::new();
     if !req.enable {
         unpin_equivalents.push(model_name.clone());
@@ -4346,28 +4460,7 @@ async fn handle_control_provide(
             {
                 cfg.approved_local_models.push(model_name.clone());
             }
-            if let Some(found) = discovered_match {
-                let path = std::path::PathBuf::from(&found.path);
-                let mmproj_path = found
-                    .mmproj_path
-                    .as_deref()
-                    .map(std::path::PathBuf::from)
-                    .filter(|p| p.is_absolute());
-                if path.is_absolute()
-                    && !cfg
-                        .approved_model_sources
-                        .iter()
-                        .any(|s| s.name.eq_ignore_ascii_case(&model_name))
-                {
-                    cfg.approved_model_sources
-                        .push(crate::node_config::ApprovedModelSource {
-                            name: model_name.clone(),
-                            path,
-                            source: found.source.clone(),
-                            mmproj_path,
-                        });
-                }
-            }
+            add_discovered_source(cfg);
         } else {
             cfg.approved_provide_models
                 .retain(|m| !m.eq_ignore_ascii_case(&model_name));
@@ -4396,6 +4489,7 @@ async fn handle_control_provide(
                     {
                         cfg.approved_local_models.push(model_name.clone());
                     }
+                    add_discovered_source(cfg);
                 } else {
                     cfg.approved_local_models
                         .retain(|m| !m.eq_ignore_ascii_case(&model_name));
@@ -4460,64 +4554,50 @@ async fn handle_control_provide(
     // concurrent Revoke, Pause, or Sharing-OFF requests are never blocked.
     drop(_mutation_guard);
 
-    // Hot-import into the content-addressed store when this daemon already has
-    // an active store/worker so newly approved Ollama/LM-Studio/local models
-    // become verifiable immediately.
-    let mut imported_cid: Option<String> = None;
-    if req.enable {
-        if let (Some(found), Some(store), Some(verified_dir)) = (
-            discovered_match,
+    // Import a newly approved model in the background, exactly like the
+    // startup import. A 30 GB GGUF takes minutes to hash; the HTTP reply must
+    // not wait for it.
+    let added_local = !before_local
+        && updated
+            .approved_local_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&model_name));
+    let added_provide = !before_provide
+        && updated
+            .approved_provide_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&model_name));
+    if added_local || added_provide {
+        let approved = updated
+            .approved_model_sources
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&model_name))
+            .cloned();
+        if let (Some(approved), Some(store), Some(verified_dir)) = (
+            approved,
             state.artifact_store.clone(),
             state.verified_model_dir.clone(),
         ) {
-            let src_path = std::path::PathBuf::from(&found.path);
-            let mmproj_source = found
-                .mmproj_path
-                .as_deref()
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_absolute());
-            let offer = local_model_offer_for_path(&state, &src_path).await;
-            if let Some(parent) = src_path.parent().map(std::path::Path::to_path_buf) {
-                let context_length = state
-                    .content_plane
-                    .as_ref()
-                    .and_then(|plane| plane.local_context_length())
-                    .unwrap_or(8192);
-                match state
-                    .registry
-                    .import_verified_gguf_file(
-                        store,
-                        parent,
-                        src_path,
-                        mmproj_source,
-                        verified_dir,
-                        &model_name,
-                        context_length,
-                        1,
-                        "llama.cpp",
-                        offer.offer,
-                    )
-                    .await
-                {
-                    Ok(caps) => {
-                        if let Some(reason) = &offer.reason {
-                            tracing::info!(
-                                model = %sanitize_for_log(&model_name),
-                                "local model not offered: {} does not fit this computer",
-                                sanitize_for_log(&model_name)
-                            );
-                            state
-                                .registry
-                                .mark_model_unoffered(&model_name, reason.clone())
-                                .await;
-                        }
-                        imported_cid = Some(caps.model_cid.to_hex());
-                    }
-                    Err(err) => {
-                        tracing::warn!(model = %sanitize_for_log(&model_name), error = %err, "hot-import of approved local model deferred");
-                    }
-                }
-            }
+            let registry = state.registry.clone();
+            let node_config = state.node_config.clone();
+            let cached_probe = state.cached_probe.clone();
+            let context_length = state
+                .content_plane
+                .as_ref()
+                .and_then(|plane| plane.local_context_length())
+                .unwrap_or(8192);
+            tokio::spawn(async move {
+                let _ = import_approved_model_source(
+                    &registry,
+                    store,
+                    &verified_dir,
+                    context_length,
+                    &approved,
+                    &node_config,
+                    &cached_probe,
+                )
+                .await;
+            });
         }
     }
 
@@ -4608,7 +4688,7 @@ async fn handle_control_provide(
         serde_json::json!({
             "providing_enabled": updated.providing_enabled,
             "approved_provide_models": updated.approved_provide_models,
-            "imported_cid": imported_cid,
+            "imported_cid": serde_json::Value::Null,
             "purged_cid": purged_cid,
             "purged_bytes": purged_bytes,
             "runtime_ready": probe.runtime.status == "ready",
@@ -8339,7 +8419,12 @@ async fn handle_pull(State(state): State<AppState>, Json(req): Json<PullRequest>
         (Some(dir), Some(artifact_store), Some(verified_model_dir)) => {
             let source_path = dir.join(format!("{name}.gguf"));
             if selection == PullSelection::default() && source_path.is_file() {
-                let offer = local_model_offer_for_path(&state, &source_path).await;
+                let offer = local_model_offer_for_path(
+                    &state.cached_probe,
+                    &state.node_config,
+                    &source_path,
+                )
+                .await;
                 return match state
                     .registry
                     .import_verified_gguf(

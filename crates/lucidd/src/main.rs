@@ -2560,22 +2560,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // defer multi-GB SHA-256 verification + catalog restoration until
                 // immediately after loopback HTTP binds so clients connect in <1s.
                 {
-                    let mut scan_dirs = Vec::new();
-                    if let Some(cli_dir) = &cli.model_dir {
-                        scan_dirs.push(cli_dir.clone());
-                    } else {
-                        scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
-                    }
+                    let (scan_dirs, approved_sources) =
+                        startup_import_sources(cli.model_dir.as_deref(), &node_cfg);
                     for dir in &scan_dirs {
                         std::fs::read_dir(dir).map_err(|error| {
                             format!("cannot read --model-dir {}: {error}", dir.display())
                         })?;
                     }
-                    let approved_sources = if cli.model_dir.is_none() {
-                        node_cfg.approved_model_sources.clone()
-                    } else {
-                        Vec::new()
-                    };
                     deferred_llama_hydration = Some(DeferredLlamaHydration {
                         model_dir,
                         verified_model_dir: verified_model_dir.clone(),
@@ -4419,6 +4410,26 @@ fn validate_http_bind_addr(addr: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
+/// Folders and admin-approved model files the startup import must cover.
+///
+/// `--model-dir` replaces the folder scan (the admin pointed at one folder;
+/// don't crawl every `node.toml` `model_dir`, which can hold 100+ GB of
+/// models the admin did not approve). The explicit per-model
+/// `approved_model_sources` list is always imported: an approval from the
+/// "Model folder" provide path names one file, not a folder scan.
+fn startup_import_sources(
+    cli_model_dir: Option<&std::path::Path>,
+    node_cfg: &lucidd::node_config::NodeConfig,
+) -> (Vec<PathBuf>, Vec<lucidd::node_config::ApprovedModelSource>) {
+    let mut scan_dirs = Vec::new();
+    if let Some(cli_dir) = cli_model_dir {
+        scan_dirs.push(cli_dir.to_path_buf());
+    } else {
+        scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
+    }
+    (scan_dirs, node_cfg.approved_model_sources.clone())
+}
+
 /// Backfill `approved_model_sources` for legacy `node.toml` files that stored
 /// `approved_provide_models` before per-model source paths were persisted.
 /// Matches exact names or `:latest`-normalized names against read-only disk
@@ -5288,5 +5299,93 @@ mod tests {
 
         let init_cmd = Cli::try_parse_from(["lucidd", "init-identity"]).unwrap();
         assert!(matches!(init_cmd.command, Some(Command::InitIdentity)));
+    }
+
+    /// Round-9 regression: with `--model-dir` set, admin-approved per-model
+    /// sources still import at startup, while `node.toml` `model_dirs` are not
+    /// crawled (they can hold models the admin never approved).
+    #[tokio::test]
+    async fn startup_import_includes_approved_sources_when_model_dir_is_set() {
+        use lucidd::node_config::{ApprovedModelSource, NodeConfig};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cli_dir = temp.path().join("cli-model-dir");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let unapproved_dir = temp.path().join("node-config-model-dir");
+        std::fs::create_dir_all(&unapproved_dir).unwrap();
+        std::fs::write(
+            unapproved_dir.join("unapproved-tiny.gguf"),
+            b"GGUF   unapproved",
+        )
+        .unwrap();
+        let approved_dir = temp.path().join("approved-folder");
+        std::fs::create_dir_all(&approved_dir).unwrap();
+        let approved_path = approved_dir.join("approved-tiny.gguf");
+        std::fs::write(&approved_path, b"GGUF   approved").unwrap();
+
+        let mut cfg = NodeConfig::default();
+        cfg.model_dirs.push(unapproved_dir);
+        cfg.approved_model_sources.push(ApprovedModelSource {
+            name: "approved-tiny".to_string(),
+            path: approved_path,
+            source: "model-folder".to_string(),
+            mmproj_path: None,
+        });
+
+        let (scan_dirs, approved_sources) = startup_import_sources(Some(&cli_dir), &cfg);
+        assert_eq!(scan_dirs, vec![cli_dir.clone()]);
+        assert_eq!(approved_sources.len(), 1);
+        assert_eq!(approved_sources[0].name, "approved-tiny");
+
+        let artifact_dir = temp.path().join("artifacts");
+        let verified_dir = artifact_dir.join("verified-models");
+        std::fs::create_dir_all(&verified_dir).unwrap();
+        let store = Arc::new(ArtifactStore::new(artifact_dir).unwrap());
+        let identity = NodeIdentity::generate();
+        let discovery = Arc::new(
+            Discovery::new(DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            })
+            .unwrap(),
+        );
+        let transport = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+        let registry = Arc::new(ModelRegistry::new(identity, transport));
+
+        // The startup hydration imports every approved source even though the
+        // folder scan is limited to `--model-dir`.
+        for approved in &approved_sources {
+            let parent = approved
+                .path
+                .parent()
+                .expect("approved source has a parent directory")
+                .to_path_buf();
+            registry
+                .import_verified_gguf_file(
+                    store.clone(),
+                    parent,
+                    approved.path.clone(),
+                    approved.mmproj_path.clone(),
+                    verified_dir.clone(),
+                    &approved.name,
+                    8192,
+                    1,
+                    "llama.cpp",
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+
+        let models = registry.local_models_async().await;
+        let names: Vec<&str> = models.iter().map(|c| c.model_id.as_str()).collect();
+        assert!(
+            names.contains(&"approved-tiny"),
+            "approved source outside --model-dir must import: {names:?}"
+        );
+        assert!(
+            !names.contains(&"unapproved-tiny"),
+            "unapproved node.toml model_dir must not be scanned: {names:?}"
+        );
     }
 }
