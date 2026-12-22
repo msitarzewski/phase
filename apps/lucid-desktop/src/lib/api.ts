@@ -76,6 +76,8 @@ export interface DaemonStatus {
   cluster_pause_on_relayed?: boolean;
   cluster_exclude_local?: boolean;
   onboarding_completed: boolean;
+  /** Opt-in ("Discover for me") extended read-only discovery of local engines & GGUF stores. */
+  auto_discover_local_models?: boolean;
   providing_enabled: boolean;
   public_consume_enabled?: boolean;
   public_donate_enabled?: boolean;
@@ -138,11 +140,52 @@ export interface HardwareCapability {
   max_disk_budget_bytes?: number;
 }
 
+export interface DetectedInferenceEngine {
+  id: string;
+  name: string;
+  running: boolean;
+  store_found: boolean;
+  binary_path?: string | null;
+  model_count: number;
+}
+
 export interface ExistingInferenceStatus {
   ollama_running: boolean;
   ollama_version: string | null;
   ollama_store_found: boolean;
   lmstudio_store_found: boolean;
+  lmstudio_running?: boolean;
+  auto_discover_enabled?: boolean;
+  detected_engines?: DetectedInferenceEngine[];
+}
+
+export function autoDiscoverActive(
+  status?: Pick<DaemonStatus, "auto_discover_local_models"> | null,
+  probe?: { existing_inference?: Pick<ExistingInferenceStatus, "auto_discover_enabled"> | null } | null,
+): boolean {
+  if (typeof status?.auto_discover_local_models === "boolean") {
+    return status.auto_discover_local_models;
+  }
+  return Boolean(probe?.existing_inference?.auto_discover_enabled);
+}
+
+export function summarizeDetectedEngines(
+  existing?: ExistingInferenceStatus | null,
+): string | null {
+  const engines = existing?.detected_engines ?? [];
+  if (engines.length === 0) return null;
+  return engines
+    .map((engine) => {
+      const details: string[] = [];
+      if (engine.running) details.push("running");
+      if (engine.model_count > 0) {
+        details.push(
+          engine.model_count === 1 ? "1 model" : `${engine.model_count} models`,
+        );
+      }
+      return details.length > 0 ? `${engine.name} (${details.join(", ")})` : engine.name;
+    })
+    .join(" · ");
 }
 
 export interface RuntimeBinaryStatus {
@@ -1138,6 +1181,7 @@ export const lucidApi = {
     invoke<void>("open_about_link", { key }),
   updateSettings: (settings: {
     onboarding_completed?: boolean;
+    auto_discover_local_models?: boolean;
     providing_enabled?: boolean;
     public_consume_enabled?: boolean;
     public_donate_enabled?: boolean;

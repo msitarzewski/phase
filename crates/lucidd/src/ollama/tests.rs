@@ -6115,3 +6115,67 @@ async fn control_models_report_the_keep_warm_pin_per_model() {
     let by_cid = send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
     assert_eq!(pinned_flag(&by_cid.json()), true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_discover_local_models_defaults_false_and_toggles_via_settings() {
+    let (app, temp) = test_app_with_bind(|_| None, "llama.cpp", None, |router| router, true).await;
+    let token = std::fs::read_to_string(temp.path().join("control.token")).unwrap();
+
+    let status_before =
+        send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status_before.status, StatusCode::OK);
+    assert_eq!(status_before.json()["auto_discover_local_models"], false);
+
+    let probe_before =
+        send_with_bearer(&app, Method::GET, "/api/lucid/probe", Some(&token), None).await;
+    assert_eq!(probe_before.status, StatusCode::OK);
+    assert_eq!(
+        probe_before.json()["existing_inference"]["auto_discover_enabled"],
+        false
+    );
+
+    let enabled = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"auto_discover_local_models": true})),
+    )
+    .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    assert_eq!(enabled.json()["auto_discover_local_models"], true);
+
+    let status_after =
+        send_with_bearer(&app, Method::GET, "/api/lucid/status", Some(&token), None).await;
+    assert_eq!(status_after.status, StatusCode::OK);
+    assert_eq!(status_after.json()["auto_discover_local_models"], true);
+
+    let probe_after =
+        send_with_bearer(&app, Method::GET, "/api/lucid/probe", Some(&token), None).await;
+    assert_eq!(probe_after.status, StatusCode::OK);
+    assert_eq!(
+        probe_after.json()["existing_inference"]["auto_discover_enabled"],
+        true
+    );
+    assert!(probe_after.json()["existing_inference"]["detected_engines"].is_array());
+
+    // Turning it back off invalidates the cached probe and persists to node.toml.
+    let disabled = send_with_bearer(
+        &app,
+        Method::POST,
+        "/api/lucid/settings",
+        Some(&token),
+        Some(serde_json::json!({"auto_discover_local_models": false})),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(disabled.json()["auto_discover_local_models"], false);
+
+    let probe_off =
+        send_with_bearer(&app, Method::GET, "/api/lucid/probe", Some(&token), None).await;
+    assert_eq!(probe_off.status, StatusCode::OK);
+    assert_eq!(
+        probe_off.json()["existing_inference"]["auto_discover_enabled"],
+        false
+    );
+}

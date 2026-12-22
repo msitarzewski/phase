@@ -48,10 +48,22 @@ export function sourceLabel(source: string): string {
       return "Ollama (on this device)";
     case "lmstudio":
       return "LM Studio (on this device)";
+    case "huggingface":
+      return "HuggingFace (on this device)";
+    case "llama.cpp":
+      return "llama.cpp (on this device)";
+    case "jan":
+      return "Jan (on this device)";
+    case "gpt4all":
+      return "GPT4All (on this device)";
+    case "downloads":
+      return "Downloads (on this device)";
     case "local":
       return "On this device";
     case "network":
       return "From network";
+    case "public_pool":
+      return "Public Pool";
     default:
       return source;
   }

@@ -38,7 +38,7 @@ pub const LEGACY_PINNED_LLAMA_CPP_TAG: &str = "b12977";
 /// Maximum download size for a pinned `llama.cpp` archive (320 MiB — covers
 /// the ~243 MiB CUDA Linux tarball while rejecting unbounded streams).
 const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 320 * 1024 * 1024;
-const MAX_DISCOVERED_MODELS: usize = 64;
+const MAX_DISCOVERED_MODELS: usize = 128;
 const MAX_SCAN_DEPTH: usize = 4;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 
@@ -243,12 +243,29 @@ impl HardwareCapability {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedInferenceEngine {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+    pub store_found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    pub model_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExistingInferenceStatus {
     pub ollama_running: bool,
     pub ollama_version: Option<String>,
     pub ollama_store_found: bool,
     pub lmstudio_store_found: bool,
+    #[serde(default)]
+    pub lmstudio_running: bool,
+    #[serde(default)]
+    pub auto_discover_enabled: bool,
+    #[serde(default)]
+    pub detected_engines: Vec<DetectedInferenceEngine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,43 +441,102 @@ pub async fn probe_system(node_cfg: &NodeConfig) -> SystemProbe {
 async fn probe_system_in(node_cfg: &NodeConfig, runtime_dir: Option<PathBuf>) -> SystemProbe {
     let root = runtime_dir.clone();
     let extra_dirs = node_cfg.model_dirs.clone();
+    let auto_discover = node_cfg.auto_discover_local_models;
     let cfg_clone = node_cfg.clone();
 
     let ollama_version = probe_local_ollama_version().await;
     let ollama_running = ollama_version.is_some();
+    let lmstudio_running = if auto_discover {
+        probe_local_lmstudio_running().await
+    } else {
+        false
+    };
 
     let (hardware, existing_inference, runtime, discovered_models) =
         tokio::task::spawn_blocking(move || {
             let hardware = probe_hardware_blocking();
-            let (ollama_models, ollama_store_found) =
-                scan_ollama_models_readonly(hardware.recommended_max_model_bytes);
+            let max_bytes = hardware.recommended_max_model_bytes;
+            let (ollama_models, ollama_store_found) = scan_ollama_models_readonly(max_bytes);
             let (lmstudio_models, lmstudio_store_found) =
-                scan_lmstudio_models_readonly(hardware.recommended_max_model_bytes);
-            let local_models =
-                scan_user_model_dirs_readonly(&extra_dirs, hardware.recommended_max_model_bytes);
+                scan_lmstudio_models_readonly(max_bytes, auto_discover);
+            let (hf_models, hf_store_found) = if auto_discover {
+                scan_huggingface_gguf_readonly(max_bytes)
+            } else {
+                (Vec::new(), false)
+            };
+            let (llamacpp_models, llamacpp_store_found) = if auto_discover {
+                scan_llamacpp_cache_readonly(max_bytes)
+            } else {
+                (Vec::new(), false)
+            };
+            let (jan_models, jan_store_found) = if auto_discover {
+                scan_jan_models_readonly(max_bytes)
+            } else {
+                (Vec::new(), false)
+            };
+            let (gpt4all_models, gpt4all_store_found) = if auto_discover {
+                scan_gpt4all_models_readonly(max_bytes)
+            } else {
+                (Vec::new(), false)
+            };
+            let (downloads_models, downloads_store_found) = if auto_discover {
+                scan_downloads_gguf_readonly(max_bytes)
+            } else {
+                (Vec::new(), false)
+            };
+            let local_models = scan_user_model_dirs_readonly(&extra_dirs, max_bytes);
 
-            let mut discovered = Vec::new();
-            let mut seen_paths = HashSet::new();
-            for model in ollama_models
-                .into_iter()
-                .chain(lmstudio_models)
-                .chain(local_models)
-            {
-                if discovered.len() >= MAX_DISCOVERED_MODELS {
-                    break;
-                }
-                if seen_paths.insert(model.path.clone()) {
-                    discovered.push(model);
-                }
-            }
-            discovered.sort_by(|a, b| a.name.cmp(&b.name));
+            let ollama_count = ollama_models.len();
+            let lmstudio_count = lmstudio_models.len();
+            let hf_count = hf_models.len();
+            let llamacpp_count = llamacpp_models.len();
+            let jan_count = jan_models.len();
+            let gpt4all_count = gpt4all_models.len();
+            let downloads_count = downloads_models.len();
+
+            let discovered = dedup_discovered_models(
+                ollama_models
+                    .into_iter()
+                    .chain(lmstudio_models)
+                    .chain(hf_models)
+                    .chain(llamacpp_models)
+                    .chain(jan_models)
+                    .chain(gpt4all_models)
+                    .chain(downloads_models)
+                    .chain(local_models),
+                MAX_DISCOVERED_MODELS,
+            );
 
             let runtime = inspect_runtime_status(&cfg_clone, &hardware, root.as_deref());
+            let detected_engines = build_detected_engines(
+                &hardware,
+                &runtime,
+                auto_discover,
+                ollama_running,
+                ollama_store_found,
+                ollama_count,
+                lmstudio_running,
+                lmstudio_store_found,
+                lmstudio_count,
+                hf_store_found,
+                hf_count,
+                llamacpp_store_found,
+                llamacpp_count,
+                jan_store_found,
+                jan_count,
+                gpt4all_store_found,
+                gpt4all_count,
+                downloads_store_found,
+                downloads_count,
+            );
             let existing = ExistingInferenceStatus {
                 ollama_running,
                 ollama_version,
                 ollama_store_found,
                 lmstudio_store_found,
+                lmstudio_running,
+                auto_discover_enabled: auto_discover,
+                detected_engines,
             };
             (hardware, existing, runtime, discovered)
         })
@@ -475,6 +551,9 @@ async fn probe_system_in(node_cfg: &NodeConfig, runtime_dir: Option<PathBuf>) ->
                     ollama_version: None,
                     ollama_store_found: false,
                     lmstudio_store_found: false,
+                    lmstudio_running: false,
+                    auto_discover_enabled: auto_discover,
+                    detected_engines: Vec::new(),
                 },
                 runtime,
                 Vec::new(),
@@ -1397,6 +1476,30 @@ fn detect_existing_llama_server() -> Option<PathBuf> {
     ] {
         candidates.push(PathBuf::from(fixed));
     }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join(".local")
+                .join("bin")
+                .join(llama_server_exe_name()),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("llama.cpp")
+                    .join("llama-server.exe"),
+            );
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            candidates.push(
+                PathBuf::from(program_files)
+                    .join("llama.cpp")
+                    .join("llama-server.exe"),
+            );
+        }
+    }
     for path in candidates {
         if let Ok(canon) = path.canonicalize() {
             if verify_executable_file(&canon).is_ok() {
@@ -1405,6 +1508,88 @@ fn detect_existing_llama_server() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn detect_installed_binary(candidates: &[PathBuf]) -> Option<String> {
+    for path in candidates {
+        if let Ok(canon) = path.canonicalize() {
+            if verify_executable_file(&canon).is_ok() {
+                return Some(canon.display().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_installed_ollama_binary() -> Option<String> {
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin/ollama"),
+        PathBuf::from("/usr/local/bin/ollama"),
+        PathBuf::from("/usr/bin/ollama"),
+        PathBuf::from("/Applications/Ollama.app/Contents/Resources/ollama"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin").join("ollama"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("Programs")
+                    .join("Ollama")
+                    .join("ollama.exe"),
+            );
+        }
+    }
+    detect_installed_binary(&candidates)
+}
+
+fn detect_installed_lmstudio_binary() -> Option<String> {
+    let mut candidates = vec![PathBuf::from(
+        "/Applications/LM Studio.app/Contents/MacOS/LM Studio",
+    )];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".lmstudio").join("bin").join("lms"));
+        candidates.push(
+            home.join(".cache")
+                .join("lm-studio")
+                .join("bin")
+                .join("lms"),
+        );
+        candidates.push(
+            home.join("Applications")
+                .join("LM Studio.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("LM Studio"),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("LM-Studio")
+                    .join("LM Studio.exe"),
+            );
+        }
+    }
+    detect_installed_binary(&candidates)
+}
+
+fn detect_installed_mlx_binary() -> Option<String> {
+    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+        return None;
+    }
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin/mlx_lm.server"),
+        PathBuf::from("/usr/local/bin/mlx_lm.server"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin").join("mlx_lm.server"));
+    }
+    detect_installed_binary(&candidates)
 }
 
 fn verify_executable_file(path: &Path) -> Result<()> {
@@ -1461,6 +1646,21 @@ async fn probe_local_ollama_version() -> Option<String> {
     body.get("version")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
+}
+
+async fn probe_local_lmstudio_running() -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(300))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get("http://127.0.0.1:1234/v1/models").send().await else {
+        return false;
+    };
+    resp.status().is_success()
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -2012,11 +2212,26 @@ pub(crate) fn scan_ollama_store_at(
     (found, true)
 }
 
+fn resolve_ollama_models_root(env_override: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(custom) = env_override {
+        let trimmed = custom.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    home.map(|h| h.join(".ollama").join("models"))
+}
+
 fn scan_ollama_models_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
-    let Some(home) = dirs::home_dir() else {
+    let env_dir = std::env::var_os("OLLAMA_MODELS").map(PathBuf::from);
+    let home = dirs::home_dir();
+    let Some(root) = resolve_ollama_models_root(env_dir.as_deref(), home.as_deref()) else {
         return (Vec::new(), false);
     };
-    scan_ollama_store_at(&home.join(".ollama").join("models"), max_recommended_bytes)
+    scan_ollama_store_at(&root, max_recommended_bytes)
 }
 
 fn scan_ollama_manifests_recursive(
@@ -2152,29 +2367,565 @@ fn ollama_manifest_rel_to_name(rel: &Path) -> String {
     }
 }
 
-fn scan_lmstudio_models_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
+/// Parse LM Studio `settings.json` read-only for a custom `modelsDirectory` or
+/// `downloadsFolder`, refusing symlinks, oversized files, and sensitive system paths.
+fn read_lmstudio_settings_models_dir(settings_path: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(settings_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(settings_path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    for key in ["modelsDirectory", "downloadsFolder"] {
+        if let Some(dir_str) = json.get(key).and_then(|v| v.as_str()) {
+            let trimmed = dir_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = PathBuf::from(trimmed);
+            if let Ok(validated) = crate::node_config::validate_model_dir(&candidate) {
+                return Some(validated);
+            }
+        }
+    }
+    None
+}
+
+fn scan_lmstudio_models_readonly(
+    max_recommended_bytes: u64,
+    include_custom_settings: bool,
+) -> (Vec<DiscoveredLocalModel>, bool) {
     let Some(home) = dirs::home_dir() else {
         return (Vec::new(), false);
     };
-    let candidates = [
+    let mut candidates = vec![
         home.join(".lmstudio").join("models"),
         home.join(".cache").join("lm-studio").join("models"),
     ];
+    if include_custom_settings {
+        for settings_path in [
+            home.join(".lmstudio").join("settings.json"),
+            home.join(".cache").join("lm-studio").join("settings.json"),
+        ] {
+            if let Some(custom) = read_lmstudio_settings_models_dir(&settings_path) {
+                candidates.push(custom);
+            }
+        }
+    }
     let mut found = Vec::new();
+    let mut seen_dirs = HashSet::new();
     let mut any_dir = false;
     for dir in candidates {
-        if dir.is_dir() {
-            any_dir = true;
-            scan_gguf_dir_recursive(
-                &dir,
-                "lmstudio",
+        if !dir.is_dir() {
+            continue;
+        }
+        let canon = dir.canonicalize().unwrap_or(dir);
+        if !seen_dirs.insert(canon.clone()) {
+            continue;
+        }
+        any_dir = true;
+        scan_gguf_dir_recursive(
+            &canon,
+            "lmstudio",
+            max_recommended_bytes,
+            MAX_SCAN_DEPTH,
+            &mut found,
+        );
+    }
+    (found, any_dir)
+}
+
+/// Find a companion `mmproj` GGUF inside the same snapshot directory as
+/// `model_entry_path`, allowing intra-repo symlinks ONLY when their canonical
+/// target remains inside `canonical_repo_root` (HuggingFace Hub layout).
+fn find_sibling_mmproj_within_root(
+    model_entry_path: &Path,
+    canonical_repo_root: &Path,
+) -> Option<PathBuf> {
+    let dir = model_entry_path.parent()?;
+    let model_stem = model_entry_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == model_entry_path {
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_mmproj_filename(stem) {
+            continue;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(canonical_repo_root) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() || !has_gguf_magic(&canon) {
+            continue;
+        }
+        let stem_lower = stem.to_ascii_lowercase();
+        let score = if !model_stem.is_empty() && stem_lower.contains(&model_stem) {
+            2
+        } else {
+            1
+        };
+        candidates.push((score, canon));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
+/// Read-only scan of a HuggingFace Hub cache (`models--*/snapshots/<rev>/*.gguf`).
+/// Follows symlinks ONLY when the canonical target stays strictly inside the
+/// owning `models--*` repository directory (`blobs/<sha>`), deduplicating across
+/// multiple snapshots by canonical target path.
+pub(crate) fn scan_huggingface_hub_at(
+    hub_root: &Path,
+    max_recommended_bytes: u64,
+) -> (Vec<DiscoveredLocalModel>, bool) {
+    if !hub_root.is_dir() {
+        return (Vec::new(), false);
+    }
+    let Ok(repo_entries) = fs::read_dir(hub_root) else {
+        return (Vec::new(), false);
+    };
+    let mut found = Vec::new();
+    let mut seen_blobs = HashSet::new();
+    let mut any_repo = false;
+    for repo_entry in repo_entries.flatten() {
+        if found.len() >= MAX_DISCOVERED_MODELS {
+            break;
+        }
+        let repo_path = repo_entry.path();
+        let Some(repo_name) = repo_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !repo_name.starts_with("models--") {
+            continue;
+        }
+        let Ok(repo_meta) = fs::symlink_metadata(&repo_path) else {
+            continue;
+        };
+        if repo_meta.file_type().is_symlink() || !repo_meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_repo_root) = repo_path.canonicalize() else {
+            continue;
+        };
+        any_repo = true;
+        let snapshots_dir = canon_repo_root.join("snapshots");
+        let Ok(snap_entries) = fs::read_dir(&snapshots_dir) else {
+            continue;
+        };
+        for snap_entry in snap_entries.flatten() {
+            if found.len() >= MAX_DISCOVERED_MODELS {
+                break;
+            }
+            let snap_path = snap_entry.path();
+            let Ok(snap_meta) = fs::symlink_metadata(&snap_path) else {
+                continue;
+            };
+            if snap_meta.file_type().is_symlink() || !snap_meta.is_dir() {
+                continue;
+            }
+            scan_huggingface_snapshot_dir(
+                &snap_path,
+                &canon_repo_root,
                 max_recommended_bytes,
-                MAX_SCAN_DEPTH,
+                2,
+                &mut seen_blobs,
                 &mut found,
             );
         }
     }
+    (found, any_repo)
+}
+
+fn scan_huggingface_snapshot_dir(
+    dir: &Path,
+    canonical_repo_root: &Path,
+    max_recommended_bytes: u64,
+    depth: usize,
+    seen_blobs: &mut HashSet<PathBuf>,
+    out: &mut Vec<DiscoveredLocalModel>,
+) {
+    if depth == 0 || out.len() >= MAX_DISCOVERED_MODELS {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_DISCOVERED_MODELS {
+            break;
+        }
+        let path = entry.path();
+        let Ok(link_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if link_meta.is_dir() && !link_meta.file_type().is_symlink() {
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            scan_huggingface_snapshot_dir(
+                &path,
+                canonical_repo_root,
+                max_recommended_bytes,
+                depth - 1,
+                seen_blobs,
+                out,
+            );
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if is_mmproj_filename(&name) || is_mtp_draft_filename(&name) {
+            continue;
+        }
+        // Only follow symlinks that resolve strictly within this HF repo cache.
+        let Ok(canon_target) = path.canonicalize() else {
+            continue;
+        };
+        if !canon_target.starts_with(canonical_repo_root) {
+            continue;
+        }
+        let Ok(target_meta) = fs::metadata(&canon_target) else {
+            continue;
+        };
+        if !target_meta.is_file() || !has_gguf_magic(&canon_target) {
+            continue;
+        }
+        if let Some(reason) = crate::shard_plan::gguf_llama_cpp_incompatibility(&canon_target) {
+            tracing::debug!(
+                path = %canon_target.display(),
+                %reason,
+                "skipping llama.cpp-incompatible HuggingFace GGUF blob"
+            );
+            continue;
+        }
+        if !seen_blobs.insert(canon_target.clone()) {
+            continue;
+        }
+        let mmproj = find_sibling_mmproj_within_root(&path, canonical_repo_root);
+        let size_bytes = target_meta.len();
+        out.push(DiscoveredLocalModel {
+            quantization: infer_quantization_from_name(&name),
+            name,
+            path: canon_target.display().to_string(),
+            size_bytes,
+            source: "huggingface".to_string(),
+            fits_hardware: max_recommended_bytes == 0 || size_bytes <= max_recommended_bytes,
+            supports_vision: mmproj.is_some(),
+            mmproj_path: mmproj.map(|p| p.display().to_string()),
+        });
+    }
+}
+
+fn scan_huggingface_gguf_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
+    let mut candidates = Vec::new();
+    if let Some(hub_cache) = std::env::var_os("HUGGINGFACE_HUB_CACHE") {
+        let p = PathBuf::from(hub_cache);
+        if p.is_dir() {
+            candidates.push(p);
+        }
+    }
+    if let Some(hf_home) = std::env::var_os("HF_HOME") {
+        let base = PathBuf::from(hf_home);
+        let hub = base.join("hub");
+        if hub.is_dir() {
+            candidates.push(hub);
+        } else if base.is_dir() {
+            candidates.push(base);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".cache").join("huggingface").join("hub"));
+    }
+    let mut found = Vec::new();
+    let mut seen_roots = HashSet::new();
+    let mut any_store = false;
+    for root in candidates {
+        if !root.is_dir() {
+            continue;
+        }
+        let canon = root.canonicalize().unwrap_or(root);
+        if !seen_roots.insert(canon.clone()) {
+            continue;
+        }
+        let (models, store_found) = scan_huggingface_hub_at(&canon, max_recommended_bytes);
+        any_store |= store_found;
+        found.extend(models);
+    }
+    (found, any_store)
+}
+
+fn scan_dirs_with_source(
+    dirs_to_scan: Vec<PathBuf>,
+    source: &str,
+    max_recommended_bytes: u64,
+    depth: usize,
+) -> (Vec<DiscoveredLocalModel>, bool) {
+    let mut found = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    let mut any_dir = false;
+    for dir in dirs_to_scan {
+        if !dir.is_dir() {
+            continue;
+        }
+        let canon = dir.canonicalize().unwrap_or(dir);
+        if !seen_dirs.insert(canon.clone()) {
+            continue;
+        }
+        any_dir = true;
+        scan_gguf_dir_recursive(&canon, source, max_recommended_bytes, depth, &mut found);
+    }
     (found, any_dir)
+}
+
+fn scan_llamacpp_cache_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
+    let mut candidates = Vec::new();
+    if let Some(env_cache) = std::env::var_os("LLAMA_CACHE") {
+        let p = PathBuf::from(env_cache);
+        if let Ok(valid) = crate::node_config::validate_model_dir(&p) {
+            candidates.push(valid);
+        }
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        candidates.push(cache.join("llama.cpp"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".cache").join("llama.cpp"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local_app_data).join("llama.cpp"));
+    }
+    scan_dirs_with_source(
+        candidates,
+        "llama.cpp",
+        max_recommended_bytes,
+        MAX_SCAN_DEPTH,
+    )
+}
+
+fn scan_jan_models_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
+    let mut candidates = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("jan").join("models"));
+    }
+    if let Some(data) = dirs::data_dir() {
+        candidates.push(data.join("Jan").join("data").join("models"));
+    }
+    scan_dirs_with_source(candidates, "jan", max_recommended_bytes, MAX_SCAN_DEPTH)
+}
+
+fn scan_gpt4all_models_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
+    let mut candidates = Vec::new();
+    if let Some(local_data) = dirs::data_local_dir() {
+        candidates.push(local_data.join("nomic.ai").join("GPT4All"));
+    }
+    scan_dirs_with_source(candidates, "gpt4all", max_recommended_bytes, MAX_SCAN_DEPTH)
+}
+
+/// Scan only the top-level of `downloads_dir` (`depth = 1`) for `.gguf` files;
+/// never recurse into subdirectories of Downloads.
+pub(crate) fn scan_downloads_gguf_at(
+    downloads_dir: &Path,
+    max_recommended_bytes: u64,
+) -> (Vec<DiscoveredLocalModel>, bool) {
+    if !downloads_dir.is_dir() {
+        return (Vec::new(), false);
+    }
+    let mut found = Vec::new();
+    scan_gguf_dir_recursive(
+        downloads_dir,
+        "downloads",
+        max_recommended_bytes,
+        1,
+        &mut found,
+    );
+    let has_models = !found.is_empty();
+    (found, has_models)
+}
+
+fn scan_downloads_gguf_readonly(max_recommended_bytes: u64) -> (Vec<DiscoveredLocalModel>, bool) {
+    let downloads = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads")));
+    let Some(dir) = downloads else {
+        return (Vec::new(), false);
+    };
+    scan_downloads_gguf_at(&dir, max_recommended_bytes)
+}
+
+fn dedup_discovered_models(
+    models: impl IntoIterator<Item = DiscoveredLocalModel>,
+    limit: usize,
+) -> Vec<DiscoveredLocalModel> {
+    let mut discovered = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for model in models {
+        if discovered.len() >= limit {
+            break;
+        }
+        let key = fs::canonicalize(&model.path)
+            .unwrap_or_else(|_| PathBuf::from(&model.path))
+            .display()
+            .to_string();
+        if seen_paths.insert(key) {
+            discovered.push(model);
+        }
+    }
+    discovered.sort_by(|a, b| a.name.cmp(&b.name));
+    discovered
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_detected_engines(
+    hardware: &HardwareCapability,
+    runtime: &RuntimeBinaryStatus,
+    auto_discover: bool,
+    ollama_running: bool,
+    ollama_store_found: bool,
+    ollama_count: usize,
+    lmstudio_running: bool,
+    lmstudio_store_found: bool,
+    lmstudio_count: usize,
+    hf_store_found: bool,
+    hf_count: usize,
+    llamacpp_store_found: bool,
+    llamacpp_count: usize,
+    jan_store_found: bool,
+    jan_count: usize,
+    gpt4all_store_found: bool,
+    gpt4all_count: usize,
+    downloads_store_found: bool,
+    downloads_count: usize,
+) -> Vec<DetectedInferenceEngine> {
+    let mut engines = Vec::new();
+
+    let ollama_bin = detect_installed_ollama_binary();
+    if ollama_running || ollama_store_found || ollama_bin.is_some() || ollama_count > 0 {
+        engines.push(DetectedInferenceEngine {
+            id: "ollama".to_string(),
+            name: "Ollama".to_string(),
+            running: ollama_running,
+            store_found: ollama_store_found,
+            binary_path: ollama_bin,
+            model_count: ollama_count,
+        });
+    }
+
+    let lmstudio_bin = detect_installed_lmstudio_binary();
+    if lmstudio_running || lmstudio_store_found || lmstudio_bin.is_some() || lmstudio_count > 0 {
+        engines.push(DetectedInferenceEngine {
+            id: "lmstudio".to_string(),
+            name: "LM Studio".to_string(),
+            running: lmstudio_running,
+            store_found: lmstudio_store_found,
+            binary_path: lmstudio_bin,
+            model_count: lmstudio_count,
+        });
+    }
+
+    let llama_bin = runtime
+        .pinned_path
+        .clone()
+        .or_else(|| runtime.detected_path.clone());
+    if llama_bin.is_some() || llamacpp_store_found || llamacpp_count > 0 {
+        engines.push(DetectedInferenceEngine {
+            id: "llama.cpp".to_string(),
+            name: "llama.cpp".to_string(),
+            running: false,
+            store_found: llamacpp_store_found,
+            binary_path: llama_bin,
+            model_count: llamacpp_count,
+        });
+    }
+
+    if auto_discover {
+        if hf_store_found || hf_count > 0 {
+            engines.push(DetectedInferenceEngine {
+                id: "huggingface".to_string(),
+                name: "HuggingFace Hub".to_string(),
+                running: false,
+                store_found: hf_store_found,
+                binary_path: None,
+                model_count: hf_count,
+            });
+        }
+        if jan_store_found || jan_count > 0 {
+            engines.push(DetectedInferenceEngine {
+                id: "jan".to_string(),
+                name: "Jan".to_string(),
+                running: false,
+                store_found: jan_store_found,
+                binary_path: None,
+                model_count: jan_count,
+            });
+        }
+        if gpt4all_store_found || gpt4all_count > 0 {
+            engines.push(DetectedInferenceEngine {
+                id: "gpt4all".to_string(),
+                name: "GPT4All".to_string(),
+                running: false,
+                store_found: gpt4all_store_found,
+                binary_path: None,
+                model_count: gpt4all_count,
+            });
+        }
+        if downloads_store_found || downloads_count > 0 {
+            engines.push(DetectedInferenceEngine {
+                id: "downloads".to_string(),
+                name: "Downloads".to_string(),
+                running: false,
+                store_found: downloads_store_found,
+                binary_path: None,
+                model_count: downloads_count,
+            });
+        }
+        if hardware.os == "macos" && hardware.arch == "aarch64" {
+            if let Some(mlx_bin) = detect_installed_mlx_binary() {
+                engines.push(DetectedInferenceEngine {
+                    id: "mlx".to_string(),
+                    name: "MLX".to_string(),
+                    running: false,
+                    store_found: false,
+                    binary_path: Some(mlx_bin),
+                    model_count: 0,
+                });
+            }
+        }
+    }
+
+    engines
 }
 
 fn scan_user_model_dirs_readonly(
@@ -2284,9 +3035,39 @@ pub fn has_gguf_magic(path: &Path) -> bool {
 
 fn infer_quantization_from_name(name: &str) -> Option<String> {
     let upper = name.to_ascii_uppercase();
+    // Order longer / more-specific tags before shorter substrings (e.g.
+    // `BF16` before `F16`, `Q4_K_XL` before `Q4_K_M`, `IQ3_XXS` before `IQ3_XS`).
     for tag in [
-        "Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q4_0", "Q3_K_M", "Q2_K", "IQ4_XS",
-        "F16", "BF16",
+        "MXFP4_MOE",
+        "MXFP4",
+        "Q8_K_XL",
+        "Q6_K_XL",
+        "Q4_K_XL",
+        "Q4_K_M",
+        "Q4_K_S",
+        "Q5_K_M",
+        "Q5_K_S",
+        "Q6_K",
+        "Q8_0",
+        "Q4_1",
+        "Q4_0",
+        "Q3_K_XL",
+        "Q3_K_M",
+        "Q3_K_S",
+        "Q2_K_XL",
+        "Q2_K",
+        "IQ4_NL",
+        "IQ4_XS",
+        "IQ3_XXS",
+        "IQ3_XS",
+        "IQ3_M",
+        "IQ2_XXS",
+        "IQ2_XS",
+        "IQ2_M",
+        "IQ1_S",
+        "IQ1_M",
+        "BF16",
+        "F16",
     ] {
         if upper.contains(tag) {
             return Some(tag.to_string());
@@ -2849,5 +3630,214 @@ mod tests {
         old_hasher.update(linux_raw.as_bytes());
         let stale_tag_digest = hex::encode(old_hasher.finalize());
         assert!(!rpc_runtimes_compatible(&mac_tagged, &stale_tag_digest));
+    }
+
+    #[test]
+    fn infer_quantization_recognizes_modern_formats_and_specificity() {
+        assert_eq!(
+            infer_quantization_from_name("NemoChonk-Nano-95B-A7B-Preview-MXFP4"),
+            Some("MXFP4".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Qwen3-Coder-MXFP4_MOE"),
+            Some("MXFP4_MOE".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Qwen3-32B-UD-Q4_K_XL"),
+            Some("Q4_K_XL".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Llama-3-8B-IQ4_NL"),
+            Some("IQ4_NL".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Qwen3.8-IQ3_XXS"),
+            Some("IQ3_XXS".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Qwen3-4B-IQ2_XXS"),
+            Some("IQ2_XXS".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Gemma-4-Q4_1"),
+            Some("Q4_1".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Model-BF16"),
+            Some("BF16".to_string())
+        );
+        assert_eq!(
+            infer_quantization_from_name("Model-F16"),
+            Some("F16".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_ollama_models_root_prefers_valid_env_override() {
+        let dir = TempDir::new().unwrap();
+        let custom = dir.path().join("custom-ollama");
+        fs::create_dir_all(&custom).unwrap();
+        let home = dir.path().join("home");
+
+        assert_eq!(
+            resolve_ollama_models_root(Some(&custom), Some(&home)),
+            Some(custom)
+        );
+        assert_eq!(
+            resolve_ollama_models_root(Some(&dir.path().join("missing")), Some(&home)),
+            Some(home.join(".ollama").join("models"))
+        );
+        assert_eq!(
+            resolve_ollama_models_root(None, Some(&home)),
+            Some(home.join(".ollama").join("models"))
+        );
+    }
+
+    #[test]
+    fn read_lmstudio_settings_models_dir_reads_valid_dir_and_rejects_sensitive_or_symlink() {
+        let dir = TempDir::new().unwrap();
+        let custom_models = dir.path().join("lms-models");
+        fs::create_dir_all(&custom_models).unwrap();
+
+        let settings = dir.path().join("settings.json");
+        fs::write(
+            &settings,
+            serde_json::json!({ "modelsDirectory": custom_models }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_lmstudio_settings_models_dir(&settings),
+            Some(custom_models.canonicalize().unwrap())
+        );
+
+        let bad_settings = dir.path().join("bad-settings.json");
+        fs::write(
+            &bad_settings,
+            serde_json::json!({ "modelsDirectory": "/etc" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_lmstudio_settings_models_dir(&bad_settings), None);
+
+        #[cfg(unix)]
+        {
+            let link_settings = dir.path().join("link-settings.json");
+            std::os::unix::fs::symlink(&settings, &link_settings).unwrap();
+            assert_eq!(read_lmstudio_settings_models_dir(&link_settings), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_huggingface_hub_resolves_intra_repo_symlinks_dedups_and_blocks_escapes() {
+        let dir = TempDir::new().unwrap();
+        let hub = dir.path().join("hub");
+        let repo = hub.join("models--org--mistral-nano-gguf");
+        let blobs = repo.join("blobs");
+        let snap1 = repo.join("snapshots").join("rev1");
+        let snap2 = repo.join("snapshots").join("rev2");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap1).unwrap();
+        fs::create_dir_all(&snap2).unwrap();
+
+        let model_blob = blobs.join("sha256-model-blob");
+        fs::write(&model_blob, b"GGUF\x03\x00\x00\x00weights").unwrap();
+        let mmproj_blob = blobs.join("sha256-mmproj-blob");
+        fs::write(&mmproj_blob, b"GGUF\x03\x00\x00\x00projector").unwrap();
+        let mtp_blob = blobs.join("sha256-mtp-blob");
+        fs::write(&mtp_blob, b"GGUF\x03\x00\x00\x00draft").unwrap();
+
+        // Outside file that an escaping symlink tries to reference.
+        let outside = dir.path().join("outside-secret.gguf");
+        fs::write(&outside, b"GGUF\x03\x00\x00\x00outside").unwrap();
+
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-model-blob",
+            snap1.join("Mistral-Nano-MXFP4.gguf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-mmproj-blob",
+            snap1.join("mmproj-Mistral-Nano-Q8_0.gguf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-mtp-blob",
+            snap1.join("mtp-Mistral-Nano-Q4_0.gguf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, snap1.join("Escaping-Model.gguf")).unwrap();
+
+        // Second snapshot pointing to the exact same model blob must deduplicate.
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-model-blob",
+            snap2.join("Mistral-Nano-MXFP4.gguf"),
+        )
+        .unwrap();
+
+        let (found, store_found) = scan_huggingface_hub_at(&hub, 64 * GIB);
+        assert!(store_found);
+        assert_eq!(
+            found.len(),
+            1,
+            "must deduplicate snapshots, skip mmproj/mtp, and block escaping symlinks"
+        );
+        let model = &found[0];
+        assert_eq!(model.name, "Mistral-Nano-MXFP4");
+        assert_eq!(model.source, "huggingface");
+        assert_eq!(model.quantization.as_deref(), Some("MXFP4"));
+        assert_eq!(
+            model.path,
+            model_blob.canonicalize().unwrap().display().to_string()
+        );
+        assert!(model.supports_vision);
+        assert_eq!(
+            model.mmproj_path.as_deref(),
+            Some(
+                mmproj_blob
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn scan_downloads_only_checks_top_level_and_dedup_prefers_richer_source() {
+        let dir = TempDir::new().unwrap();
+        let top_gguf = dir.path().join("QuickTest-Q4_K_M.gguf");
+        fs::write(&top_gguf, b"GGUF\x03\x00\x00\x00top").unwrap();
+        let nested_dir = dir.path().join("subdir");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(
+            nested_dir.join("Nested-Should-Not-Appear.gguf"),
+            b"GGUF\x03\x00\x00\x00nested",
+        )
+        .unwrap();
+
+        let (dl_found, dl_store) = scan_downloads_gguf_at(dir.path(), 64 * GIB);
+        assert!(dl_store);
+        assert_eq!(dl_found.len(), 1);
+        assert_eq!(dl_found[0].name, "QuickTest-Q4_K_M");
+        assert_eq!(dl_found[0].source, "downloads");
+
+        // Cross-store canonical deduplication keeps the higher-priority source.
+        let duplicate_local = DiscoveredLocalModel {
+            name: "QuickTest-Q4_K_M".to_string(),
+            path: top_gguf.display().to_string(),
+            size_bytes: dl_found[0].size_bytes,
+            source: "local".to_string(),
+            quantization: Some("Q4_K_M".to_string()),
+            fits_hardware: true,
+            supports_vision: false,
+            mmproj_path: None,
+        };
+        let deduped = dedup_discovered_models(
+            dl_found.into_iter().chain(std::iter::once(duplicate_local)),
+            MAX_DISCOVERED_MODELS,
+        );
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].source, "downloads");
     }
 }

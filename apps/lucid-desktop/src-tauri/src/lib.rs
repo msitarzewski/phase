@@ -1217,6 +1217,8 @@ async fn run_control_challenge(http: &reqwest::Client, port: u16, token: &str) -
 struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     onboarding_completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_discover_local_models: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     providing_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6217,6 +6219,13 @@ mod tests {
         assert_eq!(
             parse(public_pool.clone()).daemon_payload().unwrap(),
             Some(public_pool)
+        );
+        let auto_discover = json!({
+            "auto_discover_local_models": true
+        });
+        assert_eq!(
+            parse(auto_discover.clone()).daemon_payload().unwrap(),
+            Some(auto_discover)
         );
         assert!(parse(json!({"cluster_helper_budget_bytes": 0}))
             .daemon_payload()

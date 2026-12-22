@@ -5,6 +5,7 @@
   import lucidLogo from "../src-tauri/icons/128x128@2x.png";
   import {
     applyDocumentTheme,
+    autoDiscoverActive,
     detectJoinInputKind,
     findPairSession,
     formatSasCode,
@@ -29,6 +30,7 @@
     sasShareBackDefault,
     sharingAudience,
     sharingSummary,
+    summarizeDetectedEngines,
     visibleNearbyPeers,
     type EnrollmentStatus,
     type InviteInspection,
@@ -474,6 +476,15 @@
   let showLocalImageImport = $state(false);
   let localImportProfile = $state<LumenProfile>("flux3-klein");
   let reloadingModels = $state(false);
+  let discoveringModels = $state(false);
+  let pendingAutoDiscover = $state<boolean | null>(null);
+  let autoDiscoverError = $state<string | null>(null);
+  let autoDiscoverEnabled = $derived(
+    autoDiscoverActive(overview?.status, overview?.probe),
+  );
+  let detectedEnginesSummary = $derived(
+    summarizeDetectedEngines(overview?.probe?.existing_inference),
+  );
   let showTourModal = $state(false);
   let tourStep = $state(0);
   let showAboutModal = $state(false);
@@ -3199,6 +3210,53 @@
     }
   }
 
+  async function handleDiscoverForMe() {
+    if (discoveringModels || reloadingModels) return;
+    discoveringModels = true;
+    autoDiscoverError = null;
+    try {
+      await lucidApi.updateSettings({ auto_discover_local_models: true });
+      await lucidApi.refreshProbe();
+      await refresh(true);
+      const localCount = (overview?.models ?? []).filter((m) => m.on_device).length;
+      const engineCount = overview?.probe?.existing_inference?.detected_engines?.length ?? 0;
+      const engineText =
+        engineCount > 0
+          ? ` across ${engineCount} ${engineCount === 1 ? "engine" : "engines"}`
+          : "";
+      showToast(
+        `Discovered ${localCount} local ${localCount === 1 ? "model" : "models"}${engineText} — click Provide… on any model to share`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not auto-discover local models";
+      autoDiscoverError = msg;
+      showToast(msg);
+    } finally {
+      discoveringModels = false;
+    }
+  }
+
+  async function handleAutoDiscoverToggle(enabled: boolean) {
+    if (pendingAutoDiscover !== null || discoveringModels) return;
+    pendingAutoDiscover = enabled;
+    autoDiscoverError = null;
+    try {
+      await lucidApi.updateSettings({ auto_discover_local_models: enabled });
+      await lucidApi.refreshProbe();
+      await refresh(true);
+      showToast(
+        enabled
+          ? "Extended local engine & model discovery enabled"
+          : "Extended local discovery disabled",
+      );
+    } catch (err) {
+      autoDiscoverError =
+        err instanceof Error ? err.message : "Could not update auto-discovery setting";
+    } finally {
+      pendingAutoDiscover = null;
+    }
+  }
+
   async function handleRebalanceCluster() {
     try {
       rebalancing = true;
@@ -4037,6 +4095,17 @@
           {/if}
         </div>
         <div class="models-modal-head-actions">
+          {#if modelsTab === "text" && !autoDiscoverEnabled}
+            <button
+              type="button"
+              class="ghost small models-discover-btn"
+              onclick={() => void handleDiscoverForMe()}
+              disabled={discoveringModels || reloadingModels || busy}
+              title="Read-only scan for installed inference engines (LM Studio, HuggingFace cache, llama.cpp, Jan, GPT4All, Downloads) and compatible local GGUF models. Nothing is shared without clicking Provide."
+            >
+              <span>{discoveringModels ? "Discovering…" : "Discover for me"}</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="ghost small models-reload-btn"
@@ -4047,10 +4116,12 @@
                 void handleReloadModels(false);
               }
             }}
-            disabled={(modelsTab === "images" ? lumenLoading : reloadingModels) || busy}
+            disabled={(modelsTab === "images" ? lumenLoading : reloadingModels || discoveringModels) || busy}
             title={modelsTab === "images"
               ? "Refresh local image runtime and installed image models"
-              : "Rescan local model folders, Ollama, LM Studio, and network catalog"}
+              : autoDiscoverEnabled
+                ? "Rescan local model folders, installed inference engines, HuggingFace cache, and network catalog"
+                : "Rescan local model folders, Ollama, LM Studio, and network catalog"}
             aria-label="Reload models"
           >
             <svg
@@ -4580,6 +4651,17 @@
             Fits in pool
           </button>
         </div>
+        {#if detectedEnginesSummary}
+          <div
+            class="detected-engines-strip"
+            title={autoDiscoverEnabled
+              ? "Read-only auto-discovery active. Discovered models are never shared until you click Provide."
+              : "Detected local inference tools (click Discover for me to scan HuggingFace cache, llama.cpp, Jan, GPT4All, and Downloads)."}
+          >
+            <span class="detected-engines-label">Engines:</span>
+            <span class="detected-engines-list">{detectedEnginesSummary}</span>
+          </div>
+        {/if}
       </div>
 
       <div class="model-list">
@@ -4590,9 +4672,19 @@
               {#if filter === "fits_pool"}
                 No models currently fit in your available GPU pool. Connect a trusted helper or adjust allocation.
               {:else}
-                Add a local model folder or join a network invite to see available models.
+                Add a local model folder, click Discover for me to scan installed engines, or join a network invite.
               {/if}
             </p>
+            {#if filter !== "fits_pool" && !autoDiscoverEnabled}
+              <button
+                type="button"
+                class="ghost small empty-discover-btn"
+                onclick={() => void handleDiscoverForMe()}
+                disabled={discoveringModels || reloadingModels || busy}
+              >
+                {discoveringModels ? "Discovering…" : "Discover for me"}
+              </button>
+            {/if}
           </div>
         {:else}
           {#each filteredModels as model (model.id)}
@@ -7396,6 +7488,27 @@
                 </div>
               </div>
 
+              <div class="field kv-cache-field">
+                <label class="kv-toggle-label" for="auto-discover-local-models">
+                  <input
+                    id="auto-discover-local-models"
+                    type="checkbox"
+                    checked={pendingAutoDiscover ?? autoDiscoverEnabled}
+                    disabled={pendingAutoDiscover !== null || discoveringModels}
+                    aria-describedby="auto-discover-local-models-help"
+                    onchange={(event) => void handleAutoDiscoverToggle(event.currentTarget.checked)}
+                  />
+                  <span>Auto-discover local inference engines &amp; models</span>
+                </label>
+                <div class="row-help" id="auto-discover-local-models-help">
+                  Read-only scan of LM Studio custom folders, HuggingFace Hub cache, llama.cpp cache, Jan, GPT4All, and top-level Downloads for compatible GGUF models. Discovered models are never shared until you explicitly click Provide.
+                </div>
+                {#if detectedEnginesSummary}
+                  <div class="row-help">Detected: {detectedEnginesSummary}</div>
+                {/if}
+                {#if autoDiscoverError}<div class="row-help" role="alert">{autoDiscoverError}</div>{/if}
+              </div>
+
               {#if overview.model_dirs.length > 0}
                 <div class="field">
                   <div class="section-title">Approved model folders</div>
@@ -8111,6 +8224,51 @@
     font-size: 12.5px;
     font-weight: 500;
     white-space: nowrap;
+  }
+
+  .models-discover-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    border-color: rgba(16, 185, 129, 0.42);
+    color: var(--accent, #10b981);
+  }
+
+  .models-discover-btn:hover:not(:disabled) {
+    background: rgba(16, 185, 129, 0.12);
+  }
+
+  .detected-engines-strip {
+    margin-top: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--surface-subtle, rgba(255, 255, 255, 0.04));
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--text-muted, #9aa0a6);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .detected-engines-label {
+    font-weight: 600;
+    color: var(--text, inherit);
+  }
+
+  .detected-engines-list {
+    word-break: break-word;
+  }
+
+  .empty-discover-btn {
+    margin-top: 10px;
   }
 
   .images-models-view {

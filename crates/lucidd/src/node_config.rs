@@ -203,6 +203,12 @@ pub struct NodeConfig {
     /// Canonicalized local directories the user explicitly permitted LUCID to
     /// scan read-only for `.gguf` files.
     pub model_dirs: Vec<PathBuf>,
+    /// Explicit user opt-in ("Discover for me") to run extended read-only
+    /// discovery across installed inference engines (LM Studio custom stores,
+    /// HuggingFace Hub cache, llama.cpp cache, Jan, GPT4All, and top-level
+    /// Downloads). Default `false` preserves conservative default scanning.
+    #[serde(default)]
+    pub auto_discover_local_models: bool,
     /// Canonical absolute path to an operator-approved `llama-server` binary.
     /// Runtime `PATH` lookup is never performed.
     pub llama_server_binary: Option<PathBuf>,
@@ -287,6 +293,7 @@ impl Default for NodeConfig {
             approved_model_sources: Vec::new(),
             approved_local_models: Vec::new(),
             model_dirs: Vec::new(),
+            auto_discover_local_models: false,
             llama_server_binary: None,
             llama_server_sha256: None,
             serve_model_content: false,
@@ -1391,5 +1398,28 @@ mod tests {
                 Ok(())
             })
             .is_err());
+    }
+
+    #[test]
+    fn auto_discover_local_models_defaults_false_and_roundtrips() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.toml");
+        let store = NodeConfigStore::load_or_default(Some(path.clone())).unwrap();
+        assert!(
+            !store.snapshot().auto_discover_local_models,
+            "extended local model discovery must default to false"
+        );
+
+        store
+            .update(|cfg| {
+                cfg.auto_discover_local_models = true;
+                Ok(())
+            })
+            .unwrap();
+
+        let reloaded = NodeConfigStore::load_or_default(Some(path))
+            .unwrap()
+            .snapshot();
+        assert!(reloaded.auto_discover_local_models);
     }
 }
