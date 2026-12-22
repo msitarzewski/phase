@@ -2,6 +2,15 @@
 
 ## Tasks Completed
 
+### 2026-12-21: Opt-In **"Discover for me"** Local Inference Engine & GGUF Model Auto-Discovery (`34ce844`)
+
+- **Opt-In Read-Only Discovery (`auto_discover_local_models: bool`, default `false`, 0 new files, 0 new crates / 0-byte `Cargo.lock` diff):**
+  - Extended `node_config.rs`, `runtime_manager.rs`, `ollama/mod.rs`, `src-tauri/src/lib.rs`, `api.ts`, `format.ts`, and `App.svelte` behind an explicit **"Discover for me"** button in **Models → Text** (plus an **Auto-discover local inference engines & models** switch in **Settings → General**).
+  - Always respects `OLLAMA_MODELS`, raises `MAX_DISCOVERED_MODELS` `64 → 128`, and recognizes modern quantizations (`MXFP4`, `MXFP4_MOE`, `Q4_K_XL`, `IQ4_NL`, `IQ3_XXS`, `IQ2_XXS`, `Q4_1`, `BF16` before `F16`).
+  - When opted in, runs strictly read-only scans across LM Studio custom `settings.json` (`validate_model_dir`-checked) + loopback status, HuggingFace Hub cache (`models--*/snapshots/*` with strict intra-repo symlink containment, snapshot blob deduplication, and symlinked sibling `mmproj`), `llama.cpp` cache, Jan, GPT4All, and depth-1-only `~/Downloads`, deduplicating by canonical path and reporting detected local engines (including Apple Silicon `mlx_lm.server`) without ever auto-executing unpinned binaries or auto-providing models.
+- **QA:** **837/837** `lucidd --lib`, **221/221** Desktop Tauri, **262/262** Desktop frontend, `svelte-check` 0/0, `cargo fmt --check`, and `clippy -D warnings` clean.
+- **See:** [261221_discover-for-me-engines-models.md](./261221_discover-for-me-engines-models.md).
+
 ### 2026-12-19: `wave-v039-mistral5-keepwarm-pairing` — Non-Breaking `llama.cpp` `b13526` (Mistral 5 Nano), Pinned Keep-Warm (`pinned_cluster_models`), Pairing Clock-Skew & Boot TUI Polish (`9815cd7` → `ae9d472`)
 
 - **3-Lane Parallel Wave (Codex + Claude + AGY via Glass tabs & Agent Room, tri-model adversarial audit, 0 new crates / 0-byte `Cargo.lock` diff):**

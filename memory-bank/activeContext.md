@@ -1,12 +1,17 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-19
-**Sprint**: **`wave-v039-mistral5-keepwarm-pairing` (`ae9d472`) — Non-Breaking `llama.cpp` `b13526` (Mistral 5 Nano), Pinned Keep-Warm (`pinned_cluster_models`), Pairing Clock-Skew & Boot TUI Polish**
-**Status**: **Three-lane wave `wave-v039-mistral5-keepwarm-pairing` (`ae9d472`, built in parallel across Codex, Claude, and AGY, tri-model adversarially audited, 0 new crates / 0-byte `Cargo.lock` diff) is merged to `main`:** non-breaking `llama.cpp` `b13526` runtime pin with `b12977` legacy cluster preservation + CUDA `libggml-rpc.so` disambiguation + Mistral 5 Nano (`nemochonk`) Web Gateway support + Tor-locked Desktop Update Runtime UI; operator Pinned Keep-Warm (`pinned_cluster_models`, cap 8) with atomic non-preempting `SlotQueue::try_acquire_background_idle` yielding to foreground Local/Circle work, zero displacement, crash-loop backoff retention, immediate Public Pool catalog republish, and Desktop Keep Warm switch; and 5-minute pairing clock-skew tolerance (`PAIR_GRANT_CLOCK_SKEW_SECS = 300`), `NearbyPeers.local_label`, `plasmd serve --no-mdns` libp2p suppression, and Phase Boot TUI consent/readability polish (`830` `lucidd`, `43` `web_gateway`, `86` `phase-net`, `11` `discover_dht_loopback`, `221` Desktop Tauri, `259` Desktop frontend, `svelte-check` 0/0, `10/10` `tui-smoke.sh`, `22/22` `smoke-verify.sh` all green). Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`) remains live on GitHub Releases and `phasebased.net/releases.html` pending next `v0.3.9` release cut.
+**Last Updated**: 2026-12-21
+**Sprint**: **Opt-In `"Discover for me"` Local Engine & Model Discovery (`34ce844`) + `wave-v039-mistral5-keepwarm-pairing` (`ae9d472`)**
+**Status**: **Opt-in `"Discover for me"` (`34ce844`, 0 new files / 0 new crates) and three-lane wave `wave-v039-mistral5-keepwarm-pairing` (`ae9d472`) are merged to `main`:** read-only auto-discovery of installed inference engines and compatible GGUF models gated behind `auto_discover_local_models: bool` (default `false`) and a Desktop **Discover for me** button (`OLLAMA_MODELS`, LM Studio `settings.json` + loopback probe, HuggingFace Hub intra-repo symlink-safe cache scan with snapshot dedup & `mmproj`, `llama.cpp` cache, Jan, GPT4All, depth-1 `~/Downloads`, modern `MXFP4`/`Q4_K_XL`/`IQ*` quantization inference, `837/837` `lucidd`, `221/221` Tauri, `262/262` Desktop frontend, `svelte-check` 0/0 clean); plus non-breaking `llama.cpp` `b13526` (Mistral 5 Nano), `pinned_cluster_models` Keep-Warm, and 5-minute pairing clock-skew tolerance. Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`) remains live on GitHub Releases pending the next `v0.3.9` release cut.
 
 ---
 
 ## Current Focus
+
+### Opt-In `"Discover for me"` Local Engine & Model Discovery (`34ce844`, 2026-12-21)
+
+- **Task Record:** [261221_discover-for-me-engines-models.md](tasks/2026-12/261221_discover-for-me-engines-models.md)
+- **Summary:** Added `auto_discover_local_models: bool` (default `false`) in `node.toml`, `/api/lucid/status`, `/api/lucid/settings` (with immediate `cached_probe` invalidation), Tauri `SettingsPatch`, and LUCID Desktop (**Discover for me** button in Models → Text + **Engines** summary strip + toggle in Settings → General). Strictly read-only, never auto-executes unpinned binaries or auto-provides models; verified `837/837` `lucidd`, `221/221` Tauri, `262/262` Desktop frontend, `svelte-check` 0/0, `clippy -D warnings`, and `cargo fmt --check`.
 
 ### `wave-v039-mistral5-keepwarm-pairing` (`9815cd7` → `ae9d472`, 2026-12-19)
 
