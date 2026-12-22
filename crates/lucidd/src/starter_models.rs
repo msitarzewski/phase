@@ -1963,7 +1963,7 @@ mod tests {
             .update(|cfg| {
                 cfg.approved_model_sources.push(ApprovedModelSource {
                     name: spec.id.to_string(),
-                    path: PathBuf::from("/Users/someone/models/own.gguf"),
+                    path: h.artifacts.join("users-own-models").join("own.gguf"),
                     source: "lmstudio".to_string(),
                     mmproj_path: None,
                 });
@@ -2210,7 +2210,7 @@ mod tests {
         // A re-registration restores the earlier saved entry exactly.
         let earlier = ApprovedModelSource {
             name: spec.id.to_string(),
-            path: PathBuf::from("/earlier/fake-Q4_K_M.gguf"),
+            path: h.artifacts.join("earlier").join("fake-Q4_K_M.gguf"),
             source: STARTER_SOURCE.to_string(),
             mmproj_path: None,
         };
