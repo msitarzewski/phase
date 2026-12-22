@@ -15,7 +15,7 @@
 //!   validation (rejecting `..`, leading `/`, and symlink escapes), and unpack
 //!   strictly inside a `0700` private runtime directory.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
@@ -2507,13 +2507,14 @@ pub(crate) fn scan_huggingface_hub_at(
         return (Vec::new(), false);
     };
     let mut found = Vec::new();
-    let mut seen_blobs = HashSet::new();
+    let mut seen_blobs: HashMap<PathBuf, usize> = HashMap::new();
     let mut any_repo = false;
-    for repo_entry in repo_entries.flatten() {
+    let mut repo_paths: Vec<PathBuf> = repo_entries.flatten().map(|e| e.path()).collect();
+    repo_paths.sort();
+    for repo_path in repo_paths {
         if found.len() >= MAX_DISCOVERED_MODELS {
             break;
         }
-        let repo_path = repo_entry.path();
         let Some(repo_name) = repo_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -2534,11 +2535,12 @@ pub(crate) fn scan_huggingface_hub_at(
         let Ok(snap_entries) = fs::read_dir(&snapshots_dir) else {
             continue;
         };
-        for snap_entry in snap_entries.flatten() {
+        let mut snap_paths: Vec<PathBuf> = snap_entries.flatten().map(|e| e.path()).collect();
+        snap_paths.sort();
+        for snap_path in snap_paths {
             if found.len() >= MAX_DISCOVERED_MODELS {
                 break;
             }
-            let snap_path = snap_entry.path();
             let Ok(snap_meta) = fs::symlink_metadata(&snap_path) else {
                 continue;
             };
@@ -2563,7 +2565,7 @@ fn scan_huggingface_snapshot_dir(
     canonical_repo_root: &Path,
     max_recommended_bytes: u64,
     depth: usize,
-    seen_blobs: &mut HashSet<PathBuf>,
+    seen_blobs: &mut HashMap<PathBuf, usize>,
     out: &mut Vec<DiscoveredLocalModel>,
 ) {
     if depth == 0 || out.len() >= MAX_DISCOVERED_MODELS {
@@ -2572,11 +2574,12 @@ fn scan_huggingface_snapshot_dir(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entry_paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entry_paths.sort();
+    for path in entry_paths {
         if out.len() >= MAX_DISCOVERED_MODELS {
             break;
         }
-        let path = entry.path();
         let Ok(link_meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -2632,10 +2635,20 @@ fn scan_huggingface_snapshot_dir(
             );
             continue;
         }
-        if !seen_blobs.insert(canon_target.clone()) {
+        let mmproj = find_sibling_mmproj_within_root(&path, canonical_repo_root);
+        if let Some(&existing_idx) = seen_blobs.get(&canon_target) {
+            // Another snapshot of the same model blob may carry a companion
+            // multimodal projector; merge it regardless of snapshot scan order.
+            if !out[existing_idx].supports_vision {
+                if let Some(projector) = mmproj {
+                    out[existing_idx].supports_vision = true;
+                    out[existing_idx].mmproj_path = Some(projector.display().to_string());
+                }
+            }
             continue;
         }
-        let mmproj = find_sibling_mmproj_within_root(&path, canonical_repo_root);
+        let idx = out.len();
+        seen_blobs.insert(canon_target.clone(), idx);
         let size_bytes = target_meta.len();
         out.push(DiscoveredLocalModel {
             quantization: infer_quantization_from_name(&name),
@@ -3792,6 +3805,58 @@ mod tests {
         assert!(model.supports_vision);
         assert_eq!(
             model.mmproj_path.as_deref(),
+            Some(
+                mmproj_blob
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_huggingface_hub_merges_mmproj_when_projector_only_in_later_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let hub = dir.path().join("hub");
+        let repo = hub.join("models--org--vision-rev-order");
+        let blobs = repo.join("blobs");
+        // Alphabetically first snapshot has NO mmproj; later snapshot DOES.
+        let snap_first = repo.join("snapshots").join("000-without-mmproj");
+        let snap_later = repo.join("snapshots").join("zzz-with-mmproj");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap_first).unwrap();
+        fs::create_dir_all(&snap_later).unwrap();
+
+        let model_blob = blobs.join("sha256-model-blob");
+        fs::write(&model_blob, b"GGUF\x03\x00\x00\x00weights").unwrap();
+        let mmproj_blob = blobs.join("sha256-mmproj-blob");
+        fs::write(&mmproj_blob, b"GGUF\x03\x00\x00\x00projector").unwrap();
+
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-model-blob",
+            snap_first.join("Mistral-Nano-MXFP4.gguf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-model-blob",
+            snap_later.join("Mistral-Nano-MXFP4.gguf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../blobs/sha256-mmproj-blob",
+            snap_later.join("mmproj-Mistral-Nano-Q8_0.gguf"),
+        )
+        .unwrap();
+
+        let (found, store_found) = scan_huggingface_hub_at(&hub, 64 * GIB);
+        assert!(store_found);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].supports_vision);
+        assert_eq!(
+            found[0].mmproj_path.as_deref(),
             Some(
                 mmproj_blob
                     .canonicalize()

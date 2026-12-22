@@ -1188,3 +1188,54 @@ async fn v2_peer_device_names_and_v1_fallback_work_together_with_local_label_ove
         "Studio iMac"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn telemetry_prioritizes_active_or_loading_model_over_first_idle_model() {
+    let small_cid = "1111111111111111111111111111111111111111111111111111111111111111";
+    let large_cid = "2222222222222222222222222222222222222222222222222222222222222222";
+    // Local GPU fits the 9-slice small model alone, while a 2x-heavier second
+    // model exceeds local capacity and spills onto both helpers.
+    let cluster = cluster(small_cid, 10, &[8, 8]);
+    let mut large = sliced_model(large_cid, "nemochonk-nano");
+    if let Ok(spec) = large.spec.as_mut() {
+        spec.model.per_layer_bytes *= 2;
+        for w in &mut spec.layer_weight_bytes {
+            *w *= 2;
+        }
+    }
+    cluster.models.models.lock().unwrap().push(large);
+
+    cluster.poll().await;
+    cluster.poll().await;
+
+    // Without preference or a loading model, telemetry falls back to the first model (small, local-only).
+    let default_tel = cluster.handle.telemetry(&[]).expect("default telemetry");
+    assert!(default_tel
+        .helper_slices
+        .iter()
+        .all(|(_, slices)| *slices == 0));
+
+    // Passing the active request model name (case-insensitively) selects the sharded model.
+    let preferred_tel = cluster
+        .handle
+        .telemetry(&["NemoChonk-Nano".to_string()])
+        .expect("preferred telemetry");
+    assert!(preferred_tel.required > default_tel.required);
+    assert!(preferred_tel
+        .helper_slices
+        .iter()
+        .any(|(_, slices)| *slices > 0));
+
+    // Even with an empty preferred list, an actively Loading model takes precedence over an idle first model.
+    let SpawnPlan::Ready(plan) = cluster.handle.spawn_plan(large_cid) else {
+        panic!("expected large model ready plan");
+    };
+    cluster.handle.report_loading(large_cid, plan.fingerprint());
+    let loading_tel = cluster.handle.telemetry(&[]).expect("loading telemetry");
+    assert_eq!(loading_tel.state, PublicQuorumState::Loading);
+    assert_eq!(loading_tel.required, preferred_tel.required);
+    assert!(loading_tel
+        .helper_slices
+        .iter()
+        .any(|(_, slices)| *slices > 0));
+}

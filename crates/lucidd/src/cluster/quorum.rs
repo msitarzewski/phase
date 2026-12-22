@@ -932,11 +932,21 @@ impl QuorumHandle {
     /// Metadata-only telemetry for one model: the one currently loaded when
     /// `resident` names a planned model (by alias or CID), otherwise the
     /// first planned model.
-    pub fn telemetry(&self, resident: &[String]) -> Option<QuorumTelemetry> {
+    pub fn telemetry(&self, preferred: &[String]) -> Option<QuorumTelemetry> {
         let views = self.snapshot();
-        let view = views
+        let view = preferred
             .iter()
-            .find(|view| resident.contains(&view.model_cid) || resident.contains(&view.model))
+            .find_map(|wanted| {
+                views.iter().find(|view| {
+                    view.model_cid.eq_ignore_ascii_case(wanted)
+                        || view.model.eq_ignore_ascii_case(wanted)
+                })
+            })
+            .or_else(|| {
+                views
+                    .iter()
+                    .find(|view| matches!(view.state, PublicQuorumState::Loading))
+            })
             .or_else(|| views.first())?;
         // Views list helpers in `state.helpers` order.
         let state = self.lock();

@@ -3161,12 +3161,20 @@ async fn handle_control_telemetry(
         Some(provider) => provider().await.into_iter().map(|m| m.name).collect(),
         None => Vec::new(),
     };
-    // Slice counts and the quorum of the loaded (or first) sliced model.
+    // Prefer actively loading / in-flight request models ahead of resident
+    // models so the Activity Monitor displays the real slice split while a
+    // model is cold-loading instead of falling back to an unrelated idle model.
+    let mut preferred_quorum_models: Vec<String> = active_requests
+        .iter()
+        .map(|req| req.model.clone())
+        .collect();
+    preferred_quorum_models.extend(resident_models.iter().cloned());
+    // Slice counts and the quorum of the active, loaded, or first sliced model.
     // Labels and counts only: never PeerIds or addresses.
     let quorum = state
         .router
         .cluster_quorum()
-        .and_then(|quorum| quorum.telemetry(&resident_models));
+        .and_then(|quorum| quorum.telemetry(&preferred_quorum_models));
 
     let helper_peer_ids: std::collections::HashSet<PeerId> =
         traffic_rows.iter().map(|row| row.peer_id).collect();
