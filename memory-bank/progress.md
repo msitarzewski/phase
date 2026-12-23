@@ -1,12 +1,18 @@
 # Progress: Phase Open MVP + Phase Core + LUCID
 
-**Last Updated**: 2026-12-21
-**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + LUCID `v0.3.4` + LUCID `v0.3.5` + LUCID `v0.3.6` + LUCID `v0.3.7` + **LUCID `v0.3.8` Stable (`cdb35b9`)** + **Phase Boot 2027 Wave (`993e3d2`)** + **`v0.3.9` Mistral 5 Nano / Keep-Warm / Pairing Wave (`ae9d472`) + Opt-In `"Discover for me"` (`34ce844`)**
-**Phase**: **Opt-in `"Discover for me"` local engine & model discovery (`34ce844`, 0 new files / 0 new crates) and `wave-v039-mistral5-keepwarm-pairing` (`ae9d472`) are merged to `main`** (`837` `lucidd`, `221` Tauri, `262` Desktop frontend, `svelte-check` 0/0 all green). Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`) remains live on GitHub Releases pending the `v0.3.9` release cut. Next operator tracks: **Cut & Roll Out `v0.3.9`**, **Production Boot Root/Delegated Key Init & US/EU `--enable-boot-mirror` Rollout**, and **Cross-Gateway Load Heartbeats**. Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
+**Last Updated**: 2026-12-22
+**Version**: 1.0 (MVP) + phase-core M1-M8 + LUCID v0.1/v0.1.1 + LUCID `v0.2.0` + LUCID `v0.3.0` + LUCID `v0.3.1` + LUCID `v0.3.2` + LUCID `v0.3.3` + LUCID `v0.3.4` + LUCID `v0.3.5` + LUCID `v0.3.6` + LUCID `v0.3.7` + LUCID `v0.3.8` + **LUCID `v0.3.9` Stable (`3054b66`) & Live Phase Boot Mirrors**
+**Phase**: **Signed, dual-arch Apple-notarized, Azure-signed `LUCID v0.3.9` (`3054b66`) is live on GitHub Releases (`13` assets + unified `SHA256SUMS.txt`), BOTH Phase Boot production mirrors (`https://boot.phasebased.net` + `https://eu.boot.phasebased.net`) are live with production offline Ed25519 keys embedded in `v0.3.9` Desktop, and BOTH US East & EU Frankfurt web gateways are upgraded to `lucidd 0.3.9` (`identity.key` preserved byte-for-byte).** Next tracks: sync `scripts/setup-cloud-relay.sh` static mirror user pattern, Cross-Gateway Load Heartbeats, and Scott's follow-up PRs (`#24`–`#29`). Full benchmark trend lives in [fleet-progress-report.md](releases/lucid-v0.2/fleet-progress-report.md).
 
 ---
 
 ## Major Deliverables
+
+### `LUCID v0.3.9` Stable Release & Live Phase Boot Production Mirrors (`3ee48af` → `3054b66`, 2026-12-22)
+
+- **Signed & Notarized Cross-Platform `v0.3.9` (`3054b66`):** Includes Mistral 5 Nano (`llama.cpp` `b13526`), `pinned_cluster_models` Keep-Warm, 5-minute pairing clock-skew tolerance, opt-in `"Discover for me"` engine/model auto-discovery, `wasmtime 36.0.25` / `pin-project-lite 0.2.19` security bump (`6ec2027`), Linux HF snapshot/MTP/quorum fixes (`b85a031`), Windows POSIX USB mount validation fix (`3054b66`), and embedded production `PHASE_BOOT_RELEASE_ED25519_PUBKEY`. `CI`, `Website`, and `Release Bundles` (`11/11`) green; **6/6 Apple notarizations** + **4/4 `Notarized Developer ID` staples** (`aarch64` + `x86_64`) published with Azure-signed Windows and Linux `x86_64`/`ARM64` bundles + unified `SHA256SUMS.txt`.
+- **Live Phase Boot Production Mirrors & Keys:** Provisioned offline root Ed25519 key (`sha256:4a8681f0…`), 90-day delegated `stable` release key (`sha256:e2b98968…`, valid through `2027-03-23`), and dedicated `/v1/time` key (`sha256:bc320626…`); published DNS A records and deployed isolated `plasmd-boot-mirror.service` + Caddy HTTPS on `https://boot.phasebased.net` and `https://eu.boot.phasebased.net` serving signed generation 1 `v0.3.9` `x86_64` artifacts (`sha256: f513e8d7…`). Live-verified 2-of-2 Ed25519 `/v1/time` quorum (`phase-fetch`), `phase-verify --delegation`, `sign-release.py verify`, and byte-for-byte US/EU parity.
+- **Live Gateway Upgrades & Local Install:** Upgraded US East (`chat.phasebased.net`) and EU Frankfurt (`eu.chat.phasebased.net`) web gateways to SHA-256-verified `lucidd 0.3.9` with both relays' `identity.key` preserved byte-for-byte; installed notarized `v0.3.9` locally (`~/Applications/LUCID.app` + `~/.local/bin/lucidd`). See [261222 task record](tasks/2026-12/261222_v039-release-and-live-phase-boot-mirrors.md).
 
 ### Opt-In `"Discover for me"` Local Inference Engine & GGUF Model Discovery (`34ce844`, 2026-12-21)
 

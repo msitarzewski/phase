@@ -2,6 +2,13 @@
 
 ## Tasks Completed
 
+### 2026-12-22: `LUCID v0.3.9` Stable Release & Live Phase Boot Mirrors / Production Keys (`3ee48af` → `3054b66`)
+
+- **Signed, Notarized & Published `LUCID v0.3.9` (`3054b66`):** Wired `PHASE_BOOT_RELEASE_ED25519_PUBKEY` into `.github/workflows/release.yml`, cleared `RUSTSEC-2026-0691`/`RUSTSEC-2026-0693` (`wasmtime 36.0.25`, `pin-project-lite 0.2.19`, `6ec2027`), fixed Linux HF snapshot ordering / `mtp-*` draft filtering / quorum active-request telemetry (`b85a031`), and fixed Windows POSIX mount-point validation in `usb_boot.rs` (`3054b66`). `CI`, `Website`, and `Release Bundles` (`11/11`) green; **6/6 Apple notarizations** + **4/4 `Notarized Developer ID` staples** (`aarch64` + `x86_64`) + Azure-signed Windows + Linux `x86_64`/`ARM64` published live with unified `SHA256SUMS.txt` (`13` assets).
+- **Live Phase Boot Production Keys & US/EU Mirrors (`https://boot.phasebased.net`, `https://eu.boot.phasebased.net`):** Provisioned offline Ed25519 root key (`sha256:4a8681f0…`), 90-day delegated `stable` release key (`sha256:e2b98968…`, valid through `2027-03-23`), and dedicated `/v1/time` key (`sha256:bc320626…`); configured Porkbun DNS A records; built, signed, and deployed generation 1 `v0.3.9` `x86_64` Phase Boot release (`129 MiB` GPT UEFI `.img`, `sha256: f513e8d7…`) on isolated `plasmd-boot-mirror.service` + Caddy HTTPS on both US East and EU Frankfurt. Cryptographically verified live 2-of-2 Ed25519 `/v1/time` sync (`phase-fetch`), `phase-verify --delegation`, `sign-release.py verify`, and byte-for-byte US/EU mirror parity.
+- **Live Web Gateway Rollout & Local Install:** Upgraded US East (`chat.phasebased.net`) and EU Frankfurt (`eu.chat.phasebased.net`) `lucidd-web-gateway.service` to SHA-256-verified `lucidd 0.3.9` with both relays' `identity.key` preserved byte-for-byte; installed notarized `v0.3.9` locally (`~/Applications/LUCID.app` + `~/.local/bin/lucidd`) and verified embedded production Phase Boot pubkey.
+- **See:** [261222_v039-release-and-live-phase-boot-mirrors.md](./261222_v039-release-and-live-phase-boot-mirrors.md).
+
 ### 2026-12-21: Opt-In **"Discover for me"** Local Inference Engine & GGUF Model Auto-Discovery (`34ce844`)
 
 - **Opt-In Read-Only Discovery (`auto_discover_local_models: bool`, default `false`, 0 new files, 0 new crates / 0-byte `Cargo.lock` diff):**

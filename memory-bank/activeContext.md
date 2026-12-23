@@ -1,12 +1,20 @@
 # Active Context: Current Sprint
 
-**Last Updated**: 2026-12-21
-**Sprint**: **Opt-In `"Discover for me"` Local Engine & Model Discovery (`34ce844`) + `wave-v039-mistral5-keepwarm-pairing` (`ae9d472`)**
-**Status**: **Opt-in `"Discover for me"` (`34ce844`, 0 new files / 0 new crates) and three-lane wave `wave-v039-mistral5-keepwarm-pairing` (`ae9d472`) are merged to `main`:** read-only auto-discovery of installed inference engines and compatible GGUF models gated behind `auto_discover_local_models: bool` (default `false`) and a Desktop **Discover for me** button (`OLLAMA_MODELS`, LM Studio `settings.json` + loopback probe, HuggingFace Hub intra-repo symlink-safe cache scan with snapshot dedup & `mmproj`, `llama.cpp` cache, Jan, GPT4All, depth-1 `~/Downloads`, modern `MXFP4`/`Q4_K_XL`/`IQ*` quantization inference, `837/837` `lucidd`, `221/221` Tauri, `262/262` Desktop frontend, `svelte-check` 0/0 clean); plus non-breaking `llama.cpp` `b13526` (Mistral 5 Nano), `pinned_cluster_models` Keep-Warm, and 5-minute pairing clock-skew tolerance. Signed & dual-arch Apple-notarized `LUCID v0.3.8` (`cdb35b9`) remains live on GitHub Releases pending the next `v0.3.9` release cut.
+**Last Updated**: 2026-12-22
+**Sprint**: **`LUCID v0.3.9` Stable Release (`3054b66`) & Live Phase Boot Production Keys / US & EU Mirrors**
+**Status**: **Signed, dual-arch Apple-notarized, Azure-signed `LUCID v0.3.9` (`3054b66`) is published live on GitHub Releases (`13` assets + unified `SHA256SUMS.txt`), BOTH Phase Boot production HTTPS mirrors (`https://boot.phasebased.net` + `https://eu.boot.phasebased.net`) are live and cryptographically verified (2-of-2 Ed25519 `/v1/time`, generation 1 `x86_64` signed release, `PHASE_BOOT_RELEASE_ED25519_PUBKEY` embedded in `v0.3.9` Desktop), BOTH US East and EU Frankfurt web gateways are upgraded to SHA-256-verified `lucidd 0.3.9` (`identity.key` preserved unchanged), and notarized `v0.3.9` is installed locally.**
 
 ---
 
 ## Current Focus
+
+### `LUCID v0.3.9` Stable Release & Live Phase Boot Mirrors (`3ee48af` → `3054b66`, 2026-12-22)
+
+- **Task Record:** [261222_v039-release-and-live-phase-boot-mirrors.md](tasks/2026-12/261222_v039-release-and-live-phase-boot-mirrors.md)
+- **Release & CI:** `CI` (`51265398876`), `Website` (`51259291181`), and `Release Bundles` (`51265401491`, `11/11` jobs) all green; **6/6 Apple notarizations** + **4/4 `Notarized Developer ID` staples** (`aarch64` + `x86_64`) published atomically with Azure-signed Windows and Linux `x86_64`/`ARM64` bundles + unified `SHA256SUMS.txt`. Includes `wasmtime 36.0.25` / `pin-project-lite 0.2.19` security bump (`6ec2027`), Linux HF snapshot/MTP/quorum fixes (`b85a031`), and Windows POSIX USB mount-point validation fix (`3054b66`).
+- **Live Phase Boot Infrastructure:** Offline root Ed25519 key (`sha256:4a8681f0…`), 90-day delegated `stable` release key (`sha256:e2b98968…`, valid through `2027-03-23`), and dedicated `/v1/time` key (`sha256:bc320626…`) provisioned; `PHASE_BOOT_RELEASE_ED25519_PUBKEY` (`72cf5c9cfb07a831…`) wired into GitHub Actions and verified embedded in `v0.3.9` `LUCID.app`; `https://boot.phasebased.net` and `https://eu.boot.phasebased.net` live on isolated `plasmd-boot-mirror.service` + Caddy HTTPS serving generation 1 `v0.3.9` `x86_64` artifacts (`sha256: f513e8d7…`), verified live with `phase-fetch --sync-time`, `phase-verify --delegation`, `sign-release.py verify`, and byte-for-byte mirror parity.
+- **Web Gateways & Local Install:** Upgraded US East (`chat.phasebased.net`) and EU Frankfurt (`eu.chat.phasebased.net`) web gateways to SHA-256-verified `lucidd 0.3.9` (`identity.key` verified unchanged on both relays); installed notarized `v0.3.9` locally (`~/Applications/LUCID.app` + `~/.local/bin/lucidd`).
+- **Follow-Up Items:** Sync `scripts/setup-cloud-relay.sh`'s `--enable-boot-mirror` unit with the static `phase-boot-mirror` user + `0600` `/etc/phase-boot/private/time.pem` layout; back up `~/.config/phase-boot-keys/root.pem` to offline encrypted cold storage; rotate the 90-day delegated release key before `2027-03-23`.
 
 ### Opt-In `"Discover for me"` Local Engine & Model Discovery (`34ce844`, 2026-12-21)
 
