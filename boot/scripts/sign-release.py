@@ -25,21 +25,29 @@ whole chain with throwaway keys in a temporary directory.
 import argparse
 import base64
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 DELEGATION_DOMAIN = b"phase-delegation-v1\n"
 DHT_DOMAIN = b"phase-dht-manifest-v1\n"
 USB_DOMAIN = b"phase-boot-usb-v1\n"
+TIME_DOMAIN = b"phase-time-v1\n"
+MAX_METADATA_BYTES = 2 * 1024 * 1024
 DELEGATION_TYPE = "phase-delegation-v1"
 DHT_TYPE = "phase-dht-manifest-v1"
 # DER SubjectPublicKeyInfo header of every Ed25519 public key (RFC 8410).
@@ -196,7 +204,14 @@ def read_json(path, what):
 #------------------------------------------------------------------------------
 
 def openssl_binary():
-    exe = os.environ.get("PHASE_OPENSSL") or shutil.which("openssl")
+    exe = os.environ.get("PHASE_OPENSSL")
+    if exe:
+        return exe
+    for candidate in ("/opt/homebrew/opt/openssl@3/bin/openssl",
+                      "/usr/local/opt/openssl@3/bin/openssl"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    exe = shutil.which("openssl")
     if not exe:
         die("openssl not found; install OpenSSL 3+ or set PHASE_OPENSSL")
     return exe
@@ -681,6 +696,322 @@ def cmd_verify(args):
 
 
 #------------------------------------------------------------------------------
+# Live mirror audit (`check-mirrors`)
+#------------------------------------------------------------------------------
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, f"Unexpected HTTP redirect ({code})", headers, fp)
+
+
+def _load_public_arg(path_arg, hex_arg, label):
+    if path_arg and hex_arg:
+        die(f"Pass only one of --{label}-pub or --{label}-pub-hex")
+    if path_arg:
+        return read_public(path_arg)
+    if hex_arg:
+        cleaned = hex_arg.strip().lower()
+        if not HEX64.match(cleaned):
+            die(f"--{label}-pub-hex must be 64 lowercase hex characters")
+        return bytes.fromhex(cleaned)
+    return None
+
+
+def _normalize_mirror_root(url, allow_local_http=False):
+    parts = urlsplit(url.strip().rstrip("/"))
+    if parts.scheme == "https":
+        host = (parts.hostname or "").lower()
+        labels = host.split(".")
+        if (len(host) > 253 or len(labels) < 2
+                or not all(HOST_LABEL.match(label) for label in labels)
+                or not re.fullmatch(r"[a-z]{2,63}", labels[-1])):
+            die(f"Mirror host must be a DNS name: {url!r}")
+    elif allow_local_http and parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost"):
+        pass
+    else:
+        die(f"Mirror must be an https:// URL: {url!r}")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        die(f"Mirror URL must not include credentials, query or fragment: {url!r}")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _http_fetch(url, method="GET", timeout=15):
+    opener = build_opener(_NoRedirectHandler())
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context()
+        from urllib.request import HTTPSHandler
+        opener = build_opener(_NoRedirectHandler(), HTTPSHandler(context=ctx))
+    req = Request(url, method=method, headers={"User-Agent": "phase-boot-audit/1"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            if method == "HEAD":
+                return status, headers, b""
+            data = resp.read(MAX_METADATA_BYTES + 1)
+            if len(data) > MAX_METADATA_BYTES:
+                die(f"Response from {url} exceeded {MAX_METADATA_BYTES} bytes")
+            return status, headers, data
+    except HTTPError as err:
+        die(f"{method} {url} failed with HTTP {err.code}")
+    except (URLError, OSError, TimeoutError) as err:
+        die(f"{method} {url} failed: {err}")
+
+
+def _check_single_mirror(root_url, channel, arch, root_public, time_public, now,
+                         timeout=15, max_clock_skew=60, allow_local_http=False):
+    origin = _normalize_mirror_root(root_url, allow_local_http=allow_local_http)
+    base = f"{origin}/{channel}/{arch}"
+    usb_name = f"phase-boot-{arch}-usb.img"
+    meta_names = ("delegation.json", "boot.json", "dht-record.json",
+                  f"{usb_name}.sha256", f"{usb_name}.sig")
+    raw_meta = {}
+    meta_digests = {}
+    for name in meta_names:
+        status, _, body = _http_fetch(f"{base}/{name}", method="GET", timeout=timeout)
+        if status != 200:
+            die(f"{base}/{name} returned HTTP {status}")
+        raw_meta[name] = body
+        meta_digests[name] = hashlib.sha256(body).hexdigest()
+
+    try:
+        delegation = json.loads(raw_meta["delegation.json"])
+    except ValueError:
+        die(f"{origin}: delegation.json is not valid JSON")
+    if not isinstance(delegation, dict):
+        die(f"{origin}: delegation.json is not a JSON object")
+    trusted = check_delegation(delegation, root_public, now)
+    trusted_id = keyid(trusted)
+    delegation_exp = parse_rfc3339(delegation["expires_at"], "delegation expires_at")
+    delegation_days = round((delegation_exp - now) / 86400.0, 2)
+
+    try:
+        envelope = json.loads(raw_meta["boot.json"])
+    except ValueError:
+        die(f"{origin}: boot.json is not valid JSON")
+    if (not isinstance(envelope, dict) or not isinstance(envelope.get("signed"), dict)
+            or not isinstance(envelope.get("signatures"), list)):
+        die(f"{origin}: boot.json is not a signed Contract B envelope")
+    data = unb64(envelope["signed"].get("data", ""), "boot.json signed.data")
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        die(f"{origin}: boot.json signed.data is not JSON")
+    outer = {k: v for k, v in envelope.items() if k not in ("signed", "signatures")}
+    if payload != outer:
+        die(f"{origin}: boot.json signed payload mismatch")
+    digest = hashlib.sha256(data).digest()
+    if not any(isinstance(entry, dict) and isinstance(entry.get("sig"), str)
+               and verify(trusted, digest, unb64(entry["sig"], "boot.json signature"))
+               for entry in envelope["signatures"]):
+        die(f"{origin}: boot.json has no valid delegated signature")
+    if payload.get("arch") != arch or payload.get("channel") != channel:
+        die(f"{origin}: boot.json channel/arch mismatch")
+    if arch not in delegation["arches"] or channel not in delegation["channels"]:
+        die(f"{origin}: boot.json outside delegation scope")
+    if "boot-manifest" not in delegation["usages"]:
+        die(f"{origin}: delegation does not allow boot-manifest")
+    generation = payload.get("manifest_version")
+    if not isinstance(generation, int) or generation < 1:
+        die(f"{origin}: invalid manifest_version")
+    boot_exp = parse_rfc3339(payload["expires_at"], "boot.json expires_at")
+    if not payload.get("not_before", 0) <= now < boot_exp:
+        die(f"{origin}: boot.json is expired or not yet valid")
+    boot_days = round((boot_exp - now) / 86400.0, 2)
+
+    # Verify dht-record.json bound to exact boot.json bytes.
+    try:
+        record = json.loads(raw_meta["dht-record.json"])
+    except ValueError:
+        die(f"{origin}: dht-record.json is not valid JSON")
+    unsigned = {k: v for k, v in record.items() if k != "signature"}
+    sig_str = record.get("signature")
+    if (record.get("publisher_keyid") != trusted_id
+            or not isinstance(sig_str, str)
+            or not verify(trusted, DHT_DOMAIN + canonical(unsigned),
+                          unb64(sig_str, "dht-record signature"))):
+        die(f"{origin}: dht-record.json signature invalid")
+    if record.get("manifest_sha256") != "sha256:" + meta_digests["boot.json"]:
+        die(f"{origin}: dht-record.json manifest_sha256 mismatch")
+    if (record.get("min_generation") != generation or record.get("manifest_version") != str(generation)
+            or record.get("arch") != arch or record.get("channel") != channel):
+        die(f"{origin}: dht-record.json disagrees with boot.json")
+
+    # Verify USB image .sha256 + .sig and HEAD availability/sizes.
+    sums = raw_meta[f"{usb_name}.sha256"].decode("ascii", errors="replace").split()
+    if len(sums) < 2 or not HEX64.match(sums[0]) or sums[1] != usb_name:
+        die(f"{origin}: malformed {usb_name}.sha256")
+    usb_sha256 = sums[0]
+    usb_sig = unb64(raw_meta[f"{usb_name}.sig"].decode("ascii", errors="replace").strip(),
+                    f"{usb_name}.sig")
+    if "usb-image" not in delegation["usages"] or not verify(trusted, USB_DOMAIN + usb_sha256.encode("ascii"), usb_sig):
+        die(f"{origin}: {usb_name}.sig signature invalid")
+
+    for name, artifact in payload["artifacts"].items():
+        status, headers, _ = _http_fetch(f"{base}/{name}", method="HEAD", timeout=timeout)
+        if status != 200:
+            die(f"{base}/{name} HEAD returned HTTP {status}")
+        cl = headers.get("content-length")
+        if cl is None or not cl.isdigit() or int(cl) != artifact["size"]:
+            die(f"{base}/{name} Content-Length ({cl}) != manifest size ({artifact['size']})")
+    status, headers, _ = _http_fetch(f"{base}/{usb_name}", method="HEAD", timeout=timeout)
+    usb_size = int(headers.get("content-length", "0")) if headers.get("content-length", "").isdigit() else 0
+    if status != 200 or usb_size <= 0:
+        die(f"{base}/{usb_name} HEAD returned HTTP {status} size={usb_size}")
+
+    # Verify nonce-bound /v1/time endpoint.
+    nonce = secrets.token_hex(16)
+    status, headers, time_body = _http_fetch(f"{origin}/v1/time?nonce={nonce}", method="GET", timeout=timeout)
+    if status != 200:
+        die(f"{origin}/v1/time returned HTTP {status}")
+    cc = headers.get("cache-control", "").lower()
+    if "no-store" not in cc:
+        die(f"{origin}/v1/time missing Cache-Control: no-store (got {cc!r})")
+    try:
+        time_doc = json.loads(time_body)
+    except ValueError:
+        die(f"{origin}/v1/time returned invalid JSON")
+    if time_doc.get("nonce") != nonce:
+        die(f"{origin}/v1/time nonce mismatch")
+    utc_epoch = time_doc.get("utc_epoch")
+    if isinstance(utc_epoch, bool) or not isinstance(utc_epoch, int) or utc_epoch < MIN_EPOCH:
+        die(f"{origin}/v1/time invalid utc_epoch")
+    skew = abs(utc_epoch - now)
+    if skew > max_clock_skew:
+        die(f"{origin}/v1/time clock skew {skew}s exceeds limit {max_clock_skew}s")
+    time_sig_verified = False
+    if time_public is not None:
+        if time_doc.get("keyid") != keyid(time_public):
+            die(f"{origin}/v1/time keyid mismatch")
+        tsig = unb64(time_doc.get("signature", ""), "/v1/time signature")
+        msg = TIME_DOMAIN + f"{utc_epoch}\n{nonce}".encode("ascii")
+        if not verify(time_public, msg, tsig):
+            die(f"{origin}/v1/time Ed25519 signature invalid")
+        time_sig_verified = True
+
+    return {
+        "mirror": origin,
+        "ok": True,
+        "generation": generation,
+        "boot_expires_at": payload["expires_at"],
+        "boot_days_remaining": boot_days,
+        "delegation_expires_at": delegation["expires_at"],
+        "delegation_days_remaining": delegation_days,
+        "delegate_keyid": trusted_id,
+        "usb_sha256": usb_sha256,
+        "usb_size_bytes": usb_size,
+        "time_epoch": utc_epoch,
+        "time_skew_secs": skew,
+        "time_sig_verified": time_sig_verified,
+        "metadata_digests": meta_digests,
+    }
+
+
+def check_mirrors_report(mirrors, channel, arch, root_public, time_public=None, now=None,
+                         warn_manifest_days=5, warn_delegation_days=21,
+                         timeout=15, max_clock_skew=60, allow_local_http=False):
+    if now is None:
+        now = int(time.time())
+    if not mirrors:
+        die("At least one --mirror is required")
+    results = []
+    errors = []
+    warnings = []
+    for url in mirrors:
+        try:
+            res = _check_single_mirror(
+                url, channel, arch, root_public, time_public, now,
+                timeout=timeout, max_clock_skew=max_clock_skew,
+                allow_local_http=allow_local_http,
+            )
+            results.append(res)
+        except SignError as err:
+            errors.append(f"{url}: {err}")
+            results.append({"mirror": url, "ok": False, "error": str(err)})
+
+    parity_ok = True
+    ok_results = [r for r in results if r.get("ok")]
+    if len(ok_results) >= 2:
+        ref = ok_results[0]["metadata_digests"]
+        for other in ok_results[1:]:
+            if other["metadata_digests"] != ref:
+                parity_ok = False
+                errors.append(
+                    f"Mirror metadata drift between {ok_results[0]['mirror']} and {other['mirror']}"
+                )
+
+    min_boot_days = min((r["boot_days_remaining"] for r in ok_results), default=None)
+    min_deleg_days = min((r["delegation_days_remaining"] for r in ok_results), default=None)
+    generation = ok_results[0]["generation"] if ok_results else None
+
+    if min_boot_days is not None and min_boot_days < warn_manifest_days:
+        warnings.append(
+            f"boot.json expires in {min_boot_days} days (< {warn_manifest_days}d threshold)"
+        )
+    if min_deleg_days is not None and min_deleg_days < warn_delegation_days:
+        warnings.append(
+            f"delegation.json expires in {min_deleg_days} days (< {warn_delegation_days}d threshold)"
+        )
+
+    if errors:
+        status, rc = "error", 1
+    elif warnings:
+        status, rc = "warning", 2
+    else:
+        status, rc = "ok", 0
+
+    report = {
+        "status": status,
+        "checked_at": rfc3339(now),
+        "channel": channel,
+        "arch": arch,
+        "generation": generation,
+        "parity_ok": parity_ok,
+        "min_boot_days_remaining": min_boot_days,
+        "min_delegation_days_remaining": min_deleg_days,
+        "warn_manifest_days": warn_manifest_days,
+        "warn_delegation_days": warn_delegation_days,
+        "errors": errors,
+        "warnings": warnings,
+        "mirrors": results,
+    }
+    return rc, report
+
+
+def cmd_check_mirrors(args):
+    root_public = _load_public_arg(args.root_pub, args.root_pub_hex, "root")
+    if root_public is None:
+        die("check-mirrors requires --root-pub or --root-pub-hex")
+    time_public = _load_public_arg(args.time_pub, args.time_pub_hex, "time")
+    now = sign_epoch(args.now) if args.now is not None else int(time.time())
+    rc, report = check_mirrors_report(
+        args.mirror, args.channel, args.arch, root_public,
+        time_public=time_public, now=now,
+        warn_manifest_days=args.warn_manifest_days,
+        warn_delegation_days=args.warn_delegation_days,
+        timeout=args.timeout, max_clock_skew=args.max_clock_skew,
+        allow_local_http=args.allow_local_http,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    else:
+        for m in report["mirrors"]:
+            if m.get("ok"):
+                info(f"OK {m['mirror']} gen={m['generation']} "
+                     f"boot_days={m['boot_days_remaining']} "
+                     f"delegation_days={m['delegation_days_remaining']} "
+                     f"time_skew={m['time_skew_secs']}s "
+                     f"time_sig={m['time_sig_verified']}")
+            else:
+                info(f"FAIL {m['mirror']}: {m.get('error')}")
+        for w in report["warnings"]:
+            info(f"WARN {w}")
+        for e in report["errors"]:
+            info(f"ERROR {e}")
+    return rc
+
+
+#------------------------------------------------------------------------------
 # Self-test
 #------------------------------------------------------------------------------
 
@@ -831,6 +1162,93 @@ def self_test():
             _expect_verify_failure(tree, root_pub, epoch + 15 * 86400, "not valid", "expired manifest")
             verify_tree(tree, root_pub, epoch)
             info("PASS restored tree verifies again")
+
+            # Loopback check-mirrors end-to-end test (two mirrors + signed /v1/time).
+            time_dir = tmp / "time"
+            main(["init-root", "--out-dir", str(time_dir), "--name", "time"])
+            time_pub = read_public(time_dir / "time.pub")
+            mirror2_root = tmp / "mirror2"
+            shutil.copytree(tmp / "stable", mirror2_root / "stable")
+
+            def _make_handler(doc_root, time_pem_path, time_keyid_val, epoch_val):
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *a):
+                        pass
+
+                    def _send(self, code, body=b"", headers=None, head_only=False):
+                        self.send_response(code)
+                        if headers:
+                            for k, v in headers.items():
+                                self.send_header(k, v)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        if not head_only:
+                            self.wfile.write(body)
+
+                    def do_HEAD(self):
+                        self._handle(head_only=True)
+
+                    def do_GET(self):
+                        self._handle(head_only=False)
+
+                    def _handle(self, head_only=False):
+                        parsed = urlsplit(self.path)
+                        if parsed.path == "/v1/time":
+                            nonce = parsed.query.removeprefix("nonce=")
+                            sig = sign(time_pem_path, TIME_DOMAIN + f"{epoch_val}\n{nonce}".encode("ascii"))
+                            payload = json.dumps({
+                                "version": "1",
+                                "utc_epoch": epoch_val,
+                                "nonce": nonce,
+                                "keyid": time_keyid_val,
+                                "signature": b64(sig),
+                            }).encode("ascii")
+                            self._send(200, payload, {"Cache-Control": "no-store",
+                                                      "Content-Type": "application/json"}, head_only)
+                            return
+                        rel = parsed.path.lstrip("/")
+                        target = (doc_root / rel).resolve()
+                        if not str(target).startswith(str(doc_root.resolve())) or not target.is_file():
+                            self._send(404, b"not found", head_only=head_only)
+                            return
+                        self._send(200, target.read_bytes(), head_only=head_only)
+                return Handler
+
+            srv1 = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0), _make_handler(tmp, time_dir / "time.pem", keyid(time_pub), epoch))
+            srv2 = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0), _make_handler(mirror2_root, time_dir / "time.pem", keyid(time_pub), epoch))
+            t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t1.start()
+            t2.start()
+            try:
+                u1 = f"http://127.0.0.1:{srv1.server_address[1]}"
+                u2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+                rc, rep = check_mirrors_report(
+                    [u1, u2], "stable", "x86_64", root_pub, time_public=time_pub, now=epoch,
+                    warn_manifest_days=5, warn_delegation_days=21, allow_local_http=True)
+                assert rc == 0 and rep["parity_ok"] and rep["generation"] == 7, rep
+                info("PASS check-mirrors: 2 healthy mirrors in parity + signed /v1/time")
+
+                rc_warn, rep_warn = check_mirrors_report(
+                    [u1, u2], "stable", "x86_64", root_pub, time_public=time_pub,
+                    now=epoch + 10 * 86400, warn_manifest_days=5, warn_delegation_days=21,
+                    max_clock_skew=20 * 86400, allow_local_http=True)
+                assert rc_warn == 2 and rep_warn["warnings"], rep_warn
+                info("PASS check-mirrors: warns (exit 2) when manifest approaches expiry")
+
+                (mirror2_root / "stable" / "x86_64" / "boot.json").write_bytes(b"{}")
+                rc_err, rep_err = check_mirrors_report(
+                    [u1, u2], "stable", "x86_64", root_pub, time_public=time_pub, now=epoch,
+                    allow_local_http=True)
+                assert rc_err == 1 and rep_err["errors"], rep_err
+                info("PASS check-mirrors: fails closed (exit 1) on tampered mirror")
+            finally:
+                srv1.shutdown()
+                srv2.shutdown()
+                srv1.server_close()
+                srv2.server_close()
     finally:
         for name, value in saved_env.items():
             if value is None:
@@ -896,6 +1314,28 @@ def build_parser():
     check.add_argument("--delegation", help="default: ARTIFACTS/delegation.json if present")
     check.add_argument("--now", help="verification time (default: now)")
     check.set_defaults(func=cmd_verify)
+
+    mirrors = sub.add_parser("check-mirrors", help="verify live HTTPS Phase Boot mirrors and TTLs")
+    mirrors.add_argument("--mirror", action="append", required=True,
+                         help="HTTPS mirror root (repeat for each mirror)")
+    mirrors.add_argument("--channel", default="stable", choices=CHANNELS)
+    mirrors.add_argument("--arch", default="x86_64", choices=["x86_64", "arm64"])
+    mirrors.add_argument("--root-pub", help="32-byte raw root.pub path")
+    mirrors.add_argument("--root-pub-hex", help="64-hex Ed25519 root public key")
+    mirrors.add_argument("--time-pub", help="optional 32-byte raw time.pub path for /v1/time")
+    mirrors.add_argument("--time-pub-hex", help="optional 64-hex Ed25519 time public key")
+    mirrors.add_argument("--warn-manifest-days", type=float, default=5.0,
+                         help="exit 2 if boot.json has fewer days remaining (default 5)")
+    mirrors.add_argument("--warn-delegation-days", type=float, default=21.0,
+                         help="exit 2 if delegation.json has fewer days remaining (default 21)")
+    mirrors.add_argument("--max-clock-skew", type=int, default=60,
+                         help="max allowed /v1/time skew in seconds (default 60)")
+    mirrors.add_argument("--timeout", type=int, default=15, help="HTTP timeout seconds (default 15)")
+    mirrors.add_argument("--now", help="override verification UTC epoch")
+    mirrors.add_argument("--json", action="store_true", help="emit machine-readable JSON report")
+    mirrors.add_argument("--allow-local-http", action="store_true",
+                         help="allow http://127.0.0.1 for local loopback testing only")
+    mirrors.set_defaults(func=cmd_check_mirrors)
     return parser
 
 

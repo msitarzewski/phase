@@ -23,9 +23,10 @@
 #     serves signed Phase Boot artifacts read-only from
 #     /var/lib/phase-boot/artifacts over Caddy HTTPS (GET/HEAD, strict headers,
 #     no listings) and proxies /v1/time to a loopback signer, optionally a
-#     DynamicUser `plasmd-boot-mirror.service` that cannot see identity.key.
-#     It adds one site file plus one import line to Caddy, validates before
-#     reloading, and rolls back on failure. Relay and gateway are untouched.
+#     dedicated static unprivileged `phase-boot-mirror` service that cannot see
+#     identity.key. It adds one site file plus one import line to Caddy,
+#     validates before reloading, and rolls back on failure. Relay and gateway
+#     are untouched.
 
 set -euo pipefail
 
@@ -54,6 +55,8 @@ BOOT_PLASMD=""
 BOOT_MIRROR_ROOT="/var/lib/phase-boot"
 BOOT_ARTIFACTS_DIR="${BOOT_MIRROR_ROOT}/artifacts"
 BOOT_MIRROR_ETC="/etc/phase-boot"
+BOOT_MIRROR_PRIVATE_DIR="${BOOT_MIRROR_ETC}/private"
+BOOT_MIRROR_USER="phase-boot-mirror"
 BOOT_MIRROR_BIN="/usr/local/lib/phase-boot/plasmd"
 CADDYFILE="/etc/caddy/Caddyfile"
 BOOT_MIRROR_CADDY="/etc/caddy/phase-boot-mirror.caddy"
@@ -360,7 +363,9 @@ EOF
 }
 
 # Optional loopback helper: plasmd serve for /v1/time (and opt-in DHT
-# publishing) as a DynamicUser with read-only artifacts and no view of /home.
+# publishing) as a dedicated static unprivileged user with read-only artifacts
+# and 0600 private key access (systemd LoadCredential mounts at 0440 under
+# DynamicUser, which plasmd's strict 0600 key check rejects), and no view of /home.
 boot_mirror_unit() {
     local bind="${BOOT_TIME_UPSTREAM%:*}" port="${BOOT_TIME_UPSTREAM##*:}"
     bind="${bind#[}"; bind="${bind%]}"
@@ -376,18 +381,17 @@ StartLimitBurst=20
 
 [Service]
 Type=simple
-DynamicUser=yes
+User=${BOOT_MIRROR_USER}
+Group=${BOOT_MIRROR_USER}
 UMask=0077
 StateDirectory=phase-boot-mirror
 StateDirectoryMode=0700
 Environment=HOME=/var/lib/phase-boot-mirror
 Environment=RUST_LOG=warn
 Environment=PLASMD_BOOT_MIRROR_ARGS=--no-dht
-# Extra plasmd serve flags (time signing key option, DHT publishing). A
-# root-only key at ${BOOT_MIRROR_ETC}/time.pem is passed as a systemd credential:
-# /run/credentials/plasmd-boot-mirror.service/time-signing-key
+# Extra plasmd serve flags (time signing key at ${BOOT_MIRROR_PRIVATE_DIR}/time.pem,
+# owned 0600 by ${BOOT_MIRROR_USER}, plus optional DHT publishing).
 EnvironmentFile=-${BOOT_MIRROR_ETC}/mirror.env
-LoadCredential=time-signing-key:${BOOT_MIRROR_ETC}/time.pem
 ExecStart=${BOOT_MIRROR_BIN} serve --bind ${bind} --port ${port} --artifacts ${BOOT_ARTIFACTS_DIR} --no-mdns \$PLASMD_BOOT_MIRROR_ARGS
 Restart=on-failure
 RestartSec=5
@@ -402,7 +406,7 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=${BOOT_MIRROR_ROOT}
+ReadOnlyPaths=${BOOT_MIRROR_ROOT} ${BOOT_MIRROR_PRIVATE_DIR}
 # Never the relay's config or identity.key.
 InaccessiblePaths=-${SVC_HOME:-/home/${SERVICE_USER}}/.config
 ProtectKernelTunables=true
@@ -434,7 +438,7 @@ install_boot_mirror() {
     echo ""
     echo "==> Configuring signed Phase Boot mirror https://${BOOT_DOMAIN} (${BOOT_ARTIFACTS_DIR})..."
     local dir
-    for dir in "$BOOT_MIRROR_ROOT" "$BOOT_ARTIFACTS_DIR" "$BOOT_MIRROR_ETC" "$BOOT_MIRROR_CADDY"; do
+    for dir in "$BOOT_MIRROR_ROOT" "$BOOT_ARTIFACTS_DIR" "$BOOT_MIRROR_ETC" "$BOOT_MIRROR_PRIVATE_DIR" "$BOOT_MIRROR_CADDY"; do
         if [[ -L "$dir" ]]; then
             echo "ERROR: ${dir} must not be a symlink." >&2
             exit 1
@@ -449,14 +453,35 @@ install_boot_mirror() {
     install -d -m 0755 -o root -g root "$BOOT_MIRROR_ETC"
 
     if [[ -n "$BOOT_PLASMD" ]]; then
-        echo "==> Installing root-owned ${BOOT_MIRROR_BIN} and plasmd-boot-mirror.service (DynamicUser)..."
+        echo "==> Installing root-owned ${BOOT_MIRROR_BIN} and plasmd-boot-mirror.service (User=${BOOT_MIRROR_USER})..."
+        if ! id -u "$BOOT_MIRROR_USER" >/dev/null 2>&1; then
+            useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$BOOT_MIRROR_USER"
+        fi
+        install -d -m 0700 -o "$BOOT_MIRROR_USER" -g "$BOOT_MIRROR_USER" "$BOOT_MIRROR_PRIVATE_DIR"
         install -d -m 0755 -o root -g root "$(dirname "$BOOT_MIRROR_BIN")"
         install -m 0755 -o root -g root "$BOOT_PLASMD" "${BOOT_MIRROR_BIN}.new"
         mv -f "${BOOT_MIRROR_BIN}.new" "$BOOT_MIRROR_BIN"
+
+        local time_key="${BOOT_MIRROR_PRIVATE_DIR}/time.pem"
+        local legacy_time_key="${BOOT_MIRROR_ETC}/time.pem"
+        if [[ -L "$time_key" || -L "$legacy_time_key" ]]; then
+            echo "ERROR: time signing key must not be a symlink." >&2
+            exit 1
+        fi
+        if [[ ! -e "$time_key" && -f "$legacy_time_key" ]]; then
+            echo "==> Migrating ${legacy_time_key} -> ${time_key} (0600 ${BOOT_MIRROR_USER})..."
+            install -m 0600 -o "$BOOT_MIRROR_USER" -g "$BOOT_MIRROR_USER" "$legacy_time_key" "$time_key"
+            rm -f "$legacy_time_key"
+        fi
+        if [[ -f "$time_key" ]]; then
+            chown "${BOOT_MIRROR_USER}:${BOOT_MIRROR_USER}" "$time_key"
+            chmod 0600 "$time_key"
+        fi
+
         if [[ ! -e "${BOOT_MIRROR_ETC}/mirror.env" ]]; then
             local extra_args="--no-dht"
-            if [[ -e "${BOOT_MIRROR_ETC}/time.pem" ]]; then
-                extra_args="--no-dht --time-signing-key /run/credentials/plasmd-boot-mirror.service/time-signing-key"
+            if [[ -f "$time_key" ]]; then
+                extra_args="--no-dht --time-signing-key ${time_key}"
             fi
             cat > "${BOOT_MIRROR_ETC}/mirror.env" <<EOF
 # Extra \`plasmd serve\` flags for plasmd-boot-mirror.service (operator edits are
@@ -464,19 +489,21 @@ install_boot_mirror() {
 PLASMD_BOOT_MIRROR_ARGS=${extra_args}
 EOF
             chmod 0644 "${BOOT_MIRROR_ETC}/mirror.env"
+        elif [[ -f "$time_key" ]] && grep -Fq '/run/credentials/plasmd-boot-mirror.service/time-signing-key' "${BOOT_MIRROR_ETC}/mirror.env"; then
+            # Auto-upgrade legacy LoadCredential path to 0600 private key path.
+            sed -i "s|/run/credentials/plasmd-boot-mirror.service/time-signing-key|${time_key}|g" "${BOOT_MIRROR_ETC}/mirror.env"
         fi
-        if [[ -e "${BOOT_MIRROR_ETC}/time.pem" ]]; then
-            chown root:root "${BOOT_MIRROR_ETC}/time.pem"
-            chmod 0600 "${BOOT_MIRROR_ETC}/time.pem"
+
+        # Clean up any leftover DynamicUser StateDirectory symlink before starting as static user.
+        if [[ -L /var/lib/phase-boot-mirror ]]; then
+            rm -f /var/lib/phase-boot-mirror
+            rm -rf /var/lib/private/phase-boot-mirror
         fi
-        local unit_body
-        unit_body="$(boot_mirror_unit)"
-        if [[ ! -e "${BOOT_MIRROR_ETC}/time.pem" ]]; then
-            unit_body="$(printf '%s\n' "$unit_body" | grep -v '^LoadCredential=')"
-        fi
-        printf '%s\n' "$unit_body" > /etc/systemd/system/plasmd-boot-mirror.service
+
+        boot_mirror_unit > /etc/systemd/system/plasmd-boot-mirror.service
         chmod 0644 /etc/systemd/system/plasmd-boot-mirror.service
         systemctl daemon-reload
+        systemctl reset-failed plasmd-boot-mirror.service >/dev/null 2>&1 || true
         systemctl enable --now plasmd-boot-mirror.service
         systemctl restart plasmd-boot-mirror.service
     fi
