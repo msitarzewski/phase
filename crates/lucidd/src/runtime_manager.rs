@@ -1172,6 +1172,56 @@ fn apply_minimal_tool_env(cmd: &mut std::process::Command) -> &mut std::process:
     cmd
 }
 
+/// Wall-clock budget for one `nvidia-smi` probe child. A cold driver or a
+/// multi-GPU Linux host without persistence mode can take many seconds.
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wall-clock budget for one `reg.exe` query child.
+const REG_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a prepared child with stdout captured and a wall-clock timeout.
+/// On timeout the child is killed and reaped and its pipe reader joined.
+/// Returns `None` when the child cannot start or does not finish in time; a
+/// non-zero exit status is returned so each caller can decide what it means.
+fn run_bounded_command(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_reader = drain(child.stdout.take());
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_reader.join().ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 /// Validate every entry in a `.tar.gz` (or, on Windows, `.zip`) before
 /// unpacking (rejecting `..`, leading `/`, or non-regular/non-dir/non-internal
 /// entries), unpack into a private staging directory, atomically move into
@@ -1914,41 +1964,30 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             }
             let mut smi_cmd = std::process::Command::new(smi);
             hide_windows_console(&mut smi_cmd);
-            if let Ok(out) = smi_cmd
+            smi_cmd
                 .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",
                     "--format=csv,noheader,nounits",
                 ])
-                .stdin(Stdio::null())
-                .output()
-            {
+                .stdin(Stdio::null());
+            if let Some(out) = run_bounded_command(&mut smi_cmd, NVIDIA_SMI_TIMEOUT) {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
-                    let devices = line.lines().filter(|row| !row.trim().is_empty()).count();
-                    let devices = u32::try_from(devices).unwrap_or(u32::MAX);
-                    if let Some(first) = line.lines().next() {
-                        let mut parts = first.split(',').map(str::trim);
-                        let name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
-                        let vram = parts
-                            .next()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .map(|mib| mib.saturating_mul(1024 * 1024));
-                        if name.is_some() {
-                            // Prefer CUDA only when the host actually has the
-                            // CUDA 12 runtime libraries (`libcudart.so.12` +
-                            // `libcublas.so.12`); otherwise use Vulkan GPU
-                            // acceleration (zero CUDA toolkit required) so
-                            // `llama-server` never silently falls back to CPU.
-                            let (backend, devices) = if has_linux_cuda12_runtime() {
-                                ("cuda", devices)
-                            } else if has_linux_vulkan_runtime() {
-                                ("vulkan", devices)
-                            } else {
-                                ("cpu", 0)
-                            };
-                            return (backend.to_string(), name, vram, devices);
-                        }
+                    if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
+                        // Prefer CUDA only when the host actually has the
+                        // CUDA 12 runtime libraries (`libcudart.so.12` +
+                        // `libcublas.so.12`); otherwise use Vulkan GPU
+                        // acceleration (zero CUDA toolkit required) so
+                        // `llama-server` never silently falls back to CPU.
+                        let (backend, devices) = if has_linux_cuda12_runtime() {
+                            ("cuda", devices)
+                        } else if has_linux_vulkan_runtime() {
+                            ("vulkan", devices)
+                        } else {
+                            ("cpu", 0)
+                        };
+                        return (backend.to_string(), Some(name), vram, devices);
                     }
                 }
             }
@@ -1965,29 +2004,24 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             }
             let mut smi_cmd = std::process::Command::new(smi);
             hide_windows_console(&mut smi_cmd);
-            if let Ok(out) = smi_cmd
+            // The empty environment is kept as it is on purpose. On Windows it
+            // makes `nvidia-smi.exe` fail (exit 255, "Failed to initialize
+            // NVML"; it needs `ProgramFiles`), so NVIDIA hosts are reported
+            // through the display-adapter list below, as before. Making this
+            // call succeed would change the backend label, the reported card
+            // and the device count on hosts with more than one GPU.
+            smi_cmd
                 .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",
                     "--format=csv,noheader,nounits",
                 ])
-                .stdin(Stdio::null())
-                .output()
-            {
+                .stdin(Stdio::null());
+            if let Some(out) = run_bounded_command(&mut smi_cmd, NVIDIA_SMI_TIMEOUT) {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
-                    let devices = line.lines().filter(|row| !row.trim().is_empty()).count();
-                    let devices = u32::try_from(devices).unwrap_or(u32::MAX);
-                    if let Some(first) = line.lines().next() {
-                        let mut parts = first.split(',').map(str::trim);
-                        let name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
-                        let vram = parts
-                            .next()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .map(|mib| mib.saturating_mul(1024 * 1024));
-                        if name.is_some() {
-                            return ("cuda".to_string(), name, vram, devices.max(1));
-                        }
+                    if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
+                        return ("cuda".to_string(), Some(name), vram, devices);
                     }
                 }
             }
@@ -2009,9 +2043,50 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
     ("cpu".to_string(), None, None, 0)
 }
 
+/// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`
+/// into `(first GPU name, its VRAM in bytes, GPU count)`. Lines that do not
+/// parse as `name, <memory>` (such as a warning or error banner) are skipped;
+/// `None` means no line parsed, so nvidia-smi reported no GPU.
+fn parse_nvidia_smi_gpu_list(stdout: &str) -> Option<(String, Option<u64>, u32)> {
+    let mut gpus = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut parts = line.split(',').map(str::trim);
+            let name = parts.next().filter(|s| !s.is_empty())?.to_owned();
+            let memory = parts.next()?;
+            let vram = memory
+                .parse::<u64>()
+                .ok()
+                .map(|mib| mib.saturating_mul(1024 * 1024));
+            // `[N/A]` (and other bracketed placeholders such as
+            // `[Not Supported]`) still identifies a GPU row with unknown memory.
+            let numeric_or_placeholder =
+                vram.is_some() || (memory.starts_with('[') && memory.ends_with(']'));
+            if !numeric_or_placeholder {
+                return None;
+            }
+            Some((name, vram))
+        });
+    let (name, vram) = gpus.next()?;
+    let devices = 1 + gpus.count();
+    Some((name, vram, u32::try_from(devices).unwrap_or(u32::MAX)))
+}
+
 /// Registry class key holding one subkey per installed display adapter.
 const WINDOWS_DISPLAY_CLASS_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// Video devices the running system has started, one value per output
+/// (`\Device\VideoN`). Each value names a
+/// `Control\Video\{adapter GUID}\000N` key. On the PCs we checked, a class
+/// subkey left behind by hardware that is gone had no value here.
+const WINDOWS_VIDEO_DEVICEMAP_KEY: &str = r"HKLM\HARDWARE\DEVICEMAP\VIDEO";
+
+/// Per-adapter video keys (`{adapter GUID}\000N`), which carry the same
+/// `DriverDesc` and memory-size values as the adapter's class subkey.
+const WINDOWS_VIDEO_CONTROL_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Video";
 
 /// Windows directory, from `SystemRoot` when it is an absolute path.
 fn windows_system_root() -> PathBuf {
@@ -2036,30 +2111,67 @@ struct WindowsDisplayAdapter {
     dedicated_memory_bytes: Option<u64>,
 }
 
-/// Read every display adapter's `DriverDesc` and 64-bit
-/// `HardwareInformation.qwMemorySize` with the system `reg.exe`.
+/// Read the display adapters with the system `reg.exe`.
+///
+/// First choice: the adapters the system has started (`DEVICEMAP\VIDEO`),
+/// with name and memory from their `Control\Video` keys (three small
+/// queries). If that list cannot be read or names no real GPU, fall back to
+/// every display class subkey, as before (two more queries).
 fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     let reg = windows_system_root().join("System32").join("reg.exe");
     if !reg.is_file() {
         return None;
     }
-    let run = |value: &str| -> Option<String> {
+    let run = |args: &[&str]| -> Option<String> {
         let mut cmd = std::process::Command::new(&reg);
         hide_windows_console(&mut cmd);
         apply_minimal_tool_env(&mut cmd);
-        let out = cmd
-            .args(["query", WINDOWS_DISPLAY_CLASS_KEY, "/s", "/v", value])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        cmd.args(args).stdin(Stdio::null());
         // `reg query` exits non-zero when no subkey has the value; that is
-        // "unknown", not an error, for the memory query.
+        // "unknown", not an error.
+        let out = run_bounded_command(&mut cmd, REG_QUERY_TIMEOUT)?;
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let names = run("DriverDesc")?;
-    let memory = run("HardwareInformation.qwMemorySize").unwrap_or_default();
+    let query_value =
+        |key: &str, value: &str| -> Option<String> { run(&["query", key, "/s", "/v", value]) };
+
+    if let Some(devicemap) = run(&["query", WINDOWS_VIDEO_DEVICEMAP_KEY]) {
+        if !active_video_adapter_guids(&devicemap).is_empty() {
+            let names = query_value(WINDOWS_VIDEO_CONTROL_KEY, "DriverDesc").unwrap_or_default();
+            let memory = query_value(
+                WINDOWS_VIDEO_CONTROL_KEY,
+                "HardwareInformation.qwMemorySize",
+            )
+            .unwrap_or_default();
+            let active = parse_active_video_adapters(&devicemap, &names, &memory);
+            if summarize_windows_display_adapters(&active).is_some() {
+                return Some(active);
+            }
+        }
+    }
+
+    let names = query_value(WINDOWS_DISPLAY_CLASS_KEY, "DriverDesc")?;
+    let memory = query_value(
+        WINDOWS_DISPLAY_CLASS_KEY,
+        "HardwareInformation.qwMemorySize",
+    )
+    .unwrap_or_default();
     Some(parse_windows_display_adapters(&names, &memory))
+}
+
+/// Split one `reg query` value row into `(type, data)`.
+fn split_reg_row(line: &str) -> Option<(String, String)> {
+    let fields: Vec<&str> = line
+        .trim()
+        .split("    ")
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .collect();
+    if fields.len() >= 3 && fields[1].starts_with("REG_") {
+        Some((fields[1].to_string(), fields[2..].join(" ")))
+    } else {
+        None
+    }
 }
 
 /// Parse `reg query ... /s /v <value>` output into `(subkey, type, data)`.
@@ -2072,14 +2184,8 @@ fn parse_reg_query_values(output: &str) -> Vec<(String, String, String)> {
             continue;
         }
         let Some(key) = &current_key else { continue };
-        let fields: Vec<&str> = line
-            .trim()
-            .split("    ")
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .collect();
-        if fields.len() >= 3 && fields[1].starts_with("REG_") {
-            rows.push((key.clone(), fields[1].to_string(), fields[2..].join(" ")));
+        if let Some((ty, data)) = split_reg_row(line) {
+            rows.push((key.clone(), ty, data));
         }
     }
     rows
@@ -2105,7 +2211,72 @@ fn parse_reg_u64(value_type: &str, data: &str) -> Option<u64> {
     }
 }
 
-/// Join the `DriverDesc` and memory-size query outputs by registry subkey.
+/// The adapter GUID in a `...\Control\Video\{GUID}\000N` path, lowercased.
+/// Works on a registry key name and on a `DEVICEMAP\VIDEO` value, whatever
+/// the letter case or control-set spelling.
+fn video_adapter_guid(path: &str) -> Option<String> {
+    const MARKER: &str = "\\control\\video\\{";
+    let lower = path.to_ascii_lowercase();
+    let start = lower.find(MARKER)? + MARKER.len();
+    let len = lower[start..].find('}')?;
+    let guid = &lower[start..start + len];
+    (!guid.is_empty()).then(|| guid.to_string())
+}
+
+/// GUIDs of the adapters the system has started, from `reg query` output of
+/// `DEVICEMAP\VIDEO`. An adapter has one value per output, so GUIDs repeat;
+/// rows that name a service (`BasicDisplay`, `TSDDD`) carry no GUID.
+fn active_video_adapter_guids(devicemap: &str) -> HashSet<String> {
+    devicemap
+        .lines()
+        .filter_map(split_reg_row)
+        .filter(|(ty, _)| ty == "REG_SZ")
+        .filter_map(|(_, data)| video_adapter_guid(&data))
+        .collect()
+}
+
+/// One adapter per started GUID, joining `DEVICEMAP\VIDEO` with the
+/// `DriverDesc` and memory-size rows under `Control\Video`. Two identical
+/// cards have two GUIDs and stay two; an adapter's several output subkeys
+/// share one GUID and count once.
+fn parse_active_video_adapters(
+    devicemap: &str,
+    names: &str,
+    memory: &str,
+) -> Vec<WindowsDisplayAdapter> {
+    let active = active_video_adapter_guids(devicemap);
+    let mut memory_by_guid: BTreeMap<String, u64> = BTreeMap::new();
+    for (key, ty, data) in parse_reg_query_values(memory) {
+        let (Some(guid), Some(bytes)) = (video_adapter_guid(&key), parse_reg_u64(&ty, &data))
+        else {
+            continue;
+        };
+        let entry = memory_by_guid.entry(guid).or_insert(0);
+        *entry = (*entry).max(bytes);
+    }
+    let mut name_by_guid: BTreeMap<String, String> = BTreeMap::new();
+    for (key, ty, name) in parse_reg_query_values(names) {
+        if ty != "REG_SZ" {
+            continue;
+        }
+        if let Some(guid) = video_adapter_guid(&key) {
+            if active.contains(&guid) {
+                name_by_guid.entry(guid).or_insert(name);
+            }
+        }
+    }
+    name_by_guid
+        .into_iter()
+        .map(|(guid, name)| WindowsDisplayAdapter {
+            dedicated_memory_bytes: memory_by_guid.get(&guid).copied().filter(|b| *b > 0),
+            name,
+        })
+        .collect()
+}
+
+/// Fallback: every display class subkey, joining `DriverDesc` and the
+/// memory size per subkey (never by name, so two identical cards stay two
+/// and a subkey without a memory value never hides another's).
 fn parse_windows_display_adapters(names: &str, memory: &str) -> Vec<WindowsDisplayAdapter> {
     let memory_by_key: BTreeMap<String, u64> = parse_reg_query_values(memory)
         .into_iter()
@@ -2121,6 +2292,28 @@ fn parse_windows_display_adapters(names: &str, memory: &str) -> Vec<WindowsDispl
         .collect()
 }
 
+/// Display adapters Windows lists but that never run `llama-server`: the
+/// software fallback, virtual desktop and remote-session displays, and
+/// indirect display drivers.
+fn is_virtual_display_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "microsoft basic",
+        "basic display",
+        "basic render",
+        "remote display",
+        "virtual",
+        "indirect display",
+        "mirror driver",
+        "spacedesk",
+        "parsec",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "idd")
+}
+
 /// Keep real GPUs from AMD, Intel and NVIDIA (dropping Microsoft basic,
 /// remote and other virtual display adapters) and report the adapter with
 /// the most dedicated memory, that memory, and the GPU count.
@@ -2130,6 +2323,9 @@ fn summarize_windows_display_adapters(
     let gpus: Vec<&WindowsDisplayAdapter> = adapters
         .iter()
         .filter(|a| {
+            if is_virtual_display_adapter(&a.name) {
+                return false;
+            }
             let lower = a.name.to_ascii_lowercase();
             ["amd", "radeon", "nvidia", "geforce", "intel"]
                 .iter()
@@ -3397,6 +3593,298 @@ mod tests {
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
         assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn nvidia_smi_output_parsing_reports_name_vram_and_count() {
+        let (name, vram, devices) =
+            parse_nvidia_smi_gpu_list("NVIDIA GeForce RTX 5070 Ti, 16303\n").unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(vram, Some(16303 * 1024 * 1024));
+        assert_eq!(devices, 1);
+
+        let two = parse_nvidia_smi_gpu_list("NVIDIA A, 1024\nNVIDIA B, 2048\n").unwrap();
+        assert_eq!(two.0, "NVIDIA A");
+        assert_eq!(two.1, Some(1024 * 1024 * 1024));
+        assert_eq!(two.2, 2);
+
+        // `[N/A]` memory still identifies the GPU.
+        let unknown = parse_nvidia_smi_gpu_list("NVIDIA GeForce GTX 1660 Ti, [N/A]\n").unwrap();
+        assert_eq!(unknown.0, "NVIDIA GeForce GTX 1660 Ti");
+        assert_eq!(unknown.1, None);
+        assert_eq!(unknown.2, 1);
+
+        // Empty output reports no GPU.
+        assert!(parse_nvidia_smi_gpu_list("").is_none());
+        assert!(parse_nvidia_smi_gpu_list("\r\n  \r\n").is_none());
+
+        // Garbage text (for example the driver error banner) is not a GPU.
+        assert!(parse_nvidia_smi_gpu_list(
+            "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n"
+        )
+        .is_none());
+        assert!(parse_nvidia_smi_gpu_list("No devices were found\n").is_none());
+    }
+
+    #[test]
+    fn nvidia_smi_warning_line_before_gpus_counts_both() {
+        let parsed = parse_nvidia_smi_gpu_list(
+            "Warning: NVML persistence mode is disabled\nNVIDIA A, 1024\nNVIDIA B, 2048\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.0, "NVIDIA A");
+        assert_eq!(parsed.1, Some(1024 * 1024 * 1024));
+        assert_eq!(parsed.2, 2);
+    }
+
+    const VIDEO: &str = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Video";
+
+    /// `reg query HKLM\HARDWARE\DEVICEMAP\VIDEO`, modelled on a capture from a Windows 11
+    /// host with one RTX 5070 Ti (four outputs) and an absent Ryzen iGPU.
+    const SINGLE_GPU_DEVICEMAP: &str = r"
+HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
+    \Device\Video0    REG_SZ    \Registry\Machine\System\CurrentControlSet\Control\Video\{54690583-37A2-11F1-A1C6-F68861DA4AAB}\0000
+    \Device\Video1    REG_SZ    \Registry\Machine\System\CurrentControlSet\Control\Video\{54690583-37A2-11F1-A1C6-F68861DA4AAB}\0001
+    \Device\Video2    REG_SZ    \Registry\Machine\System\CurrentControlSet\Control\Video\{54690583-37A2-11F1-A1C6-F68861DA4AAB}\0002
+    \Device\Video3    REG_SZ    \Registry\Machine\System\CurrentControlSet\Control\Video\{54690583-37A2-11F1-A1C6-F68861DA4AAB}\0003
+    MaxObjectNumber    REG_DWORD    0x4
+    \Device\Video4    REG_SZ    \REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\BasicDisplay
+    \Device\Disc    REG_SZ    \REGISTRY\Machine\System\CurrentControlSet\Services\TSDDD\Device0
+";
+
+    fn video_rows(guid: &str, subkeys: &[&str], value: &str, ty: &str, data: &str) -> String {
+        subkeys
+            .iter()
+            .map(|sub| {
+                format!("{VIDEO}\\{{{guid}}}\\{sub}\r\n    {value}    {ty}    {data}\r\n\r\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_active_video_list_counts_one_adapter_with_four_outputs_once() {
+        let guid = "54690583-37A2-11F1-A1C6-F68861DA4AAB";
+        let subkeys = ["0000", "0001", "0002", "0003"];
+        let names = video_rows(
+            guid,
+            &subkeys,
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA GeForce RTX 5070 Ti",
+        );
+        let memory = video_rows(
+            guid,
+            &subkeys,
+            "HardwareInformation.qwMemorySize",
+            "REG_QWORD",
+            "0x3faf00000",
+        );
+        assert_eq!(
+            active_video_adapter_guids(SINGLE_GPU_DEVICEMAP),
+            HashSet::from([guid.to_ascii_lowercase()])
+        );
+        let adapters = parse_active_video_adapters(SINGLE_GPU_DEVICEMAP, &names, &memory);
+        assert_eq!(adapters.len(), 1, "{adapters:?}");
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(vram, Some(0x3_faf0_0000));
+        assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn windows_active_video_list_counts_a_hybrid_laptop_as_two_and_prefers_the_dgpu() {
+        // Modelled on a capture from a laptop with Intel UHD Graphics driving the panel
+        // and an RTX 4050 Laptop GPU: both adapters are started and listed.
+        let igpu = "DDA2B85C-5950-11F1-9F12-E8DAD5885026";
+        let dgpu = "24C37840-E311-11F1-9F48-30F6EFD9E0CB";
+        let subkeys = ["0000", "0001", "0002", "0003"];
+        let mut devicemap = String::from("HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n");
+        for (index, sub) in subkeys.iter().enumerate() {
+            devicemap.push_str(&format!(
+                "    \\Device\\Video{index}    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{igpu}}}\\{sub}\r\n"
+            ));
+        }
+        devicemap.push_str("    MaxObjectNumber    REG_DWORD    0x8\r\n    \\Device\\Video4    REG_SZ    \\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\BasicDisplay\r\n");
+        for (index, sub) in subkeys.iter().enumerate() {
+            devicemap.push_str(&format!(
+                "    \\Device\\Video{}    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{dgpu}}}\\{sub}\r\n",
+                index + 5
+            ));
+        }
+        let names = video_rows(
+            dgpu,
+            &subkeys,
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA GeForce RTX 4050 Laptop GPU",
+        ) + &video_rows(
+            igpu,
+            &subkeys,
+            "DriverDesc",
+            "REG_SZ",
+            "Intel(R) UHD Graphics",
+        );
+        // The Intel adapter reports no memory size.
+        let memory = video_rows(
+            dgpu,
+            &subkeys,
+            "HardwareInformation.qwMemorySize",
+            "REG_QWORD",
+            "0x17fd00000",
+        );
+        let adapters = parse_active_video_adapters(&devicemap, &names, &memory);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4050 Laptop GPU");
+        assert_eq!(vram, Some(0x1_7fd0_0000));
+        assert_eq!(devices, 2);
+    }
+
+    #[test]
+    fn windows_active_video_list_leaves_out_adapters_that_are_not_started() {
+        let live = "11111111-0000-0000-0000-000000000001";
+        let stale = "22222222-0000-0000-0000-000000000002";
+        let devicemap = format!(
+            "HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n    \\Device\\Video0    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{live}}}\\0000\r\n"
+        );
+        // The stale adapter still has a `Control\Video` key with a larger
+        // memory figure; it must neither count nor lend its memory.
+        let names = video_rows(
+            live,
+            &["0000"],
+            "DriverDesc",
+            "REG_SZ",
+            "AMD Radeon RX 7600",
+        ) + &video_rows(
+            stale,
+            &["0000"],
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA GeForce RTX 4090",
+        );
+        let memory = video_rows(
+            live,
+            &["0000"],
+            "HardwareInformation.qwMemorySize",
+            "REG_QWORD",
+            "0x200000000",
+        ) + &video_rows(
+            stale,
+            &["0000"],
+            "HardwareInformation.qwMemorySize",
+            "REG_QWORD",
+            "0x600000000",
+        );
+        let adapters = parse_active_video_adapters(&devicemap, &names, &memory);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "AMD Radeon RX 7600");
+        assert_eq!(vram, Some(0x2_0000_0000));
+        assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn windows_active_video_list_keeps_two_identical_cards_as_two() {
+        let a = "aaaaaaaa-0000-0000-0000-000000000001";
+        let b = "bbbbbbbb-0000-0000-0000-000000000002";
+        // Mixed letter case and a numbered control set: both must parse.
+        let devicemap = format!(
+            "HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n    \\Device\\Video0    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{}}}\\0000\r\n    \\Device\\Video1    REG_SZ    \\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Control\\Video\\{{{b}}}\\0000\r\n",
+            a.to_ascii_uppercase()
+        );
+        let names = video_rows(
+            a,
+            &["0000"],
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA GeForce RTX 4090",
+        ) + &video_rows(
+            b,
+            &["0000"],
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA GeForce RTX 4090",
+        );
+        // Only the second card reports a memory size.
+        let memory = video_rows(
+            b,
+            &["0000"],
+            "HardwareInformation.qwMemorySize",
+            "REG_QWORD",
+            "0x600000000",
+        );
+        let adapters = parse_active_video_adapters(&devicemap, &names, &memory);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(vram, Some(0x6_0000_0000));
+        assert_eq!(devices, 2);
+    }
+
+    #[test]
+    fn windows_active_video_list_without_a_real_gpu_gives_no_summary() {
+        // Only the basic display driver is started: no GUID row at all.
+        let devicemap = "HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n    \\Device\\Video0    REG_SZ    \\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\BasicDisplay\r\n";
+        assert!(active_video_adapter_guids(devicemap).is_empty());
+        assert!(parse_active_video_adapters(devicemap, "", "").is_empty());
+        // A started virtual adapter is listed but is not a GPU.
+        let guid = "cccccccc-0000-0000-0000-000000000003";
+        let devicemap = format!(
+            "HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n    \\Device\\Video0    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{guid}}}\\0000\r\n"
+        );
+        let names = video_rows(
+            guid,
+            &["0000"],
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA Virtual Display Adapter",
+        );
+        let adapters = parse_active_video_adapters(&devicemap, &names, "");
+        assert_eq!(adapters.len(), 1);
+        assert!(summarize_windows_display_adapters(&adapters).is_none());
+    }
+
+    #[test]
+    fn windows_class_fallback_joins_memory_per_subkey_and_keeps_identical_cards() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n{REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Parsec Virtual Display Adapter\r\n\r\n{REG_KEY}\\0004\r\n    DriverDesc    REG_SZ    NVIDIA Virtual Display Adapter\r\n\r\n"
+        );
+        // The first subkey has no memory value; the second has. The last
+        // row is a constructed case: a virtual adapter that carries a GPU
+        // vendor's name and the largest memory value. Only the virtual
+        // adapter filter keeps it out of the count and the choice.
+        let memory = format!(
+            "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n{REG_KEY}\\0004\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x800000000\r\n\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory);
+        assert_eq!(adapters.len(), 5);
+        assert_eq!(adapters[0].dedicated_memory_bytes, None);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(vram, Some(0x6_0000_0000));
+        assert_eq!(
+            devices, 2,
+            "two identical cards stay two; virtual adapters drop"
+        );
+    }
+
+    #[test]
+    fn bounded_command_kills_and_reaps_a_hanging_child() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("ping.exe");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let started = std::time::Instant::now();
+        assert!(run_bounded_command(&mut cmd, Duration::from_millis(300)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout must kill and reap the child promptly"
+        );
     }
 
     #[test]
