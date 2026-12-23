@@ -35,6 +35,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   LUCID_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  PHASE_BOOT_RELEASE_ED25519_PUBKEY: ${{ vars.PHASE_BOOT_RELEASE_ED25519_PUBKEY }}
 
 jobs:
   # Security gate: refuse to build or publish release bundles if `cargo audit`
