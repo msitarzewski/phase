@@ -33,6 +33,11 @@ Cut, Developer-ID sign, Apple-notarize, staple, and publish **`LUCID v0.3.9`** a
   - Installed Apple-notarized, stapled `LUCID.app` (`aarch64`) to `~/Applications/LUCID.app` and `lucidd 0.3.9` to `~/.local/bin/lucidd`.
   - Verified `codesign --verify --deep --strict`, `spctl --assess -vv` (`source=Notarized Developer ID`), `lucidd 0.3.9` version, and confirmed the production `PHASE_BOOT_RELEASE_ED25519_PUBKEY` is embedded inside `LUCID.app/Contents/MacOS/lucid-desktop`.
 
-## Follow-Up Notes
-- Sync `scripts/setup-cloud-relay.sh`'s `--enable-boot-mirror` systemd unit with the production static `phase-boot-mirror` user + `0600` `/etc/phase-boot/private/time.pem` pattern (since systemd `LoadCredential` mounts at `0440` under `DynamicUser=yes`, which `plasmd`'s strict `0600` private-key check rejects).
-- Back up `~/.config/phase-boot-keys/root.pem` to offline encrypted cold storage; rotate the 90-day delegated release key before `2027-03-23`.
+## Follow-Up Ops Automation Completed (`16bb7d9`, 2026-12-23)
+- **Synced [scripts/setup-cloud-relay.sh](../../../scripts/setup-cloud-relay.sh):** Switched `plasmd-boot-mirror.service` from `DynamicUser=yes` + `LoadCredential` (`0440`) to static unprivileged `phase-boot-mirror` user + `0700` `/etc/phase-boot/private/` + `0600` `time.pem` (auto-migrating legacy paths; `bash -n` and `shellcheck -S error` clean).
+- **Added `check-mirrors` to [boot/scripts/sign-release.py](../../../boot/scripts/sign-release.py):** Full live HTTPS root → delegation → manifest → DHT → USB `.sha256`/`.sig` + `HEAD` size + nonce-bound `/v1/time` Ed25519 signature + cross-mirror parity + TTL verifier, covered by `--self-test` loopback HTTP tests.
+- **Daily GitHub Actions Dead-Man's Switch ([.github/workflows/runtime-maintenance.yml](../../../.github/workflows/runtime-maintenance.yml)):** Runs `check-phase-boot-mirrors` daily at `14:00 UTC` using public vars `PHASE_BOOT_RELEASE_ED25519_PUBKEY` & `PHASE_BOOT_TIME_ED25519_PUBKEY` (zero private keys in GitHub); auto-opens/updates deduplicated issue on alert and auto-closes on recovery (live run `51384279166` green).
+- **Zero-Touch Local Key Custody, Auto-Renewal & Failsafes:**
+  - Migrated `root.pem`, `release.pem`, and `time.pem` into macOS Login Keychain (`net.phasebased.phase-boot`) + AES-256-CBC/PBKDF2-600k encrypted iCloud Drive backup (`phase-boot-keys.tar.gz.enc`), round-trip verified both, and scrubbed plaintext PEMs from `~/.config/phase-boot-keys/`.
+  - Installed and verified daily `launchd` auto-maintainer (`net.phasebased.phase-boot-ops`, `09:00` local + `RunAtLoad`, silent Keychain access, auto-rotates delegation `<30d`, auto-refreshes `boot.json` `<7d` for `21d` + syncs both mirrors preserving relay `identity.key`).
+  - Installed silent-when-healthy daily Hermes `--no-agent` watchdog (`phase-boot-mirrors-watchdog`, `0 15 * * *` `America/Chicago`, public keys only) on `pipx` + quarterly macOS Calendar failsafe audit on `Work` starting `2027-03-09`.
