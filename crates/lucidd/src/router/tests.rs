@@ -5139,3 +5139,87 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
     callback_task.abort();
     }).await.expect("capability integration deadline");
 }
+
+// --- Models larger than this computer's memory -------------------------
+
+const FIT_GIB: u64 = 1 << 30;
+
+/// The fit limit is about what this node offers to the network. The owner's
+/// own requests route exactly as before.
+#[tokio::test]
+async fn a_local_request_still_routes_local_for_a_model_over_the_fit_limit() {
+    let (router, registry) = make_router_with_local_model().await;
+    let cid = ModelCid([1; 32]);
+    registry
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
+        .await
+        .unwrap();
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    assert!(registry.local_unfit_reason(&cid).await.is_some());
+
+    for requested in ["qwen3-mini".to_string(), cid.to_hex()] {
+        for local_only in [false, true] {
+            let (decision, routed_cid) = router.route_with_cid(&requested, local_only).await;
+            assert!(
+                matches!(decision.via, RouteVia::Local),
+                "{:?}",
+                decision.via
+            );
+            assert_eq!(routed_cid, Some(cid));
+        }
+        assert!(router
+            .ready_chat_model(&requested, false, false)
+            .await
+            .is_some());
+    }
+}
+
+#[tokio::test]
+async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
+    let spy = SpyWorker::new();
+    let worker: Arc<dyn DynWorker> = Arc::new(spy.clone());
+    let registry = registry_with_model("qwen3-mini").await;
+    let cid = ModelCid([1; 32]);
+    registry
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
+        .await
+        .unwrap();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            allow_unauthenticated_jobs: true,
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let handler = make_inbound_relay_handler(worker, registry.clone(), policy);
+    let client = NodeIdentity::generate();
+    let manifest = inference_manifest(&client, &cid.to_hex(), None);
+    let body = serde_json::to_vec(&manifest).unwrap();
+
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    match handler(PeerId::random(), body).await {
+        JobRelayResponse::Err { reason } => {
+            assert_eq!(reason, "this peer does not offer this model");
+        }
+        other => panic!("expected a fit refusal, got {other:?}"),
+    }
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "a model that is not offered must not dispatch"
+    );
+
+    // Control: with no limit the same peer accepts the same model.
+    registry.set_local_fit_limit(0).await;
+    let manifest = inference_manifest(&NodeIdentity::generate(), &cid.to_hex(), None);
+    let response = handler(PeerId::random(), serde_json::to_vec(&manifest).unwrap()).await;
+    assert!(
+        !matches!(&response, JobRelayResponse::Err { reason } if reason == LOCAL_UNFIT_RELAY_REFUSAL),
+        "{response:?}"
+    );
+    assert_eq!(
+        spy.call_count(),
+        1,
+        "control: the job is dispatched with no limit"
+    );
+}

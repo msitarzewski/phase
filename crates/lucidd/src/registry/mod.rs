@@ -1535,6 +1535,12 @@ pub struct ModelRegistry {
     /// Hard process-lifetime lock preventing live toggles from re-enabling DHT
     /// publication on a ConsumeOnly / Tor Join-Only daemon.
     dht_publish_locked_off: Arc<std::sync::atomic::AtomicBool>,
+
+    /// All the memory this computer has for one model, in bytes. A model file
+    /// larger than this is not offered to the network. `0` (the default)
+    /// means "not known" or "not enforced": every model is treated as before.
+    /// See [`Self::set_local_fit_limit`].
+    local_fit_limit_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Optional allowlist of normalized model aliases permitted to be published
     /// to the Kademlia DHT when `dht_publish_enabled` is true. `None` permits
     /// all loaded/installed models (headless CLI `--worker` mode); `Some(set)`
@@ -1559,6 +1565,43 @@ pub enum PublicTextPlacement {
 }
 
 type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Send + Sync>;
+
+/// All the memory this computer has for one model, when the hardware probe
+/// knows it for certain. `0` means "not known" and turns the check off.
+///
+/// Today that is only unified memory (`metal`): the GPU shares system
+/// memory, so system memory is the whole figure. Every other probe result
+/// returns `0`, because the probe cannot see all the GPU memory: the
+/// `nvidia-smi` paths report the first card's size and no card from another
+/// vendor, the adapter list can miss or mis-size a card, and a host reported
+/// as `cpu` can still have a GPU that an operator-supplied runtime uses.
+/// The GPU arguments are taken so a later, more complete probe can widen
+/// this without a new call site.
+///
+/// This is a policy for what a node offers, not a proof that a model cannot
+/// start: `llama-server` maps the file from disk, so with few GPU layers a
+/// larger file can still run slowly.
+pub fn local_fit_limit_bytes(
+    total_memory_bytes: u64,
+    gpu_backend: &str,
+    _gpu_vram_bytes: Option<u64>,
+    _gpu_count: u32,
+) -> u64 {
+    match gpu_backend {
+        "metal" => total_memory_bytes,
+        _ => 0,
+    }
+}
+
+/// Refusal text for a model file that is larger than this computer's memory.
+fn local_unfit_message(model_id: &str, size_bytes: u64, limit_bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    format!(
+        "model '{model_id}' is too large for this computer: the file is {:.1} GiB and this computer has {:.1} GiB of memory for a model",
+        size_bytes as f64 / GIB,
+        limit_bytes as f64 / GIB,
+    )
+}
 
 impl ModelRegistry {
     async fn refresh_network_catalog(&self) {
@@ -1694,14 +1737,16 @@ impl ModelRegistry {
             return Ok(false);
         }
         let now = unix_ms_now();
+        let unfit = self.local_unfit_cids().await;
         let mut caps: Vec<_> = self
             .loaded
             .read()
             .await
             .values()
             .filter(|caps| {
-                (config.is_public_model_approved(&caps.model_id)
-                    || config.is_public_model_approved(&caps.model_cid.to_hex()))
+                !unfit.contains(&caps.model_cid)
+                    && (config.is_public_model_approved(&caps.model_id)
+                        || config.is_public_model_approved(&caps.model_cid.to_hex()))
                     && public_text_capabilities(caps)
                     && self.public_text_placement(config, &caps.model_cid.to_hex(), false)
                         != PublicTextPlacement::Unavailable
@@ -2419,6 +2464,7 @@ impl ModelRegistry {
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -2508,6 +2554,7 @@ impl ModelRegistry {
             model_peers_cache: RwLock::new(HashMap::new()),
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -2708,12 +2755,16 @@ impl ModelRegistry {
             }
         }
 
+        // A model over the fit limit gets no model advertisement here, so
+        // it must not count as "published" below. (Its alias record is
+        // unchanged.)
+        let unfit = self.local_unfit_cids().await;
         let loaded_snapshot: Vec<ModelCapabilities> = self
             .loaded
             .read()
             .await
             .values()
-            .filter(|caps| is_allowed(&caps.model_id))
+            .filter(|caps| is_allowed(&caps.model_id) && !unfit.contains(&caps.model_cid))
             .cloned()
             .collect();
         let mut published_any = false;
@@ -2763,9 +2814,20 @@ impl ModelRegistry {
         }
         let cid = caps.model_cid;
 
-        if !self.is_model_dht_publishable(&caps.model_id) {
+        // A model file larger than the fit limit stays loaded (the local API
+        // still lists it and local requests still run it) but is not offered
+        // to the network: no advertisement, and the network catalogs leave it
+        // out.
+        let unfit_reason = self.local_unfit_reason(&cid).await;
+        if !self.is_model_dht_publishable(&caps.model_id) || unfit_reason.is_some() {
             let mut loaded = self.loaded.write().await;
-            loaded.insert(cid, caps);
+            let newly_loaded = loaded.insert(cid, caps).is_none();
+            drop(loaded);
+            // Say why once, when the model is first loaded, so the owner can
+            // see why a model is not shared.
+            if let (true, Some(reason)) = (newly_loaded, unfit_reason) {
+                tracing::info!(%reason, "not offering this model to the network");
+            }
             return Ok(());
         }
 
@@ -2837,18 +2899,97 @@ impl ModelRegistry {
             prev.abort();
         }
         drop(tasks);
+        // The fit limit can arrive while the first publish is in flight.
+        if self.local_unfit_reason(&cid).await.is_some() {
+            if let Some(task) = self.refresh_tasks.lock().await.remove(&cid) {
+                task.abort();
+            }
+        }
         self.refresh_network_catalog().await;
         Ok(())
     }
 
+    /// Tell the registry how much memory this computer has for one model.
+    ///
+    /// Only a node that runs every model by itself calls this: no slice
+    /// quorum, no RPC offload and no manual split. On those nodes a model
+    /// file larger than `limit_bytes` is not offered to the network: its
+    /// advertisement is paused, the catalogs leave it out and inbound relay
+    /// jobs for it are refused. The model stays in the loaded set and the
+    /// owner's own local requests run exactly as before.
+    /// `0` turns the check off and resumes the paused advertisements.
+    pub async fn set_local_fit_limit(&self, limit_bytes: u64) {
+        let before = self.local_unfit_cids().await;
+        self.local_fit_limit_bytes
+            .store(limit_bytes, std::sync::atomic::Ordering::Release);
+        let after = self.local_unfit_cids().await;
+        for cid in after.difference(&before) {
+            if let Some(reason) = self.local_unfit_reason(cid).await {
+                tracing::info!(%reason, "not offering this model to the network");
+            }
+            if let Err(error) = self.set_network_advertisement(cid, false).await {
+                warn!(%error, "could not pause the advertisement of a model that does not fit");
+            }
+        }
+        for cid in before.difference(&after) {
+            if let Err(error) = self.set_network_advertisement(cid, true).await {
+                warn!(%error, "could not resume the advertisement of a model that now fits");
+            }
+        }
+        if before != after && self.dht_publish_enabled() {
+            self.refresh_network_catalog().await;
+        }
+    }
+
+    /// Why the fit limit keeps `model_cid` off the network, or `None` when
+    /// the limit does not apply to it: the model fits, or the limit or the
+    /// model's size is not known. (`None` does not mean the model is offered;
+    /// sharing can be off for other reasons.) The answer is computed from the
+    /// installed size each time, so it cannot go stale.
+    pub async fn local_unfit_reason(&self, model_cid: &ModelCid) -> Option<String> {
+        let limit = self
+            .local_fit_limit_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        if limit == 0 {
+            return None;
+        }
+        let installed = self.installed.read().await;
+        let model = installed
+            .values()
+            .find(|model| model.model_cid == *model_cid)?;
+        (model.size_bytes > limit)
+            .then(|| local_unfit_message(&model.model_id, model.size_bytes, limit))
+    }
+
+    /// The loaded models that [`Self::local_unfit_reason`] refuses.
+    async fn local_unfit_cids(&self) -> std::collections::HashSet<ModelCid> {
+        let limit = self
+            .local_fit_limit_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        if limit == 0 {
+            return std::collections::HashSet::new();
+        }
+        let loaded: std::collections::HashSet<ModelCid> =
+            self.loaded.read().await.keys().copied().collect();
+        self.installed
+            .read()
+            .await
+            .values()
+            .filter(|model| model.size_bytes > limit && loaded.contains(&model.model_cid))
+            .map(|model| model.model_cid)
+            .collect()
+    }
+
     /// Pause or resume the network advertisement of a loaded model while
     /// keeping it in the local loaded set, so this node still routes local
-    /// requests to it. Used by slice-quorum clusters: a model is offered to
-    /// the network only while all of its slices are online.
+    /// requests to it. Used by slice-quorum clusters (a model is offered to
+    /// the network only while all of its slices are online) and by
+    /// [`Self::set_local_fit_limit`].
     ///
     /// Pausing stops the refresh task and excludes the model from the next
     /// catalog publication. Existing records lapse within [`ADVERTISEMENT_TTL`].
-    /// Resuming republishes at once.
+    /// Resuming republishes at once, unless publication is off, the model is
+    /// not approved for it, or it is over the fit limit.
     /// Unknown CIDs are ignored.
     pub async fn set_network_advertisement(
         &self,
@@ -3200,6 +3341,18 @@ impl ModelRegistry {
         .context("join verified blob registration task")??;
 
         self.register_installed_content(&normalized_alias, model_cid, "gguf", expected_size)
+            .await
+    }
+
+    /// Test hook for sibling modules: record installed content of a given size.
+    #[cfg(test)]
+    pub(crate) async fn register_installed_content_for_tests(
+        &self,
+        alias: &str,
+        model_cid: ModelCid,
+        size_bytes: u64,
+    ) -> Result<InstalledModel> {
+        self.register_installed_content(alias, model_cid, "gguf", size_bytes)
             .await
     }
 
